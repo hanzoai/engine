@@ -130,14 +130,26 @@ and keep both servers on loopback.
 ```bash
 cargo build --locked -p hanzo-cli
 target/debug/hanzo-engine serve --host 127.0.0.1 -p 1234 --no-advertise \
-  --served-model-name zen-nano -m zenlm/zen-nano-0.6b --cpu
+  --served-model-name zen-nano -m zenlm/zen-nano-0.6b --cpu --dtype f32
 ```
+
+With the Hanzo CLI installed, you can pull and serve the chat model by alias:
+
+```bash
+hanzo pull zen-nano
+HANZO_ENGINE_BIN="$PWD/target/debug/hanzo-engine" hanzo engine serve zen-nano -- \
+  --host 127.0.0.1 -p 1234 --no-advertise --served-model-name zen-nano --cpu --dtype f32
+```
+
+If the native downloader reports `UnknownIssuer` behind a proxy with a trusted
+system CA, install the Hugging Face CLI. `hanzo pull` uses `hf` when it is on
+`PATH`.
 
 In a second terminal:
 
 ```bash
 target/debug/hanzo-engine serve --host 127.0.0.1 -p 1235 --no-advertise --no-ui \
-  --served-model-name zenlm/zen-embedding-0.6B embedding -m zenlm/zen-embedding-0.6B --cpu
+  --served-model-name zenlm/zen-embedding-0.6B embedding -m zenlm/zen-embedding-0.6B --cpu --dtype f32
 ```
 
 Once both servers are listening, run:
