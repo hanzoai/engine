@@ -1502,7 +1502,8 @@ mod zen_tests {
             unreachable!("parses `tune`")
         };
         let err = resolve_tune_model_type(model_type, default_model)
-            .unwrap_err()
+            .err()
+            .expect("tune must refuse zen:")
             .to_string();
         assert!(err.contains("`tune` does not take"), "{err}");
     }
