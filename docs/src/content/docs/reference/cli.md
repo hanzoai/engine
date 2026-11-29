@@ -20,6 +20,7 @@ This page documents what the binary actually exposes. For complete and current h
 | `hanzo login` | Save a Hugging Face token to `~/.cache/huggingface/token`. |
 | `hanzo doctor` | Report system, hardware, and build information. |
 | `hanzo cache` | List or delete Hugging Face cache entries. |
+| `hanzo zen` | Pick, pull or import, verify, activate and roll back pinned Zen models. |
 | `hanzo completions` | Generate shell completions (bash, zsh, fish, elvish, powershell). |
 
 ## Global flags
@@ -227,6 +228,21 @@ Without `--token`, the command prompts interactively. The token is saved to `~/.
 |---|---|
 | `hanzo cache list` | List cached model entries. |
 | `hanzo cache delete -m <id>` | Remove a cache entry. |
+
+## `hanzo zen` subcommands
+
+| Subcommand | Purpose |
+|---|---|
+| `hanzo zen list` | Pinned models, what each needs, and which are downloaded or active. |
+| `hanzo zen select [--json]` | The pin this machine's memory selects. |
+| `hanzo zen pull [PIN]` | Download a pin at its commit, verify every file by sha256, activate it. |
+| `hanzo zen verify [PIN]` | Re-hash a pin's files. |
+| `hanzo zen use PIN` | Make an installed pin active. |
+| `hanzo zen rollback` | Return to the previously active pin. |
+| `hanzo zen export PIN DIR` | Write a verified pin to a new directory. |
+| `hanzo zen import DIR` | Install an exported pin, offline. |
+
+`-m zen:auto` (the active pin) or `-m zen:<pin>` loads a pinned model from its verified local files only. See [Run a pinned Zen model offline](/hanzo/guides/models/run-zen-offline/).
 
 ## `hanzo doctor` flags
 
