@@ -33,7 +33,7 @@ test:
     run: cargo test -p hanzo-engine -p hanzo-server-core -p hanzo-router --features hanzo-router/proxy --lib -- kv_isolation tenant::tests
   # Pinned Zen models: digests, tampered and partial downloads against a local hub, offline resolve.
   - name: zen-bootstrap
-    run: cargo test -p hanzo-engine --lib zen:: && cargo test -p hanzo-engine --test zen_pull
+    run: cargo test -p hanzo-engine --lib zen:: && cargo test -p hanzo-engine --test zen_pull && cargo test -p hanzo-cli --bin hanzo-engine zen
   - name: check
     run: cargo check --workspace
 

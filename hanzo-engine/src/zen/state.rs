@@ -4,9 +4,10 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use super::{io_err, ZenError};
+use super::{io_err, lock_file, ZenError};
 
 const STATE_PATH: &str = ".cache/hanzo/zen/state.json";
+const LOCK_EXT: &str = "lock";
 
 /// Which pin `zen:auto` loads, and the one it replaced, for rollback.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -23,6 +24,11 @@ pub fn default_state_path() -> Result<PathBuf, ZenError> {
 }
 
 impl ZenState {
+    /// Held by every command that may change the state, so a read-modify-write never loses one.
+    pub fn lock(path: &Path) -> Result<fd_lock::RwLock<fs::File>, ZenError> {
+        lock_file(&path.with_extension(LOCK_EXT))
+    }
+
     pub fn load(path: &Path) -> Result<Self, ZenError> {
         let unreadable = |e: String| ZenError::State {
             path: path.to_path_buf(),
@@ -89,6 +95,16 @@ mod tests {
         assert_eq!(s.rollback().unwrap(), "a");
         assert_eq!(s.previous.as_deref(), Some("b"));
         assert_eq!(s.rollback().unwrap(), "b");
+    }
+
+    #[test]
+    fn the_state_lock_excludes_a_second_holder() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("zen/state.json");
+        let mut first = ZenState::lock(&path).unwrap();
+        let _held = first.write().unwrap();
+        let mut second = ZenState::lock(&path).unwrap();
+        assert!(second.try_write().is_err());
     }
 
     #[test]

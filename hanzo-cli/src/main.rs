@@ -126,7 +126,7 @@ async fn main() -> Result<()> {
             json,
             emit_config,
         } => {
-            let model_type = resolve_model_type(model_type, default_model)?;
+            let model_type = args::resolve_tune_model_type(model_type, default_model)?;
             run_tune(model_type, cli.global, profile, json, emit_config).await?;
         }
 
@@ -200,7 +200,7 @@ async fn main() -> Result<()> {
             CacheCommand::Delete { model_id } => run_cache_delete(&model_id)?,
         },
 
-        Command::Zen { cmd } => run_zen(cmd)?,
+        Command::Zen { cmd, cpu } => run_zen(cmd, cpu)?,
 
         Command::Bench {
             model_type,

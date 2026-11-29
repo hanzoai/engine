@@ -15,12 +15,14 @@ use crate::args::ZenCommand;
 const HF_ENDPOINT_ENV: &str = "HF_ENDPOINT";
 const HF_ENDPOINT_DEFAULT: &str = "https://huggingface.co";
 
-pub fn run_zen(cmd: ZenCommand) -> Result<()> {
+pub fn run_zen(cmd: ZenCommand, cpu: bool) -> Result<()> {
     let catalog = Catalog::embedded()?;
     let store = ModelStore::shared()?;
     let state_path = default_state_path()?;
+    let mut lock = ZenState::lock(&state_path)?;
+    let _held = lock.write()?;
     let mut state = ZenState::load(&state_path)?;
-    let hw = Hardware::from_system(&collect_system_info(), false);
+    let hw = Hardware::from_system(&collect_system_info(), cpu);
 
     match cmd {
         ZenCommand::List => list(catalog, &store, &state, &hw),

@@ -3,8 +3,7 @@ use serde::Serialize;
 use super::{Catalog, ZenError, ZenPin};
 use crate::SystemInfo;
 
-/// What the machine can give a model: the most memory any one place (RAM, unified memory or a
-/// discrete device) has available now, or RAM alone when the model will run on the CPU.
+/// The most memory one place (RAM or a discrete device) has free now; RAM alone under `--cpu`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct Hardware {
     pub memory_budget_bytes: u64,
@@ -16,7 +15,17 @@ impl Hardware {
             .devices
             .iter()
             .filter(|d| !cpu_only && d.kind != "cpu")
-            .filter_map(|d| d.available_memory_bytes)
+            .filter_map(|d| {
+                // Unified memory is the same RAM other processes use, whatever the device reports.
+                let unified = d.unified_memory == Some(true);
+                d.available_memory_bytes.map(|b| {
+                    if unified {
+                        b.min(info.memory.available_bytes)
+                    } else {
+                        b
+                    }
+                })
+            })
             .max()
             .unwrap_or(0);
         Self {
@@ -151,6 +160,16 @@ mod tests {
     #[test]
     fn a_device_with_more_free_memory_raises_the_budget() {
         assert_eq!(pick(2 * GIB, vec![gpu(7 * GIB)]).unwrap(), "large");
+    }
+
+    #[test]
+    fn unified_memory_counts_no_more_than_free_ram() {
+        let metal = DeviceInfo {
+            kind: "metal".into(),
+            unified_memory: Some(true),
+            ..gpu(6 * GIB)
+        };
+        assert_eq!(pick(2 * GIB, vec![metal]).unwrap(), "small");
     }
 
     #[test]

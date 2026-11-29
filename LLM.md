@@ -1561,8 +1561,8 @@ Every response strictly separates `inference`, advisory `recommendation`
 - **The binary is the trust root.** `hanzo-engine/src/zen/catalog.json` is compiled in; it pins each
   model to a 40-hex commit, and every file (weights, `LICENSE`, `NOTICE`) to a size and sha256.
   Licences outside `apache-2.0`/`mit` are refused when the catalog is read, and an Apache-2.0 pin must
-  ship `NOTICE` (section 4(d)). A bundle's own manifest is never trusted: import hashes every file
-  against the compiled pin, so a manifest that "agrees" with tampered bytes is still refused.
+  ship `NOTICE` (section 4(d)). A bundle manifest names only pin, repo and commit, never a digest:
+  import hashes every file against the compiled pin. There is no signature beyond the binary's own.
 - **Shared cache, the hub's own layout.** Files live in the Hugging Face hub cache
   (`hf_hub_cache_dir()`), `models--org--name/{blobs,snapshots/<commit>}`, so `hanzo-engine cache list`
   and other hub clients see them. Only `~/.cache/hanzo/zen/state.json` (active + previous pin) is ours.
@@ -1572,7 +1572,10 @@ Every response strictly separates `inference`, advisory `recommendation`
   `{endpoint}/{repo}/resolve/{commit}/{path}` with reqwest (which reads `NO_PROXY`), writes only to
   `blobs/<pinned sha256>.part`, reads at most the pinned size, resumes with `Range` (a 200 restarts),
   hashes, then renames and links. Replacing an entry deletes the linked blob only when it is the pin's
-  own `blobs/<sha256>`; anything else it links to is just unlinked.
+  own `blobs/<sha256>`; anything else it links to is just unlinked. A 206 is appended only when its
+  `Content-Range` starts at the requested byte, and a resumed file that fails its digest is fetched
+  once more from 0. Nothing in the cache is opened, listed or removed through a symlink: the `.part`
+  and `.import` temps and the load dir are checked with `symlink_metadata` and created `create_new`.
 - **Loading is local and fails closed.** `-m zen:<id>` / `-m zen:auto` is resolved in
   `resolve_model_type` (and `from-config`) to the snapshot directory as a local path, after checking
   memory (RAM only under `--cpu`) and re-hashing every file, then rebuilding `<cache>/hanzo-zen/<pin>/`
@@ -1580,9 +1583,18 @@ Every response strictly separates `inference`, advisory `recommendation`
   weights, and the shared snapshot may hold other clients' files); that directory is the `-m` path. A missing, corrupt or
   too-big pin is an error naming the fix, never a download or a remote model. Resolving also calls
   `force_hf_hub_offline()`, so adapters, UQFF and drafters reached through `hf::get_file` stay local.
-  Non-text model kinds, `quantize`, `train` and `distill` refuse `zen:`; the legacy `hanzo-server`
-  binary does not know the prefix. Not covered: the moment between hashing and the loader opening the
-  files, HTTP `reload_model` (no re-hash), and two concurrent pulls of one pin (both fail the digest).
+  Non-text model kinds, `tune` (nothing to tune in a pre-quantized GGUF), `quantize`, `train` and
+  `distill` refuse `zen:`; the legacy `hanzo-server` binary does not know the prefix.
+- **Locks** (fd-lock, advisory): every `zen` command holds `state.json.lock` for its whole run, so
+  pulls, `use` and `rollback` serialize; `prepare_load` holds `hanzo-zen/<pin>.lock`, so concurrent
+  loads of one pin do not delete each other's link temps. Not covered: the moment between hashing and
+  the loader opening the files, and HTTP `reload_model` (no re-hash).
+- **Memory budget**: RAM free, or the largest device's free memory; a unified-memory device (Metal,
+  integrated CUDA) is capped at RAM free, because Metal's figure only subtracts this process's own
+  allocations. `zen select/pull/use/rollback --cpu` count RAM alone, as `run --cpu` does.
+- **Not done yet**: model signatures, loopback auth on `serve` (it binds 0.0.0.0 and
+  advertises over mDNS by default), a Windows/Linux accelerator inventory beyond `doctor`'s, GPU
+  memory peaks, and the 8 GB Apple Silicon latency, thermal and physical-device receipts.
 - **Pins are tested, not listed.** A variant is pinned only after it answers known-answer prompts
   correctly at temperature 0 (offline, in `unshare -rn`). zen6-nano-2b (both `PTQ1_0` and `PQ2_0`, at
   `e1652791`) failed: it answers "Zen 6 Nano" for the capital of France and 6969 for 17x23, identically

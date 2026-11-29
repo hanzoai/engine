@@ -149,6 +149,21 @@ pub(crate) fn io_err(context: impl Into<String>) -> impl FnOnce(std::io::Error) 
     move |source| ZenError::Io { context, source }
 }
 
+/// An advisory lock file; hold `.write()` on it for as long as the guarded state may change.
+pub fn lock_file(path: &std::path::Path) -> Result<fd_lock::RwLock<std::fs::File>, ZenError> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(io_err(format!("creating {}", parent.display())))?;
+    }
+    std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)
+        .map(fd_lock::RwLock::new)
+        .map_err(io_err(format!("opening {}", path.display())))
+}
+
 pub fn gib(bytes: u64) -> String {
     format!("{:.2} GiB", bytes as f64 / (1u64 << 30) as f64)
 }

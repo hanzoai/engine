@@ -97,6 +97,9 @@ pub fn run_cache_delete(model_id: &str) -> Result<()> {
     }
 
     let size = dir_size(&model_path).unwrap_or(0);
+    let catalog = hanzo_engine::zen::Catalog::embedded()?;
+    hanzo_engine::zen::ModelStore::new(&hub_dir)
+        .remove_load_dirs(catalog.pins.iter().filter(|p| p.repo == model_id))?;
     std::fs::remove_dir_all(&model_path)?;
     println!("✅ Deleted '{}' ({})", model_id, format_size(size));
     Ok(())

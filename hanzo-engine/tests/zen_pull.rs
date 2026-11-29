@@ -33,15 +33,23 @@ fn pin() -> ZenPin {
     Catalog::parse(&json.to_string()).unwrap().pins.remove(0)
 }
 
-/// Serves `/<repo>/resolve/<rev>/<file>`, honouring Range unless told not to, and records each
-/// request as `<path> <range start or ->`.
+/// How the fake hub answers a Range request.
+#[derive(Clone, Copy, PartialEq)]
+enum Range {
+    Honour,
+    Ignore,
+    // 206 Partial Content, but the whole file from byte 0, as `Content-Range` then says.
+    FromZero,
+}
+
+/// Serves `/<repo>/resolve/<rev>/<file>` and records each request as `<path> <range start or ->`.
 struct FakeHub {
     endpoint: String,
     requests: Arc<Mutex<Vec<String>>>,
 }
 
 impl FakeHub {
-    fn start(files: Vec<(&'static str, Vec<u8>)>, honour_range: bool) -> Self {
+    fn start(files: Vec<(&'static str, Vec<u8>)>, mode: Range) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let requests = Arc::new(Mutex::new(Vec::new()));
@@ -74,16 +82,19 @@ impl FakeHub {
                     );
                     continue;
                 };
-                let start = range
-                    .filter(|_| honour_range)
-                    .map(|r| r.parse::<usize>().unwrap())
-                    .unwrap_or(0);
-                let status = if start > 0 {
-                    "206 Partial Content"
-                } else {
-                    "200 OK"
-                };
+                let asked = range.map(|r| r.parse::<usize>().unwrap()).unwrap_or(0);
+                let start = if mode == Range::Honour { asked } else { 0 };
+                let partial = asked > 0 && mode != Range::Ignore;
                 let chunk = &body[start.min(body.len())..];
+                let status = if partial {
+                    format!(
+                        "206 Partial Content\r\ncontent-range: bytes {start}-{}/{}",
+                        body.len() - 1,
+                        body.len()
+                    )
+                } else {
+                    "200 OK".to_string()
+                };
                 let head = format!(
                     "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
                     chunk.len()
@@ -102,7 +113,7 @@ impl FakeHub {
                 ("LICENSE", LICENSE.to_vec()),
                 ("NOTICE", NOTICE.to_vec()),
             ],
-            true,
+            Range::Honour,
         )
     }
 
@@ -153,7 +164,7 @@ fn fetches_the_pin_at_its_commit_and_a_second_pull_downloads_nothing() {
 fn rejects_tampered_bytes_and_keeps_none_of_them() {
     let root = tempfile::tempdir().unwrap();
     let store = ModelStore::new(root.path());
-    let hub = FakeHub::start(vec![("zen-test.gguf", TAMPERED.to_vec())], true);
+    let hub = FakeHub::start(vec![("zen-test.gguf", TAMPERED.to_vec())], Range::Honour);
     let err = store.pull(&pin(), &hub.endpoint, false).unwrap_err();
     assert!(matches!(err, ZenError::Corrupt { .. }), "{err}");
     assert!(fs::symlink_metadata(weights_link(&store)).is_err());
@@ -173,7 +184,7 @@ fn never_writes_more_than_the_pinned_size() {
             ("LICENSE", LICENSE.to_vec()),
             ("NOTICE", NOTICE.to_vec()),
         ],
-        true,
+        Range::Honour,
     );
     let model = store.pull(&pin(), &hub.endpoint, false).unwrap();
     assert_eq!(fs::read(model.weights).unwrap(), WEIGHTS);
@@ -205,7 +216,7 @@ fn starts_over_when_the_hub_ignores_range() {
             ("LICENSE", LICENSE.to_vec()),
             ("NOTICE", NOTICE.to_vec()),
         ],
-        false,
+        Range::Ignore,
     );
     let model = store.pull(&pin(), &hub.endpoint, false).unwrap();
     assert_eq!(fs::read(model.weights).unwrap(), WEIGHTS);
@@ -222,16 +233,58 @@ fn a_part_longer_than_the_file_is_discarded() {
 }
 
 #[test]
-fn a_part_with_wrong_bytes_is_refused_then_dropped_so_the_next_pull_succeeds() {
+fn a_part_with_wrong_bytes_is_fetched_again_from_the_start() {
     let root = tempfile::tempdir().unwrap();
     let store = ModelStore::new(root.path());
     fs::create_dir_all(repo(root.path()).join("blobs")).unwrap();
     fs::write(part(root.path()), b"XXXXXXX").unwrap();
     let hub = FakeHub::honest();
-    let err = store.pull(&pin(), &hub.endpoint, false).unwrap_err();
-    assert!(matches!(err, ZenError::Corrupt { .. }), "{err}");
-    assert!(!part(root.path()).exists());
-    store.pull(&pin(), &hub.endpoint, false).unwrap();
+    let model = store.pull(&pin(), &hub.endpoint, false).unwrap();
+    assert_eq!(fs::read(model.weights).unwrap(), WEIGHTS);
+    let weights = format!("/zenlm/zen-test/resolve/{REVISION}/zen-test.gguf");
+    assert_eq!(
+        hub.requests()
+            .iter()
+            .filter(|r| r.starts_with(&weights))
+            .count(),
+        2,
+        "{:?}",
+        hub.requests()
+    );
+}
+
+#[test]
+fn a_partial_answer_from_the_wrong_offset_is_not_appended() {
+    let root = tempfile::tempdir().unwrap();
+    let store = ModelStore::new(root.path());
+    fs::create_dir_all(repo(root.path()).join("blobs")).unwrap();
+    fs::write(part(root.path()), &WEIGHTS[..7]).unwrap();
+    let hub = FakeHub::start(
+        vec![
+            ("zen-test.gguf", WEIGHTS.to_vec()),
+            ("LICENSE", LICENSE.to_vec()),
+            ("NOTICE", NOTICE.to_vec()),
+        ],
+        Range::FromZero,
+    );
+    let model = store.pull(&pin(), &hub.endpoint, false).unwrap();
+    assert_eq!(fs::read(model.weights).unwrap(), WEIGHTS);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_planted_part_link_is_never_written_through() {
+    let root = tempfile::tempdir().unwrap();
+    let store = ModelStore::new(root.path());
+    let outside = tempfile::tempdir().unwrap();
+    let precious = outside.path().join("precious.txt");
+    fs::write(&precious, b"user data").unwrap();
+    fs::create_dir_all(repo(root.path()).join("blobs")).unwrap();
+    std::os::unix::fs::symlink(&precious, part(root.path())).unwrap();
+    let hub = FakeHub::honest();
+    let model = store.pull(&pin(), &hub.endpoint, false).unwrap();
+    assert_eq!(fs::read(&precious).unwrap(), b"user data");
+    assert_eq!(fs::read(model.weights).unwrap(), WEIGHTS);
 }
 
 #[test]
@@ -282,7 +335,7 @@ fn replacing_a_bad_entry_never_deletes_what_it_links_to_outside_the_pin() {
 fn a_hub_without_the_file_is_an_error_that_leaves_nothing() {
     let root = tempfile::tempdir().unwrap();
     let store = ModelStore::new(root.path());
-    let hub = FakeHub::start(vec![], true);
+    let hub = FakeHub::start(vec![], Range::Honour);
     let err = store.pull(&pin(), &hub.endpoint, false).unwrap_err();
     assert!(matches!(err, ZenError::Download { .. }), "{err}");
     assert!(err.to_string().contains("404"), "{err}");

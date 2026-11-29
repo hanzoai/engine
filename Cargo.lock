@@ -3290,6 +3290,7 @@ dependencies = [
  "dirs 6.0.0",
  "ed25519-dalek",
  "either",
+ "fd-lock",
  "float8",
  "futures",
  "galil-seiferas",

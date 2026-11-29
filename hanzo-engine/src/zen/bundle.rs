@@ -3,13 +3,12 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use super::catalog::is_safe_path;
-use super::{io_err, Catalog, ModelStore, PinnedFile, VerifiedModel, ZenError, ZenPin};
+use super::{io_err, Catalog, ModelStore, VerifiedModel, ZenError, ZenPin};
 
 pub const BUNDLE_FORMAT: &str = "hanzo-zen-bundle/1";
 pub const BUNDLE_MANIFEST: &str = "hanzo-zen-bundle.json";
 
-/// What a bundle says it carries. It is checked against the binary's catalog, never trusted alone.
+/// Which pin a bundle carries; it holds no digests, so every byte is checked against the binary's.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BundleManifest {
@@ -17,7 +16,6 @@ pub struct BundleManifest {
     pub pin: String,
     pub repo: String,
     pub revision: String,
-    pub files: Vec<PinnedFile>,
 }
 
 impl BundleManifest {
@@ -27,7 +25,6 @@ impl BundleManifest {
             pin: pin.id.clone(),
             repo: pin.repo.clone(),
             revision: pin.revision.clone(),
-            files: pin.all_files().cloned().collect(),
         }
     }
 }
@@ -89,9 +86,6 @@ pub fn import_bundle<'c>(
             ),
         ));
     }
-    if manifest.files.iter().any(|f| !is_safe_path(&f.path)) {
-        return Err(bundle_err(dir, "manifest names an unsafe path"));
-    }
     for file in pin.all_files() {
         if !dir.join(&file.path).is_file() {
             return Err(bundle_err(dir, format!("`{}` is missing", file.path)));
@@ -148,17 +142,10 @@ mod tests {
     }
 
     #[test]
-    fn a_tampered_bundle_is_refused_even_when_its_manifest_agrees() {
+    fn a_tampered_bundle_is_refused() {
         let src = tempfile::tempdir().unwrap();
         bundle(src.path());
-        let tampered = b"GGUF tampered weights!";
-        fs::write(src.path().join("zen-test.gguf"), tampered).unwrap();
-        let path = src.path().join(BUNDLE_MANIFEST);
-        let mut manifest: BundleManifest =
-            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
-        manifest.files[0].size = tampered.len() as u64;
-        manifest.files[0].sha256 = crate::zen::store::tests::sha(tampered);
-        fs::write(&path, serde_json::to_string(&manifest).unwrap()).unwrap();
+        fs::write(src.path().join("zen-test.gguf"), b"GGUF tampered weights!").unwrap();
 
         let (_g, store) = store();
         let err = import_bundle(&store, &catalog(), src.path()).unwrap_err();
