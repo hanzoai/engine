@@ -20,7 +20,7 @@ use tracing_subscriber::{prelude::*, EnvFilter};
 use args::{resolve_model_type, resolve_quantize_model_type, CacheCommand, Cli, Command};
 use commands::{
     run_bench, run_board, run_cache_delete, run_cache_list, run_distill_cmd, run_doctor,
-    run_from_config, run_interactive, run_login, run_quantize, run_server, run_train, run_tune,
+    run_from_config, run_interactive, run_login, run_quantize, run_server, run_train, run_tune, run_zen,
     BenchArgs, DistillRunConfig, TrainRunConfig,
 };
 
@@ -196,6 +196,8 @@ async fn main() -> Result<()> {
             CacheCommand::List => run_cache_list()?,
             CacheCommand::Delete { model_id } => run_cache_delete(&model_id)?,
         },
+
+        Command::Zen { cmd } => run_zen(cmd)?,
 
         Command::Bench {
             model_type,

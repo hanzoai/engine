@@ -83,6 +83,7 @@ mod amoe;
 pub mod attention;
 pub use attention::{EarlyBudget, LearnedProjection, LsaConfig, LsaSessionCache, RotaryLayout};
 mod diagnostics;
+pub mod zen;
 pub mod diffusion_models;
 pub mod distributed;
 pub mod files;

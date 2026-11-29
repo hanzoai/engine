@@ -264,6 +264,12 @@ pub enum Command {
         cmd: CacheCommand,
     },
 
+    /// Pinned Zen models: pick one for this machine, pull or import it verified, run it offline
+    Zen {
+        #[command(subcommand)]
+        cmd: ZenCommand,
+    },
+
     /// Run performance benchmarks for plain model generation.
     Bench {
         #[command(subcommand)]
@@ -376,6 +382,55 @@ pub enum ClusterAction {
         /// Extra args forwarded verbatim to `hanzo serve` (pass after `--`).
         #[arg(last = true)]
         engine_args: Vec<String>,
+    },
+}
+
+/// `hanzo-engine zen` subcommands. Every file is checked against the sha256 compiled into this binary.
+#[derive(Subcommand, Clone)]
+pub enum ZenCommand {
+    /// List the pinned models, what each needs, and which are downloaded or active
+    List,
+
+    /// Show which pin this machine's memory selects, without changing anything
+    Select {
+        /// Output JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Download a pin (default: the one `select` picks) into the shared cache, verify it, activate it
+    Pull {
+        /// Pin id from `zen list`
+        id: Option<String>,
+    },
+
+    /// Re-hash a pin's files (default: the active one)
+    Verify {
+        /// Pin id from `zen list`
+        id: Option<String>,
+    },
+
+    /// Make an installed pin active; the current one becomes the rollback target
+    Use {
+        /// Pin id from `zen list`
+        id: String,
+    },
+
+    /// Swap back to the previously active pin
+    Rollback,
+
+    /// Write a verified pin to a new directory for carrying to an offline machine
+    Export {
+        /// Pin id from `zen list`
+        id: String,
+        /// Directory to create
+        dir: PathBuf,
+    },
+
+    /// Install a bundle written by `zen export`, verifying every file against this binary's pins
+    Import {
+        /// Bundle directory
+        dir: PathBuf,
     },
 }
 
@@ -495,10 +550,61 @@ pub fn resolve_model_type(
     model_type: Option<ModelType>,
     default_model: DefaultModelOptions,
 ) -> anyhow::Result<ModelType> {
-    match model_type {
-        Some(mt) => Ok(mt),
-        None => default_model.into_model_type(),
+    let model_type = match model_type {
+        Some(mt) => mt,
+        None => default_model.into_model_type()?,
+    };
+    resolve_zen_model(model_type)
+}
+
+fn zen_name(model_type: &ModelType) -> Option<&str> {
+    let id = match model_type {
+        ModelType::Auto { model, .. }
+        | ModelType::Text { model, .. }
+        | ModelType::Multimodal { model, .. }
+        | ModelType::Diffusion { model, .. }
+        | ModelType::Speech { model, .. }
+        | ModelType::Embedding { model, .. } => &model.model_id,
+        ModelType::Animation { model_id, .. } => model_id,
+    };
+    id.strip_prefix(hanzo_engine::zen::ZEN_MODEL_PREFIX)
+}
+
+/// Replace `-m zen:<id|auto>` with the pin's verified local snapshot and its GGUF file, so loading
+/// reads only local, digest-checked files. Anything else passes through unchanged.
+pub fn resolve_zen_model(mut model_type: ModelType) -> anyhow::Result<ModelType> {
+    let Some(name) = zen_name(&model_type).map(str::to_string) else {
+        return Ok(model_type);
+    };
+    let (model, format) = match &mut model_type {
+        ModelType::Auto { model, format, .. } | ModelType::Text { model, format, .. } => {
+            (model, format)
+        }
+        _ => anyhow::bail!(
+            "`-m zen:{name}` is a pinned Zen text model; load it without a model subcommand, or with `auto` or `text`"
+        ),
+    };
+    if format.quantized_file.is_some()
+        || format.tok_model_id.is_some()
+        || model.tokenizer.is_some()
+        || matches!(format.format, Some(ModelFormat::Plain | ModelFormat::Ggml))
+    {
+        anyhow::bail!(
+            "`-m zen:{name}` pins its own weights and tokenizer; drop -f, --tok-model-id, -t and --format"
+        );
     }
+    let (pin, verified) = hanzo_engine::zen::resolve_local(&name)?;
+    tracing::info!(
+        "zen:{name} -> {} ({}@{}), verified {}",
+        pin.id,
+        pin.repo,
+        pin.revision,
+        verified.dir.display()
+    );
+    model.model_id = verified.dir.display().to_string();
+    format.format = Some(ModelFormat::Gguf);
+    format.quantized_file = Some(pin.weights.path.clone());
+    Ok(model_type)
 }
 
 fn parse_default_arch(s: &str) -> Result<DefaultArch, String> {
