@@ -163,6 +163,7 @@ impl Branch {
     }
 
     /// The block input `[b, s, h]` and the injection logits `[b, s, n]` from the streams.
+    #[cfg(test)]
     pub(crate) fn mix(&self, x: &Tensor) -> Result<(Tensor, Tensor)> {
         let (b, s, n, h) = x.dims4()?;
         let xn = self.mixer.norm(x)?;

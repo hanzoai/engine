@@ -514,6 +514,7 @@ impl CandidateSelector {
     /// distribution the walk drew from, which is the `q` the verifier's rejection
     /// step needs. A draft supported only on the candidate set is the point — the
     /// walk can never emit anything outside it.
+    #[cfg(test)]
     fn walk(
         &self,
         hidden: &Tensor,
@@ -1469,6 +1470,7 @@ impl Qwen3DFlash2 {
     ///
     /// Returns `(tokens [block_size - 1] u32, logits [block_size - 1, vocab] f32)`,
     /// where each logit row is the selector's proposal distribution for that slot.
+    #[cfg(test)]
     pub fn draft_block(
         &self,
         target_hiddens: &crate::speculative::HiddenWindow,

@@ -316,11 +316,9 @@ impl ModelWeights {
         attention_mechanism: AttentionImplementation,
         dtype: DType,
     ) -> Result<Self> {
-        use crate::models::ngram::Fp8Table;
         use crate::models::zen6::PREFIX;
         let text = cfg.text();
         let props = cfg.props()?;
-        let quant = cfg.quant()?;
         let device = vb.device().clone();
         let eps = props.rms_norm_eps;
         let streams = text.hc_count;
@@ -470,8 +468,6 @@ impl ModelConfig::FromGGUF for ModelWeights {
         let eps = props.rms_norm_eps;
 
         let attention = |i: usize| (i + 1) % props.full_attention_interval == 0;
-        let key_dim = props.num_k_heads * props.head_k_dim;
-        let conv_dim = key_dim * 2 + props.num_v_heads * props.head_v_dim;
 
         let tok_embeddings = ct.tensor("token_embd.weight", device)?.dequantize(device)?;
         let output = gguf_qmm(ct.tensor("output.weight", device)?)?;

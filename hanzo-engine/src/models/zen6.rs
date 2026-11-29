@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 pub(crate) const PREFIX: &str = "model.language_model.";
 
 /// Checkpoint prefixes the text model does not read yet, and the milestone that reads them.
+#[cfg(test)]
 pub(crate) const DEFERRED: [(&str, &str); 2] = [
     ("mtp.", "M3: multi-token prediction"),
     ("model.visual.", "never: text only"),
@@ -519,6 +520,7 @@ pub(crate) fn manifest(cfg: &TextConfig) -> Result<Vec<Entry>> {
 }
 
 /// The deferral a checkpoint name falls under, if any: the prefix it starts with.
+#[cfg(test)]
 pub(crate) fn deferred(name: &str) -> Option<&'static str> {
     DEFERRED
         .iter()
@@ -1990,7 +1992,6 @@ pub(crate) mod tests {
     fn golden_moe() -> Result<()> {
         use crate::models::quantized_qwen3_5_moe::FusedMoe;
         use hanzo_ml::Tensor;
-        use hanzo_quant::QuantMethod;
         let g = gpu(1.45);
         let dev = g.dev.clone();
         let cfg = config(&snapshot());

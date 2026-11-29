@@ -791,11 +791,16 @@ mod tests {
 
     #[test]
     fn qwen35_decode_mrope_position_ids_tracks_device_rope_positions() -> Result<()> {
-        let mut devices = vec![Device::Cpu];
         #[cfg(feature = "cuda")]
-        if let Ok(cuda_dev) = Device::new_cuda(0) {
-            devices.push(cuda_dev);
-        }
+        let devices = {
+            let mut devices = vec![Device::Cpu];
+            if let Ok(cuda_dev) = Device::new_cuda(0) {
+                devices.push(cuda_dev);
+            }
+            devices
+        };
+        #[cfg(not(feature = "cuda"))]
+        let devices = vec![Device::Cpu];
 
         for dev in devices {
             let init = Tensor::from_vec(vec![10u32, 25], (2,), &dev)?;

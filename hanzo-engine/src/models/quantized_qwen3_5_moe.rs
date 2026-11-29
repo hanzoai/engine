@@ -69,7 +69,7 @@ use crate::gguf::Content;
 use crate::layers::{CausalMaskConfig, CausalMasker, QRmsNorm, Qwen3VLRotaryEmbedding, Sdpa};
 use crate::layers_masker::PastKvLenCache;
 use crate::models::gdn::{
-    forward_pooled, l2_norm, sigmoid, softplus, GdnLayerCache, PoolSlots, RmsNormGated,
+    forward_pooled, l2_norm, sigmoid, GdnLayerCache, PoolSlots, RmsNormGated,
 };
 use crate::ops::{TopKLastDimOp, TopKOutput};
 use crate::paged_attention::{AttentionImplementation, PagedAttention};
@@ -147,6 +147,7 @@ mod prof {
         hanzo_ml::quantized::cuda::cuda_profile_reset();
     }
 
+    #[cfg(feature = "cuda")]
     pub(super) fn dump(kind: &str, seq_len: usize, steps: usize) {
         let qproj_mlp = QPROJ_MLP_NS.load(Relaxed) as f64 / 1e6;
         let qproj_gdn = QPROJ_GDN_NS.load(Relaxed) as f64 / 1e6;
@@ -159,9 +160,7 @@ mod prof {
         let qproj_all = qproj_mlp + qproj_gdn + qproj_attn;
         let accounted = qproj_all + gdn_recur + full_attn + had + lm_head;
         let other = (total - accounted).max(0.0);
-        #[cfg(feature = "cuda")]
         let c = hanzo_ml::quantized::cuda::cuda_profile_snapshot();
-        #[cfg(feature = "cuda")]
         eprintln!(
             "[27B_PROF {kind} seq={seq_len} steps={steps}] total={total:.2}ms \
              qproj={qproj_all:.2}ms(mlp={qproj_mlp:.2},gdn={qproj_gdn:.2},attn={qproj_attn:.2}) \
@@ -188,6 +187,9 @@ mod prof {
             c.mmq_calls,
         );
     }
+
+    #[cfg(not(feature = "cuda"))]
+    pub(super) fn dump(_kind: &str, _seq_len: usize, _steps: usize) {}
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -851,6 +853,7 @@ impl FusedMoe {
     }
 
     /// The routed experts over `xs` `[t, h]` for `ids`/`weights` `[t, k]`: `[t, h]` in `xs`'s dtype.
+    #[cfg(test)]
     pub(crate) fn experts(&self, xs: &Tensor, ids: &Tensor, weights: &Tensor) -> Result<Tensor> {
         let xs_rot = match self.gate_exps_had.as_ref().or(self.up_exps_had.as_ref()) {
             Some(had) => Some(had.forward(xs)?),
@@ -919,6 +922,7 @@ impl FusedMoe {
     }
 
     /// The sigmoid-gated shared expert over `xs` `[t, h]`.
+    #[cfg(test)]
     pub(crate) fn shared(&self, xs: &Tensor) -> Result<Tensor> {
         let xs_rot = match self.shexp_gate_had.as_ref().or(self.shexp_up_had.as_ref()) {
             Some(had) => Some(had.forward(xs)?),
@@ -4528,11 +4532,16 @@ mod tests {
 
     #[test]
     fn qwen35_rmsnorm_sign_folding_is_bit_exact() -> Result<()> {
-        let mut devices = vec![Device::Cpu];
         #[cfg(feature = "cuda")]
-        if let Ok(cuda_dev) = Device::new_cuda(0) {
-            devices.push(cuda_dev);
-        }
+        let devices = {
+            let mut devices = vec![Device::Cpu];
+            if let Ok(cuda_dev) = Device::new_cuda(0) {
+                devices.push(cuda_dev);
+            }
+            devices
+        };
+        #[cfg(not(feature = "cuda"))]
+        let devices = vec![Device::Cpu];
 
         for dev in devices {
             for &block in &[1024usize, 4096] {

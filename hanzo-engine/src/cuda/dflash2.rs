@@ -8,6 +8,7 @@ use hanzo_ml::DType;
 pub const DFLASH2_MAX_TOPK: usize = 128;
 pub const DFLASH2_MAX_WALK_RANK: usize = 4096;
 
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 pub struct DFlash2BlockConvParams<'a> {
     pub x: &'a Tensor,
     pub dynamic: &'a Tensor,
@@ -18,6 +19,7 @@ pub struct DFlash2BlockConvParams<'a> {
     pub half_idx: usize,
 }
 
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 pub struct DFlash2GreedyWalkParams<'a> {
     pub topk_values: &'a Tensor,
     pub topk_indices: &'a Tensor,

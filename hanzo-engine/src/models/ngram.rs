@@ -339,7 +339,7 @@ impl Ngram {
         let lin = |name: &str, t: &Tensor| {
             hanzo_quant::linear_no_bias(t.dim(1)?, t.dim(0)?, &None, vb.pp(name))
         };
-        let gemma = |name: &str| -> Result<Tensor> { (w(name)?.to_device(&dev)? + 1.0) };
+        let gemma = |name: &str| -> Result<Tensor> { w(name)?.to_device(&dev)? + 1.0 };
         let conv = w("conv1d")?
             .squeeze(1)?
             .to_dtype(DType::BF16)?
@@ -435,6 +435,7 @@ impl Ngram {
     }
 
     /// The hash's table rows of `chunk` after `prior`.
+    #[cfg(test)]
     pub(crate) fn rows(&self, prior: &[u32], chunk: &[u32]) -> Vec<u32> {
         self.hash.rows(prior, chunk)
     }
@@ -547,17 +548,6 @@ fn norm_f32(x: &Tensor, w: &Tensor, eps: f64) -> Result<Tensor> {
     let rstd = (f.sqr()?.mean_keepdim(D::Minus1)? + eps)?.sqrt()?.recip()?;
     f.broadcast_mul(&rstd)?
         .broadcast_mul(&w.to_dtype(DType::F32)?.reshape((n, h))?)
-}
-
-/// RMS norm over each stream of `x` (.., streams, hidden) with that stream's slice of `w`
-/// (streams · hidden), in f32, rounded back to `x`'s dtype.
-fn norm(x: &Tensor, w: &Tensor, eps: f64) -> Result<Tensor> {
-    let (n, h) = (x.dim(D::Minus2)?, x.dim(D::Minus1)?);
-    let f = x.to_dtype(DType::F32)?;
-    let rms = (f.sqr()?.mean_keepdim(D::Minus1)? + eps)?.sqrt()?;
-    f.broadcast_div(&rms)?
-        .broadcast_mul(&w.reshape((n, h))?)?
-        .to_dtype(x.dtype())
 }
 
 /// The block in plain f64 loops, one sequence from an empty history.
