@@ -1587,8 +1587,9 @@ Every response strictly separates `inference`, advisory `recommendation`
   correctly at temperature 0 (offline, in `unshare -rn`). zen6-nano-2b (both `PTQ1_0` and `PQ2_0`, at
   `e1652791`) failed: it answers "Zen 6 Nano" for the capital of France and 6969 for 17x23, identically
   in both quant formats, so the defect is in the weights, not a kernel. 4B and 9B `PQ2_0` pass.
-- **`memory_bytes`** is the highest peak resident set observed (CPU `bench`, 4B at 2,048 prompt tokens
-  and 9B at 512, and `serve` answering short prompts) times 1.25, rounded up to 256 MiB. Re-measure
+- **`memory_bytes`** is the highest peak resident set observed (CPU `bench` at 2,048 prompt tokens, and
+  `serve` answering short prompts) times 1.25, rounded up to 256 MiB: 4B 2,324 MiB -> 3.00 GiB, 9B
+  3,295 MiB -> 4.25 GiB. The 9B's 512-token peak (2,716) would have under-sized it by 0.75 GiB. Re-measure
   when a pin changes. CPU prefill is ~4-5 tokens/s on a 4-core Xeon, so long-prompt runs take minutes.
 - **Testing pull needs no network**: `hanzo-engine/tests/zen_pull.rs` runs a local fake hub (tampered
   bytes, oversized bodies, resume, a hub that ignores Range, bad partials, links pointing outside).

@@ -34,7 +34,7 @@
       "license": "apache-2.0",
       "params": "9B",
       "rank": 4,
-      "memory_bytes": 3758096384,
+      "memory_bytes": 4563402752,
       "weights": {
         "path": "zen6-nano-9b-PQ2_0.gguf",
         "size": 2416852064,

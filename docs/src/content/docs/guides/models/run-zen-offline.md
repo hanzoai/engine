@@ -78,7 +78,7 @@ Model files go in the Hugging Face hub cache (`HF_HUB_CACHE`, else `HF_HOME/hub`
 | Pin | Weights | Download | Needs |
 |---|---|---|---|
 | `zen6-nano-4b-pq2` | `zenlm/zen6-nano-4b` `PQ2_0` | 1.07 GiB | 3.00 GiB |
-| `zen6-nano-9b-pq2` | `zenlm/zen6-nano-9b` `PQ2_0` | 2.25 GiB | 3.50 GiB |
+| `zen6-nano-9b-pq2` | `zenlm/zen6-nano-9b` `PQ2_0` | 2.25 GiB | 4.25 GiB |
 
 Both are Apache-2.0. A variant is pinned only after it gives correct answers to known-answer prompts at temperature 0, offline. "Needs" is the highest peak memory measured on CPU (the benchmark below, and serving short prompts), times 1.25, rounded up to 256 MiB.
 
@@ -88,5 +88,6 @@ Measured on a 4-core Intel Xeon at 2.10 GHz, Linux, no GPU, with no network inte
 |---|---|---|---|---|
 | `zen6-nano-4b-pq2` | 2,048 tokens | 4.7 tokens/s | 3.3 tokens/s | 2,324 MiB |
 | `zen6-nano-9b-pq2` | 512 tokens | 3.9 tokens/s | 2.6 tokens/s | 2,716 MiB |
+| `zen6-nano-9b-pq2` | 2,048 tokens | not reported | not reported | 3,295 MiB |
 
-These are CPU numbers from one machine; serving short prompts peaked at 1,856 MiB (4B) and 2,813 MiB (9B). Prefill on CPU is slow for this hybrid architecture: a 2,048-token prompt takes about 7 minutes on the 4B. Apple Silicon, CUDA and Windows have not been measured for these pins yet.
+These are CPU numbers from one machine; serving short prompts peaked at 1,856 MiB (4B) and 2,813 MiB (9B). The 9B 2,048-token run shared the CPU with other work, so only its memory is reported. Prefill on CPU is slow for this hybrid architecture: a 2,048-token prompt takes about 7 minutes on the 4B. Apple Silicon, CUDA and Windows have not been measured for these pins yet.
