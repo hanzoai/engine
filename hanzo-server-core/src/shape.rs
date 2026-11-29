@@ -1,7 +1,7 @@
 //! What the client reads back: usage details, the `timings` object, the served model id,
 //! `stream_options.include_usage` framing, and one tool call when parallel calls are off.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 use hanzo_engine::{ChatCompletionChunkResponse, ChatCompletionResponse, Usage};
 use serde::Serialize;
@@ -125,14 +125,16 @@ pub fn chunk<T: Serialize>(
 #[derive(Debug, Default)]
 pub struct FirstCall {
     on: bool,
-    seen: HashSet<usize>,
+    /// The first tool-call index emitted for each choice. Subsequent deltas with
+    /// this index are argument fragments for the same call and must be kept.
+    first_call: HashMap<usize, usize>,
 }
 
 impl FirstCall {
     pub fn new(on: bool) -> Self {
         Self {
             on,
-            seen: HashSet::new(),
+            first_call: HashMap::new(),
         }
     }
 
@@ -157,11 +159,11 @@ impl FirstCall {
             let Some(calls) = &mut choice.delta.tool_calls else {
                 continue;
             };
-            if self.seen.insert(choice.index) {
-                calls.truncate(1);
-            } else {
-                calls.clear();
-            }
+            let first_call = *self
+                .first_call
+                .entry(choice.index)
+                .or_insert_with(|| calls[0].index);
+            calls.retain(|call| call.index == first_call);
             if calls.is_empty() {
                 choice.delta.tool_calls = None;
             }
@@ -329,5 +331,36 @@ mod tests {
         let mut both = chat_chunk(Some(vec![call(0, "a"), call(1, "b")]), None, None);
         on.chunk(&mut both);
         assert_eq!(both.choices[0].delta.tool_calls.as_ref().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn first_call_keeps_fragmented_arguments() {
+        let mut framing = FirstCall::new(true);
+        let mut first = chat_chunk(Some(vec![call(0, "weather")]), None, None);
+        framing.chunk(&mut first);
+
+        let mut fragment = chat_chunk(
+            Some(vec![ToolCallResponse {
+                index: 0,
+                id: "call-weather".to_string(),
+                tp: ToolCallType::Function,
+                function: CalledFunction {
+                    name: String::new(),
+                    arguments: "{\"city\":".to_string(),
+                },
+            }]),
+            None,
+            None,
+        );
+        framing.chunk(&mut fragment);
+        assert_eq!(fragment.choices[0].delta.tool_calls.as_ref().unwrap().len(), 1);
+
+        let mut second_call = chat_chunk(
+            Some(vec![call(1, "time")]),
+            Some("tool_calls"),
+            None,
+        );
+        framing.chunk(&mut second_call);
+        assert!(second_call.choices[0].delta.tool_calls.is_none());
     }
 }
