@@ -13,8 +13,8 @@ pub const DISK_HEADROOM_BYTES: u64 = 512 << 20;
 
 const HASH_CHUNK: usize = 1 << 20;
 const DOWNLOAD_RETRIES: usize = 5;
-// hf-hub's in-progress suffix; a partial blob it can resume sits at `blobs/<etag>.incomplete`.
-const HUB_PARTIAL_EXT: &str = "incomplete";
+// hf-hub's sync client resumes from `blobs/<etag>.part` (its async client and Python's differ).
+const HUB_PARTIAL_EXT: &str = "part";
 const IMPORT_PARTIAL_EXT: &str = "import";
 
 /// A pin whose every file was just hashed and matched: `dir` is its snapshot, a plain local path.
@@ -105,7 +105,7 @@ impl ModelStore {
     pub fn missing_bytes(&self, pin: &ZenPin) -> u64 {
         pin.all_files()
             .filter(|f| {
-                fs::metadata(self.snapshot_dir(pin).join(&f.path)).map(|m| m.len()) != Ok(f.size)
+                fs::metadata(self.snapshot_dir(pin).join(&f.path)).map(|m| m.len()).ok() != Some(f.size)
             })
             .map(|f| {
                 let partial = fs::metadata(self.blob(pin, f).with_extension(HUB_PARTIAL_EXT))
@@ -490,158 +490,6 @@ pub(crate) mod tests {
         assert!(matches!(err, ZenError::InsufficientDisk { needed, .. } if needed == 10 + DISK_HEADROOM_BYTES));
         disk_preflight(&pin, dir, 10, Some(DISK_HEADROOM_BYTES + 10)).unwrap();
         disk_preflight(&pin, dir, 10, None).unwrap();
-    }
-
-    /// A minimal hub: serves `resolve/<rev>/<file>` with the headers hf-hub reads, honouring Range,
-    /// and records every Range it was asked for.
-    struct FakeHub {
-        endpoint: String,
-        ranges: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
-    }
-
-    impl FakeHub {
-        fn start(commit: &str, files: Vec<(&'static str, Vec<u8>, String)>) -> Self {
-            use std::io::{BufRead, BufReader};
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let endpoint = format!("http://{}", listener.local_addr().unwrap());
-            let ranges = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-            let seen = ranges.clone();
-            let commit = commit.to_string();
-            std::thread::spawn(move || {
-                for stream in listener.incoming() {
-                    let mut stream = stream.unwrap();
-                    let mut reader = BufReader::new(stream.try_clone().unwrap());
-                    let mut line = String::new();
-                    reader.read_line(&mut line).unwrap();
-                    let path = line.split_whitespace().nth(1).unwrap_or("").to_string();
-                    let mut range = None;
-                    loop {
-                        let mut h = String::new();
-                        if reader.read_line(&mut h).unwrap() == 0 || h == "\r\n" {
-                            break;
-                        }
-                        if let Some(v) = h.to_ascii_lowercase().strip_prefix("range: bytes=") {
-                            range = Some(v.trim().to_string());
-                        }
-                    }
-                    let name = path.rsplit('/').next().unwrap_or("");
-                    let Some((_, body, etag)) = files.iter().find(|(n, _, _)| *n == name) else {
-                        let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
-                        continue;
-                    };
-                    let spec = range.clone().unwrap_or_else(|| "0-".to_string());
-                    seen.lock().unwrap().push(spec.clone());
-                    let (a, b) = spec.split_once('-').unwrap();
-                    let start: usize = a.parse().unwrap();
-                    let end: usize = if b.is_empty() { body.len() - 1 } else { b.parse().unwrap() };
-                    let chunk = &body[start..=end.min(body.len() - 1)];
-                    let head = format!(
-                        "HTTP/1.1 206 Partial Content\r\nx-repo-commit: {commit}\r\netag: \"{etag}\"\r\n\
-                         content-range: bytes {start}-{}/{}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
-                        start + chunk.len() - 1,
-                        body.len(),
-                        chunk.len()
-                    );
-                    let _ = stream.write_all(head.as_bytes());
-                    let _ = stream.write_all(chunk);
-                }
-            });
-            Self { endpoint, ranges }
-        }
-
-        fn honest(pin: &ZenPin) -> Self {
-            Self::start(
-                &pin.revision,
-                vec![
-                    ("zen-test.gguf", WEIGHTS.to_vec(), sha(WEIGHTS)),
-                    ("LICENSE", LICENSE.to_vec(), sha(LICENSE)),
-                    ("NOTICE", NOTICE.to_vec(), sha(NOTICE)),
-                ],
-            )
-        }
-
-        fn body_requests(&self) -> Vec<String> {
-            self.ranges
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|r| r.as_str() != "0-0")
-                .cloned()
-                .collect()
-        }
-    }
-
-    #[test]
-    fn pull_fetches_the_pin_and_a_second_pull_downloads_nothing() {
-        let root = tempfile::tempdir().unwrap();
-        let store = ModelStore::new(root.path());
-        let pin = pin();
-        let hub = FakeHub::honest(&pin);
-        let model = store.pull(&pin, &hub.endpoint, false).unwrap();
-        assert_eq!(fs::read(&model.weights).unwrap(), WEIGHTS);
-        let fetched = hub.body_requests().len();
-        assert_eq!(fetched, 3);
-        store.pull(&pin, &hub.endpoint, false).unwrap();
-        assert_eq!(hub.body_requests().len(), fetched);
-    }
-
-    #[test]
-    fn pull_rejects_tampered_bytes_and_keeps_none_of_them() {
-        let root = tempfile::tempdir().unwrap();
-        let store = ModelStore::new(root.path());
-        let pin = pin();
-        let tampered = b"GGUF zen evil weights".to_vec();
-        assert_eq!(tampered.len(), WEIGHTS.len());
-        let hub = FakeHub::start(
-            &pin.revision,
-            vec![("zen-test.gguf", tampered, sha(WEIGHTS))],
-        );
-        let err = store.pull(&pin, &hub.endpoint, false).unwrap_err();
-        assert!(matches!(err, ZenError::Corrupt { .. }), "{err}");
-        assert!(fs::symlink_metadata(store.snapshot_dir(&pin).join("zen-test.gguf")).is_err());
-        assert!(!store.blob(&pin, &pin.weights).exists());
-    }
-
-    #[test]
-    fn pull_rejects_a_hub_that_serves_another_revision() {
-        let root = tempfile::tempdir().unwrap();
-        let store = ModelStore::new(root.path());
-        let pin = pin();
-        let other = "f".repeat(40);
-        let hub = FakeHub::start(&other, vec![("zen-test.gguf", WEIGHTS.to_vec(), sha(WEIGHTS))]);
-        match store.pull(&pin, &hub.endpoint, false).unwrap_err() {
-            ZenError::WrongRevision { served, .. } => assert_eq!(served, other),
-            e => panic!("{e}"),
-        }
-        let served = store.repo_dir(&pin).join("snapshots").join(&other).join("zen-test.gguf");
-        assert!(fs::symlink_metadata(served).is_err());
-        assert!(!store.repo_dir(&pin).join("refs").join(&pin.revision).exists());
-    }
-
-    #[test]
-    fn pull_resumes_a_partial_download_from_where_it_stopped() {
-        let root = tempfile::tempdir().unwrap();
-        let store = ModelStore::new(root.path());
-        let pin = pin();
-        let partial = store.blob(&pin, &pin.weights).with_extension(HUB_PARTIAL_EXT);
-        fs::create_dir_all(partial.parent().unwrap()).unwrap();
-        fs::write(&partial, &WEIGHTS[..7]).unwrap();
-        let hub = FakeHub::honest(&pin);
-        let model = store.pull(&pin, &hub.endpoint, false).unwrap();
-        assert_eq!(fs::read(model.weights).unwrap(), WEIGHTS);
-        assert!(hub.body_requests().contains(&"7-".to_string()), "{:?}", hub.body_requests());
-    }
-
-    #[test]
-    fn pull_repairs_a_corrupt_copy_already_in_the_cache() {
-        let root = tempfile::tempdir().unwrap();
-        let store = ModelStore::new(root.path());
-        let pin = pin();
-        installed(&store, &pin);
-        fs::write(store.snapshot_dir(&pin).join("zen-test.gguf"), b"bad").unwrap();
-        let hub = FakeHub::honest(&pin);
-        store.pull(&pin, &hub.endpoint, false).unwrap();
-        assert_eq!(hub.body_requests().len(), 1);
     }
 
     #[test]

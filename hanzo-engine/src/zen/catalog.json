@@ -2,58 +2,6 @@
   "version": 1,
   "pins": [
     {
-      "id": "zen6-nano-2b-ptq1",
-      "repo": "zenlm/zen6-nano-2b",
-      "revision": "e16527916d8b4986e74e90fa77a7c98b658c8078",
-      "license": "apache-2.0",
-      "params": "2B",
-      "rank": 1,
-      "memory_bytes": 2147483648,
-      "weights": {
-        "path": "zen6-nano-2b-PTQ1_0.gguf",
-        "size": 429183680,
-        "sha256": "52d5027eb93f8436da4f0e1853c3fd44c05a3b3525c2157c093018a742a969ea"
-      },
-      "files": [
-        {
-          "path": "LICENSE",
-          "size": 10174,
-          "sha256": "69849221bfb90053de2134ef5e6d540287b4b98062326492f1f96f5da685524b"
-        },
-        {
-          "path": "NOTICE",
-          "size": 826,
-          "sha256": "393aa95484efbf3fe9e2e69659f611f7e39d89789a683e20ed4eb170565012ee"
-        }
-      ]
-    },
-    {
-      "id": "zen6-nano-2b-pq2",
-      "repo": "zenlm/zen6-nano-2b",
-      "revision": "e16527916d8b4986e74e90fa77a7c98b658c8078",
-      "license": "apache-2.0",
-      "params": "2B",
-      "rank": 2,
-      "memory_bytes": 2147483648,
-      "weights": {
-        "path": "zen6-nano-2b-PQ2_0.gguf",
-        "size": 517313216,
-        "sha256": "b248a5db9793e886a5e4eb9cc59d0dbd7494dc2835462a98e69ead6c28ffbb4c"
-      },
-      "files": [
-        {
-          "path": "LICENSE",
-          "size": 10174,
-          "sha256": "69849221bfb90053de2134ef5e6d540287b4b98062326492f1f96f5da685524b"
-        },
-        {
-          "path": "NOTICE",
-          "size": 826,
-          "sha256": "393aa95484efbf3fe9e2e69659f611f7e39d89789a683e20ed4eb170565012ee"
-        }
-      ]
-    },
-    {
       "id": "zen6-nano-4b-pq2",
       "repo": "zenlm/zen6-nano-4b",
       "revision": "3ca6341be3a8de6b2d5aed4cb506cb1beb485c67",

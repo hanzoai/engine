@@ -1555,3 +1555,32 @@ identity, generative model revision, preferences, policy prior and hard admissib
 a caller cannot override these through the request (`#[serde(deny_unknown_fields)]`).
 Every response strictly separates `inference`, advisory `recommendation`
 (`advisory_only: true`), and `execution_authorized: false`.
+
+## Pinned Zen models: verified bootstrap and offline inference (`hanzo_engine::zen`)
+
+- **The binary is the trust root.** `hanzo-engine/src/zen/catalog.json` is compiled in; it pins each
+  model to a 40-hex commit, and every file (weights, `LICENSE`, `NOTICE`) to a size and sha256.
+  Licences outside `apache-2.0`/`mit` are refused when the catalog is read, and an Apache-2.0 pin must
+  ship `NOTICE` (section 4(d)). A bundle's own manifest is never trusted: import hashes every file
+  against the compiled pin, so a manifest that "agrees" with tampered bytes is still refused.
+- **Shared cache, the hub's own layout.** Files live in the Hugging Face hub cache
+  (`hf_hub_cache_dir()`), `models--org--name/{blobs,snapshots/<commit>}`, so `hanzo-engine cache list`
+  and other hub clients see them. Only `~/.cache/hanzo/zen/state.json` (active + previous pin) is ours.
+- **Pull reuses hf-hub, then checks what it wrote.** hf-hub resumes from `blobs/<etag>.part` (the sync
+  client's suffix; Python's is `.incomplete`), but it moves a blob into place *before* anything checks
+  it, and it takes the commit from the server's `x-repo-commit`. So `ModelStore::pull` rejects a file
+  that lands outside `snapshots/<pinned commit>` (and deletes the `refs/<pinned>` it wrote), hashes the
+  rest, and removes a mismatching blob and link.
+- **Loading is local and fails closed.** `-m zen:<id>` / `-m zen:auto` is resolved in
+  `resolve_model_type` (and `from-config`) to the snapshot directory as a local path, after checking
+  memory and re-hashing every file. A missing, corrupt or too-big pin is an error naming the fix; it is
+  never a download and never a remote model. Non-text model kinds refuse `zen:`.
+- **Pins are tested, not listed.** A variant is pinned only after it answers known-answer prompts
+  correctly at temperature 0 (offline, in `unshare -rn`). zen6-nano-2b (both `PTQ1_0` and `PQ2_0`, at
+  `e1652791`) failed: it answers "Zen 6 Nano" for the capital of France and 6969 for 17x23, identically
+  in both quant formats, so the defect is in the weights, not a kernel. 4B and 9B `PQ2_0` pass.
+- **`memory_bytes`** is the peak resident set measured on a 4,096-token prompt (CPU, `bench`) times
+  1.25, rounded up to 256 MiB. Re-measure when a pin changes.
+- **Testing pull needs no network**: `hanzo-engine/tests/zen_pull.rs` runs a local fake hub. It clears
+  the proxy variables first because hf-hub's client sends every request through `HTTPS_PROXY` and does
+  not read `NO_PROXY`; it is one test function so that is safe.
