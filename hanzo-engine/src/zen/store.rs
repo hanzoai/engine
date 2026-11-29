@@ -637,6 +637,7 @@ fn disk_preflight(
 
 /// Space available to this user on the filesystem holding `path`.
 #[cfg(unix)]
+#[allow(clippy::useless_conversion)] // statvfs field widths differ by platform (u32 on macOS)
 pub fn disk_free_bytes(path: &Path) -> Option<u64> {
     use std::os::unix::ffi::OsStrExt;
     let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;

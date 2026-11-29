@@ -164,6 +164,7 @@ pub fn lock_file(path: &std::path::Path) -> Result<fd_lock::RwLock<std::fs::File
         .map_err(io_err(format!("opening {}", path.display())))
 }
 
+#[allow(clippy::cast_precision_loss)] // two decimals of GiB, far inside f64's 52 bits
 pub fn gib(bytes: u64) -> String {
     format!("{:.2} GiB", bytes as f64 / (1u64 << 30) as f64)
 }
