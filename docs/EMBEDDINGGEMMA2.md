@@ -9,7 +9,7 @@ parameters with the 262,144-token embedding table) followed by sentence-transfor
 normalization. The vision and audio towers are not loaded: `/v1/embeddings` takes text. An input holds at most
 8,192 tokens, the model card's context window.
 
-For a catalog of embedding models, see [EMBEDDINGS.md](EMBEDDINGS.md).
+For a catalog of embedding models, see [Use embedding models](https://hanzoai.github.io/engine/guides/models/use-embeddings/).
 
 ## Quick start
 

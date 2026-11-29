@@ -51,4 +51,4 @@ async fn main() -> anyhow::Result<()> {
 }
 ```
 
-See the [MCP Client documentation](../docs/MCP/README.md) for more details.
+See the [MCP Client documentation](https://hanzoai.github.io/engine/guides/agents/connect-mcp-server/) for more details.

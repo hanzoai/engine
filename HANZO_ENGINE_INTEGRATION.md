@@ -58,7 +58,7 @@ AFQ is the primary quantization method optimized for Metal, inspired by MLX's qu
 
 ### Metal Kernels
 
-The Metal kernels are located in `/Users/z/work/hanzo/engine/hanzo-quant/src/metal_kernels/`:
+The Metal kernels are located in `hanzo-quant/src/metal_kernels/`:
 
 | File | Purpose |
 |------|---------|
@@ -204,7 +204,7 @@ For large models on limited VRAM:
 
 ## References
 
-- [docs/QUANTS.md](/Users/z/work/hanzo/engine/docs/QUANTS.md) - Full quantization documentation
-- [docs/ISQ.md](/Users/z/work/hanzo/engine/docs/ISQ.md) - In-situ quantization details
-- [docs/UQFF.md](/Users/z/work/hanzo/engine/docs/UQFF.md) - Universal Quantized File Format
+- [Quantization types](https://hanzoai.github.io/engine/reference/quantization-types/) - Full quantization documentation
+- [Pick a quantization](https://hanzoai.github.io/engine/guides/perf/pick-a-quantization/) - In-situ quantization details
+- [UQFF guide](https://hanzoai.github.io/engine/guides/perf/use-uqff/) - Universal Quantized File Format
 - [MLX Framework](https://github.com/ml-explore/mlx) - Apple's ML framework

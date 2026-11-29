@@ -331,7 +331,7 @@ When adding new model architectures:
 When adding new quantization methods:
 1. Implement in `hanzo-quant/src/`
 2. Add to quantization loading logic in pipelines
-3. Update documentation in `docs/QUANTIZATION.md`
+3. Update documentation in `docs/src/content/docs/reference/quantization-types.md`
 
 ### Facial Animation (MuseTalk)
 
@@ -626,7 +626,7 @@ Every runtime knob is scoped by layer so its owner is obvious at a glance:
 - **Gemma 3N** - Support for cases where q != (k=v) devices (#1653)
 - **No Busyloop Refactor** - Improved engine efficiency (#1655)
 
-See `docs/` directory for detailed documentation on specific models and features.
+See `docs/src/content/docs/` for detailed documentation on specific models and features.
 
 ## Embeddings
 

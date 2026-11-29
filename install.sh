@@ -513,7 +513,7 @@ main() {
     echo ""
     if [ -n "$FFMPEG_SKIPPED" ]; then
         printf "${YELLOW}Note:${NC} FFmpeg was not installed. To enable video input support later, see:\n"
-        printf "      https://github.com/hanzoai/engine/blob/master/docs/VIDEO.md\n"
+        printf "      https://hanzoai.github.io/engine/guides/models/video-setup/\n"
         echo ""
     fi
     printf "${YELLOW}Note:${NC} To use 'hanzo' now, run: ${BOLD}. \"\$HOME/.cargo/env\"${NC}\n"

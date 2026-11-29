@@ -21,7 +21,7 @@ A minimal, fast, and modern web chat interface for [Hanzo Engine](https://github
 
 ## Features
 
-- **Multi-model Support:** Choose from multiple loaded models. See [multi-model docs](../docs/multi_model/README.md) for advanced configuration.
+- **Multi-model Support:** Choose from multiple loaded models. See [multi-model docs](https://hanzoai.github.io/engine/guides/serve/multiple-models/) for advanced configuration.
 - **Text-to-speech Model Support:** Generate speech from text prompts and download as WAV files.
 - **Speech Input Model Support:** Upload audio inputs for multimodal models.
 - **File Upload:** Upload and work with files.

@@ -99,5 +99,5 @@ is the step-by-step API (see the crate docs).
 ## Using the adapter
 
 The saved directory is a normal PEFT adapter — pass it to the engine's LoRA
-inference loading (see [Adapter Models](ADAPTER_MODELS.md)) to serve the
+inference loading (see [LoRA adapters](https://hanzoai.github.io/engine/guides/customize/lora-adapters/)) to serve the
 fine-tuned model.

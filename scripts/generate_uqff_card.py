@@ -30,7 +30,7 @@ base_model_relation: quantized
 output += f"# `{model_id}`, UQFF quantization\n\n"
 
 output += """
-Run with [hanzo](https://github.com/hanzoai/engine). Documentation: [UQFF docs](https://github.com/hanzoai/engine/blob/master/docs/UQFF.md).
+Run with [hanzo](https://github.com/hanzoai/engine). Documentation: [UQFF docs](https://hanzoai.github.io/engine/guides/perf/use-uqff/).
 
 1) **Flexible** 🌀: Multiple quantization formats in *one* file format with *one* framework to run them all.
 2) **Reliable** 🔒: Compatibility ensured with *embedded* and *checked* semantic versioning information from day 1.

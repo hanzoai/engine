@@ -54,6 +54,27 @@ Ring backend selection is controlled by `RING_CONFIG`:
 
 Full env var reference: [environment variables](/hanzo/reference/environment-variables/).
 
+## Pipeline parallelism (GGUF / quantized models)
+
+Quantized GGUF models run the ring as a **pipeline** rather than a tensor-parallel collective, allowing a model larger than any single node to fit across a cluster (including mixed vendors such as a ROCm head with a CUDA worker):
+
+- Rank 0 (the head) owns tokenization, embeddings, `lm_head`, sampling, and streaming, running its own layer range and passing activations around the ring.
+- Every other rank is a stateless layer executor loading only its own layer range from disk and forwarding canonical `f32` activations (use `--dtype f32` for heterogeneous clusters).
+- Pipeline parallelism is the default when the `ring` feature is active and a GGUF model is loaded (currently wired for `qwen3` and `qwen3moe`). Set `RING_PP=0` to fall back to tensor-parallel behavior.
+
+| Variable | Effect |
+|---|---|
+| `RING_LAYER_SPLIT="a,b,.."` | Exact per-rank block counts (must sum to the model's layer count, one entry per rank). |
+| `RING_MEM_GIB="g0,g1,.."` | Per-rank GPU budget; layers are distributed proportionally. |
+
+```bash
+# Machine A, rank 0
+RING_CONFIG=ring_0.json hanzo serve -p 1234 --dtype f32 --format gguf -m /models/M -f model.gguf
+
+# Machine B, rank 1 (auto-enters the worker loop)
+RING_CONFIG=ring_1.json hanzo serve --dtype f32 --format gguf -m /models/M -f model.gguf
+```
+
 ## Notes
 
 The ring backend is Linux-only. For single-machine multi-GPU, prefer NCCL-based [tensor parallelism](/hanzo/guides/perf/multi-gpu-tensor-parallel/).
