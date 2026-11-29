@@ -5,7 +5,7 @@ sidebar:
   order: 1
 ---
 
-`hanzo-engine zen` installs a Zen model that this binary has pinned: an exact commit of a Zen release, and the size and sha256 of every file it uses (the weights, `LICENSE` and `NOTICE`). It chooses the largest pin that fits the machine's memory, downloads it into the shared Hugging Face cache, checks every byte, and from then on runs it without a network.
+`hanzo-engine zen` installs a Zen model that this binary has pinned: an exact commit of a Zen release, and the size and sha256 of every file it uses (the weights, `LICENSE` and `NOTICE`). It chooses the largest pin that fits the machine's free memory, downloads it into the shared Hugging Face cache, checks every byte, and from then on runs it without a network.
 
 ## Quick start
 
@@ -17,7 +17,7 @@ hanzo-engine zen pull
 hanzo-engine run -m zen:auto
 ```
 
-`zen pull` with no argument picks the pin for this machine (see `zen select`), downloads it, verifies it, and makes it active. `-m zen:auto` loads the active pin; `-m zen:<pin>` loads a specific one. Both work with `run`, `serve`, `bench` and `tune`.
+`zen pull` with no argument picks the pin for this machine (see `zen select`), downloads it, verifies it, and makes it active. `-m zen:auto` loads the active pin; `-m zen:<pin>` loads a specific one. Both work with `run`, `serve`, `bench`, `tune` and `from-config`; `quantize`, `train` and `distill` refuse them. With `--cpu`, the memory check counts RAM only.
 
 ## Commands
 
@@ -36,8 +36,14 @@ hanzo-engine run -m zen:auto
 
 - **On pull and import**, every file is hashed against the digest compiled into the binary. A bundle's own manifest is never trusted: a bundle whose manifest agrees with tampered weights is still refused. A server that answers with a different commit than the pin is refused, and what it sent is removed.
 - **On every load** through `-m zen:...`, the engine checks that the machine has the memory the pin needs and re-hashes every file before loading. A missing file, a changed byte or too little memory stops the load with a message naming the fix.
-- **Nothing falls back.** `-m zen:...` loads only the local, verified files. A missing model is an error; it is never downloaded on demand and never replaced with a hosted model.
-- **Before a download**, the free space on the cache volume must hold what is still missing plus 512 MiB.
+- **Only pinned files.** A file in the pin's snapshot directory that the pin does not name also fails verification, because the loader would read it. Remove it and load again.
+- **Nothing falls back.** `-m zen:...` loads only the local, verified files. A missing model is an error; it is never downloaded on demand and never replaced with a hosted model. Once a `zen:` model is resolved, every Hugging Face access in that process is local-only, so adapters and other add-ons load only if they are already in the cache.
+- **Before a download or import**, the free space on the cache volume must hold what is still missing plus 512 MiB.
+- **Downloads write only to `blobs/<pinned sha256>.part`** and never read past the pinned size, whatever the server says. An interrupted pull resumes from that file when run again.
+
+Two limits remain. Files are hashed just before the loader opens them, not while it reads them, so a process that can write to your cache in that moment could swap a file. And reloading a model through the HTTP API does not hash again; restart the server to re-verify.
+
+`serve` also announces itself on the local network over mDNS; add `--no-advertise` when no traffic at all may leave the machine.
 
 ## Offline machines
 
@@ -72,14 +78,15 @@ Model files go in the Hugging Face hub cache (`HF_HUB_CACHE`, else `HF_HOME/hub`
 | Pin | Weights | Download | Needs |
 |---|---|---|---|
 | `zen6-nano-4b-pq2` | `zenlm/zen6-nano-4b` `PQ2_0` | 1.07 GiB | 3.00 GiB |
-| `zen6-nano-9b-pq2` | `zenlm/zen6-nano-9b` `PQ2_0` | 2.25 GiB | 8.00 GiB |
+| `zen6-nano-9b-pq2` | `zenlm/zen6-nano-9b` `PQ2_0` | 2.25 GiB | 3.50 GiB |
 
-Both are Apache-2.0. A variant is pinned only after it gives correct answers to known-answer prompts at temperature 0, offline. "Needs" is the peak memory measured on CPU, times 1.25, rounded up to 256 MiB.
+Both are Apache-2.0. A variant is pinned only after it gives correct answers to known-answer prompts at temperature 0, offline. "Needs" is the highest peak memory measured on CPU (the benchmark below, and serving short prompts), times 1.25, rounded up to 256 MiB.
 
-Measured on a 4-core x86-64 Linux CPU, no GPU, with no network interface (`unshare -rn`):
+Measured on a 4-core Intel Xeon at 2.10 GHz, Linux, no GPU, with no network interface (`unshare -rn`):
 
 | Pin | Prompt | Prefill | Decode | Peak memory |
 |---|---|---|---|---|
 | `zen6-nano-4b-pq2` | 2,048 tokens | 4.7 tokens/s | 3.3 tokens/s | 2,324 MiB |
+| `zen6-nano-9b-pq2` | 512 tokens | 3.9 tokens/s | 2.6 tokens/s | 2,716 MiB |
 
-These are CPU numbers from one machine. Apple Silicon, CUDA and Windows have not been measured for these pins yet.
+These are CPU numbers from one machine; serving short prompts peaked at 1,856 MiB (4B) and 2,813 MiB (9B). Prefill on CPU is slow for this hybrid architecture: a 2,048-token prompt takes about 7 minutes on the 4B. Apple Silicon, CUDA and Windows have not been measured for these pins yet.

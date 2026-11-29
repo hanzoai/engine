@@ -83,7 +83,6 @@ mod amoe;
 pub mod attention;
 pub use attention::{EarlyBudget, LearnedProjection, LsaConfig, LsaSessionCache, RotaryLayout};
 mod diagnostics;
-pub mod zen;
 pub mod diffusion_models;
 pub mod distributed;
 pub mod files;
@@ -94,6 +93,7 @@ mod layers_utils;
 pub mod matformer;
 mod mla;
 mod models;
+pub mod zen;
 /// Load a llama-family base model into a `hanzo_train::BaseModel` from an engine-loaded
 /// `Llama`, for engine-backed LoRA training.
 pub use models::llama_train::load_llama_base_for_training;
@@ -305,7 +305,8 @@ pub use files::{
 };
 pub use paged_attention::{MemoryGpuConfig, PagedAttentionConfig, PagedCacheType};
 pub use pipeline::hf::{
-    hf_home_dir, hf_hub_cache_dir, hf_token_path, is_hf_hub_offline, probe_hf_repo_files,
+    force_hf_hub_offline, hf_home_dir, hf_hub_cache_dir, hf_token_path, is_hf_hub_offline,
+    probe_hf_repo_files,
     HF_HUB_OFFLINE_ENV,
 };
 pub use pipeline::{

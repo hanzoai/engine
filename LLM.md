@@ -1566,21 +1566,27 @@ Every response strictly separates `inference`, advisory `recommendation`
 - **Shared cache, the hub's own layout.** Files live in the Hugging Face hub cache
   (`hf_hub_cache_dir()`), `models--org--name/{blobs,snapshots/<commit>}`, so `hanzo-engine cache list`
   and other hub clients see them. Only `~/.cache/hanzo/zen/state.json` (active + previous pin) is ours.
-- **Pull reuses hf-hub, then checks what it wrote.** hf-hub resumes from `blobs/<etag>.part` (the sync
-  client's suffix; Python's is `.incomplete`), but it moves a blob into place *before* anything checks
-  it, and it takes the commit from the server's `x-repo-commit`. So `ModelStore::pull` rejects a file
-  that lands outside `snapshots/<pinned commit>` (and deletes the `refs/<pinned>` it wrote), hashes the
-  rest, and removes a mismatching blob and link.
+- **Pull is our own small downloader, not hf-hub's.** hf-hub builds blob and pointer paths from the
+  server's `etag` and `x-repo-commit` headers, unchecked, and copies the body to EOF; a hostile mirror
+  (`HF_ENDPOINT`) could write or delete outside the cache. `ModelStore::pull` GETs
+  `{endpoint}/{repo}/resolve/{commit}/{path}` with reqwest (which reads `NO_PROXY`), writes only to
+  `blobs/<pinned sha256>.part`, reads at most the pinned size, resumes with `Range` (a 200 restarts),
+  hashes, then renames and links. Replacing an entry deletes the linked blob only when it is the pin's
+  own `blobs/<sha256>`; anything else it links to is just unlinked.
 - **Loading is local and fails closed.** `-m zen:<id>` / `-m zen:auto` is resolved in
   `resolve_model_type` (and `from-config`) to the snapshot directory as a local path, after checking
-  memory and re-hashing every file. A missing, corrupt or too-big pin is an error naming the fix; it is
-  never a download and never a remote model. Non-text model kinds refuse `zen:`.
+  memory (RAM only under `--cpu`) and re-hashing every file; a file in the snapshot the pin does not
+  name fails too, since the GGUF loader reads optional configs it finds there. A missing, corrupt or
+  too-big pin is an error naming the fix, never a download or a remote model. Resolving also calls
+  `force_hf_hub_offline()`, so adapters, UQFF and drafters reached through `hf::get_file` stay local.
+  Non-text model kinds, `quantize`, `train` and `distill` refuse `zen:`. Not covered: the moment
+  between hashing and the loader opening the files, and HTTP `reload_model`, which does not re-hash.
 - **Pins are tested, not listed.** A variant is pinned only after it answers known-answer prompts
   correctly at temperature 0 (offline, in `unshare -rn`). zen6-nano-2b (both `PTQ1_0` and `PQ2_0`, at
   `e1652791`) failed: it answers "Zen 6 Nano" for the capital of France and 6969 for 17x23, identically
   in both quant formats, so the defect is in the weights, not a kernel. 4B and 9B `PQ2_0` pass.
-- **`memory_bytes`** is the peak resident set measured on a 4,096-token prompt (CPU, `bench`) times
-  1.25, rounded up to 256 MiB. Re-measure when a pin changes.
-- **Testing pull needs no network**: `hanzo-engine/tests/zen_pull.rs` runs a local fake hub. It clears
-  the proxy variables first because hf-hub's client sends every request through `HTTPS_PROXY` and does
-  not read `NO_PROXY`; it is one test function so that is safe.
+- **`memory_bytes`** is the highest peak resident set observed (CPU `bench`, 4B at 2,048 prompt tokens
+  and 9B at 512, and `serve` answering short prompts) times 1.25, rounded up to 256 MiB. Re-measure
+  when a pin changes. CPU prefill is ~4-5 tokens/s on a 4-core Xeon, so long-prompt runs take minutes.
+- **Testing pull needs no network**: `hanzo-engine/tests/zen_pull.rs` runs a local fake hub (tampered
+  bytes, oversized bodies, resume, a hub that ignores Range, bad partials, links pointing outside).

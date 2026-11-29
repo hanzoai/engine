@@ -2,6 +2,7 @@ use std::{
     env, fs,
     io::Read,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 use anyhow::{anyhow, Result};
@@ -17,11 +18,19 @@ use super::FileListCache;
 /// to the Hugging Face Hub. Only cached files are used.
 pub const HF_HUB_OFFLINE_ENV: &str = "HF_HUB_OFFLINE";
 
+static FORCED_OFFLINE: AtomicBool = AtomicBool::new(false);
+
+/// Make every hub access in this process local-only from now on, whatever `HF_HUB_OFFLINE` says.
+pub fn force_hf_hub_offline() {
+    FORCED_OFFLINE.store(true, Ordering::SeqCst);
+}
+
 /// Returns true when the user has requested fully-offline operation via
 /// `HF_HUB_OFFLINE`. Accepted truthy values: `1`, `true`, `yes`, `on`
 /// (case-insensitive). Anything else, or unset, is treated as online.
 pub fn is_hf_hub_offline() -> bool {
-    matches!(
+    FORCED_OFFLINE.load(Ordering::SeqCst)
+        || matches!(
         env::var(HF_HUB_OFFLINE_ENV)
             .ok()
             .map(|v| v.trim().to_ascii_lowercase()),

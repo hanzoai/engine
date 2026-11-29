@@ -4,18 +4,18 @@ use super::{Catalog, ZenError, ZenPin};
 use crate::SystemInfo;
 
 /// What the machine can give a model: the most memory any one place (RAM, unified memory or a
-/// discrete device) has available now.
+/// discrete device) has available now, or RAM alone when the model will run on the CPU.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct Hardware {
     pub memory_budget_bytes: u64,
 }
 
 impl Hardware {
-    pub fn from_system(info: &SystemInfo) -> Self {
+    pub fn from_system(info: &SystemInfo, cpu_only: bool) -> Self {
         let device_max = info
             .devices
             .iter()
-            .filter(|d| d.kind != "cpu")
+            .filter(|d| !cpu_only && d.kind != "cpu")
             .filter_map(|d| d.available_memory_bytes)
             .max()
             .unwrap_or(0);
@@ -43,7 +43,11 @@ pub fn select<'a>(catalog: &'a Catalog, hw: &Hardware) -> Result<&'a ZenPin, Zen
         .pins
         .iter()
         .filter(|p| hw.fits(p).is_ok())
-        .max_by(|a, b| a.rank.cmp(&b.rank).then(b.memory_bytes.cmp(&a.memory_bytes)))
+        .max_by(|a, b| {
+            a.rank
+                .cmp(&b.rank)
+                .then(b.memory_bytes.cmp(&a.memory_bytes))
+        })
     {
         return Ok(best);
     }
@@ -133,7 +137,7 @@ mod tests {
 
     fn pick(available: u64, devices: Vec<DeviceInfo>) -> Result<String, ZenError> {
         let catalog = catalog();
-        let hw = Hardware::from_system(&system(available, devices));
+        let hw = Hardware::from_system(&system(available, devices), false);
         select(&catalog, &hw).map(|p| p.id.clone())
     }
 
@@ -147,6 +151,12 @@ mod tests {
     #[test]
     fn a_device_with_more_free_memory_raises_the_budget() {
         assert_eq!(pick(2 * GIB, vec![gpu(7 * GIB)]).unwrap(), "large");
+    }
+
+    #[test]
+    fn cpu_only_ignores_device_memory() {
+        let hw = Hardware::from_system(&system(2 * GIB, vec![gpu(7 * GIB)]), true);
+        assert_eq!(select(&catalog(), &hw).unwrap().id, "small");
     }
 
     #[test]

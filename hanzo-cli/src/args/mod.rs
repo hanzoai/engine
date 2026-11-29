@@ -570,16 +570,35 @@ fn zen_name(model_type: &ModelType) -> Option<&str> {
     id.strip_prefix(hanzo_engine::zen::ZEN_MODEL_PREFIX)
 }
 
+/// Commands that read a model for something other than inference take no pinned Zen model.
+pub fn refuse_zen(model_id: &str, command: &str) -> anyhow::Result<()> {
+    if model_id.starts_with(hanzo_engine::zen::ZEN_MODEL_PREFIX) {
+        anyhow::bail!(
+            "`{command}` does not take `-m {model_id}`; pinned Zen models are for run, serve, bench, tune and from-config"
+        );
+    }
+    Ok(())
+}
+
 /// Replace `-m zen:<id|auto>` with the pin's verified local snapshot and its GGUF file, so loading
 /// reads only local, digest-checked files. Anything else passes through unchanged.
 pub fn resolve_zen_model(mut model_type: ModelType) -> anyhow::Result<ModelType> {
     let Some(name) = zen_name(&model_type).map(str::to_string) else {
         return Ok(model_type);
     };
-    let (model, format) = match &mut model_type {
-        ModelType::Auto { model, format, .. } | ModelType::Text { model, format, .. } => {
-            (model, format)
+    let (model, format, device) = match &mut model_type {
+        ModelType::Auto {
+            model,
+            format,
+            device,
+            ..
         }
+        | ModelType::Text {
+            model,
+            format,
+            device,
+            ..
+        } => (model, format, device),
         _ => anyhow::bail!(
             "`-m zen:{name}` is a pinned Zen text model; load it without a model subcommand, or with `auto` or `text`"
         ),
@@ -593,7 +612,7 @@ pub fn resolve_zen_model(mut model_type: ModelType) -> anyhow::Result<ModelType>
             "`-m zen:{name}` pins its own weights and tokenizer; drop -f, --tok-model-id, -t and --format"
         );
     }
-    let (pin, verified) = hanzo_engine::zen::resolve_local(&name)?;
+    let (pin, verified) = hanzo_engine::zen::resolve_local(&name, device.cpu)?;
     tracing::info!(
         "zen:{name} -> {} ({}@{}), verified {}",
         pin.id,
@@ -1344,4 +1363,55 @@ fn build_draft_model_selected(
         max_seq_len,
         max_batch_size,
     })
+}
+
+#[cfg(test)]
+mod zen_tests {
+    use super::*;
+
+    fn resolve(argv: &[&str]) -> anyhow::Result<ModelType> {
+        match Cli::try_parse_from(argv).unwrap().command {
+            Command::Run {
+                model_type,
+                default_model,
+                ..
+            } => resolve_model_type(model_type, default_model),
+            _ => unreachable!("tests parse `run`"),
+        }
+    }
+
+    fn refused(argv: &[&str], needle: &str) {
+        let err = resolve(argv).err().expect("must be refused").to_string();
+        assert!(err.contains(needle), "{err}");
+    }
+
+    #[test]
+    fn zen_refuses_options_that_would_pick_other_weights() {
+        refused(&["hanzo", "run", "-m", "zen:auto", "-f", "x.gguf"], "pins its own");
+        refused(&["hanzo", "run", "-m", "zen:auto", "--tok-model-id", "a/b"], "pins its own");
+        refused(&["hanzo", "run", "-m", "zen:auto", "--format", "plain"], "pins its own");
+    }
+
+    #[test]
+    fn zen_is_refused_for_model_kinds_it_cannot_serve() {
+        refused(&["hanzo", "run", "diffusion", "-m", "zen:auto"], "pinned Zen text model");
+        refused(&["hanzo", "run", "speech", "-m", "zen:auto"], "pinned Zen text model");
+    }
+
+    #[test]
+    fn other_model_ids_pass_through_untouched() {
+        match resolve(&["hanzo", "run", "-m", "Qwen/Qwen3-4B"]).unwrap() {
+            ModelType::Auto { model, format, .. } => {
+                assert_eq!(model.model_id, "Qwen/Qwen3-4B");
+                assert!(format.quantized_file.is_none());
+            }
+            _ => panic!("expected auto"),
+        }
+    }
+
+    #[test]
+    fn commands_that_do_not_resolve_zen_refuse_it() {
+        assert!(refuse_zen("zen:auto", "quantize").is_err());
+        assert!(refuse_zen("Qwen/Qwen3-4B", "quantize").is_ok());
+    }
 }

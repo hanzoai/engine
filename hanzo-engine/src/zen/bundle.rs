@@ -43,7 +43,10 @@ fn bundle_err(dir: &Path, message: impl Into<String>) -> ZenError {
 pub fn export_bundle(store: &ModelStore, pin: &ZenPin, dir: &Path) -> Result<(), ZenError> {
     let model = store.verify(pin)?;
     if dir.exists() {
-        return Err(bundle_err(dir, "already exists; export writes a new directory"));
+        return Err(bundle_err(
+            dir,
+            "already exists; export writes a new directory",
+        ));
     }
     fs::create_dir_all(dir).map_err(io_err(format!("creating {}", dir.display())))?;
     for file in pin.all_files() {
@@ -90,11 +93,13 @@ pub fn import_bundle<'c>(
         return Err(bundle_err(dir, "manifest names an unsafe path"));
     }
     for file in pin.all_files() {
-        let src = dir.join(&file.path);
-        if !src.is_file() {
+        if !dir.join(&file.path).is_file() {
             return Err(bundle_err(dir, format!("`{}` is missing", file.path)));
         }
-        store.install(pin, file, &src)?;
+    }
+    store.check_disk(pin, store.missing_bytes(pin))?;
+    for file in pin.all_files() {
+        store.install(pin, file, &dir.join(&file.path))?;
     }
     let model = store.verify(pin)?;
     Ok((pin, model))

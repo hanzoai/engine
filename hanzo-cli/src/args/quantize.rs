@@ -340,10 +340,16 @@ pub fn resolve_quantize_model_type(
     model_type: Option<QuantizeModelType>,
     default_options: QuantizeDefaultOptions,
 ) -> anyhow::Result<QuantizeModelType> {
-    match model_type {
-        Some(mt) => Ok(mt),
-        None => default_options.into_quantize_model_type(),
-    }
+    let model_type = match model_type {
+        Some(mt) => mt,
+        None => default_options.into_quantize_model_type()?,
+    };
+    let (QuantizeModelType::Auto { model, .. }
+    | QuantizeModelType::Text { model, .. }
+    | QuantizeModelType::Multimodal { model, .. }
+    | QuantizeModelType::Embedding { model, .. }) = &model_type;
+    super::refuse_zen(&model.model_id, "quantize")?;
+    Ok(model_type)
 }
 
 fn parse_arch(s: &str) -> Result<NormalLoaderType, String> {

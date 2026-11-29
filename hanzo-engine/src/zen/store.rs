@@ -1,9 +1,13 @@
+use std::collections::HashSet;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use hf_hub::api::sync::ApiBuilder;
-use hf_hub::{Cache, Repo, RepoType};
+use indicatif::{ProgressBar, ProgressStyle};
+use reqwest::blocking::Client;
+use reqwest::header::RANGE;
+use reqwest::StatusCode;
 use sha2::{Digest, Sha256};
 
 use super::{io_err, PinnedFile, ZenError, ZenPin};
@@ -12,10 +16,13 @@ use super::{io_err, PinnedFile, ZenError, ZenPin};
 pub const DISK_HEADROOM_BYTES: u64 = 512 << 20;
 
 const HASH_CHUNK: usize = 1 << 20;
-const DOWNLOAD_RETRIES: usize = 5;
-// hf-hub's sync client resumes from `blobs/<etag>.part` (its async client and Python's differ).
-const HUB_PARTIAL_EXT: &str = "part";
-const IMPORT_PARTIAL_EXT: &str = "import";
+const DOWNLOAD_ATTEMPTS: usize = 5;
+const RETRY_WAIT: Duration = Duration::from_secs(2);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+const USER_AGENT: &str = concat!("hanzo-engine/", env!("CARGO_PKG_VERSION"));
+const PART_EXT: &str = "part";
+const IMPORT_EXT: &str = "import";
+const PROGRESS_TEMPLATE: &str = "{msg} [{bar:30}] {bytes}/{total_bytes} {bytes_per_sec}";
 
 /// A pin whose every file was just hashed and matched: `dir` is its snapshot, a plain local path.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,8 +31,9 @@ pub struct VerifiedModel {
     pub weights: PathBuf,
 }
 
-/// The shared Hugging Face hub cache, read and written in the hub's own layout so the files are
-/// the ones every other hub client sees: `models--org--name/{blobs,snapshots/<rev>}`.
+/// The shared Hugging Face hub cache, in the hub's layout (`models--org--name/{blobs,snapshots/<rev>}`)
+/// so other hub clients see the files. Every byte written here goes to `blobs/<pinned sha256>` and
+/// nothing the server sends decides a path.
 #[derive(Debug, Clone)]
 pub struct ModelStore {
     root: PathBuf,
@@ -51,20 +59,38 @@ impl ModelStore {
             .join(format!("models--{}", pin.repo.replace('/', "--")))
     }
 
+    fn blobs_dir(&self, pin: &ZenPin) -> PathBuf {
+        self.repo_dir(pin).join("blobs")
+    }
+
     pub fn snapshot_dir(&self, pin: &ZenPin) -> PathBuf {
         self.repo_dir(pin).join("snapshots").join(&pin.revision)
     }
 
     fn blob(&self, pin: &ZenPin, file: &PinnedFile) -> PathBuf {
-        self.repo_dir(pin).join("blobs").join(&file.sha256)
+        self.blobs_dir(pin).join(&file.sha256)
     }
 
-    /// Hash every file of the pin; any missing or different file fails the whole pin.
+    fn pointer(&self, pin: &ZenPin, file: &PinnedFile) -> PathBuf {
+        self.snapshot_dir(pin).join(&file.path)
+    }
+
+    /// Hash every file of the pin and refuse any other file in the snapshot, since the loader reads
+    /// optional configs it finds there.
     pub fn verify(&self, pin: &ZenPin) -> Result<VerifiedModel, ZenError> {
         for file in pin.all_files() {
             self.verify_file(pin, file)?;
         }
         let dir = self.snapshot_dir(pin);
+        let pinned: HashSet<&str> = pin.all_files().map(|f| f.path.as_str()).collect();
+        for rel in list_files(&dir)? {
+            if !pinned.contains(rel.as_str()) {
+                return Err(ZenError::Unexpected {
+                    id: pin.id.clone(),
+                    path: dir.join(rel),
+                });
+            }
+        }
         Ok(VerifiedModel {
             weights: dir.join(&pin.weights.path),
             dir,
@@ -72,7 +98,7 @@ impl ModelStore {
     }
 
     fn verify_file(&self, pin: &ZenPin, file: &PinnedFile) -> Result<(), ZenError> {
-        let path = self.snapshot_dir(pin).join(&file.path);
+        let path = self.pointer(pin, file);
         let size = match fs::metadata(&path) {
             Ok(m) => m.len(),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -83,167 +109,310 @@ impl ModelStore {
             }
             Err(e) => return Err(io_err(format!("reading {}", path.display()))(e)),
         };
-        let actual = if size == file.size {
-            hash_file(&path)?
-        } else {
-            "not hashed: size differs".to_string()
-        };
-        if size != file.size || actual != file.sha256 {
-            return Err(ZenError::Corrupt {
-                id: pin.id.clone(),
-                path,
-                expected: file.sha256.clone(),
-                actual,
-                expected_size: file.size,
-                actual_size: size,
-            });
-        }
-        Ok(())
+        check_digest(pin, file, &path, size)
     }
 
     /// Bytes a pull still has to fetch: files absent or the wrong size, less any resumable part.
     pub fn missing_bytes(&self, pin: &ZenPin) -> u64 {
         pin.all_files()
             .filter(|f| {
-                fs::metadata(self.snapshot_dir(pin).join(&f.path)).map(|m| m.len()).ok() != Some(f.size)
+                fs::metadata(self.pointer(pin, f)).map(|m| m.len()).ok() != Some(f.size)
             })
-            .map(|f| {
-                let partial = fs::metadata(self.blob(pin, f).with_extension(HUB_PARTIAL_EXT))
-                    .map(|m| m.len())
-                    .unwrap_or(0);
-                f.size.saturating_sub(partial.min(f.size))
-            })
+            .map(|f| f.size - self.resumable(pin, f))
             .sum()
     }
 
-    fn check_disk(&self, pin: &ZenPin, needed: u64) -> Result<(), ZenError> {
+    fn resumable(&self, pin: &ZenPin, file: &PinnedFile) -> u64 {
+        fs::metadata(self.blob(pin, file).with_extension(PART_EXT))
+            .map(|m| m.len())
+            .ok()
+            .filter(|&len| len <= file.size)
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn check_disk(&self, pin: &ZenPin, needed: u64) -> Result<(), ZenError> {
         if needed == 0 {
             return Ok(());
         }
-        fs::create_dir_all(&self.root).map_err(io_err(format!("creating {}", self.root.display())))?;
+        fs::create_dir_all(&self.root)
+            .map_err(io_err(format!("creating {}", self.root.display())))?;
         disk_preflight(pin, &self.root, needed, disk_free_bytes(&self.root))
     }
 
-    /// Fetch the pin's files from `endpoint` at the pinned commit, resuming partial downloads, and
-    /// keep a file only if its digest matches. Files already verified are not fetched again.
+    /// Fetch the pin's files from `endpoint` at the pinned commit, resuming partial downloads and
+    /// reading no more than each pinned size; a file is kept only if its digest matches. Files that
+    /// already verify are not fetched again.
     pub fn pull(
         &self,
         pin: &ZenPin,
         endpoint: &str,
         progress: bool,
     ) -> Result<VerifiedModel, ZenError> {
-        self.check_disk(pin, self.missing_bytes(pin))?;
-        let api = ApiBuilder::from_cache(Cache::new(self.root.clone()))
-            .with_endpoint(endpoint.to_string())
-            .with_progress(progress)
-            .with_retries(DOWNLOAD_RETRIES)
-            .build()
-            .map_err(|e| ZenError::Download {
-                id: pin.id.clone(),
-                file: pin.weights.path.clone(),
-                message: e.to_string(),
-            })?;
-        let repo = api.repo(Repo::with_revision(
-            pin.repo.clone(),
-            RepoType::Model,
-            pin.revision.clone(),
-        ));
+        let mut todo = Vec::new();
         for file in pin.all_files() {
             match self.verify_file(pin, file) {
-                Ok(()) => continue,
-                Err(ZenError::Missing { .. }) => {}
-                Err(ZenError::Corrupt { .. }) => self.remove_entry(&self.snapshot_dir(pin).join(&file.path))?,
+                Ok(()) => {}
+                Err(ZenError::Missing { .. } | ZenError::Corrupt { .. }) => {
+                    self.remove_entry(pin, file)?;
+                    todo.push(file);
+                }
                 Err(e) => return Err(e),
             }
-            let served = repo.download(&file.path).map_err(|e| ZenError::Download {
-                id: pin.id.clone(),
-                file: file.path.clone(),
-                message: e.to_string(),
-            })?;
-            let expected = self.snapshot_dir(pin).join(&file.path);
-            if served != expected {
-                let revision = served
-                    .strip_prefix(self.repo_dir(pin).join("snapshots"))
-                    .ok()
-                    .and_then(|rest| rest.components().next())
-                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                    .unwrap_or_else(|| served.display().to_string());
-                self.remove_entry(&served)?;
-                // hf-hub also recorded `refs/<pinned>` -> the served commit; leave no such ref.
-                let reference = self.repo_dir(pin).join("refs").join(&pin.revision);
-                match fs::remove_file(&reference) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(io_err(format!("removing {}", reference.display()))(e)),
+        }
+        let needed = todo.iter().map(|f| f.size - self.resumable(pin, f)).sum();
+        self.check_disk(pin, needed)?;
+        if !todo.is_empty() {
+            let client = Client::builder()
+                .user_agent(USER_AGENT)
+                .connect_timeout(CONNECT_TIMEOUT)
+                .build()
+                .map_err(|e| ZenError::Client(e.to_string()))?;
+            let blobs = self.blobs_dir(pin);
+            fs::create_dir_all(&blobs).map_err(io_err(format!("creating {}", blobs.display())))?;
+            for file in todo {
+                let url = format!(
+                    "{}/{}/resolve/{}/{}",
+                    endpoint.trim_end_matches('/'),
+                    pin.repo,
+                    pin.revision,
+                    file.path
+                );
+                let part = self.blob(pin, file).with_extension(PART_EXT);
+                download(&client, &url, &part, pin, file, progress)?;
+                if let Err(e) = check_digest(pin, file, &part, file.size) {
+                    remove_if_present(&part)?;
+                    return Err(e);
                 }
-                return Err(ZenError::WrongRevision {
-                    id: pin.id.clone(),
-                    file: file.path.clone(),
-                    pinned: pin.revision.clone(),
-                    served: revision,
-                });
-            }
-            if let Err(e) = self.verify_file(pin, file) {
-                self.remove_entry(&expected)?;
-                return Err(e);
+                self.place(pin, file, &part)?;
             }
         }
         self.verify(pin)
     }
 
     /// Copy one pinned file from `src` into the cache, hashing as it goes; nothing lands in the
-    /// snapshot unless the bytes match the pin.
+    /// snapshot unless the bytes match the pin. A file that already verifies is left alone.
     pub fn install(&self, pin: &ZenPin, file: &PinnedFile, src: &Path) -> Result<(), ZenError> {
-        let blob = self.blob(pin, file);
-        let blobs = blob.parent().expect("blob has a parent");
-        fs::create_dir_all(blobs).map_err(io_err(format!("creating {}", blobs.display())))?;
-        let part = blob.with_extension(IMPORT_PARTIAL_EXT);
-        let copied = copy_hashing(src, &part);
-        let (actual, size) = match copied {
-            Ok(v) => v,
-            Err(e) => {
-                let _ = fs::remove_file(&part);
-                return Err(e);
-            }
-        };
-        if size != file.size || actual != file.sha256 {
-            let _ = fs::remove_file(&part);
-            return Err(ZenError::Corrupt {
-                id: pin.id.clone(),
-                path: src.to_path_buf(),
-                expected: file.sha256.clone(),
-                actual,
-                expected_size: file.size,
-                actual_size: size,
-            });
+        if self.verify_file(pin, file).is_ok() {
+            return Ok(());
         }
-        // The old entry may link to this same blob path, so it goes before the new blob arrives.
-        let pointer = self.snapshot_dir(pin).join(&file.path);
-        self.remove_entry(&pointer)?;
-        fs::rename(&part, &blob).map_err(io_err(format!("placing {}", blob.display())))?;
+        let size = fs::metadata(src)
+            .map_err(io_err(format!("reading {}", src.display())))?
+            .len();
+        check_size(pin, file, src, size)?;
+        let blobs = self.blobs_dir(pin);
+        fs::create_dir_all(&blobs).map_err(io_err(format!("creating {}", blobs.display())))?;
+        let tmp = self.blob(pin, file).with_extension(IMPORT_EXT);
+        let copied = copy_hashing(src, &tmp);
+        let checked = copied.and_then(|(actual, size)| {
+            if size == file.size && actual == file.sha256 {
+                Ok(())
+            } else {
+                Err(corrupt(pin, file, src, actual, size))
+            }
+        });
+        if let Err(e) = checked {
+            remove_if_present(&tmp)?;
+            return Err(e);
+        }
+        self.remove_entry(pin, file)?;
+        self.place(pin, file, &tmp)
+    }
+
+    /// Move a checked temp file to its blob and link the snapshot entry to it.
+    fn place(&self, pin: &ZenPin, file: &PinnedFile, tmp: &Path) -> Result<(), ZenError> {
+        let blob = self.blob(pin, file);
+        fs::rename(tmp, &blob).map_err(io_err(format!("placing {}", blob.display())))?;
+        let pointer = self.pointer(pin, file);
         let dir = pointer.parent().expect("pointer has a parent");
         fs::create_dir_all(dir).map_err(io_err(format!("creating {}", dir.display())))?;
         link(&blob, &pointer, file)
     }
 
-    /// Remove a snapshot entry and, when it is a link, the blob it points at.
-    fn remove_entry(&self, pointer: &Path) -> Result<(), ZenError> {
-        let meta = match fs::symlink_metadata(pointer) {
+    /// Remove a pin's snapshot entry. A linked blob goes too only when it is this pin's own
+    /// `blobs/<sha256>`; links to anything else, inside the cache or not, are only unlinked.
+    fn remove_entry(&self, pin: &ZenPin, file: &PinnedFile) -> Result<(), ZenError> {
+        let pointer = self.pointer(pin, file);
+        let meta = match fs::symlink_metadata(&pointer) {
             Ok(m) => m,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(io_err(format!("reading {}", pointer.display()))(e)),
         };
         if meta.file_type().is_symlink() {
-            if let Ok(target) = fs::read_link(pointer) {
-                let target = pointer.parent().expect("pointer has a parent").join(target);
-                match fs::remove_file(&target) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(io_err(format!("removing {}", target.display()))(e)),
-                }
+            let own = self.blob(pin, file);
+            let target = fs::read_link(&pointer)
+                .ok()
+                .map(|t| pointer.parent().expect("pointer has a parent").join(t));
+            let is_own = matches!(
+                (target.as_deref().map(fs::canonicalize), fs::canonicalize(&own)),
+                (Some(Ok(t)), Ok(o)) if t == o
+            );
+            if is_own {
+                remove_if_present(&own)?;
             }
         }
-        fs::remove_file(pointer).map_err(io_err(format!("removing {}", pointer.display())))
+        fs::remove_file(&pointer).map_err(io_err(format!("removing {}", pointer.display())))
+    }
+}
+
+/// GET `url` into `part`, resuming from its length, never writing past `file.size`.
+fn download(
+    client: &Client,
+    url: &str,
+    part: &Path,
+    pin: &ZenPin,
+    file: &PinnedFile,
+    progress: bool,
+) -> Result<(), ZenError> {
+    let bar = progress.then(|| {
+        let bar = ProgressBar::new(file.size);
+        bar.set_style(
+            ProgressStyle::with_template(PROGRESS_TEMPLATE)
+                .expect("template parses")
+                .progress_chars("=> "),
+        );
+        bar.set_message(file.path.clone());
+        bar
+    });
+    let fail = |message: String| ZenError::Download {
+        id: pin.id.clone(),
+        file: file.path.clone(),
+        message,
+    };
+    let mut last_error = String::new();
+    for attempt in 0..DOWNLOAD_ATTEMPTS {
+        if attempt > 0 {
+            std::thread::sleep(RETRY_WAIT);
+        }
+        let mut start = fs::metadata(part).map(|m| m.len()).unwrap_or(0);
+        if start > file.size {
+            remove_if_present(part)?;
+            start = 0;
+        }
+        if start == file.size {
+            break;
+        }
+        let mut request = client.get(url);
+        if start > 0 {
+            request = request.header(RANGE, format!("bytes={start}-"));
+        }
+        let mut response = match request.send() {
+            Ok(r) => r,
+            Err(e) => {
+                last_error = e.to_string();
+                continue;
+            }
+        };
+        let append = match response.status() {
+            StatusCode::PARTIAL_CONTENT if start > 0 => true,
+            StatusCode::OK | StatusCode::PARTIAL_CONTENT => false,
+            status if status.is_server_error() => {
+                last_error = format!("HTTP {status}");
+                continue;
+            }
+            status => return Err(fail(format!("HTTP {status} from {url}"))),
+        };
+        if !append {
+            start = 0;
+        }
+        let mut out = fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .append(append)
+            .truncate(!append)
+            .open(part)
+            .map_err(io_err(format!("opening {}", part.display())))?;
+        if let Some(bar) = &bar {
+            bar.set_position(start);
+        }
+        let mut body = (&mut response).take(file.size - start);
+        let mut buf = vec![0u8; HASH_CHUNK];
+        loop {
+            let n = match body.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) => {
+                    last_error = e.to_string();
+                    break;
+                }
+            };
+            out.write_all(&buf[..n])
+                .map_err(io_err(format!("writing {}", part.display())))?;
+            if let Some(bar) = &bar {
+                bar.inc(n as u64);
+            }
+        }
+        out.sync_all()
+            .map_err(io_err(format!("flushing {}", part.display())))?;
+    }
+    if let Some(bar) = bar {
+        bar.finish();
+    }
+    let have = fs::metadata(part).map(|m| m.len()).unwrap_or(0);
+    if have == file.size {
+        Ok(())
+    } else {
+        Err(fail(format!(
+            "stopped at {have} of {} bytes after {DOWNLOAD_ATTEMPTS} attempts: {last_error}; run the pull again to resume",
+            file.size
+        )))
+    }
+}
+
+fn corrupt(pin: &ZenPin, file: &PinnedFile, path: &Path, actual: String, size: u64) -> ZenError {
+    ZenError::Corrupt {
+        id: pin.id.clone(),
+        path: path.to_path_buf(),
+        expected: file.sha256.clone(),
+        actual,
+        expected_size: file.size,
+        actual_size: size,
+    }
+}
+
+fn check_size(pin: &ZenPin, file: &PinnedFile, path: &Path, size: u64) -> Result<(), ZenError> {
+    if size == file.size {
+        Ok(())
+    } else {
+        Err(corrupt(pin, file, path, "not hashed: size differs".into(), size))
+    }
+}
+
+fn check_digest(pin: &ZenPin, file: &PinnedFile, path: &Path, size: u64) -> Result<(), ZenError> {
+    check_size(pin, file, path, size)?;
+    let actual = hash_file(path)?;
+    if actual == file.sha256 {
+        Ok(())
+    } else {
+        Err(corrupt(pin, file, path, actual, size))
+    }
+}
+
+fn remove_if_present(path: &Path) -> Result<(), ZenError> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(io_err(format!("removing {}", path.display()))(e)),
+    }
+}
+
+/// Every file under `dir`, as `/`-separated paths relative to it; an absent dir has none.
+fn list_files(dir: &Path) -> Result<Vec<String>, ZenError> {
+    fn walk(root: &Path, dir: &Path, out: &mut Vec<String>) -> std::io::Result<()> {
+        for entry in fs::read_dir(dir)? {
+            let path = entry?.path();
+            if fs::metadata(&path).map(|m| m.is_dir()).unwrap_or(false) {
+                walk(root, &path, out)?;
+            } else if let Ok(rel) = path.strip_prefix(root) {
+                out.push(rel.to_string_lossy().replace('\\', "/"));
+            }
+        }
+        Ok(())
+    }
+    let mut out = Vec::new();
+    match walk(dir, dir, &mut out) {
+        Ok(()) => Ok(out),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(out),
+        Err(e) => Err(io_err(format!("listing {}", dir.display()))(e)),
     }
 }
 
@@ -321,9 +490,23 @@ fn disk_preflight(
     }
 }
 
-/// Free space on the volume holding `path`, from the mount point that is its longest prefix.
+/// Space available to this user on the filesystem holding `path`.
+#[cfg(unix)]
 pub fn disk_free_bytes(path: &Path) -> Option<u64> {
-    let path = fs::canonicalize(path).ok()?;
+    use std::os::unix::ffi::OsStrExt;
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: c_path is a valid NUL-terminated string and stat a writable statvfs.
+    if unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) } != 0 {
+        return None;
+    }
+    Some(u64::from(stat.f_bavail) * u64::from(stat.f_frsize))
+}
+
+/// Space available on the volume holding `path`, from the mount point that is its longest prefix.
+#[cfg(not(unix))]
+pub fn disk_free_bytes(path: &Path) -> Option<u64> {
+    let path = std::path::absolute(path).ok()?;
     let disks = sysinfo::Disks::new_with_refreshed_list();
     disks
         .iter()
@@ -368,7 +551,7 @@ pub(crate) mod tests {
         fs::write(dir.join("NOTICE"), NOTICE).unwrap();
     }
 
-    fn installed(store: &ModelStore, pin: &ZenPin) {
+    pub(crate) fn installed(store: &ModelStore, pin: &ZenPin) {
         let src = tempfile::tempdir().unwrap();
         source_dir(src.path());
         for f in pin.all_files() {
@@ -391,11 +574,7 @@ pub(crate) mod tests {
                 .join("zen-test.gguf")
         );
         assert_eq!(fs::read(&model.weights).unwrap(), WEIGHTS);
-        assert!(root
-            .path()
-            .join("models--zenlm--zen-test/blobs")
-            .join(sha(WEIGHTS))
-            .is_file());
+        assert!(store.blob(&pin, &pin.weights).is_file());
         assert_eq!(store.missing_bytes(&pin), 0);
     }
 
@@ -405,12 +584,14 @@ pub(crate) mod tests {
         let store = ModelStore::new(root.path());
         let pin = pin();
         installed(&store, &pin);
-        let weights = store.snapshot_dir(&pin).join("zen-test.gguf");
+        let weights = store.pointer(&pin, &pin.weights);
         let mut bytes = fs::read(&weights).unwrap();
         bytes[0] ^= 1;
         fs::write(&weights, bytes).unwrap();
         match store.verify(&pin).unwrap_err() {
-            ZenError::Corrupt { expected, actual, .. } => {
+            ZenError::Corrupt {
+                expected, actual, ..
+            } => {
                 assert_eq!(expected, sha(WEIGHTS));
                 assert_ne!(actual, expected);
             }
@@ -419,14 +600,43 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_file_the_pin_does_not_name_fails_verification() {
+        let root = tempfile::tempdir().unwrap();
+        let store = ModelStore::new(root.path());
+        let pin = pin();
+        installed(&store, &pin);
+        fs::write(store.snapshot_dir(&pin).join("generation_config.json"), b"{}").unwrap();
+        let err = store.verify(&pin).unwrap_err();
+        assert!(matches!(err, ZenError::Unexpected { .. }), "{err}");
+    }
+
+    #[test]
     fn reinstalling_over_a_corrupt_copy_repairs_it() {
         let root = tempfile::tempdir().unwrap();
         let store = ModelStore::new(root.path());
         let pin = pin();
         installed(&store, &pin);
-        fs::write(store.snapshot_dir(&pin).join("zen-test.gguf"), b"bad").unwrap();
+        fs::write(store.pointer(&pin, &pin.weights), b"bad").unwrap();
         installed(&store, &pin);
         store.verify(&pin).unwrap();
+    }
+
+    #[test]
+    fn reinstalling_a_verified_pin_leaves_its_blobs_alone() {
+        let root = tempfile::tempdir().unwrap();
+        let store = ModelStore::new(root.path());
+        let pin = pin();
+        installed(&store, &pin);
+        let before = fs::metadata(store.blob(&pin, &pin.weights))
+            .unwrap()
+            .modified()
+            .unwrap();
+        installed(&store, &pin);
+        let after = fs::metadata(store.blob(&pin, &pin.weights))
+            .unwrap()
+            .modified()
+            .unwrap();
+        assert_eq!(before, after);
     }
 
     #[test]
@@ -435,8 +645,7 @@ pub(crate) mod tests {
         let store = ModelStore::new(root.path());
         let pin = pin();
         installed(&store, &pin);
-        let notice = store.snapshot_dir(&pin).join("NOTICE");
-        fs::write(&notice, &NOTICE[..3]).unwrap();
+        fs::write(store.snapshot_dir(&pin).join("NOTICE"), &NOTICE[..3]).unwrap();
         assert!(matches!(
             store.verify(&pin).unwrap_err(),
             ZenError::Corrupt { actual_size: 3, .. }
@@ -460,26 +669,31 @@ pub(crate) mod tests {
         let store = ModelStore::new(root.path());
         let pin = pin();
         let src = tempfile::tempdir().unwrap();
-        let bad = src.path().join("zen-test.gguf");
-        fs::write(&bad, b"GGUF something else entirely").unwrap();
-        assert!(matches!(
-            store.install(&pin, &pin.weights, &bad).unwrap_err(),
-            ZenError::Corrupt { .. }
-        ));
-        assert!(!store.snapshot_dir(&pin).join("zen-test.gguf").exists());
-        let blobs = root.path().join("models--zenlm--zen-test/blobs");
-        assert_eq!(fs::read_dir(blobs).unwrap().count(), 0);
+        let same_size = src.path().join("same-size.gguf");
+        fs::write(&same_size, b"GGUF zen evil weights").unwrap();
+        let longer = src.path().join("longer.gguf");
+        fs::write(&longer, b"GGUF something else entirely").unwrap();
+        for bad in [same_size, longer] {
+            assert!(matches!(
+                store.install(&pin, &pin.weights, &bad).unwrap_err(),
+                ZenError::Corrupt { .. }
+            ));
+        }
+        assert!(fs::symlink_metadata(store.pointer(&pin, &pin.weights)).is_err());
+        assert_eq!(fs::read_dir(store.blobs_dir(&pin)).unwrap().count(), 0);
     }
 
     #[test]
-    fn missing_bytes_credits_a_resumable_partial() {
+    fn missing_bytes_credits_a_resumable_part_and_ignores_an_oversized_one() {
         let root = tempfile::tempdir().unwrap();
         let store = ModelStore::new(root.path());
         let pin = pin();
-        let partial = store.blob(&pin, &pin.weights).with_extension(HUB_PARTIAL_EXT);
-        fs::create_dir_all(partial.parent().unwrap()).unwrap();
-        fs::write(&partial, &WEIGHTS[..5]).unwrap();
+        let part = store.blob(&pin, &pin.weights).with_extension(PART_EXT);
+        fs::create_dir_all(part.parent().unwrap()).unwrap();
+        fs::write(&part, &WEIGHTS[..5]).unwrap();
         assert_eq!(store.missing_bytes(&pin), pin.total_bytes() - 5);
+        fs::write(&part, [0u8; 64]).unwrap();
+        assert_eq!(store.missing_bytes(&pin), pin.total_bytes());
     }
 
     #[test]
@@ -487,7 +701,9 @@ pub(crate) mod tests {
         let pin = pin();
         let dir = Path::new("/cache");
         let err = disk_preflight(&pin, dir, 10, Some(DISK_HEADROOM_BYTES)).unwrap_err();
-        assert!(matches!(err, ZenError::InsufficientDisk { needed, .. } if needed == 10 + DISK_HEADROOM_BYTES));
+        assert!(
+            matches!(err, ZenError::InsufficientDisk { needed, .. } if needed == 10 + DISK_HEADROOM_BYTES)
+        );
         disk_preflight(&pin, dir, 10, Some(DISK_HEADROOM_BYTES + 10)).unwrap();
         disk_preflight(&pin, dir, 10, None).unwrap();
     }

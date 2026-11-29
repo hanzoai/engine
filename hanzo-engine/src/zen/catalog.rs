@@ -109,7 +109,10 @@ impl Catalog {
                 (Some(org), Some(name), None) if is_safe_repo_part(org) && is_safe_repo_part(name)
             );
             if !repo_ok {
-                return bad(format!("pin `{}` repo `{}` is not org/name", pin.id, pin.repo));
+                return bad(format!(
+                    "pin `{}` repo `{}` is not org/name",
+                    pin.id, pin.repo
+                ));
             }
             if !is_lower_hex(&pin.revision, 40) {
                 return bad(format!(
@@ -132,7 +135,10 @@ impl Catalog {
             let mut paths = HashSet::new();
             for file in pin.all_files() {
                 if !is_safe_path(&file.path) {
-                    return bad(format!("pin `{}` file path `{}` is unsafe", pin.id, file.path));
+                    return bad(format!(
+                        "pin `{}` file path `{}` is unsafe",
+                        pin.id, file.path
+                    ));
                 }
                 if !paths.insert(file.path.as_str()) {
                     return bad(format!("pin `{}` lists `{}` twice", pin.id, file.path));
@@ -150,7 +156,10 @@ impl Catalog {
             if pin.license == "apache-2.0" {
                 for required in APACHE_COMPANIONS {
                     if !paths.contains(required) {
-                        return bad(format!("Apache-2.0 pin `{}` must ship `{required}`", pin.id));
+                        return bad(format!(
+                            "Apache-2.0 pin `{}` must ship `{required}`",
+                            pin.id
+                        ));
                     }
                 }
             }
@@ -160,7 +169,9 @@ impl Catalog {
 }
 
 fn is_lower_hex(s: &str, len: usize) -> bool {
-    s.len() == len && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    s.len() == len
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 fn is_safe_name(s: &str) -> bool {
@@ -219,7 +230,11 @@ mod tests {
     fn embedded_catalog_is_valid() {
         let catalog = Catalog::embedded().expect("embedded catalog must validate");
         for pin in &catalog.pins {
-            assert!(pin.repo.starts_with("zenlm/"), "{} is not a Zen release", pin.id);
+            assert!(
+                pin.repo.starts_with("zenlm/"),
+                "{} is not a Zen release",
+                pin.id
+            );
         }
     }
 

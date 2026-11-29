@@ -20,7 +20,7 @@ pub fn run_zen(cmd: ZenCommand) -> Result<()> {
     let store = ModelStore::shared()?;
     let state_path = default_state_path()?;
     let mut state = ZenState::load(&state_path)?;
-    let hw = Hardware::from_system(&collect_system_info());
+    let hw = Hardware::from_system(&collect_system_info(), false);
 
     match cmd {
         ZenCommand::List => list(catalog, &store, &state, &hw),
@@ -54,8 +54,8 @@ pub fn run_zen(cmd: ZenCommand) -> Result<()> {
                 Some(id) => catalog.get(&id)?,
                 None => select(catalog, &hw)?,
             };
-            let endpoint = std::env::var(HF_ENDPOINT_ENV)
-                .unwrap_or_else(|_| HF_ENDPOINT_DEFAULT.to_string());
+            let endpoint =
+                std::env::var(HF_ENDPOINT_ENV).unwrap_or_else(|_| HF_ENDPOINT_DEFAULT.to_string());
             println!(
                 "Pulling {} ({}@{}, {}) into {}",
                 pin.id,
@@ -65,7 +65,11 @@ pub fn run_zen(cmd: ZenCommand) -> Result<()> {
                 store.root().display()
             );
             let model = store.pull(pin, &endpoint, true)?;
-            println!("Verified {} files of {} by sha256", pin.all_files().count(), pin.id);
+            println!(
+                "Verified {} files of {} by sha256",
+                pin.all_files().count(),
+                pin.id
+            );
             activate_if_fits(pin, &hw, &mut state, &state_path, &model.dir)
         }
         ZenCommand::Verify { id } => {
