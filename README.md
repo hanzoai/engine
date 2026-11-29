@@ -120,6 +120,41 @@ curl 127.0.0.1:1234/v1/chat/completions -H 'Content-Type: application/json' \
   -d '{"model":"chat","messages":[{"role":"user","content":"hello"}]}'
 ```
 
+### Verify Zen Nano locally
+
+Run the smoke test against the CLI server for OpenAI chat, Anthropic Messages
+streaming, model discovery and the web UI. Start a second instance with the Zen
+embedding model for the embeddings check. These commands force CPU inference
+and keep both servers on loopback.
+
+```bash
+cargo build --locked -p hanzo-cli
+target/debug/hanzo-engine serve --host 127.0.0.1 -p 1234 --no-advertise \
+  --served-model-name zen-nano -m zenlm/zen-nano-0.6b --cpu
+```
+
+In a second terminal:
+
+```bash
+target/debug/hanzo-engine serve --host 127.0.0.1 -p 1235 --no-advertise --no-ui \
+  --served-model-name zenlm/zen-embedding-0.6B embedding -m zenlm/zen-embedding-0.6B --cpu
+```
+
+Once both servers are listening, run:
+
+```bash
+python3 scripts/smoke_zen_nano.py
+```
+
+The script checks the UI entry page, its JavaScript bundle and the capabilities
+route. For the browser step, open <http://127.0.0.1:1234/ui/>, select
+`zen-nano` and send a short message. Confirm that the assistant reply renders.
+
+The first run downloads the model weights. If the weights are already on disk,
+pass each model directory to `-m` and keep the `--served-model-name` values
+shown above. The script also accepts custom loopback ports and model IDs with
+`--help` listing the options.
+
 ### Memory
 
 Weights take about their file size in memory. Weight files of Zen models in GB (10^9 bytes), as the Hugging Face API lists them (`/api/models/<repo>?blobs=true`). The 16-bit column is the safetensors release; Q8_0 and Q4_K_M are GGUF files, from the `-GGUF` repos for the embedding models.
