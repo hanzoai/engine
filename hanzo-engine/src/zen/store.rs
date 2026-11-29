@@ -122,6 +122,8 @@ impl ModelStore {
                 tmp.display()
             )))?;
             fs::rename(&tmp, &target).map_err(io_err(format!("placing {}", target.display())))?;
+            // rename is a no-op when both names already link the same file, leaving tmp behind.
+            remove_if_present(&tmp)?;
         }
         Ok(VerifiedModel {
             weights: dir.join(&pin.weights.path),
@@ -660,6 +662,19 @@ pub(crate) mod tests {
         files.sort();
         assert_eq!(files, ["LICENSE", "NOTICE", "zen-test.gguf"]);
         assert_eq!(fs::read(model.weights).unwrap(), WEIGHTS);
+    }
+
+    #[test]
+    fn loading_again_leaves_only_the_pinned_files() {
+        let root = tempfile::tempdir().unwrap();
+        let store = ModelStore::new(root.path());
+        let pin = pin();
+        installed(&store, &pin);
+        store.prepare_load(&pin).unwrap();
+        let model = store.prepare_load(&pin).unwrap();
+        let mut files = list_files(&model.dir).unwrap();
+        files.sort();
+        assert_eq!(files, ["LICENSE", "NOTICE", "zen-test.gguf"]);
     }
 
     #[test]
