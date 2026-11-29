@@ -105,7 +105,10 @@ mod tests {
         let path = dir.path().join("state.json");
         fs::write(&path, "{\"active\": ").unwrap();
         let err = ZenState::load(&path).unwrap_err().to_string();
-        assert!(err.contains("state.json") && err.contains("delete it"), "{err}");
+        assert!(
+            err.contains("state.json") && err.contains("delete it"),
+            "{err}"
+        );
     }
 
     #[test]

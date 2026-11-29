@@ -97,7 +97,7 @@ pub fn import_bundle<'c>(
             return Err(bundle_err(dir, format!("`{}` is missing", file.path)));
         }
     }
-    store.check_disk(pin, store.missing_bytes(pin))?;
+    store.check_disk(pin, store.absent_bytes(pin))?;
     for file in pin.all_files() {
         store.install(pin, file, &dir.join(&file.path))?;
     }

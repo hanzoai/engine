@@ -30,7 +30,13 @@ pub fn resolve_local(
     crate::force_hf_hub_offline();
     let state = ZenState::load(&default_state_path()?)?;
     let hw = Hardware::from_system(&crate::collect_system_info(), cpu_only);
-    resolve_in(Catalog::embedded()?, &ModelStore::shared()?, &state, &hw, name)
+    resolve_in(
+        Catalog::embedded()?,
+        &ModelStore::shared()?,
+        &state,
+        &hw,
+        name,
+    )
 }
 
 fn resolve_in<'c>(
@@ -46,7 +52,7 @@ fn resolve_in<'c>(
         catalog.get(name)?
     };
     hw.fits(pin)?;
-    let model = store.verify(pin)?;
+    let model = store.prepare_load(pin)?;
     Ok((pin, model))
 }
 
@@ -104,9 +110,6 @@ pub enum ZenError {
         expected_size: u64,
         actual_size: u64,
     },
-
-    #[error("`{id}` failed verification: {} is not one of its pinned files; remove it", path.display())]
-    Unexpected { id: String, path: PathBuf },
 
     #[error("could not download `{file}` of `{id}`: {message}")]
     Download {
@@ -200,7 +203,11 @@ mod tests {
         let missing = resolve_in(&catalog, &store, &active(), &ROOMY, "zen-test-1b");
         assert!(matches!(missing, Err(ZenError::Missing { .. })));
         installed(&store, &pin());
-        std::fs::write(store.snapshot_dir(&pin()).join("NOTICE"), b"Zen test NOTICX").unwrap();
+        std::fs::write(
+            store.snapshot_dir(&pin()).join("NOTICE"),
+            b"Zen test NOTICX",
+        )
+        .unwrap();
         let corrupt = resolve_in(&catalog, &store, &active(), &ROOMY, "zen-test-1b");
         assert!(matches!(corrupt, Err(ZenError::Corrupt { .. })));
     }

@@ -21,6 +21,9 @@ const RETRY_WAIT: Duration = Duration::from_secs(2);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const USER_AGENT: &str = concat!("hanzo-engine/", env!("CARGO_PKG_VERSION"));
 const PART_EXT: &str = "part";
+const LINK_EXT: &str = "link";
+// Beside the `models--*` repos, so it shares their volume and hub tools skip it.
+const LOAD_DIR: &str = "hanzo-zen";
 const IMPORT_EXT: &str = "import";
 const PROGRESS_TEMPLATE: &str = "{msg} [{bar:30}] {bytes}/{total_bytes} {bytes_per_sec}";
 
@@ -75,21 +78,50 @@ impl ModelStore {
         self.snapshot_dir(pin).join(&file.path)
     }
 
-    /// Hash every file of the pin and refuse any other file in the snapshot, since the loader reads
-    /// optional configs it finds there.
+    /// Hash every file of the pin; any missing or different file fails the whole pin.
     pub fn verify(&self, pin: &ZenPin) -> Result<VerifiedModel, ZenError> {
         for file in pin.all_files() {
             self.verify_file(pin, file)?;
         }
         let dir = self.snapshot_dir(pin);
+        Ok(VerifiedModel {
+            weights: dir.join(&pin.weights.path),
+            dir,
+        })
+    }
+
+    /// The directory a load reads: hard links to the pin's verified files and nothing else, since
+    /// the GGUF loader also reads optional configs it finds beside the weights, and the shared
+    /// snapshot may hold files other hub clients fetched.
+    pub fn load_dir(&self, pin: &ZenPin) -> PathBuf {
+        self.root.join(LOAD_DIR).join(&pin.id)
+    }
+
+    /// Verify the pin, then point its load directory at exactly those files.
+    pub fn prepare_load(&self, pin: &ZenPin) -> Result<VerifiedModel, ZenError> {
+        self.verify(pin)?;
+        let dir = self.load_dir(pin);
         let pinned: HashSet<&str> = pin.all_files().map(|f| f.path.as_str()).collect();
         for rel in list_files(&dir)? {
             if !pinned.contains(rel.as_str()) {
-                return Err(ZenError::Unexpected {
-                    id: pin.id.clone(),
-                    path: dir.join(rel),
-                });
+                remove_if_present(&dir.join(rel))?;
             }
+        }
+        for file in pin.all_files() {
+            let source = fs::canonicalize(self.pointer(pin, file)).map_err(io_err(format!(
+                "resolving {}",
+                self.pointer(pin, file).display()
+            )))?;
+            let target = dir.join(&file.path);
+            let parent = target.parent().expect("target has a parent");
+            fs::create_dir_all(parent).map_err(io_err(format!("creating {}", parent.display())))?;
+            let tmp = target.with_extension(format!("{LINK_EXT}.{}", std::process::id()));
+            remove_if_present(&tmp)?;
+            fs::hard_link(&source, &tmp).map_err(io_err(format!(
+                "linking {} (the load directory must be on the cache's volume)",
+                tmp.display()
+            )))?;
+            fs::rename(&tmp, &target).map_err(io_err(format!("placing {}", target.display())))?;
         }
         Ok(VerifiedModel {
             weights: dir.join(&pin.weights.path),
@@ -115,10 +147,16 @@ impl ModelStore {
     /// Bytes a pull still has to fetch: files absent or the wrong size, less any resumable part.
     pub fn missing_bytes(&self, pin: &ZenPin) -> u64 {
         pin.all_files()
-            .filter(|f| {
-                fs::metadata(self.pointer(pin, f)).map(|m| m.len()).ok() != Some(f.size)
-            })
+            .filter(|f| fs::metadata(self.pointer(pin, f)).map(|m| m.len()).ok() != Some(f.size))
             .map(|f| f.size - self.resumable(pin, f))
+            .sum()
+    }
+
+    /// Bytes an import has to copy: every file absent or the wrong size, in full.
+    pub(crate) fn absent_bytes(&self, pin: &ZenPin) -> u64 {
+        pin.all_files()
+            .filter(|f| fs::metadata(self.pointer(pin, f)).map(|m| m.len()).ok() != Some(f.size))
+            .map(|f| f.size)
             .sum()
     }
 
@@ -373,7 +411,13 @@ fn check_size(pin: &ZenPin, file: &PinnedFile, path: &Path, size: u64) -> Result
     if size == file.size {
         Ok(())
     } else {
-        Err(corrupt(pin, file, path, "not hashed: size differs".into(), size))
+        Err(corrupt(
+            pin,
+            file,
+            path,
+            "not hashed: size differs".into(),
+            size,
+        ))
     }
 }
 
@@ -529,9 +573,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn pin() -> ZenPin {
-        let f = |path: &str, bytes: &[u8]| {
-            serde_json::json!({"path": path, "size": bytes.len(), "sha256": sha(bytes)})
-        };
+        let f = |path: &str, bytes: &[u8]| serde_json::json!({"path": path, "size": bytes.len(), "sha256": sha(bytes)});
         let json = serde_json::json!({
             "version": 1,
             "pins": [{
@@ -600,14 +642,38 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_file_the_pin_does_not_name_fails_verification() {
+    fn the_load_dir_holds_only_the_pinned_files() {
         let root = tempfile::tempdir().unwrap();
         let store = ModelStore::new(root.path());
         let pin = pin();
         installed(&store, &pin);
-        fs::write(store.snapshot_dir(&pin).join("generation_config.json"), b"{}").unwrap();
-        let err = store.verify(&pin).unwrap_err();
-        assert!(matches!(err, ZenError::Unexpected { .. }), "{err}");
+        fs::write(
+            store.snapshot_dir(&pin).join("generation_config.json"),
+            b"{}",
+        )
+        .unwrap();
+        fs::create_dir_all(store.load_dir(&pin)).unwrap();
+        fs::write(store.load_dir(&pin).join("stale.json"), b"{}").unwrap();
+        let model = store.prepare_load(&pin).unwrap();
+        assert_eq!(model.dir, store.load_dir(&pin));
+        let mut files = list_files(&model.dir).unwrap();
+        files.sort();
+        assert_eq!(files, ["LICENSE", "NOTICE", "zen-test.gguf"]);
+        assert_eq!(fs::read(model.weights).unwrap(), WEIGHTS);
+    }
+
+    #[test]
+    fn the_load_dir_follows_a_repaired_blob_and_refuses_a_corrupt_one() {
+        let root = tempfile::tempdir().unwrap();
+        let store = ModelStore::new(root.path());
+        let pin = pin();
+        installed(&store, &pin);
+        store.prepare_load(&pin).unwrap();
+        fs::write(store.pointer(&pin, &pin.weights), b"bad").unwrap();
+        assert!(store.prepare_load(&pin).is_err());
+        installed(&store, &pin);
+        let model = store.prepare_load(&pin).unwrap();
+        assert_eq!(fs::read(model.weights).unwrap(), WEIGHTS);
     }
 
     #[test]
@@ -659,7 +725,9 @@ pub(crate) mod tests {
         let pin = pin();
         let err = store.verify(&pin).unwrap_err();
         assert!(matches!(err, ZenError::Missing { .. }));
-        assert!(err.to_string().contains("hanzo-engine zen pull zen-test-1b"));
+        assert!(err
+            .to_string()
+            .contains("hanzo-engine zen pull zen-test-1b"));
         assert_eq!(store.missing_bytes(&pin), pin.total_bytes());
     }
 

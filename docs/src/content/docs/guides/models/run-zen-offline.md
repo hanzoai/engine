@@ -36,12 +36,12 @@ hanzo-engine run -m zen:auto
 
 - **On pull and import**, every file is hashed against the digest compiled into the binary. A bundle's own manifest is never trusted: a bundle whose manifest agrees with tampered weights is still refused. A server that answers with a different commit than the pin is refused, and what it sent is removed.
 - **On every load** through `-m zen:...`, the engine checks that the machine has the memory the pin needs and re-hashes every file before loading. A missing file, a changed byte or too little memory stops the load with a message naming the fix.
-- **Only pinned files.** A file in the pin's snapshot directory that the pin does not name also fails verification, because the loader would read it. Remove it and load again.
+- **Only pinned files are loaded.** The engine loads from `hanzo-zen/<pin>/` in the cache, which holds hard links to the verified files and nothing else, so files other tools put in the shared snapshot are never read.
 - **Nothing falls back.** `-m zen:...` loads only the local, verified files. A missing model is an error; it is never downloaded on demand and never replaced with a hosted model. Once a `zen:` model is resolved, every Hugging Face access in that process is local-only, so adapters and other add-ons load only if they are already in the cache.
 - **Before a download or import**, the free space on the cache volume must hold what is still missing plus 512 MiB.
 - **Downloads write only to `blobs/<pinned sha256>.part`** and never read past the pinned size, whatever the server says. An interrupted pull resumes from that file when run again.
 
-Two limits remain. Files are hashed just before the loader opens them, not while it reads them, so a process that can write to your cache in that moment could swap a file. And reloading a model through the HTTP API does not hash again; restart the server to re-verify.
+Three limits remain. Run one `zen pull` at a time for a given pin: two at once write the same partial file, and both then fail their checks. Files are hashed just before the loader opens them, not while it reads them, so a process that can write to your cache in that moment could swap a file. And reloading a model through the HTTP API does not hash again; restart the server to re-verify.
 
 `serve` also announces itself on the local network over mDNS; add `--no-advertise` when no traffic at all may leave the machine.
 
@@ -71,7 +71,7 @@ With `HF_HUB_OFFLINE=1` set, `zen pull` refuses to start and points to `zen impo
 
 ## Where files live
 
-Model files go in the Hugging Face hub cache (`HF_HUB_CACHE`, else `HF_HOME/hub`, else `~/.cache/huggingface/hub`), in the hub's own layout, so `hanzo-engine cache list` and other hub tools see them. Which pin is active, and the previous one, is kept in `~/.cache/hanzo/zen/state.json`. To undo an install, run `zen rollback` or `zen use` for another pin, then `hanzo-engine cache delete -m <repo>` to free the space.
+Model files go in the Hugging Face hub cache (`HF_HUB_CACHE`, else `HF_HOME/hub`, else `~/.cache/huggingface/hub`), in the hub's own layout, so `hanzo-engine cache list` and other hub tools see them. Each load also refreshes `hanzo-zen/<pin>/` in that cache: hard links to the verified files, which take no extra space. Which pin is active, and the previous one, is kept in `~/.cache/hanzo/zen/state.json`. To undo an install, run `zen rollback` or `zen use` for another pin, then `hanzo-engine cache delete -m <repo>` to free the space.
 
 ## Pinned models
 

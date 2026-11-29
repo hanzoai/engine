@@ -20,9 +20,7 @@ fn sha(bytes: &[u8]) -> String {
 }
 
 fn pin() -> ZenPin {
-    let f = |path: &str, bytes: &[u8]| {
-        serde_json::json!({"path": path, "size": bytes.len(), "sha256": sha(bytes)})
-    };
+    let f = |path: &str, bytes: &[u8]| serde_json::json!({"path": path, "size": bytes.len(), "sha256": sha(bytes)});
     let json = serde_json::json!({
         "version": 1,
         "pins": [{
@@ -139,9 +137,16 @@ fn fetches_the_pin_at_its_commit_and_a_second_pull_downloads_nothing() {
     let requests = hub.requests();
     assert_eq!(requests.len(), 3);
     let prefix = format!("/zenlm/zen-test/resolve/{REVISION}/");
-    assert!(requests.iter().all(|r| r.starts_with(&prefix)), "{requests:?}");
+    assert!(
+        requests.iter().all(|r| r.starts_with(&prefix)),
+        "{requests:?}"
+    );
     store.pull(&pin(), &hub.endpoint, false).unwrap();
-    assert_eq!(hub.requests().len(), 3, "a verified pin is not fetched again");
+    assert_eq!(
+        hub.requests().len(),
+        3,
+        "a verified pin is not fetched again"
+    );
 }
 
 #[test]

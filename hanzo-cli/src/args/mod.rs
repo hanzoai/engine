@@ -1387,15 +1387,30 @@ mod zen_tests {
 
     #[test]
     fn zen_refuses_options_that_would_pick_other_weights() {
-        refused(&["hanzo", "run", "-m", "zen:auto", "-f", "x.gguf"], "pins its own");
-        refused(&["hanzo", "run", "-m", "zen:auto", "--tok-model-id", "a/b"], "pins its own");
-        refused(&["hanzo", "run", "-m", "zen:auto", "--format", "plain"], "pins its own");
+        refused(
+            &["hanzo", "run", "-m", "zen:auto", "-f", "x.gguf"],
+            "pins its own",
+        );
+        refused(
+            &["hanzo", "run", "-m", "zen:auto", "--tok-model-id", "a/b"],
+            "pins its own",
+        );
+        refused(
+            &["hanzo", "run", "-m", "zen:auto", "--format", "plain"],
+            "pins its own",
+        );
     }
 
     #[test]
     fn zen_is_refused_for_model_kinds_it_cannot_serve() {
-        refused(&["hanzo", "run", "diffusion", "-m", "zen:auto"], "pinned Zen text model");
-        refused(&["hanzo", "run", "speech", "-m", "zen:auto"], "pinned Zen text model");
+        refused(
+            &["hanzo", "run", "diffusion", "-m", "zen:auto"],
+            "pinned Zen text model",
+        );
+        refused(
+            &["hanzo", "run", "speech", "-m", "zen:auto"],
+            "pinned Zen text model",
+        );
     }
 
     #[test]

@@ -306,8 +306,7 @@ pub use files::{
 pub use paged_attention::{MemoryGpuConfig, PagedAttentionConfig, PagedCacheType};
 pub use pipeline::hf::{
     force_hf_hub_offline, hf_home_dir, hf_hub_cache_dir, hf_token_path, is_hf_hub_offline,
-    probe_hf_repo_files,
-    HF_HUB_OFFLINE_ENV,
+    probe_hf_repo_files, HF_HUB_OFFLINE_ENV,
 };
 pub use pipeline::{
     animation_loader, chat_template::ChatTemplate, expand_isq_value, parse_isq_value,

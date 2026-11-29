@@ -1575,12 +1575,14 @@ Every response strictly separates `inference`, advisory `recommendation`
   own `blobs/<sha256>`; anything else it links to is just unlinked.
 - **Loading is local and fails closed.** `-m zen:<id>` / `-m zen:auto` is resolved in
   `resolve_model_type` (and `from-config`) to the snapshot directory as a local path, after checking
-  memory (RAM only under `--cpu`) and re-hashing every file; a file in the snapshot the pin does not
-  name fails too, since the GGUF loader reads optional configs it finds there. A missing, corrupt or
+  memory (RAM only under `--cpu`) and re-hashing every file, then rebuilding `<cache>/hanzo-zen/<pin>/`
+  as hard links to exactly the pinned files (the GGUF loader reads optional configs it finds beside the
+  weights, and the shared snapshot may hold other clients' files); that directory is the `-m` path. A missing, corrupt or
   too-big pin is an error naming the fix, never a download or a remote model. Resolving also calls
   `force_hf_hub_offline()`, so adapters, UQFF and drafters reached through `hf::get_file` stay local.
-  Non-text model kinds, `quantize`, `train` and `distill` refuse `zen:`. Not covered: the moment
-  between hashing and the loader opening the files, and HTTP `reload_model`, which does not re-hash.
+  Non-text model kinds, `quantize`, `train` and `distill` refuse `zen:`; the legacy `hanzo-server`
+  binary does not know the prefix. Not covered: the moment between hashing and the loader opening the
+  files, HTTP `reload_model` (no re-hash), and two concurrent pulls of one pin (both fail the digest).
 - **Pins are tested, not listed.** A variant is pinned only after it answers known-answer prompts
   correctly at temperature 0 (offline, in `unshare -rn`). zen6-nano-2b (both `PTQ1_0` and `PQ2_0`, at
   `e1652791`) failed: it answers "Zen 6 Nano" for the capital of France and 6969 for 17x23, identically
