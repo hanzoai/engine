@@ -40,7 +40,14 @@ Passing `--arch` is only necessary in rare cases.
 | `SmolLm3` | `HuggingFaceTB/SmolLM3-3B` |
 | `GraniteMoeHybrid` | `ibm-granite/granite-4.0-micro` |
 | `GptOss` | `openai/gpt-oss-20b` |
+| `HunYuanDenseV1` | `tencent/Hunyuan-7B-Instruct` |
+| `HunYuanMoEV1` | `tencent/Hunyuan-A13B-Instruct` |
 | `Qwen3Next` | `Qwen/Qwen3-Next-80B-A3B-Instruct` |
+| `Zen6` | `zenlm/zen6` |
+| `DeepSeekV32` | `deepseek-ai/DeepSeek-V3.2` |
+| `DeepSeekV4` | `deepseek-ai/DeepSeek-V4` |
+| `Glm5Moe` | `zai-org/GLM-5` |
+| `MiniMaxM2` | `MiniMaxAI/MiniMax-M2` |
 
 ## Multimodal models
 
@@ -66,6 +73,7 @@ Passing `--arch` is only necessary in rare cases.
 | `Qwen3_5Moe` | `Qwen/Qwen3.5-35B-A3B` | Text, image |
 | `Voxtral` | `mistralai/Voxtral-Mini-3B-2507` | Text, audio |
 | `Gemma4` | `google/gemma-4-E4B-it` | Text, image, audio, video |
+| `Qwen3Omni` | `Qwen/Qwen3-Omni-30B-A3B-Instruct` | Text, image, audio, video, speech |
 
 ## Image generation
 

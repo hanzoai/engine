@@ -245,10 +245,10 @@ impl QuantMethod for GgufMatMul {
             return self.add_bias(x);
         }
 
-        // Fallback: Hanzo QMatMul requires F32
+        // Fallback: Hanzo QMatMul requires a contiguous F32 input
         let original_dtype = a.dtype();
         let a_f32 = if original_dtype == DType::F32 {
-            a.clone()
+            a.contiguous()?
         } else {
             a.to_dtype(DType::F32)?
         };

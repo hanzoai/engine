@@ -5,8 +5,6 @@
  * scale for the tensor, so the MMA reads the packed weights directly and no
  * dequantized copy is ever built. Scales ride in the swizzled layout the
  * block-scaled MMA expects; `hanzo_nvfp4_swizzle_*` builds it.
- *
- * Ported from mistral.rs 0a29442f9b.
  */
 
 #include "nvfp4_cutlass.h"

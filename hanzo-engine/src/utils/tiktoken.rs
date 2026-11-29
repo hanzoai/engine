@@ -211,10 +211,10 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "fixtures not mirrored: hanzoai/mistralrs_tests does not exist on HF (404) and the repo it was copied from is not public"]
+    #[ignore = "fixtures not mirrored: hanzoai/engine-test-fixtures requires private HF fixture repo"]
     fn test_tiktoken_conversion() -> anyhow::Result<()> {
         if std::env::var("HF_TOKEN").map_or(true, |t| t.is_empty()) {
-            eprintln!("skipping: HF_TOKEN not set (gated hanzoai/mistralrs_tests repo)");
+            eprintln!("skipping: HF_TOKEN not set (gated hanzoai/engine-test-fixtures repo)");
             return Ok(());
         }
         let api = ApiBuilder::new()
@@ -223,7 +223,7 @@ mod tests {
             .build()
             .unwrap();
         let api = api.repo(Repo::with_revision(
-            "hanzoai/mistralrs_tests".to_string(),
+            "hanzoai/engine-test-fixtures".to_string(),
             RepoType::Model,
             "main".to_string(),
         ));

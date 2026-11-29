@@ -37,10 +37,12 @@ retained in full, not squashed: this tree's root commit is upstream's own
 of the 5,495 commits reachable from main are authored by Eric Buehler. The
 crate rename (mistralrs-* -> hanzo-*) rewrote commit hashes from
 7483b396fa0513362977a6e033e5259d1a7319e7 (2024-02-27) onward, so beyond that
-point our SHAs no longer equal upstream's even where the content is theirs;
-tools/upstream-map.sh maps the paths. Upstream work is merged through
-mistral.rs 0a14af4a43e6f61afbed71f72f22c162ab944c0d (PR #2188, 2026-06-02).
-Hanzo Engine tracks its own release line (1.7.x) rather than upstream tags.
+point our SHAs no longer equal upstream's even where the content is theirs.
+Upstream work was originally merged through mistral.rs
+0a14af4a43e6f61afbed71f72f22c162ab944c0d (PR #2188, 2026-06-02), with targeted
+security, correctness, and model-architecture ports (including Hunyuan v1)
+harvested through 2026-11-20. Hanzo Engine tracks its own release line (1.7.x)
+rather than upstream tags.
 
 Hanzo Engine is built on candle (https://github.com/huggingface/candle),
 Copyright (c) 2023 HuggingFace Inc., dual-licensed under the MIT License OR the

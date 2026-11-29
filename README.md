@@ -23,14 +23,13 @@ Hanzo Engine runs any Hugging Face model with zero config, quantizes it for your
 
 ## Latest
 
-- **NVFP4, natively**: packed 4-bit weights go straight into the GEMM, with a register-resident E2M1 codebook for decode and tensor cores for prefill, so a 27B NVFP4 checkpoint loads in 31 GB instead of the 104 GB a dequantize-at-load path asks for. [Quantization docs](https://hanzoai.github.io/engine/reference/quantization-types/)
-- **Qwen3-Omni**: native end-to-end omni-modal model (understand → think → speak) — text/image/video/audio in, text + 24kHz speech out, through one extensible modality pipeline. Validated against the reference weights.
-- **New frontier models**: MiniMax-M2 (sparse-MoE) and DeepSeek-V3.2, alongside the existing DeepSeek-V3, Kimi-K2, GLM-4, and Qwen3 families. [Supported models](https://hanzoai.github.io/engine/reference/supported-models/)
-- **Paged-attention serving** for the omni Thinker, plus a **disk-first KV cache** (cross-restart sessions + agent prefix reuse) for cheap long-context serving.
-- **Anthropic Messages API**: `hanzo-engine serve` now exposes an Anthropic-compatible `POST /v1/messages` endpoint (streaming, tool use, and Claude Code harness support) alongside the OpenAI-compatible `/v1` API. [Examples](examples/server/)
-- **Agentic runtime**: web search, local Python code execution with model feedback, session management, and custom tool hooks. [Guide](https://hanzoai.github.io/engine/tutorials/05-build-an-agent/)
-- **Gemma 4**: full multimodal: text, image, video, and audio input. [Guide](https://hanzoai.github.io/engine/reference/supported-models/) | [Video setup](https://hanzoai.github.io/engine/guides/models/video-setup/)
-- **MXFP4 ISQ quantization**: MXFP4 with optimized decode kernels for faster, smaller models. [Quantization docs](https://hanzoai.github.io/engine/reference/quantization-types/)
+- **Multi-backend GPU stack (CUDA · Metal · ROCm · Vulkan)**: native acceleration on NVIDIA (incl. Blackwell `sm_121` / GB10 & CUDA 13.x), Apple Silicon Metal (plus iOS FFI), AMD ROCm 7.1, and Vulkan Wave64 via [hanzoai/ml](https://github.com/hanzoai/ml) and the `hanzo-kernel` portable GPU DSL.
+- **Extreme quantization — Bonsai-2, NVFP4, MXFP4 & KIVI KV cache**: native 1-bit/ternary Bonsai-2 (`PQ2_0`, `PTQ1_0`, `Q1_0`, `Q2_0`) with fused RMSNorm-FWHT-IqQ8, register-resident NVFP4 E2M1 GEMM, MXFP4 ISQ, and KIVI 2-bit/4-bit asymmetric KV cache quantization (`hanzo-paged-attn`). [Quantization docs](https://hanzoai.github.io/engine/reference/quantization-types/)
+- **Adaptive speculative decoding & fast tokenization**: DFlash2 + built-in MTP + `O(1)` Suffix Automaton (`SA_SPEC`) draft bypass + `GuardedDraft` acceptance cooldowns, paired with pure-Rust SWAR tokenization (`hanzo-tokenizer`) and a self-bypassing `PromptTokenCache`.
+- **KV cache fabric & intelligent routing**: `hanzo-kv-fabric` (non-prefix RAG CacheBlend composition, S-LoRA multi-tenant adapter paging, disk-first cross-restart KV persistence) and `hanzo-router` (Bidaw KV-residency-aware scheduling + per-org prefix cache salting).
+- **Frontier & omni-modal models**: **Hunyuan v1** (Dense & MoE), **Zen-6**, **DeepSeek-V4 / V3.2**, **GLM-5 MoE**, **MiniMax-M2**, **Qwen3-Omni** (text/image/video/audio in → text + 24kHz speech out), **Qwen3.5**, **Gemma 4**, and **Kimi-K2**. [Supported models](https://hanzoai.github.io/engine/reference/supported-models/)
+- **Anthropic Messages, OpenAI & Active Inference Worlds APIs**: `hanzo-engine serve` exposes OpenAI `/v1` (Chat, Responses, Embeddings, Audio, Images), Anthropic `POST /v1/messages` (streaming, tool use, Claude Code), and `hanzo-worlds` `/v1/worlds/{world}/inference` from one binary. [Examples](examples/server/)
+- **Hardened agentic runtime**: sandboxed local Python execution (`hanzo-sandbox`, `hanzo-code-exec`), MCP integration (`hanzo-llm-mcp`), SSRF-guarded remote fetch (`remote_fetch` blocking private/NAT64/6to4/link-local ranges across media, video, and web search), bounded GIF/audio decoding, and validated web-UI session paths. [Guide](https://hanzoai.github.io/engine/tutorials/05-build-an-agent/)
 
 ## Why Hanzo Engine?
 

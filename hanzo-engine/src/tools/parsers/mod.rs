@@ -7,6 +7,7 @@ mod deepseek;
 mod gemma4;
 mod gemma4_strict;
 pub(crate) mod harmony;
+mod hunyuan;
 mod llama;
 mod mistral_nemo;
 mod qwen;
@@ -31,6 +32,8 @@ pub enum ToolCallFormat {
     DeepSeek,
     /// `<|tool_call>call:NAME{key:<|"|>value<|"|>}<tool_call|>` (non-JSON)
     Gemma4,
+    /// `<tool_calls>[{"name":"...","arguments":{...}}]</tool_calls>`
+    Hunyuan,
 }
 
 /// A parser that can detect and extract tool calls from model output.
@@ -84,6 +87,7 @@ static PARSERS: std::sync::LazyLock<Vec<Box<dyn ToolFormatParser>>> =
         vec![
             Box::new(gemma4::Gemma4Parser),
             Box::new(llama::LlamaParser),
+            Box::new(hunyuan::HunyuanParser),
             Box::new(qwen::QwenParser),
             Box::new(mistral_nemo::MistralNemoParser),
             Box::new(deepseek::DeepSeekParser),

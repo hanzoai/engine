@@ -104,6 +104,7 @@ pub mod pipeline_parallel;
 pub mod precompile_bridge;
 mod prefix_cacher;
 pub mod reasoning_parsers;
+pub mod remote_fetch;
 mod request;
 mod response;
 mod sampler;

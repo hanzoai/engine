@@ -19,7 +19,7 @@
 use anyhow::{bail, Context, Result};
 use hanzo_engine::{sample_frame_indices, smart_nframes, VideoInput, DEFAULT_SAMPLE_FPS};
 use image::codecs::gif::GifDecoder;
-use image::{AnimationDecoder, DynamicImage};
+use image::{AnimationDecoder, DynamicImage, ImageDecoder, Limits};
 use std::io::Cursor;
 use std::path::Path;
 use tokio::{
@@ -29,6 +29,12 @@ use tokio::{
 
 /// Default frames-per-second assumed when metadata is unavailable (e.g. GIF).
 const DEFAULT_FPS: f64 = 24.0;
+
+// every GIF frame is materialized as a full RGBA canvas before sampling
+const MAX_GIF_DIMENSION: u32 = 8192;
+const MAX_GIF_FRAMES: usize = 4096;
+const MAX_DECODED_GIF_BYTES: u64 = 1 << 30;
+const RGBA_BYTES_PER_PIXEL: u64 = 4;
 
 const FFMPEG_INSTALL_HELP: &str = "\
 FFmpeg is required for video input (non-GIF formats). Install it:
@@ -65,10 +71,21 @@ pub async fn fetch_bytes(url_unparsed: &str) -> Result<Vec<u8>> {
     };
 
     if url.scheme() == "http" || url.scheme() == "https" {
-        let resp = reqwest::get(url.clone())
-            .await
-            .context(format!("Failed to fetch: {url}"))?;
-        Ok(resp.bytes().await?.to_vec())
+        const MAX_REMOTE_VIDEO_BYTES: usize = 100 * 1024 * 1024;
+        let parsed = reqwest::Url::parse(url.as_str())?;
+        let resp = hanzo_engine::remote_fetch::fetch_limited(
+            parsed,
+            hanzo_engine::remote_fetch::FetchOptions {
+                max_bytes: MAX_REMOTE_VIDEO_BYTES,
+                timeout: std::time::Duration::from_secs(60),
+                max_redirects: 0,
+                user_agent: None,
+            },
+            hanzo_engine::remote_fetch::NetworkPolicy::PublicOnly,
+            "remote video",
+        )
+        .await?;
+        Ok(resp.bytes)
     } else if url.scheme() == "file" {
         let path = url
             .to_file_path()
@@ -107,9 +124,29 @@ pub async fn parse_video_url(url_unparsed: &str, num_frames: Option<usize>) -> R
 
 /// Decode a GIF into frames using the `image` crate.
 fn decode_gif_frames(bytes: &[u8], num_frames: Option<usize>) -> Result<VideoInput> {
-    let decoder = GifDecoder::new(Cursor::new(bytes)).context("Failed to decode GIF")?;
+    let mut decoder = GifDecoder::new(Cursor::new(bytes)).context("Failed to decode GIF")?;
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_GIF_DIMENSION);
+    limits.max_image_height = Some(MAX_GIF_DIMENSION);
+    limits.max_alloc = Some(MAX_DECODED_GIF_BYTES);
+    decoder
+        .set_limits(limits)
+        .context("GIF exceeds decode limits")?;
 
-    let raw_frames: Vec<_> = decoder.into_frames().collect::<Result<Vec<_>, _>>()?;
+    let (width, height) = decoder.dimensions();
+    let frame_bytes = u64::from(width) * u64::from(height) * RGBA_BYTES_PER_PIXEL;
+    let max_frames = usize::try_from(MAX_DECODED_GIF_BYTES / frame_bytes.max(1))
+        .unwrap_or(usize::MAX)
+        .min(MAX_GIF_FRAMES);
+    let mut raw_frames = Vec::new();
+    for frame in decoder.into_frames() {
+        if raw_frames.len() == max_frames {
+            bail!(
+                "GIF exceeds the {max_frames} frame decode limit for its {width}x{height} canvas"
+            );
+        }
+        raw_frames.push(frame?);
+    }
     let total = raw_frames.len();
     if total == 0 {
         bail!("GIF contains no frames");

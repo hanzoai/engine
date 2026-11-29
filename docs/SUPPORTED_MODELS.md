@@ -6,6 +6,11 @@ Complete reference for model support in Hanzo Engine.
 
 ### Text Models
 
+- Hunyuan v1 (Dense & MoE)
+- Zen-6 (Hybrid GDN / Qwen3.8-Flash-Next)
+- DeepSeek V4 & V3.2
+- GLM-5 MoE
+- MiniMax-M2
 - Granite 4.0
 - SmolLM 3
 - DeepSeek V3
@@ -30,6 +35,7 @@ Complete reference for model support in Hanzo Engine.
 
 ### Multimodal Models
 
+- Qwen 3 Omni (text, image, video, audio in; text & 24kHz speech out)
 - Qwen 3-VL
 - Qwen 3-VL MoE
 - Qwen 3.5

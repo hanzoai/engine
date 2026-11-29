@@ -43,74 +43,20 @@ fn local_media_allowed() -> bool {
 ///   - resolved address must be globally routable -- no loopback/private/link-local/unspecified,
 ///   - body capped at MAX_REMOTE_MEDIA_BYTES, enforced on the stream, not on a claimed header.
 async fn fetch_remote_media(url: &url::Url) -> Result<Vec<u8>, anyhow::Error> {
-    if url.scheme() != "http" && url.scheme() != "https" {
-        anyhow::bail!("Unsupported URL scheme for remote media: {}", url.scheme());
-    }
-    // Match on the parsed host, not `host_str()`: that returns an IPv6 literal still wrapped in
-    // brackets ("[::1]"), which no resolver accepts -- the address would fail DNS instead of reaching
-    // the check below, refusing for the wrong reason and never testing the IP at all.
-    let host = url
-        .host()
-        .ok_or_else(|| anyhow::anyhow!("Remote media URL has no host: {url}"))?;
-    let ips: Vec<std::net::IpAddr> = match host {
-        // A literal address needs no resolver; check what was actually named.
-        url::Host::Ipv4(v4) => vec![std::net::IpAddr::V4(v4)],
-        url::Host::Ipv6(v6) => vec![std::net::IpAddr::V6(v6)],
-        // A name is only as safe as its worst address: check every one it maps to, since a name can
-        // resolve to a private address (and to several).
-        url::Host::Domain(name) => {
-            let port = url.port_or_known_default().unwrap_or(80);
-            tokio::net::lookup_host((name, port))
-                .await
-                .map_err(|e| anyhow::anyhow!("Could not resolve remote media host '{name}': {e}"))?
-                .map(|a| a.ip())
-                .collect()
-        }
-    };
-    if ips.is_empty() {
-        anyhow::bail!("Remote media host '{host}' resolved to no addresses");
-    }
-    for ip in ips {
-        let blocked = match ip {
-            std::net::IpAddr::V4(v4) => {
-                v4.is_loopback()
-                    || v4.is_private()
-                    || v4.is_link_local()
-                    || v4.is_broadcast()
-                    || v4.is_unspecified()
-                    || v4.is_documentation()
-            }
-            std::net::IpAddr::V6(v6) => {
-                v6.is_loopback()
-                    || v6.is_unspecified()
-                    || v6.is_unique_local()
-                    || v6.is_unicast_link_local()
-            }
-        };
-        if blocked {
-            anyhow::bail!(
-                "Refusing to fetch remote media from non-public address {ip} (host '{host}')"
-            );
-        }
-    }
-
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()?;
-    let resp = client.get(url.clone()).send().await?.error_for_status()?;
-
-    // Cap on the stream: Content-Length is the sender's claim, not a limit.
-    use futures::StreamExt;
-    let mut out: Vec<u8> = Vec::new();
-    let mut stream = resp.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk?;
-        if out.len() as u64 + chunk.len() as u64 > MAX_REMOTE_MEDIA_BYTES {
-            anyhow::bail!("Remote media at {url} exceeds the {MAX_REMOTE_MEDIA_BYTES} byte limit");
-        }
-        out.extend_from_slice(&chunk);
-    }
-    Ok(out)
+    let parsed = reqwest::Url::parse(url.as_str())?;
+    let resp = hanzo_engine::remote_fetch::fetch_limited(
+        parsed,
+        hanzo_engine::remote_fetch::FetchOptions {
+            max_bytes: MAX_REMOTE_MEDIA_BYTES as usize,
+            timeout: std::time::Duration::from_secs(30),
+            max_redirects: 0,
+            user_agent: None,
+        },
+        hanzo_engine::remote_fetch::NetworkPolicy::PublicOnly,
+        "remote media",
+    )
+    .await?;
+    Ok(resp.bytes)
 }
 
 /// Parses and loads an image from a URL, file path, or data URL.
@@ -534,6 +480,8 @@ mod tests {
             "http://127.0.0.1:8080/admin",              // loopback
             "http://10.0.0.5/internal",                 // private
             "http://[::1]/",                            // v6 loopback
+            "http://[64:ff9b::7f00:1]/",                // NAT64 loopback
+            "http://[2002:a9fe:a9fe::]/",               // 6to4 cloud metadata
         ] {
             let parsed = url::Url::parse(url).unwrap();
             let err = fetch_remote_media(&parsed)
@@ -541,7 +489,7 @@ mod tests {
                 .expect_err("must refuse a non-public address");
             let msg = err.to_string();
             assert!(
-                msg.contains("non-public address") || msg.contains("resolved to no addresses"),
+                msg.contains("private or local IP") || msg.contains("local hosts"),
                 "{url} was refused, but for the wrong reason: {msg}"
             );
         }
@@ -561,7 +509,7 @@ mod tests {
                 .await
                 .expect_err("must refuse scheme");
             assert!(
-                err.to_string().contains("Unsupported URL scheme"),
+                err.to_string().contains("must use http or https"),
                 "{url}: {err}"
             );
         }

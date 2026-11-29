@@ -13,7 +13,6 @@ use tokenizers::Tokenizer;
 
 use crate::{Function, Tool, ToolType, WebSearchOptions, WebSearchUserLocation};
 
-const SEARCH_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const SEARCH_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_SEARCH_RESULTS: usize = 10;
 
@@ -222,11 +221,24 @@ pub fn get_search_tools(web_search_options: &WebSearchOptions) -> Result<Vec<Too
     Ok(vec![search_tool, extract_tool])
 }
 
-fn build_client() -> Result<reqwest::Client> {
-    Ok(reqwest::Client::builder()
-        .connect_timeout(SEARCH_CONNECT_TIMEOUT)
-        .timeout(SEARCH_REQUEST_TIMEOUT)
-        .build()?)
+const MAX_SEARCH_HTML_BYTES: usize = 8 * 1024 * 1024;
+const MAX_SEARCH_REDIRECTS: usize = 5;
+
+async fn fetch_public_html(url: &str, user_agent: &str, kind: &str) -> Result<String> {
+    let parsed = reqwest::Url::parse(url)?;
+    let resp = crate::remote_fetch::fetch_limited(
+        parsed,
+        crate::remote_fetch::FetchOptions {
+            max_bytes: MAX_SEARCH_HTML_BYTES,
+            timeout: SEARCH_REQUEST_TIMEOUT,
+            max_redirects: MAX_SEARCH_REDIRECTS,
+            user_agent: Some(user_agent),
+        },
+        crate::remote_fetch::NetworkPolicy::PublicOnly,
+        kind,
+    )
+    .await?;
+    Ok(String::from_utf8_lossy(&resp.bytes).into_owned())
 }
 
 fn html_to_text(html: &str) -> Option<String> {
@@ -237,19 +249,13 @@ fn html_to_text(html: &str) -> Option<String> {
 }
 
 pub async fn run_search_tool(params: &SearchFunctionParameters) -> Result<Vec<SearchResult>> {
-    let client = build_client()?;
     let user_agent = format!("hanzo/{APP_VERSION} ({OS}; {ARCH}; {FAMILY})");
 
     // If the model passed a URL instead of a search query, fetch it directly
     // rather than searching DuckDuckGo (which returns 0 results for raw URLs).
     let trimmed = params.query.trim().trim_matches('"');
     if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        let response = client
-            .get(trimmed)
-            .header("User-Agent", &user_agent)
-            .send()
-            .await?;
-        let html = response.text().await?;
+        let html = fetch_public_html(trimmed, &user_agent, "search URL").await?;
         let content = html_to_text(&html).unwrap_or_default();
         return Ok(vec![SearchResult {
             title: trimmed.to_string(),
@@ -263,17 +269,7 @@ pub async fn run_search_tool(params: &SearchFunctionParameters) -> Result<Vec<Se
     let url = format!("https://html.duckduckgo.com/html/?q={encoded_query}");
 
     let t0 = std::time::Instant::now();
-    let response = client
-        .get(&url)
-        .header("User-Agent", &user_agent)
-        .send()
-        .await?;
-
-    if !response.status().is_success() {
-        anyhow::bail!("Failed to fetch search results: {}", response.status())
-    }
-
-    let html = response.text().await?;
+    let html = fetch_public_html(&url, &user_agent, "search results").await?;
     tracing::debug!(
         "Search: DuckDuckGo query completed in {:.2}s",
         t0.elapsed().as_secs_f32()
@@ -323,16 +319,11 @@ pub async fn run_search_tool(params: &SearchFunctionParameters) -> Result<Vec<Se
     // Fetch all pages concurrently with async I/O (not Rayon thread pool rounds).
     let t1 = std::time::Instant::now();
     let fetches = partials.into_iter().map(|(title, description, url)| {
-        let client = client.clone();
         let user_agent = user_agent.clone();
         async move {
-            let resp = client
-                .get(&url)
-                .header("User-Agent", &user_agent)
-                .send()
+            let html = fetch_public_html(&url, &user_agent, "search page")
                 .await
                 .ok()?;
-            let html = resp.text().await.ok()?;
             let content = html_to_text(&html)?;
             Some(SearchResult {
                 title,
@@ -357,24 +348,42 @@ pub async fn run_search_tool(params: &SearchFunctionParameters) -> Result<Vec<Se
 }
 
 pub async fn run_extract_tool(params: &ExtractFunctionParameters) -> Result<ExtractResult> {
-    let client = build_client()?;
     let user_agent = format!("hanzo/{APP_VERSION} ({OS}; {ARCH}; {FAMILY})");
 
-    let content = match client
-        .get(&params.url)
-        .header("User-Agent", &user_agent)
-        .send()
-        .await
-    {
-        Ok(response) => response
-            .text()
-            .await
-            .ok()
-            .and_then(|html| html_to_text(&html)),
+    let content = match fetch_public_html(&params.url, &user_agent, "extract URL").await {
+        Ok(html) => html_to_text(&html),
         Err(_) => None,
     };
     Ok(ExtractResult {
         url: params.url.clone(),
         content: content.unwrap_or("ERROR: failed to extract content".to_string()),
     })
+}
+
+#[cfg(test)]
+mod ssrf_tests {
+    use super::*;
+
+    const INTERNAL_URLS: [&str; 5] = [
+        "http://127.0.0.1/admin",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://[::1]/",
+        "http://localhost/",
+        "http://[64:ff9b::7f00:1]/",
+    ];
+
+    #[tokio::test]
+    async fn search_and_extract_tools_refuse_internal_urls() {
+        for url in INTERNAL_URLS {
+            let search = SearchFunctionParameters {
+                query: url.to_string(),
+            };
+            assert!(run_search_tool(&search).await.is_err(), "{url}");
+            let extract = ExtractFunctionParameters {
+                url: url.to_string(),
+            };
+            let result = run_extract_tool(&extract).await.unwrap();
+            assert!(result.content.starts_with("ERROR"), "{url}");
+        }
+    }
 }
