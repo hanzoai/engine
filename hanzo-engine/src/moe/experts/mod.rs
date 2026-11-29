@@ -19,7 +19,10 @@ pub use config::MoEExpertsConfig;
 
 #[cfg(feature = "cutile")]
 use backends::CutileExpertsWeights;
-use backends::{FastExpertsWeights, FusedExpertsWeights, SlowExpertsWeights, StackedExpertWeights};
+use backends::{
+    experts_are_prequantized, FastExpertsWeights, FusedExpertsWeights, SlowExpertsWeights,
+    StackedExpertWeights,
+};
 use checkpoint::ExpertCheckpoint;
 use config::{BackendChoice, MoEExpertsBackend};
 use forward::{MoEForward, MoEForwardConfig, MoEForwardShape};
@@ -118,25 +121,42 @@ impl MoEExperts {
         );
         let ckpt = ExpertCheckpoint::new(cfg, experts_vb.clone(), comm);
 
-        let backend_impl =
-            match MoEExpertsBackend::resolve(&choice) {
-                MoEExpertsBackend::Fused => MoEExpertsBackendImpl::Fused(FusedExpertsWeights {
-                    w: StackedExpertWeights::from_checkpoint(&ckpt)?,
-                }),
-                #[cfg(feature = "cutile")]
-                MoEExpertsBackend::Cutile => {
-                    MoEExpertsBackendImpl::Cutile(CutileExpertsWeights::from_checkpoint(&ckpt)?)
+        let backend_impl = match MoEExpertsBackend::resolve(&choice) {
+            MoEExpertsBackend::Fused => MoEExpertsBackendImpl::Fused(FusedExpertsWeights {
+                w: StackedExpertWeights::from_checkpoint(&ckpt)?,
+            }),
+            #[cfg(feature = "cutile")]
+            MoEExpertsBackend::Cutile => {
+                MoEExpertsBackendImpl::Cutile(CutileExpertsWeights::from_checkpoint(&ckpt)?)
+            }
+            MoEExpertsBackend::Fast => {
+                if experts_are_prequantized(quantization_config, &experts_vb) {
+                    MoEExpertsBackendImpl::Fast(FastExpertsWeights::load_fused(
+                        cfg,
+                        vb,
+                        quantization_config,
+                    )?)
+                } else {
+                    if matches!(quantization_config, Some(QuantizedConfig::Fp8 { .. }))
+                        && ckpt.combined
+                    {
+                        tracing::warn!(
+                                "FP8 quantization config specified but no scale tensors found for stacked MoE experts. \
+                                Loading as unquantized."
+                            );
+                    }
+                    MoEExpertsBackendImpl::Fast(FastExpertsWeights::load_unquantized(
+                        cfg, experts_vb, comm,
+                    )?)
                 }
-                MoEExpertsBackend::Fast => MoEExpertsBackendImpl::Fast(
-                    FastExpertsWeights::load_fused(cfg, vb, quantization_config)?,
-                ),
-                MoEExpertsBackend::Slow => MoEExpertsBackendImpl::Slow(SlowExpertsWeights::load(
-                    cfg,
-                    experts_vb,
-                    comm,
-                    quantization_config,
-                )?),
-            };
+            }
+            MoEExpertsBackend::Slow => MoEExpertsBackendImpl::Slow(SlowExpertsWeights::load(
+                cfg,
+                experts_vb,
+                comm,
+                quantization_config,
+            )?),
+        };
 
         Ok(Self::from_backend(backend_impl, cfg, comm, act))
     }
@@ -170,17 +190,13 @@ impl MoEExperts {
                 MoEExpertsBackendImpl::Cutile(CutileExpertsWeights::from_checkpoint(&ckpt)?)
             }
             MoEExpertsBackend::Fast => {
-                if ckpt.combined && quantization_config.is_none() {
-                    MoEExpertsBackendImpl::Fast(FastExpertsWeights::load_combined_stacked(
-                        cfg, experts_vb,
-                    )?)
-                } else if ckpt.combined {
+                if ckpt.combined && quantization_config.is_some() {
                     MoEExpertsBackendImpl::Slow(SlowExpertsWeights::load_combined_stacked(
                         cfg, experts_vb,
                     )?)
                 } else {
-                    MoEExpertsBackendImpl::Fast(FastExpertsWeights::load_direct_standard(
-                        cfg, experts_vb,
+                    MoEExpertsBackendImpl::Fast(FastExpertsWeights::load_unquantized(
+                        cfg, experts_vb, comm,
                     )?)
                 }
             }
@@ -257,8 +273,12 @@ impl MoEExperts {
             .forward(&forward, config)
             .map_err(|err| err.context("moe experts forward"))?;
 
-        // Apply all-reduce for tensor parallelism
-        if self.world_size > 1 {
+        // Sharded experts produce partial sums; replicated ones are already complete.
+        let sharded = match &self.backend {
+            MoEExpertsBackendImpl::Fast(w) => w.sharded,
+            _ => true,
+        };
+        if self.world_size > 1 && sharded {
             ys = self.all_reduce.sum_all_reduce(&ys)?;
         }
 

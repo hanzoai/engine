@@ -11,6 +11,24 @@ pub struct MoEExpertsConfig {
     pub moe_intermediate_size: usize,
 }
 
+/// One of the three expert projections.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExpertProj {
+    Gate,
+    Up,
+    Down,
+}
+
+impl ExpertProj {
+    pub(super) fn per_expert_name(self) -> &'static str {
+        match self {
+            Self::Gate => "gate_proj",
+            Self::Up => "up_proj",
+            Self::Down => "down_proj",
+        }
+    }
+}
+
 /// Which expert kernel runs the forward.
 #[derive(Clone, Copy)]
 pub(super) enum MoEExpertsBackend {

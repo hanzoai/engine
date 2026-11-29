@@ -1,8 +1,9 @@
 use hanzo_ml::{DType, Device, IndexOp, Result, Tensor, D};
 use hanzo_nn::Linear;
 use hanzo_quant::{
-    apply_immediate_isq, should_apply_immediate_isq, DummyLayer, FusedExperts, PackedExperts,
-    QuantMethod, QuantMethodConfig, QuantizedConfig, ShardedVarBuilder, UnquantLinear,
+    apply_immediate_isq, should_apply_immediate_isq, DummyLayer, DummyLayerInfo, FusedExperts,
+    PackedExperts, QuantMethod, QuantMethodConfig, QuantizedConfig, ShardedVarBuilder,
+    UnquantLinear,
 };
 use std::sync::Arc;
 
@@ -11,7 +12,7 @@ use crate::cuda::moe;
 use crate::layers::Activation;
 
 use super::checkpoint::ExpertCheckpoint;
-use super::config::MoEExpertsConfig;
+use super::config::{ExpertProj, MoEExpertsConfig};
 #[cfg(feature = "cuda")]
 use super::forward::MoECudaFastPath;
 use super::forward::{MoEForward, MoEForwardConfig};
@@ -39,6 +40,8 @@ pub(super) struct FastExpertsWeights {
     pub(super) fused_gate_proj: Arc<dyn QuantMethod>,
     pub(super) fused_up_proj: Arc<dyn QuantMethod>,
     pub(super) fused_down_proj: Arc<dyn QuantMethod>,
+    /// Sharded across ranks (partial sums needing an all-reduce) vs replicated.
+    pub(super) sharded: bool,
 }
 
 /// Loop-based experts (quantized fallback).
@@ -72,159 +75,122 @@ impl CutileExpertsWeights {
     }
 }
 
+/// Whether the checkpoint actually ships pre-quantized expert tensors. FP8 configs sometimes ship
+/// unquantized expert weights; the scale tensors are the tell.
+pub(super) fn experts_are_prequantized(
+    config: &Option<QuantizedConfig>,
+    experts_vb: &ShardedVarBuilder,
+) -> bool {
+    match config {
+        None => false,
+        Some(QuantizedConfig::Fp8 { .. }) => {
+            experts_vb.contains_tensor("gate_up_proj.weight_scale_inv")
+                || experts_vb
+                    .pp("0")
+                    .contains_tensor("gate_proj.weight_scale_inv")
+        }
+        Some(QuantizedConfig::Afq { .. } | QuantizedConfig::MXFP4 {}) => true,
+        Some(_) => false,
+    }
+}
+
 impl FastExpertsWeights {
-    pub(super) fn load_combined_stacked(
+    /// Load unquantized (or UQFF-placeholder) expert weights sequentially per projection
+    /// (`gate`, `up`, `down`), applying immediate ISQ to each projection before reading the next
+    /// to reduce peak RAM/VRAM during MoE checkpoint loading.
+    pub(super) fn load_unquantized(
         cfg: &MoEExpertsConfig,
         experts_vb: ShardedVarBuilder,
+        comm: &Arc<hanzo_quant::Comm>,
     ) -> Result<FastExpertsWeights> {
-        let num_experts = cfg.num_experts;
+        let combined = experts_vb.contains_tensor("gate_up_proj");
+        let per_expert = !combined && experts_vb.pp("0").contains_tensor("gate_proj.weight");
 
-        let isq_gate_up = should_apply_immediate_isq(&experts_vb.pp("gate_up_proj"));
-        let isq_down = should_apply_immediate_isq(&experts_vb.pp("down_proj"));
+        // UQFF loading: experts have no real tensors yet, create dummy layers that will be
+        // replaced during deserialization.
+        if !combined && !per_expert {
+            let expert0_vb = experts_vb.pp("0");
+            let is_uqff_dummy =
+                hanzo_quant::safetensors::is_uqff_dummy_tensor(&experts_vb, "gate_up_proj")
+                    || hanzo_quant::safetensors::is_uqff_dummy_tensor(
+                        &experts_vb,
+                        "gate_up_proj.weight",
+                    )
+                    || hanzo_quant::safetensors::is_uqff_dummy_tensor(
+                        &expert0_vb,
+                        "gate_proj.weight",
+                    );
+            if !is_uqff_dummy {
+                hanzo_ml::bail!(
+                    "Missing required expert weights at prefix `{}`: expected `gate_up_proj` or `0.gate_proj.weight`. Dummy layers are only allowed for tensors intentionally omitted while loading UQFF artifacts.",
+                    experts_vb.prefix()
+                );
+            }
+            let dummy = |context: &str| -> Result<Arc<dyn QuantMethod>> {
+                Ok(Arc::new(DummyLayer::placeholder(DummyLayerInfo {
+                    context: context.to_string(),
+                    prefix: expert0_vb.prefix(),
+                    missing_tensors: vec!["gate_proj.weight".to_string()],
+                })))
+            };
+            return Ok(FastExpertsWeights {
+                fused_gate_proj: dummy("fused_experts_gate_proj")?,
+                fused_up_proj: dummy("fused_experts_up_proj")?,
+                fused_down_proj: dummy("fused_experts_down_proj")?,
+                sharded: false,
+            });
+        }
 
-        // When immediate ISQ is active, load directly on CPU to avoid creating
-        // large GPU buffers that will be immediately copied to CPU for quantization.
-        // On unified memory systems (Metal), this prevents doubling memory usage.
-        let load_vb = if (isq_gate_up || isq_down) && !experts_vb.device().is_cpu() {
+        // ISQ predicates match source names, so the predicate VBs follow the on-disk layout.
+        let (vb_gate, vb_up, vb_down) = if combined {
+            let gate_up = experts_vb.pp("gate_up_proj");
+            (gate_up.clone(), gate_up, experts_vb.pp("down_proj"))
+        } else {
+            let expert0 = experts_vb.pp("0");
+            (
+                expert0.pp("gate_proj"),
+                expert0.pp("up_proj"),
+                expert0.pp("down_proj"),
+            )
+        };
+
+        // When immediate ISQ is active, read directly on CPU to avoid creating large GPU buffers
+        // that will be immediately copied back to CPU for quantization (critical on unified
+        // memory systems like Metal).
+        let isq = should_apply_immediate_isq(&vb_gate)
+            || should_apply_immediate_isq(&vb_up)
+            || should_apply_immediate_isq(&vb_down);
+        let read_vb = if isq && !experts_vb.device().is_cpu() {
             experts_vb.clone().set_device(Device::Cpu)
         } else {
             experts_vb.clone()
         };
 
-        let gate_up_proj = load_vb
-            .get(
-                (num_experts, cfg.hidden_size, cfg.moe_intermediate_size * 2),
-                "gate_up_proj",
-            )
-            .or_else(|_| {
-                load_vb
-                    .get(
-                        (num_experts, cfg.moe_intermediate_size * 2, cfg.hidden_size),
-                        "gate_up_proj",
-                    )
-                    .and_then(|t| t.transpose(1, 2)?.contiguous())
-            })?;
-        let down_proj_packed = load_vb
-            .get(
-                (num_experts, cfg.moe_intermediate_size, cfg.hidden_size),
-                "down_proj",
-            )
-            .or_else(|_| {
-                load_vb
-                    .get(
-                        (num_experts, cfg.hidden_size, cfg.moe_intermediate_size),
-                        "down_proj",
-                    )
-                    .and_then(|t| t.transpose(1, 2)?.contiguous())
-            })?;
+        let wrap = |w: Tensor| -> Result<Arc<dyn QuantMethod>> {
+            Ok(Arc::new(UnquantLinear::new(
+                QuantMethodConfig::Unquantized(Linear::new(w, None)),
+            )?))
+        };
+        let checkpoint = ExpertCheckpoint::new(cfg, read_vb, comm);
+        let load = |proj: ExpertProj, vb: ShardedVarBuilder| -> Result<Arc<dyn QuantMethod>> {
+            let mut w = checkpoint.stacked_proj(proj)?;
+            if !should_apply_immediate_isq(&vb) && !w.device().same_device(vb.device()) {
+                w = w.to_device(vb.device())?;
+            }
+            apply_immediate_isq(wrap(w)?, vb)
+        };
 
-        let gate_proj = gate_up_proj
-            .narrow(2, 0, cfg.moe_intermediate_size)?
-            .transpose(1, 2)?
-            .contiguous()?;
-        let up_proj = gate_up_proj
-            .narrow(2, cfg.moe_intermediate_size, cfg.moe_intermediate_size)?
-            .transpose(1, 2)?
-            .contiguous()?;
-        // Drop gate_up_proj early to free memory before creating more tensors
-        drop(gate_up_proj);
-        let down_proj = down_proj_packed.transpose(1, 2)?.contiguous()?;
-        drop(down_proj_packed);
-
-        let mut fused_gate_proj: Arc<dyn QuantMethod> = Arc::new(UnquantLinear::new(
-            QuantMethodConfig::Unquantized(Linear::new(gate_proj, None)),
-        )?);
-        let mut fused_up_proj: Arc<dyn QuantMethod> = Arc::new(UnquantLinear::new(
-            QuantMethodConfig::Unquantized(Linear::new(up_proj, None)),
-        )?);
-        let mut fused_down_proj: Arc<dyn QuantMethod> = Arc::new(UnquantLinear::new(
-            QuantMethodConfig::Unquantized(Linear::new(down_proj, None)),
-        )?);
-
-        // Pass the original-device VB (not CPU) so apply_immediate_isq targets
-        // the correct device for the quantized weights.
-        let vb_gate_up = experts_vb.pp("gate_up_proj");
-        let vb_down = experts_vb.pp("down_proj");
-        fused_gate_proj = apply_immediate_isq(fused_gate_proj, vb_gate_up.clone())?;
-        fused_up_proj = apply_immediate_isq(fused_up_proj, vb_gate_up)?;
-        fused_down_proj = apply_immediate_isq(fused_down_proj, vb_down)?;
+        // Load and ISQ each projection sequentially so only one unquantized projection tensor is
+        // materialized in memory at a time.
+        let fused_gate_proj = load(ExpertProj::Gate, vb_gate)?;
+        let fused_up_proj = load(ExpertProj::Up, vb_up)?;
+        let fused_down_proj = load(ExpertProj::Down, vb_down)?;
 
         Ok(FastExpertsWeights {
             fused_gate_proj,
             fused_up_proj,
             fused_down_proj,
-        })
-    }
-
-    pub(super) fn load_direct_standard(
-        cfg: &MoEExpertsConfig,
-        experts_vb: ShardedVarBuilder,
-    ) -> Result<FastExpertsWeights> {
-        let num_experts = cfg.num_experts;
-
-        // UQFF loading: experts have no real tensors yet, create dummy layers
-        // that will be replaced during deserialization.
-        if !experts_vb.pp("0").contains_tensor("gate_proj.weight") {
-            let fused_gate_proj: Arc<dyn QuantMethod> =
-                Arc::new(DummyLayer::new(QuantMethodConfig::Dummy)?);
-            let fused_up_proj: Arc<dyn QuantMethod> =
-                Arc::new(DummyLayer::new(QuantMethodConfig::Dummy)?);
-            let fused_down_proj: Arc<dyn QuantMethod> =
-                Arc::new(DummyLayer::new(QuantMethodConfig::Dummy)?);
-            return Ok(FastExpertsWeights {
-                fused_gate_proj,
-                fused_up_proj,
-                fused_down_proj,
-            });
-        }
-
-        // Real per-expert weights: load, stack, and optionally ISQ
-        let load_experts_vb =
-            if hanzo_quant::get_immediate_isq().is_some() && !experts_vb.device().is_cpu() {
-                experts_vb.clone().set_device(Device::Cpu)
-            } else {
-                experts_vb.clone()
-            };
-
-        let mut gate_proj_vec = Vec::with_capacity(num_experts);
-        let mut up_proj_vec = Vec::with_capacity(num_experts);
-        let mut down_proj_vec = Vec::with_capacity(num_experts);
-
-        for i in 0..num_experts {
-            let expert_vb = load_experts_vb.pp(i.to_string());
-            gate_proj_vec.push(expert_vb.get(
-                (cfg.moe_intermediate_size, cfg.hidden_size),
-                "gate_proj.weight",
-            )?);
-            up_proj_vec.push(expert_vb.get(
-                (cfg.moe_intermediate_size, cfg.hidden_size),
-                "up_proj.weight",
-            )?);
-            down_proj_vec.push(expert_vb.get(
-                (cfg.hidden_size, cfg.moe_intermediate_size),
-                "down_proj.weight",
-            )?);
-        }
-
-        let mut fused_gate_proj: Arc<dyn QuantMethod> = Arc::new(UnquantLinear::new(
-            QuantMethodConfig::Unquantized(Linear::new(Tensor::stack(&gate_proj_vec, 0)?, None)),
-        )?);
-        let mut fused_up_proj: Arc<dyn QuantMethod> = Arc::new(UnquantLinear::new(
-            QuantMethodConfig::Unquantized(Linear::new(Tensor::stack(&up_proj_vec, 0)?, None)),
-        )?);
-        let mut fused_down_proj: Arc<dyn QuantMethod> = Arc::new(UnquantLinear::new(
-            QuantMethodConfig::Unquantized(Linear::new(Tensor::stack(&down_proj_vec, 0)?, None)),
-        )?);
-
-        let expert0_vb = experts_vb.pp("0");
-        fused_gate_proj = apply_immediate_isq(fused_gate_proj, expert0_vb.pp("gate_proj"))?;
-        fused_up_proj = apply_immediate_isq(fused_up_proj, expert0_vb.pp("up_proj"))?;
-        fused_down_proj = apply_immediate_isq(fused_down_proj, expert0_vb.pp("down_proj"))?;
-
-        Ok(FastExpertsWeights {
-            fused_gate_proj,
-            fused_up_proj,
-            fused_down_proj,
+            sharded: comm.world_size() > 1,
         })
     }
 }
@@ -347,6 +313,7 @@ impl FastExpertsWeights {
             fused_gate_proj,
             fused_up_proj,
             fused_down_proj,
+            sharded: false,
         })
     }
 }
@@ -956,5 +923,197 @@ impl SlowExpertsWeights {
         }
 
         ys.reshape(forward.shape.flat())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use regex::Regex;
+
+    const E: usize = 4;
+    const INTER: usize = 6;
+    const HIDDEN: usize = 8;
+
+    fn write_st(path: &std::path::Path, tensors: Vec<(String, Tensor)>) {
+        hanzo_ml::safetensors::save(&tensors.into_iter().collect(), path).unwrap();
+    }
+
+    fn loader_vb(
+        path: &std::path::Path,
+        make_dummy_regexes: Option<Arc<Vec<Regex>>>,
+    ) -> ShardedVarBuilder {
+        unsafe {
+            hanzo_quant::ShardedSafeTensors::sharded(
+                &[path],
+                DType::F32,
+                &Device::Cpu,
+                make_dummy_regexes,
+                Arc::new(|_| true),
+            )
+            .unwrap()
+        }
+    }
+
+    fn assert_close(a: &Tensor, b: &Tensor) {
+        assert_eq!(a.dims(), b.dims(), "shape mismatch");
+        let diff = (a - b)
+            .unwrap()
+            .abs()
+            .unwrap()
+            .max_all()
+            .unwrap()
+            .to_scalar::<f32>()
+            .unwrap();
+        assert!(diff < 1e-5, "tensor mismatch: {diff}");
+    }
+
+    #[test]
+    fn fast_load_unquantized_matches_across_layouts() -> Result<()> {
+        let cfg = MoEExpertsConfig {
+            num_experts: E,
+            num_experts_per_tok: 2,
+            hidden_size: HIDDEN,
+            moe_intermediate_size: INTER,
+        };
+        let comm = Arc::new(hanzo_quant::Comm::from_device(
+            hanzo_quant::Id::new(),
+            &Device::Cpu,
+            0,
+            1,
+        )?);
+
+        let gate_up = Tensor::randn(0f32, 0.25f32, (E, 2 * INTER, HIDDEN), &Device::Cpu)?;
+        let expected_gate = gate_up.narrow(1, 0, INTER)?.contiguous()?;
+        let expected_up = gate_up.narrow(1, INTER, INTER)?.contiguous()?;
+        let down = Tensor::randn(0f32, 0.25f32, (E, HIDDEN, INTER), &Device::Cpu)?;
+        let xs_3d = Tensor::randn(0f32, 1f32, (3, 1, HIDDEN), &Device::Cpu)?;
+        let topk_ids = Tensor::new(&[[0u32, 2], [1, 3], [2, 0]], &Device::Cpu)?;
+
+        let check_weights = |w: &FastExpertsWeights| -> Result<Tensor> {
+            assert!(!w.sharded);
+            assert_close(&w.fused_gate_proj.dequantize_w()?, &expected_gate);
+            assert_close(&w.fused_up_proj.dequantize_w()?, &expected_up);
+            assert_close(&w.fused_down_proj.dequantize_w()?, &down);
+            let gate = w.fused_gate_proj.gather_forward(&xs_3d, &topk_ids)?;
+            let up = w.fused_up_proj.gather_forward(&xs_3d, &topk_ids)?;
+            w.fused_down_proj
+                .gather_forward(&(up * gate.silu()?)?, &topk_ids)
+        };
+
+        // Combined canonical
+        let dir_canon = tempfile::tempdir()?;
+        let file_canon = dir_canon.path().join("model.safetensors");
+        write_st(
+            &file_canon,
+            vec![
+                ("experts.gate_up_proj".to_string(), gate_up.clone()),
+                ("experts.down_proj".to_string(), down.clone()),
+            ],
+        );
+        let w_canon = FastExpertsWeights::load_unquantized(
+            &cfg,
+            loader_vb(&file_canon, None).pp("experts"),
+            &comm,
+        )?;
+        let out_canon = check_weights(&w_canon)?;
+
+        // Combined transposed
+        let dir_trans = tempfile::tempdir()?;
+        let file_trans = dir_trans.path().join("model.safetensors");
+        write_st(
+            &file_trans,
+            vec![
+                (
+                    "experts.gate_up_proj".to_string(),
+                    gate_up.transpose(1, 2)?.contiguous()?,
+                ),
+                (
+                    "experts.down_proj".to_string(),
+                    down.transpose(1, 2)?.contiguous()?,
+                ),
+            ],
+        );
+        let w_trans = FastExpertsWeights::load_unquantized(
+            &cfg,
+            loader_vb(&file_trans, None).pp("experts"),
+            &comm,
+        )?;
+        let out_trans = check_weights(&w_trans)?;
+
+        // Per-expert layout
+        let dir_per = tempfile::tempdir()?;
+        let file_per = dir_per.path().join("model.safetensors");
+        let mut tensors = Vec::new();
+        for i in 0..E {
+            tensors.push((
+                format!("experts.{i}.gate_proj.weight"),
+                gate_up.get(i)?.narrow(0, 0, INTER)?.contiguous()?,
+            ));
+            tensors.push((
+                format!("experts.{i}.up_proj.weight"),
+                gate_up.get(i)?.narrow(0, INTER, INTER)?.contiguous()?,
+            ));
+            tensors.push((format!("experts.{i}.down_proj.weight"), down.get(i)?));
+        }
+        write_st(&file_per, tensors);
+        let w_per = FastExpertsWeights::load_unquantized(
+            &cfg,
+            loader_vb(&file_per, None).pp("experts"),
+            &comm,
+        )?;
+        let out_per = check_weights(&w_per)?;
+
+        assert_close(&out_canon, &out_trans);
+        assert_close(&out_canon, &out_per);
+        Ok(())
+    }
+
+    #[test]
+    fn fast_load_unquantized_uqff_dummy_and_missing_error() -> Result<()> {
+        let cfg = MoEExpertsConfig {
+            num_experts: E,
+            num_experts_per_tok: 2,
+            hidden_size: HIDDEN,
+            moe_intermediate_size: INTER,
+        };
+        let comm = Arc::new(hanzo_quant::Comm::from_device(
+            hanzo_quant::Id::new(),
+            &Device::Cpu,
+            0,
+            1,
+        )?);
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("model.safetensors");
+        write_st(
+            &file,
+            vec![(
+                "unrelated".to_string(),
+                Tensor::zeros((1,), DType::F32, &Device::Cpu)?,
+            )],
+        );
+
+        // Missing weights without UQFF dummy regexes must return an error.
+        let err =
+            FastExpertsWeights::load_unquantized(&cfg, loader_vb(&file, None).pp("experts"), &comm);
+        assert!(err.is_err());
+
+        // UQFF dummy regex matching per-expert or combined weights creates dummy placeholders.
+        for pat in [
+            r"experts\.0\.gate_proj\.weight$",
+            r"experts\.gate_up_proj\.weight$",
+        ] {
+            let regexes = Arc::new(vec![Regex::new(pat).unwrap()]);
+            let w = FastExpertsWeights::load_unquantized(
+                &cfg,
+                loader_vb(&file, Some(regexes)).pp("experts"),
+                &comm,
+            )?;
+            assert!(w.fused_gate_proj.dummy_info().is_some());
+            assert!(w.fused_up_proj.dummy_info().is_some());
+            assert!(w.fused_down_proj.dummy_info().is_some());
+            assert!(!w.sharded);
+        }
+        Ok(())
     }
 }
