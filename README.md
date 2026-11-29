@@ -159,7 +159,7 @@ python3 scripts/smoke_zen_nano.py
 ```
 
 The script checks the UI entry page, its JavaScript bundle and the capabilities
-route. For the browser step, open <http://127.0.0.1:1234/ui/>, select
+route. For the browser step, open <http://127.0.0.1:1234/ui>, select
 `zen-nano` and send a short message. Confirm that the assistant reply renders.
 
 The first run downloads the model weights. If the weights are already on disk,

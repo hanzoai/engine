@@ -249,16 +249,16 @@ class ChatPage(HTMLParser):
 
 
 def check_ui(origin, timeout):
-    with request(origin, "/ui/", timeout, ("text/html",)) as response:
+    with request(origin, "/ui", timeout, ("text/html",)) as response:
         page = ChatPage()
         page.feed(bounded_read(response).decode("utf-8"))
     require(
-        page.app and page.module, "/ui/: missing the chat app mount or JavaScript entry"
+        page.app and page.module, "/ui: missing the chat app mount or JavaScript entry"
     )
     asset = urlsplit(urljoin("/ui/", page.module))
     require(
         not asset.scheme and not asset.netloc and asset.path.startswith("/ui/"),
-        "/ui/: expected a local JavaScript entry under /ui/",
+        "/ui: expected a local JavaScript entry under /ui/",
     )
     with request(
         origin, asset.path, timeout, ("text/javascript", "application/javascript")
@@ -267,7 +267,7 @@ def check_ui(origin, timeout):
     capabilities = read_json(origin, "/ui/v1/capabilities", timeout)
     require(
         type(capabilities.get("search_enabled")) is bool,
-        "/ui/: invalid chat capabilities",
+        "/ui: invalid chat capabilities",
     )
 
 
@@ -296,7 +296,7 @@ def main():
             check_embeddings,
             (args.embedding_url, args.embedding_model),
         ),
-        ("/ui/", check_ui, (args.chat_url,)),
+        ("/ui", check_ui, (args.chat_url,)),
     )
     failures = 0
     for label, check, check_args in checks:

@@ -53,7 +53,7 @@ class Handler(BaseHTTPRequestHandler):
                 "data": [{"index": i, "embedding": [0.2, 0.3]} for i in range(2)],
                 "usage": {"prompt_tokens": 5, "total_tokens": 5},
             }
-        elif self.path == "/ui/":
+        elif self.path == "/ui":
             self.reply(
                 "text/html",
                 b'<div id="app"></div><script type="module" src="./entry.js"></script>',
