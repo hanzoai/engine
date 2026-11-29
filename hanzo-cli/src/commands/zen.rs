@@ -1,6 +1,6 @@
 //! `hanzo-engine zen`: pinned Zen models in the shared Hugging Face cache.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::{bail, Result};
 use comfy_table::{presets::UTF8_FULL, Cell, ContentArrangement, Table};
@@ -222,7 +222,7 @@ mod tests {
 
     #[test]
     fn only_commands_that_change_the_state_wait_for_its_lock() {
-        let dir = PathBuf::from("b");
+        let dir = std::path::PathBuf::from("b");
         assert!(changes_state(&ZenCommand::Pull { id: None }));
         assert!(changes_state(&ZenCommand::Rollback));
         assert!(changes_state(&ZenCommand::Import { dir: dir.clone() }));
