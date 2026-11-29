@@ -40,6 +40,10 @@ enum Range {
     Ignore,
     // 206 Partial Content, but the whole file from byte 0, as `Content-Range` then says.
     FromZero,
+    // 206 one byte before the asked offset, as `Content-Range` then says.
+    OneEarly,
+    // 206 from the asked offset with no `Content-Range` at all.
+    NoContentRange,
 }
 
 /// Serves `/<repo>/resolve/<rev>/<file>` and records each request as `<path> <range start or ->`.
@@ -83,10 +87,16 @@ impl FakeHub {
                     continue;
                 };
                 let asked = range.map(|r| r.parse::<usize>().unwrap()).unwrap_or(0);
-                let start = if mode == Range::Honour { asked } else { 0 };
+                let start = match mode {
+                    Range::Honour | Range::NoContentRange => asked,
+                    Range::OneEarly => asked.saturating_sub(1),
+                    Range::Ignore | Range::FromZero => 0,
+                };
                 let partial = asked > 0 && mode != Range::Ignore;
                 let chunk = &body[start.min(body.len())..];
-                let status = if partial {
+                let status = if partial && mode == Range::NoContentRange {
+                    "206 Partial Content".to_string()
+                } else if partial {
                     format!(
                         "206 Partial Content\r\ncontent-range: bytes {start}-{}/{}",
                         body.len() - 1,
@@ -269,6 +279,28 @@ fn a_partial_answer_from_the_wrong_offset_is_not_appended() {
     );
     let model = store.pull(&pin(), &hub.endpoint, false).unwrap();
     assert_eq!(fs::read(model.weights).unwrap(), WEIGHTS);
+}
+
+#[test]
+fn a_partial_answer_at_another_offset_or_without_a_range_restarts_the_file() {
+    for mode in [Range::OneEarly, Range::NoContentRange] {
+        let root = tempfile::tempdir().unwrap();
+        let store = ModelStore::new(root.path());
+        fs::create_dir_all(repo(root.path()).join("blobs")).unwrap();
+        fs::write(part(root.path()), &WEIGHTS[..7]).unwrap();
+        let hub = FakeHub::start(
+            vec![
+                ("zen-test.gguf", WEIGHTS.to_vec()),
+                ("LICENSE", LICENSE.to_vec()),
+                ("NOTICE", NOTICE.to_vec()),
+            ],
+            mode,
+        );
+        let model = store.pull(&pin(), &hub.endpoint, false).unwrap();
+        assert_eq!(fs::read(model.weights).unwrap(), WEIGHTS);
+        let fresh = format!("/zenlm/zen-test/resolve/{REVISION}/zen-test.gguf -");
+        assert!(hub.requests().contains(&fresh), "{:?}", hub.requests());
+    }
 }
 
 #[cfg(unix)]

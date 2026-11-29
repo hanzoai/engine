@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use super::{io_err, lock_file, ZenError};
 
 const STATE_PATH: &str = ".cache/hanzo/zen/state.json";
-const LOCK_EXT: &str = "lock";
+const LOCK_EXT: &str = "json.lock";
 
 /// Which pin `zen:auto` loads, and the one it replaced, for rollback.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

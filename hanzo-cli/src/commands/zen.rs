@@ -1,6 +1,6 @@
 //! `hanzo-engine zen`: pinned Zen models in the shared Hugging Face cache.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Result};
 use comfy_table::{presets::UTF8_FULL, Cell, ContentArrangement, Table};
@@ -20,7 +20,15 @@ pub fn run_zen(cmd: ZenCommand, cpu: bool) -> Result<()> {
     let store = ModelStore::shared()?;
     let state_path = default_state_path()?;
     let mut lock = ZenState::lock(&state_path)?;
-    let _held = lock.write()?;
+    // Readers need no lock: the state is replaced by rename, never written in place.
+    let _held = if changes_state(&cmd) {
+        if lock.try_write().is_err() {
+            eprintln!("Waiting for another `hanzo-engine zen` command to finish");
+        }
+        Some(lock.write()?)
+    } else {
+        None
+    };
     let mut state = ZenState::load(&state_path)?;
     let hw = Hardware::from_system(&collect_system_info(), cpu);
 
@@ -136,6 +144,19 @@ pub fn run_zen(cmd: ZenCommand, cpu: bool) -> Result<()> {
     }
 }
 
+fn changes_state(cmd: &ZenCommand) -> bool {
+    match cmd {
+        ZenCommand::Pull { .. }
+        | ZenCommand::Use { .. }
+        | ZenCommand::Rollback
+        | ZenCommand::Import { .. } => true,
+        ZenCommand::List
+        | ZenCommand::Select { .. }
+        | ZenCommand::Verify { .. }
+        | ZenCommand::Export { .. } => false,
+    }
+}
+
 fn activate_if_fits(
     pin: &ZenPin,
     hw: &Hardware,
@@ -193,4 +214,23 @@ fn list(catalog: &Catalog, store: &ModelStore, state: &ZenState, hw: &Hardware) 
         store.root().display()
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_commands_that_change_the_state_wait_for_its_lock() {
+        let dir = PathBuf::from("b");
+        assert!(changes_state(&ZenCommand::Pull { id: None }));
+        assert!(changes_state(&ZenCommand::Rollback));
+        assert!(changes_state(&ZenCommand::Import { dir: dir.clone() }));
+        assert!(!changes_state(&ZenCommand::List));
+        assert!(!changes_state(&ZenCommand::Verify { id: None }));
+        assert!(!changes_state(&ZenCommand::Export {
+            id: "x".into(),
+            dir
+        }));
+    }
 }

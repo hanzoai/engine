@@ -101,9 +101,20 @@ impl ModelStore {
             .join(format!("{}.{LOCK_EXT}", pin.id))
     }
 
+    /// `hanzo-zen/`, made a real directory: a link there would aim every load dir outside the cache.
+    fn load_root(&self) -> Result<PathBuf, ZenError> {
+        let root = self.root.join(LOAD_DIR);
+        if fs::symlink_metadata(&root).is_ok_and(|m| !m.is_dir()) {
+            remove_if_present(&root)?;
+        }
+        fs::create_dir_all(&root).map_err(io_err(format!("creating {}", root.display())))?;
+        Ok(root)
+    }
+
     /// Verify the pin, then point its load directory at exactly those files.
     pub fn prepare_load(&self, pin: &ZenPin) -> Result<VerifiedModel, ZenError> {
         self.verify(pin)?;
+        self.load_root()?;
         let dir = self.load_dir(pin);
         let mut lock = lock_file(&self.load_lock(pin))?;
         let _held = lock
@@ -186,6 +197,10 @@ impl ModelStore {
     ) -> Result<(), ZenError> {
         for pin in pins {
             let dir = self.load_dir(pin);
+            if fs::symlink_metadata(&dir).is_err() {
+                continue;
+            }
+            self.load_root()?;
             let mut lock = lock_file(&self.load_lock(pin))?;
             let _held = lock
                 .write()
@@ -905,6 +920,39 @@ pub(crate) mod tests {
             .file_type()
             .is_symlink());
         assert_eq!(fs::read(model.weights).unwrap(), WEIGHTS);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_load_root_that_is_a_link_is_replaced_not_followed() {
+        let root = tempfile::tempdir().unwrap();
+        let store = ModelStore::new(root.path());
+        let pin = pin();
+        installed(&store, &pin);
+        let outside = tempfile::tempdir().unwrap();
+        let victim = outside.path().join(&pin.id);
+        fs::create_dir_all(&victim).unwrap();
+        fs::write(victim.join("thesis.tex"), b"user data").unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.path().join(LOAD_DIR)).unwrap();
+        store.prepare_load(&pin).unwrap();
+        assert_eq!(fs::read(victim.join("thesis.tex")).unwrap(), b"user data");
+        fs::remove_dir_all(root.path().join(LOAD_DIR)).unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.path().join(LOAD_DIR)).unwrap();
+        store.remove_load_dirs([&pin]).unwrap();
+        assert_eq!(fs::read(victim.join("thesis.tex")).unwrap(), b"user data");
+    }
+
+    #[test]
+    fn removing_load_dirs_drops_the_links_and_skips_pins_never_loaded() {
+        let root = tempfile::tempdir().unwrap();
+        let store = ModelStore::new(root.path());
+        let pin = pin();
+        store.remove_load_dirs([&pin]).unwrap();
+        assert!(!root.path().join(LOAD_DIR).exists());
+        installed(&store, &pin);
+        store.prepare_load(&pin).unwrap();
+        store.remove_load_dirs([&pin]).unwrap();
+        assert!(!store.load_dir(&pin).exists());
     }
 
     #[test]

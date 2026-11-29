@@ -1574,8 +1574,9 @@ Every response strictly separates `inference`, advisory `recommendation`
   hashes, then renames and links. Replacing an entry deletes the linked blob only when it is the pin's
   own `blobs/<sha256>`; anything else it links to is just unlinked. A 206 is appended only when its
   `Content-Range` starts at the requested byte, and a resumed file that fails its digest is fetched
-  once more from 0. Nothing in the cache is opened, listed or removed through a symlink: the `.part`
-  and `.import` temps and the load dir are checked with `symlink_metadata` and created `create_new`.
+  once more from 0. The `.part` and `.import` temps are never opened through a symlink (`create_new`,
+  append with `O_NOFOLLOW`), and a symlink at `hanzo-zen/` or `hanzo-zen/<pin>` is removed, not
+  followed, before a load or `cache delete` lists or removes anything under it.
 - **Loading is local and fails closed.** `-m zen:<id>` / `-m zen:auto` is resolved in
   `resolve_model_type` (and `from-config`) to the snapshot directory as a local path, after checking
   memory (RAM only under `--cpu`) and re-hashing every file, then rebuilding `<cache>/hanzo-zen/<pin>/`
@@ -1585,8 +1586,9 @@ Every response strictly separates `inference`, advisory `recommendation`
   `force_hf_hub_offline()`, so adapters, UQFF and drafters reached through `hf::get_file` stay local.
   Non-text model kinds, `tune` (nothing to tune in a pre-quantized GGUF), `quantize`, `train` and
   `distill` refuse `zen:`; the legacy `hanzo-server` binary does not know the prefix.
-- **Locks** (fd-lock, advisory): every `zen` command holds `state.json.lock` for its whole run, so
-  pulls, `use` and `rollback` serialize; `prepare_load` holds `hanzo-zen/<pin>.lock`, so concurrent
+- **Locks** (fd-lock, advisory): `zen pull`, `use`, `rollback` and `import` hold `state.json.lock`
+  for their whole run, so they serialize (a waiter says so); readers take no lock, since `save`
+  replaces the file by rename; `prepare_load` holds `hanzo-zen/<pin>.lock`, so concurrent
   loads of one pin do not delete each other's link temps. Not covered: the moment between hashing and
   the loader opening the files, and HTTP `reload_model` (no re-hash).
 - **Memory budget**: RAM free, or the largest device's free memory; a unified-memory device (Metal,
