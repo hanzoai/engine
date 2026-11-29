@@ -30,6 +30,8 @@ serde_json.workspace = true
 hanzo-flash-attn = { workspace = true, optional = true }
 dirs.workspace = true
 hf-hub.workspace = true
+hex.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
 tokenizers.workspace = true
 hanzo-tokenizer.workspace = true
@@ -108,6 +110,7 @@ parking_lot.workspace = true
 ahash.workspace = true
 num-traits.workspace = true
 libc.workspace = true
+fd-lock.workspace = true
 bm25.workspace = true
 rubato.workspace = true
 rustfft.workspace = true

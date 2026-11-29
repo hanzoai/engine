@@ -21,7 +21,7 @@ use args::{resolve_model_type, resolve_quantize_model_type, CacheCommand, Cli, C
 use commands::{
     run_bench, run_board, run_cache_delete, run_cache_list, run_distill_cmd, run_doctor,
     run_from_config, run_interactive, run_login, run_quantize, run_server, run_train, run_tune,
-    BenchArgs, DistillRunConfig, TrainRunConfig,
+    run_zen, BenchArgs, DistillRunConfig, TrainRunConfig,
 };
 
 const LOG_TARGETS: &[&str] = &[
@@ -126,7 +126,7 @@ async fn main() -> Result<()> {
             json,
             emit_config,
         } => {
-            let model_type = resolve_model_type(model_type, default_model)?;
+            let model_type = args::resolve_tune_model_type(model_type, default_model)?;
             run_tune(model_type, cli.global, profile, json, emit_config).await?;
         }
 
@@ -142,6 +142,7 @@ async fn main() -> Result<()> {
             seed,
             sample_prompt,
         } => {
+            args::refuse_zen(&model, "train")?;
             run_train(TrainRunConfig {
                 model,
                 data,
@@ -171,6 +172,8 @@ async fn main() -> Result<()> {
             seed,
             sample_prompt,
         } => {
+            args::refuse_zen(&teacher, "distill")?;
+            args::refuse_zen(&student, "distill")?;
             run_distill_cmd(DistillRunConfig {
                 teacher,
                 student,
@@ -196,6 +199,8 @@ async fn main() -> Result<()> {
             CacheCommand::List => run_cache_list()?,
             CacheCommand::Delete { model_id } => run_cache_delete(&model_id)?,
         },
+
+        Command::Zen { cmd, cpu } => run_zen(cmd, cpu)?,
 
         Command::Bench {
             model_type,

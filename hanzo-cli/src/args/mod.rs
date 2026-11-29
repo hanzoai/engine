@@ -264,6 +264,16 @@ pub enum Command {
         cmd: CacheCommand,
     },
 
+    /// Pinned Zen models: pick one for this machine, pull or import it verified, run it offline
+    Zen {
+        #[command(subcommand)]
+        cmd: ZenCommand,
+
+        /// Count RAM only when sizing and activating a pin, as `run --cpu` will
+        #[arg(long, global = true)]
+        cpu: bool,
+    },
+
     /// Run performance benchmarks for plain model generation.
     Bench {
         #[command(subcommand)]
@@ -376,6 +386,55 @@ pub enum ClusterAction {
         /// Extra args forwarded verbatim to `hanzo serve` (pass after `--`).
         #[arg(last = true)]
         engine_args: Vec<String>,
+    },
+}
+
+/// `hanzo-engine zen` subcommands. Every file is checked against the sha256 compiled into this binary.
+#[derive(Subcommand, Clone)]
+pub enum ZenCommand {
+    /// List the pinned models, what each needs, and which are downloaded or active
+    List,
+
+    /// Show which pin this machine's memory selects, without changing anything
+    Select {
+        /// Output JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Download a pin (default: the one `select` picks) into the shared cache, verify it, activate it
+    Pull {
+        /// Pin id from `zen list`
+        id: Option<String>,
+    },
+
+    /// Re-hash a pin's files (default: the active one)
+    Verify {
+        /// Pin id from `zen list`
+        id: Option<String>,
+    },
+
+    /// Make an installed pin active; the current one becomes the rollback target
+    Use {
+        /// Pin id from `zen list`
+        id: String,
+    },
+
+    /// Swap back to the previously active pin
+    Rollback,
+
+    /// Write a verified pin to a new directory for carrying to an offline machine
+    Export {
+        /// Pin id from `zen list`
+        id: String,
+        /// Directory to create
+        dir: PathBuf,
+    },
+
+    /// Install a bundle written by `zen export`, verifying every file against this binary's pins
+    Import {
+        /// Bundle directory
+        dir: PathBuf,
     },
 }
 
@@ -495,10 +554,107 @@ pub fn resolve_model_type(
     model_type: Option<ModelType>,
     default_model: DefaultModelOptions,
 ) -> anyhow::Result<ModelType> {
+    resolve_zen_model(chosen_model_type(model_type, default_model)?)
+}
+
+/// The model for `tune`, which sizes ISQ and device maps for a model and has nothing to tune in a pin.
+pub fn resolve_tune_model_type(
+    model_type: Option<ModelType>,
+    default_model: DefaultModelOptions,
+) -> anyhow::Result<ModelType> {
+    let model_type = chosen_model_type(model_type, default_model)?;
+    refuse_zen(model_id(&model_type), "tune")?;
+    Ok(model_type)
+}
+
+fn chosen_model_type(
+    model_type: Option<ModelType>,
+    default_model: DefaultModelOptions,
+) -> anyhow::Result<ModelType> {
     match model_type {
         Some(mt) => Ok(mt),
         None => default_model.into_model_type(),
     }
+}
+
+fn zen_name(model_type: &ModelType) -> Option<&str> {
+    model_id(model_type).strip_prefix(hanzo_engine::zen::ZEN_MODEL_PREFIX)
+}
+
+fn model_id(model_type: &ModelType) -> &str {
+    match model_type {
+        ModelType::Auto { model, .. }
+        | ModelType::Text { model, .. }
+        | ModelType::Multimodal { model, .. }
+        | ModelType::Diffusion { model, .. }
+        | ModelType::Speech { model, .. }
+        | ModelType::Embedding { model, .. } => &model.model_id,
+        ModelType::Animation { model_id, .. } => model_id,
+    }
+}
+
+/// Commands that read a model for something other than inference take no pinned Zen model.
+pub fn refuse_zen(model_id: &str, command: &str) -> anyhow::Result<()> {
+    if model_id.starts_with(hanzo_engine::zen::ZEN_MODEL_PREFIX) {
+        anyhow::bail!(
+            "`{command}` does not take `-m {model_id}`; pinned Zen models are for run, serve, bench and from-config"
+        );
+    }
+    Ok(())
+}
+
+/// Point `-m zen:<id|auto>` at the pin's verified load dir and GGUF; other models pass through.
+pub fn resolve_zen_model(mut model_type: ModelType) -> anyhow::Result<ModelType> {
+    let Some(name) = zen_name(&model_type).map(str::to_string) else {
+        return Ok(model_type);
+    };
+    let (model, format, device) = match &mut model_type {
+        ModelType::Auto {
+            model,
+            format,
+            device,
+            ..
+        }
+        | ModelType::Text {
+            model,
+            format,
+            device,
+            ..
+        } => (model, format, device),
+        _ => anyhow::bail!(
+            "`-m zen:{name}` is a pinned Zen text model; load it without a model subcommand, or with `auto` or `text`"
+        ),
+    };
+    if format.quantized_file.is_some()
+        || format.tok_model_id.is_some()
+        || model.tokenizer.is_some()
+        || matches!(format.format, Some(ModelFormat::Plain | ModelFormat::Ggml))
+    {
+        anyhow::bail!(
+            "`-m zen:{name}` pins its own weights and tokenizer; drop -f, --tok-model-id, -t and --format"
+        );
+    }
+    let (pin, verified) = hanzo_engine::zen::resolve_local(&name, device.cpu)?;
+    tracing::info!(
+        "zen:{name} -> {} ({}@{}), verified {}",
+        pin.id,
+        pin.repo,
+        pin.revision,
+        verified.dir.display()
+    );
+    load_verified(model, format, pin, &verified);
+    Ok(model_type)
+}
+
+fn load_verified(
+    model: &mut ModelSourceOptions,
+    format: &mut FormatOptions,
+    pin: &hanzo_engine::zen::ZenPin,
+    verified: &hanzo_engine::zen::VerifiedModel,
+) {
+    model.model_id = verified.dir.display().to_string();
+    format.format = Some(ModelFormat::Gguf);
+    format.quantized_file = Some(pin.weights.path.clone());
 }
 
 fn parse_default_arch(s: &str) -> Result<DefaultArch, String> {
@@ -1238,4 +1394,134 @@ fn build_draft_model_selected(
         max_seq_len,
         max_batch_size,
     })
+}
+
+#[cfg(test)]
+mod zen_tests {
+    use super::*;
+
+    fn resolve(argv: &[&str]) -> anyhow::Result<ModelType> {
+        match Cli::try_parse_from(argv).unwrap().command {
+            Command::Run {
+                model_type,
+                default_model,
+                ..
+            } => resolve_model_type(model_type, default_model),
+            _ => unreachable!("tests parse `run`"),
+        }
+    }
+
+    fn refused(argv: &[&str], needle: &str) {
+        let err = resolve(argv).err().expect("must be refused").to_string();
+        assert!(err.contains(needle), "{err}");
+    }
+
+    #[test]
+    fn zen_refuses_options_that_would_pick_other_weights() {
+        refused(
+            &["hanzo", "run", "-m", "zen:auto", "-f", "x.gguf"],
+            "pins its own",
+        );
+        refused(
+            &["hanzo", "run", "-m", "zen:auto", "--tok-model-id", "a/b"],
+            "pins its own",
+        );
+        refused(
+            &["hanzo", "run", "-m", "zen:auto", "--format", "plain"],
+            "pins its own",
+        );
+    }
+
+    #[test]
+    fn zen_is_refused_for_model_kinds_it_cannot_serve() {
+        refused(
+            &["hanzo", "run", "diffusion", "-m", "zen:auto"],
+            "pinned Zen text model",
+        );
+        refused(
+            &["hanzo", "run", "speech", "-m", "zen:auto"],
+            "pinned Zen text model",
+        );
+    }
+
+    #[test]
+    fn other_model_ids_pass_through_untouched() {
+        match resolve(&["hanzo", "run", "-m", "Qwen/Qwen3-4B"]).unwrap() {
+            ModelType::Auto { model, format, .. } => {
+                assert_eq!(model.model_id, "Qwen/Qwen3-4B");
+                assert!(format.quantized_file.is_none());
+            }
+            _ => panic!("expected auto"),
+        }
+    }
+
+    #[test]
+    fn a_resolved_pin_loads_its_verified_dir_as_gguf() {
+        let Command::Run {
+            model_type: None,
+            default_model,
+            ..
+        } = Cli::try_parse_from(["hanzo", "run", "-m", "zen:auto"])
+            .unwrap()
+            .command
+        else {
+            unreachable!("tests parse `run`")
+        };
+        let ModelType::Auto {
+            mut model,
+            mut format,
+            ..
+        } = default_model.into_model_type().unwrap()
+        else {
+            panic!("expected auto")
+        };
+        let pin = &hanzo_engine::zen::Catalog::embedded().unwrap().pins[0];
+        let verified = hanzo_engine::zen::VerifiedModel {
+            dir: "/cache/hanzo-zen/pin".into(),
+            weights: "/cache/hanzo-zen/pin/w.gguf".into(),
+        };
+        load_verified(&mut model, &mut format, pin, &verified);
+        assert_eq!(model.model_id, "/cache/hanzo-zen/pin");
+        assert!(matches!(format.format, Some(ModelFormat::Gguf)));
+        assert_eq!(
+            format.quantized_file.as_deref(),
+            Some(pin.weights.path.as_str())
+        );
+    }
+
+    #[test]
+    fn tune_refuses_a_pinned_zen_model() {
+        let Command::Tune {
+            model_type,
+            default_model,
+            ..
+        } = Cli::try_parse_from(["hanzo", "tune", "-m", "zen:auto"])
+            .unwrap()
+            .command
+        else {
+            unreachable!("parses `tune`")
+        };
+        let err = resolve_tune_model_type(model_type, default_model)
+            .err()
+            .expect("tune must refuse zen:")
+            .to_string();
+        assert!(err.contains("`tune` does not take"), "{err}");
+    }
+
+    #[test]
+    fn zen_subcommands_take_cpu() {
+        let Command::Zen { cpu, .. } = Cli::try_parse_from(["hanzo", "zen", "select", "--cpu"])
+            .unwrap()
+            .command
+        else {
+            unreachable!("parses `zen`")
+        };
+        assert!(cpu);
+    }
+
+    #[test]
+    fn commands_that_do_not_resolve_zen_refuse_it() {
+        assert!(refuse_zen("zen:auto", "quantize").is_err());
+        assert!(refuse_zen("Qwen/Qwen3-4B", "quantize").is_ok());
+    }
 }

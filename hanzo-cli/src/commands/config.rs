@@ -292,7 +292,7 @@ async fn build_model_configs(
     let cpu = cpu_setting.unwrap_or(false);
 
     for entry in models {
-        let mut model_type = entry.to_model_type(cpu);
+        let mut model_type = crate::args::resolve_zen_model(entry.to_model_type(cpu))?;
         let matformer = MatformerSelection {
             config_path: entry
                 .matformer_config_path

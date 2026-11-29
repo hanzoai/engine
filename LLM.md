@@ -1555,3 +1555,55 @@ identity, generative model revision, preferences, policy prior and hard admissib
 a caller cannot override these through the request (`#[serde(deny_unknown_fields)]`).
 Every response strictly separates `inference`, advisory `recommendation`
 (`advisory_only: true`), and `execution_authorized: false`.
+
+## Pinned Zen models: verified bootstrap and offline inference (`hanzo_engine::zen`)
+
+- **The binary is the trust root.** `hanzo-engine/src/zen/catalog.json` is compiled in; it pins each
+  model to a 40-hex commit, and every file (weights, `LICENSE`, `NOTICE`) to a size and sha256.
+  Licences outside `apache-2.0`/`mit` are refused when the catalog is read, and an Apache-2.0 pin must
+  ship `NOTICE` (section 4(d)). A bundle manifest names only pin, repo and commit, never a digest:
+  import hashes every file against the compiled pin. There is no signature beyond the binary's own.
+- **Shared cache, the hub's own layout.** Files live in the Hugging Face hub cache
+  (`hf_hub_cache_dir()`), `models--org--name/{blobs,snapshots/<commit>}`, so `hanzo-engine cache list`
+  and other hub clients see them. Only `~/.cache/hanzo/zen/state.json` (active + previous pin) is ours.
+- **Pull is our own small downloader, not hf-hub's.** hf-hub builds blob and pointer paths from the
+  server's `etag` and `x-repo-commit` headers, unchecked, and copies the body to EOF; a hostile mirror
+  (`HF_ENDPOINT`) could write or delete outside the cache. `ModelStore::pull` GETs
+  `{endpoint}/{repo}/resolve/{commit}/{path}` with reqwest (which reads `NO_PROXY`), writes only to
+  `blobs/<pinned sha256>.part`, reads at most the pinned size, resumes with `Range` (a 200 restarts),
+  hashes, then renames and links. Replacing an entry deletes the linked blob only when it is the pin's
+  own `blobs/<sha256>`; anything else it links to is just unlinked. A 206 is appended only when its
+  `Content-Range` starts at the requested byte, and a resumed file that fails its digest is fetched
+  once more from 0. The `.part` and `.import` temps are never opened through a symlink (`create_new`,
+  append with `O_NOFOLLOW`), and a symlink at `hanzo-zen/` or `hanzo-zen/<pin>` is removed, not
+  followed, before a load or `cache delete` lists or removes anything under it.
+- **Loading is local and fails closed.** `-m zen:<id>` / `-m zen:auto` is resolved in
+  `resolve_model_type` (and `from-config`) to the snapshot directory as a local path, after checking
+  memory (RAM only under `--cpu`) and re-hashing every file, then rebuilding `<cache>/hanzo-zen/<pin>/`
+  as hard links to exactly the pinned files (the GGUF loader reads optional configs it finds beside the
+  weights, and the shared snapshot may hold other clients' files); that directory is the `-m` path. A missing, corrupt or
+  too-big pin is an error naming the fix, never a download or a remote model. Resolving also calls
+  `force_hf_hub_offline()`, so adapters, UQFF and drafters reached through `hf::get_file` stay local.
+  Non-text model kinds, `tune` (nothing to tune in a pre-quantized GGUF), `quantize`, `train` and
+  `distill` refuse `zen:`; the legacy `hanzo-server` binary does not know the prefix.
+- **Locks** (fd-lock, advisory): `zen pull`, `use`, `rollback` and `import` hold `state.json.lock`
+  for their whole run, so they serialize (a waiter says so); readers take no lock, since `save`
+  replaces the file by rename; `prepare_load` holds `hanzo-zen/<pin>.lock`, so concurrent
+  loads of one pin do not delete each other's link temps. Not covered: the moment between hashing and
+  the loader opening the files, and HTTP `reload_model` (no re-hash).
+- **Memory budget**: RAM free, or the largest device's free memory; a unified-memory device (Metal,
+  integrated CUDA) is capped at RAM free, because Metal's figure only subtracts this process's own
+  allocations. `zen select/pull/use/rollback --cpu` count RAM alone, as `run --cpu` does.
+- **Not done yet**: model signatures, loopback auth on `serve` (it binds 0.0.0.0 and
+  advertises over mDNS by default), a Windows/Linux accelerator inventory beyond `doctor`'s, GPU
+  memory peaks, and the 8 GB Apple Silicon latency, thermal and physical-device receipts.
+- **Pins are tested, not listed.** A variant is pinned only after it answers known-answer prompts
+  correctly at temperature 0 (offline, in `unshare -rn`). zen6-nano-2b (both `PTQ1_0` and `PQ2_0`, at
+  `e1652791`) failed: it answers "Zen 6 Nano" for the capital of France and 6969 for 17x23, identically
+  in both quant formats, so the defect is in the weights, not a kernel. 4B and 9B `PQ2_0` pass.
+- **`memory_bytes`** is the highest peak resident set observed (CPU `bench` at 2,048 prompt tokens, and
+  `serve` answering short prompts) times 1.25, rounded up to 256 MiB: 4B 2,324 MiB -> 3.00 GiB, 9B
+  3,295 MiB -> 4.25 GiB. The 9B's 512-token peak (2,716) would have under-sized it by 0.75 GiB. Re-measure
+  when a pin changes. CPU prefill is ~4-5 tokens/s on a 4-core Xeon, so long-prompt runs take minutes.
+- **Testing pull needs no network**: `hanzo-engine/tests/zen_pull.rs` runs a local fake hub (tampered
+  bytes, oversized bodies, resume, a hub that ignores Range, bad partials, links pointing outside).

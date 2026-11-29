@@ -14,6 +14,7 @@ mod run;
 pub(crate) mod serve;
 mod train;
 mod tune;
+mod zen;
 
 pub use bench::{run_bench, BenchArgs};
 pub use board::run_board;
@@ -27,3 +28,4 @@ pub use run::run_interactive;
 pub use serve::run_server;
 pub use train::{run_train, TrainRunConfig};
 pub use tune::run_tune;
+pub use zen::run_zen;

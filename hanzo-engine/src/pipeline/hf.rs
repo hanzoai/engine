@@ -2,6 +2,7 @@ use std::{
     env, fs,
     io::Read,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 use anyhow::{anyhow, Result};
@@ -17,16 +18,34 @@ use super::FileListCache;
 /// to the Hugging Face Hub. Only cached files are used.
 pub const HF_HUB_OFFLINE_ENV: &str = "HF_HUB_OFFLINE";
 
+static FORCED_OFFLINE: AtomicBool = AtomicBool::new(false);
+
+/// Make every hub access in this process local-only from now on, whatever `HF_HUB_OFFLINE` says.
+pub fn force_hf_hub_offline() {
+    FORCED_OFFLINE.store(true, Ordering::SeqCst);
+}
+
+/// Why hub access is local-only, for the errors that say so.
+fn offline_reason() -> String {
+    if FORCED_OFFLINE.load(Ordering::SeqCst) {
+        "a pinned `zen:` model is loaded in this process, so Hugging Face access is local-only"
+            .into()
+    } else {
+        format!("`{HF_HUB_OFFLINE_ENV}` is set")
+    }
+}
+
 /// Returns true when the user has requested fully-offline operation via
 /// `HF_HUB_OFFLINE`. Accepted truthy values: `1`, `true`, `yes`, `on`
 /// (case-insensitive). Anything else, or unset, is treated as online.
 pub fn is_hf_hub_offline() -> bool {
-    matches!(
-        env::var(HF_HUB_OFFLINE_ENV)
-            .ok()
-            .map(|v| v.trim().to_ascii_lowercase()),
-        Some(ref v) if matches!(v.as_str(), "1" | "true" | "yes" | "on")
-    )
+    FORCED_OFFLINE.load(Ordering::SeqCst)
+        || matches!(
+            env::var(HF_HUB_OFFLINE_ENV)
+                .ok()
+                .map(|v| v.trim().to_ascii_lowercase()),
+            Some(ref v) if matches!(v.as_str(), "1" | "true" | "yes" | "on")
+        )
 }
 
 fn offline_repo(model_id: &Path, revision: &str) -> Repo {
@@ -48,8 +67,9 @@ pub(crate) fn offline_missing_file_error(
     revision: &str,
 ) -> anyhow::Error {
     anyhow!(
-        "`{HF_HUB_OFFLINE_ENV}` is set but `{file}` for `{}` (revision `{revision}`) was not found in the local Hugging Face cache. \
-         Unset `{HF_HUB_OFFLINE_ENV}` or pre-download the file (e.g. via `huggingface-cli download`).",
+        "{} but `{file}` for `{}` (revision `{revision}`) was not found in the local Hugging Face cache. \
+         Pre-download the file (e.g. via `huggingface-cli download`).",
+        offline_reason(),
         model_id.display()
     )
 }
@@ -358,12 +378,14 @@ pub(crate) fn list_repo_files(
         }
         if should_error {
             return Err(anyhow!(
-                "`{HF_HUB_OFFLINE_ENV}` is set but no cached file list or snapshot was found for `{}` (revision `{revision}`).",
+                "{} but no cached file list or snapshot was found for `{}` (revision `{revision}`).",
+                offline_reason(),
                 model_id.display()
             ));
         }
         warn!(
-            "`{HF_HUB_OFFLINE_ENV}` is set and no local Hugging Face cache was found for `{}` (revision `{revision}`)",
+            "{} and no local Hugging Face cache was found for `{}` (revision `{revision}`)",
+            offline_reason(),
             model_id.display()
         );
         return Ok(Vec::new());
