@@ -180,7 +180,9 @@ pub(super) fn token_bytes_to_string(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use hf_hub::{api::sync::ApiBuilder, Repo, RepoType};
+    use std::io::Write;
+
+    use tempfile::NamedTempFile;
 
     use super::*;
 
@@ -211,35 +213,67 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "fixtures not mirrored: hanzoai/engine-test-fixtures requires private HF fixture repo"]
     fn test_tiktoken_conversion() -> anyhow::Result<()> {
-        if std::env::var("HF_TOKEN").map_or(true, |t| t.is_empty()) {
-            eprintln!("skipping: HF_TOKEN not set (gated hanzoai/engine-test-fixtures repo)");
-            return Ok(());
+        let mut model_file = NamedTempFile::new()?;
+        let mut ranks: HashMap<Vec<u8>, u32> = HashMap::new();
+
+        // All 256 single-byte base tokens so arbitrary UTF-8 roundtrips losslessly.
+        for b in 0u8..=255 {
+            let tok = [b];
+            writeln!(model_file, "{} {}", STANDARD.encode(tok), b)?;
+            ranks.insert(tok.to_vec(), u32::from(b));
         }
-        let api = ApiBuilder::new()
-            .with_token(std::env::var("HF_TOKEN").ok().filter(|t| !t.is_empty()))
-            .with_progress(true)
-            .build()
-            .unwrap();
-        let api = api.repo(Repo::with_revision(
-            "hanzoai/engine-test-fixtures".to_string(),
-            RepoType::Model,
-            "main".to_string(),
-        ));
 
-        let converted_tokenizer = {
-            let tokenizer_filename = api.get("tokenizer_llama3.model").unwrap();
-            convert_tiktoken_to_tokenizers(tokenizer_filename).unwrap()
-        };
+        // Blank line to verify parser tolerates empty lines.
+        writeln!(model_file)?;
 
-        let truth_tokenizer = {
-            let tokenizer_filename = api.get("tokenizer_llama3.json").unwrap();
-            Tokenizer::from_file(tokenizer_filename).unwrap()
-        };
+        // Multi-byte BPE tokens in valid merge order (every split has both halves present).
+        let merged_tokens: &[&[u8]] = &[
+            b"He",
+            b"ll",
+            b"Hell",
+            b"Hello",
+            b" w",
+            b"or",
+            b"ld",
+            b" wor",
+            b" world",
+            b"Th",
+            b"The",
+            b" q",
+            b"ui",
+            b"ck",
+            b" qui",
+            b" quick",
+            b"12",
+            b"123",
+            b"45",
+            b"456",
+            b" R",
+            b"us",
+            b" Ru",
+            b" Rus",
+            b" Rust",
+            // UTF-8 bytes of "🦀" = [0xF0, 0x9F, 0xA6, 0x80]
+            b"\xf0\x9f",
+            b"\xa6\x80",
+            b"\xf0\x9f\xa6\x80",
+        ];
 
-        // Test a few more cases to ensure basic functionality
-        let test_cases = vec![
+        for (offset, tok) in merged_tokens.iter().enumerate() {
+            let rank = 256u32 + offset as u32;
+            writeln!(model_file, "{} {}", STANDARD.encode(tok), rank)?;
+            ranks.insert(tok.to_vec(), rank);
+        }
+        model_file.flush()?;
+
+        let converted_tokenizer = convert_tiktoken_to_tokenizers(model_file.path())?;
+        assert_eq!(
+            converted_tokenizer.get_vocab_size(false),
+            256 + merged_tokens.len()
+        );
+
+        let test_cases = [
             "The quick brown fox",
             "Hello, world!",
             "123456",
@@ -248,23 +282,48 @@ mod tests {
         ];
 
         for test_case in test_cases {
-            let converted_enc = converted_tokenizer
+            let enc = converted_tokenizer
                 .encode(test_case, false)
-                .map_err(|e| anyhow!("Failed to encode '{}': {}", test_case, e))?;
-            let truth_enc = truth_tokenizer
-                .encode(test_case, false)
-                .map_err(|e| anyhow!("Failed to encode '{}': {}", test_case, e))?;
-
-            // Just ensure both tokenizers produce some output
+                .map_err(|e| anyhow!("Failed to encode '{test_case}': {e}"))?;
             assert!(
-                !converted_enc.get_ids().is_empty(),
+                !enc.get_ids().is_empty(),
                 "Converted tokenizer produced empty output for '{test_case}'"
             );
-            assert!(
-                !truth_enc.get_ids().is_empty(),
-                "Truth tokenizer produced empty output for '{test_case}'"
-            );
+            let decoded = converted_tokenizer
+                .decode(enc.get_ids(), false)
+                .map_err(|e| anyhow!("Failed to decode '{test_case}': {e}"))?;
+            assert_eq!(decoded, test_case, "Roundtrip mismatch for '{test_case}'");
         }
+
+        // Verify BPE merges and tiktoken regex splitting (`\p{N}{1,3}`) took effect.
+        let hello_world = converted_tokenizer
+            .encode("Hello, world!", false)
+            .map_err(|e| anyhow!("{e}"))?;
+        assert_eq!(
+            hello_world.get_ids(),
+            &[
+                ranks[b"Hello".as_slice()],
+                ranks[b",".as_slice()],
+                ranks[b" world".as_slice()],
+                ranks[b"!".as_slice()],
+            ]
+        );
+
+        let digits = converted_tokenizer
+            .encode("123456", false)
+            .map_err(|e| anyhow!("{e}"))?;
+        assert_eq!(
+            digits.get_ids(),
+            &[ranks[b"123".as_slice()], ranks[b"456".as_slice()]]
+        );
+
+        let crab_rust = converted_tokenizer
+            .encode("🦀 Rust", false)
+            .map_err(|e| anyhow!("{e}"))?;
+        assert_eq!(
+            crab_rust.get_ids(),
+            &[ranks["🦀".as_bytes()], ranks[b" Rust".as_slice()],]
+        );
 
         Ok(())
     }

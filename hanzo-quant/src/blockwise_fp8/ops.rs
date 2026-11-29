@@ -1000,9 +1000,8 @@ mod tests {
     use half::bf16;
     use hanzo_ml::{DType, Device, Result, Tensor};
     use hanzo_nn::{Linear, Module};
-    use hf_hub::{api::sync::ApiBuilder, Repo, RepoType};
 
-    use crate::{blockwise_fp8::ops, safetensors::MmapedSafetensors};
+    use crate::blockwise_fp8::ops;
 
     #[test]
     fn test_fp8_blockwise_dequant() -> Result<()> {
@@ -1251,49 +1250,122 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(feature = "cuda")]
     #[test]
     fn test_blockwise_fp8_gemm() -> Result<()> {
+        use crate::quantize::Fp8Mode;
+
         let dev = Device::cuda_if_available(0)?;
-
-        let api = ApiBuilder::new().with_progress(true).build().unwrap();
-        let api = api.repo(Repo::with_revision(
-            "hanzoai/engine-test-fixtures".to_string(),
-            RepoType::Model,
-            "main".to_string(),
-        ));
-
-        let filename = api.get("test_fp8.safetensors").unwrap();
-        let vb = unsafe { MmapedSafetensors::new(filename)? };
-
-        let weight = vb.load("weight", &dev, None)?;
-        assert_eq!((7168, 2048), weight.dims2()?);
-        assert_eq!(DType::F8E4M3, weight.dtype());
-
-        let scale = vb.load("scale", &dev, None)?;
-        assert_eq!((56, 16), scale.dims2()?);
-        assert_eq!(DType::F32, scale.dtype());
-
+        let (m, n, k) = (16usize, 256usize, 256usize);
         let weight_block_size = vec![128, 128];
 
-        // in dim is 2048.
-        let xs = Tensor::randn(0f32, 1f32, (32, 2048), &dev)?.to_dtype(DType::BF16)?;
+        // Deterministic synthetic FP8 weights, per-128x128 block scales, and activations.
+        let weight_vals: Vec<f32> = (0..(n * k))
+            .map(|i| (((i * 37 + 13) % 29) as f32 - 14.0) * 0.5)
+            .collect();
+        let weight_cpu =
+            Tensor::from_vec(weight_vals, (n, k), &Device::Cpu)?.to_dtype(DType::F8E4M3)?;
+        let scale_cpu = Tensor::from_vec(vec![0.02f32, 0.03, 0.015, 0.025], (2, 2), &Device::Cpu)?;
+        let xs_vals: Vec<f32> = (0..(m * k))
+            .map(|i| (((i * 19 + 7) % 23) as f32 - 11.0) * 0.1)
+            .collect();
+        let xs_cpu = Tensor::from_vec(xs_vals, (m, k), &Device::Cpu)?.to_dtype(DType::BF16)?;
 
-        let truth = {
-            let weight_dq =
-                ops::fp8_blockwise_dequantize(&weight, &scale, weight_block_size, DType::BF16)?;
+        let weight = weight_cpu.to_device(&dev)?;
+        assert_eq!((n, k), weight.dims2()?);
+        assert_eq!(DType::F8E4M3, weight.dtype());
 
-            let lin_dq = Linear::new(weight_dq, None);
-            lin_dq.forward(&xs)?
-        };
+        let scale = scale_cpu.to_device(&dev)?;
+        assert_eq!((n / 128, k / 128), scale.dims2()?);
+        assert_eq!(DType::F32, scale.dtype());
 
-        // TODO: will be adding real blockwise fp8 gemm shortly ;)
-        assert_eq!((32, 7168), truth.dims2()?);
+        let xs = xs_cpu.to_device(&dev)?;
+
+        // Exact F32 dequantized matmul reference.
+        let weight_dq_f32 =
+            ops::fp8_blockwise_dequantize(&weight, &scale, weight_block_size.clone(), DType::F32)?;
+        let ref_f32 = xs.to_dtype(DType::F32)?.matmul(&weight_dq_f32.t()?)?;
+        assert_eq!((m, n), ref_f32.dims2()?);
+
+        // BF16 dequantized linear forward: verify exact matmul accuracy against F32 matmul of
+        // the BF16-rounded weights, and verify bounded BF16 rounding drift vs exact F32 dequant.
+        let weight_dq_bf16 =
+            ops::fp8_blockwise_dequantize(&weight, &scale, weight_block_size.clone(), DType::BF16)?;
+        let lin_bf16 = Linear::new(weight_dq_bf16.clone(), None).forward(&xs)?;
+        assert_eq!((m, n), lin_bf16.dims2()?);
+        assert_eq!(DType::BF16, lin_bf16.dtype());
+        let ref_bf16_weights_f32 = xs
+            .to_dtype(DType::F32)?
+            .matmul(&weight_dq_bf16.to_dtype(DType::F32)?.t()?)?;
+        assert_within_ulp(
+            "blockwise_fp8_linear_bf16",
+            &lin_bf16,
+            &ref_bf16_weights_f32,
+        )?;
+
+        let ref_vec = ref_f32
+            .to_device(&Device::Cpu)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        let lin_vec = lin_bf16
+            .to_dtype(DType::F32)?
+            .to_device(&Device::Cpu)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        let rms = (ref_vec.iter().map(|v| v * v).sum::<f32>() / ref_vec.len() as f32).sqrt();
+        let lin_max_diff = ref_vec
+            .iter()
+            .zip(lin_vec.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f32, f32::max);
+        assert!(
+            lin_max_diff <= rms * 0.05 + 1e-2,
+            "BF16 linear diverged from F32 dequant matmul: max_abs_diff={lin_max_diff}, rms={rms}"
+        );
+
+        // W8A8 reference path (FP8-quantized activations + blockwise FP8 weights) on CPU.
+        let w8a8_ref = ops::w8a8_reference(
+            &xs_cpu,
+            &weight_cpu,
+            &scale_cpu,
+            &weight_block_size,
+            Fp8Mode::Linear,
+        )?;
+        assert_eq!((m, n), w8a8_ref.dims2()?);
+        assert_eq!(DType::BF16, w8a8_ref.dtype());
+
+        let w8a8_vec = w8a8_ref
+            .to_dtype(DType::F32)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        let max_abs_diff = ref_vec
+            .iter()
+            .zip(w8a8_vec.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f32, f32::max);
+        assert!(
+            max_abs_diff <= rms * 0.15 + 1e-2,
+            "w8a8 reference diverged from F32 matmul: max_abs_diff={max_abs_diff}, rms={rms}"
+        );
+
+        #[cfg(feature = "cuda")]
+        if dev.is_cuda() {
+            let cuda_out = ops::fp8_blockwise_matmul(
+                &xs,
+                &weight,
+                &scale,
+                &weight_block_size,
+                Fp8Mode::Linear,
+            )?;
+            assert_eq!((m, n), cuda_out.dims2()?);
+            assert_eq!(DType::BF16, cuda_out.dtype());
+            assert_within_ulp("blockwise_fp8_gemm_cuda", &cuda_out, &w8a8_ref)?;
+        }
 
         Ok(())
     }
 
     /// Random block-FP8 weights [.., N, K] with scales around a real checkpoint's.
+    #[cfg(feature = "cuda")]
     fn fp8_weight(shape: &[usize], dev: &Device) -> Result<(Tensor, Tensor)> {
         let n = shape[shape.len() - 2];
         let k = shape[shape.len() - 1];

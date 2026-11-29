@@ -392,103 +392,54 @@ impl TryFrom<Normalizer<'_>> for NormalizerWrapper {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+    use std::io::Cursor;
+
     use anyhow::Result;
-    use hf_hub::{api::sync::ApiBuilder, Repo, RepoType};
+    use hanzo_ml::quantized::gguf_file::{self, Value};
     use tokenizers::Tokenizer;
 
-    #[allow(dead_code)]
-    #[derive(Debug)]
-    enum TokenizerType {
-        /// Mistral v0.1 tokenizer
-        Llama,
-        Replit,
-        Gpt2,
-        Rwkv,
-    }
-
-    fn get_gguf_tokenizer(tokenizer: TokenizerType) -> Result<Tokenizer> {
-        match tokenizer {
-            TokenizerType::Llama => {
-                let api = ApiBuilder::new()
-                    .with_token(std::env::var("HF_TOKEN").ok().filter(|t| !t.is_empty()))
-                    .with_progress(true)
-                    .build()
-                    .unwrap();
-                let api = api.repo(Repo::with_revision(
-                    "hanzoai/engine-test-fixtures".to_string(),
-                    RepoType::Model,
-                    "main".to_string(),
-                ));
-
-                let filename = api.get("llama_gguf_tokenizer.json").unwrap();
-                let tokenizer = Tokenizer::from_file(filename).expect("Valid tokenizer");
-                Ok(tokenizer)
-            }
-            TokenizerType::Gpt2 => {
-                let api = ApiBuilder::new()
-                    .with_token(std::env::var("HF_TOKEN").ok().filter(|t| !t.is_empty()))
-                    .with_progress(true)
-                    .build()
-                    .unwrap();
-                let api = api.repo(Repo::with_revision(
-                    "hanzoai/engine-test-fixtures".to_string(),
-                    RepoType::Model,
-                    "main".to_string(),
-                ));
-
-                let filename = api.get("gpt2_gguf_tokenizer.json").unwrap();
-                let tokenizer = Tokenizer::from_file(filename).expect("Valid tokenizer");
-                Ok(tokenizer)
-            }
-            other => anyhow::bail!("Cannot get testing HF tokenizer for type {other:?}"),
-        }
-    }
-
-    fn get_hf_tokenizer(tokenizer: TokenizerType) -> Result<Tokenizer> {
-        match tokenizer {
-            TokenizerType::Llama => {
-                let api = ApiBuilder::new()
-                    .with_token(std::env::var("HF_TOKEN").ok().filter(|t| !t.is_empty()))
-                    .with_progress(true)
-                    .build()
-                    .unwrap();
-                let api = api.repo(Repo::with_revision(
-                    "hanzoai/engine-test-fixtures".to_string(),
-                    RepoType::Model,
-                    "main".to_string(),
-                ));
-
-                let tokenizer_filename = api.get("tokenizer.json").unwrap();
-                Ok(Tokenizer::from_file(tokenizer_filename).unwrap())
-            }
-            TokenizerType::Gpt2 => {
-                let api = ApiBuilder::new()
-                    .with_token(std::env::var("HF_TOKEN").ok().filter(|t| !t.is_empty()))
-                    .with_progress(true)
-                    .build()
-                    .unwrap();
-                let api = api.repo(Repo::with_revision(
-                    "hanzoai/engine-test-fixtures".to_string(),
-                    RepoType::Model,
-                    "main".to_string(),
-                ));
-
-                let tokenizer_filename = api.get("tokenizer_gpt2.json").unwrap();
-                Ok(Tokenizer::from_file(tokenizer_filename).unwrap())
-            }
-            other => anyhow::bail!("Cannot get testing HF tokenizer for type {other:?}"),
-        }
-    }
+    use super::{convert_gguf_to_hf_tokenizer, Content, GgufTokenizerConversion};
 
     // A tokenizer stress passage: ASCII punctuation, a newline, emoji (single, compound and a ZWJ
     // sequence), CJK and pinyin with tone marks.
     fn get_test_passage() -> String {
-        let passage = "Hello, world! \n🚀 (normal) 😶‍🌫️ (compound emoji, zwj sequence) ✅ (emoji as single token)\n你好世界！\nNǐ hǎo shìjiè!";
-
-        passage.to_owned()
+        "Hello, world! \n🚀 (normal) 😶‍🌫️ (compound emoji, zwj sequence) ✅ (emoji as single token)\n你好世界！\nNǐ hǎo shìjiè!".to_owned()
     }
 
-    // The provided passage should encode and decode back into the same passage string:
+    fn build_gguf_tokenizer(metadata: &[(&str, &Value)]) -> Result<GgufTokenizerConversion> {
+        let mut buf = Cursor::new(Vec::new());
+        gguf_file::write(&mut buf, metadata, &[])?;
+        let mut cur = Cursor::new(buf.into_inner());
+        let mut readers = [&mut cur];
+        let content = Content::from_readers(&mut readers)?;
+        convert_gguf_to_hf_tokenizer(&content)
+    }
+
+    /// GPT-2 byte-to-unicode table (maps all 256 bytes to distinct printable Unicode chars).
+    fn gpt2_byte_to_char() -> [char; 256] {
+        let mut bs: Vec<u8> = Vec::with_capacity(256);
+        bs.extend(b'!'..=b'~');
+        bs.extend(0xA1u8..=0xACu8);
+        bs.extend(0xAEu8..=0xFFu8);
+
+        let mut cs: Vec<u32> = bs.iter().map(|&b| b as u32).collect();
+        let mut n = 0u32;
+        for b in 0u8..=255 {
+            if !bs.contains(&b) {
+                bs.push(b);
+                cs.push(256 + n);
+                n += 1;
+            }
+        }
+
+        let mut table = ['\0'; 256];
+        for (b, c) in bs.into_iter().zip(cs) {
+            table[b as usize] = char::from_u32(c).unwrap();
+        }
+        table
+    }
+
     fn codec_roundtrip(
         tokenizer: &Tokenizer,
         passage: &str,
@@ -512,97 +463,259 @@ mod tests {
             .map_err(anyhow::Error::msg)
     }
 
-    #[test]
-    #[ignore = "fixtures not mirrored: hanzoai/engine-test-fixtures does not exist on HF (404) and the repo it was copied from is not public"]
-    fn test_encode_decode_llama() -> Result<()> {
-        if std::env::var("HF_TOKEN").map_or(true, |t| t.is_empty()) {
-            eprintln!("skipping: HF_TOKEN not set (gated hanzoai/engine-test-fixtures repo)");
-            return Ok(());
+    fn synthetic_llama_tokenizer() -> Result<GgufTokenizerConversion> {
+        let mut tokens: Vec<String> = Vec::new();
+        let mut scores: Vec<f32> = Vec::new();
+        let mut token_types: Vec<i32> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+
+        let mut push = |tok: String, score: f32, ty: i32| {
+            if seen.insert(tok.clone()) {
+                tokens.push(tok);
+                scores.push(score);
+                token_types.push(ty);
+            }
+        };
+
+        // Special tokens: UNK=0, BOS=1, EOS=2, extra control token=3
+        push("<unk>".to_string(), 0.0, 2);
+        push("<s>".to_string(), 0.0, 3);
+        push("</s>".to_string(), 0.0, 3);
+        push("<|im_end|>".to_string(), 0.0, 3);
+
+        // Full 256 byte-fallback tokens so arbitrary UTF-8 (emoji, CJK, accents) roundtrips.
+        for b in 0u8..=255 {
+            push(format!("<0x{b:02X}>"), -10.0, 1);
         }
-        use rand::rng;
-        use rand::seq::SliceRandom;
 
+        // High-priority subword pieces to exercise Unigram Viterbi segmentation.
+        for (piece, score) in [
+            ("▁Hello", -1.0),
+            ("▁world", -1.0),
+            ("▁the", -1.0),
+            ("▁quick", -1.0),
+            ("▁brown", -1.0),
+            ("▁fox", -1.0),
+            ("▁", -3.0),
+            (",", -2.0),
+            ("!", -2.0),
+        ] {
+            push(piece.to_string(), score, 1);
+        }
+
+        // Printable ASCII characters.
+        for b in b'!'..=b'~' {
+            push((b as char).to_string(), -5.0, 1);
+        }
+
+        let arch = Value::String("llama".to_string());
+        let model = Value::String("llama".to_string());
+        let tokens_val = Value::Array(tokens.into_iter().map(Value::String).collect());
+        let scores_val = Value::Array(scores.into_iter().map(Value::F32).collect());
+        let types_val = Value::Array(token_types.into_iter().map(Value::I32).collect());
+        let unk_id = Value::U32(0);
+        let bos_id = Value::U32(1);
+        let eos_id = Value::U32(2);
+
+        build_gguf_tokenizer(&[
+            ("general.architecture", &arch),
+            ("tokenizer.ggml.model", &model),
+            ("tokenizer.ggml.tokens", &tokens_val),
+            ("tokenizer.ggml.scores", &scores_val),
+            ("tokenizer.ggml.token_type", &types_val),
+            ("tokenizer.ggml.unknown_token_id", &unk_id),
+            ("tokenizer.ggml.bos_token_id", &bos_id),
+            ("tokenizer.ggml.eos_token_id", &eos_id),
+        ])
+    }
+
+    fn synthetic_gpt2_tokenizer() -> Result<GgufTokenizerConversion> {
+        let byte_to_char = gpt2_byte_to_char();
+
+        let mut tokens: Vec<String> = Vec::new();
+        let mut token_types: Vec<i32> = Vec::new();
+        let mut merges: Vec<String> = Vec::new();
+
+        // Special tokens: EOS/BOS=0, UNK=1, extra control token=2
+        tokens.push("<|endoftext|>".to_string());
+        token_types.push(3);
+        tokens.push("<|unk|>".to_string());
+        token_types.push(2);
+        tokens.push("<|pad|>".to_string());
+        token_types.push(3);
+
+        // Base 256 byte-level single-character tokens.
+        for ch in byte_to_char {
+            tokens.push(ch.to_string());
+            token_types.push(1);
+        }
+
+        // Add BPE merges and their merged tokens in priority order.
+        let space = byte_to_char[b' ' as usize];
+        let merge_pairs = [
+            ("H".to_string(), "e".to_string()),
+            ("l".to_string(), "l".to_string()),
+            ("He".to_string(), "ll".to_string()),
+            ("Hell".to_string(), "o".to_string()),
+            (space.to_string(), "w".to_string()),
+            ("o".to_string(), "r".to_string()),
+            ("l".to_string(), "d".to_string()),
+            (format!("{space}w"), "or".to_string()),
+            (format!("{space}wor"), "ld".to_string()),
+            ("t".to_string(), "h".to_string()),
+            ("th".to_string(), "e".to_string()),
+            (space.to_string(), "t".to_string()),
+            (format!("{space}t"), "h".to_string()),
+            (format!("{space}th"), "e".to_string()),
+        ];
+
+        for (lhs, rhs) in merge_pairs {
+            merges.push(format!("{lhs} {rhs}"));
+            tokens.push(format!("{lhs}{rhs}"));
+            token_types.push(1);
+        }
+
+        let arch = Value::String("gpt2".to_string());
+        let model = Value::String("gpt2".to_string());
+        let tokens_val = Value::Array(tokens.into_iter().map(Value::String).collect());
+        let merges_val = Value::Array(merges.into_iter().map(Value::String).collect());
+        let types_val = Value::Array(token_types.into_iter().map(Value::I32).collect());
+        let bos_id = Value::U32(0);
+        let eos_id = Value::U32(0);
+        let unk_id = Value::U32(1);
+
+        build_gguf_tokenizer(&[
+            ("general.architecture", &arch),
+            ("tokenizer.ggml.model", &model),
+            ("tokenizer.ggml.tokens", &tokens_val),
+            ("tokenizer.ggml.merges", &merges_val),
+            ("tokenizer.ggml.token_type", &types_val),
+            ("tokenizer.ggml.bos_token_id", &bos_id),
+            ("tokenizer.ggml.eos_token_id", &eos_id),
+            ("tokenizer.ggml.unknown_token_id", &unk_id),
+        ])
+    }
+
+    #[test]
+    fn test_encode_decode_llama() -> Result<()> {
+        let conv = synthetic_llama_tokenizer()?;
+        assert_eq!(conv.unk.as_deref(), Some("<unk>"));
+        assert_eq!(conv.bos.as_deref(), Some("<s>"));
+        assert_eq!(conv.eos.as_deref(), Some("</s>"));
+
+        let tokenizer = &conv.tokenizer;
         let passage = get_test_passage();
-        let hf_tokenizer = get_hf_tokenizer(TokenizerType::Llama)?;
-        let gguf_tokenizer = get_gguf_tokenizer(TokenizerType::Llama)?;
 
-        // Without adding special tokens
-        let hf_decoded = codec_roundtrip(&hf_tokenizer, passage.as_str(), false)?;
-        let gguf_decoded = codec_roundtrip(&gguf_tokenizer, passage.as_str(), false)?;
-        assert_eq!(hf_decoded, gguf_decoded);
-        assert_eq!(passage, gguf_decoded);
+        // Exact roundtrip across ASCII, newlines, emoji, ZWJ, CJK, and pinyin via ByteFallback.
+        let decoded = codec_roundtrip(tokenizer, &passage, false)?;
+        assert_eq!(decoded, passage);
 
-        // With special tokens added
-        // SKIPPED:
-        // - Bugged the GGUF tokenizer does not prepend `<s> `
-        // - Due to HF tokenizer using BPE (tokenizer.json) while GGUF tokenizer uses Unigram (metadata)?
-        /*
-        let hf_decoded = codec_roundtrip(&hf_tokenizer, passage.as_str(), true)?;
-        let gguf_decoded = codec_roundtrip(&gguf_tokenizer, passage.as_str(), true)?;
-        assert_eq!(hf_decoded, gguf_decoded);
-        */
+        // Verify Unigram picks multi-character subword pieces instead of single bytes.
+        let enc = tokenizer
+            .encode("Hello, world!", false)
+            .map_err(anyhow::Error::msg)?;
+        assert_eq!(enc.get_tokens(), &["▁Hello", ",", "▁world", "!"]);
+        let enc_fast = tokenizer
+            .encode_fast("Hello, world!", false)
+            .map_err(anyhow::Error::msg)?;
+        assert_eq!(enc_fast.get_ids(), enc.get_ids());
+        assert_eq!(
+            decode(tokenizer, enc_fast.get_ids(), true)?,
+            "Hello, world!"
+        );
 
-        #[allow(clippy::cast_possible_truncation)]
-        let mut tokens = (0..hf_tokenizer.get_vocab_size(false) as u32).collect::<Vec<_>>();
-        tokens.shuffle(&mut rng());
-
-        // Without skipping special tokens
-        let hf_decoded = decode(&hf_tokenizer, &tokens, false)?;
-        let gguf_decoded = decode(&gguf_tokenizer, &tokens, false)?;
-        assert_eq!(hf_decoded, gguf_decoded);
-
-        // With skipping special tokens
-        let hf_decoded = decode(&hf_tokenizer, &tokens, true)?;
-        let gguf_decoded = decode(&gguf_tokenizer, &tokens, true)?;
-        assert_eq!(hf_decoded, gguf_decoded);
+        // Verify special tokens (BOS/EOS + token_type != 1) are retained vs stripped.
+        let hello_id = tokenizer.token_to_id("▁Hello").unwrap();
+        let world_id = tokenizer.token_to_id("▁world").unwrap();
+        let im_end_id = tokenizer.token_to_id("<|im_end|>").unwrap();
+        let with_special = [1u32, hello_id, world_id, im_end_id, 2u32];
+        let kept = decode(tokenizer, &with_special, false)?;
+        assert!(kept.contains("<s>"), "expected BOS in {kept:?}");
+        assert!(kept.contains("<|im_end|>"), "expected special in {kept:?}");
+        assert!(kept.contains("</s>"), "expected EOS in {kept:?}");
+        let stripped = decode(tokenizer, &with_special, true)?;
+        assert_eq!(stripped, "Hello world");
 
         Ok(())
     }
 
     #[test]
-    #[ignore = "fixtures not mirrored: hanzoai/engine-test-fixtures does not exist on HF (404) and the repo it was copied from is not public"]
     fn test_encode_decode_gpt2() -> Result<()> {
-        if std::env::var("HF_TOKEN").map_or(true, |t| t.is_empty()) {
-            eprintln!("skipping: HF_TOKEN not set (gated hanzoai/engine-test-fixtures repo)");
-            return Ok(());
-        }
-        use rand::rng;
-        use rand::seq::SliceRandom;
+        let conv = synthetic_gpt2_tokenizer()?;
+        assert_eq!(conv.bos.as_deref(), Some("<|endoftext|>"));
+        assert_eq!(conv.eos.as_deref(), Some("<|endoftext|>"));
+        assert_eq!(conv.unk.as_deref(), Some("<|unk|>"));
 
+        let tokenizer = &conv.tokenizer;
         let passage = get_test_passage();
-        let hf_tokenizer = get_hf_tokenizer(TokenizerType::Gpt2)?;
-        let gguf_tokenizer = get_gguf_tokenizer(TokenizerType::Gpt2)?;
 
-        // Without adding special tokens
-        let hf_decoded = codec_roundtrip(&hf_tokenizer, passage.as_str(), false)?;
-        let gguf_decoded = codec_roundtrip(&gguf_tokenizer, passage.as_str(), false)?;
-        assert_eq!(hf_decoded, gguf_decoded);
-        assert_eq!(passage, gguf_decoded);
+        // Exact roundtrip across ASCII, newlines, emoji, ZWJ, CJK, and pinyin via ByteLevel.
+        let decoded = codec_roundtrip(tokenizer, &passage, false)?;
+        assert_eq!(decoded, passage);
 
-        // With special tokens added
-        // SKIPPED:
-        // - Bugged the GGUF tokenizer does not prepend `<s> `
-        // - Due to HF tokenizer using BPE (tokenizer.json) while GGUF tokenizer uses Unigram (metadata)?
-        /*
-        let hf_decoded = codec_roundtrip(&hf_tokenizer, passage.as_str(), true)?;
-        let gguf_decoded = codec_roundtrip(&gguf_tokenizer, passage.as_str(), true)?;
-        assert_eq!(hf_decoded, gguf_decoded);
-        */
+        // Verify BPE merges are applied in priority order.
+        let enc = tokenizer
+            .encode("Hello, world!", false)
+            .map_err(anyhow::Error::msg)?;
+        assert_eq!(enc.get_tokens(), &["Hello", ",", "Ġworld", "!"]);
+        let enc_fast = tokenizer
+            .encode_fast("Hello, world!", false)
+            .map_err(anyhow::Error::msg)?;
+        assert_eq!(enc_fast.get_ids(), enc.get_ids());
+        assert_eq!(
+            decode(tokenizer, enc_fast.get_ids(), true)?,
+            "Hello, world!"
+        );
 
-        #[allow(clippy::cast_possible_truncation)]
-        let mut tokens = (0..hf_tokenizer.get_vocab_size(false) as u32).collect::<Vec<_>>();
-        tokens.shuffle(&mut rng());
-
-        // Without skipping special tokens
-        let hf_decoded = decode(&hf_tokenizer, &tokens, false)?;
-        let gguf_decoded = decode(&gguf_tokenizer, &tokens, false)?;
-        assert_eq!(hf_decoded, gguf_decoded);
-
-        // With skipping special tokens
-        let hf_decoded = decode(&hf_tokenizer, &tokens, true)?;
-        let gguf_decoded = decode(&gguf_tokenizer, &tokens, true)?;
-        assert_eq!(hf_decoded, gguf_decoded);
+        // Verify special tokens are retained vs stripped on decode.
+        let hello_id = tokenizer.token_to_id("Hello").unwrap();
+        let world_id = tokenizer.token_to_id("Ġworld").unwrap();
+        let pad_id = tokenizer.token_to_id("<|pad|>").unwrap();
+        let with_special = [0u32, hello_id, world_id, pad_id, 0u32];
+        let kept = decode(tokenizer, &with_special, false)?;
+        assert!(kept.contains("<|endoftext|>"), "expected EOS in {kept:?}");
+        assert!(kept.contains("<|pad|>"), "expected <|pad|> in {kept:?}");
+        let stripped = decode(tokenizer, &with_special, true)?;
+        assert_eq!(stripped, "Hello world");
 
         Ok(())
+    }
+
+    #[test]
+    fn test_invalid_gguf_tokenizer_metadata_errors() {
+        let arch = Value::String("llama".to_string());
+        let model = Value::String("llama".to_string());
+        let tokens = Value::Array(vec![Value::String("<unk>".to_string())]);
+        let scores = Value::Array(vec![Value::F32(0.0)]);
+        let bad_eos = Value::U32(99);
+
+        let err = build_gguf_tokenizer(&[
+            ("general.architecture", &arch),
+            ("tokenizer.ggml.model", &model),
+            ("tokenizer.ggml.tokens", &tokens),
+            ("tokenizer.ggml.scores", &scores),
+            ("tokenizer.ggml.eos_token_id", &bad_eos),
+        ])
+        .err()
+        .expect("out-of-bounds eos_token_id must error");
+        assert!(
+            err.to_string().contains("out of bounds"),
+            "unexpected error: {err}"
+        );
+
+        let unsupported = Value::String("unsupported_model".to_string());
+        let ok_eos = Value::U32(0);
+        let err = build_gguf_tokenizer(&[
+            ("general.architecture", &arch),
+            ("tokenizer.ggml.model", &unsupported),
+            ("tokenizer.ggml.tokens", &tokens),
+            ("tokenizer.ggml.eos_token_id", &ok_eos),
+        ])
+        .err()
+        .expect("unsupported tokenizer model must error");
+        assert!(
+            err.to_string().contains("not supported"),
+            "unexpected error: {err}"
+        );
     }
 }
