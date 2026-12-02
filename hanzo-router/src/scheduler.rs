@@ -483,13 +483,14 @@ impl ReplicaSet {
             }
         }
         remember(&mut state.prefixes, prefix.to_owned(), worker, now);
-        if residency.gpu_tokens > 0 {
-            state
-                .residency
-                .entry(prefix.to_owned())
-                .or_default()
-                .insert(worker.to_owned(), (residency.gpu_tokens, now));
-        }
+        // A tier snapshot is authoritative for GPU residency, including zero.
+        // Keeping a prior positive completion count after offload makes Bidaw
+        // count the same prefix twice and route to a fictitiously hot replica.
+        state
+            .residency
+            .entry(prefix.to_owned())
+            .or_default()
+            .insert(worker.to_owned(), (residency.gpu_tokens, now));
         state
             .tiered
             .entry(prefix.to_owned())
@@ -915,6 +916,49 @@ mod tests {
         p.mark_unhealthy("http://evo");
         p.mark_healthy("http://evo");
         assert_eq!(pick(&p, &h, now).id(), "http://spark");
+    }
+
+    #[test]
+    fn tier_snapshot_clears_stale_gpu_residency_after_offload_and_eviction() {
+        let p = pool();
+        let now = Instant::now();
+        let worker = "http://evo";
+        let prefix = "org/model/prefix".to_owned();
+        let h = RoutingHints {
+            prefix: Some(prefix.clone()),
+            ..Default::default()
+        };
+        p.observe_completion(worker, &h, Some(24_000), now);
+        p.observe_tiered_residency(
+            worker,
+            &prefix,
+            crate::bidaw::KvTierResidency {
+                gpu_tokens: 0,
+                host_tokens: 24_000,
+                nvme_tokens: 0,
+            },
+            now + Duration::from_secs(1),
+        );
+        {
+            let state = p.scheduler.lock().unwrap();
+            let observed = state.effective_residency(Some(&prefix), worker);
+            assert_eq!(observed.gpu_tokens, 0);
+            assert_eq!(observed.host_tokens, 24_000);
+            assert_eq!(observed.total_tokens(), 24_000);
+            assert_eq!(state.cached_tokens(Some(&prefix), worker), 0);
+        }
+        p.observe_tiered_residency(
+            worker,
+            &prefix,
+            crate::bidaw::KvTierResidency::gpu_only(0),
+            now + Duration::from_secs(2),
+        );
+        let state = p.scheduler.lock().unwrap();
+        assert_eq!(
+            state.effective_residency(Some(&prefix), worker).total_tokens(),
+            0
+        );
+        assert_eq!(state.cached_tokens(Some(&prefix), worker), 0);
     }
 
     #[test]
