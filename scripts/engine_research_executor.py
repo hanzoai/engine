@@ -45,6 +45,9 @@ def _base_env() -> dict[str, str]:
 
 def _run_qmm_stage(cargo: str, req: dict[str, Any], out_dir: Path) -> dict[str, Any]:
     stage_ledger = out_dir / "qmm_stage_ledger"
+    if stage_ledger.exists():
+        return {"status": "failed", "trial_id": req["trial_id"], "objective_id": req["objective_id"],
+                "reason": "stage ledger already exists; refusing stale evidence"}
     reps = max(2, int(req.get("reps", 3)))
     m_rows = max(16, int(req.get("prompt_len", 64)))
     cmd = [
@@ -83,17 +86,24 @@ def _run_qmm_stage(cargo: str, req: dict[str, Any], out_dir: Path) -> dict[str, 
             "objective_id": req["objective_id"],
             "reason": "qmm completed without writing ExperimentRecordV2",
         }
-    rec = json.loads(rec_files[-1].read_text(encoding="utf-8"))
+    if len(rec_files) != 1:
+        return {"status": "failed", "trial_id": req["trial_id"], "objective_id": req["objective_id"],
+                "reason": "expected exactly one stage record"}
+    rec = json.loads(rec_files[0].read_text(encoding="utf-8"))
     raw = rec.get("raw_samples", {})
     corr = rec.get("correctness", {})
+    if (corr.get("parity_passed") is not True or corr.get("memory_integrity_passed") is not True
+            or len(raw.get("baseline", [])) < reps or len(raw.get("candidate", [])) < reps):
+        return {"status": "failed", "trial_id": req["trial_id"], "objective_id": req["objective_id"],
+                "reason": "missing measured paired samples or explicit correctness evidence"}
     return {
         "status": "complete",
         "trial_id": req["trial_id"],
         "objective_id": req["objective_id"],
         "baseline_samples": [float(x) for x in raw.get("baseline", [])],
         "candidate_samples": [float(x) for x in raw.get("candidate", [])],
-        "parity_passed": bool(corr.get("parity_passed", True)),
-        "memory_integrity_passed": bool(corr.get("memory_integrity_passed", True)),
+        "parity_passed": corr.get("parity_passed") is True,
+        "memory_integrity_passed": corr.get("memory_integrity_passed") is True,
         "max_abs_diff": corr.get("max_abs_diff"),
         "gpu_time_sec": round(elapsed, 4),
         "details": corr.get("details", ""),
@@ -101,75 +111,14 @@ def _run_qmm_stage(cargo: str, req: dict[str, Any], out_dir: Path) -> dict[str, 
 
 
 def _run_engine_unit_ab(cargo: str, req: dict[str, Any], test_filter: str) -> dict[str, Any]:
-    build_cmd = [
-        cargo,
-        "test",
-        "-p",
-        "hanzo-engine",
-        "--lib",
-        "--no-default-features",
-        "--no-run",
-        "--message-format=json",
-    ]
-    bproc = subprocess.run(build_cmd, cwd=str(REPO_ROOT), env=_base_env(), capture_output=True, text=True, check=False)
-    if bproc.returncode != 0:
-        return {
-            "status": "failed",
-            "trial_id": req["trial_id"],
-            "objective_id": req["objective_id"],
-            "reason": f"hanzo-engine test build failed ({bproc.returncode}): {bproc.stderr[-400:]}",
-        }
-    test_bin = None
-    for line in bproc.stdout.splitlines():
-        try:
-            msg = json.loads(line)
-        except ValueError:
-            continue
-        if msg.get("reason") == "compiler-artifact" and msg.get("profile", {}).get("test") and msg.get("executable"):
-            test_bin = msg["executable"]
-    if not test_bin or not Path(test_bin).is_file():
-        return {
-            "status": "failed",
-            "trial_id": req["trial_id"],
-            "objective_id": req["objective_id"],
-            "reason": "unable to locate compiled hanzo-engine test binary",
-        }
-
-    reps = max(2, int(req.get("reps", 3)))
-    base_samples: list[float] = []
-    cand_samples: list[float] = []
-    t0_all = time.monotonic()
-    for rep in range(reps):
-        for sink in ((base_samples, cand_samples) if rep % 2 == 0 else (cand_samples, base_samples)):
-            t0 = time.perf_counter()
-            rproc = subprocess.run(
-                [test_bin, test_filter, "--nocapture"],
-                cwd=str(REPO_ROOT),
-                env=_base_env(),
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            dt_us = (time.perf_counter() - t0) * 1e6
-            if rproc.returncode != 0:
-                return {
-                    "status": "failed",
-                    "trial_id": req["trial_id"],
-                    "objective_id": req["objective_id"],
-                    "reason": f"engine test {test_filter!r} exited {rproc.returncode}",
-                }
-            sink.append(round(dt_us, 3))
+    # A single test filter cannot establish distinct baseline/candidate execution.
+    # Keep this study blocked until paired adapters emit real kernel timings,
+    # independent correctness and memory-integrity evidence.
     return {
-        "status": "complete",
+        "status": "failed",
         "trial_id": req["trial_id"],
         "objective_id": req["objective_id"],
-        "baseline_samples": base_samples,
-        "candidate_samples": cand_samples,
-        "parity_passed": True,
-        "memory_integrity_passed": True,
-        "max_abs_diff": 0.0,
-        "gpu_time_sec": round(time.monotonic() - t0_all, 4),
-        "details": f"hanzo-engine test filter={test_filter}",
+        "reason": f"unqualified A/B adapter for {test_filter!r}: identical test path is not an experiment",
     }
 
 
