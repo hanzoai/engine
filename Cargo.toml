@@ -236,3 +236,14 @@ debug = true
 [profile.dev]
 debug = true
 opt-level = 3
+
+[patch.crates-io]
+hanzo-ml = { path = "../ml/hanzo-ml" }
+hanzo-nn = { path = "../ml/hanzo-nn" }
+hanzo-kernels = { path = "../ml/hanzo-kernels" }
+hanzo-metal-kernels = { path = "../ml/hanzo-metal-kernels" }
+hanzo-rocm-kernels = { path = "../ml/hanzo-rocm-kernels" }
+hanzo-transformers = { path = "../ml/hanzo-transformers" }
+hanzo-flash-attn = { path = "../ml/hanzo-flash-attn" }
+hanzo-flash-attn-v3 = { path = "../ml/hanzo-flash-attn-v3" }
+hanzo-3d = { path = "../ml/hanzo-3d" }

@@ -335,13 +335,207 @@ fn is_gemma4_tool_template(template: &str) -> bool {
     template.contains("<|tool_call>") && template.contains("<tool_call|>")
 }
 
+/// Check if a chat template iterates over `tool_call.arguments` as a mapping/object
+/// (e.g. Gemma 4, Qwen 3.5 / Qwen 3.8, Zen 6, Qwen3-Coder).
+fn template_expects_object_tool_arguments(template: &str) -> bool {
+    is_gemma4_tool_template(template)
+        || template.contains(".arguments|items")
+        || template.contains(".arguments | items")
+        || template.contains("arguments is mapping")
+}
+
+/// Extract plain text from a message only if it contains no media parts or tool structures.
+fn extract_text_only_message(msg: &IndexMap<String, MessageContent>) -> Option<String> {
+    if msg.contains_key("tool_calls") || msg.contains_key("tool_responses") {
+        return None;
+    }
+    match msg.get("content") {
+        None => Some(String::new()),
+        Some(Either::Left(s)) => Some(s.clone()),
+        Some(Either::Right(parts)) => {
+            let mut texts = Vec::with_capacity(parts.len());
+            for part in parts {
+                if part.contains_key("image")
+                    || part.contains_key("image_url")
+                    || part.contains_key("video")
+                    || part.contains_key("audio")
+                {
+                    return None;
+                }
+                match part.get("type").and_then(|v| v.as_str()) {
+                    Some("image") | Some("image_url") | Some("video") | Some("audio") => {
+                        return None;
+                    }
+                    Some("text") | Some("input_text") | None => {
+                        if let Some(t) = part.get("text").and_then(|v| v.as_str()) {
+                            if !t.is_empty() {
+                                texts.push(t);
+                            }
+                        } else if part.get("type").is_some() {
+                            return None;
+                        }
+                    }
+                    Some(_) => return None,
+                }
+            }
+            Some(texts.join("\n"))
+        }
+    }
+}
+
+/// Normalize OpenAI / Responses API message roles and ordering for strict chat templates
+/// (such as Zen 6 / Qwen 3.8) that do not recognize `developer` roles or non-leading `system` messages.
+fn normalize_messages_for_template(
+    messages: &mut Vec<IndexMap<String, MessageContent>>,
+    template: &str,
+) {
+    if messages.is_empty() || is_gemma4_tool_template(template) {
+        return;
+    }
+
+    let supports_developer =
+        template.contains("'developer'") || template.contains("\"developer\"");
+    if !supports_developer {
+        for msg in messages.iter_mut() {
+            let is_developer = msg
+                .get("role")
+                .and_then(|v| match v {
+                    Either::Left(s) => Some(s.as_str()),
+                    _ => None,
+                })
+                .is_some_and(|r| r == "developer");
+            if is_developer {
+                msg.insert("role".to_string(), Either::Left("system".to_string()));
+            }
+        }
+    }
+
+    // Coalesce consecutive leading text-only `system` messages into `messages[0]`.
+    let mut leading_system_texts = Vec::new();
+    let mut leading_count = 0usize;
+    for msg in messages.iter() {
+        let is_system = msg
+            .get("role")
+            .and_then(|v| match v {
+                Either::Left(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .is_some_and(|r| r == "system");
+        if !is_system {
+            break;
+        }
+        let Some(text) = extract_text_only_message(msg) else {
+            break;
+        };
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            leading_system_texts.push(trimmed.to_string());
+        }
+        leading_count += 1;
+    }
+
+    if leading_count > 1 {
+        let mut merged = IndexMap::new();
+        merged.insert("role".to_string(), Either::Left("system".to_string()));
+        merged.insert(
+            "content".to_string(),
+            Either::Left(leading_system_texts.join("\n\n")),
+        );
+        messages.splice(0..leading_count, std::iter::once(merged));
+    }
+
+    let strict_leading_system = template.contains("System message must be at the beginning");
+    let forbid_system_media = template.contains("System message cannot contain");
+    if strict_leading_system || forbid_system_media {
+        for (idx, msg) in messages.iter_mut().enumerate() {
+            let is_system = msg
+                .get("role")
+                .and_then(|v| match v {
+                    Either::Left(s) => Some(s.as_str()),
+                    _ => None,
+                })
+                .is_some_and(|r| r == "system");
+            if !is_system {
+                continue;
+            }
+            let has_media = extract_text_only_message(msg).is_none();
+            if (strict_leading_system && idx > 0) || (forbid_system_media && has_media) {
+                msg.insert("role".to_string(), Either::Left("user".to_string()));
+            }
+        }
+    }
+
+    if template.contains("No user query found in messages") {
+        let has_user_query = messages.iter().any(|msg| {
+            let is_user = msg
+                .get("role")
+                .and_then(|v| match v {
+                    Either::Left(s) => Some(s.as_str()),
+                    _ => None,
+                })
+                .is_some_and(|r| r == "user");
+            if !is_user {
+                return false;
+            }
+            match extract_text_only_message(msg) {
+                Some(text) => {
+                    let t = text.trim();
+                    !(t.starts_with("<tool_response>") && t.ends_with("</tool_response>"))
+                }
+                None => true,
+            }
+        });
+        if !has_user_query {
+            if let Some(first_sys) = messages.iter_mut().rev().find(|msg| {
+                msg.get("role")
+                    .and_then(|v| match v {
+                        Either::Left(s) => Some(s.as_str()),
+                        _ => None,
+                    })
+                    .is_some_and(|r| r == "system")
+            }) {
+                first_sys.insert("role".to_string(), Either::Left("user".to_string()));
+            }
+        }
+    }
+}
+
+fn resolve_reasoning_effort_for_template(
+    reasoning_effort: Option<ReasoningEffort>,
+    template: &str,
+) -> &'static str {
+    let supports_high = template.contains("'high'") || template.contains("\"high\"");
+    let supports_xhigh = template.contains("'xhigh'") || template.contains("\"xhigh\"");
+    let uses_xhigh = supports_xhigh && !supports_high;
+
+    match reasoning_effort {
+        Some(ReasoningEffort::Low) => "low",
+        Some(ReasoningEffort::Medium) => "medium",
+        Some(ReasoningEffort::High) => {
+            if uses_xhigh {
+                "xhigh"
+            } else {
+                "high"
+            }
+        }
+        None => {
+            if uses_xhigh
+                && (template.contains("default('xhigh')")
+                    || template.contains("default(\"xhigh\")"))
+            {
+                "xhigh"
+            } else {
+                "medium"
+            }
+        }
+    }
+}
+
 /// Parse tool_call `arguments` fields from JSON strings into objects.
 ///
 /// The OpenAI API returns `tool_calls[i].function.arguments` as a JSON string,
-/// but the Gemma 4 chat template's `format_argument` macro only emits the
-/// correct `<|"|>` delimited format when `arguments` is a mapping (object).
-/// When it's a string, the raw JSON is rendered verbatim, producing a format
-/// mismatch that confuses the model in multi-turn tool-calling conversations.
+/// while templates such as Gemma 4, Qwen 3.5 / Qwen 3.8, and Zen 6 expect
+/// `arguments` to be a mapping/object (`arguments|items`).
 fn parse_gemma4_tool_call_arguments(messages: &mut [IndexMap<String, MessageContent>]) {
     for message in messages.iter_mut() {
         let is_assistant = message
@@ -353,6 +547,10 @@ fn parse_gemma4_tool_call_arguments(messages: &mut [IndexMap<String, MessageCont
             .is_some_and(|r| r == "assistant");
         if !is_assistant {
             continue;
+        }
+
+        if message.contains_key("tool_calls") && !message.contains_key("content") {
+            message.insert("content".to_string(), Either::Left(String::new()));
         }
 
         let Some(Either::Right(tool_calls)) = message.get_mut("tool_calls") else {
@@ -554,12 +752,15 @@ pub fn apply_chat_template_to(
         }
     };
 
-    // Pre-process messages for Gemma 4 tool templates: parse JSON-string
-    // tool_call arguments into objects (so the template renders them in
-    // <|"|> format), and merge role:"tool" messages into tool_responses on
-    // the preceding assistant message.
-    if is_gemma4_tool_template(&resolved_template) {
+    // Normalize roles (`developer` -> `system`, coalesce leading system messages,
+    // demote trailing system messages on strict single-leading-system templates)
+    // and parse JSON-string tool_call arguments into objects when the template
+    // iterates `tool_call.arguments|items` (Zen 6, Qwen 3.8, Gemma 4).
+    normalize_messages_for_template(&mut messages, &resolved_template);
+    if template_expects_object_tool_arguments(&resolved_template) {
         parse_gemma4_tool_call_arguments(&mut messages);
+    }
+    if is_gemma4_tool_template(&resolved_template) {
         preprocess_gemma4_tool_messages(&mut messages);
     }
 
@@ -604,8 +805,10 @@ pub fn apply_chat_template_to(
     let date = chrono::Utc::now();
     let date_string = date.format("%d, %B, %Y").to_string();
 
-    // Convert reasoning effort to string for template
-    let reasoning_effort_str = reasoning_effort.map(|r| r.as_str()).unwrap_or("medium");
+    // Convert reasoning effort to string for template (mapping `high` -> `xhigh`
+    // and defaulting `None` -> `xhigh` on Zen 6 / Qwen 3.8 templates).
+    let reasoning_effort_str =
+        resolve_reasoning_effort_for_template(reasoning_effort, &resolved_template);
 
     // Detect builtin tools from the tools list
     // Known builtin tools for GPT-OSS/Harmony format: "browser", "python"
@@ -931,5 +1134,107 @@ mod tests {
         assert_eq!(defaults.repetition_penalty, None);
         assert_eq!(defaults.max_new_tokens, None);
         assert_eq!(defaults.max_length, None);
+    }
+
+    #[test]
+    fn zen6_qwen38_strict_template_normalizes_roles_effort_and_tool_arguments() {
+        let strict_template = ChatTemplateValue(Either::Left(
+            r#"{%- set resolved_reasoning_effort = reasoning_effort|default('xhigh') -%}
+{%- if resolved_reasoning_effort not in ('xhigh', 'medium', 'low') -%}
+{{- raise_exception('Unexpected reasoning effort ' ~ reasoning_effort) -}}
+{%- endif -%}
+[effort={{ resolved_reasoning_effort }}]
+{%- set ns = namespace(multi_step_tool=true) -%}
+{%- for message in messages[::-1] -%}
+{%- if ns.multi_step_tool and message.role == "user" -%}
+{%- set ns.multi_step_tool = false -%}
+{%- endif -%}
+{%- endfor -%}
+{%- if ns.multi_step_tool -%}
+{{- raise_exception('No user query found in messages.') -}}
+{%- endif -%}
+{%- for message in messages -%}
+{%- if message.role == "system" -%}
+{%- if not loop.first -%}{{- raise_exception('System message must be at the beginning.') -}}{%- endif -%}
+<sys>{{ message.content }}</sys>
+{%- elif message.role == "user" -%}
+<usr>{{ message.content }}</usr>
+{%- elif message.role == "assistant" -%}
+<asst>{{ message.content }}
+{%- if message.tool_calls -%}
+{%- for tc in message.tool_calls -%}
+{%- set fn = tc.function -%}
+<tool_call><function={{ fn.name }}>
+{%- for k, v in fn.arguments|items -%}
+<parameter={{ k }}>{{ v }}</parameter>
+{%- endfor -%}
+</function></tool_call>
+{%- endfor -%}
+{%- endif -%}</asst>
+{%- elif message.role == "tool" -%}
+<tool>{{ message.content }}</tool>
+{%- else -%}
+{{- raise_exception('Unexpected message role.') -}}
+{%- endif -%}
+{%- endfor -%}"#
+                .to_string(),
+        ));
+
+        let mut tc_map = IndexMap::new();
+        tc_map.insert("id".to_string(), Value::String("call-1".to_string()));
+        tc_map.insert("type".to_string(), Value::String("function".to_string()));
+        let mut func = serde_json::Map::new();
+        func.insert("name".to_string(), Value::String("exec_command".to_string()));
+        func.insert(
+            "arguments".to_string(),
+            Value::String(r#"{"cmd":"uname -m"}"#.to_string()),
+        );
+        tc_map.insert("function".to_string(), Value::Object(func));
+
+        let messages = vec![
+            IndexMap::from([
+                ("role".to_string(), Either::Left("system".to_string())),
+                ("content".to_string(), Either::Left("Base system.".to_string())),
+            ]),
+            IndexMap::from([
+                ("role".to_string(), Either::Left("developer".to_string())),
+                ("content".to_string(), Either::Left("Sandbox permissions.".to_string())),
+            ]),
+            user_text_message("Check arch"),
+            IndexMap::from([
+                ("role".to_string(), Either::Left("developer".to_string())),
+                ("content".to_string(), Either::Left("Turn update.".to_string())),
+            ]),
+            IndexMap::from([
+                ("role".to_string(), Either::Left("assistant".to_string())),
+                ("tool_calls".to_string(), Either::Right(vec![tc_map])),
+            ]),
+            tool_result_message("exec_command", "aarch64"),
+        ];
+
+        let rendered = apply_chat_template_to(
+            messages,
+            true,
+            Some(true),
+            Some(crate::request::ReasoningEffort::High),
+            &strict_template,
+            None,
+            None,
+            None,
+            vec![],
+        )
+        .unwrap();
+
+        assert!(rendered.contains("[effort=xhigh]"), "got: {rendered}");
+        assert!(
+            rendered.contains("<sys>Base system.\n\nSandbox permissions.</sys>"),
+            "got: {rendered}"
+        );
+        assert!(rendered.contains("<usr>Turn update.</usr>"), "got: {rendered}");
+        assert!(
+            rendered.contains("<tool_call><function=exec_command><parameter=cmd>uname -m</parameter></function></tool_call>"),
+            "got: {rendered}"
+        );
+        assert!(rendered.contains("<tool>aarch64</tool>"), "got: {rendered}");
     }
 }

@@ -48,11 +48,13 @@ pub type MessageContent = Either<String, Vec<IndexMap<String, Value>>>;
 #[serde(rename_all = "lowercase")]
 pub enum ReasoningEffort {
     /// Minimal reasoning, faster responses
+    #[serde(alias = "minimal", alias = "none")]
     Low,
     /// Balanced reasoning depth
     #[default]
     Medium,
     /// Deep reasoning, more thorough analysis
+    #[serde(alias = "xhigh", alias = "max")]
     High,
 }
 

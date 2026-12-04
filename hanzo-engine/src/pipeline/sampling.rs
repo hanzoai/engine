@@ -25,7 +25,21 @@ macro_rules! fixup_sentencepiece {
     };
 }
 
-#[allow(dead_code)]
+fn has_unclosed_reasoning_block(bytes: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(bytes);
+    let unclosed_think = match (text.rfind("<think>"), text.rfind("</think>")) {
+        (Some(open), Some(close)) => open > close,
+        (Some(_), None) => true,
+        _ => false,
+    };
+    let unclosed_channel = match (text.rfind("<|channel>"), text.rfind("<channel|>")) {
+        (Some(open), Some(close)) => open > close,
+        (Some(_), None) => true,
+        _ => false,
+    };
+    unclosed_think || unclosed_channel
+}
+
 fn parse_text_and_tool_calls(
     raw_text: &str,
     matcher: Option<Arc<crate::tools::ToolCallingMatcher>>,
@@ -35,7 +49,6 @@ fn parse_text_and_tool_calls(
     Ok((text_new.map(ToString::to_string), tool_calls))
 }
 
-#[allow(dead_code)]
 fn parse_streaming_text_and_tool_calls(
     content_delta: Option<String>,
     raw_delta: &str,
@@ -86,21 +99,27 @@ pub(crate) async fn finish_or_add_toks_to_seq(
         .decode_ext(&[logprobs.token], include_special);
     seq.add_token(logprobs.clone(), completion_bytes, &is_done);
 
+    let in_tag_reasoning = seq.reasoning_mode()
+        == Some(crate::reasoning_parsers::ReasoningMode::TagBased)
+        && has_unclosed_reasoning_block(seq.completion_bytes());
+
     // If we can have a tool and we got a tool, stop the sequence early.
     // Doesn't conflict with the logic below because it does the same thing anyway.
-    if let Some(ref t) = seq.tools {
-        if let Ok(Some(ref d)) = seq.peek_delta() {
-            let (_tool_use_still_possible, tool_use_is_done) =
-                t.prefix_could_be_tool(d.as_str())?;
+    if !in_tag_reasoning {
+        if let Some(ref t) = seq.tools {
+            if let Ok(Some(ref d)) = seq.peek_delta() {
+                let (_tool_use_still_possible, tool_use_is_done) =
+                    t.prefix_could_be_tool(d.as_str())?;
 
-            if tool_use_is_done
-                && matches!(parse_text_tools(d, seq.tools.clone()), Ok((None, _tools)))
-            {
-                seq.set_state(SequenceState::Done(StopReason::Eos));
-                is_done = Some(StopReason::Eos);
+                if tool_use_is_done
+                    && matches!(parse_text_tools(d, seq.tools.clone()), Ok((None, _tools)))
+                {
+                    seq.set_state(SequenceState::Done(StopReason::Eos));
+                    is_done = Some(StopReason::Eos);
+                }
             }
         }
-    };
+    }
 
     // Mid-stream grammar activation for tool calls.
     // When a tool call prefix is detected and no grammar is already active,
@@ -112,7 +131,8 @@ pub(crate) async fn finish_or_add_toks_to_seq(
     // Skip when the sequence is already done — peek_delta() still contains
     // the tool call prefix from earlier generation, which would spuriously
     // re-activate the grammar on a completed sequence.
-    if matches!(seq.recognizer, SequenceRecognizer::None) && is_done.is_none() {
+    if matches!(seq.recognizer, SequenceRecognizer::None) && is_done.is_none() && !in_tag_reasoning
+    {
         // Try text-based detection first, then Harmony token-based detection.
         let grm = if let Some(ref t) = seq.tools {
             seq.peek_delta()
@@ -156,11 +176,14 @@ pub(crate) async fn finish_or_add_toks_to_seq(
     if seq.get_mut_group().is_streaming {
         let mut tool_use_still_possible = false;
         let mut tool_use_is_done = false;
-        if let Some(ref t) = seq.tools {
-            if let Ok(Some(ref d)) = seq.peek_delta() {
-                (tool_use_still_possible, tool_use_is_done) = t.prefix_could_be_tool(d.as_str())?;
+        if !in_tag_reasoning {
+            if let Some(ref t) = seq.tools {
+                if let Ok(Some(ref d)) = seq.peek_delta() {
+                    (tool_use_still_possible, tool_use_is_done) =
+                        t.prefix_could_be_tool(d.as_str())?;
+                }
             }
-        };
+        }
 
         // Send chunks when:
         // 1. Tool call is not possible (!tool_use_still_possible) - normal streaming
@@ -173,22 +196,23 @@ pub(crate) async fn finish_or_add_toks_to_seq(
             let delta_result = seq.get_delta();
             if let Some(delta) = crate::handle_seq_error_stateaware_ok!(delta_result, seq) {
                 if seq.get_mut_group().is_chat {
-                    let (content_delta, reasoning_delta) = if seq.reasoning_mode().is_some() {
-                        (
-                            seq.get_response_content_delta(),
-                            seq.get_reasoning_content_delta(),
-                        )
+                    let has_reasoning = seq.reasoning_mode().is_some();
+                    let raw_content_delta = if has_reasoning {
+                        seq.get_response_content_delta()
                     } else {
-                        let (text_new, _) = parse_text_tools(delta.as_str(), seq.tools.clone())
-                            .map_err(hanzo_ml::Error::msg)?;
-                        (text_new.map(ToString::to_string), None)
+                        None
+                    };
+                    let reasoning_delta = if has_reasoning {
+                        seq.get_reasoning_content_delta()
+                    } else {
+                        None
                     };
 
-                    let tool_calls = if seq.is_harmony_mode() {
+                    let (content_delta, tool_calls) = if seq.is_harmony_mode() {
                         // In Harmony mode, only finalize tool calls when the sequence is done
                         // (EOS token or stop string), not when we first detect a tool call.
                         // This ensures tool call arguments are fully generated.
-                        if is_done.is_some() && seq.has_harmony_tool_calls() {
+                        let tcs = if is_done.is_some() && seq.has_harmony_tool_calls() {
                             // Sequence is done and has tool calls - finalize and send them
                             is_done = Some(StopReason::ToolCalls);
                             let harmony_tool_calls = seq.get_harmony_tool_calls();
@@ -207,15 +231,19 @@ pub(crate) async fn finish_or_add_toks_to_seq(
                                 .collect()
                         } else {
                             vec![]
-                        }
+                        };
+                        (raw_content_delta, tcs)
                     } else {
-                        // Not in Harmony mode - parse text for tool calls
-                        let (_, tool_calls) = parse_text_tools(delta.as_str(), seq.tools.clone())
-                            .map_err(hanzo_ml::Error::msg)?;
-                        if !tool_calls.is_empty() {
+                        let (cleaned_content, tcs) = parse_streaming_text_and_tool_calls(
+                            raw_content_delta,
+                            delta.as_str(),
+                            has_reasoning,
+                            seq.tools.clone(),
+                        )?;
+                        if !tcs.is_empty() {
                             is_done = Some(StopReason::ToolCalls);
                         }
-                        tool_calls
+                        (cleaned_content, tcs)
                     };
 
                     seq.add_streaming_chunk_choice_to_group(crate::ChunkChoice {
@@ -382,30 +410,32 @@ pub(crate) async fn finish_or_add_toks_to_seq(
                     let final_content = seq.get_response_content();
                     let reasoning = seq.get_reasoning_content();
 
-                    let tool_calls = if mode == crate::reasoning_parsers::ReasoningMode::Harmony {
-                        let harmony_tool_calls = seq.get_harmony_tool_calls();
-                        harmony_tool_calls
-                            .into_iter()
-                            .enumerate()
-                            .map(|(i, tc)| ToolCallResponse {
-                                index: i,
-                                id: tc.id,
-                                tp: ToolCallType::Function,
-                                function: CalledFunction {
-                                    name: tc.name,
-                                    arguments: tc.arguments,
-                                },
-                            })
-                            .collect()
-                    } else if let Some(ref content) = final_content {
-                        let (_, tc) = parse_text_tools(content.as_str(), seq.tools.clone())
-                            .map_err(hanzo_ml::Error::msg)?;
-                        tc
-                    } else {
-                        vec![]
-                    };
+                    let (cleaned_content, tool_calls) =
+                        if mode == crate::reasoning_parsers::ReasoningMode::Harmony {
+                            let harmony_tool_calls = seq.get_harmony_tool_calls();
+                            let tcs = harmony_tool_calls
+                                .into_iter()
+                                .enumerate()
+                                .map(|(i, tc)| ToolCallResponse {
+                                    index: i,
+                                    id: tc.id,
+                                    tp: ToolCallType::Function,
+                                    function: CalledFunction {
+                                        name: tc.name,
+                                        arguments: tc.arguments,
+                                    },
+                                })
+                                .collect();
+                            (final_content, tcs)
+                        } else if let Some(ref content) = final_content {
+                            let (text_new, tc) = parse_text_tools(content.as_str(), seq.tools.clone())
+                                .map_err(hanzo_ml::Error::msg)?;
+                            (text_new.map(ToString::to_string), tc)
+                        } else {
+                            (None, vec![])
+                        };
 
-                    (final_content, tool_calls, reasoning)
+                    (cleaned_content, tool_calls, reasoning)
                 } else {
                     let (text_new, tool_calls) = parse_text_tools(text.as_str(), seq.tools.clone())
                         .map_err(hanzo_ml::Error::msg)?;

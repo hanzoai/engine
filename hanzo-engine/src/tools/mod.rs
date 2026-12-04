@@ -44,6 +44,73 @@ pub struct CalledFunctionParameters {
     pub name: String,
     #[serde(alias = "arguments", deserialize_with = "flexible_args")]
     pub parameters: Value,
+    #[serde(default, skip_serializing)]
+    pub __xml_params: bool,
+}
+
+fn schema_allows_only_string(prop_schema: &Value) -> bool {
+    if let Some(ty) = prop_schema.get("type") {
+        match ty {
+            Value::String(s) => {
+                return matches!(
+                    s.as_str(),
+                    "string" | "str" | "text" | "varchar" | "char" | "enum"
+                );
+            }
+            Value::Array(arr) => {
+                let non_null: Vec<&str> = arr
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter(|t| *t != "null")
+                    .collect();
+                return non_null == ["string"];
+            }
+            _ => {}
+        }
+    }
+    for key in ["anyOf", "oneOf"] {
+        if let Some(Value::Array(variants)) = prop_schema.get(key) {
+            let non_null: Vec<&Value> = variants
+                .iter()
+                .filter(|v| v.get("type").and_then(Value::as_str) != Some("null"))
+                .collect();
+            if !non_null.is_empty() && non_null.iter().all(|v| schema_allows_only_string(v)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn coerce_xml_parameters(tool_name: &str, params: Value, tools: Option<&[crate::Tool]>) -> Value {
+    let Value::Object(mut map) = params else {
+        return params;
+    };
+    let props = tools
+        .and_then(|ts| ts.iter().find(|t| t.function.name == tool_name))
+        .and_then(|t| t.function.parameters.as_ref())
+        .and_then(|p| p.get("properties"))
+        .and_then(Value::as_object);
+
+    for (key, val) in map.iter_mut() {
+        let Some(raw_str) = val.as_str() else {
+            continue;
+        };
+        if let Some(prop_schema) = props.and_then(|p| p.get(key)) {
+            if schema_allows_only_string(prop_schema) {
+                continue;
+            }
+        }
+        let trimmed = raw_str.trim();
+        if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+            // Without an explicit non-string schema, only auto-coerce structured literals
+            // or booleans/numbers; keep strings untouched when JSON parsing yields String.
+            if !matches!(parsed, Value::String(_)) {
+                *val = parsed;
+            }
+        }
+    }
+    Value::Object(map)
 }
 
 // Accept either `{...}` **or** a `"stringified { ... }"`
@@ -190,6 +257,15 @@ impl ToolCallingMatcher {
         let mut calls = if let Ok(deser) =
             serde_json::from_str::<CalledFunctionParameters>(&message)
         {
+            let params = if deser.__xml_params {
+                coerce_xml_parameters(
+                    &deser.name,
+                    deser.parameters,
+                    self.tools.as_deref().map(Vec::as_slice),
+                )
+            } else {
+                deser.parameters
+            };
             let id = format!("call-{}", Uuid::new_v4());
             vec![ToolCallResponse {
                 index: 0,
@@ -197,7 +273,7 @@ impl ToolCallingMatcher {
                 tp: ToolCallType::Function,
                 function: CalledFunction {
                     name: deser.name,
-                    arguments: serde_json::to_string(&deser.parameters)?,
+                    arguments: serde_json::to_string(&params)?,
                 },
             }]
         } else if let Ok(deser) = serde_json::from_str::<Vec<CalledFunctionParameters>>(&message) {
@@ -205,6 +281,15 @@ impl ToolCallingMatcher {
                 .into_iter()
                 .enumerate()
                 .map(|(idx, deser)| {
+                    let params = if deser.__xml_params {
+                        coerce_xml_parameters(
+                            &deser.name,
+                            deser.parameters,
+                            self.tools.as_deref().map(Vec::as_slice),
+                        )
+                    } else {
+                        deser.parameters
+                    };
                     let id = format!("call-{}", Uuid::new_v4());
                     Ok(ToolCallResponse {
                         index: idx,
@@ -212,7 +297,7 @@ impl ToolCallingMatcher {
                         tp: ToolCallType::Function,
                         function: CalledFunction {
                             name: deser.name,
-                            arguments: serde_json::to_string(&deser.parameters)?,
+                            arguments: serde_json::to_string(&params)?,
                         },
                     })
                 })

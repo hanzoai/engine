@@ -90,6 +90,49 @@ pub struct ZenSku {
 /// artifacts (verified 2026-06-06 against huggingface.co/zenlm).
 fn zen_sku_table() -> &'static [ZenSku] {
     &[
+        // ---- Zen6 ladder (hybrid Gated DeltaNet + LSA full-attention) ------
+        ZenSku {
+            sku: "zen6-nano",
+            hf_repo: "hanzoai/zen6-nano",
+            arch: ArchKind::Supported("zen6"),
+            quant: Some("zen6-nano-2b-PQ2_0.gguf"),
+            modality: Modality::Text,
+        },
+        ZenSku {
+            sku: "zen6-nano-2B",
+            hf_repo: "hanzoai/zen6-nano",
+            arch: ArchKind::Supported("zen6"),
+            quant: Some("zen6-nano-2b-PQ2_0.gguf"),
+            modality: Modality::Text,
+        },
+        ZenSku {
+            sku: "zen6-nano-4B",
+            hf_repo: "hanzoai/zen6-nano-4b",
+            arch: ArchKind::Supported("zen6"),
+            quant: Some("zen6-nano-4b-PQ2_0.gguf"),
+            modality: Modality::Text,
+        },
+        ZenSku {
+            sku: "zen6-nano-9B",
+            hf_repo: "hanzoai/zen6-nano-9b",
+            arch: ArchKind::Supported("zen6"),
+            quant: Some("zen6-nano-9b-PQ2_0.gguf"),
+            modality: Modality::Text,
+        },
+        ZenSku {
+            sku: "zen6-flash",
+            hf_repo: "hanzoai/zen6",
+            arch: ArchKind::Supported("zen6"),
+            quant: Some("zen6-27b-PQ2_0.gguf"),
+            modality: Modality::Text,
+        },
+        ZenSku {
+            sku: "zen6",
+            hf_repo: "hanzoai/zen6",
+            arch: ArchKind::Supported("zen6"),
+            quant: Some("zen6-27b-PQ2_0.gguf"),
+            modality: Modality::Text,
+        },
         // ---- Zen5 ladder (canonical) ---------------------------------------
         // zen5-nano-*: Zen VL dense edge tier (Qwen3-VL arch). The multimodal
         // pipeline (Qwen3VLLoader) is ported, so these are SupportedVision.
@@ -372,6 +415,12 @@ mod tests {
     #[test]
     fn known_skus_resolve() {
         for sku in [
+            "zen6",
+            "zen6-flash",
+            "zen6-nano",
+            "zen6-nano-2B",
+            "zen6-nano-4B",
+            "zen6-nano-9B",
             "zen5",
             "zen5-pro",
             "zen5-max",
@@ -452,8 +501,8 @@ mod tests {
             match &e.arch {
                 // Text loaders: NormalLoaderType names.
                 ArchKind::Supported(name) => match *name {
-                    "qwen3" | "qwen3moe" | "deepseekv3" | "glm4moe" | "llama" | "mixtral"
-                    | "gpt_oss" => {}
+                    "zen6" | "qwen3" | "qwen3moe" | "deepseekv3" | "glm4moe" | "llama"
+                    | "mixtral" | "gpt_oss" => {}
                     other => panic!(
                         "SKU `{}` uses text arch `{}` not in NormalLoaderType",
                         e.sku, other
@@ -461,7 +510,7 @@ mod tests {
                 },
                 // Multimodal loaders: MultimodalLoaderType arch names.
                 ArchKind::SupportedVision(name) => assert!(
-                    matches!(*name, "qwen3-vl" | "qwen3-omni"),
+                    matches!(*name, "qwen3-vl" | "qwen3-omni" | "qwen3_5" | "qwen3_5moe"),
                     "SKU `{}` uses unexpected vision arch `{}`",
                     e.sku,
                     name

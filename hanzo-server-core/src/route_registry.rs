@@ -44,12 +44,16 @@ pub const TUNE_MODEL_ROUTE: RouteInfo = RouteInfo::new("/v1/models/tune", "POST"
 pub const SYSTEM_INFO_ROUTE: RouteInfo = RouteInfo::new("/v1/system/info", "GET", RouteKind::Hanzo);
 pub const SYSTEM_DOCTOR_ROUTE: RouteInfo =
     RouteInfo::new("/v1/system/doctor", "POST", RouteKind::Hanzo);
+pub const LSA_CONFIG_ROUTE: RouteInfo =
+    RouteInfo::new("/v1/lsa", "GET, POST, DELETE", RouteKind::Hanzo);
 pub const HEALTH_ROUTE: RouteInfo = RouteInfo::new("/health", "GET", RouteKind::Hanzo);
 pub const ROOT_ROUTE: RouteInfo = RouteInfo::new("/", "GET", RouteKind::Hanzo);
 pub const RE_ISQ_ROUTE: RouteInfo = RouteInfo::new("/re_isq", "POST", RouteKind::Hanzo);
 /// The production model-routing contract consumed by hanzoai/ai cloud-api's
 /// `router.Client`. Base path (no `/v1`) is fixed by the merged Go client.
 pub const ROUTE_ROUTE: RouteInfo = RouteInfo::new("/route", "POST", RouteKind::Hanzo);
+pub const DECISIONS_ROUTE: RouteInfo =
+    RouteInfo::new("/v1/decisions", "POST", RouteKind::Hanzo);
 pub const IMAGE_GENERATION_ROUTE: RouteInfo =
     RouteInfo::new("/v1/images/generations", "POST", RouteKind::OpenAi);
 pub const TRYON_GENERATION_ROUTE: RouteInfo =
@@ -129,6 +133,7 @@ pub const API_ROUTES: &[RouteInfo] = &[
     TUNE_MODEL_ROUTE,
     SYSTEM_INFO_ROUTE,
     SYSTEM_DOCTOR_ROUTE,
+    LSA_CONFIG_ROUTE,
     CHAT_COMPLETIONS_ROUTE,
     RESPONSES_ROUTE,
     RESPONSE_ROUTE,
@@ -159,6 +164,7 @@ pub const API_ROUTES: &[RouteInfo] = &[
     TRAINING_SAMPLE_ROUTE,
     TRAINING_SAVE_WEIGHTS_ROUTE,
     ROUTE_ROUTE,
+    DECISIONS_ROUTE,
 ];
 
 #[cfg(feature = "swagger-ui")]

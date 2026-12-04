@@ -1,0 +1,71 @@
+diff --git i/tools/server/server-context.cpp w/tools/server/server-context.cpp
+index 677c977..af6cd0b 100644
+--- i/tools/server/server-context.cpp
++++ w/tools/server/server-context.cpp
+@@ -5554,7 +5554,7 @@ static json get_res_model_info(const server_context_meta & meta) {
+             meta.has_inp_video,
+             meta.model_output_modalities)},
+         {"created",  std::time(0)},
+-        {"owned_by", "llamacpp"},
++        {"owned_by", "hanzo"},
+         {"meta",     {
+             {"vocab_type",  meta.model_vocab_type},
+             {"n_vocab",     meta.model_vocab_n_tokens},
+@@ -5635,7 +5635,8 @@ static json get_res_props(const server_context_meta & meta, const common_params
+         { "chat_template_caps",          meta.chat_template_caps },
+         { "bos_token",                   meta.bos_token_str },
+         { "eos_token",                   meta.eos_token_str },
+-        { "build_info",                  meta.build_info },
++        { "engine",                      "Hanzo Engine" },
++        { "build_info",                  std::string("hanzo-engine-ternary (backend ") + meta.build_info + ")" },
+         { "is_sleeping",                 is_sleeping },
+         { "cors_proxy_enabled",          params.ui_mcp_proxy },
+     };
+diff --git i/tools/server/server-http.cpp w/tools/server/server-http.cpp
+index cf147c7..b3ba14c 100644
+--- i/tools/server/server-http.cpp
++++ w/tools/server/server-http.cpp
+@@ -178,7 +178,7 @@ bool server_http_context::init_listener(const common_params & params) {
+     srv.reset(new httplib::Server());
+ #endif
+ 
+-    srv->set_default_headers({{"Server", "llama.cpp"}});
++    srv->set_default_headers({{"Server", "Hanzo Engine"}});
+     // srv->set_logger(log_server_request); // TODO @ngxson : this is too spamy, no very useful; improve it in the future
+     srv->set_exception_handler([](const httplib::Request &, httplib::Response & res, const std::exception_ptr & ep) {
+         // this is fail-safe; exceptions should already handled by `ex_wrapper`
+diff --git i/tools/server/server-mcp.cpp w/tools/server/server-mcp.cpp
+index 65e3917..f5d7f32 100644
+--- i/tools/server/server-mcp.cpp
++++ w/tools/server/server-mcp.cpp
+@@ -264,7 +264,7 @@ bool server_mcp_transport::ensure_init(const std::function<bool()> & should_stop
+         {"params", {
+             {"protocolVersion", MCP_PROTOCOL_VERSION},
+             {"capabilities", json::object()},
+-            {"clientInfo", {{"name", "llama.cpp"}, {"version", "1.0"}}},
++            {"clientInfo", {{"name", "hanzo-engine"}, {"version", "1.0"}}},
+         }},
+     };
+     json resp = send_rpc(init_req, should_stop);
+diff --git i/tools/server/server-models.cpp w/tools/server/server-models.cpp
+index e1e006f..bdf15a1 100644
+--- i/tools/server/server-models.cpp
++++ w/tools/server/server-models.cpp
+@@ -2312,7 +2312,7 @@ void server_models_routes::init_routes() {
+                 {"aliases",       meta.aliases},
+                 {"tags",          meta.tags},
+                 {"object",        "model"},    // for OAI-compat
+-                {"owned_by",      "llamacpp"}, // for OAI-compat
++                {"owned_by",      "hanzo"},    // for OAI-compat
+                 {"created",       t},          // for OAI-compat
+                 {"status",        status},
+                 {"architecture",  meta.architecture},
+@@ -2382,7 +2382,7 @@ void server_models_routes::init_routes() {
+                 {"aliases",      json::array()},
+                 {"tags",         json::array()},
+                 {"object",       "model"},
+-                {"owned_by",     "llamacpp"},
++                {"owned_by",     "hanzo"},
+                 {"created",      t},
+                 {"status",       json { {"value", server_model_status_to_string(SERVER_MODEL_STATUS_INCOMPLETE)}, {"args", json::array()} }},
+                 {"architecture", architecture_default},

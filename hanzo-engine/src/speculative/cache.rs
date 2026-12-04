@@ -182,8 +182,10 @@ impl<'a> SpeculativeCacheAccess for PagedSpeculativeCacheAccess<'a> {
         let reserved_len = base_len + verify_len;
         let mut kv_mgr = crate::get_mut_arcmutex!(self.metadata.kv_cache_manager);
         let Some(_) = kv_mgr.allocate_slots(seq_id, reserved_len, &[]) else {
+            crate::speculative::stats::record_cache_miss();
             return Ok(None);
         };
+        crate::speculative::stats::record_cache_hit();
         Ok(Some(PagedSpeculativeCacheGuard {
             metadata: self.metadata,
             seq_id,

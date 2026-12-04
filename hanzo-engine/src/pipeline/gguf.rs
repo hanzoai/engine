@@ -109,6 +109,36 @@ enum Model {
 }
 
 impl Model {
+    fn variant_name(&self) -> &'static str {
+        match self {
+            Model::Llama(_) => "Llama",
+            Model::Phi2(_) => "Phi2",
+            Model::XLoraLlama(_) => "XLoraLlama",
+            Model::XLoraPhi3(_) => "XLoraPhi3",
+            Model::Phi3(_) => "Phi3",
+            Model::Gemma(_) => "Gemma",
+            Model::MiniMax(_) => "MiniMax",
+            Model::Starcoder2(_) => "Starcoder2",
+            Model::Qwen(_) => "Qwen",
+            Model::Qwen3(_) => "Qwen3",
+            Model::Qwen3MoE(_) => "Qwen3MoE",
+            Model::Qwen3Next(_) => "Qwen3Next",
+            Model::Qwen35(_) => "Qwen35",
+            Model::Zen6(_) => "Zen6",
+            Model::Deepseek2(_) => "Deepseek2",
+            Model::Deepseek4(_) => "Deepseek4",
+            Model::GptOss(_) => "GptOss",
+            Model::Glm4Moe(_) => "Glm4Moe",
+        }
+    }
+
+    /// Single source of truth for static GGUF model-variant decode-graph eligibility
+    /// (excluding `Llama`, which checks `QLlama::supports_decode_graph()` dynamically).
+    /// `Zen6` is explicitly NOT eligible.
+    fn variant_supports_decode_graph_static(variant: &str) -> bool {
+        matches!(variant, "Qwen" | "Qwen3" | "Qwen3MoE" | "Qwen35" | "Deepseek2")
+    }
+
     /// The model's self-speculative capability, if it carries an MTP head. This is
     /// the ONE place the enum maps a variant to [`SelfSpeculative`]; the speculative
     /// pipeline asks for the trait object and never matches on the architecture.
@@ -371,6 +401,35 @@ struct VulkanDecodeGraphEntry {
 struct CudaDecodeGraphState {
     entries: Vec<CudaDecodeGraphEntry>,
     disabled: bool,
+    model_variant: &'static str,
+    eligible: bool,
+    enabled: bool,
+    single_seq_only: bool,
+    logged_eligibility: bool,
+    captures: u64,
+    replays: u64,
+    evictions: u64,
+    eager_steps: u64,
+}
+
+#[cfg(feature = "cuda")]
+impl Drop for CudaDecodeGraphState {
+    fn drop(&mut self) {
+        if self.logged_eligibility || self.captures > 0 || self.replays > 0 || self.eager_steps > 0 {
+            info!(
+                "[hanzo] cuda_decode_graph summary: model={} eligible={} enabled={} single_seq_only={} captures={} replays={} evictions={} eager_steps={} disabled={}",
+                self.model_variant,
+                self.eligible,
+                self.enabled,
+                self.single_seq_only,
+                self.captures,
+                self.replays,
+                self.evictions,
+                self.eager_steps,
+                self.disabled,
+            );
+        }
+    }
 }
 
 #[cfg(feature = "cuda")]
@@ -1306,39 +1365,8 @@ impl GGUFPipeline {
         // impossible (multi-GPU decode falls back to the always-correct eager path).
         self.mapper.get_unique_devices().len() <= 1
             && match &self.model {
-                // Qwen2: dense GQA transformer whose decode step is shape-stable at
-                // seq_len==1 (paged attention gives position-invariant KV) and whose
-                // RoPE reads the device `rope_positions` buffer (`forward_positions`),
-                // so the captured rotation advances per replay. No MoE host-side routing
-                // sort, so capture is clean at any batch (not single-seq-gated).
-                Model::Qwen(_) => true,
-                Model::Qwen3(_) | Model::Qwen3MoE(_) => true,
-                // Qwen3.5/3.6 hybrid (Gated-DeltaNet + MoE): capturable now that (a) the full-attn
-                // layers run through PagedAttention (position-invariant KV), (b) mRoPE reads the
-                // stable `rope_positions` buffer, and (c) the GDN recurrent/conv state is gathered
-                // and scattered in place via a constant host slot (no `to_vec1` sync). The baked
-                // slot is only valid for a single sequence, so `model_decode_graph_single_seq_only`
-                // gates capture to batch == 1.
-                Model::Qwen35(_) => true,
-                // DeepSeek-V2 / GLM-5.2 (`deepseek2`/`glm-dsa` arch): capture-eligible on the
-                // paged decode step. The materialized MLA path (`Some(paged_attn)` branch) is
-                // shape-stable at seq_len==1 — projections/splits/cats and the V-pad are all
-                // fixed — and its RoPE now reads the device `rope_positions` buffer
-                // (`forward_positions`), so the captured rotation advances per replay instead of
-                // freezing at the warmup position. The 256-expert MoE routes through the same
-                // capture-clean `indexed_moe` matvec Qwen3MoE captures at batch==1 (no host
-                // counting sort), and the DSA lightning-indexer is dormant on the paged path
-                // (it only fires on the eager non-paged cold-prefill `None` branch). MoE ⇒
-                // batch==1 only (`model_decode_graph_single_seq_only`).
-                Model::Deepseek2(_) => true,
-                // DeepSeek-V4 is capture-eligible (compressor prefill-only → shape-stable
-                // decode), and `run_decode_forward` handles it — BUT the decode is currently
-                // KERNEL-bound (Q2_K down experts hit the CPU-bound generic MoE fallback,
-                // not a resident dp4a kernel), so capture adds warmup overhead with no
-                // payoff (measured regression). Re-enable once the Q2_K resident MoE dp4a
-                // kernel lands; THEN the graph pays off (→ ds4-class ~24 t/s).
                 Model::Llama(model) => model.supports_decode_graph(),
-                _ => false,
+                other => Model::variant_supports_decode_graph_static(other.variant_name()),
             }
     }
 
@@ -1411,8 +1439,32 @@ impl GGUFPipeline {
         kv_cache: &[(Tensor, Tensor)],
         metadata: &PagedAttentionInputMetadata,
     ) -> Result<Option<Tensor>, hanzo_ml::Error> {
-        if !cuda_decode_graphs_enabled() || !self.model_supports_decode_graph() {
-            return Ok(None);
+        let enabled = cuda_decode_graphs_enabled();
+        let eligible = self.model_supports_decode_graph();
+        let single_seq_only = self.model_decode_graph_single_seq_only();
+        let (batch, q_len) = input_ids.dims2()?;
+        {
+            let mut state = self
+                .cuda_decode_graph
+                .lock()
+                .expect("CUDA graph mutex poisoned");
+            if !state.logged_eligibility {
+                state.logged_eligibility = true;
+                state.model_variant = self.model.variant_name();
+                state.eligible = eligible;
+                state.enabled = enabled;
+                state.single_seq_only = single_seq_only;
+                info!(
+                    "[hanzo] cuda_decode_graph eligibility: model={} eligible={} enabled={} single_seq_only={}",
+                    state.model_variant, eligible, enabled, single_seq_only
+                );
+            }
+            if !enabled || !eligible {
+                if q_len == 1 && !metadata.is_first_prompt_chunk {
+                    state.eager_steps += 1;
+                }
+                return Ok(None);
+            }
         }
         if self.draft_proposer.is_some() {
             return Ok(None);
@@ -1427,13 +1479,17 @@ impl GGUFPipeline {
         {
             return Ok(None);
         }
-        let (batch, q_len) = input_ids.dims2()?;
         if q_len != 1
             || seqlen_offsets.len() != batch
             || context_lens.len() != batch
             || !input_ids.device().is_cuda()
-            || (self.model_decode_graph_single_seq_only() && batch != 1)
+            || (single_seq_only && batch != 1)
         {
+            if q_len == 1 {
+                if let Ok(mut state) = self.cuda_decode_graph.lock() {
+                    state.eager_steps += 1;
+                }
+            }
             return Ok(None);
         }
         let Some(cache_config) = self.metadata.cache_config.as_ref() else {
@@ -1447,6 +1503,7 @@ impl GGUFPipeline {
             .lock()
             .expect("CUDA graph mutex poisoned");
         if state.disabled {
+            state.eager_steps += 1;
             return Ok(None);
         }
 
@@ -1458,6 +1515,7 @@ impl GGUFPipeline {
             entry.graph.launch()?;
             let logits = entry.logits.clone();
             state.entries.push(entry);
+            state.replays += 1;
             return Ok(Some(logits));
         }
 
@@ -1491,8 +1549,10 @@ impl GGUFPipeline {
             Ok(entry) => {
                 if state.entries.len() >= CUDA_DECODE_GRAPH_CACHE_CAPACITY {
                     state.entries.remove(0);
+                    state.evictions += 1;
                 }
                 state.entries.push(entry);
+                state.captures += 1;
             }
             Err(err) => {
                 if !state.disabled {
@@ -3020,3 +3080,26 @@ impl crate::speculative::driver::SpeculativePipelineExt for GGUFPipeline {
 
 // TODO
 impl AnyMoePipelineMixin for GGUFPipeline {}
+
+#[cfg(test)]
+mod gguf_decode_graph_eligibility_tests {
+    use super::Model;
+
+    /// Regression test for hanzoai/engine#144: Zen6 GGUF is NOT decode-graph eligible,
+    /// so toggling CUDA_GRAPHS cannot exercise a decode graph on Zen6 unless Zen6
+    /// eligibility is deliberately implemented and correctness-qualified.
+    #[test]
+    fn zen6_gguf_is_not_decode_graph_eligible() {
+        assert!(
+            !Model::variant_supports_decode_graph_static("Zen6"),
+            "Model::Zen6 must remain decode-graph ineligible unless explicitly implemented and qualified"
+        );
+        assert!(Model::variant_supports_decode_graph_static("Qwen3"));
+        assert!(Model::variant_supports_decode_graph_static("Qwen"));
+        assert!(Model::variant_supports_decode_graph_static("Qwen3MoE"));
+        assert!(Model::variant_supports_decode_graph_static("Qwen35"));
+        assert!(Model::variant_supports_decode_graph_static("Deepseek2"));
+        assert!(!Model::variant_supports_decode_graph_static("Deepseek4"));
+        assert!(!Model::variant_supports_decode_graph_static("Gemma"));
+    }
+}

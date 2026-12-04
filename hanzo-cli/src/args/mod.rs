@@ -748,6 +748,22 @@ pub struct RuntimeOptions {
     #[serde(default)]
     pub dflash_block_size: usize,
 
+    /// Force-enable Latent Sparse Attention (D-LSA / N-LSA via GPU-resident `LsaGpuSessionCache`).
+    /// Switches `--paged-attn auto` to eager SDPA so LSA sparse bucket routing runs on CUDA as well as Metal.
+    #[arg(long, conflicts_with = "no_lsa")]
+    #[serde(default)]
+    pub lsa: bool,
+
+    /// Disable Latent Sparse Attention and fall back to dense SDPA / PagedAttention.
+    #[arg(long = "no-lsa")]
+    #[serde(default)]
+    pub no_lsa: bool,
+
+    /// Minimum KV context length before routing full-attention layers through LSA (default: 1024).
+    #[arg(long, conflicts_with = "no_lsa")]
+    #[serde(default)]
+    pub lsa_min_seq_len: Option<usize>,
+
     /// Path to an MCP client configuration JSON. Also reads `MCP_CONFIG_PATH` if unset.
     #[arg(long)]
     #[serde(default)]
@@ -1088,6 +1104,9 @@ impl Default for RuntimeOptions {
             prompt_lookup_ngram: None,
             dflash: None,
             dflash_block_size: 0,
+            lsa: false,
+            no_lsa: false,
+            lsa_min_seq_len: None,
             mcp_config: None,
             agent: false,
             enable_search: false,

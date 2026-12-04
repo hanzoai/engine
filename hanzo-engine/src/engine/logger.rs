@@ -179,10 +179,14 @@ fn draft_window(
     let window = if now.verify_rounds < before.verify_rounds {
         now
     } else {
-        crate::speculative::stats::SpeculativeStats {
+                crate::speculative::stats::SpeculativeStats {
             verify_rounds: now.verify_rounds - before.verify_rounds,
             accepted_sum: now.accepted_sum.saturating_sub(before.accepted_sum),
             proposed_sum: now.proposed_sum.saturating_sub(before.proposed_sum),
+            latency_sum_ns: now.latency_sum_ns.saturating_sub(before.latency_sum_ns),
+            cache_hits: now.cache_hits.saturating_sub(before.cache_hits),
+            cache_misses: now.cache_misses.saturating_sub(before.cache_misses),
+            bypass_count: now.bypass_count.saturating_sub(before.bypass_count),
         }
     };
     if window.verify_rounds == 0 {
@@ -207,10 +211,14 @@ mod tests {
     use crate::speculative::stats::SpeculativeStats;
 
     fn at(verify_rounds: u64, accepted_sum: u64, proposed_sum: u64) -> SpeculativeStats {
-        SpeculativeStats {
+                SpeculativeStats {
             verify_rounds,
             accepted_sum,
             proposed_sum,
+            latency_sum_ns: 0,
+            cache_hits: 0,
+            cache_misses: 0,
+            bypass_count: 0,
         }
     }
 

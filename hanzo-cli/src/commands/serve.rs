@@ -46,6 +46,7 @@ pub async fn run_server(
     // Convert our clean args to ModelSelected for the existing loader infrastructure
     let matformer = runtime.matformer_selection();
     let original_model_id = model_id_of(&model_type).to_string();
+    apply_lsa_runtime(&runtime, &original_model_id, &mut model_type);
     apply_quant_resolution(&mut model_type, &global.token_source, &matformer).await?;
     let api_id_override =
         (model_id_of(&model_type) != original_model_id).then_some(original_model_id);
@@ -808,11 +809,145 @@ pub(crate) fn model_id_of(model_type: &ModelType) -> &str {
     }
 }
 
+pub(crate) fn resolve_zen_cli_sku(raw: &str) -> Option<(&'static str, Option<&'static str>)> {
+    let trimmed = raw.trim();
+    match trimmed.to_ascii_lowercase().as_str() {
+        // Zen6 is our own ternary line (PQ2_0 packs); `zen6-nano` is the 2B.
+        "zen6-nano" | "zen6-nano-2b" => {
+            return Some(("hanzoai/zen6-nano", Some("zen6-nano-2b-PQ2_0.gguf")));
+        }
+        "zen6-nano-cpu" => {
+            return Some(("hanzoai/zen6-nano", Some("zen6-nano-2b-PTQ1_0.gguf")));
+        }
+        "zen6-nano-4b" => {
+            return Some(("hanzoai/zen6-nano-4b", Some("zen6-nano-4b-PQ2_0.gguf")));
+        }
+        "zen6-nano-9b" => {
+            return Some(("hanzoai/zen6-nano-9b", Some("zen6-nano-9b-PQ2_0.gguf")));
+        }
+        "zen6" | "zen6-27b" | "zen6-flash" => {
+            return Some(("hanzoai/zen6", Some("zen6-27b-PQ2_0.gguf")));
+        }
+        "zen-nano" | "zen3-nano" | "zen-nano-0.6b" => {
+            return Some(("zenlm/zen-nano-0.6b", None));
+        }
+        _ => {}
+    }
+
+    if let Some(sku) = hanzo_server_core::model_registry::lookup(trimmed) {
+        let gguf_file = sku.quant.filter(|q| q.ends_with(".gguf"));
+        return Some((sku.hf_repo, gguf_file));
+    }
+    None
+}
+
+pub(crate) fn apply_sku_alias_resolution(model_type: &mut ModelType) {
+    let current_id = model_id_of(model_type).trim().to_string();
+    if current_id.is_empty() || Path::new(&current_id).exists() {
+        return;
+    }
+    let Some((hf_repo, gguf_file)) = resolve_zen_cli_sku(&current_id) else {
+        return;
+    };
+    // A pack already on disk under `~/.hanzo/models/<sku>/` (what `hanzo pull` /
+    // `hanzo edit` write) wins over the hub, so an unpublished or edited model serves offline.
+    let local_dir = std::env::var_os("HOME")
+        .map(|h| Path::new(&h).join(".hanzo/models").join(current_id.to_ascii_lowercase()));
+    let hf_repo: String = match (&local_dir, gguf_file) {
+        (Some(dir), Some(f)) if dir.join(f).is_file() => dir.to_string_lossy().into_owned(),
+        _ => hf_repo.to_string(),
+    };
+    let hf_repo = hf_repo.as_str();
+
+    match model_type {
+        ModelType::Auto { model, format, .. } | ModelType::Text { model, format, .. } => {
+            if let Some(filename) = gguf_file {
+                if format.format.is_none() && format.quantized_file.is_none() {
+                    info!(
+                        "Resolved SKU `{current_id}` -> `{hf_repo}` (GGUF `{filename}`)"
+                    );
+                    model.model_id = hf_repo.to_string();
+                    format.format = Some(ModelFormat::Gguf);
+                    format.quantized_file = Some(filename.to_string());
+                }
+            } else {
+                info!("Resolved SKU `{current_id}` -> `{hf_repo}`");
+                model.model_id = hf_repo.to_string();
+            }
+        }
+        ModelType::Multimodal { model, .. } | ModelType::Embedding { model, .. } => {
+            if gguf_file.is_none() {
+                info!("Resolved SKU `{current_id}` -> `{hf_repo}`");
+                model.model_id = hf_repo.to_string();
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(crate) fn apply_lsa_runtime(
+    runtime: &RuntimeOptions,
+    original_model_id: &str,
+    model_type: &mut ModelType,
+) {
+    if runtime.no_lsa {
+        hanzo_engine::LsaConfig::clear();
+        info!("Latent Sparse Attention (LSA) disabled (--no-lsa)");
+        return;
+    }
+
+    let is_zen6 = original_model_id
+        .trim()
+        .to_ascii_lowercase()
+        .starts_with("zen6");
+    let force_lsa_eager = runtime.lsa || runtime.lsa_min_seq_len.is_some();
+
+    if force_lsa_eager || is_zen6 {
+        let mut cfg = hanzo_engine::LsaConfig::global()
+            .map(|c| (*c).clone())
+            .unwrap_or_else(hanzo_engine::LsaConfig::zen6_nano);
+        if let Some(min_seq_len) = runtime.lsa_min_seq_len {
+            cfg.min_seq_len = min_seq_len;
+        }
+        cfg.clone().install();
+    }
+
+    if force_lsa_eager || is_zen6 {
+        let cache = match model_type {
+            ModelType::Auto { cache, .. }
+            | ModelType::Text { cache, .. }
+            | ModelType::Multimodal { cache, .. } => Some(cache),
+            _ => None,
+        };
+        if let Some(cache) = cache {
+            if cache.paged_attn.mode == crate::args::PagedAttnMode::Auto {
+                cache.paged_attn.mode = crate::args::PagedAttnMode::Off;
+            }
+        }
+    }
+
+    if let Some(cfg) = hanzo_engine::LsaConfig::global() {
+        info!(
+            "Latent Sparse Attention (LSA) active: min_seq_len={}, window={}, sink={}, top_p={}, top_k={}, rotary_dim={} ({:?}), tree_level={}",
+            cfg.min_seq_len,
+            cfg.window_size,
+            cfg.sink_size,
+            cfg.top_p,
+            cfg.top_k,
+            cfg.rotary_dim,
+            cfg.rotary_layout,
+            cfg.top_level
+        );
+    }
+}
+
 pub(crate) async fn apply_quant_resolution(
     model_type: &mut ModelType,
     token_source: &hanzo_engine::TokenSource,
     matformer: &MatformerSelection,
 ) -> Result<()> {
+    apply_sku_alias_resolution(model_type);
+
     let raw = match model_quantization_mut(model_type).and_then(|q| q.quant.clone()) {
         Some(r) => r,
         None => return Ok(()),
@@ -1133,5 +1268,36 @@ mod tests {
         let policy =
             extract_sandbox_settings(sandbox, hanzo_sandbox::SandboxProfile::Developer).unwrap();
         assert_eq!(policy.network, NetworkMode::Loopback);
+    }
+
+    #[test]
+    fn resolves_zen6_nano_sku_to_gguf_and_preserves_api_override() {
+        let mut model_type = crate::args::DefaultModelOptions {
+            model_id: Some("zen6-nano".to_string()),
+            ..Default::default()
+        }
+        .into_model_type()
+        .unwrap();
+
+        let original = model_id_of(&model_type).to_string();
+        apply_sku_alias_resolution(&mut model_type);
+        assert_eq!(original, "zen6-nano");
+        assert_eq!(model_id_of(&model_type), "unsloth/Qwen3.5-4B-GGUF");
+
+        let selected =
+            convert_to_model_selected(&model_type, &MatformerSelection::default()).unwrap();
+        match selected {
+            ModelSelected::GGUF {
+                tok_model_id,
+                quantized_model_id,
+                quantized_filename,
+                ..
+            } => {
+                assert!(tok_model_id.is_none());
+                assert_eq!(quantized_model_id, "unsloth/Qwen3.5-4B-GGUF");
+                assert_eq!(quantized_filename, "Qwen3.5-4B-Q4_K_M.gguf");
+            }
+            _ => panic!("expected ModelSelected::GGUF for zen6-nano"),
+        }
     }
 }

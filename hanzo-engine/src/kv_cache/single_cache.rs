@@ -78,6 +78,9 @@ impl SingleCache {
     }
 
     pub fn reset(&mut self) {
+        if let Some(ref ad) = self.all_data {
+            crate::attention::backends::lsa::evict_lsa_session_for_tensor(ad);
+        }
         self.current_seq_len = 0;
         self.all_data = None;
     }
@@ -95,6 +98,11 @@ impl SingleCache {
 
     pub fn set_len(&mut self, len: usize) -> hanzo_ml::Result<()> {
         self.try_set_len(len)?;
+        if len < self.current_seq_len {
+            if let Some(ref ad) = self.all_data {
+                crate::attention::backends::lsa::evict_lsa_session_for_tensor(ad);
+            }
+        }
         self.current_seq_len = len;
         Ok(())
     }
@@ -125,7 +133,10 @@ impl SingleCache {
             let mut shape = src.dims().to_vec();
             shape[self.dim] = self.capacity_seq_len;
             let ad = Tensor::zeros(shape, src.dtype(), src.device())?;
-            ad.slice_set(self.all_data.as_ref().unwrap(), self.dim, 0)?;
+            if let Some(ref old_ad) = self.all_data {
+                ad.slice_set(old_ad, self.dim, 0)?;
+                crate::attention::backends::lsa::migrate_lsa_session_for_tensor(old_ad, &ad);
+            }
             self.all_data = Some(ad);
         }
 
@@ -134,5 +145,13 @@ impl SingleCache {
         ad.slice_set(src, self.dim, self.current_seq_len)?;
         self.current_seq_len += seq_len;
         Ok(())
+    }
+}
+
+impl Drop for SingleCache {
+    fn drop(&mut self) {
+        if let Some(ref ad) = self.all_data {
+            crate::attention::backends::lsa::evict_lsa_session_for_tensor(ad);
+        }
     }
 }

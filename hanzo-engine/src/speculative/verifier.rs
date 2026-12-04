@@ -30,6 +30,40 @@ pub async fn finish_verified_step<P: Pipeline>(
     rng: Arc<std::sync::Mutex<Isaac64Rng>>,
     anchor_to_emit: Option<Logprobs>,
 ) -> Result<VerificationOutcome> {
+    let start = std::time::Instant::now();
+    let result = finish_verified_step_inner(
+        pipeline,
+        seq,
+        verify_logits,
+        proposal.clone(),
+        proposal_logits,
+        base_len,
+        prefix_cacher,
+        disable_eos_stop,
+        rng,
+        anchor_to_emit,
+    )
+    .await;
+    if let Ok(ref outcome) = result {
+        crate::speculative::stats::record_verify(outcome.accepted_drafts, proposal.len(), start.elapsed());
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn finish_verified_step_inner<P: Pipeline>(
+    pipeline: &P,
+    seq: &mut Sequence,
+    verify_logits: Tensor,
+    proposal: Vec<u32>,
+    proposal_logits: Option<Tensor>,
+    base_len: usize,
+    prefix_cacher: &mut PrefixCacheManagerV2,
+    disable_eos_stop: bool,
+    rng: Arc<std::sync::Mutex<Isaac64Rng>>,
+    anchor_to_emit: Option<Logprobs>,
+) -> Result<VerificationOutcome> {
+    let general_metadata = pipeline.get_metadata();
     let general_metadata = pipeline.get_metadata();
     let eos_tok = if disable_eos_stop {
         None

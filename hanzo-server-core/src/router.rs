@@ -22,8 +22,9 @@ use crate::{
     embeddings::embeddings,
     files::{delete_file, get_file, get_file_content, list_files},
     handlers::{
-        delete_session, get_model_status, get_session, health, models, put_session, re_isq,
-        reload_model, system_doctor, system_info, tune_model, unload_model,
+        delete_lsa_config, delete_session, get_lsa_config, get_model_status, get_session, health,
+        models, put_session, re_isq, reload_model, set_lsa_config, system_doctor, system_info,
+        tune_model, unload_model,
     },
     image_generation::image_generation,
     music_generation::music_generation,
@@ -33,7 +34,7 @@ use crate::{
         AGENT_APPROVAL_ROUTE, ANIMATE_ROUTE, ANTHROPIC_COUNT_TOKENS_ROUTE,
         AUDIO_TRANSCRIPTION_ROUTE, CANCEL_RESPONSE_ROUTE, COMPLETIONS_ROUTE, EMBEDDINGS_ROUTE,
         FILES_ROUTE, FILE_CONTENT_ROUTE, FILE_ROUTE, HEALTH_ROUTE, IMAGE_GENERATION_ROUTE,
-        LIPSYNC_ROUTE, MODELS_ROUTE, MODEL_STATUS_ROUTE, MUSIC_GENERATION_ROUTE,
+        LIPSYNC_ROUTE, LSA_CONFIG_ROUTE, MODELS_ROUTE, MODEL_STATUS_ROUTE, MUSIC_GENERATION_ROUTE,
         RELOAD_MODEL_ROUTE, RESPONSES_ROUTE, RESPONSE_ROUTE, RE_ISQ_ROUTE, ROOT_ROUTE, ROUTE_ROUTE,
         SESSION_ROUTE, SPEECH_GENERATION_ROUTE, SYSTEM_DOCTOR_ROUTE, SYSTEM_INFO_ROUTE,
         THREED_CONTENT_ROUTE, THREED_GENERATION_ROUTE, THREED_JOB_ROUTE, TRAINING_CLIENTS_ROUTE,
@@ -327,12 +328,19 @@ fn init_router(
         .route(TUNE_MODEL_ROUTE.path, post(tune_model))
         .route(SYSTEM_INFO_ROUTE.path, get(system_info))
         .route(SYSTEM_DOCTOR_ROUTE.path, post(system_doctor))
+        .route(
+            LSA_CONFIG_ROUTE.path,
+            get(get_lsa_config)
+                .post(set_lsa_config)
+                .delete(delete_lsa_config),
+        )
         .route(HEALTH_ROUTE.path, get(health))
         .route(ROOT_ROUTE.path, get(health))
         .route(RE_ISQ_ROUTE.path, post(re_isq))
         .route(IMAGE_GENERATION_ROUTE.path, post(image_generation))
         .route(TRYON_GENERATION_ROUTE.path, post(tryon_generation))
         .route("/v1/route", post(route_handler))
+        .route("/v1/decisions", post(crate::decisions::decisions))
         .route(ROUTE_ROUTE.path, post(classify_handler))
         .route(VIDEO_GENERATION_ROUTE.path, post(create_video))
         .route(VIDEO_JOB_ROUTE.path, get(get_video))
