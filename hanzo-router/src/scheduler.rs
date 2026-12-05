@@ -483,13 +483,14 @@ impl ReplicaSet {
             }
         }
         remember(&mut state.prefixes, prefix.to_owned(), worker, now);
-        if residency.gpu_tokens > 0 {
-            state
-                .residency
-                .entry(prefix.to_owned())
-                .or_default()
-                .insert(worker.to_owned(), (residency.gpu_tokens, now));
-        }
+        // A tier snapshot is authoritative for GPU residency, including zero.
+        // Keeping a prior positive completion count after offload makes Bidaw
+        // count the same prefix twice and route to a fictitiously hot replica.
+        state
+            .residency
+            .entry(prefix.to_owned())
+            .or_default()
+            .insert(worker.to_owned(), (residency.gpu_tokens, now));
         state
             .tiered
             .entry(prefix.to_owned())
@@ -527,14 +528,14 @@ mod tests {
     use crate::replica::Replica;
 
     fn pool() -> ReplicaSet {
-        let mut spark = Replica::new("http://spark");
-        spark.capacity = 4;
-        spark.weight = 300;
-        spark.roles = vec!["main".into()];
-        let mut evo = Replica::new("http://evo");
-        evo.capacity = 2;
-        evo.roles = vec!["reviewer".into()];
-        ReplicaSet::new([spark, evo], 8)
+        let mut worker2 = Replica::new("http://worker-2:8080");
+        worker2.capacity = 4;
+        worker2.weight = 300;
+        worker2.roles = vec!["main".into()];
+        let mut worker1 = Replica::new("http://worker-1:8080");
+        worker1.capacity = 2;
+        worker1.roles = vec!["reviewer".into()];
+        ReplicaSet::new([worker2, worker1], 8)
     }
     fn hints(session: &str) -> RoutingHints {
         RoutingHints {
@@ -545,69 +546,69 @@ mod tests {
 
     #[test]
     fn context_capacity_overrides_pins_cache_roles_and_targets() {
-        let mut spark = Replica::new("spark");
-        spark.max_context = 1_000_000;
-        let mut evo = Replica::new("evo");
-        evo.max_context = 65_536;
-        evo.roles = vec!["reviewer".into()];
-        let p = ReplicaSet::new([spark, evo], 8);
+        let mut worker2 = Replica::new("worker-2");
+        worker2.max_context = 1_000_000;
+        let mut worker1 = Replica::new("worker-1");
+        worker1.max_context = 65_536;
+        worker1.roles = vec!["reviewer".into()];
+        let p = ReplicaSet::new([worker2, worker1], 8);
         let now = Instant::now();
         let mut h = hints("growing-session");
         h.role = Some("reviewer".into());
         h.prefix = Some("cached-prefix".into());
         h.approx_tokens = 65_536;
-        assert_eq!(pick(&p, &h, now).id(), "evo");
-        p.observe_completion("evo", &h, None, now);
+        assert_eq!(pick(&p, &h, now).id(), "worker-1");
+        p.observe_completion("worker-1", &h, None, now);
         h.approx_tokens = 176_939;
-        assert_eq!(pick(&p, &h, now).id(), "spark");
-        h.target = Some("evo".into());
+        assert_eq!(pick(&p, &h, now).id(), "worker-2");
+        h.target = Some("worker-1".into());
         assert!(p.pick_agent(&h, &HashSet::new(), now).is_none());
         h.target = None;
         h.approx_tokens = 1_000_000;
-        assert_eq!(pick(&p, &h, now).id(), "spark");
+        assert_eq!(pick(&p, &h, now).id(), "worker-2");
         // Past every advertised ceiling the roomiest replica still answers rather
         // than the pool refusing: preference, not gate.
         h.approx_tokens += 1;
-        assert_eq!(pick(&p, &h, now).id(), "spark");
+        assert_eq!(pick(&p, &h, now).id(), "worker-2");
         // The big replica being down is the case that used to 503 every request
-        // whose context exceeded what remained. It now degrades onto evo.
+        // whose context exceeded what remained. It now degrades onto worker-1.
         h.approx_tokens = 176_939;
-        p.mark_unhealthy("spark");
-        assert_eq!(pick(&p, &h, now).id(), "evo");
+        p.mark_unhealthy("worker-2");
+        assert_eq!(pick(&p, &h, now).id(), "worker-1");
         // Nothing live is still a refusal — there is no replica to degrade onto.
-        p.mark_unhealthy("evo");
+        p.mark_unhealthy("worker-1");
         assert!(p.pick_agent(&h, &HashSet::new(), now).is_none());
     }
 
     #[test]
     fn context_preference_binds_while_any_replica_has_room() {
-        // The relaxation must not leak into the ordinary case: while spark can hold
-        // the request, a request that does not fit evo must never land there.
-        let mut spark = Replica::new("spark");
-        spark.max_context = 1_000_000;
-        spark.capacity = 4;
-        let mut evo = Replica::new("evo");
-        evo.max_context = 65_536;
-        evo.capacity = 4;
-        let p = ReplicaSet::new([spark, evo], 8);
+        // The relaxation must not leak into the ordinary case: while worker-2 can hold
+        // the request, a request that does not fit worker-1 must never land there.
+        let mut worker2 = Replica::new("worker-2");
+        worker2.max_context = 1_000_000;
+        worker2.capacity = 4;
+        let mut worker1 = Replica::new("worker-1");
+        worker1.max_context = 65_536;
+        worker1.capacity = 4;
+        let p = ReplicaSet::new([worker2, worker1], 8);
         let now = Instant::now();
         let mut h = hints("big-context");
         h.approx_tokens = 176_939;
         for _ in 0..4 {
-            assert_eq!(pick(&p, &h, now).id(), "spark");
+            assert_eq!(pick(&p, &h, now).id(), "worker-2");
         }
     }
 
     fn shared_pool() -> ReplicaSet {
-        let mut dgx = Replica::new("dgx");
-        dgx.capacity = 1;
-        dgx.max_context = 262_144;
-        let mut evo = Replica::new("evo");
-        evo.capacity = 4;
-        evo.weight = 1000;
-        evo.max_context = 655_360;
-        evo.cache_salt = false;
-        ReplicaSet::new([dgx, evo], 8)
+        let mut walled = Replica::new("worker-1");
+        walled.capacity = 1;
+        walled.max_context = 262_144;
+        let mut shared = Replica::new("worker-2");
+        shared.capacity = 4;
+        shared.weight = 1000;
+        shared.max_context = 655_360;
+        shared.cache_salt = false;
+        ReplicaSet::new([walled, shared], 8)
     }
 
     fn partitioned(session: &str) -> RoutingHints {
@@ -622,10 +623,10 @@ mod tests {
         let p = shared_pool();
         let now = Instant::now();
         // Without a partition, weight decides and the shared cache is fine.
-        assert_eq!(pick(&p, &hints("plain"), now).id(), "evo");
+        assert_eq!(pick(&p, &hints("plain"), now).id(), "worker-2");
         // With one, the replica that honours cache_salt serves it...
         let held = pick(&p, &partitioned("acme-1"), now);
-        assert_eq!(held.id(), "dgx");
+        assert_eq!(held.id(), "worker-1");
         // ...and while its one slot is held the next waits rather than spill onto
         // the cache other orgs' prompts are read from.
         assert!(p
@@ -633,7 +634,7 @@ mod tests {
             .is_none());
         assert!(p.queue(&partitioned("acme-2"), &HashSet::new()).is_some());
         drop(held);
-        assert_eq!(pick(&p, &partitioned("acme-2"), now).id(), "dgx");
+        assert_eq!(pick(&p, &partitioned("acme-2"), now).id(), "worker-1");
     }
 
     #[test]
@@ -641,30 +642,30 @@ mod tests {
         let p = shared_pool();
         let now = Instant::now();
         let mut h = hints("agent");
-        assert_eq!(pick(&p, &h, now).id(), "evo");
+        assert_eq!(pick(&p, &h, now).id(), "worker-2");
         h.partitioned = true;
-        assert_eq!(pick(&p, &h, now).id(), "dgx");
+        assert_eq!(pick(&p, &h, now).id(), "worker-1");
     }
 
     #[test]
     fn kv_isolation_the_shared_replica_still_serves_what_nothing_else_can() {
         let p = shared_pool();
         let now = Instant::now();
-        // Only evo holds a 300k-token request: room comes first.
+        // Only worker-2 holds a 300k-token request: room comes first.
         let mut big = partitioned("long");
         big.approx_tokens = 300_000;
-        assert_eq!(pick(&p, &big, now).id(), "evo");
-        // dgx down is not an outage for partitioned traffic.
-        p.mark_unhealthy("dgx");
-        assert_eq!(pick(&p, &partitioned("outage"), now).id(), "evo");
-        p.mark_healthy("dgx");
-        assert_eq!(pick(&p, &partitioned("back"), now).id(), "dgx");
+        assert_eq!(pick(&p, &big, now).id(), "worker-2");
+        // worker-1 down is not an outage for partitioned traffic.
+        p.mark_unhealthy("worker-1");
+        assert_eq!(pick(&p, &partitioned("outage"), now).id(), "worker-2");
+        p.mark_healthy("worker-1");
+        assert_eq!(pick(&p, &partitioned("back"), now).id(), "worker-1");
     }
 
     #[test]
     fn kv_isolation_cache_salt_defaults_on_and_round_trips() {
         let cfg: crate::replica::BalancerConfig = serde_yaml::from_str(
-            "models:\n  m:\n  - id: dgx\n    url: http://a\n  - id: evo\n    url: http://b\n    cache_salt: false\n",
+            "models:\n  m:\n  - id: worker-1\n    url: http://a\n  - id: worker-2\n    url: http://b\n    cache_salt: false\n",
         )
         .unwrap();
         assert!(
@@ -684,29 +685,29 @@ mod tests {
     fn an_explicit_target_still_fails_closed_on_context() {
         // Degradation is for the pool's own choice. A caller naming one replica
         // gets that replica or an error, never a different one.
-        let mut evo = Replica::new("evo");
-        evo.max_context = 65_536;
-        let p = ReplicaSet::new([evo], 8);
+        let mut worker1 = Replica::new("worker-1");
+        worker1.max_context = 65_536;
+        let p = ReplicaSet::new([worker1], 8);
         let now = Instant::now();
         let mut h = hints("explicit");
-        h.target = Some("evo".into());
+        h.target = Some("worker-1".into());
         h.approx_tokens = 176_939;
         assert!(p.pick_agent(&h, &HashSet::new(), now).is_none());
     }
     #[test]
     fn images_skip_replicas_without_vision_even_when_pinned() {
-        let spark = Replica::new("spark");
-        let mut evo = Replica::new("evo");
-        evo.vision = false;
-        evo.roles = vec!["main".into()];
-        let p = ReplicaSet::new([spark, evo], 8);
+        let worker2 = Replica::new("worker-2");
+        let mut worker1 = Replica::new("worker-1");
+        worker1.vision = false;
+        worker1.roles = vec!["main".into()];
+        let p = ReplicaSet::new([worker2, worker1], 8);
         let now = Instant::now();
         let mut h = hints("pasted-image");
         h.role = Some("main".into());
-        assert_eq!(pick(&p, &h, now).id(), "evo");
+        assert_eq!(pick(&p, &h, now).id(), "worker-1");
         h.images = true;
-        assert_eq!(pick(&p, &h, now).id(), "spark");
-        p.mark_unhealthy("spark");
+        assert_eq!(pick(&p, &h, now).id(), "worker-2");
+        p.mark_unhealthy("worker-2");
         assert!(p.pick_agent(&h, &HashSet::new(), now).is_none());
     }
 
@@ -780,8 +781,8 @@ mod tests {
             *counts.entry(l.id().to_string()).or_insert(0) += 1;
             assert_eq!(pick(&p, &h, now).id(), l.id());
         }
-        assert_eq!(counts["http://spark"], 300);
-        assert_eq!(counts["http://evo"], 100);
+        assert_eq!(counts["http://worker-2:8080"], 300);
+        assert_eq!(counts["http://worker-1:8080"], 100);
         let h = hints("failover");
         let original = pick(&p, &h, now).id().to_string();
         p.mark_unhealthy(&original);
@@ -798,26 +799,26 @@ mod tests {
         let mut h = hints("review");
         h.role = Some("reviewer".into());
         h.prefix = Some("org/model/prefix".into());
-        assert_eq!(pick(&p, &h, now).id(), "http://evo");
-        p.observe_completion("http://evo", &h, None, now);
+        assert_eq!(pick(&p, &h, now).id(), "http://worker-1:8080");
+        p.observe_completion("http://worker-1:8080", &h, None, now);
         let mut other = hints("main");
         other.prefix = h.prefix.clone();
         other.role = Some("main".into());
         assert_eq!(
             pick(&p, &other, now).id(),
-            "http://evo",
+            "http://worker-1:8080",
             "cache before role"
         );
-        other.target = Some("http://spark".into());
-        assert_eq!(pick(&p, &other, now).id(), "http://spark");
+        other.target = Some("http://worker-2:8080".into());
+        assert_eq!(pick(&p, &other, now).id(), "http://worker-2:8080");
         // A target naming something outside this pool is a preference, not a
         // demand: it cannot kill the request and cannot become an address.
         // Locality decides instead, and the pin is where the KV actually is.
         other.target = Some("http://unconfigured".into());
-        assert_eq!(pick(&p, &other, now).id(), "http://spark");
+        assert_eq!(pick(&p, &other, now).id(), "http://worker-2:8080");
         h.session = Some("fresh".into());
         h.role = Some("main".into());
-        assert_eq!(pick(&p, &h, now + SESSION_TTL).id(), "http://spark");
+        assert_eq!(pick(&p, &h, now + SESSION_TTL).id(), "http://worker-2:8080");
     }
 
     /// Residency is what a TTL hint cannot be: proof, per worker, in tokens.
@@ -826,29 +827,29 @@ mod tests {
         let p = pool();
         let now = Instant::now();
         let prefix = "org/model/40k-tool-schema";
-        // Spark served this prefix and reported nothing, so it only holds a
-        // hint. Evo reported 40k cached tokens for the same prefix, and it is
+        // worker-2 served this prefix and reported nothing, so it only holds a
+        // hint. worker-1 reported 40k cached tokens for the same prefix, and it is
         // the lighter-weight box, so nothing but the measurement prefers it.
-        let mut seen = hints("on-spark");
+        let mut seen = hints("on-worker-2");
         seen.prefix = Some(prefix.into());
-        p.observe_completion("http://spark", &seen, None, now);
+        p.observe_completion("http://worker-2:8080", &seen, None, now);
         let mut proven = seen.clone();
-        proven.session = Some("on-evo".into());
-        p.observe_completion("http://evo", &proven, Some(40_000), now);
+        proven.session = Some("on-worker-1".into());
+        p.observe_completion("http://worker-1:8080", &proven, Some(40_000), now);
         let mut cold = seen.clone();
         cold.session = None;
         assert_eq!(
             pick(&p, &cold, now).id(),
-            "http://evo",
+            "http://worker-1:8080",
             "measured tokens beat both the hint and the weight"
         );
         // A health flip is a process restart: the blocks are gone, so the claim
         // must go with them and the surviving evidence decides.
-        p.mark_unhealthy("http://evo");
-        p.mark_healthy("http://evo");
+        p.mark_unhealthy("http://worker-1:8080");
+        p.mark_healthy("http://worker-1:8080");
         assert_eq!(
             pick(&p, &cold, now).id(),
-            "http://spark",
+            "http://worker-2:8080",
             "an invalidated worker cannot still claim residency"
         );
     }
@@ -908,13 +909,58 @@ mod tests {
             prefix: Some("p".into()),
             ..Default::default()
         };
-        p.observe_completion("http://evo", &h, None, now);
-        p.observe_ttft("http://evo", Duration::from_millis(100));
-        p.observe_ttft("http://evo", Duration::from_millis(200));
+        p.observe_completion("http://worker-1:8080", &h, None, now);
+        p.observe_ttft("http://worker-1:8080", Duration::from_millis(100));
+        p.observe_ttft("http://worker-1:8080", Duration::from_millis(200));
         assert_eq!(p.statuses()[0].ttft_ewma_ms, Some(120.0));
-        p.mark_unhealthy("http://evo");
-        p.mark_healthy("http://evo");
-        assert_eq!(pick(&p, &h, now).id(), "http://spark");
+        p.mark_unhealthy("http://worker-1:8080");
+        p.mark_healthy("http://worker-1:8080");
+        assert_eq!(pick(&p, &h, now).id(), "http://worker-2:8080");
+    }
+
+    #[test]
+    fn tier_snapshot_clears_stale_gpu_residency_after_offload_and_eviction() {
+        let p = pool();
+        let now = Instant::now();
+        let worker = "http://worker-1:8080";
+        let prefix = "org/model/prefix".to_owned();
+        let h = RoutingHints {
+            prefix: Some(prefix.clone()),
+            ..Default::default()
+        };
+        p.observe_completion(worker, &h, Some(24_000), now);
+        p.observe_tiered_residency(
+            worker,
+            &prefix,
+            crate::bidaw::KvTierResidency {
+                gpu_tokens: 0,
+                host_tokens: 24_000,
+                nvme_tokens: 0,
+            },
+            now + Duration::from_secs(1),
+        );
+        {
+            let state = p.scheduler.lock().unwrap();
+            let observed = state.effective_residency(Some(&prefix), worker);
+            assert_eq!(observed.gpu_tokens, 0);
+            assert_eq!(observed.host_tokens, 24_000);
+            assert_eq!(observed.total_tokens(), 24_000);
+            assert_eq!(state.cached_tokens(Some(&prefix), worker), 0);
+        }
+        p.observe_tiered_residency(
+            worker,
+            &prefix,
+            crate::bidaw::KvTierResidency::gpu_only(0),
+            now + Duration::from_secs(2),
+        );
+        let state = p.scheduler.lock().unwrap();
+        assert_eq!(
+            state
+                .effective_residency(Some(&prefix), worker)
+                .total_tokens(),
+            0
+        );
+        assert_eq!(state.cached_tokens(Some(&prefix), worker), 0);
     }
 
     #[test]
