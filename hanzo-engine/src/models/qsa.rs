@@ -866,6 +866,10 @@ pub(crate) fn forward(
     }
     let (q, k, v, gate) = attn.project(u, cos_sin)?;
     let (iq, raw) = indexer.project(u, cos_sin)?;
+    // Raw keys in the attention dtype, as the index cache holds them: an open group's head read
+    // back from the cache and the keys that close it then pool at one precision whatever the
+    // projection returned (a quantized prefill GEMM and the decode matvec differ in dtype).
+    let raw = raw.to_dtype(k.dtype())?;
     let (main_paged, index_paged, meta) = match store.paged {
         Some((main, index, meta)) => (Some(main), Some(index), Some(meta)),
         None => (None, None, None),

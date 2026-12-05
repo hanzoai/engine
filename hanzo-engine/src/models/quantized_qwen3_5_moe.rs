@@ -841,6 +841,18 @@ impl FusedMoe {
     /// `(ids [t, k], weights [t, k] f32)`: softmax in f32 over the logits, the top k by
     /// probability (ties to the lower index), renormalized in f32.
     pub(crate) fn route(&self, logits: &Tensor) -> Result<(Tensor, Tensor)> {
+        // ROCm: the softmax, top-k and renormalization in one launch, the same selection.
+        #[cfg(feature = "rocm")]
+        if logits.device().is_rocm() {
+            let (b, e) = logits.dims2()?;
+            if e <= 512 && b > 0 {
+                return hanzo_ml::quantized::moe_route(
+                    &logits.to_dtype(DType::F32)?,
+                    self.num_experts_per_tok,
+                    self.norm_topk_prob,
+                );
+            }
+        }
         let routing_weights = hanzo_nn::ops::softmax_last_dim(&logits.to_dtype(DType::F32)?)?;
         let TopKOutput {
             values: mut scores,
@@ -913,6 +925,10 @@ impl FusedMoe {
         #[cfg(feature = "cuda")]
         if routed.device().is_cuda() {
             return crate::cuda::moe::moe_combine_cuda(&routed, weights);
+        }
+        #[cfg(feature = "rocm")]
+        if routed.device().is_rocm() {
+            return hanzo_ml::quantized::moe_combine(&routed, weights);
         }
         routed
             .to_dtype(DType::F32)?
@@ -1611,14 +1627,28 @@ impl GatedFullAttention {
 
 // ===================== Gated DeltaNet (linear-attention) layer =====================
 
+enum QkvGateProj {
+    Split {
+        qkv: Arc<dyn QuantMethod>, // merged q,k,v (no z) -> attn_qkv
+        z: Arc<dyn QuantMethod>,   // z gate -> attn_gate
+    },
+    Merged(Arc<dyn QuantMethod>), // [qkv | z] -> attn_qkv_gate
+}
+
+enum BetaAlphaProj {
+    Split {
+        b: Arc<dyn QuantMethod>, // beta -> ssm_beta
+        a: Arc<dyn QuantMethod>, // alpha -> ssm_alpha
+    },
+    Merged(Arc<dyn QuantMethod>), // [beta | alpha] -> ssm_beta_alpha
+}
+
 pub(crate) struct QGatedDeltaNet {
-    in_proj_qkv: Arc<dyn QuantMethod>, // merged q,k,v (no z) -> attn_qkv
-    in_proj_z: Arc<dyn QuantMethod>,   // z gate -> attn_gate
-    in_proj_b: Arc<dyn QuantMethod>,   // beta -> ssm_beta
-    in_proj_a: Arc<dyn QuantMethod>,   // alpha -> ssm_alpha
-    conv1d_weight: Tensor,             // (conv_dim, kernel) f32
-    dt_bias: Tensor,                   // (num_v_heads,) f32
-    a: Tensor,                         // -exp(A_log), (num_v_heads,) f32, precomputed in GGUF
+    qkv_gate: QkvGateProj,
+    beta_alpha: BetaAlphaProj,
+    conv1d_weight: Tensor, // (conv_dim, kernel) f32
+    dt_bias: Tensor,       // (num_v_heads,) f32
+    a: Tensor,             // -exp(A_log), (num_v_heads,) f32, precomputed in GGUF
     norm: RmsNormGated,
     out_proj: Arc<dyn QuantMethod>,
     num_k_heads: usize,
@@ -1654,10 +1684,24 @@ impl QGatedDeltaNet {
         props: &PropsGGUF,
         dev: &Device,
     ) -> Result<Self> {
-        let in_proj_qkv = gguf_qmm(ct.tensor(&format!("{prefix}.attn_qkv.weight"), dev)?)?;
-        let in_proj_z = gguf_qmm(ct.tensor(&format!("{prefix}.attn_gate.weight"), dev)?)?;
-        let in_proj_b = gguf_qmm(ct.tensor(&format!("{prefix}.ssm_beta.weight"), dev)?)?;
-        let in_proj_a = gguf_qmm(ct.tensor(&format!("{prefix}.ssm_alpha.weight"), dev)?)?;
+        let qkv_gate_name = format!("{prefix}.attn_qkv_gate.weight");
+        let qkv_gate = if ct.has_tensor(&qkv_gate_name) {
+            QkvGateProj::Merged(gguf_qmm(ct.tensor(&qkv_gate_name, dev)?)?)
+        } else {
+            QkvGateProj::Split {
+                qkv: gguf_qmm(ct.tensor(&format!("{prefix}.attn_qkv.weight"), dev)?)?,
+                z: gguf_qmm(ct.tensor(&format!("{prefix}.attn_gate.weight"), dev)?)?,
+            }
+        };
+        let beta_alpha_name = format!("{prefix}.ssm_beta_alpha.weight");
+        let beta_alpha = if ct.has_tensor(&beta_alpha_name) {
+            BetaAlphaProj::Merged(gguf_qmm(ct.tensor(&beta_alpha_name, dev)?)?)
+        } else {
+            BetaAlphaProj::Split {
+                b: gguf_qmm(ct.tensor(&format!("{prefix}.ssm_beta.weight"), dev)?)?,
+                a: gguf_qmm(ct.tensor(&format!("{prefix}.ssm_alpha.weight"), dev)?)?,
+            }
+        };
         let out_proj = gguf_qmm(ct.tensor(&format!("{prefix}.ssm_out.weight"), dev)?)?;
 
         // conv1d / dt / a are small f32 params kept dequantized.
@@ -1685,10 +1729,8 @@ impl QGatedDeltaNet {
         let norm = RmsNormGated::from_weight(ssm_norm_w, props.rms_norm_eps as f64);
 
         Ok(Self {
-            in_proj_qkv,
-            in_proj_z,
-            in_proj_b,
-            in_proj_a,
+            qkv_gate,
+            beta_alpha,
             conv1d_weight,
             dt_bias,
             a,
@@ -1720,10 +1762,10 @@ impl QGatedDeltaNet {
             meta.is_folded(&format!("{prefix}.{suffix}"))
                 .then(|| Arc::clone(had))
         };
-        self.qkv_had = pick("attn_qkv.weight");
-        self.z_had = pick("attn_gate.weight");
-        self.b_had = pick("ssm_beta.weight");
-        self.a_had = pick("ssm_alpha.weight");
+        self.qkv_had = pick("attn_qkv.weight").or_else(|| pick("attn_qkv_gate.weight"));
+        self.z_had = pick("attn_gate.weight").or_else(|| pick("attn_qkv_gate.weight"));
+        self.b_had = pick("ssm_beta.weight").or_else(|| pick("ssm_beta_alpha.weight"));
+        self.a_had = pick("ssm_alpha.weight").or_else(|| pick("ssm_beta_alpha.weight"));
         self.out_had = pick("ssm_out.weight");
         self.out_v_grouped = self.out_had.is_some() && meta.gdn_v_grouped;
         self
@@ -1822,10 +1864,14 @@ impl QGatedDeltaNet {
         )?;
         let a_log = heads(&rows("A_log")?, 0, 0, 1)?;
         Ok(Self {
-            in_proj_qkv,
-            in_proj_z,
-            in_proj_b: f32_lin("in_proj_b")?,
-            in_proj_a: f32_lin("in_proj_a")?,
+            qkv_gate: QkvGateProj::Split {
+                qkv: in_proj_qkv,
+                z: in_proj_z,
+            },
+            beta_alpha: BetaAlphaProj::Split {
+                b: f32_lin("in_proj_b")?,
+                a: f32_lin("in_proj_a")?,
+            },
             conv1d_weight: conv.to_device(&dev)?,
             dt_bias: heads(&rows("dt_bias")?, 0, 0, 1)?.to_device(&dev)?,
             a: a_log.exp()?.neg()?.to_device(&dev)?,
@@ -1904,22 +1950,44 @@ impl QGatedDeltaNet {
         let v_per_group = self.num_v_heads / self.num_k_heads;
 
         // 1-2. Projections: qkv is merged [q | k | v]; z is the gate; b and a are bf16 GEMMs.
+        let conv_dim = 2 * self.key_dim + self.value_dim;
         let proj_out_dt = if fast_cuda { DType::F32 } else { rd };
-        let (mixed_qkv, z, b, a) = if let (Some(ref qkv_had), true, true) = (
+        let (mixed_qkv, z, b, a) = if let (
+            Some(ref qkv_had),
+            QkvGateProj::Split { qkv, z: z_proj },
+            BetaAlphaProj::Split {
+                b: b_proj,
+                a: a_proj,
+            },
+            true,
+        ) = (
             &self.qkv_had,
+            &self.qkv_gate,
+            &self.beta_alpha,
             self.z_had.is_some() && self.b_had.is_none() && self.a_had.is_none(),
-            self.in_proj_qkv.supports_shared_iq_q8()
-                && self.in_proj_z.supports_shared_iq_q8()
-                && can_fuse_single_row_iq_q8(x, self.qkv_had.as_ref().unwrap().block_size()),
         ) {
-            let q8 = qkv_had.forward_iq_q8(x, false)?;
-            prof::timed(x.device(), &prof::QPROJ_GDN_NS, || {
-                let mixed_qkv = store(self.in_proj_qkv.forward_iq_q8_dtype(&q8, proj_out_dt)?)?;
-                let z = store(self.in_proj_z.forward_iq_q8_dtype(&q8, proj_out_dt)?)?;
-                let b = store(self.in_proj_b.forward(x)?)?;
-                let a = store(self.in_proj_a.forward(x)?)?;
-                Ok((mixed_qkv, z, b, a))
-            })?
+            if qkv.supports_shared_iq_q8()
+                && z_proj.supports_shared_iq_q8()
+                && can_fuse_single_row_iq_q8(x, qkv_had.block_size())
+            {
+                let q8 = qkv_had.forward_iq_q8(x, false)?;
+                prof::timed(x.device(), &prof::QPROJ_GDN_NS, || {
+                    let mixed_qkv = store(qkv.forward_iq_q8_dtype(&q8, proj_out_dt)?)?;
+                    let z = store(z_proj.forward_iq_q8_dtype(&q8, proj_out_dt)?)?;
+                    let b = store(b_proj.forward(x)?)?;
+                    let a = store(a_proj.forward(x)?)?;
+                    Ok((mixed_qkv, z, b, a))
+                })?
+            } else {
+                let x_rot = qkv_had.forward(x)?;
+                prof::timed(x.device(), &prof::QPROJ_GDN_NS, || {
+                    let mixed_qkv = store(qkv.forward(&x_rot)?)?;
+                    let z = store(z_proj.forward(&x_rot)?)?;
+                    let b = store(b_proj.forward(x)?)?;
+                    let a = store(a_proj.forward(x)?)?;
+                    Ok((mixed_qkv, z, b, a))
+                })?
+            }
         } else {
             let x_rot = match self
                 .qkv_had
@@ -1952,10 +2020,30 @@ impl QGatedDeltaNet {
                 x
             };
             prof::timed(x.device(), &prof::QPROJ_GDN_NS, || {
-                let mixed_qkv = store(self.in_proj_qkv.forward(qkv_in)?)?;
-                let z = store(self.in_proj_z.forward(z_in)?)?;
-                let b = store(self.in_proj_b.forward(b_in)?)?;
-                let a = store(self.in_proj_a.forward(a_in)?)?;
+                let (mixed_qkv, z) = match &self.qkv_gate {
+                    QkvGateProj::Split { qkv, z } => {
+                        (store(qkv.forward(qkv_in)?)?, store(z.forward(z_in)?)?)
+                    }
+                    QkvGateProj::Merged(m) => {
+                        let qkv_z = store(m.forward(qkv_in)?)?;
+                        let mixed_qkv = qkv_z.narrow(2, 0, conv_dim)?.contiguous()?;
+                        let z = qkv_z.narrow(2, conv_dim, self.value_dim)?.contiguous()?;
+                        (mixed_qkv, z)
+                    }
+                };
+                let (b, a) = match &self.beta_alpha {
+                    BetaAlphaProj::Split { b, a } => {
+                        (store(b.forward(b_in)?)?, store(a.forward(a_in)?)?)
+                    }
+                    BetaAlphaProj::Merged(m) => {
+                        let ba = store(m.forward(b_in)?)?;
+                        let b = ba.narrow(2, 0, self.num_v_heads)?.contiguous()?;
+                        let a = ba
+                            .narrow(2, self.num_v_heads, self.num_v_heads)?
+                            .contiguous()?;
+                        (b, a)
+                    }
+                };
                 Ok((mixed_qkv, z, b, a))
             })?
         };
