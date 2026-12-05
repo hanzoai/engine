@@ -134,12 +134,18 @@ impl Mixer {
         self.norm.forward(x)
     }
 
+    /// The block input `[b, s, h]` from the normed streams and down-projected `r` `[b, s, rank]`.
+    pub(crate) fn mix_from_r(&self, xn: &Tensor, r: &Tensor) -> Result<Tensor> {
+        let (b, s, n, h) = xn.dims4()?;
+        let g = self.up.forward(&silu(r, n)?)?;
+        mean(xn, &g.reshape((b, s, n, h))?)
+    }
+
     /// The block input `[b, s, h]` from the normed streams.
     pub(crate) fn mix(&self, xn: &Tensor) -> Result<Tensor> {
         let (b, s, n, h) = xn.dims4()?;
         let r = self.down.forward(&xn.reshape((b, s, n * h))?)?;
-        let g = self.up.forward(&silu(&r, n)?)?;
-        mean(xn, &g.reshape((b, s, n, h))?)
+        self.mix_from_r(xn, &r)
     }
 }
 
@@ -147,7 +153,9 @@ impl Mixer {
 /// back into every stream.
 pub(crate) struct Branch {
     pub(crate) mixer: Mixer,
-    inject: Arc<dyn QuantMethod>,
+    /// Separate `{prefix}_inject.weight` when present; `None` when `mixer.down` holds the
+    /// merged `{prefix}_down_inject.weight` (`[rank + n, n·h]`).
+    inject: Option<Arc<dyn QuantMethod>>,
 }
 
 impl Branch {
@@ -158,20 +166,46 @@ impl Branch {
         let hn = mixer.norm.width();
         Ok(Self {
             mixer,
-            inject: hanzo_quant::linear_no_bias(hn, n, &None, vb.pp("block_inject_weight"))?,
+            inject: Some(hanzo_quant::linear_no_bias(
+                hn,
+                n,
+                &None,
+                vb.pp("block_inject_weight"),
+            )?),
         })
+    }
+
+    /// The block input `[b, s, h]` and the injection logits `[b, s, n]` from the streams.
+    fn mix_and_inject(&self, xn: &Tensor) -> Result<(Tensor, Tensor)> {
+        let (b, s, n, h) = xn.dims4()?;
+        let flat = xn.reshape((b, s, n * h))?;
+        if let Some(ref inject) = self.inject {
+            let inj = inject.forward(&flat)?;
+            Ok((self.mixer.mix(xn)?, inj))
+        } else {
+            let di = self.mixer.down.forward(&flat)?;
+            let total = di.dim(2)?;
+            let rank = total.checked_sub(n).ok_or_else(|| {
+                hanzo_ml::Error::Msg(format!(
+                    "merged down_inject width {total} smaller than stream count {n}"
+                ))
+            })?;
+            let r = di.narrow(2, 0, rank)?.contiguous()?;
+            let inj = di.narrow(2, rank, n)?.contiguous()?;
+            Ok((self.mixer.mix_from_r(xn, &r)?, inj))
+        }
     }
 
     /// The block input `[b, s, h]` and the injection logits `[b, s, n]` from the streams.
     #[cfg(test)]
     pub(crate) fn mix(&self, x: &Tensor) -> Result<(Tensor, Tensor)> {
-        let (b, s, n, h) = x.dims4()?;
         let xn = self.mixer.norm(x)?;
-        let inj = self.inject.forward(&xn.reshape((b, s, n * h))?)?;
-        Ok((self.mixer.mix(&xn)?, inj))
+        self.mix_and_inject(&xn)
     }
 
-    /// The branch at `prefix` over `n` streams.
+    /// The branch at `prefix` over `n` streams. Accepts either the merged
+    /// `{prefix}_down_inject.weight` (`[rank + n, n·h]`) or separate `{prefix}_down.weight` and
+    /// `{prefix}_inject.weight`.
     pub(crate) fn from_gguf<R: Read + Seek>(
         ct: &mut Content<'_, R>,
         prefix: &str,
@@ -179,15 +213,35 @@ impl Branch {
         eps: f32,
         dev: &Device,
     ) -> Result<Self> {
-        Ok(Self {
-            mixer: Mixer::from_gguf(ct, prefix, n, eps, dev)?,
-            inject: gguf_qmm(ct.tensor(&format!("{prefix}_inject.weight"), dev)?)?,
-        })
+        let merged = format!("{prefix}_down_inject.weight");
+        if ct.has_tensor(&merged) {
+            let mixer = Mixer {
+                norm: Norm::from_gguf(ct, &format!("{prefix}_norm.weight"), n, eps, dev)?,
+                down: gguf_qmm(ct.tensor(&merged, dev)?)?,
+                up: gguf_qmm(ct.tensor(&format!("{prefix}_up.weight"), dev)?)?,
+            };
+            Ok(Self {
+                mixer,
+                inject: None,
+            })
+        } else {
+            Ok(Self {
+                mixer: Mixer::from_gguf(ct, prefix, n, eps, dev)?,
+                inject: Some(gguf_qmm(
+                    ct.tensor(&format!("{prefix}_inject.weight"), dev)?,
+                )?),
+            })
+        }
     }
 
     /// The block input `[b, s, h]` alone, for a caller that writes nothing back.
     pub(crate) fn input(&self, x: &Tensor) -> Result<Tensor> {
-        self.mixer.mix(&self.mixer.norm(x)?)
+        let xn = self.mixer.norm(x)?;
+        if self.inject.is_some() {
+            self.mixer.mix(&xn)
+        } else {
+            Ok(self.mix_and_inject(&xn)?.0)
+        }
     }
 
     /// `x_s + 2σ((W_inj vec(xn))_s / n) · f(u)` over `[b, s, n, h]`, where `f` maps the block
@@ -197,11 +251,9 @@ impl Branch {
         x: &Tensor,
         f: impl FnOnce(&Tensor) -> Result<Tensor>,
     ) -> Result<Tensor> {
-        let (b, s, n, h) = x.dims4()?;
         let xn = self.mixer.norm(x)?;
-        // The injection logits leave their GEMM in the activation dtype.
-        let inj = self.inject.forward(&xn.reshape((b, s, n * h))?)?;
-        let y = f(&self.mixer.mix(&xn)?)?;
+        let (u, inj) = self.mix_and_inject(&xn)?;
+        let y = f(&u)?;
         combine(x, &y, &inj)
     }
 }
@@ -663,6 +715,71 @@ mod tests {
                 e.to_vec3::<f32>()?
             );
         }
+        Ok(())
+    }
+
+    /// A GGUF branch with merged `{prefix}_down_inject.weight` (`[rank + n, n·h]`) produces the
+    /// same `(u, inj)` output, `input`, and `apply` result as separate `_down` and `_inject`.
+    #[test]
+    fn merged_down_inject_matches_split() -> Result<()> {
+        let mut rng = StdRng::seed_from_u64(0x6d65);
+        let (block, head) = (weights(&mut rng), weights(&mut rng));
+        let (split, _) = load(&block, &head)?;
+
+        let mut down_inject = Vec::with_capacity((RANK + N) * N * H);
+        down_inject.extend_from_slice(&block.down);
+        down_inject.extend_from_slice(&block.inject);
+
+        let owned = [
+            (
+                "blk.0.hc_attn_norm.weight",
+                QTensor::quantize(&tensor(&block.norm, &[N * H])?, GgmlDType::F32)?,
+            ),
+            (
+                "blk.0.hc_attn_down_inject.weight",
+                QTensor::quantize(&tensor(&down_inject, &[RANK + N, N * H])?, GgmlDType::F32)?,
+            ),
+            (
+                "blk.0.hc_attn_up.weight",
+                QTensor::quantize(&tensor(&block.up, &[N * H, RANK])?, GgmlDType::F32)?,
+            ),
+        ];
+        let tensors: Vec<(&str, &QTensor)> = owned.iter().map(|(n, t)| (*n, t)).collect();
+        let dir = tempfile::tempdir().map_err(hanzo_ml::Error::msg)?;
+        let path = dir.path().join("hyper_merged.gguf");
+        let arch = gguf_file::Value::String("qwen35moe".to_string());
+        let mut file = std::fs::File::create(&path).map_err(hanzo_ml::Error::msg)?;
+        gguf_file::write(&mut file, &[("general.architecture", &arch)], &tensors)?;
+
+        let mut files = [std::fs::File::open(&path).map_err(hanzo_ml::Error::msg)?];
+        let mut readers: Vec<&mut std::fs::File> = files.iter_mut().collect();
+        let mut ct = Content::from_readers(&mut readers)?;
+        let merged = Branch::from_gguf(&mut ct, "blk.0.hc_attn", N, EPS, &Device::Cpu)?;
+
+        assert!(split.inject.is_some());
+        assert!(merged.inject.is_none());
+
+        let x = tensor(
+            &uniform(&mut rng, BATCH * SEQ * N * H, -1.0, 1.0),
+            &[BATCH, SEQ, N, H],
+        )?;
+        let (u_split, inj_split) = split.mix(&x)?;
+        let (u_merged, inj_merged) = merged.mix(&x)?;
+
+        let u_err = relative(&f64s(&u_merged)?, &f64s(&u_split)?);
+        let inj_err = relative(&f64s(&inj_merged)?, &f64s(&inj_split)?);
+        assert!(u_err < 1e-6, "merged u differs by {u_err:.2e}");
+        assert!(inj_err < 1e-6, "merged inj differs by {inj_err:.2e}");
+
+        let in_err = relative(&f64s(&merged.input(&x)?)?, &f64s(&split.input(&x)?)?);
+        assert!(in_err < 1e-6, "merged input differs by {in_err:.2e}");
+
+        let block_fn = |u: &Tensor| u.affine(0.5, 0.0);
+        let app_err = relative(
+            &f64s(&merged.apply(&x, block_fn)?)?,
+            &f64s(&split.apply(&x, block_fn)?)?,
+        );
+        assert!(app_err < 1e-6, "merged apply differs by {app_err:.2e}");
         Ok(())
     }
 }
