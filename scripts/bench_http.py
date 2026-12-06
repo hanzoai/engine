@@ -42,8 +42,20 @@ def base_of(url):
     return "/".join(parts[:3])
 
 
+def models_url(url):
+    """Resolve model discovery beside the chat operation, preserving its API prefix."""
+    from urllib.parse import urlsplit, urlunsplit
+
+    parts = urlsplit(url)
+    suffix = "/chat/completions"
+    if not parts.path.endswith(suffix):
+        raise ValueError("expected a chat completions URL; pass --model to skip discovery")
+    return urlunsplit((parts.scheme, parts.netloc,
+                       parts.path[:-len(suffix)] + "/models", "", ""))
+
+
 def first_model(url):
-    with urllib.request.urlopen(base_of(url) + "/v1/models", timeout=30) as r:
+    with urllib.request.urlopen(models_url(url), timeout=30) as r:
         data = json.load(r)
     return data["data"][0]["id"]
 
@@ -344,7 +356,7 @@ def main(argv=None):
     ap.add_argument("--gen", type=int, default=128)
     ap.add_argument("--sizes", default=SIZES)
     ap.add_argument("--concurrency", type=int, default=1)
-    ap.add_argument("--model", help="model id (default: the first id from /v1/models)")
+    ap.add_argument("--model", help="model id (default: the first id from the chat endpoint's sibling /models)")
     ap.add_argument("--label", default="")
     ap.add_argument("--json", metavar="FILE", help="also append the JSON lines to FILE")
     ap.add_argument("--timestamps", action="store_true", help="record every token chunk's time")
