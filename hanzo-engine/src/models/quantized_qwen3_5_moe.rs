@@ -795,18 +795,21 @@ impl FusedMoe {
                 ])
             } else {
                 let experts = vb.pp("experts");
-                let bank =
-                    |proj: &str, share: &[&str], n: usize, k: usize| -> Result<Arc<dyn QuantMethod>> {
-                        Ok(Arc::new(hanzo_quant::NVFP4Layer::experts(
-                            experts.clone(),
-                            proj,
-                            share,
-                            e,
-                            n,
-                            k,
-                            dtype,
-                        )?))
-                    };
+                let bank = |proj: &str,
+                            share: &[&str],
+                            n: usize,
+                            k: usize|
+                 -> Result<Arc<dyn QuantMethod>> {
+                    Ok(Arc::new(hanzo_quant::NVFP4Layer::experts(
+                        experts.clone(),
+                        proj,
+                        share,
+                        e,
+                        n,
+                        k,
+                        dtype,
+                    )?))
+                };
                 Banks::Quant([
                     bank("gate_proj", &["up_proj"], ff, h)?,
                     bank("up_proj", &["gate_proj"], ff, h)?,
@@ -1028,8 +1031,7 @@ impl FusedMoe {
                             let flat_ids = ids.flatten_all()?.contiguous()?;
                             let perm = hanzo_quant::metal_arg_sort_u32_1d(&flat_ids)?;
                             let sorted_ids = flat_ids.index_select(&perm, 0)?.contiguous()?;
-                            let token_idx = (perm.to_dtype(DType::F32)?
-                                / (topk as f64))?
+                            let token_idx = (perm.to_dtype(DType::F32)? / (topk as f64))?
                                 .floor()?
                                 .to_dtype(DType::U32)?;
                             let x_mm = if xs.dtype() == mm_dtype {
@@ -1114,9 +1116,13 @@ impl FusedMoe {
         #[cfg(feature = "metal")]
         if routed.device().is_metal() {
             let topk = self.num_experts_per_tok;
-            let flat_in = routed.reshape((num_tokens * topk, hidden_dim))?.contiguous()?;
+            let flat_in = routed
+                .reshape((num_tokens * topk, hidden_dim))?
+                .contiguous()?;
             let flat_w = weights.to_dtype(DType::F32)?.flatten_all()?.contiguous()?;
-            return hanzo_quant::metal_moe_weighted_reduce_flat(&flat_in, &flat_w, num_tokens, topk);
+            return hanzo_quant::metal_moe_weighted_reduce_flat(
+                &flat_in, &flat_w, num_tokens, topk,
+            );
         }
         routed
             .to_dtype(DType::F32)?
@@ -2200,9 +2206,15 @@ impl QGatedDeltaNet {
                         start / group_size,
                     )
                 };
-                let w_q = permute(&w_q, w_width, w_start)?.contiguous()?.to_device(&dev)?;
-                let scales = permute(&scales, s_width, s_start)?.contiguous()?.to_device(&dev)?;
-                let biases = permute(&biases, s_width, s_start)?.contiguous()?.to_device(&dev)?;
+                let w_q = permute(&w_q, w_width, w_start)?
+                    .contiguous()?
+                    .to_device(&dev)?;
+                let scales = permute(&scales, s_width, s_start)?
+                    .contiguous()?
+                    .to_device(&dev)?;
+                let biases = permute(&biases, s_width, s_start)?
+                    .contiguous()?
+                    .to_device(&dev)?;
                 Ok(hanzo_quant::AfqLayer::from_parts(
                     w_q, scales, biases, None, bits, group_size,
                 )?)
@@ -2537,7 +2549,11 @@ impl QGatedDeltaNet {
                     self.num_v_heads,
                     self.norm.eps() as f32,
                     self.norm.gates_with_sigmoid(),
-                    if self.out_had.is_none() { rd } else { DType::F32 },
+                    if self.out_had.is_none() {
+                        rd
+                    } else {
+                        DType::F32
+                    },
                 )?;
                 cache.seqlen_offset += seq_len;
                 y

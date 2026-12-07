@@ -212,6 +212,17 @@ impl GdnLayerCache {
             trail.recurrent = rec_trail;
             return Ok(out);
         }
+        #[cfg(feature = "metal")]
+        if q.device().is_metal()
+            && !gdn_force_portable()
+            && seq_len > 0
+            && matches!(q.dim(D::Minus1)?, 64 | 128)
+        {
+            let (out, rec_trail) =
+                recurrence_metal_with_trail(q, k, v, g, beta, &mut self.recurrent_state)?;
+            trail.recurrent = rec_trail;
+            return Ok(out);
+        }
         // Portable fallback: one position at a time, copying the state after each.
         trail.recurrent = Vec::with_capacity(seq_len);
         let mut ys = Vec::with_capacity(seq_len);
@@ -616,6 +627,29 @@ fn recurrence_cuda_with_trail(
     let vd = v.dim(D::Minus1)?;
     let (q_bh, k_bh, v_bh, g_bh, beta_bh, mut s) = recurrence_flatten(q, k, v, g, beta, state)?;
     let (out_bh, trail_all) = crate::cuda::gdn::gated_delta_rule_recurrence_with_trail_cuda(
+        &q_bh, &k_bh, &v_bh, &g_bh, &beta_bh, &mut s,
+    )?;
+    let out = recurrence_unflatten(&out_bh, &s, q, v, state)?;
+    let states = (0..s_len)
+        .map(|t| trail_all.narrow(0, t, 1)?.reshape((b, nh, kd, vd)))
+        .collect::<Result<Vec<_>>>()?;
+    Ok((out, states))
+}
+
+/// Fused Metal recurrence with per-step state trail recording (mirrors `recurrence_cuda_with_trail`).
+#[cfg(feature = "metal")]
+fn recurrence_metal_with_trail(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    g: &Tensor,
+    beta: &Tensor,
+    state: &mut Tensor,
+) -> Result<(Tensor, Vec<Tensor>)> {
+    let (b, s_len, nh, kd) = q.dims4()?;
+    let vd = v.dim(D::Minus1)?;
+    let (q_bh, k_bh, v_bh, g_bh, beta_bh, mut s) = recurrence_flatten(q, k, v, g, beta, state)?;
+    let (out_bh, trail_all) = crate::metal::gdn::gated_delta_rule_recurrence_with_trail_metal(
         &q_bh, &k_bh, &v_bh, &g_bh, &beta_bh, &mut s,
     )?;
     let out = recurrence_unflatten(&out_bh, &s, q, v, state)?;

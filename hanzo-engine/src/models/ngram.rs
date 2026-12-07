@@ -645,7 +645,12 @@ impl Ngram {
         .to_dtype(DType::BF16)?
         .to_device(&dev)?;
         Ok(Self {
-            key: hanzo_quant::linear_no_bias(embed_dim, streams * hidden, quant, vb.pp("key_proj"))?,
+            key: hanzo_quant::linear_no_bias(
+                embed_dim,
+                streams * hidden,
+                quant,
+                vb.pp("key_proj"),
+            )?,
             value: hanzo_quant::linear_no_bias(embed_dim, hidden, quant, vb.pp("value_proj"))?,
             norm_query: gemma("norm_query")?,
             norm_key: gemma("norm_key")?,
@@ -722,7 +727,9 @@ impl Ngram {
                 .affine(f64::from(table.scale), 0.0)?
                 .to_dtype(DType::BF16)
             }
-            Table::Afq(table) => table.gather_dequant(&rows, &self.hash.offset, ids.len(), seq, dev),
+            Table::Afq(table) => {
+                table.gather_dequant(&rows, &self.hash.offset, ids.len(), seq, dev)
+            }
         }
     }
 

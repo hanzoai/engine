@@ -484,7 +484,7 @@ impl ModelWeights {
 
     /// The embedding and output head, lent to a head that carries neither. The output head takes
     /// the streams' dtype, which is the embedding's.
-    fn shared_heads(&self) -> SpeculativeSharedHeads {
+    pub(crate) fn shared_heads(&self) -> SpeculativeSharedHeads {
         let embed = self.tok_embeddings.clone();
         let output = Arc::clone(&self.output);
         let dtype = self.tok_embeddings.embeddings().dtype();

@@ -176,6 +176,102 @@ void gated_delta_rule_kernel<128, 64>(
     const device float *, const device float *, device float *, device float *,
     constant int &, constant int &, uint2, uint);
 
+// ============================================================================
+// Kernel 1b: gated_delta_rule_recurrence_with_trail (speculative verify)
+//
+// Identical register-resident recurrence as Kernel 1, additionally recording
+// the post-step state at every t into `trail_states[t, bh, K, V]` in one pass
+// so speculative verification (e.g. DFlash2 block_size=8) avoids seq_len
+// separate dispatches and per-step state buffer copies.
+// ============================================================================
+
+template <int BK, int BV>
+[[kernel]] void gated_delta_rule_with_trail_kernel(
+    const device float *q [[buffer(0)]], const device float *k [[buffer(1)]],
+    const device float *v [[buffer(2)]], const device float *g [[buffer(3)]],
+    const device float *beta [[buffer(4)]], device float *state [[buffer(5)]],
+    device float *output [[buffer(6)]], device float *trail_states [[buffer(7)]],
+    constant int &seq_len [[buffer(8)]], constant int &v_dim [[buffer(9)]],
+    constant int &bh_total [[buffer(10)]],
+    uint2 tgpig [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+  const int v_tile = tgpig.x;
+  const int bh = tgpig.y;
+  const int v_idx = v_tile * BV + (int)tid;
+
+  if (v_idx >= v_dim)
+    return;
+
+  const device float *q_bh = q + bh * seq_len * BK;
+  const device float *k_bh = k + bh * seq_len * BK;
+  const device float *v_bh = v + bh * seq_len * v_dim;
+  const device float *g_bh = g + bh * seq_len;
+  const device float *beta_bh = beta + bh * seq_len;
+  device float *state_bh = state + bh * BK * v_dim;
+  device float *out_bh = output + bh * seq_len * v_dim;
+
+  threadgroup float k_buf[BK];
+  threadgroup float q_buf[BK];
+
+  float s[BK];
+  for (int j = 0; j < BK; j++) {
+    s[j] = state_bh[j * v_dim + v_idx];
+  }
+
+  for (int t = 0; t < seq_len; t++) {
+    for (int j = (int)tid; j < BK; j += BV) {
+      k_buf[j] = k_bh[t * BK + j];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float decay = exp(g_bh[t]);
+    float beta_t = beta_bh[t];
+    float v_t = v_bh[t * v_dim + v_idx];
+
+    float kv_mem = 0.0f;
+    for (int j = 0; j < BK; j++) {
+      s[j] *= decay;
+      kv_mem = fma(s[j], k_buf[j], kv_mem);
+    }
+
+    float delta = (v_t - kv_mem) * beta_t;
+
+    for (int j = (int)tid; j < BK; j += BV) {
+      q_buf[j] = q_bh[t * BK + j];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float y_t = 0.0f;
+    device float *trail_t =
+        trail_states + ((size_t)t * (size_t)bh_total + (size_t)bh) * (size_t)BK * (size_t)v_dim;
+    for (int j = 0; j < BK; j++) {
+      s[j] = fma(k_buf[j], delta, s[j]);
+      y_t = fma(s[j], q_buf[j], y_t);
+      trail_t[j * v_dim + v_idx] = s[j];
+    }
+
+    out_bh[t * v_dim + v_idx] = y_t;
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  for (int j = 0; j < BK; j++) {
+    state_bh[j * v_dim + v_idx] = s[j];
+  }
+}
+
+template [[host_name("gated_delta_rule_with_trail_128_64")]] [[kernel]]
+void gated_delta_rule_with_trail_kernel<128, 64>(
+    const device float *, const device float *, const device float *,
+    const device float *, const device float *, device float *, device float *,
+    device float *, constant int &, constant int &, constant int &, uint2, uint);
+
+template [[host_name("gated_delta_rule_with_trail_64_64")]] [[kernel]]
+void gated_delta_rule_with_trail_kernel<64, 64>(
+    const device float *, const device float *, const device float *,
+    const device float *, const device float *, device float *, device float *,
+    device float *, constant int &, constant int &, constant int &, uint2, uint);
+
 template [[host_name("gated_delta_rule_64_64")]] [[kernel]]
 void gated_delta_rule_kernel<64, 64>(const device float *, const device float *,
                                      const device float *, const device float *,

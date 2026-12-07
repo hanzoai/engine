@@ -3159,6 +3159,32 @@ impl TopKLastDimOp for Tensor {
             return cuda_topk(self, topk);
         }
 
+        // Single-pass streaming top-k on Apple Silicon Metal (avoids full O(N log^2 N) bitonic
+        // sort over 248K-vocab / long-context score tensors).
+        #[cfg(feature = "metal")]
+        if self.device().is_metal()
+            && topk > 0
+            && topk <= crate::metal::dflash2::DFLASH2_MAX_TOPK
+            && matches!(self.dtype(), DType::F32 | DType::F16 | DType::BF16)
+        {
+            let orig_dims = self.dims().to_vec();
+            if let Some(&last) = orig_dims.last() {
+                if topk <= last && orig_dims.len() >= 2 {
+                    let rows: usize = orig_dims[..orig_dims.len() - 1].iter().product();
+                    let flat = self.contiguous()?.reshape((rows, last))?;
+                    let (vals_f32, ids_u32) =
+                        crate::metal::dflash2::dflash2_topk_metal(&flat, topk)?;
+                    let mut out_dims = orig_dims;
+                    *out_dims.last_mut().unwrap() = topk;
+                    let values = vals_f32
+                        .to_dtype(self.dtype())?
+                        .reshape(out_dims.as_slice())?;
+                    let indices = ids_u32.reshape(out_dims.as_slice())?;
+                    return Ok(TopKOutput { values, indices });
+                }
+            }
+        }
+
         // Fallback: full sort (CPU or non-CUDA)
         let (values, sorted_indices) = self.sort_last_dim(false)?;
 

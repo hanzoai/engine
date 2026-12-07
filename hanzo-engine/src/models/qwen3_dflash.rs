@@ -409,6 +409,23 @@ impl BlockConv {
             );
         }
 
+        #[cfg(feature = "metal")]
+        if hidden.device().is_metal()
+            && matches!(hidden.dtype(), DType::F16 | DType::BF16 | DType::F32)
+        {
+            return crate::metal::dflash2::dflash2_block_conv_metal(
+                crate::metal::dflash2::DFlash2BlockConvParams {
+                    x: hidden,
+                    dynamic,
+                    base_kernel: &self.base_kernel,
+                    residual,
+                    kernel_size: self.kernel_size,
+                    group_size: self.group_size,
+                    half_idx: half,
+                },
+            );
+        }
+
         let (slots, hidden_size) = hidden.dims2()?;
         let x = hidden.reshape((slots, self.groups, self.group_size))?;
         let base = self.base_kernel.narrow(0, half, 1)?.reshape((
@@ -551,7 +568,70 @@ impl CandidateSelector {
         }
 
         let mut cuda_flat_ids: Option<Tensor> = None;
-        let (candidates, unary): (Vec<Vec<u32>>, Vec<Vec<f32>>) = if logits.device().is_cuda()
+        let (candidates, unary): (Vec<Vec<u32>>, Vec<Vec<f32>>) = if logits.device().is_metal()
+            && matches!(logits.dtype(), DType::F32 | DType::BF16 | DType::F16)
+            && top_k > 0
+            && top_k <= crate::metal::dflash2::DFLASH2_MAX_TOPK
+        {
+            #[cfg(feature = "metal")]
+            {
+                let (vals, ids) = crate::metal::dflash2::dflash2_topk_metal(logits, top_k)?;
+                if temperature < 1e-5
+                    && !need_logits
+                    && self.predecessor_codebook.dim(1)?
+                        <= crate::metal::dflash2::DFLASH2_MAX_WALK_RANK
+                    && matches!(hidden.dtype(), DType::F32 | DType::BF16 | DType::F16)
+                {
+                    let gate_hidden = self.hidden_projection.forward(hidden)?;
+                    let out_tokens = crate::metal::dflash2::dflash2_greedy_walk_metal(
+                        crate::metal::dflash2::DFlash2GreedyWalkParams {
+                            topk_values: &vals,
+                            topk_indices: &ids,
+                            gate_hidden: &gate_hidden,
+                            pred_codebook: &self.predecessor_codebook,
+                            succ_codebook: &self.successor_codebook,
+                            anchor_token,
+                        },
+                    )?;
+                    let toks = out_tokens.to_vec1::<u32>()?;
+                    if let Some(bad_slot) = toks.iter().position(|&t| t == u32::MAX) {
+                        hanzo_ml::bail!("slot {bad_slot} has no finite logit");
+                    }
+                    return Ok((toks, None));
+                }
+                let vals_h = vals.to_vec2::<f32>()?;
+                let ids_h = ids.to_vec2::<u32>()?;
+                let mut cands = Vec::with_capacity(slots);
+                let mut uns = Vec::with_capacity(slots);
+                let mut all_finite = true;
+                for s in 0..slots {
+                    let mut sc = Vec::with_capacity(top_k);
+                    let mut su = Vec::with_capacity(top_k);
+                    for (&id, &v) in ids_h[s].iter().zip(vals_h[s].iter()) {
+                        if id != u32::MAX && v.is_finite() {
+                            sc.push(id);
+                            su.push(v);
+                        } else {
+                            all_finite = false;
+                        }
+                    }
+                    cands.push(sc);
+                    uns.push(su);
+                }
+                if all_finite {
+                    cuda_flat_ids = Some(ids.flatten_all()?);
+                }
+                (cands, uns)
+            }
+            #[cfg(not(feature = "metal"))]
+            {
+                let rows_h = logits
+                    .contiguous()?
+                    .to_dtype(DType::F32)?
+                    .to_vec2::<f32>()?;
+                rows_h.iter().map(|row| top_k_of(row, top_k)).unzip()
+            }
+        } else if logits.device().is_cuda()
             && matches!(logits.dtype(), DType::F32 | DType::BF16 | DType::F16)
             && top_k > 0
         {
@@ -2449,7 +2529,14 @@ impl AdaptiveDFlashGate {
         {
             *probe_min_ms = probe_min_ms.min(step_ms);
             if *remaining == 0 {
-                let est_plain_ms = *probe_min_ms * ADAPTIVE_CUDA_GRAPH_DISCOUNT;
+                // Only CUDA replays plain decode inside a CUDA graph (faster than the eager
+                // probe); Metal/CPU run plain decode at the measured probe speed.
+                let discount = if cfg!(feature = "cuda") {
+                    ADAPTIVE_CUDA_GRAPH_DISCOUNT
+                } else {
+                    1.0
+                };
+                let est_plain_ms = *probe_min_ms * discount;
                 if *spec_ms_per_tok < est_plain_ms {
                     let ema = *mean_commit;
                     tracing::info!(
@@ -3627,6 +3714,136 @@ mod tests {
             got_toks, want_toks,
             "CUDA greedy walk tokens mismatch vs CPU"
         );
+        Ok(())
+    }
+
+    #[cfg(feature = "metal")]
+    #[test]
+    fn dflash2_metal_block_conv_topk_and_walk_match_cpu() -> Result<()> {
+        let Ok(metal) = Device::new_metal(0) else {
+            return Ok(());
+        };
+        let cpu = Device::Cpu;
+        let (slots, hidden, kernel, group_size) = (7usize, 256usize, 2usize, 16usize);
+        let groups = hidden / group_size;
+
+        let x_v: Vec<f32> = (0..slots * hidden)
+            .map(|i| (((i * 19 + 3) % 71) as f32 - 35.0) * 0.03)
+            .collect();
+        let dyn_v: Vec<f32> = (0..slots * 2 * kernel * groups)
+            .map(|i| (((i * 13 + 7) % 53) as f32 - 26.0) * 0.02)
+            .collect();
+        let base_v: Vec<f32> = (0..2 * kernel * hidden)
+            .map(|i| (((i * 23 + 11) % 67) as f32 - 33.0) * 0.02)
+            .collect();
+        let res_v: Vec<f32> = (0..slots * hidden)
+            .map(|i| (((i * 31 + 5) % 59) as f32 - 29.0) * 0.02)
+            .collect();
+
+        for dt in [DType::F32, DType::BF16, DType::F16] {
+            let tol = if dt == DType::F32 { 1e-4 } else { 2e-2 };
+            let x_c = Tensor::from_vec(x_v.clone(), (slots, hidden), &cpu)?.to_dtype(dt)?;
+            let d_c =
+                Tensor::from_vec(dyn_v.clone(), (slots, 2, kernel, groups), &cpu)?.to_dtype(dt)?;
+            let b_c = Tensor::from_vec(base_v.clone(), (2, kernel, hidden), &cpu)?.to_dtype(dt)?;
+            let r_c = Tensor::from_vec(res_v.clone(), (slots, hidden), &cpu)?.to_dtype(dt)?;
+
+            let conv_c = BlockConv {
+                kernel_projection: Linear::new(Tensor::zeros((1, 1), dt, &cpu)?, None),
+                base_kernel: b_c.clone(),
+                kernel_size: kernel,
+                group_size,
+                groups,
+            };
+            let want_pre = conv_c.convolve(&x_c, &d_c, 0, None)?.to_dtype(DType::F32)?;
+            let want_fin = conv_c
+                .finish_residual(&x_c, &d_c, &r_c)?
+                .to_dtype(DType::F32)?;
+
+            let x_m = x_c.to_device(&metal)?;
+            let d_m = d_c.to_device(&metal)?;
+            let b_m = b_c.to_device(&metal)?;
+            let r_m = r_c.to_device(&metal)?;
+
+            let conv_m = BlockConv {
+                kernel_projection: Linear::new(Tensor::zeros((1, 1), dt, &metal)?, None),
+                base_kernel: b_m,
+                kernel_size: kernel,
+                group_size,
+                groups,
+            };
+            let got_pre = conv_m
+                .convolve(&x_m, &d_m, 0, None)?
+                .to_device(&cpu)?
+                .to_dtype(DType::F32)?;
+            let got_fin = conv_m
+                .finish_residual(&x_m, &d_m, &r_m)?
+                .to_device(&cpu)?
+                .to_dtype(DType::F32)?;
+
+            let pre_diff = (&want_pre - &got_pre)?
+                .abs()?
+                .max_all()?
+                .to_scalar::<f32>()?;
+            let fin_diff = (&want_fin - &got_fin)?
+                .abs()?
+                .max_all()?
+                .to_scalar::<f32>()?;
+            assert!(
+                pre_diff <= tol && fin_diff <= tol,
+                "Metal block_conv mismatch dt={dt:?}: pre={pre_diff} fin={fin_diff}"
+            );
+        }
+
+        // Top-k + greedy walk match CPU at realistic vocab/rank dimensions.
+        let (vocab, rank, top_k) = (4096usize, 64usize, 16usize);
+        let logits_v: Vec<f32> = (0..slots * vocab)
+            .map(|i| (((i * 41 + 17) % 1009) as f32 - 504.0) * 0.01)
+            .collect();
+        let w_h: Vec<f32> = (0..rank * hidden)
+            .map(|i| (((i * 17 + 3) % 83) as f32 - 41.0) * 0.01)
+            .collect();
+        let pred_v: Vec<f32> = (0..vocab * rank)
+            .map(|i| (((i * 29 + 11) % 73) as f32 - 36.0) * 0.01)
+            .collect();
+        let succ_v: Vec<f32> = (0..vocab * rank)
+            .map(|i| (((i * 37 + 19) % 79) as f32 - 39.0) * 0.01)
+            .collect();
+        let hid_v: Vec<f32> = (0..slots * hidden)
+            .map(|i| (((i * 43 + 5) % 89) as f32 - 44.0) * 0.02)
+            .collect();
+
+        let sel_cpu = CandidateSelector {
+            hidden_projection: Linear::new(
+                Tensor::from_vec(w_h.clone(), (rank, hidden), &cpu)?,
+                None,
+            ),
+            predecessor_codebook: Tensor::from_vec(pred_v.clone(), (vocab, rank), &cpu)?,
+            successor_codebook: Tensor::from_vec(succ_v.clone(), (vocab, rank), &cpu)?,
+            top_k,
+        };
+        let sel_metal = CandidateSelector {
+            hidden_projection: Linear::new(Tensor::from_vec(w_h, (rank, hidden), &metal)?, None),
+            predecessor_codebook: Tensor::from_vec(pred_v, (vocab, rank), &metal)?,
+            successor_codebook: Tensor::from_vec(succ_v, (vocab, rank), &metal)?,
+            top_k,
+        };
+        let (want_toks, _) = sel_cpu.walk_inner(
+            &Tensor::from_vec(hid_v.clone(), (slots, hidden), &cpu)?,
+            &Tensor::from_vec(logits_v.clone(), (slots, vocab), &cpu)?,
+            42,
+            0.0,
+            false,
+        )?;
+        let (got_toks, got_logits) = sel_metal.walk_inner(
+            &Tensor::from_vec(hid_v, (slots, hidden), &metal)?,
+            &Tensor::from_vec(logits_v, (slots, vocab), &metal)?,
+            42,
+            0.0,
+            false,
+        )?;
+        assert!(got_logits.is_none());
+        assert_eq!(got_toks, want_toks, "Metal greedy walk mismatch vs CPU");
         Ok(())
     }
 }
