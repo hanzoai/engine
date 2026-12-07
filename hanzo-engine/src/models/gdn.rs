@@ -90,13 +90,13 @@ impl RmsNormGated {
         }
     }
 
-    /// Whether the gate is `sigmoid(gate)` rather than `silu(gate)`; the fused ROCm mixer reads it.
-    #[cfg(feature = "rocm")]
+    /// Whether the gate is `sigmoid(gate)` rather than `silu(gate)`; the fused ROCm/Metal mixer reads it.
+    #[cfg(any(feature = "rocm", feature = "metal"))]
     pub fn gates_with_sigmoid(&self) -> bool {
         self.act == Act::Sigmoid
     }
 
-    #[cfg(feature = "rocm")]
+    #[cfg(any(feature = "rocm", feature = "metal"))]
     pub fn eps(&self) -> f64 {
         self.eps
     }

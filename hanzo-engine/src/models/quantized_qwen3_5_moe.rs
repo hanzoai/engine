@@ -913,7 +913,7 @@ impl FusedMoe {
     /// `(ids [t, k], weights [t, k] f32)`: softmax in f32 over the logits, the top k by
     /// probability (ties to the lower index), renormalized in f32.
     pub(crate) fn route(&self, logits: &Tensor) -> Result<(Tensor, Tensor)> {
-        // ROCm: the softmax, top-k and renormalization in one launch, the same selection.
+        // ROCm / Metal: softmax, top-k and renormalization in one fused launch.
         #[cfg(feature = "rocm")]
         if logits.device().is_rocm() {
             let (b, e) = logits.dims2()?;
@@ -925,14 +925,11 @@ impl FusedMoe {
                 );
             }
         }
-        // Metal: fused softmax + top-k + optional renorm in 1 threadgroup per token (no full sort).
         #[cfg(feature = "metal")]
-        if logits.device().is_metal()
-            && matches!(logits.dtype(), DType::F32 | DType::F16 | DType::BF16)
-        {
+        if logits.device().is_metal() {
             let (b, e) = logits.dims2()?;
-            if b > 0 && e <= 512 && self.num_experts_per_tok <= 16 {
-                return hanzo_quant::metal_moe_softmax_topk_renorm(
+            if e <= 512 && b > 0 {
+                return crate::metal::gdn::moe_route_metal(
                     logits,
                     self.num_experts_per_tok,
                     self.norm_topk_prob,
@@ -1105,7 +1102,7 @@ impl FusedMoe {
             }
         };
         // Weighted expert-combine: out[t,:] = sum_e scores[t,e] * routed[t,e,:], accumulated in
-        // f32 and rounded once. The fused CUDA kernel does it in one coalesced pass.
+        // f32 and rounded once. Fused CUDA / ROCm / Metal kernels do it in one coalesced pass.
         #[cfg(feature = "cuda")]
         if routed.device().is_cuda() {
             return crate::cuda::moe::moe_combine_cuda(&routed, weights);
@@ -1948,6 +1945,10 @@ impl GatedFullAttention {
     /// (`…mul_permute_sigmoid…`), which reads it from registers.
     pub(crate) fn output(&self, y: &Tensor, gate: &Tensor, dtype: DType) -> Result<Tensor> {
         let y = prof::timed(y.device(), &prof::FULL_ATTN_NS, || {
+            #[cfg(feature = "metal")]
+            if y.device().is_metal() && self.o_had.is_none() {
+                return crate::metal::gdn::mul_sigmoid_metal(y, gate);
+            }
             let gate = sigmoid(&gate.to_dtype(DType::F32)?)?;
             y.to_dtype(DType::F32)?.broadcast_mul(&gate)
         })?;
@@ -2508,7 +2509,44 @@ impl QGatedDeltaNet {
         #[cfg(not(feature = "rocm"))]
         let use_rocm_mixer = false;
 
-        let y = if use_rocm_mixer {
+        #[cfg(feature = "metal")]
+        let use_metal_decode_mixer = fast_cuda
+            && mixed_qkv.device().is_metal()
+            && batch_size == 1
+            && seq_len == 1
+            && cache.trail.is_none()
+            && self.head_k_dim == 128
+            && self.head_v_dim == 128
+            && cache.recurrent_state.dtype() == DType::F32;
+        #[cfg(not(feature = "metal"))]
+        let use_metal_decode_mixer = false;
+
+        let y = if use_metal_decode_mixer {
+            #[cfg(feature = "metal")]
+            {
+                let y = crate::metal::gdn::gdn_decode_mixer_128_metal(
+                    &mixed_qkv,
+                    &a,
+                    &b,
+                    &z,
+                    &self.a,
+                    &self.dt_bias,
+                    &self.norm.weight,
+                    &mut cache.recurrent_state,
+                    self.num_k_heads,
+                    self.num_v_heads,
+                    self.norm.eps() as f32,
+                    self.norm.gates_with_sigmoid(),
+                    if self.out_had.is_none() { rd } else { DType::F32 },
+                )?;
+                cache.seqlen_offset += seq_len;
+                y
+            }
+            #[cfg(not(feature = "metal"))]
+            {
+                unreachable!()
+            }
+        } else if use_rocm_mixer {
             #[cfg(feature = "rocm")]
             {
                 let f32s = |t: &Tensor| t.to_dtype(DType::F32)?.contiguous();
@@ -2541,71 +2579,56 @@ impl QGatedDeltaNet {
             let v = v.reshape((batch_size, seq_len, self.num_v_heads, self.head_v_dim))?;
 
             let (beta, g) = {
-                #[cfg(feature = "cuda")]
-                {
-                    if fast_cuda {
-                        let b_flat = b.contiguous()?.flatten_all()?;
-                        let a_flat = a.contiguous()?.flatten_all()?;
-                        let (beta_flat, g_flat) = crate::cuda::gdn::fused_gdn_gating_cuda(
-                            &b_flat,
-                            &a_flat,
-                            &self.a,
-                            &self.dt_bias,
-                        )?;
-                        let shape = b.shape();
-                        (beta_flat.reshape(shape)?, g_flat.reshape(shape)?)
-                    } else {
-                        let beta = sigmoid(&b)?;
-                        let dt_bias = self.dt_bias.unsqueeze(0)?.unsqueeze(0)?;
-                        let xa = a.broadcast_add(&dt_bias)?;
-                        let sp = {
-                            let pos = (xa.clone() + (xa.neg()?.exp()? + 1.0)?.log()?)?;
-                            let neg = (xa.exp()? + 1.0)?.log()?;
-                            let zero = xa.zeros_like()?;
-                            let sp = xa.gt(&zero)?.where_cond(&pos, &neg)?;
-                            xa.le(20.0)?.where_cond(&sp, &xa)?
-                        };
-                        let g = self.a.unsqueeze(0)?.unsqueeze(0)?.broadcast_mul(&sp)?;
-                        (beta, g)
-                    }
-                }
-                #[cfg(not(feature = "cuda"))]
-                {
-                    #[cfg(feature = "metal")]
-                    if fast_cuda && b.device().is_metal() {
-                        let gate_dt = if rd == DType::F16 {
-                            DType::F16
+                #[cfg(feature = "metal")]
+                let metal_gated = if fast_cuda && b.device().is_metal() {
+                    let b_flat = b.contiguous()?.flatten_all()?;
+                    let a_flat = a.contiguous()?.flatten_all()?;
+                    let (beta_flat, g_flat) = crate::metal::gdn::fused_gdn_gating_neg_exp_metal(
+                        &b_flat,
+                        &a_flat,
+                        &self.a,
+                        &self.dt_bias,
+                    )?;
+                    let shape = b.shape();
+                    Some((beta_flat.reshape(shape)?, g_flat.reshape(shape)?))
+                } else {
+                    None
+                };
+                #[cfg(not(feature = "metal"))]
+                let metal_gated: Option<(Tensor, Tensor)> = None;
+
+                if let Some(pair) = metal_gated {
+                    pair
+                } else {
+                    #[cfg(feature = "cuda")]
+                    {
+                        if fast_cuda && b.device().is_cuda() {
+                            let b_flat = b.contiguous()?.flatten_all()?;
+                            let a_flat = a.contiguous()?.flatten_all()?;
+                            let (beta_flat, g_flat) = crate::cuda::gdn::fused_gdn_gating_cuda(
+                                &b_flat,
+                                &a_flat,
+                                &self.a,
+                                &self.dt_bias,
+                            )?;
+                            let shape = b.shape();
+                            (beta_flat.reshape(shape)?, g_flat.reshape(shape)?)
                         } else {
-                            DType::BF16
-                        };
-                        let b_flat = b.to_dtype(gate_dt)?.contiguous()?.flatten_all()?;
-                        let a_flat = a.to_dtype(gate_dt)?.contiguous()?.flatten_all()?;
-                        let (beta_flat, g_flat) = crate::metal::gdn::fused_gdn_gating_metal(
-                            &b_flat,
-                            &a_flat,
-                            &self.a_log,
-                            &self.dt_bias,
-                        )?;
-                        let shape = b.shape();
-                        (
-                            beta_flat.to_dtype(DType::F32)?.reshape(shape)?,
-                            g_flat.to_dtype(DType::F32)?.reshape(shape)?,
-                        )
-                    } else {
-                        let beta = sigmoid(&b)?;
-                        let dt_bias = self.dt_bias.unsqueeze(0)?.unsqueeze(0)?;
-                        let xa = a.broadcast_add(&dt_bias)?;
-                        let sp = {
-                            let pos = (xa.clone() + (xa.neg()?.exp()? + 1.0)?.log()?)?;
-                            let neg = (xa.exp()? + 1.0)?.log()?;
-                            let zero = xa.zeros_like()?;
-                            let sp = xa.gt(&zero)?.where_cond(&pos, &neg)?;
-                            xa.le(20.0)?.where_cond(&sp, &xa)?
-                        };
-                        let g = self.a.unsqueeze(0)?.unsqueeze(0)?.broadcast_mul(&sp)?;
-                        (beta, g)
+                            let beta = sigmoid(&b)?;
+                            let dt_bias = self.dt_bias.unsqueeze(0)?.unsqueeze(0)?;
+                            let xa = a.broadcast_add(&dt_bias)?;
+                            let sp = {
+                                let pos = (xa.clone() + (xa.neg()?.exp()? + 1.0)?.log()?)?;
+                                let neg = (xa.exp()? + 1.0)?.log()?;
+                                let zero = xa.zeros_like()?;
+                                let sp = xa.gt(&zero)?.where_cond(&pos, &neg)?;
+                                xa.le(20.0)?.where_cond(&sp, &xa)?
+                            };
+                            let g = self.a.unsqueeze(0)?.unsqueeze(0)?.broadcast_mul(&sp)?;
+                            (beta, g)
+                        }
                     }
-                    #[cfg(not(feature = "metal"))]
+                    #[cfg(not(feature = "cuda"))]
                     {
                         let beta = sigmoid(&b)?;
                         let dt_bias = self.dt_bias.unsqueeze(0)?.unsqueeze(0)?;
@@ -2807,20 +2830,17 @@ impl QGatedDeltaNet {
 
         #[cfg(feature = "metal")]
         if x.device().is_metal() && seq_len == 1 {
-            let cs_dtype = cache.conv_state.dtype();
-            if matches!(cs_dtype, DType::F16 | DType::BF16) {
-                let x_t = x.to_dtype(cs_dtype)?.transpose(1, 2)?.contiguous()?;
-                let weight = self.conv1d_weight.to_dtype(cs_dtype)?.contiguous()?;
-                let (output, new_conv_state) = crate::metal::gdn::causal_conv1d_metal(
-                    &x_t,
-                    &weight,
-                    &cache.conv_state,
-                    true,
-                    self.conv_kernel_size,
-                )?;
-                cache.conv_state = new_conv_state;
-                return output.transpose(1, 2)?.to_dtype(x.dtype());
-            }
+            let x_t = x.to_dtype(DType::F32)?.transpose(1, 2)?.contiguous()?;
+            let cs = cache.conv_state.to_dtype(DType::F32)?.contiguous()?;
+            let (output, new_conv_state) = crate::metal::gdn::causal_conv1d_metal(
+                &x_t,
+                &self.conv1d_weight,
+                &cs,
+                true,
+                self.conv_kernel_size,
+            )?;
+            cache.conv_state = new_conv_state;
+            return output.transpose(1, 2)?.to_dtype(x.dtype());
         }
 
         let x_t = x.transpose(1, 2)?.contiguous()?;
@@ -2901,6 +2921,25 @@ impl QGatedDeltaNet {
                 &cache.conv_state,
                 self.conv_kernel_size,
                 false,
+            )?;
+            cache.conv_state = new_conv_state;
+            return trim_carried(&output.transpose(1, 2)?, carried);
+        }
+
+        #[cfg(feature = "metal")]
+        if x_t.device().is_metal() {
+            let x_f32 = if x_t.dtype() == DType::F32 {
+                x_t
+            } else {
+                x_t.to_dtype(DType::F32)?.contiguous()?
+            };
+            let cs = cache.conv_state.to_dtype(DType::F32)?.contiguous()?;
+            let (output, new_conv_state) = crate::metal::gdn::causal_conv1d_metal(
+                &x_f32,
+                &self.conv1d_weight,
+                &cs,
+                false,
+                self.conv_kernel_size,
             )?;
             cache.conv_state = new_conv_state;
             return trim_carried(&output.transpose(1, 2)?, carried);

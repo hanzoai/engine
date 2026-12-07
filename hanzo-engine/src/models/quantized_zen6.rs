@@ -923,11 +923,41 @@ impl ModelWeights {
             side,
             index,
         };
+        static PROF_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let prof = *PROF_ENABLED.get_or_init(|| std::env::var_os("HANZO_ZEN6_PROF").is_some())
+            && seq_len == 1;
+        let mut t_gdn = 0u128;
+        let mut t_attn = 0u128;
+        let mut t_moe = 0u128;
+        let mut t_ngram = 0u128;
+        let t_all = if prof {
+            let _ = self.device.synchronize();
+            Some(std::time::Instant::now())
+        } else {
+            None
+        };
         for (i, layer) in self.layers.iter().enumerate() {
             if let Some(ref mapper) = self.mapper {
                 x = mapper.map(x, i)?;
             }
-            x = layer.forward(i, x, &mut step)?;
+            if prof {
+                let is_attn = matches!(layer.mix, LayerImpl::FullAttention(_));
+                let has_ng = layer.ngram.is_some();
+                let t0 = std::time::Instant::now();
+                x = layer.forward(i, x, &mut step)?;
+                let _ = x.device().synchronize();
+                let dt = t0.elapsed().as_nanos();
+                if has_ng {
+                    t_ngram += dt;
+                } else if is_attn {
+                    t_attn += dt;
+                } else {
+                    t_gdn += dt;
+                }
+                let _ = &mut t_moe;
+            } else {
+                x = layer.forward(i, x, &mut step)?;
+            }
             trace("layer", i, &x)?;
             // Metal recycles pooled buffers without a completion check; drain each prefill layer
             // as Qwen3.5 does.
@@ -938,15 +968,26 @@ impl ModelWeights {
 
         let x = x.to_device(&self.device)?;
         self.observe(input_ids, &x, seqlen_offsets, &context_lens)?;
-        let t_head = qwen4_prof::begin(prof, &self.device)?;
+        let t_head0 = if prof {
+            let _ = self.device.synchronize();
+            Some(std::time::Instant::now())
+        } else {
+            None
+        };
         let h = self.head.mix(&self.head.norm(&x)?)?;
         trace("head", 0, &h)?;
         let h = extract_logits(&h, context_lens)?;
         let logits = self.output.forward(&h.contiguous()?)?;
-        qwen4_prof::end(t_head, &self.device, &qwen4_prof::HEAD_NS)?;
-        qwen4_prof::end(t_total, &self.device, &qwen4_prof::TOTAL_NS)?;
-        if prof {
-            qwen4_prof::maybe_dump();
+        if let (Some(ta), Some(th)) = (t_all, t_head0) {
+            let _ = self.device.synchronize();
+            let head_ms = th.elapsed().as_secs_f64() * 1e3;
+            let total_ms = ta.elapsed().as_secs_f64() * 1e3;
+            eprintln!(
+                "[ZEN6_PROF seq=1] total={total_ms:.2}ms (gdn29={:.2}ms attn10={:.2}ms ng1={:.2}ms head+lm={head_ms:.2}ms)",
+                t_gdn as f64 / 1e6,
+                t_attn as f64 / 1e6,
+                t_ngram as f64 / 1e6,
+            );
         }
         trace("logits", 0, &logits)?;
         Ok(logits)

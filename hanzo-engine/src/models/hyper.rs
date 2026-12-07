@@ -80,8 +80,8 @@ impl Norm {
 
     pub(crate) fn forward(&self, x: &Tensor) -> Result<Tensor> {
         #[cfg(feature = "metal")]
-        if x.device().is_metal() && matches!(x.dtype(), DType::F32 | DType::F16 | DType::BF16) {
-            return hanzo_quant::metal_hc_stream_norm(x, &self.weight, self.eps);
+        if x.device().is_metal() {
+            return crate::metal::gdn::hyper_rms_norm_metal(x, &self.weight, self.eps);
         }
         let x32 = x.to_dtype(DType::F32)?.contiguous()?;
         hanzo_nn::ops::rms_norm(&x32, &self.unit, self.eps)?
@@ -355,8 +355,8 @@ pub(crate) fn expand(e: &Tensor, n: usize) -> Result<Tensor> {
 /// `silu(r / n)` in f32, rounded once.
 fn silu(r: &Tensor, n: usize) -> Result<Tensor> {
     #[cfg(feature = "metal")]
-    if r.device().is_metal() && matches!(r.dtype(), DType::F32 | DType::F16 | DType::BF16) {
-        return hanzo_quant::metal_hc_silu_div(r, n);
+    if r.device().is_metal() {
+        return crate::metal::gdn::hyper_silu_div_metal(r, n);
     }
     (r.to_dtype(DType::F32)? / n as f64)?
         .silu()?
@@ -366,8 +366,8 @@ fn silu(r: &Tensor, n: usize) -> Result<Tensor> {
 /// `(1/n) Σ_s σ(g_s) ⊙ xn_s` over `[b, s, n, h]`, accumulated in f32 and rounded once.
 fn mean(xn: &Tensor, g: &Tensor) -> Result<Tensor> {
     #[cfg(feature = "metal")]
-    if xn.device().is_metal() && matches!(xn.dtype(), DType::F32 | DType::F16 | DType::BF16) {
-        return hanzo_quant::metal_hc_gated_mean(xn, g);
+    if xn.device().is_metal() {
+        return crate::metal::gdn::hyper_mean_metal(xn, g);
     }
     let n = xn.dim(2)?;
     let gated = (sigmoid(&g.to_dtype(DType::F32)?)? * xn.to_dtype(DType::F32)?)?;
@@ -378,8 +378,8 @@ fn mean(xn: &Tensor, g: &Tensor) -> Result<Tensor> {
 /// f32 and rounded once.
 pub(crate) fn combine(x: &Tensor, y: &Tensor, inj: &Tensor) -> Result<Tensor> {
     #[cfg(feature = "metal")]
-    if x.device().is_metal() && matches!(x.dtype(), DType::F32 | DType::F16 | DType::BF16) {
-        return hanzo_quant::metal_hc_combine(x, y, inj, false);
+    if x.device().is_metal() {
+        return crate::metal::gdn::hyper_combine_metal(x, y, inj);
     }
     let n = x.dim(2)?;
     let gate = (sigmoid(&(inj.to_dtype(DType::F32)? / n as f64)?)? * 2.0)?;
