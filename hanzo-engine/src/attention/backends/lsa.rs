@@ -380,6 +380,17 @@ impl LsaConfig {
         Self::zen_27b()
     }
 
+    /// Preset for Qwen4-35B-A3B / Hanzo Zen 7 (`head_dim = 256`, `partial_rotary_factor = 0.25`
+    /// -> 64-dim prefix RoPE layout).
+    pub fn qwen4_35b() -> Self {
+        Self::zen_27b()
+    }
+
+    /// Alias for `qwen4_35b()` (Hanzo Zen 7).
+    pub fn zen7() -> Self {
+        Self::qwen4_35b()
+    }
+
     /// Effective minimum KV length above which LSA activates for a sequence.
     pub fn min_trigger(&self) -> usize {
         self.min_seq_len
@@ -1622,6 +1633,14 @@ fn top_k_indices_last_dim(scores: &Tensor, k: usize) -> Result<Tensor> {
     let dev = scores.device();
     if k == 0 {
         return Tensor::zeros((rows, 0), DType::U32, dev);
+    }
+    #[cfg(feature = "metal")]
+    if dev.is_metal()
+        && k <= crate::metal::dflash2::DFLASH2_MAX_TOPK
+        && matches!(scores.dtype(), DType::F32 | DType::F16 | DType::BF16)
+    {
+        let (_vals, ids) = crate::metal::dflash2::dflash2_topk_metal(scores, k)?;
+        return Ok(ids);
     }
     if cur_cols <= MAX_SINGLE_PASS {
         return scores
@@ -3393,6 +3412,10 @@ mod tests {
         if let Ok(cuda_dev) = Device::new_cuda(0) {
             devices.push(cuda_dev);
         }
+        #[cfg(feature = "metal")]
+        if let Ok(metal_dev) = Device::new_metal(0) {
+            devices.push(metal_dev);
+        }
         for device in devices {
             run_paged_lsa_multi_query_verify_and_rollback(&device)?;
         }
@@ -3688,6 +3711,10 @@ mod tests {
         #[cfg(feature = "cuda")]
         if let Ok(cuda_dev) = Device::new_cuda(0) {
             devices.push(cuda_dev);
+        }
+        #[cfg(feature = "metal")]
+        if let Ok(metal_dev) = Device::new_metal(0) {
+            devices.push(metal_dev);
         }
 
         let rows = 4usize;

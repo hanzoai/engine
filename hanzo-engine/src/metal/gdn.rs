@@ -137,8 +137,8 @@ pub fn gated_delta_rule_recurrence_metal(
 
     let pipeline = load_pipeline(dev.device(), kernel_name)?;
 
-    // Allocate output
-    let output = Tensor::zeros((bh, seq_len, v_dim), DType::F32, q.device())?;
+    // Allocate output without zero-fill (kernel writes every element unconditionally)
+    let output = alloc_metal_uninit(dev, (bh, seq_len, v_dim), DType::F32, "gdn_out")?;
 
     let (q_buf, q_off) = metal_buffer_and_offset(&q)?;
     let (k_buf, k_off) = metal_buffer_and_offset(&k)?;
@@ -189,6 +189,95 @@ pub fn gated_delta_rule_recurrence_metal(
     encoder.dispatch_thread_groups(thread_groups, threads_per_group);
 
     Ok(output)
+}
+
+/// Fused GDN recurrence with per-step state trail recording on Metal (single dispatch for
+/// speculative verification blocks such as DFlash 2 `block_size=8`).
+///
+/// Returns `(output [BH, S, V], trail_states [S, BH, K, V])`.
+#[cfg(feature = "metal")]
+pub fn gated_delta_rule_recurrence_with_trail_metal(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    g: &Tensor,
+    beta: &Tensor,
+    state: &mut Tensor,
+) -> Result<(Tensor, Tensor)> {
+    let q = q.contiguous()?;
+    let k = k.contiguous()?;
+    let v = v.contiguous()?;
+    let g = g.contiguous()?;
+    let beta = beta.contiguous()?;
+
+    let (bh, seq_len, k_dim) = q.dims3()?;
+    let v_dim = v.dim(2)?;
+
+    let Device::Metal(dev) = q.device() else {
+        hanzo_ml::bail!("gated_delta_rule_recurrence_with_trail_metal: expected Metal device");
+    };
+
+    let kernel_name = match k_dim {
+        128 => "gated_delta_rule_with_trail_128_64",
+        64 => "gated_delta_rule_with_trail_64_64",
+        other => hanzo_ml::bail!(
+            "gated_delta_rule_recurrence_with_trail_metal unsupported k_dim={other}"
+        ),
+    };
+    let bv = 64usize;
+    let pipeline = load_pipeline(dev.device(), kernel_name)?;
+
+    let output = alloc_metal_uninit(dev, (bh, seq_len, v_dim), DType::F32, "gdn_trail_out")?;
+    let trail_states = alloc_metal_uninit(
+        dev,
+        (seq_len, bh, k_dim, v_dim),
+        DType::F32,
+        "gdn_trail_states",
+    )?;
+
+    let (q_buf, q_off) = metal_buffer_and_offset(&q)?;
+    let (k_buf, k_off) = metal_buffer_and_offset(&k)?;
+    let (v_buf, v_off) = metal_buffer_and_offset(&v)?;
+    let (g_buf, g_off) = metal_buffer_and_offset(&g)?;
+    let (beta_buf, beta_off) = metal_buffer_and_offset(&beta)?;
+    let (state_buf, state_off) = metal_buffer_and_offset(state)?;
+    let (out_buf, out_off) = metal_buffer_and_offset(&output)?;
+    let (trail_buf, trail_off) = metal_buffer_and_offset(&trail_states)?;
+
+    let encoder = dev.command_encoder()?;
+    let encoder: &ComputeCommandEncoder = encoder.as_ref();
+    encoder.set_compute_pipeline_state(&pipeline);
+
+    encoder.set_input_buffer(0, Some(&q_buf), q_off);
+    encoder.set_input_buffer(1, Some(&k_buf), k_off);
+    encoder.set_input_buffer(2, Some(&v_buf), v_off);
+    encoder.set_input_buffer(3, Some(&g_buf), g_off);
+    encoder.set_input_buffer(4, Some(&beta_buf), beta_off);
+    encoder.set_output_buffer(5, Some(&state_buf), state_off);
+    encoder.set_output_buffer(6, Some(&out_buf), out_off);
+    encoder.set_output_buffer(7, Some(&trail_buf), trail_off);
+
+    let seq_len_i32 = seq_len as i32;
+    let v_dim_i32 = v_dim as i32;
+    let bh_i32 = bh as i32;
+    encoder.set_bytes(8, &seq_len_i32);
+    encoder.set_bytes(9, &v_dim_i32);
+    encoder.set_bytes(10, &bh_i32);
+
+    encoder.dispatch_thread_groups(
+        MTLSize {
+            width: v_dim.div_ceil(bv),
+            height: bh,
+            depth: 1,
+        },
+        MTLSize {
+            width: bv,
+            height: 1,
+            depth: 1,
+        },
+    );
+
+    Ok((output, trail_states))
 }
 
 #[cfg(not(feature = "metal"))]
@@ -254,8 +343,8 @@ pub fn chunked_gated_delta_rule_recurrence_metal(
 
     let pipeline = load_pipeline(dev.device(), kernel_name)?;
 
-    // Allocate output
-    let output = Tensor::zeros((bh, seq_len, v_dim), DType::F32, q.device())?;
+    // Allocate output without zero-fill (kernel writes every element unconditionally)
+    let output = alloc_metal_uninit(dev, (bh, seq_len, v_dim), DType::F32, "gdn_out")?;
 
     let (q_buf, q_off) = metal_buffer_and_offset(&q)?;
     let (k_buf, k_off) = metal_buffer_and_offset(&k)?;
@@ -1272,7 +1361,13 @@ pub fn mul_sigmoid_metal(y: &Tensor, gate: &Tensor) -> Result<Tensor> {
     let (out_buf, out_off) = metal_buffer_and_offset(&out)?;
 
     if use_zen6_dsl() {
-        dev.mul_sigmoid_dsl(dtype, (&y_buf, y_off), (&g_buf, g_off), (&out_buf, out_off), total)?;
+        dev.mul_sigmoid_dsl(
+            dtype,
+            (&y_buf, y_off),
+            (&g_buf, g_off),
+            (&out_buf, out_off),
+            total,
+        )?;
         return Ok(out);
     }
 

@@ -1391,6 +1391,12 @@ impl GGUFPipeline {
                     .is_some_and(|p| p.needs_target_hiddens())
                     && !model.spec_capture.is_forward_paused()
             }
+            Model::Zen6(ref model) => {
+                self.draft_proposer
+                    .as_ref()
+                    .is_some_and(|p| p.needs_target_hiddens())
+                    && !model.spec_capture.is_forward_paused()
+            }
             _ => self
                 .draft_proposer
                 .as_ref()
@@ -1408,7 +1414,7 @@ impl GGUFPipeline {
         });
         match self.model {
             Model::Qwen35(ref model) if is_mtp => model.set_store_spec(capture),
-            Model::Zen6(ref model) => model.set_store_spec(capture),
+            Model::Zen6(ref model) if is_mtp => model.set_store_spec(capture),
             Model::Deepseek2(ref model) => model.set_store_spec_hidden(capture),
             Model::Deepseek4(ref model) => model.set_store_spec_hidden(capture),
             _ => {}
@@ -2793,7 +2799,11 @@ impl Pipeline for GGUFPipeline {
                 model.spec_capture.note_forward(seq_ids);
                 model.spec_capture.set_forward_paused(paused);
             }
-            Model::Zen6(ref model) => model.note_forward(seq_ids),
+            Model::Zen6(ref model) => {
+                model.note_forward(seq_ids);
+                model.spec_capture.note_forward(seq_ids);
+                model.spec_capture.set_forward_paused(paused);
+            }
             _ => {}
         }
     }
@@ -2815,23 +2825,31 @@ impl Pipeline for GGUFPipeline {
                 );
             }
             crate::speculative::SpeculativeConfig::Dflash { path, block_size } => {
-                let Model::Qwen35(ref model) = self.model else {
-                    hanzo_ml::bail!(
-                        "DFlash 2 reads the target's layer hiddens and decodes through its embedding and output head; among GGUF models only Qwen3.5 lends them."
-                    );
-                };
                 if self.metadata.cache_engine.is_none() {
                     hanzo_ml::bail!(
-                        "DFlash 2 on Qwen3.5 requires PagedAttention: rejected drafts are rewound through the paged cache."
+                        "DFlash 2 requires PagedAttention: rejected drafts are rewound through the paged cache."
                     );
                 }
+                let (device, heads, spec_capture) = match self.model {
+                    Model::Qwen35(ref model) => {
+                        (&model.device, model.shared_heads(), &model.spec_capture)
+                    }
+                    Model::Zen6(ref model) => {
+                        (&model.device, model.shared_heads(), &model.spec_capture)
+                    }
+                    _ => {
+                        hanzo_ml::bail!(
+                            "DFlash 2 reads the target's layer hiddens and decodes through its embedding and output head; among GGUF models only Qwen3.5 and Zen6 (Qwen4) lend them."
+                        );
+                    }
+                };
                 let proposer = crate::models::qwen3_dflash::DFlash2Proposer::from_checkpoint(
                     std::path::Path::new(&path),
                     block_size,
-                    &model.device,
-                    model.shared_heads(),
+                    device,
+                    heads,
                 )?;
-                model.spec_capture.request(proposer.capture_request());
+                spec_capture.request(proposer.capture_request());
                 let info = crate::speculative::SpeculativeAttachInfo::dflash(proposer.block_size());
                 crate::speculative::logging::log_attach(&info);
                 self.drafter = Some(info);
@@ -3094,13 +3112,14 @@ impl crate::speculative::driver::SpeculativePipelineExt for GGUFPipeline {
         &self,
         rows: &[(usize, usize)],
     ) -> hanzo_ml::Result<Option<crate::speculative::HiddenWindow>> {
-        let Model::Qwen35(ref model) = self.model else {
-            return Ok(None);
-        };
         if rows.is_empty() {
             return Ok(None);
         }
-        Ok(model.spec_capture.hiddens())
+        match self.model {
+            Model::Qwen35(ref model) => Ok(model.spec_capture.hiddens()),
+            Model::Zen6(ref model) => Ok(model.spec_capture.hiddens()),
+            _ => Ok(None),
+        }
     }
 
     fn speculative_propose(

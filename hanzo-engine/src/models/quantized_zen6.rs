@@ -69,6 +69,9 @@ struct Step<'a> {
     side: usize,
     /// Where indexed attention layers find their sequences and index caches.
     index: Option<Index<'a>>,
+    /// When `Some`, captures the pre-attention hyper-connection block input `u` (`[B, S, H]`)
+    /// for DFlash2 speculative decoding without any extra projection.
+    capture_attn_in: Option<Option<Tensor>>,
 }
 
 /// A QSA forward: its sequences, the eager index caches from `eager` on in the hybrid cache, and
@@ -249,7 +252,11 @@ impl Layer {
                         paged,
                     };
                     let t_hc = qwen4_prof::begin(prof, x.device())?;
+                    let capture_slot = step.capture_attn_in.as_mut();
                     let out = self.attn.apply(&x, |u| {
+                        if let Some(slot) = capture_slot {
+                            *slot = Some(u.clone());
+                        }
                         let t_att = qwen4_prof::begin(prof, u.device())?;
                         let r = qsa::forward(attn, indexer, u, &mask, cos_sin, batch, store)?;
                         qwen4_prof::end(t_att, r.device(), &qwen4_prof::ATTN_NS)?;
@@ -268,8 +275,13 @@ impl Layer {
                     };
                     let mask = step.mask.get(x.device());
                     let cos_sin = step.cos_sin;
-                    self.attn
-                        .apply(&x, |u| attn.forward(u, &mask, cos_sin, kv_cache, paged))?
+                    let capture_slot = step.capture_attn_in.as_mut();
+                    self.attn.apply(&x, |u| {
+                        if let Some(slot) = capture_slot {
+                            *slot = Some(u.clone());
+                        }
+                        attn.forward(u, &mask, cos_sin, kv_cache, paged)
+                    })?
                 }
                 (Some(_), None) => hanzo_ml::bail!("layer {i}'s indexer outside a QSA forward"),
             },
@@ -280,7 +292,11 @@ impl Layer {
                 let slots = (step.slots)()?;
                 let trail = step.trail;
                 let t_hc = qwen4_prof::begin(prof, x.device())?;
+                let capture_slot = step.capture_attn_in.as_mut();
                 let out = self.attn.apply(&x, |u| {
+                    if let Some(slot) = capture_slot {
+                        *slot = Some(u.clone());
+                    }
                     let t_gdn = qwen4_prof::begin(prof, u.device())?;
                     let r = forward_pooled(pool, slots, i, trail, |cache| gdn.forward(u, cache))?;
                     qwen4_prof::end(t_gdn, r.device(), &qwen4_prof::GDN_NS)?;
@@ -323,6 +339,8 @@ pub struct ModelWeights {
     pub(crate) dtype: DType,
     /// The MTP head every forward feeds while one is attached.
     pub(crate) mtp: crate::models::quantized_zen6_mtp::Slot,
+    /// Hidden-state capture for a parallel-block draft (DFlash 2). Off until a draft names layers.
+    pub(crate) spec_capture: crate::speculative::HiddenPrefixCapture,
     /// The attention layers' shape and the layers that hold paged K/V (safetensors path).
     meta: Option<crate::paged_attention::KvLayers<crate::paged_attention::ModelConfigMetadata>>,
 }
@@ -400,7 +418,10 @@ impl ModelWeights {
 
         let emb_vb = mapper.set_nm_device(lm.pp("embed_tokens"), false);
         let tok_embeddings = match quant.as_ref() {
-            Some(q) if matches!(q, hanzo_quant::QuantizedConfig::Afq { .. }) && emb_vb.contains_tensor("scales") => {
+            Some(q)
+                if matches!(q, hanzo_quant::QuantizedConfig::Afq { .. })
+                    && emb_vb.contains_tensor("scales") =>
+            {
                 hanzo_quant::AfqLayer::afq_embed(text.vocab_size, text.hidden_size, q, emb_vb)?
                     .dequantize_w()?
             }
@@ -498,6 +519,7 @@ impl ModelWeights {
             mapper: Some(mapper),
             dtype,
             mtp: Default::default(),
+            spec_capture: crate::speculative::HiddenPrefixCapture::default(),
             meta: Some(crate::paged_attention::KvLayers::indexed(
                 crate::paged_attention::ModelConfigMetadata {
                     max_seq_len: props.max_seq_len,
@@ -661,6 +683,7 @@ impl ModelConfig::FromGGUF for ModelWeights {
             mapper: Some(mapper),
             dtype,
             mtp: Default::default(),
+            spec_capture: crate::speculative::HiddenPrefixCapture::default(),
             meta: None,
         })
     }
@@ -828,8 +851,8 @@ impl ModelWeights {
         metadata: Option<(Vec<(Tensor, Tensor)>, &PagedAttentionInputMetadata)>,
     ) -> Result<Tensor> {
         let (b_sz, seq_len) = input_ids.dims2()?;
-        let prof = qwen4_prof::enabled() && seq_len == 1;
-        let t_total = qwen4_prof::begin(prof, &self.device)?;
+        let qprof = qwen4_prof::enabled() && seq_len == 1;
+        let t_total = qwen4_prof::begin(qprof, &self.device)?;
         let e = self.tok_embeddings.forward(input_ids)?;
         let Some(ngram) = self.layers[self.ngram_layer].ngram.as_ref() else {
             hanzo_ml::bail!("layer {} has no n-gram block", self.ngram_layer);
@@ -922,7 +945,10 @@ impl ModelWeights {
             ngram: Some(&g),
             side,
             index,
+            capture_attn_in: None,
         };
+        let capture_layers = self.spec_capture.layers_for(b_sz);
+        let mut captured: Vec<Option<Tensor>> = vec![None; capture_layers.len()];
         static PROF_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let prof = *PROF_ENABLED.get_or_init(|| std::env::var_os("HANZO_ZEN6_PROF").is_some())
             && seq_len == 1;
@@ -940,6 +966,10 @@ impl ModelWeights {
             if let Some(ref mapper) = self.mapper {
                 x = mapper.map(x, i)?;
             }
+            // Qwen4 DFlash 2 taps the pre-attention Hyper-Connection block input of layer `l + 1`
+            // (`target_layer_ids = [19, 23, 27, 31, 35]` -> layers 20, 24, 28, 32, 36).
+            let want_u = !capture_layers.is_empty() && i > 0 && capture_layers.contains(&(i - 1));
+            step.capture_attn_in = if want_u { Some(None) } else { None };
             if prof {
                 let is_attn = matches!(layer.mix, LayerImpl::FullAttention(_));
                 let has_ng = layer.ngram.is_some();
@@ -958,10 +988,21 @@ impl ModelWeights {
             } else {
                 x = layer.forward(i, x, &mut step)?;
             }
+            if want_u {
+                if let Some(Some(tapped)) = step.capture_attn_in.take() {
+                    let target_id = i - 1;
+                    for (slot_idx, &lid) in capture_layers.iter().enumerate() {
+                        if lid == target_id {
+                            captured[slot_idx] = Some(tapped.clone());
+                        }
+                    }
+                }
+            }
             trace("layer", i, &x)?;
-            // Metal recycles pooled buffers without a completion check; drain each prefill layer
-            // as Qwen3.5 does.
-            if seq_len > 1 && x.device().is_metal() {
+            // Metal recycles pooled buffers without a completion check; drain large prefill
+            // chunks (`seq_len >= 64`) while keeping small speculative verification blocks
+            // (`seq_len = 2..16`) pipelined without 40 host sync bubbles.
+            if seq_len >= 64 && x.device().is_metal() {
                 x.device().synchronize()?;
             }
         }
@@ -974,10 +1015,38 @@ impl ModelWeights {
         } else {
             None
         };
+        let t_qprof_head = qwen4_prof::begin(qprof, &self.device)?;
         let h = self.head.mix(&self.head.norm(&x)?)?;
+        if !capture_layers.is_empty() {
+            let last_layer = self.layers.len().saturating_sub(1);
+            for (slot_idx, &lid) in capture_layers.iter().enumerate() {
+                if lid == last_layer && captured[slot_idx].is_none() {
+                    captured[slot_idx] = Some(h.clone());
+                }
+            }
+            let captured_tensors: Vec<Tensor> = captured
+                .into_iter()
+                .enumerate()
+                .map(|(idx, opt)| {
+                    opt.ok_or_else(|| {
+                        hanzo_ml::Error::Msg(format!(
+                            "zen6 speculative capture missed layer {}",
+                            capture_layers[idx]
+                        ))
+                    })
+                })
+                .collect::<Result<_>>()?;
+            let start_pos = seqlen_offsets.first().copied().unwrap_or(0);
+            self.spec_capture.fold(start_pos, captured_tensors)?;
+        }
         trace("head", 0, &h)?;
         let h = extract_logits(&h, context_lens)?;
         let logits = self.output.forward(&h.contiguous()?)?;
+        qwen4_prof::end(t_qprof_head, &self.device, &qwen4_prof::HEAD_NS)?;
+        qwen4_prof::end(t_total, &self.device, &qwen4_prof::TOTAL_NS)?;
+        if qprof {
+            qwen4_prof::maybe_dump();
+        }
         if let (Some(ta), Some(th)) = (t_all, t_head0) {
             let _ = self.device.synchronize();
             let head_ms = th.elapsed().as_secs_f64() * 1e3;
@@ -1012,7 +1081,30 @@ impl crate::pipeline::IsqModel for ModelWeights {
 
 impl crate::amoe::AnyMoeBaseModelMixin for ModelWeights {}
 
-impl crate::speculative::SpeculativeTargetMixin for ModelWeights {}
+impl crate::speculative::SpeculativeTargetMixin for ModelWeights {
+    fn request_speculative_capture(&self, request: crate::speculative::CaptureRequest) {
+        self.spec_capture.request(request);
+    }
+
+    fn note_speculative_forward(&self, seq_ids: &[usize]) {
+        self.spec_capture.note_forward(seq_ids);
+        self.note_forward(seq_ids);
+    }
+
+    fn speculative_shared_heads(&self) -> Option<crate::speculative::SpeculativeSharedHeads> {
+        Some(self.shared_heads())
+    }
+
+    fn speculative_target_hidden_layers(
+        &self,
+        rows: &[(usize, usize)],
+    ) -> Result<Option<crate::speculative::HiddenWindow>> {
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        Ok(self.spec_capture.hiddens())
+    }
+}
 
 impl crate::pipeline::NormalModel for ModelWeights {
     fn forward(
@@ -1958,6 +2050,7 @@ pub(crate) mod tests {
                     ngram: g.as_ref(),
                     side: layers,
                     index: None,
+                    capture_attn_in: None,
                 };
                 outs.push(layer.forward(i, xi, &mut step)?);
                 at += len;

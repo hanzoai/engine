@@ -263,16 +263,10 @@ impl Indexer {
                     Default::default(),
                     DType::U32,
                 )?;
-                let scales = p.get_with_hints(
-                    (total, hidden / group_size),
-                    "scales",
-                    Default::default(),
-                )?;
-                let biases = p.get_with_hints(
-                    (total, hidden / group_size),
-                    "biases",
-                    Default::default(),
-                )?;
+                let scales =
+                    p.get_with_hints((total, hidden / group_size), "scales", Default::default())?;
+                let biases =
+                    p.get_with_hints((total, hidden / group_size), "biases", Default::default())?;
                 let q_lin: Arc<dyn QuantMethod> = hanzo_quant::AfqLayer::from_parts(
                     w_q.narrow(0, 0, rows)?.contiguous()?,
                     scales.narrow(0, 0, rows)?.contiguous()?,
