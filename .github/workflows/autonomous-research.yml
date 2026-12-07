@@ -24,6 +24,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Test research evidence rejection paths
+        run: python3 -m unittest discover -s scripts -p 'research_evidence_integrity_test.py' -v
       - name: Validate engine bench_lineage.json and campaign manifest
         run: |
           python3 -c "import json; lin=json.load(open('bench_lineage.json')); reg=json.load(open('campaigns/engine_inference.json')); assert len(lin) >= 7 and len(reg['objectives']) >= 5"
