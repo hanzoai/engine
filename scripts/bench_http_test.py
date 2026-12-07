@@ -63,6 +63,7 @@ class Fake(http.server.ThreadingHTTPServer):
         self.shape, self.hold = shape, hold
         self.prompts, self.lock, self.inflight, self.peak = [], threading.Lock(), 0, 0
         self.spans = []
+        self.model_requests = []
 
     @property
     def url(self):
@@ -79,6 +80,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
+        self.server.model_requests.append(self.path)
         body = json.dumps({"object": "list", "data": [{"id": "fake", "object": "model"}]}).encode()
         self.send_response(200)
         self.send_header("content-type", "application/json")
@@ -144,6 +146,22 @@ class Streams(unittest.TestCase):
         self.assertLess(row["decode_s"], 1.5)
         self.assertAlmostEqual(row["decode_tps"], 7 / row["decode_s"], places=6)
         self.assertAlmostEqual(row["itl_p50_s"], span / 5, delta=0.03)
+
+    def test_model_discovery_preserves_service_prefix(self):
+        server = serve(hanzo_stream)
+        try:
+            canonical = bench_http.base_of(server.url) + "/v1/ai/chat/completions"
+            for url in (server.url, canonical, canonical + "?trace=true"):
+                self.assertEqual(bench_http.first_model(url), "fake")
+            self.assertEqual(server.model_requests,
+                             ["/v1/models", "/v1/ai/models", "/v1/ai/models"])
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_model_discovery_rejects_unknown_chat_path(self):
+        with self.assertRaisesRegex(ValueError, "pass --model"):
+            bench_http.models_url("http://127.0.0.1:30000/unknown")
 
     def test_reasoning_field_and_trailing_usage(self):
         self.check_shape(reasoning_field_stream)
