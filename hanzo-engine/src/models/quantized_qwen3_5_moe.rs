@@ -762,19 +762,77 @@ impl FusedMoe {
         let lin = |i: usize, o: usize, q: &Option<hanzo_quant::QuantizedConfig>, name: &str| {
             hanzo_quant::linear_no_bias(i, o, q, vb.pp(name))
         };
-        let experts = vb.pp("experts");
-        let bank =
-            |proj: &str, share: &[&str], n: usize, k: usize| -> Result<Arc<dyn QuantMethod>> {
-                Ok(Arc::new(hanzo_quant::NVFP4Layer::experts(
-                    experts.clone(),
-                    proj,
-                    share,
-                    e,
-                    n,
-                    k,
-                    dtype,
-                )?))
-            };
+        let banks = if let Some(q) = quant
+            .as_ref()
+            .filter(|q| matches!(q, hanzo_quant::QuantizedConfig::Afq { .. }))
+        {
+            if vb.pp("switch_mlp.gate_proj").contains_tensor("scales") {
+                Banks::Quant([
+                    hanzo_quant::AfqLayer::afq_packed_linear_b(
+                        e,
+                        h,
+                        ff,
+                        q,
+                        false,
+                        vb.pp("switch_mlp.gate_proj"),
+                    )?,
+                    hanzo_quant::AfqLayer::afq_packed_linear_b(
+                        e,
+                        h,
+                        ff,
+                        q,
+                        false,
+                        vb.pp("switch_mlp.up_proj"),
+                    )?,
+                    hanzo_quant::AfqLayer::afq_packed_linear_b(
+                        e,
+                        ff,
+                        h,
+                        q,
+                        false,
+                        vb.pp("switch_mlp.down_proj"),
+                    )?,
+                ])
+            } else {
+                let experts = vb.pp("experts");
+                let bank =
+                    |proj: &str, share: &[&str], n: usize, k: usize| -> Result<Arc<dyn QuantMethod>> {
+                        Ok(Arc::new(hanzo_quant::NVFP4Layer::experts(
+                            experts.clone(),
+                            proj,
+                            share,
+                            e,
+                            n,
+                            k,
+                            dtype,
+                        )?))
+                    };
+                Banks::Quant([
+                    bank("gate_proj", &["up_proj"], ff, h)?,
+                    bank("up_proj", &["gate_proj"], ff, h)?,
+                    bank("down_proj", &[], h, ff)?,
+                ])
+            }
+        } else {
+            let experts = vb.pp("experts");
+            let bank =
+                |proj: &str, share: &[&str], n: usize, k: usize| -> Result<Arc<dyn QuantMethod>> {
+                    Ok(Arc::new(hanzo_quant::NVFP4Layer::experts(
+                        experts.clone(),
+                        proj,
+                        share,
+                        e,
+                        n,
+                        k,
+                        dtype,
+                    )?))
+                };
+            Banks::Quant([
+                bank("gate_proj", &["up_proj"], ff, h)?,
+                bank("up_proj", &["gate_proj"], ff, h)?,
+                bank("down_proj", &[], h, ff)?,
+            ])
+        };
         // The shared expert runs inside the served MoE custom op, where the
         // standalone QuantFP8 kernel quantizes its inputs (amax div.full 448): a block-FP8
         // projection takes the Eager quantizer, anything else loads through `quant`.
@@ -801,20 +859,34 @@ impl FusedMoe {
             }
         };
         // The shared expert's intermediate width is its gate_proj's rows.
-        let sff = vb
-            .clone()
-            .set_device(Device::Cpu)
-            .get_unchecked_dtype("shared_expert.gate_proj.weight_scale_inv", DType::F32)
-            .map(|s| s.dim(0).map(|b| b * 128))
-            .unwrap_or(Ok(ff))?;
+        let host_vb = vb.clone().set_device(Device::Cpu);
+        let sff = if host_vb.contains_tensor("shared_expert.gate_proj.weight_scale_inv") {
+            host_vb
+                .get_unchecked_dtype("shared_expert.gate_proj.weight_scale_inv", DType::F32)
+                .map(|s| s.dim(0).map(|b| b * 128))
+                .unwrap_or(Ok(ff))?
+        } else if host_vb.contains_tensor("shared_expert.gate_proj.scales") {
+            host_vb
+                .get_unchecked_dtype("shared_expert.gate_proj.weight", DType::U32)
+                .and_then(|w| w.dim(0))
+                .unwrap_or(ff)
+        } else {
+            ff
+        };
+        let gate_quant = if vb.pp("gate").contains_tensor("scales") {
+            quant
+        } else {
+            &None
+        };
+        let sgate_quant = if vb.pp("shared_expert_gate").contains_tensor("scales") {
+            quant
+        } else {
+            &None
+        };
         Ok(Self {
-            gate: Gemm::Quant(lin(h, e, &None, "gate")?),
-            banks: Banks::Quant([
-                bank("gate_proj", &["up_proj"], ff, h)?,
-                bank("up_proj", &["gate_proj"], ff, h)?,
-                bank("down_proj", &[], h, ff)?,
-            ]),
-            shared_gate: Gemm::Quant(lin(h, 1, &None, "shared_expert_gate")?),
+            gate: Gemm::Quant(lin(h, e, gate_quant, "gate")?),
+            banks,
+            shared_gate: Gemm::Quant(lin(h, 1, sgate_quant, "shared_expert_gate")?),
             shared_gate_proj: shared(h, sff, "shared_expert.gate_proj")?,
             shared_up_proj: shared(h, sff, "shared_expert.up_proj")?,
             shared_down_proj: shared(sff, h, "shared_expert.down_proj")?,
@@ -848,6 +920,20 @@ impl FusedMoe {
             if e <= 512 && b > 0 {
                 return hanzo_ml::quantized::moe_route(
                     &logits.to_dtype(DType::F32)?,
+                    self.num_experts_per_tok,
+                    self.norm_topk_prob,
+                );
+            }
+        }
+        // Metal: fused softmax + top-k + optional renorm in 1 threadgroup per token (no full sort).
+        #[cfg(feature = "metal")]
+        if logits.device().is_metal()
+            && matches!(logits.dtype(), DType::F32 | DType::F16 | DType::BF16)
+        {
+            let (b, e) = logits.dims2()?;
+            if b > 0 && e <= 512 && self.num_experts_per_tok <= 16 {
+                return hanzo_quant::metal_moe_softmax_topk_renorm(
+                    logits,
                     self.num_experts_per_tok,
                     self.norm_topk_prob,
                 );
@@ -910,14 +996,112 @@ impl FusedMoe {
             }
             Banks::Quant([gate, up, down]) => {
                 let ids = ids.to_dtype(DType::U32)?;
-                let g = gate.gather_forward(gate_in, &ids)?;
-                let u = up.gather_forward(up_in, &ids)?;
-                let act = swiglu_rounded(&g, &u, xs.dtype())?;
-                let act = match &self.down_exps_had {
-                    Some(had) => had.forward(&act)?,
-                    None => act,
-                };
-                down.gather_forward(&act, &ids)?
+                #[cfg(feature = "metal")]
+                if xs.device().is_metal()
+                    && num_tokens > 1
+                    && self.gate_exps_had.is_none()
+                    && self.up_exps_had.is_none()
+                    && self.down_exps_had.is_none()
+                {
+                    if let (Some(gi), Some(ui), Some(di)) =
+                        (gate.afq_inner(), up.afq_inner(), down.afq_inner())
+                    {
+                        if gi.bits == ui.bits
+                            && gi.group_size == ui.group_size
+                            && gi.group_size == hanzo_quant::AfqGroupSize::Med
+                            && matches!(
+                                gi.bits,
+                                hanzo_quant::AfqBits::Three
+                                    | hanzo_quant::AfqBits::Four
+                                    | hanzo_quant::AfqBits::Eight
+                            )
+                            && di.group_size == hanzo_quant::AfqGroupSize::Med
+                            && matches!(
+                                di.bits,
+                                hanzo_quant::AfqBits::Three
+                                    | hanzo_quant::AfqBits::Four
+                                    | hanzo_quant::AfqBits::Eight
+                            )
+                            && gi.bias.is_none()
+                            && ui.bias.is_none()
+                            && di.bias.is_none()
+                        {
+                            let topk = self.num_experts_per_tok;
+                            let mm_dtype = gi.scales.dtype();
+                            let flat_ids = ids.flatten_all()?.contiguous()?;
+                            let perm = hanzo_quant::metal_arg_sort_u32_1d(&flat_ids)?;
+                            let sorted_ids = flat_ids.index_select(&perm, 0)?.contiguous()?;
+                            let token_idx = (perm.to_dtype(DType::F32)?
+                                / (topk as f64))?
+                                .floor()?
+                                .to_dtype(DType::U32)?;
+                            let x_mm = if xs.dtype() == mm_dtype {
+                                xs.clone()
+                            } else {
+                                xs.to_dtype(mm_dtype)?
+                            };
+                            let x_sorted = x_mm.index_select(&token_idx, 0)?.contiguous()?;
+                            let act_sorted = hanzo_quant::afq_gather_qmm_rhs_sorted_gate_up(
+                                &x_sorted,
+                                gi.w_q,
+                                gi.scales,
+                                gi.biases,
+                                ui.w_q,
+                                ui.scales,
+                                ui.biases,
+                                &sorted_ids,
+                                gi.group_size,
+                                gi.bits,
+                                0, // SiLU
+                            )?;
+                            let out_sorted = hanzo_quant::afq_gather_qmm_rhs_sorted(
+                                &act_sorted,
+                                di.w_q,
+                                di.scales,
+                                di.biases,
+                                &sorted_ids,
+                                di.group_size,
+                                di.bits,
+                            )?;
+                            let inv_perm = hanzo_quant::metal_arg_sort_u32_1d(&perm)?;
+                            let flat_out = out_sorted.index_select(&inv_perm, 0)?.contiguous()?;
+                            let flat_w =
+                                weights.to_dtype(DType::F32)?.flatten_all()?.contiguous()?;
+                            let reduced = hanzo_quant::metal_moe_weighted_reduce_flat(
+                                &flat_out, &flat_w, num_tokens, topk,
+                            )?;
+                            return if reduced.dtype() != xs.dtype() {
+                                reduced.to_dtype(xs.dtype())
+                            } else {
+                                Ok(reduced)
+                            };
+                        }
+                    }
+                }
+                if gate.afq_inner().is_some() {
+                    // AFQ gather_forward treats all dims before the last two as batch dims, so
+                    // `[num_tokens, 1, 1, hidden_dim]` broadcasts `[num_tokens, 1]` against
+                    // `ids: [num_tokens, topk]` and returns `[num_tokens, topk, 1, dim]`.
+                    let g_in = gate_in.unsqueeze(2)?;
+                    let u_in = up_in.unsqueeze(2)?;
+                    let g = gate.gather_forward(&g_in, &ids)?;
+                    let u = up.gather_forward(&u_in, &ids)?;
+                    let act = crate::ops::mul_and_act(&g, &u, crate::layers::Activation::Silu)?;
+                    let act = match &self.down_exps_had {
+                        Some(had) => had.forward(&act)?,
+                        None => act,
+                    };
+                    down.gather_forward(&act, &ids)?.squeeze(D::Minus2)?
+                } else {
+                    let g = gate.gather_forward(gate_in, &ids)?;
+                    let u = up.gather_forward(up_in, &ids)?;
+                    let act = swiglu_rounded(&g, &u, xs.dtype())?;
+                    let act = match &self.down_exps_had {
+                        Some(had) => had.forward(&act)?,
+                        None => act,
+                    };
+                    down.gather_forward(&act, &ids)?
+                }
             }
         };
         // Weighted expert-combine: out[t,:] = sum_e scores[t,e] * routed[t,e,:], accumulated in
@@ -929,6 +1113,13 @@ impl FusedMoe {
         #[cfg(feature = "rocm")]
         if routed.device().is_rocm() {
             return hanzo_ml::quantized::moe_combine(&routed, weights);
+        }
+        #[cfg(feature = "metal")]
+        if routed.device().is_metal() {
+            let topk = self.num_experts_per_tok;
+            let flat_in = routed.reshape((num_tokens * topk, hidden_dim))?.contiguous()?;
+            let flat_w = weights.to_dtype(DType::F32)?.flatten_all()?.contiguous()?;
+            return hanzo_quant::metal_moe_weighted_reduce_flat(&flat_in, &flat_w, num_tokens, topk);
         }
         routed
             .to_dtype(DType::F32)?
@@ -975,7 +1166,15 @@ impl FusedMoe {
         // Served: SiluAndMul in f32 with one rounding; `sigmoid(gate)` and its product with the
         // expert each rounded, as the eager module inside moe_forward_shared computes them.
         let dtype = xs.dtype();
-        let act = swiglu_rounded(&g.to_dtype(dtype)?, &u.to_dtype(dtype)?, dtype)?;
+        let act = if xs.device().is_metal() {
+            crate::ops::mul_and_act(
+                &g.to_dtype(dtype)?,
+                &u.to_dtype(dtype)?,
+                crate::layers::Activation::Silu,
+            )?
+        } else {
+            swiglu_rounded(&g.to_dtype(dtype)?, &u.to_dtype(dtype)?, dtype)?
+        };
         let act = match &self.shexp_down_had {
             Some(had) => had.forward(&act)?,
             None => act,
@@ -1001,6 +1200,133 @@ impl FusedMoe {
             None => None,
         };
         let (ids, weights) = self.route(&self.logits(&xs)?)?;
+
+        // Metal fused AFQ MoE decode fast path (M <= 8, no Hadamard):
+        // 1) moe_qmv_fast_gate_up_silu (routed: reads xs once for gate+up+SiLU)
+        // 2) moe_qmv_fast_gate_up_silu (shared: reads xs once for gate+up+SiLU)
+        // 3) moe_qmv_fast_down_weighted (routed down + weighted reduce + shared down + gate in 1 launch!)
+        #[cfg(feature = "metal")]
+        if xs.device().is_metal()
+            && xs.dim(0)? <= 8
+            && xs_rot.is_none()
+            && self.down_exps_had.is_none()
+            && self.shexp_down_had.is_none()
+        {
+            if let Banks::Quant([gate, up, down]) = &self.banks {
+                let is_fast_afq = |gs: hanzo_quant::AfqGroupSize, bits: hanzo_quant::AfqBits| {
+                    matches!(
+                        gs,
+                        hanzo_quant::AfqGroupSize::Low | hanzo_quant::AfqGroupSize::Med
+                    ) && matches!(
+                        bits,
+                        hanzo_quant::AfqBits::Three
+                            | hanzo_quant::AfqBits::Four
+                            | hanzo_quant::AfqBits::Six
+                            | hanzo_quant::AfqBits::Eight
+                    )
+                };
+                if let (Some(gi), Some(ui), Some(di)) =
+                    (gate.afq_inner(), up.afq_inner(), down.afq_inner())
+                {
+                    let inter = gi.w_q.dim(D::Minus2)?;
+                    if gi.bits == ui.bits
+                        && gi.group_size == ui.group_size
+                        && is_fast_afq(gi.group_size, gi.bits)
+                        && is_fast_afq(di.group_size, di.bits)
+                        && gi.bias.is_none()
+                        && ui.bias.is_none()
+                        && di.bias.is_none()
+                        && hidden_dim.is_multiple_of(512)
+                        && inter.is_multiple_of(512)
+                        && hidden_dim.is_multiple_of(8)
+                    {
+                        let act = hanzo_quant::afq_moe_gate_up_silu_decode(
+                            &xs,
+                            gi.w_q,
+                            gi.scales,
+                            gi.biases,
+                            ui.w_q,
+                            ui.scales,
+                            ui.biases,
+                            Some(&ids),
+                            gi.group_size,
+                            gi.bits,
+                        )?;
+                        let fused_shared = if let (Some(sgi), Some(sui), Some(sdi)) = (
+                            self.shared_gate_proj.afq_inner(),
+                            self.shared_up_proj.afq_inner(),
+                            self.shared_down_proj.afq_inner(),
+                        ) {
+                            if sgi.bits == sui.bits
+                                && sgi.group_size == sui.group_size
+                                && is_fast_afq(sgi.group_size, sgi.bits)
+                                && sdi.bits == di.bits
+                                && sdi.group_size == di.group_size
+                                && sdi.scales.dtype() == di.scales.dtype()
+                                && sgi.bias.is_none()
+                                && sui.bias.is_none()
+                                && sdi.bias.is_none()
+                                && sgi.w_q.dim(D::Minus2)? == inter
+                            {
+                                let sact = hanzo_quant::afq_moe_gate_up_silu_decode(
+                                    &xs,
+                                    sgi.w_q,
+                                    sgi.scales,
+                                    sgi.biases,
+                                    sui.w_q,
+                                    sui.scales,
+                                    sui.biases,
+                                    None,
+                                    sgi.group_size,
+                                    sgi.bits,
+                                )?;
+                                let sgate = self.shared_gate.forward(&xs)?;
+                                Some((sdi, sact, sgate))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some((sdi, sact, sgate)) = fused_shared {
+                            let out = hanzo_quant::afq_moe_down_weighted_decode(
+                                &act,
+                                di.w_q,
+                                di.scales,
+                                di.biases,
+                                &ids,
+                                &weights,
+                                Some((sdi.w_q, sdi.scales, sdi.biases, &sact, &sgate)),
+                                di.group_size,
+                                di.bits,
+                            )?;
+                            return out
+                                .reshape((batch, seq_len, hidden_dim))?
+                                .to_dtype(original_dtype);
+                        } else {
+                            let routed = hanzo_quant::afq_moe_down_weighted_decode(
+                                &act,
+                                di.w_q,
+                                di.scales,
+                                di.biases,
+                                &ids,
+                                &weights,
+                                None,
+                                di.group_size,
+                                di.bits,
+                            )?;
+                            let shared = self.shared_with_rot(&xs, None)?;
+                            let dt = routed.dtype();
+                            let out = (routed + shared.to_dtype(dt)?)?;
+                            return out
+                                .reshape((batch, seq_len, hidden_dim))?
+                                .to_dtype(original_dtype);
+                        }
+                    }
+                }
+            }
+        }
+
         let routed = self.experts_with_rot(&xs, xs_rot.as_ref(), &ids, &weights)?;
         let shared = self.shared_with_rot(&xs, xs_rot.as_ref())?;
         let out = if self.router_dtype == DType::F32 {
@@ -1202,6 +1528,20 @@ impl GatedFullAttention {
         device: &Device,
         dtype: DType,
     ) -> Result<Self> {
+        Self::new_with_folded(vb, props, quant, rotary, paged_attn, device, dtype, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_with_folded(
+        vb: &hanzo_quant::ShardedVarBuilder,
+        props: &PropsGGUF,
+        quant: &Option<hanzo_quant::QuantizedConfig>,
+        rotary: Arc<Qwen3VLRotaryEmbedding>,
+        paged_attn: Option<PagedAttention>,
+        device: &Device,
+        dtype: DType,
+        folded: bool,
+    ) -> Result<Self> {
         let (h, hq, hkv, d) = (
             props.embedding_length,
             props.head_count,
@@ -1217,10 +1557,9 @@ impl GatedFullAttention {
                 Default::default(),
                 DType::F32,
             )?;
-            Ok(QRmsNorm::from_weight(
-                (w.to_device(device)? + 1.0)?,
-                props.rms_norm_eps as f64,
-            ))
+            let w_dev = w.to_device(device)?;
+            let w_dev = if folded { w_dev } else { (w_dev + 1.0)? };
+            Ok(QRmsNorm::from_weight(w_dev, props.rms_norm_eps as f64))
         };
         Ok(Self {
             attn_q: lin(h, 2 * hq * d, "q_proj")?,
@@ -1578,8 +1917,15 @@ impl GatedFullAttention {
             }
             (None, _) if self.qsa => {
                 let (k, v) = kv_cache.append(k, v)?;
-                // [b, hq, s, d] -> [b, s, hq·d] below, as SDPA's output
-                crate::models::qsa::attend(q, &k, &v)?.transpose(1, 2)?
+                // On Metal, use native Metal SDPA (sdpa_vector / steel_attention with native GQA
+                // and head_dim=256) instead of eager F32 expansion in `qsa::attend`.
+                if q.device().is_metal() {
+                    Sdpa.run_attention(q, &k, &v, mask, None, &self.sdpa_params)?
+                        .transpose(1, 2)?
+                } else {
+                    // [b, hq, s, d] -> [b, s, hq·d] below, as SDPA's output
+                    crate::models::qsa::attend(q, &k, &v)?.transpose(1, 2)?
+                }
             }
             (None, _) => {
                 let (k, v) = kv_cache.append(k, v)?;
@@ -1649,6 +1995,7 @@ pub(crate) struct QGatedDeltaNet {
     conv1d_weight: Tensor, // (conv_dim, kernel) f32
     dt_bias: Tensor,       // (num_v_heads,) f32
     a: Tensor,             // -exp(A_log), (num_v_heads,) f32, precomputed in GGUF
+    a_log: Tensor,         // A_log, (num_v_heads,) f32, for fused Metal GDN gating
     norm: RmsNormGated,
     out_proj: Arc<dyn QuantMethod>,
     num_k_heads: usize,
@@ -1728,12 +2075,14 @@ impl QGatedDeltaNet {
             .dequantize(dev)?;
         let norm = RmsNormGated::from_weight(ssm_norm_w, props.rms_norm_eps as f64);
 
+        let a_log = a.neg()?.log()?;
         Ok(Self {
             qkv_gate,
             beta_alpha,
             conv1d_weight,
             dt_bias,
             a,
+            a_log,
             norm,
             out_proj,
             num_k_heads: props.num_k_heads,
@@ -1821,7 +2170,42 @@ impl QGatedDeltaNet {
                     Tensor::cat(&[lead, moved], dim)
                 }
             };
-            if host.contains_tensor(&format!("{name}.weight_scale_inv")) {
+            if host.contains_tensor(&format!("{name}.scales")) {
+                let Some(qcfg) = quant
+                    .as_ref()
+                    .filter(|q| matches!(q, hanzo_quant::QuantizedConfig::Afq { .. }))
+                else {
+                    hanzo_ml::bail!("{name}: found AFQ scales without AFQ quantization config");
+                };
+                let p = vb.pp(name);
+                let Some((bits, group_size)) = qcfg.afq_at(&p.prefix()) else {
+                    hanzo_ml::bail!("{name}: missing AFQ recipe");
+                };
+                let w_q = host.get_unchecked_dtype(&format!("{name}.weight"), DType::U32)?;
+                let scales = host.get_unchecked_dtype(&format!("{name}.scales"), vb.dtype())?;
+                let biases = host.get_unchecked_dtype(&format!("{name}.biases"), vb.dtype())?;
+                let (w_width, w_start, s_width, s_start) = if dim == 0 {
+                    (dv, start, dv, start)
+                } else {
+                    if dv % group_size != 0 || (dv * bits) % 32 != 0 {
+                        hanzo_ml::bail!(
+                            "{name}: AFQ head dim {dv} not aligned to bits={bits} / group_size={group_size}"
+                        );
+                    }
+                    (
+                        dv * bits / 32,
+                        start * bits / 32,
+                        dv / group_size,
+                        start / group_size,
+                    )
+                };
+                let w_q = permute(&w_q, w_width, w_start)?.contiguous()?.to_device(&dev)?;
+                let scales = permute(&scales, s_width, s_start)?.contiguous()?.to_device(&dev)?;
+                let biases = permute(&biases, s_width, s_start)?.contiguous()?.to_device(&dev)?;
+                Ok(hanzo_quant::AfqLayer::from_parts(
+                    w_q, scales, biases, None, bits, group_size,
+                )?)
+            } else if host.contains_tensor(&format!("{name}.weight_scale_inv")) {
                 if dv != 128 || start % 128 != 0 {
                     hanzo_ml::bail!("{name}: tiling block-FP8 heads needs 128-wide V heads");
                 }
@@ -1841,20 +2225,66 @@ impl QGatedDeltaNet {
                 )?))
             }
         };
-        let _ = (quant, h);
+        let _ = h;
         let (in_proj_qkv, in_proj_z, out_proj) = (
             proj("in_proj_qkv", 0, 2 * key_dim)?,
             proj("in_proj_z", 0, 0)?,
             proj("out_proj", 1, 0)?,
         );
-        // in_proj_a / in_proj_b run on the f32-lifted input: f32 weights holding the bf16 values
+        // in_proj_a / in_proj_b run on the f32-lifted input: f32 weights holding the bf16 values,
+        // or AFQ layers when quantized (AfqLayer preserves caller's f32 output dtype).
         let f32_lin = |name: &str| -> Result<Arc<dyn QuantMethod>> {
-            let w = heads(&rows(&format!("{name}.weight"))?, 0, 0, 1)?.to_device(&dev)?;
-            Ok(Arc::new(hanzo_quant::UnquantLinear::new(
-                QuantMethodConfig::Unquantized(hanzo_nn::Linear::new(w, None)),
-            )?))
+            if host.contains_tensor(&format!("{name}.scales")) {
+                let Some(qcfg) = quant
+                    .as_ref()
+                    .filter(|q| matches!(q, hanzo_quant::QuantizedConfig::Afq { .. }))
+                else {
+                    hanzo_ml::bail!("{name}: found AFQ scales without AFQ quantization config");
+                };
+                let p = vb.pp(name);
+                let Some((bits, group_size)) = qcfg.afq_at(&p.prefix()) else {
+                    hanzo_ml::bail!("{name}: missing AFQ recipe");
+                };
+                let w_q = heads(
+                    &host.get_unchecked_dtype(&format!("{name}.weight"), DType::U32)?,
+                    0,
+                    0,
+                    1,
+                )?
+                .contiguous()?
+                .to_device(&dev)?;
+                let scales = heads(
+                    &host.get_unchecked_dtype(&format!("{name}.scales"), vb.dtype())?,
+                    0,
+                    0,
+                    1,
+                )?
+                .contiguous()?
+                .to_device(&dev)?;
+                let biases = heads(
+                    &host.get_unchecked_dtype(&format!("{name}.biases"), vb.dtype())?,
+                    0,
+                    0,
+                    1,
+                )?
+                .contiguous()?
+                .to_device(&dev)?;
+                Ok(hanzo_quant::AfqLayer::from_parts(
+                    w_q, scales, biases, None, bits, group_size,
+                )?)
+            } else {
+                let w = heads(&rows(&format!("{name}.weight"))?, 0, 0, 1)?.to_device(&dev)?;
+                Ok(Arc::new(hanzo_quant::UnquantLinear::new(
+                    QuantMethodConfig::Unquantized(hanzo_nn::Linear::new(w, None)),
+                )?))
+            }
         };
-        let conv = rows("conv1d.weight")?.squeeze(1)?;
+        let conv_raw = rows("conv1d.weight")?;
+        let conv = if conv_raw.dims().get(1) == Some(&1) {
+            conv_raw.squeeze(1)?
+        } else {
+            conv_raw.squeeze(2)?
+        };
         let conv = Tensor::cat(
             &[
                 conv.narrow(0, 0, 2 * key_dim)?,
@@ -1875,6 +2305,7 @@ impl QGatedDeltaNet {
             conv1d_weight: conv.to_device(&dev)?,
             dt_bias: heads(&rows("dt_bias")?, 0, 0, 1)?.to_device(&dev)?,
             a: a_log.exp()?.neg()?.to_device(&dev)?,
+            a_log: a_log.to_device(&dev)?,
             norm: RmsNormGated::from_weight(
                 rows("norm.weight")?.to_device(&dev)?,
                 props.rms_norm_eps as f64,
@@ -1927,7 +2358,7 @@ impl QGatedDeltaNet {
             }
         };
         let rd = x.dtype();
-        let fast_cuda = !is_probed && x.device().is_cuda();
+        let fast_cuda = !is_probed && (x.device().is_cuda() || x.device().is_metal());
         let store = |t: Tensor| -> Result<Tensor> {
             if fast_cuda {
                 if t.dtype() == DType::F32 {
@@ -2140,18 +2571,55 @@ impl QGatedDeltaNet {
                 }
                 #[cfg(not(feature = "cuda"))]
                 {
-                    let beta = sigmoid(&b)?;
-                    let dt_bias = self.dt_bias.unsqueeze(0)?.unsqueeze(0)?;
-                    let xa = a.broadcast_add(&dt_bias)?;
-                    let sp = {
-                        let pos = (xa.clone() + (xa.neg()?.exp()? + 1.0)?.log()?)?;
-                        let neg = (xa.exp()? + 1.0)?.log()?;
-                        let zero = xa.zeros_like()?;
-                        let sp = xa.gt(&zero)?.where_cond(&pos, &neg)?;
-                        xa.le(20.0)?.where_cond(&sp, &xa)?
-                    };
-                    let g = self.a.unsqueeze(0)?.unsqueeze(0)?.broadcast_mul(&sp)?;
-                    (beta, g)
+                    #[cfg(feature = "metal")]
+                    if fast_cuda && b.device().is_metal() {
+                        let gate_dt = if rd == DType::F16 {
+                            DType::F16
+                        } else {
+                            DType::BF16
+                        };
+                        let b_flat = b.to_dtype(gate_dt)?.contiguous()?.flatten_all()?;
+                        let a_flat = a.to_dtype(gate_dt)?.contiguous()?.flatten_all()?;
+                        let (beta_flat, g_flat) = crate::metal::gdn::fused_gdn_gating_metal(
+                            &b_flat,
+                            &a_flat,
+                            &self.a_log,
+                            &self.dt_bias,
+                        )?;
+                        let shape = b.shape();
+                        (
+                            beta_flat.to_dtype(DType::F32)?.reshape(shape)?,
+                            g_flat.to_dtype(DType::F32)?.reshape(shape)?,
+                        )
+                    } else {
+                        let beta = sigmoid(&b)?;
+                        let dt_bias = self.dt_bias.unsqueeze(0)?.unsqueeze(0)?;
+                        let xa = a.broadcast_add(&dt_bias)?;
+                        let sp = {
+                            let pos = (xa.clone() + (xa.neg()?.exp()? + 1.0)?.log()?)?;
+                            let neg = (xa.exp()? + 1.0)?.log()?;
+                            let zero = xa.zeros_like()?;
+                            let sp = xa.gt(&zero)?.where_cond(&pos, &neg)?;
+                            xa.le(20.0)?.where_cond(&sp, &xa)?
+                        };
+                        let g = self.a.unsqueeze(0)?.unsqueeze(0)?.broadcast_mul(&sp)?;
+                        (beta, g)
+                    }
+                    #[cfg(not(feature = "metal"))]
+                    {
+                        let beta = sigmoid(&b)?;
+                        let dt_bias = self.dt_bias.unsqueeze(0)?.unsqueeze(0)?;
+                        let xa = a.broadcast_add(&dt_bias)?;
+                        let sp = {
+                            let pos = (xa.clone() + (xa.neg()?.exp()? + 1.0)?.log()?)?;
+                            let neg = (xa.exp()? + 1.0)?.log()?;
+                            let zero = xa.zeros_like()?;
+                            let sp = xa.gt(&zero)?.where_cond(&pos, &neg)?;
+                            xa.le(20.0)?.where_cond(&sp, &xa)?
+                        };
+                        let g = self.a.unsqueeze(0)?.unsqueeze(0)?.broadcast_mul(&sp)?;
+                        (beta, g)
+                    }
                 }
             };
             note("g", &g);
@@ -2335,6 +2803,24 @@ impl QGatedDeltaNet {
             )?;
             cache.conv_state = new_conv_state;
             return output.transpose(1, 2);
+        }
+
+        #[cfg(feature = "metal")]
+        if x.device().is_metal() && seq_len == 1 {
+            let cs_dtype = cache.conv_state.dtype();
+            if matches!(cs_dtype, DType::F16 | DType::BF16) {
+                let x_t = x.to_dtype(cs_dtype)?.transpose(1, 2)?.contiguous()?;
+                let weight = self.conv1d_weight.to_dtype(cs_dtype)?.contiguous()?;
+                let (output, new_conv_state) = crate::metal::gdn::causal_conv1d_metal(
+                    &x_t,
+                    &weight,
+                    &cache.conv_state,
+                    true,
+                    self.conv_kernel_size,
+                )?;
+                cache.conv_state = new_conv_state;
+                return output.transpose(1, 2)?.to_dtype(x.dtype());
+            }
         }
 
         let x_t = x.transpose(1, 2)?.contiguous()?;

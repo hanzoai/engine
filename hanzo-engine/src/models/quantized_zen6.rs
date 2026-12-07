@@ -81,17 +81,19 @@ struct Index<'a> {
 
 impl Layer {
     /// Layer `i` at `lvb` (`...layers.{i}`) of a safetensors snapshot.
+    #[allow(clippy::too_many_arguments)]
     fn new(
         i: usize,
         lvb: &ShardedVarBuilder,
+        prefix: &str,
+        folded: bool,
         cfg: &crate::models::zen6::Config,
         weights: &[std::path::PathBuf],
         rotary: Arc<Qwen3VLRotaryEmbedding>,
         attention_mechanism: AttentionImplementation,
         dtype: DType,
     ) -> Result<Self> {
-        use crate::models::ngram::Fp8Table;
-        use crate::models::zen6::PREFIX;
+        use crate::models::ngram::{AfqTable, Fp8Table, Table};
         let text = cfg.text();
         let props = cfg.props()?;
         let quant = cfg.quant()?;
@@ -104,7 +106,7 @@ impl Layer {
                 }
                 AttentionImplementation::Eager => None,
             };
-            LayerImpl::FullAttention(GatedFullAttention::new(
+            LayerImpl::FullAttention(GatedFullAttention::new_with_folded(
                 &lvb.pp("self_attn"),
                 &props,
                 &quant,
@@ -112,39 +114,84 @@ impl Layer {
                 paged,
                 &dev,
                 dtype,
+                folded,
             )?)
         } else {
             LayerImpl::LinearAttention(QGatedDeltaNet::new(&lvb.pp("linear_attn"), &props, &quant)?)
         };
         let index = if text.attention(i) {
-            Some(qsa::Indexer::new(
+            Some(qsa::Indexer::new_with_quant(
                 &lvb.pp("self_attn").pp("indexer"),
                 text.qsa()?,
                 text.hidden_size,
                 f64::from(eps),
+                &quant,
+                folded,
             )?)
         } else {
             None
         };
         let ngram = if i == text.ple_layer()? {
-            let hash = Hash::new(
-                &lvb.pp("ple.ple_embedding"),
-                text.eos_token_id,
-                text.heads_per_ngram,
-            )?;
-            let table = Fp8Table::open(
-                weights,
-                &format!("{PREFIX}layers.{i}.ple.ple_embedding.ngram_embedding"),
-            )?;
-            Some(Ngram::new(&lvb.pp("ple"), hash, table, f64::from(eps))?)
+            let ple_vb = lvb.pp("ple");
+            let ple_emb_vb = ple_vb.pp("ple_embedding");
+            let hash = if ple_emb_vb.contains_tensor("layer_multipliers") {
+                Hash::new(&ple_emb_vb, text.eos_token_id, text.heads_per_ngram)?
+            } else {
+                Hash::from_config(text)?
+            };
+            let table_prefix = format!("{prefix}.layers.{i}.ple.ple_embedding.ngram_embedding");
+            let table = if ple_emb_vb.contains_tensor("ngram_embedding.0.scales") {
+                let Some(qcfg) = quant
+                    .as_ref()
+                    .filter(|q| matches!(q, hanzo_quant::QuantizedConfig::Afq { .. }))
+                else {
+                    hanzo_ml::bail!("AFQ n-gram table found without AFQ quantization config");
+                };
+                let head0 = format!("{table_prefix}.0");
+                let Some((bits, group_size)) = qcfg.afq_at(&head0) else {
+                    hanzo_ml::bail!("{head0} missing AFQ recipe");
+                };
+                Table::Afq(AfqTable::open(
+                    weights,
+                    &table_prefix,
+                    text.ngram_heads(),
+                    bits,
+                    group_size,
+                )?)
+            } else {
+                Table::Fp8(Fp8Table::open(weights, &table_prefix)?)
+            };
+            Some(Ngram::new_with_quant(
+                &ple_vb,
+                hash,
+                table,
+                f64::from(eps),
+                &quant,
+                folded,
+                text.ple_embed_dim,
+                text.hidden_size,
+                text.hc_count,
+            )?)
         } else {
             None
         };
         Ok(Self {
             mix,
             index,
-            attn: Branch::new(&lvb.pp("attn_hyper_connection"), text.hc_count, eps)?,
-            ffn: Branch::new(&lvb.pp("mlp_hyper_connection"), text.hc_count, eps)?,
+            attn: Branch::new_with_quant(
+                &lvb.pp("attn_hyper_connection"),
+                text.hc_count,
+                eps,
+                &quant,
+                folded,
+            )?,
+            ffn: Branch::new_with_quant(
+                &lvb.pp("mlp_hyper_connection"),
+                text.hc_count,
+                eps,
+                &quant,
+                folded,
+            )?,
             moe: FusedMoe::new(&lvb.pp("mlp"), &props, &quant, dtype)?,
             ngram,
         })
@@ -152,8 +199,10 @@ impl Layer {
 
     /// This layer over the streams `x` `[b, s, n, h]`.
     fn forward(&self, i: usize, x: Tensor, step: &mut Step<'_>) -> Result<Tensor> {
+        let prof = qwen4_prof::enabled() && x.dim(1)? == 1;
         let mut x = x;
         if let Some(ngram) = &self.ngram {
+            let t0 = qwen4_prof::begin(prof, x.device())?;
             let Some(HybridLayerCache::Recurrent(pool)) = step.cache.get_mut(step.side) else {
                 hanzo_ml::bail!("hybrid cache has no n-gram pool at {}", step.side);
             };
@@ -166,6 +215,7 @@ impl Layer {
             })?;
             // The served graph adds the f32 delta inside one kernel and rounds only the sum.
             x = (x.to_dtype(DType::F32)? + delta)?.to_dtype(x.dtype())?;
+            qwen4_prof::end(t0, x.device(), &qwen4_prof::NGRAM_NS)?;
         }
         x = match &self.mix {
             LayerImpl::FullAttention(attn) => match (&self.index, &step.index) {
@@ -198,9 +248,15 @@ impl Layer {
                         index: rows,
                         paged,
                     };
-                    self.attn.apply(&x, |u| {
-                        qsa::forward(attn, indexer, u, &mask, cos_sin, batch, store)
-                    })?
+                    let t_hc = qwen4_prof::begin(prof, x.device())?;
+                    let out = self.attn.apply(&x, |u| {
+                        let t_att = qwen4_prof::begin(prof, u.device())?;
+                        let r = qsa::forward(attn, indexer, u, &mask, cos_sin, batch, store)?;
+                        qwen4_prof::end(t_att, r.device(), &qwen4_prof::ATTN_NS)?;
+                        Ok(r)
+                    })?;
+                    qwen4_prof::end(t_hc, out.device(), &qwen4_prof::ATTN_BRANCH_NS)?;
+                    out
                 }
                 (None, _) => {
                     let paged = step
@@ -223,12 +279,26 @@ impl Layer {
                 };
                 let slots = (step.slots)()?;
                 let trail = step.trail;
-                self.attn.apply(&x, |u| {
-                    forward_pooled(pool, slots, i, trail, |cache| gdn.forward(u, cache))
-                })?
+                let t_hc = qwen4_prof::begin(prof, x.device())?;
+                let out = self.attn.apply(&x, |u| {
+                    let t_gdn = qwen4_prof::begin(prof, u.device())?;
+                    let r = forward_pooled(pool, slots, i, trail, |cache| gdn.forward(u, cache))?;
+                    qwen4_prof::end(t_gdn, r.device(), &qwen4_prof::GDN_NS)?;
+                    Ok(r)
+                })?;
+                qwen4_prof::end(t_hc, out.device(), &qwen4_prof::GDN_BRANCH_NS)?;
+                out
             }
         };
-        self.ffn.apply(&x, |v| self.moe.forward(v))
+        let t_ffn = qwen4_prof::begin(prof, x.device())?;
+        let out = self.ffn.apply(&x, |v| {
+            let t_moe = qwen4_prof::begin(prof, v.device())?;
+            let r = self.moe.forward(v)?;
+            qwen4_prof::end(t_moe, r.device(), &qwen4_prof::MOE_NS)?;
+            Ok(r)
+        })?;
+        qwen4_prof::end(t_ffn, out.device(), &qwen4_prof::FFN_BRANCH_NS)?;
+        Ok(out)
     }
 }
 
@@ -316,29 +386,48 @@ impl ModelWeights {
         attention_mechanism: AttentionImplementation,
         dtype: DType,
     ) -> Result<Self> {
-        use crate::models::zen6::PREFIX;
         let text = cfg.text();
         let props = cfg.props()?;
+        let quant = cfg.quant()?;
         let device = vb.device().clone();
         let eps = props.rms_norm_eps;
         let streams = text.hc_count;
         let ngram_layer = text.ple_layer()?;
         let attention = |i: usize| text.attention(i);
-        let lm = vb.pp(PREFIX.trim_end_matches('.'));
+        let prefix = crate::models::zen6::Config::prefix(&vb);
+        let folded = crate::models::zen6::Config::is_mlx_folded(&vb, prefix);
+        let lm = vb.pp(prefix);
 
-        let tok_embeddings = mapper
-            .set_nm_device(lm.pp("embed_tokens"), false)
-            .get((text.vocab_size, text.hidden_size), "weight")?;
+        let emb_vb = mapper.set_nm_device(lm.pp("embed_tokens"), false);
+        let tok_embeddings = match quant.as_ref() {
+            Some(q) if matches!(q, hanzo_quant::QuantizedConfig::Afq { .. }) && emb_vb.contains_tensor("scales") => {
+                hanzo_quant::AfqLayer::afq_embed(text.vocab_size, text.hidden_size, q, emb_vb)?
+                    .dequantize_w()?
+            }
+            _ => emb_vb.get((text.vocab_size, text.hidden_size), "weight")?,
+        };
+        let lm_head_vb = if vb.pp("lm_head").contains_tensor("weight") {
+            vb.pp("lm_head")
+        } else {
+            vb.pp("language_model.lm_head")
+        };
+        let lm_head_quant = if lm_head_vb.contains_tensor("scales") {
+            &quant
+        } else {
+            &None
+        };
         let output = hanzo_quant::linear_no_bias(
             text.hidden_size,
             text.vocab_size,
-            &None,
-            mapper.set_nm_device(vb.pp("lm_head"), false),
+            lm_head_quant,
+            mapper.set_nm_device(lm_head_vb, false),
         )?;
-        let head = Mixer::new(
+        let head = Mixer::new_with_quant(
             &mapper.set_nm_device(lm.pp("hyper_connection_mixer"), false),
             streams,
             eps,
+            &quant,
+            folded,
         )?;
         let yarn = text.yarn()?;
         let rotary = Arc::new(Qwen3VLRotaryEmbedding::new_yarn(
@@ -371,6 +460,8 @@ impl ModelWeights {
             layers.push(Layer::new(
                 i,
                 &lvb,
+                prefix,
+                folded,
                 cfg,
                 weights,
                 rotary,
@@ -656,6 +747,75 @@ fn trace(stage: &str, layer: usize, t: &Tensor) -> Result<()> {
     Ok(())
 }
 
+mod qwen4_prof {
+    use hanzo_ml::{Device, Result};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+    use std::sync::OnceLock;
+    use std::time::Instant;
+
+    pub(super) static NGRAM_NS: AtomicU64 = AtomicU64::new(0);
+    pub(super) static GDN_NS: AtomicU64 = AtomicU64::new(0);
+    pub(super) static GDN_BRANCH_NS: AtomicU64 = AtomicU64::new(0);
+    pub(super) static ATTN_NS: AtomicU64 = AtomicU64::new(0);
+    pub(super) static ATTN_BRANCH_NS: AtomicU64 = AtomicU64::new(0);
+    pub(super) static MOE_NS: AtomicU64 = AtomicU64::new(0);
+    pub(super) static FFN_BRANCH_NS: AtomicU64 = AtomicU64::new(0);
+    pub(super) static HEAD_NS: AtomicU64 = AtomicU64::new(0);
+    pub(super) static TOTAL_NS: AtomicU64 = AtomicU64::new(0);
+    pub(super) static STEPS: AtomicUsize = AtomicUsize::new(0);
+
+    #[inline]
+    pub(super) fn enabled() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            std::env::var("HANZO_QWEN4_PROF")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false)
+        })
+    }
+
+    #[inline]
+    pub(super) fn begin(on: bool, dev: &Device) -> Result<Option<Instant>> {
+        if !on {
+            return Ok(None);
+        }
+        dev.synchronize()?;
+        Ok(Some(Instant::now()))
+    }
+
+    #[inline]
+    pub(super) fn end(t0: Option<Instant>, dev: &Device, acc: &AtomicU64) -> Result<()> {
+        if let Some(t0) = t0 {
+            dev.synchronize()?;
+            acc.fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
+        }
+        Ok(())
+    }
+
+    pub(super) fn maybe_dump() {
+        let s = STEPS.fetch_add(1, Relaxed) + 1;
+        if s % 32 != 0 {
+            return;
+        }
+        let n = 32.0 * 1e6;
+        let ngram = NGRAM_NS.swap(0, Relaxed) as f64 / n;
+        let gdn = GDN_NS.swap(0, Relaxed) as f64 / n;
+        let gdn_b = GDN_BRANCH_NS.swap(0, Relaxed) as f64 / n;
+        let attn = ATTN_NS.swap(0, Relaxed) as f64 / n;
+        let attn_b = ATTN_BRANCH_NS.swap(0, Relaxed) as f64 / n;
+        let moe = MOE_NS.swap(0, Relaxed) as f64 / n;
+        let ffn_b = FFN_BRANCH_NS.swap(0, Relaxed) as f64 / n;
+        let head = HEAD_NS.swap(0, Relaxed) as f64 / n;
+        let total = TOTAL_NS.swap(0, Relaxed) as f64 / n;
+        let hc = (gdn_b - gdn).max(0.0) + (attn_b - attn).max(0.0) + (ffn_b - moe).max(0.0);
+        let other = (total - ngram - gdn - attn - moe - hc - head).max(0.0);
+        eprintln!(
+            "[QWEN4_PROF step={s} avg/tok] total={total:.2}ms ({:.1} t/s) | moe={moe:.2}ms gdn={gdn:.2}ms attn={attn:.2}ms hc={hc:.2}ms head={head:.2}ms ngram={ngram:.2}ms other={other:.2}ms",
+            if total > 0.0 { 1000.0 / total } else { 0.0 }
+        );
+    }
+}
+
 impl ModelWeights {
     /// Logits for `input_ids` (batch, seq). `prior[b]` holds the tokens before sequence b's chunk
     /// that the n-gram hash reads (at most `ngram_size - 1`, fewer at the sequence start).
@@ -668,6 +828,8 @@ impl ModelWeights {
         metadata: Option<(Vec<(Tensor, Tensor)>, &PagedAttentionInputMetadata)>,
     ) -> Result<Tensor> {
         let (b_sz, seq_len) = input_ids.dims2()?;
+        let prof = qwen4_prof::enabled() && seq_len == 1;
+        let t_total = qwen4_prof::begin(prof, &self.device)?;
         let e = self.tok_embeddings.forward(input_ids)?;
         let Some(ngram) = self.layers[self.ngram_layer].ngram.as_ref() else {
             hanzo_ml::bail!("layer {} has no n-gram block", self.ngram_layer);
@@ -776,10 +938,16 @@ impl ModelWeights {
 
         let x = x.to_device(&self.device)?;
         self.observe(input_ids, &x, seqlen_offsets, &context_lens)?;
+        let t_head = qwen4_prof::begin(prof, &self.device)?;
         let h = self.head.mix(&self.head.norm(&x)?)?;
         trace("head", 0, &h)?;
         let h = extract_logits(&h, context_lens)?;
         let logits = self.output.forward(&h.contiguous()?)?;
+        qwen4_prof::end(t_head, &self.device, &qwen4_prof::HEAD_NS)?;
+        qwen4_prof::end(t_total, &self.device, &qwen4_prof::TOTAL_NS)?;
+        if prof {
+            qwen4_prof::maybe_dump();
+        }
         trace("logits", 0, &logits)?;
         Ok(logits)
     }
@@ -1707,6 +1875,8 @@ pub(crate) mod tests {
             let layer = Layer::new(
                 i,
                 &lm.pp(format!("layers.{i}")),
+                "model.language_model",
+                false,
                 &cfg,
                 &files,
                 rotary.clone(),

@@ -79,6 +79,10 @@ impl Norm {
     }
 
     pub(crate) fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        #[cfg(feature = "metal")]
+        if x.device().is_metal() && matches!(x.dtype(), DType::F32 | DType::F16 | DType::BF16) {
+            return hanzo_quant::metal_hc_stream_norm(x, &self.weight, self.eps);
+        }
         let x32 = x.to_dtype(DType::F32)?.contiguous()?;
         hanzo_nn::ops::rms_norm(&x32, &self.unit, self.eps)?
             .broadcast_mul(&self.weight)?
@@ -114,18 +118,34 @@ impl Mixer {
     /// (the `+1` GGUF folds in at conversion); `input_mix_weight_down` `[rank, n·h]` and
     /// `input_mix_weight_up` `[n·h, rank]` are bf16 GEMMs.
     pub(crate) fn new(vb: &hanzo_quant::ShardedVarBuilder, n: usize, eps: f32) -> Result<Self> {
+        Self::new_with_quant(vb, n, eps, &None, false)
+    }
+
+    pub(crate) fn new_with_quant(
+        vb: &hanzo_quant::ShardedVarBuilder,
+        n: usize,
+        eps: f32,
+        quant: &Option<hanzo_quant::QuantizedConfig>,
+        folded: bool,
+    ) -> Result<Self> {
         let host = vb.clone().set_device(Device::Cpu);
         let w = host.get_unchecked_dtype("hc_norm.weight", DType::F32)?;
         let hn = w.dim(0)?;
+        let down_dtype = if host.contains_tensor("input_mix_weight_down.scales") {
+            DType::U32
+        } else {
+            DType::BF16
+        };
         let rank = host
-            .get_unchecked_dtype("input_mix_weight_down.weight", DType::BF16)?
+            .get_unchecked_dtype("input_mix_weight_down.weight", down_dtype)?
             .dim(0)?;
         let dev = vb.device().clone();
-        let weight = (w.to_device(&dev)? + 1.0)?.reshape((n, hn / n))?;
+        let w_dev = w.to_device(&dev)?;
+        let weight = if folded { w_dev } else { (w_dev + 1.0)? }.reshape((n, hn / n))?;
         Ok(Self {
             norm: Norm::new(weight, eps)?,
-            down: hanzo_quant::linear_no_bias(hn, rank, &None, vb.pp("input_mix_weight_down"))?,
-            up: hanzo_quant::linear_no_bias(rank, hn, &None, vb.pp("input_mix_weight_up"))?,
+            down: hanzo_quant::linear_no_bias(hn, rank, quant, vb.pp("input_mix_weight_down"))?,
+            up: hanzo_quant::linear_no_bias(rank, hn, quant, vb.pp("input_mix_weight_up"))?,
         })
     }
 
@@ -162,16 +182,63 @@ impl Branch {
     /// The branch at `vb` over `n` streams: the [`Mixer`] and `block_inject_weight` `[n, n·h]`, a
     /// bf16 GEMM of its own (merged into the down projection, each output row is the same).
     pub(crate) fn new(vb: &hanzo_quant::ShardedVarBuilder, n: usize, eps: f32) -> Result<Self> {
-        let mixer = Mixer::new(vb, n, eps)?;
-        let hn = mixer.norm.width();
+        Self::new_with_quant(vb, n, eps, &None, false)
+    }
+
+    pub(crate) fn new_with_quant(
+        vb: &hanzo_quant::ShardedVarBuilder,
+        n: usize,
+        eps: f32,
+        quant: &Option<hanzo_quant::QuantizedConfig>,
+        folded: bool,
+    ) -> Result<Self> {
+        if vb.contains_tensor("block_inject_weight.weight") {
+            let mixer = Mixer::new_with_quant(vb, n, eps, quant, folded)?;
+            let hn = mixer.norm.width();
+            return Ok(Self {
+                mixer,
+                inject: Some(hanzo_quant::linear_no_bias(
+                    hn,
+                    n,
+                    quant,
+                    vb.pp("block_inject_weight"),
+                )?),
+            });
+        }
+        // Pre-merged MLX checkpoint: `input_mix_weight_down` holds `[rank + n, n * h]`
+        // and `input_mix_weight_up` holds `[n * h, rank]`.
+        let host = vb.clone().set_device(Device::Cpu);
+        let w = host.get_unchecked_dtype("hc_norm.weight", DType::F32)?;
+        let hn = w.dim(0)?;
+        let down_dtype = if host.contains_tensor("input_mix_weight_down.scales") {
+            DType::U32
+        } else {
+            DType::BF16
+        };
+        let down_rows = host
+            .get_unchecked_dtype("input_mix_weight_down.weight", down_dtype)?
+            .dim(0)?;
+        let rank = down_rows.checked_sub(n).ok_or_else(|| {
+            hanzo_ml::Error::Msg(format!(
+                "merged input_mix_weight_down width {down_rows} smaller than stream count {n}"
+            ))
+        })?;
+        let dev = vb.device().clone();
+        let w_dev = w.to_device(&dev)?;
+        let weight = if folded { w_dev } else { (w_dev + 1.0)? }.reshape((n, hn / n))?;
+        let mixer = Mixer {
+            norm: Norm::new(weight, eps)?,
+            down: hanzo_quant::linear_no_bias(
+                hn,
+                down_rows,
+                quant,
+                vb.pp("input_mix_weight_down"),
+            )?,
+            up: hanzo_quant::linear_no_bias(rank, hn, quant, vb.pp("input_mix_weight_up"))?,
+        };
         Ok(Self {
             mixer,
-            inject: Some(hanzo_quant::linear_no_bias(
-                hn,
-                n,
-                &None,
-                vb.pp("block_inject_weight"),
-            )?),
+            inject: None,
         })
     }
 
@@ -251,6 +318,27 @@ impl Branch {
         x: &Tensor,
         f: impl FnOnce(&Tensor) -> Result<Tensor>,
     ) -> Result<Tensor> {
+        #[cfg(feature = "metal")]
+        if x.device().is_metal()
+            && self.inject.is_none()
+            && matches!(x.dtype(), DType::F32 | DType::F16 | DType::BF16)
+        {
+            let xn = self.mixer.norm(x)?;
+            let (b, s, n, h) = xn.dims4()?;
+            let flat = xn.reshape((b, s, n * h))?;
+            let di = self.mixer.down.forward(&flat)?;
+            let total = di.dim(2)?;
+            let rank = total.checked_sub(n).ok_or_else(|| {
+                hanzo_ml::Error::Msg(format!(
+                    "merged down_inject width {total} smaller than stream count {n}"
+                ))
+            })?;
+            let (r_act, inj_gate) = hanzo_quant::metal_hc_split_silu_div(&di, rank, n)?;
+            let g = self.mixer.up.forward(&r_act)?.reshape((b, s, n, h))?;
+            let u = hanzo_quant::metal_hc_gated_mean(&xn, &g)?;
+            let y = f(&u)?;
+            return hanzo_quant::metal_hc_combine(x, &y, &inj_gate, true);
+        }
         let xn = self.mixer.norm(x)?;
         let (u, inj) = self.mix_and_inject(&xn)?;
         let y = f(&u)?;
@@ -266,6 +354,10 @@ pub(crate) fn expand(e: &Tensor, n: usize) -> Result<Tensor> {
 
 /// `silu(r / n)` in f32, rounded once.
 fn silu(r: &Tensor, n: usize) -> Result<Tensor> {
+    #[cfg(feature = "metal")]
+    if r.device().is_metal() && matches!(r.dtype(), DType::F32 | DType::F16 | DType::BF16) {
+        return hanzo_quant::metal_hc_silu_div(r, n);
+    }
     (r.to_dtype(DType::F32)? / n as f64)?
         .silu()?
         .to_dtype(r.dtype())
@@ -273,6 +365,10 @@ fn silu(r: &Tensor, n: usize) -> Result<Tensor> {
 
 /// `(1/n) Σ_s σ(g_s) ⊙ xn_s` over `[b, s, n, h]`, accumulated in f32 and rounded once.
 fn mean(xn: &Tensor, g: &Tensor) -> Result<Tensor> {
+    #[cfg(feature = "metal")]
+    if xn.device().is_metal() && matches!(xn.dtype(), DType::F32 | DType::F16 | DType::BF16) {
+        return hanzo_quant::metal_hc_gated_mean(xn, g);
+    }
     let n = xn.dim(2)?;
     let gated = (sigmoid(&g.to_dtype(DType::F32)?)? * xn.to_dtype(DType::F32)?)?;
     (gated.sum(2)? / n as f64)?.to_dtype(xn.dtype())
@@ -281,6 +377,10 @@ fn mean(xn: &Tensor, g: &Tensor) -> Result<Tensor> {
 /// `x_s + 2σ(inj_s / n) · y` for `x` `[b, s, n, h]`, `y` `[b, s, h]` and `inj` `[b, s, n]`, in
 /// f32 and rounded once.
 pub(crate) fn combine(x: &Tensor, y: &Tensor, inj: &Tensor) -> Result<Tensor> {
+    #[cfg(feature = "metal")]
+    if x.device().is_metal() && matches!(x.dtype(), DType::F32 | DType::F16 | DType::BF16) {
+        return hanzo_quant::metal_hc_combine(x, y, inj, false);
+    }
     let n = x.dim(2)?;
     let gate = (sigmoid(&(inj.to_dtype(DType::F32)? / n as f64)?)? * 2.0)?;
     let y = y

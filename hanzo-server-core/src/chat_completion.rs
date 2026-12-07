@@ -681,19 +681,66 @@ pub async fn parse_request(
                 let content = match message.content.as_deref() {
                     Some(content) => content.clone(),
                     None => {
-                        // Handle tool call
-                        let calls = message
-                            .tool_calls
-                            .as_ref()
-                            .context(
-                                "No content was provided, expected tool calls to be provided.",
-                            )?
-                            .iter()
-                            .map(|call| &call.function)
-                            .collect::<Vec<_>>();
-
-                        Either::Left(serde_json::to_string(&calls)?)
+                        if message.tool_calls.is_some()
+                            || message.role == "tool"
+                            || reasoning_content.is_some()
+                        {
+                            // Templates read structured `tool_calls` directly; keep `content`
+                            // empty instead of injecting duplicate raw JSON or failing on null.
+                            Either::Left(String::new())
+                        } else {
+                            anyhow::bail!(
+                                "No content was provided, expected tool calls to be provided."
+                            );
+                        }
                     }
+                };
+
+                let attach_metadata = |message_map: &mut IndexMap<
+                    String,
+                    Either<String, Vec<IndexMap<String, Value>>>,
+                >| {
+                    if let Some(ref tool_calls) = message.tool_calls {
+                        let tool_calls_vec: Vec<IndexMap<String, Value>> = tool_calls
+                            .iter()
+                            .map(|tc| {
+                                let mut tc_map = IndexMap::new();
+                                let id =
+                                    tc.id.clone().unwrap_or_else(|| tc.function.name.clone());
+                                tc_map.insert("id".to_string(), Value::String(id));
+                                tc_map.insert(
+                                    "type".to_string(),
+                                    Value::String("function".to_string()),
+                                );
+                                let mut function_map = serde_json::Map::new();
+                                function_map.insert(
+                                    "name".to_string(),
+                                    Value::String(tc.function.name.clone()),
+                                );
+                                function_map.insert(
+                                    "arguments".to_string(),
+                                    Value::String(tc.function.arguments.clone()),
+                                );
+                                tc_map.insert(
+                                    "function".to_string(),
+                                    Value::Object(function_map),
+                                );
+                                tc_map
+                            })
+                            .collect();
+                        message_map
+                            .insert("tool_calls".to_string(), Either::Right(tool_calls_vec));
+                    }
+                    if let Some(ref tool_call_id) = message.tool_call_id {
+                        message_map.insert(
+                            "tool_call_id".to_string(),
+                            Either::Left(tool_call_id.clone()),
+                        );
+                    }
+                    if let Some(ref name) = message.name {
+                        message_map.insert("name".to_string(), Either::Left(name.clone()));
+                    }
+                    insert_reasoning_content(message_map, &reasoning_content);
                 };
 
                 match &content {
@@ -704,57 +751,7 @@ pub async fn parse_request(
                         > = IndexMap::new();
                         message_map.insert("role".to_string(), Either::Left(message.role.clone()));
                         message_map.insert("content".to_string(), Either::Left(content.clone()));
-
-                        // Add tool_calls for assistant messages that have them
-                        if let Some(ref tool_calls) = message.tool_calls {
-                            // Convert tool_calls to Vec<IndexMap<String, Value>> for Jinja template
-                            let tool_calls_vec: Vec<IndexMap<String, Value>> = tool_calls
-                                .iter()
-                                .map(|tc| {
-                                    let mut tc_map = IndexMap::new();
-                                    // Use provided ID or fallback to function name
-                                    let id =
-                                        tc.id.clone().unwrap_or_else(|| tc.function.name.clone());
-                                    tc_map.insert("id".to_string(), Value::String(id));
-                                    tc_map.insert(
-                                        "type".to_string(),
-                                        Value::String("function".to_string()),
-                                    );
-                                    let mut function_map = serde_json::Map::new();
-                                    function_map.insert(
-                                        "name".to_string(),
-                                        Value::String(tc.function.name.clone()),
-                                    );
-                                    function_map.insert(
-                                        "arguments".to_string(),
-                                        Value::String(tc.function.arguments.clone()),
-                                    );
-                                    tc_map.insert(
-                                        "function".to_string(),
-                                        Value::Object(function_map),
-                                    );
-                                    tc_map
-                                })
-                                .collect();
-                            message_map
-                                .insert("tool_calls".to_string(), Either::Right(tool_calls_vec));
-                        }
-
-                        // Add tool_call_id for tool messages
-                        if let Some(ref tool_call_id) = message.tool_call_id {
-                            message_map.insert(
-                                "tool_call_id".to_string(),
-                                Either::Left(tool_call_id.clone()),
-                            );
-                        }
-
-                        // Add name for tool messages
-                        if let Some(ref name) = message.name {
-                            message_map.insert("name".to_string(), Either::Left(name.clone()));
-                        }
-
-                        insert_reasoning_content(&mut message_map, &reasoning_content);
-
+                        attach_metadata(&mut message_map);
                         messages.push(message_map);
                     }
                     Either::Right(image_messages) => {
@@ -775,13 +772,14 @@ pub async fn parse_request(
                             > = IndexMap::new();
                             message_map.insert("role".to_string(), Either::Left(message.role));
                             message_map.insert("content".to_string(), Either::Left(content));
+                            attach_metadata(&mut message_map);
                             messages.push(message_map);
                             continue;
                         }
-                        // Non-`user` roles (developer/system/assistant) may arrive as an array of
-                        // text parts, e.g. codex Responses `instructions`. Collapse all-text content
-                        // into a single text message; only genuine image/audio/video parts require
-                        // the `user` role.
+                        // Non-`user` roles (developer/system/assistant/tool) may arrive as an array of
+                        // text parts, e.g. codex Responses `instructions` or tool outputs. Collapse
+                        // all-text content into a single text message; only genuine media parts
+                        // require the `user` role.
                         if message.role != "user" {
                             let mut text = String::new();
                             for part in image_messages {
@@ -799,6 +797,7 @@ pub async fn parse_request(
                             > = IndexMap::new();
                             message_map.insert("role".to_string(), Either::Left(message.role));
                             message_map.insert("content".to_string(), Either::Left(text));
+                            attach_metadata(&mut message_map);
                             messages.push(message_map);
                             continue;
                         }

@@ -1753,6 +1753,9 @@ METAL_FUNC void qmv_fast_impl(const device uint32_t *w, const device T *scales,
   const int in_vec_size_g = in_vec_size / group_size;
   const int out_row = tid.x * (num_simdgroups * results_per_simdgroup) +
                       simd_gid * results_per_simdgroup;
+  if (out_row >= out_vec_size) {
+    return;
+  }
 
   ws += out_row * in_vec_size_w + simd_lid * packs_per_thread * bytes_per_pack;
   scales += out_row * in_vec_size_g + simd_lid / scale_step_per_thread;
@@ -1845,6 +1848,9 @@ METAL_FUNC void qmv_impl(const device uint32_t *w, const device T *scales,
   const int in_vec_size_g = in_vec_size / group_size;
   const int out_row = tid.x * (num_simdgroups * results_per_simdgroup) +
                       simd_gid * results_per_simdgroup;
+  if (out_row >= out_vec_size) {
+    return;
+  }
   const int used_out_row = min(out_vec_size - results_per_simdgroup, out_row);
 
   if (out_row >= out_vec_size) {
@@ -3905,14 +3911,297 @@ template <typename T, const int group_size, const int bits>
 
 instantiate_quantized_all()
 
+// ============================================================================
+// Fused MoE Decode Kernels (single-pass QMV fast):
+// 1. moe_qmv_fast_gate_up_silu: y[t, slot, o] = T(silu(gate(x[t], e)) * up(x[t], e))
+//    Reads x ONCE for both gate and up; supports routed (has_ids=1) and shared (has_ids=0).
+// 2. moe_qmv_fast_down_weighted: y[t, o] = T(sum_k w[t,k]*down(act[t,k], e_k)
+//    [+ sigmoid(shared_gate[t])*shared_down(shared_act[t])])
+//    Eliminates [T, topk, H] intermediate buffer, dummy indices, and reduce launch.
+// ============================================================================
+template <typename T, int group_size, int bits>
+[[kernel]] void moe_qmv_fast_gate_up_silu(
+    const device uint32_t *w_gate [[buffer(0)]],
+    const device T *s_gate [[buffer(1)]],
+    const device T *b_gate [[buffer(2)]],
+    const device uint32_t *w_up [[buffer(3)]],
+    const device T *s_up [[buffer(4)]],
+    const device T *b_up [[buffer(5)]],
+    const device T *x [[buffer(6)]],
+    const device uint32_t *expert_ids [[buffer(7)]],
+    device T *y [[buffer(8)]],
+    const constant int &in_vec_size [[buffer(9)]],
+    const constant int &out_vec_size [[buffer(10)]],
+    const constant int &topk [[buffer(11)]],
+    const constant int &has_ids [[buffer(12)]],
+    uint3 tid [[threadgroup_position_in_grid]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint simd_lid [[thread_index_in_simdgroup]]) {
+  constexpr int power_of_2_bits = (bits & (bits - 1)) == 0;
+  constexpr int packs_per_thread = bits == 2 ? 1 : 2;
+  constexpr int num_simdgroups = 2;
+  constexpr int results_per_simdgroup = 2; // 2 gate + 2 up = 4 rows/simdgroup
+  constexpr int pack_factor = bits == 3    ? 8
+                              : bits == 6  ? 4
+                              : bits == 40 ? 2
+                                           : 32 / bits;
+  constexpr int bytes_per_pack = power_of_2_bits ? 4 : 3;
+  constexpr int values_per_thread = pack_factor * packs_per_thread;
+  constexpr int block_size = values_per_thread * SIMD_SIZE;
+  constexpr int scale_step_per_thread = group_size / values_per_thread;
+
+  const int out_row = tid.x * (num_simdgroups * results_per_simdgroup) +
+                      simd_gid * results_per_simdgroup;
+  if (out_row >= out_vec_size) {
+    return;
+  }
+
+  const int t = int(tid.y);
+  const int slot = int(tid.z);
+  const size_t exp_id =
+      (has_ids != 0) ? size_t(expert_ids[size_t(t) * size_t(topk) + size_t(slot)]) : 0;
+
+  const size_t in_vec_size_w = size_t(in_vec_size) * size_t(bytes_per_pack) / size_t(pack_factor);
+  const size_t in_vec_size_g = size_t(in_vec_size) / size_t(group_size);
+  const size_t w_exp_off = exp_id * size_t(out_vec_size) * in_vec_size_w;
+  const size_t s_exp_off = exp_id * size_t(out_vec_size) * in_vec_size_g;
+
+  const device uint8_t *wg = (const device uint8_t *)w_gate + w_exp_off +
+                             size_t(out_row) * in_vec_size_w +
+                             size_t(simd_lid) * size_t(packs_per_thread * bytes_per_pack);
+  const device T *sg = s_gate + s_exp_off + size_t(out_row) * in_vec_size_g +
+                       size_t(simd_lid / scale_step_per_thread);
+  const device T *bg = b_gate + s_exp_off + size_t(out_row) * in_vec_size_g +
+                       size_t(simd_lid / scale_step_per_thread);
+
+  const device uint8_t *wu = (const device uint8_t *)w_up + w_exp_off +
+                             size_t(out_row) * in_vec_size_w +
+                             size_t(simd_lid) * size_t(packs_per_thread * bytes_per_pack);
+  const device T *su = s_up + s_exp_off + size_t(out_row) * in_vec_size_g +
+                       size_t(simd_lid / scale_step_per_thread);
+  const device T *bu = b_up + s_exp_off + size_t(out_row) * in_vec_size_g +
+                       size_t(simd_lid / scale_step_per_thread);
+
+  const device T *xp = x + size_t(t) * size_t(in_vec_size) +
+                       size_t(simd_lid) * size_t(values_per_thread);
+
+  typedef float U;
+  thread U x_thread[values_per_thread];
+  thread U gate_acc[results_per_simdgroup] = {0};
+  thread U up_acc[results_per_simdgroup] = {0};
+
+  const size_t ws_block_step = size_t(block_size) * size_t(bytes_per_pack) / size_t(pack_factor);
+  const size_t sb_block_step = size_t(block_size) / size_t(group_size);
+
+  thread const device uint8_t *wg_p[results_per_simdgroup];
+  thread const device T *sg_p[results_per_simdgroup];
+  thread const device T *bg_p[results_per_simdgroup];
+  thread const device uint8_t *wu_p[results_per_simdgroup];
+  thread const device T *su_p[results_per_simdgroup];
+  thread const device T *bu_p[results_per_simdgroup];
+
+#pragma clang loop unroll(full)
+  for (int row = 0; row < results_per_simdgroup; ++row) {
+    wg_p[row] = wg + size_t(row) * in_vec_size_w;
+    sg_p[row] = sg + size_t(row) * in_vec_size_g;
+    bg_p[row] = bg + size_t(row) * in_vec_size_g;
+    wu_p[row] = wu + size_t(row) * in_vec_size_w;
+    su_p[row] = su + size_t(row) * in_vec_size_g;
+    bu_p[row] = bu + size_t(row) * in_vec_size_g;
+  }
+
+#pragma clang loop unroll(enable)
+  for (int k = 0; k < in_vec_size; k += block_size) {
+    U sum = load_vector<T, U, values_per_thread, bits>(xp, x_thread);
+#pragma clang loop unroll(full)
+    for (int row = 0; row < results_per_simdgroup; ++row) {
+      gate_acc[row] += qdot<U, values_per_thread, bits>(
+          wg_p[row], x_thread, U(sg_p[row][0]), U(bg_p[row][0]), sum);
+      up_acc[row] += qdot<U, values_per_thread, bits>(
+          wu_p[row], x_thread, U(su_p[row][0]), U(bu_p[row][0]), sum);
+      wg_p[row] += ws_block_step;
+      sg_p[row] += sb_block_step;
+      bg_p[row] += sb_block_step;
+      wu_p[row] += ws_block_step;
+      su_p[row] += sb_block_step;
+      bu_p[row] += sb_block_step;
+    }
+    xp += block_size;
+  }
+
+  device T *yp = y + (size_t(t) * size_t(topk) + size_t(slot)) * size_t(out_vec_size) +
+                 size_t(out_row);
+#pragma clang loop unroll(full)
+  for (int row = 0; row < results_per_simdgroup; ++row) {
+    float g = simd_sum(gate_acc[row]);
+    float u = simd_sum(up_acc[row]);
+    if (simd_lid == 0) {
+      float silu_g = g / (1.0f + metal::exp(-g));
+      yp[row] = static_cast<T>(silu_g * u);
+    }
+  }
+}
+
+template <typename T, int group_size, int bits>
+[[kernel]] void moe_qmv_fast_down_weighted(
+    const device uint32_t *w_down [[buffer(0)]],
+    const device T *s_down [[buffer(1)]],
+    const device T *b_down [[buffer(2)]],
+    const device T *act [[buffer(3)]],
+    const device uint32_t *expert_ids [[buffer(4)]],
+    const device float *topk_weights [[buffer(5)]],
+    const device uint32_t *sw_down [[buffer(6)]],
+    const device T *ss_down [[buffer(7)]],
+    const device T *sb_down [[buffer(8)]],
+    const device T *shared_act [[buffer(9)]],
+    const device T *shared_gate [[buffer(10)]],
+    device T *y [[buffer(11)]],
+    const constant int &in_vec_size [[buffer(12)]],
+    const constant int &out_vec_size [[buffer(13)]],
+    const constant int &topk [[buffer(14)]],
+    const constant int &has_shared [[buffer(15)]],
+    uint3 tid [[threadgroup_position_in_grid]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint simd_lid [[thread_index_in_simdgroup]]) {
+  constexpr int power_of_2_bits = (bits & (bits - 1)) == 0;
+  constexpr int packs_per_thread = bits == 2 ? 1 : 2;
+  constexpr int num_simdgroups = 2;
+  constexpr int results_per_simdgroup = 4;
+  constexpr int pack_factor = bits == 3    ? 8
+                              : bits == 6  ? 4
+                              : bits == 40 ? 2
+                                           : 32 / bits;
+  constexpr int bytes_per_pack = power_of_2_bits ? 4 : 3;
+  constexpr int values_per_thread = pack_factor * packs_per_thread;
+  constexpr int block_size = values_per_thread * SIMD_SIZE;
+  constexpr int scale_step_per_thread = group_size / values_per_thread;
+
+  const int out_row = tid.x * (num_simdgroups * results_per_simdgroup) +
+                      simd_gid * results_per_simdgroup;
+  if (out_row >= out_vec_size) {
+    return;
+  }
+
+  const int t = int(tid.y);
+  const size_t in_vec_size_w = size_t(in_vec_size) * size_t(bytes_per_pack) / size_t(pack_factor);
+  const size_t in_vec_size_g = size_t(in_vec_size) / size_t(group_size);
+  const size_t ws_block_step = size_t(block_size) * size_t(bytes_per_pack) / size_t(pack_factor);
+  const size_t sb_block_step = size_t(block_size) / size_t(group_size);
+  const size_t lane_w_off = size_t(simd_lid) * size_t(packs_per_thread * bytes_per_pack);
+  const size_t lane_s_off = size_t(simd_lid / scale_step_per_thread);
+  const size_t lane_x_off = size_t(simd_lid) * size_t(values_per_thread);
+
+  typedef float U;
+  thread U x_thread[values_per_thread];
+  thread U total[results_per_simdgroup] = {0};
+
+  for (int slot = 0; slot < topk; ++slot) {
+    const size_t assign = size_t(t) * size_t(topk) + size_t(slot);
+    const size_t exp_id = size_t(expert_ids[assign]);
+    const float w_slot = topk_weights[assign];
+
+    const device uint8_t *ws = (const device uint8_t *)w_down +
+                               (exp_id * size_t(out_vec_size) + size_t(out_row)) * in_vec_size_w +
+                               lane_w_off;
+    const device T *sc = s_down +
+                         (exp_id * size_t(out_vec_size) + size_t(out_row)) * in_vec_size_g +
+                         lane_s_off;
+    const device T *bi = b_down +
+                         (exp_id * size_t(out_vec_size) + size_t(out_row)) * in_vec_size_g +
+                         lane_s_off;
+    const device T *xp = act + assign * size_t(in_vec_size) + lane_x_off;
+
+    thread U acc[results_per_simdgroup] = {0};
+    for (int k = 0; k < in_vec_size; k += block_size) {
+      U sum = load_vector<T, U, values_per_thread, bits>(xp, x_thread);
+#pragma clang loop unroll(full)
+      for (int row = 0; row < results_per_simdgroup; ++row) {
+        acc[row] += qdot<U, values_per_thread, bits>(
+            ws + size_t(row) * in_vec_size_w, x_thread,
+            U(sc[size_t(row) * in_vec_size_g]),
+            U(bi[size_t(row) * in_vec_size_g]), sum);
+      }
+      ws += ws_block_step;
+      sc += sb_block_step;
+      bi += sb_block_step;
+      xp += block_size;
+    }
+#pragma clang loop unroll(full)
+    for (int row = 0; row < results_per_simdgroup; ++row) {
+      total[row] += w_slot * simd_sum(acc[row]);
+    }
+  }
+
+  if (has_shared != 0) {
+    const float sg_val = 1.0f / (1.0f + metal::exp(-float(shared_gate[t])));
+    const device uint8_t *ws = (const device uint8_t *)sw_down +
+                               size_t(out_row) * in_vec_size_w + lane_w_off;
+    const device T *sc = ss_down + size_t(out_row) * in_vec_size_g + lane_s_off;
+    const device T *bi = sb_down + size_t(out_row) * in_vec_size_g + lane_s_off;
+    const device T *xp = shared_act + size_t(t) * size_t(in_vec_size) + lane_x_off;
+
+    thread U acc[results_per_simdgroup] = {0};
+    for (int k = 0; k < in_vec_size; k += block_size) {
+      U sum = load_vector<T, U, values_per_thread, bits>(xp, x_thread);
+#pragma clang loop unroll(full)
+      for (int row = 0; row < results_per_simdgroup; ++row) {
+        acc[row] += qdot<U, values_per_thread, bits>(
+            ws + size_t(row) * in_vec_size_w, x_thread,
+            U(sc[size_t(row) * in_vec_size_g]),
+            U(bi[size_t(row) * in_vec_size_g]), sum);
+      }
+      ws += ws_block_step;
+      sc += sb_block_step;
+      bi += sb_block_step;
+      xp += block_size;
+    }
+#pragma clang loop unroll(full)
+    for (int row = 0; row < results_per_simdgroup; ++row) {
+      total[row] += sg_val * simd_sum(acc[row]);
+    }
+  }
+
+  if (simd_lid == 0) {
+    device T *yp = y + size_t(t) * size_t(out_vec_size) + size_t(out_row);
+#pragma clang loop unroll(full)
+    for (int row = 0; row < results_per_simdgroup; ++row) {
+      yp[row] = static_cast<T>(total[row]);
+    }
+  }
+}
+
+#define instantiate_moe_decode_kernels(type, group_size, bits)                 \
+  instantiate_kernel("moe_qmv_fast_gate_up_silu_" #type "_gs_" #group_size     \
+                     "_b_" #bits,                                              \
+                     moe_qmv_fast_gate_up_silu, type, group_size, bits)        \
+      instantiate_kernel("moe_qmv_fast_down_weighted_" #type "_gs_" #group_size\
+                         "_b_" #bits,                                          \
+                         moe_qmv_fast_down_weighted, type, group_size, bits)
+
+#define instantiate_moe_decode_for_type(type)                                  \
+  instantiate_moe_decode_kernels(type, 64, 3)                                  \
+      instantiate_moe_decode_kernels(type, 64, 4)                              \
+          instantiate_moe_decode_kernels(type, 64, 6)                          \
+              instantiate_moe_decode_kernels(type, 64, 8)                      \
+                  instantiate_moe_decode_kernels(type, 32, 3)                  \
+                      instantiate_moe_decode_kernels(type, 32, 4)              \
+                          instantiate_moe_decode_kernels(type, 32, 6)          \
+                              instantiate_moe_decode_kernels(type, 32, 8)
+
+instantiate_moe_decode_for_type(bfloat16_t)
+instantiate_moe_decode_for_type(float16_t)
+instantiate_moe_decode_for_type(float)
+
 // Targeted instantiations for affine_gather_qmm_rhs.
 // Keeps kernel count small: only the (dtype, bits, group_size) tuples used by
 // real MoE models. Add more as new MoE quants come online.
 #define instantiate_affine_gather_qmm_rhs_for_type(type)                       \
   instantiate_affine_gather_qmm_rhs(type, 64, 8)                               \
       instantiate_affine_gather_qmm_rhs(type, 64, 4)                           \
-          instantiate_gather_gate_up(type, 64, 8)                              \
-              instantiate_gather_gate_up(type, 64, 4)
+          instantiate_affine_gather_qmm_rhs(type, 64, 3)                       \
+              instantiate_gather_gate_up(type, 64, 8)                          \
+                  instantiate_gather_gate_up(type, 64, 4)                      \
+                      instantiate_gather_gate_up(type, 64, 3)
 
 instantiate_affine_gather_qmm_rhs_for_type(bfloat16_t)
 instantiate_affine_gather_qmm_rhs_for_type(float16_t)

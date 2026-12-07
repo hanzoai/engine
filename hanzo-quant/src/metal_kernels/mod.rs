@@ -55,11 +55,10 @@ impl<T> From<std::sync::PoisonError<T>> for MetalKernelError {
 type Pipelines = HashMap<(String, Option<ConstantValues>), ComputePipeline>;
 
 static LIBRARY: OnceLock<Library> = OnceLock::new();
+static PIPELINES: OnceLock<RwLock<Pipelines>> = OnceLock::new();
 
 #[derive(Debug)]
-pub struct Kernels {
-    pipelines: RwLock<Pipelines>,
-}
+pub struct Kernels;
 
 impl Default for Kernels {
     fn default() -> Self {
@@ -69,8 +68,11 @@ impl Default for Kernels {
 
 impl Kernels {
     pub fn new() -> Self {
-        let pipelines = RwLock::new(Pipelines::new());
-        Self { pipelines }
+        Self
+    }
+
+    fn pipelines(&self) -> &'static RwLock<Pipelines> {
+        PIPELINES.get_or_init(|| RwLock::new(Pipelines::new()))
     }
 
     /// Load the library from precompiled metallib, falling back to runtime compilation if needed.
@@ -347,13 +349,14 @@ impl Kernels {
         constants: Option<ConstantValues>,
     ) -> Result<ComputePipelineState, MetalKernelError> {
         let name_str = name.to_string();
+        let pipelines_lock = self.pipelines();
         if constants.is_none() {
-            let pipelines = self.pipelines.read()?;
+            let pipelines = pipelines_lock.read()?;
             if let Some(pipeline) = pipelines.get(&(name_str.clone(), None)) {
                 return Ok(pipeline.clone());
             }
         }
-        let mut pipelines = self.pipelines.write()?;
+        let mut pipelines = pipelines_lock.write()?;
         let key = (name_str, constants);
         if let Some(pipeline) = pipelines.get(&key) {
             return Ok(pipeline.clone());
@@ -1096,7 +1099,7 @@ pub fn call_afq_qmm(
                 depth: n,
             };
             (group_dims, grid_dims)
-        } else if b < qmv_limit && o.is_multiple_of(8) && d.is_multiple_of(512) && d >= 512 {
+        } else if b < qmv_limit && o.is_multiple_of(4) && d.is_multiple_of(512) && d >= 512 {
             name.push_str("qmv_fast");
             let bo = 8;
             let bd = 32;
@@ -1106,7 +1109,7 @@ pub fn call_afq_qmm(
                 depth: 1,
             };
             let grid_dims = MTLSize {
-                width: (o / bo),
+                width: o.div_ceil(bo),
                 height: b,
                 depth: n,
             };
@@ -1645,6 +1648,489 @@ pub fn call_moe_weighted_reduce_flat(
             depth: 1,
         },
         group_dims,
+    );
+    Ok(())
+}
+
+fn moe_type_str(ty: DType) -> Result<&'static str, MetalKernelError> {
+    match ty {
+        DType::F32 => Ok("float"),
+        DType::BF16 => Ok("bfloat"),
+        DType::F16 => Ok("half"),
+        other => Err(MetalKernelError::DTypeMismatch {
+            expected: vec![DType::F32, DType::F16, DType::BF16],
+            got: other,
+        }),
+    }
+}
+
+fn afq_type_str(ty: DType) -> Result<&'static str, MetalKernelError> {
+    match ty {
+        DType::F32 => Ok("float"),
+        DType::BF16 => Ok("bfloat16_t"),
+        DType::F16 => Ok("float16_t"),
+        other => Err(MetalKernelError::DTypeMismatch {
+            expected: vec![DType::F32, DType::F16, DType::BF16],
+            got: other,
+        }),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn call_moe_softmax_topk_renorm(
+    device: &Device,
+    ep: impl EncoderProvider,
+    kernels: &Kernels,
+    ty: DType,
+    logits: &Buffer,
+    logits_offset: usize,
+    out_indices: &Buffer,
+    out_weights: &Buffer,
+    num_tokens: usize,
+    num_experts: usize,
+    topk: usize,
+    renorm: bool,
+) -> Result<(), MetalKernelError> {
+    let type_string = moe_type_str(ty)?;
+    let name = format!("moe_softmax_topk_renorm_{type_string}");
+    let pipeline = kernels.load_pipeline(device, &name)?;
+
+    let encoder = ep.encoder();
+    let encoder: &ComputeCommandEncoderRef = encoder.as_ref();
+    encoder.set_compute_pipeline_state(&pipeline);
+    encoder.set_input_buffer(0, Some(logits), logits_offset);
+    encoder.set_output_buffer(1, Some(out_indices), 0);
+    encoder.set_output_buffer(2, Some(out_weights), 0);
+    <i32 as EncoderParam>::set_param(encoder, 3, num_tokens as i32);
+    <i32 as EncoderParam>::set_param(encoder, 4, num_experts as i32);
+    <i32 as EncoderParam>::set_param(encoder, 5, topk as i32);
+    <i32 as EncoderParam>::set_param(encoder, 6, i32::from(renorm));
+
+    encoder.dispatch_thread_groups(
+        MTLSize {
+            width: num_tokens,
+            height: 1,
+            depth: 1,
+        },
+        MTLSize {
+            width: 256,
+            height: 1,
+            depth: 1,
+        },
+    );
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn call_moe_weighted_reduce_add_shared(
+    device: &Device,
+    ep: impl EncoderProvider,
+    kernels: &Kernels,
+    ty: DType,
+    routed: &Buffer,
+    routed_offset: usize,
+    topk_weights: &Buffer,
+    topk_weights_offset: usize,
+    shared: &Buffer,
+    shared_offset: usize,
+    shared_gate: &Buffer,
+    shared_gate_offset: usize,
+    out: &Buffer,
+    num_tokens: usize,
+    hidden: usize,
+    topk: usize,
+) -> Result<(), MetalKernelError> {
+    let type_string = moe_type_str(ty)?;
+    let name = format!("moe_weighted_reduce_add_shared_{type_string}");
+    let pipeline = kernels.load_pipeline(device, &name)?;
+
+    let encoder = ep.encoder();
+    let encoder: &ComputeCommandEncoderRef = encoder.as_ref();
+    encoder.set_compute_pipeline_state(&pipeline);
+    encoder.set_input_buffer(0, Some(routed), routed_offset);
+    encoder.set_input_buffer(1, Some(topk_weights), topk_weights_offset);
+    encoder.set_input_buffer(2, Some(shared), shared_offset);
+    encoder.set_input_buffer(3, Some(shared_gate), shared_gate_offset);
+    encoder.set_output_buffer(4, Some(out), 0);
+    <i32 as EncoderParam>::set_param(encoder, 5, num_tokens as i32);
+    <i32 as EncoderParam>::set_param(encoder, 6, hidden as i32);
+    <i32 as EncoderParam>::set_param(encoder, 7, topk as i32);
+
+    let tg_x = 64usize;
+    let tg_y = 4usize;
+    encoder.dispatch_thread_groups(
+        MTLSize {
+            width: hidden.div_ceil(tg_x),
+            height: num_tokens.div_ceil(tg_y),
+            depth: 1,
+        },
+        MTLSize {
+            width: tg_x,
+            height: tg_y,
+            depth: 1,
+        },
+    );
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn call_hc_stream_norm(
+    device: &Device,
+    ep: impl EncoderProvider,
+    kernels: &Kernels,
+    ty: DType,
+    x: &Buffer,
+    x_offset: usize,
+    weight: &Buffer,
+    weight_offset: usize,
+    out: &Buffer,
+    num_tokens: usize,
+    n_streams: usize,
+    hidden: usize,
+    eps: f32,
+) -> Result<(), MetalKernelError> {
+    let type_string = moe_type_str(ty)?;
+    let name = format!("hc_stream_norm_{type_string}");
+    let pipeline = kernels.load_pipeline(device, &name)?;
+
+    let encoder = ep.encoder();
+    let encoder: &ComputeCommandEncoderRef = encoder.as_ref();
+    encoder.set_compute_pipeline_state(&pipeline);
+    encoder.set_input_buffer(0, Some(x), x_offset);
+    encoder.set_input_buffer(1, Some(weight), weight_offset);
+    encoder.set_output_buffer(2, Some(out), 0);
+    <i32 as EncoderParam>::set_param(encoder, 3, n_streams as i32);
+    <i32 as EncoderParam>::set_param(encoder, 4, hidden as i32);
+    <f32 as EncoderParam>::set_param(encoder, 5, eps);
+
+    encoder.dispatch_thread_groups(
+        MTLSize {
+            width: n_streams,
+            height: num_tokens,
+            depth: 1,
+        },
+        MTLSize {
+            width: 256,
+            height: 1,
+            depth: 1,
+        },
+    );
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn call_hc_split_silu_div(
+    device: &Device,
+    ep: impl EncoderProvider,
+    kernels: &Kernels,
+    ty: DType,
+    di: &Buffer,
+    di_offset: usize,
+    r_act: &Buffer,
+    inj_gate: &Buffer,
+    num_tokens: usize,
+    rank: usize,
+    n_streams: usize,
+) -> Result<(), MetalKernelError> {
+    let type_string = moe_type_str(ty)?;
+    let name = format!("hc_split_silu_div_{type_string}");
+    let pipeline = kernels.load_pipeline(device, &name)?;
+
+    let encoder = ep.encoder();
+    let encoder: &ComputeCommandEncoderRef = encoder.as_ref();
+    encoder.set_compute_pipeline_state(&pipeline);
+    encoder.set_input_buffer(0, Some(di), di_offset);
+    encoder.set_output_buffer(1, Some(r_act), 0);
+    encoder.set_output_buffer(2, Some(inj_gate), 0);
+    <i32 as EncoderParam>::set_param(encoder, 3, num_tokens as i32);
+    <i32 as EncoderParam>::set_param(encoder, 4, rank as i32);
+    <i32 as EncoderParam>::set_param(encoder, 5, n_streams as i32);
+
+    let total = rank + n_streams;
+    let tg_x = 64usize;
+    let tg_y = 4usize;
+    encoder.dispatch_thread_groups(
+        MTLSize {
+            width: total.div_ceil(tg_x),
+            height: num_tokens.div_ceil(tg_y),
+            depth: 1,
+        },
+        MTLSize {
+            width: tg_x,
+            height: tg_y,
+            depth: 1,
+        },
+    );
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn call_hc_silu_div(
+    device: &Device,
+    ep: impl EncoderProvider,
+    kernels: &Kernels,
+    ty: DType,
+    r: &Buffer,
+    r_offset: usize,
+    r_act: &Buffer,
+    n_elems: usize,
+    inv_n: f32,
+) -> Result<(), MetalKernelError> {
+    let type_string = moe_type_str(ty)?;
+    let name = format!("hc_silu_div_{type_string}");
+    let pipeline = kernels.load_pipeline(device, &name)?;
+
+    let encoder = ep.encoder();
+    let encoder: &ComputeCommandEncoderRef = encoder.as_ref();
+    encoder.set_compute_pipeline_state(&pipeline);
+    encoder.set_input_buffer(0, Some(r), r_offset);
+    encoder.set_output_buffer(1, Some(r_act), 0);
+    <i32 as EncoderParam>::set_param(encoder, 2, n_elems as i32);
+    <f32 as EncoderParam>::set_param(encoder, 3, inv_n);
+
+    let tg = 256usize;
+    encoder.dispatch_thread_groups(
+        MTLSize {
+            width: n_elems.div_ceil(tg),
+            height: 1,
+            depth: 1,
+        },
+        MTLSize {
+            width: tg,
+            height: 1,
+            depth: 1,
+        },
+    );
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn call_hc_gated_mean(
+    device: &Device,
+    ep: impl EncoderProvider,
+    kernels: &Kernels,
+    ty: DType,
+    xn: &Buffer,
+    xn_offset: usize,
+    g: &Buffer,
+    g_offset: usize,
+    out: &Buffer,
+    num_tokens: usize,
+    n_streams: usize,
+    hidden: usize,
+) -> Result<(), MetalKernelError> {
+    let type_string = moe_type_str(ty)?;
+    let name = format!("hc_gated_mean_{type_string}");
+    let pipeline = kernels.load_pipeline(device, &name)?;
+
+    let encoder = ep.encoder();
+    let encoder: &ComputeCommandEncoderRef = encoder.as_ref();
+    encoder.set_compute_pipeline_state(&pipeline);
+    encoder.set_input_buffer(0, Some(xn), xn_offset);
+    encoder.set_input_buffer(1, Some(g), g_offset);
+    encoder.set_output_buffer(2, Some(out), 0);
+    <i32 as EncoderParam>::set_param(encoder, 3, num_tokens as i32);
+    <i32 as EncoderParam>::set_param(encoder, 4, n_streams as i32);
+    <i32 as EncoderParam>::set_param(encoder, 5, hidden as i32);
+
+    let tg_x = 64usize;
+    let tg_y = 4usize;
+    encoder.dispatch_thread_groups(
+        MTLSize {
+            width: hidden.div_ceil(tg_x),
+            height: num_tokens.div_ceil(tg_y),
+            depth: 1,
+        },
+        MTLSize {
+            width: tg_x,
+            height: tg_y,
+            depth: 1,
+        },
+    );
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn call_hc_combine(
+    device: &Device,
+    ep: impl EncoderProvider,
+    kernels: &Kernels,
+    ty: DType,
+    x: &Buffer,
+    x_offset: usize,
+    y: &Buffer,
+    y_offset: usize,
+    gate_or_inj: &Buffer,
+    gate_offset: usize,
+    out: &Buffer,
+    num_tokens: usize,
+    n_streams: usize,
+    hidden: usize,
+    precomputed: bool,
+) -> Result<(), MetalKernelError> {
+    let type_string = moe_type_str(ty)?;
+    let name = format!("hc_combine_{type_string}");
+    let pipeline = kernels.load_pipeline(device, &name)?;
+
+    let encoder = ep.encoder();
+    let encoder: &ComputeCommandEncoderRef = encoder.as_ref();
+    encoder.set_compute_pipeline_state(&pipeline);
+    encoder.set_input_buffer(0, Some(x), x_offset);
+    encoder.set_input_buffer(1, Some(y), y_offset);
+    encoder.set_input_buffer(2, Some(gate_or_inj), gate_offset);
+    encoder.set_output_buffer(3, Some(out), 0);
+    <i32 as EncoderParam>::set_param(encoder, 4, num_tokens as i32);
+    <i32 as EncoderParam>::set_param(encoder, 5, n_streams as i32);
+    <i32 as EncoderParam>::set_param(encoder, 6, hidden as i32);
+    <i32 as EncoderParam>::set_param(encoder, 7, i32::from(precomputed));
+
+    let tg_x = 64usize;
+    encoder.dispatch_thread_groups(
+        MTLSize {
+            width: hidden.div_ceil(tg_x),
+            height: n_streams,
+            depth: num_tokens,
+        },
+        MTLSize {
+            width: tg_x,
+            height: 1,
+            depth: 1,
+        },
+    );
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn call_moe_qmv_fast_gate_up_silu(
+    device: &Device,
+    ep: impl EncoderProvider,
+    kernels: &Kernels,
+    ty: DType,
+    group_size: usize,
+    bits: usize,
+    w_gate: &Buffer,
+    s_gate: &Buffer,
+    b_gate: &Buffer,
+    w_up: &Buffer,
+    s_up: &Buffer,
+    b_up: &Buffer,
+    x: &Buffer,
+    x_offset: usize,
+    expert_ids: Option<(&Buffer, usize)>,
+    out: &Buffer,
+    num_tokens: usize,
+    in_vec_size: usize,
+    out_vec_size: usize,
+    topk: usize,
+) -> Result<(), MetalKernelError> {
+    let type_string = afq_type_str(ty)?;
+    let name = format!("moe_qmv_fast_gate_up_silu_{type_string}_gs_{group_size}_b_{bits}");
+    let pipeline = kernels.load_pipeline(device, &name)?;
+
+    let encoder = ep.encoder();
+    let encoder: &ComputeCommandEncoderRef = encoder.as_ref();
+    encoder.set_compute_pipeline_state(&pipeline);
+    encoder.set_input_buffer(0, Some(w_gate), 0);
+    encoder.set_input_buffer(1, Some(s_gate), 0);
+    encoder.set_input_buffer(2, Some(b_gate), 0);
+    encoder.set_input_buffer(3, Some(w_up), 0);
+    encoder.set_input_buffer(4, Some(s_up), 0);
+    encoder.set_input_buffer(5, Some(b_up), 0);
+    encoder.set_input_buffer(6, Some(x), x_offset);
+    if let Some((ids, ids_off)) = expert_ids {
+        encoder.set_input_buffer(7, Some(ids), ids_off);
+    } else {
+        // Bind a valid buffer (unused when has_ids == 0)
+        encoder.set_input_buffer(7, Some(w_gate), 0);
+    }
+    encoder.set_output_buffer(8, Some(out), 0);
+    <i32 as EncoderParam>::set_param(encoder, 9, in_vec_size as i32);
+    <i32 as EncoderParam>::set_param(encoder, 10, out_vec_size as i32);
+    <i32 as EncoderParam>::set_param(encoder, 11, topk as i32);
+    <i32 as EncoderParam>::set_param(encoder, 12, i32::from(expert_ids.is_some()));
+
+    encoder.dispatch_thread_groups(
+        MTLSize {
+            width: out_vec_size.div_ceil(4),
+            height: num_tokens,
+            depth: topk,
+        },
+        MTLSize {
+            width: 32,
+            height: 2,
+            depth: 1,
+        },
+    );
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn call_moe_qmv_fast_down_weighted(
+    device: &Device,
+    ep: impl EncoderProvider,
+    kernels: &Kernels,
+    ty: DType,
+    group_size: usize,
+    bits: usize,
+    w_down: &Buffer,
+    s_down: &Buffer,
+    b_down: &Buffer,
+    act: &Buffer,
+    act_offset: usize,
+    expert_ids: &Buffer,
+    expert_ids_offset: usize,
+    topk_weights: &Buffer,
+    topk_weights_offset: usize,
+    shared: Option<(&Buffer, &Buffer, &Buffer, &Buffer, usize, &Buffer, usize)>,
+    out: &Buffer,
+    num_tokens: usize,
+    in_vec_size: usize,
+    out_vec_size: usize,
+    topk: usize,
+) -> Result<(), MetalKernelError> {
+    let type_string = afq_type_str(ty)?;
+    let name = format!("moe_qmv_fast_down_weighted_{type_string}_gs_{group_size}_b_{bits}");
+    let pipeline = kernels.load_pipeline(device, &name)?;
+
+    let encoder = ep.encoder();
+    let encoder: &ComputeCommandEncoderRef = encoder.as_ref();
+    encoder.set_compute_pipeline_state(&pipeline);
+    encoder.set_input_buffer(0, Some(w_down), 0);
+    encoder.set_input_buffer(1, Some(s_down), 0);
+    encoder.set_input_buffer(2, Some(b_down), 0);
+    encoder.set_input_buffer(3, Some(act), act_offset);
+    encoder.set_input_buffer(4, Some(expert_ids), expert_ids_offset);
+    encoder.set_input_buffer(5, Some(topk_weights), topk_weights_offset);
+    if let Some((sw, ss, sb, sact, sact_off, sgate, sgate_off)) = shared {
+        encoder.set_input_buffer(6, Some(sw), 0);
+        encoder.set_input_buffer(7, Some(ss), 0);
+        encoder.set_input_buffer(8, Some(sb), 0);
+        encoder.set_input_buffer(9, Some(sact), sact_off);
+        encoder.set_input_buffer(10, Some(sgate), sgate_off);
+    } else {
+        encoder.set_input_buffer(6, Some(w_down), 0);
+        encoder.set_input_buffer(7, Some(s_down), 0);
+        encoder.set_input_buffer(8, Some(b_down), 0);
+        encoder.set_input_buffer(9, Some(act), 0);
+        encoder.set_input_buffer(10, Some(act), 0);
+    }
+    encoder.set_output_buffer(11, Some(out), 0);
+    <i32 as EncoderParam>::set_param(encoder, 12, in_vec_size as i32);
+    <i32 as EncoderParam>::set_param(encoder, 13, out_vec_size as i32);
+    <i32 as EncoderParam>::set_param(encoder, 14, topk as i32);
+    <i32 as EncoderParam>::set_param(encoder, 15, i32::from(shared.is_some()));
+
+    encoder.dispatch_thread_groups(
+        MTLSize {
+            width: out_vec_size.div_ceil(8),
+            height: num_tokens,
+            depth: 1,
+        },
+        MTLSize {
+            width: 32,
+            height: 2,
+            depth: 1,
+        },
     );
     Ok(())
 }

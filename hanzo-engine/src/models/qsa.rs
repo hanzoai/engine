@@ -228,13 +228,18 @@ impl Indexer {
         hidden: usize,
         eps: f64,
     ) -> Result<Self> {
+        Self::new_with_quant(vb, cfg, hidden, eps, &None, false)
+    }
+
+    pub(crate) fn new_with_quant(
+        vb: &ShardedVarBuilder,
+        cfg: Config,
+        hidden: usize,
+        eps: f64,
+        quant: &Option<hanzo_quant::QuantizedConfig>,
+        folded: bool,
+    ) -> Result<Self> {
         let rows = cfg.heads * cfg.dim;
-        let qk = vb.get((rows + cfg.dim, hidden), "index_qk_proj.weight")?;
-        let linear = |w: Tensor| -> Result<Arc<dyn QuantMethod>> {
-            Ok(Arc::new(UnquantLinear::new(
-                QuantMethodConfig::Unquantized(Linear::new(w, None)),
-            )?))
-        };
         let norm = |name: &str| -> Result<QRmsNorm> {
             let w = vb.get_with_hints_dtype(
                 (cfg.dim,),
@@ -242,11 +247,66 @@ impl Indexer {
                 Default::default(),
                 DType::F32,
             )?;
-            Ok(QRmsNorm::from_weight((w + 1.0)?, eps))
+            let w = if folded { w } else { (w + 1.0)? };
+            Ok(QRmsNorm::from_weight(w, eps))
+        };
+        let p = vb.pp("index_qk_proj");
+        let (q, k): (Arc<dyn QuantMethod>, Arc<dyn QuantMethod>) = match quant {
+            Some(qcfg) if p.contains_tensor("scales") => {
+                let Some((bits, group_size)) = qcfg.afq_at(&p.prefix()) else {
+                    hanzo_ml::bail!("{} is missing AFQ config", p.prefix());
+                };
+                let total = rows + cfg.dim;
+                let w_q = p.get_with_hints_dtype(
+                    (total, hidden * bits / 32),
+                    "weight",
+                    Default::default(),
+                    DType::U32,
+                )?;
+                let scales = p.get_with_hints(
+                    (total, hidden / group_size),
+                    "scales",
+                    Default::default(),
+                )?;
+                let biases = p.get_with_hints(
+                    (total, hidden / group_size),
+                    "biases",
+                    Default::default(),
+                )?;
+                let q_lin: Arc<dyn QuantMethod> = hanzo_quant::AfqLayer::from_parts(
+                    w_q.narrow(0, 0, rows)?.contiguous()?,
+                    scales.narrow(0, 0, rows)?.contiguous()?,
+                    biases.narrow(0, 0, rows)?.contiguous()?,
+                    None,
+                    bits,
+                    group_size,
+                )?;
+                let k_lin: Arc<dyn QuantMethod> = hanzo_quant::AfqLayer::from_parts(
+                    w_q.narrow(0, rows, cfg.dim)?.contiguous()?,
+                    scales.narrow(0, rows, cfg.dim)?.contiguous()?,
+                    biases.narrow(0, rows, cfg.dim)?.contiguous()?,
+                    None,
+                    bits,
+                    group_size,
+                )?;
+                (q_lin, k_lin)
+            }
+            _ => {
+                let qk = vb.get((rows + cfg.dim, hidden), "index_qk_proj.weight")?;
+                let linear = |w: Tensor| -> Result<Arc<dyn QuantMethod>> {
+                    Ok(Arc::new(UnquantLinear::new(
+                        QuantMethodConfig::Unquantized(Linear::new(w, None)),
+                    )?))
+                };
+                (
+                    linear(qk.narrow(0, 0, rows)?)?,
+                    linear(qk.narrow(0, rows, cfg.dim)?)?,
+                )
+            }
         };
         Ok(Self {
-            q: linear(qk.narrow(0, 0, rows)?)?,
-            k: linear(qk.narrow(0, rows, cfg.dim)?)?,
+            q,
+            k,
             q_norm: norm("q_layernorm")?,
             k_norm: norm("k_layernorm")?,
             cfg,
@@ -716,6 +776,20 @@ fn sparse(q: &Tensor, sel: &[Vec<u32>], main: &Pair, kv_heads: usize) -> Result<
             .reshape((fold * rows, width))?;
         let at = main.at(&tokens)?;
         let (k, v) = (main.keys(&at)?, main.values(&at)?);
+        // Single-query decode on Metal: every gathered token in `tokens` is selected (all-1s
+        // mask), so dispatch directly to native Metal GQA `sdpa_vector` without F32 cast,
+        // 8x KV expansion, or CPU mask upload. Works at constant cost up to 10M+ context.
+        #[cfg(feature = "metal")]
+        if rows == 1 && q.device().is_metal() {
+            let q1 = q.narrow(1, i, 1)?.unsqueeze(0)?.contiguous()?;
+            let k1 = k.unsqueeze(0)?.contiguous()?;
+            let v1 = v.unsqueeze(0)?.contiguous()?;
+            let scale = 1.0f32 / (head_dim as f32).sqrt();
+            let y = hanzo_nn::ops::sdpa(&q1, &k1, &v1, None, false, scale, 1.0)?;
+            out.push(y.squeeze(0)?);
+            i = j;
+            continue;
+        }
         let qg = q
             .narrow(1, i, rows)?
             .contiguous()?
@@ -865,7 +939,14 @@ pub(crate) fn forward(
         hanzo_ml::bail!("QSA: a forward of {b_sz} rows read with another batch");
     }
     let (q, k, v, gate) = attn.project(u, cos_sin)?;
-    let (iq, raw) = indexer.project(u, cos_sin)?;
+    // When `batch.ends.is_none()` (context <= indexer_budget), QSA takes the dense attention arm
+    // and never reads `iq`; skip `indexer.q` projection, q_norm, and RoPE (10 layers/token).
+    let (iq_opt, raw) = if batch.ends.is_some() {
+        let (iq, raw) = indexer.project(u, cos_sin)?;
+        (Some(iq), raw)
+    } else {
+        (None, indexer.k.forward(u)?)
+    };
     // Raw keys in the attention dtype, as the index cache holds them: an open group's head read
     // back from the cache and the keys that close it then pool at one precision whatever the
     // projection returned (a quantized prefill GEMM and the decode matvec differ in dtype).
@@ -931,6 +1012,9 @@ pub(crate) fn forward(
             index.keys(&ends[b].to_device(q.device())?)?.squeeze(0)?
         };
         let pos: Vec<usize> = (a..a + n).collect();
+        let iq = iq_opt
+            .as_ref()
+            .ok_or_else(|| hanzo_ml::Error::msg("QSA: missing indexer queries"))?;
         let sel = select(&iq.get(b)?.narrow(0, 0, n)?, &kc, &pos, &cfg)?;
         let main = batch.pair(b, store.kv, main_paged)?;
         let y = sparse(&q.get(b)?.narrow(1, 0, n)?, &sel, &main, kv_heads)?;

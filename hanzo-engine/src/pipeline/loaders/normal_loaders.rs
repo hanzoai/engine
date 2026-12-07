@@ -264,8 +264,10 @@ impl NormalLoaderType {
             "HunYuanDenseV1ForCausalLM" => Ok(Self::HunYuanDenseV1),
             "HunYuanMoEV1ForCausalLM" => Ok(Self::HunYuanMoEV1),
             "Qwen3NextForCausalLM" => Ok(Self::Qwen3Next),
-            // Upstream's class for the zen6 architecture (Qwen3.8-Flash-Next).
-            "Qwen4ExpForConditionalGeneration" => Ok(Self::Zen6),
+            // Upstream's class for the zen6 / Qwen4 architecture (Qwen3.8-Flash-Next / Qwen4-35B-A3B).
+            "Qwen4ExpForConditionalGeneration" | "Qwen4MoeForConditionalGeneration" => {
+                Ok(Self::Zen6)
+            }
             "MiniMaxM2ForCausalLM" => Ok(Self::MiniMaxM2),
             "GPT2LMHeadModel" => Ok(Self::GPT2),
             "FalconForCausalLM" | "RWForCausalLM" => Ok(Self::Falcon),
