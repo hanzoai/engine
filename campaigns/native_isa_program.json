@@ -1,0 +1,163 @@
+{
+  "schema": "hanzo.native-isa.program.v1",
+  "program": "native-isa",
+  "tracking_issue": "https://github.com/hanzoai/engine/issues/184",
+  "activation": "manual",
+  "status": "blocked_pending_qualification",
+  "controller": "hanzoai/ml/hanzo-research",
+  "limits": {
+    "trials_per_batch": 4,
+    "parallel_devices": 2,
+    "trial_minutes": 60,
+    "auto_acquire_compute": false,
+    "auto_merge": false,
+    "auto_deploy": false
+  },
+  "stages": [
+    {
+      "name": "micro",
+      "repetitions": 3
+    },
+    {
+      "name": "medium",
+      "repetitions": 5
+    },
+    {
+      "name": "qualification",
+      "repetitions": 8
+    }
+  ],
+  "hardware_order": [
+    "SM86",
+    "SM89",
+    "SM121"
+  ],
+  "required_evidence": [
+    "distinct_baseline_candidate",
+    "model_sha256",
+    "input_sha256",
+    "baseline_binary_sha256",
+    "candidate_binary_sha256",
+    "hardware_identity",
+    "driver_version",
+    "paired_raw_samples",
+    "independent_parity",
+    "memory_integrity",
+    "protected_workload_regression",
+    "energy_and_peak_memory"
+  ],
+  "workstreams": [
+    {
+      "id": "E1",
+      "prs": [
+        "hanzoai/engine#178"
+      ],
+      "objective": "same-input three-engine baseline",
+      "requires": [
+        "approved_sm86_node",
+        "real_adapters"
+      ]
+    },
+    {
+      "id": "E2",
+      "prs": [
+        "hanzoai/engine#179"
+      ],
+      "objective": "raw-prefix and state parity",
+      "requires": [
+        "E1"
+      ]
+    },
+    {
+      "id": "E3",
+      "prs": [
+        "hanzoai/engine#180"
+      ],
+      "objective": "decode graph launch reduction",
+      "requires": [
+        "E1",
+        "E2"
+      ]
+    },
+    {
+      "id": "M1",
+      "prs": [
+        "hanzoai/ml#92"
+      ],
+      "objective": "packed GEMV/DP4A",
+      "requires": [
+        "E1",
+        "E2"
+      ]
+    },
+    {
+      "id": "M2",
+      "prs": [
+        "hanzoai/ml#93"
+      ],
+      "objective": "grouped MoE and GDN",
+      "requires": [
+        "E1",
+        "E2"
+      ]
+    },
+    {
+      "id": "E4",
+      "prs": [
+        "hanzoai/engine#181"
+      ],
+      "objective": "split-query attention",
+      "requires": [
+        "E1",
+        "E2"
+      ]
+    },
+    {
+      "id": "M3",
+      "prs": [
+        "hanzoai/ml#94"
+      ],
+      "objective": "SASS verification",
+      "requires": [
+        "E1"
+      ]
+    },
+    {
+      "id": "R1",
+      "prs": [
+        "hanzoai/ml#95",
+        "hanzoai/ml#96",
+        "hanzoai/engine#183"
+      ],
+      "objective": "evidence integrity and WAL ingestion",
+      "requires": [
+        "real_adapters"
+      ]
+    },
+    {
+      "id": "R2",
+      "prs": [],
+      "objective": "SM89 and SM121 independent replication",
+      "requires": [
+        "M1",
+        "M2",
+        "E3",
+        "E4",
+        "M3",
+        "R1"
+      ]
+    },
+    {
+      "id": "B1",
+      "prs": [
+        "hanzoai/engine#182"
+      ],
+      "objective": "isolated bare-metal worker",
+      "requires": [
+        "E1",
+        "E2",
+        "security_review"
+      ]
+    }
+  ]
+}
