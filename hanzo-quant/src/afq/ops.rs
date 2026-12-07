@@ -116,7 +116,7 @@ pub(crate) fn afq_quantize_op(
     cpu_backend::afq_quantize_op(w, group_size, bits)
 }
 
-pub(crate) fn afq_dequantize_op(
+pub fn afq_dequantize_op(
     w_q: &Tensor,
     scales: &Tensor,
     biases: &Tensor,
@@ -218,14 +218,17 @@ fn make_dummy_indices(x: &Tensor) -> Result<Tensor> {
         .take(x.rank() - 2)
         .copied()
         .collect::<Vec<_>>();
-
-    Tensor::arange(0u32, x_batches.iter().product::<usize>() as u32, x.device())?.reshape(x_batches)
-
-    // (Tensor::ones(x_batches.iter().product::<usize>(), DType::F32, x.device())?
-    //     .cumsum(0)?
-    //     .to_dtype(DType::U32)?
-    //     - 1.)?
-    //     .reshape(x_batches)
+    let count: usize = x_batches.iter().product();
+    if count == 1 && x.device().is_metal() {
+        static ZERO_U32: std::sync::OnceLock<Tensor> = std::sync::OnceLock::new();
+        let z = ZERO_U32.get_or_init(|| {
+            Tensor::zeros((1,), DType::U32, x.device()).expect("metal zero u32")
+        });
+        if z.device().same_device(x.device()) {
+            return z.reshape(x_batches);
+        }
+    }
+    Tensor::arange(0u32, count as u32, x.device())?.reshape(x_batches)
 }
 
 /// The indices lhs_indices and rhs_indices contain flat indices along the batch dimensions (i.e. all but the last two dimensions) of a and b respectively.
@@ -380,9 +383,9 @@ pub(crate) fn afq_mm_op(
             let mut out_shape = x.dims().to_vec();
             *out_shape.last_mut().unwrap() = w_outer_dims;
 
-            // Split-K (rank-2 only): partition K across grid.z when the
-            // output tile count alone would leave the GPU underutilized.
-            if transpose && x.rank() == 2 {
+            // Split-K (rank-2 prefill only): for M <= 8 decode, `call_afq_qmm` dispatches
+            // directly to `affine_qmv_fast` / `qmv_quad`, avoiding a 32x32 GEMM + sum(0) pass.
+            if transpose && x.rank() == 2 && x.dim(0)? > 8 {
                 let m_outer = x.dim(0)?;
                 let n_out = w_outer_dims;
                 let k_in = x.dim(1)?;
@@ -545,6 +548,37 @@ pub fn metal_arg_sort_u32_1d(keys: &Tensor) -> Result<Tensor> {
     }
 
     let n = keys.dim(0)?;
+    // `call_mlx_arg_sort` uses a single-threadgroup block sort with max bn*tn = 512*8 = 4096.
+    // Above 4096 elements it silently truncates, corrupting MoE expert routing on prefill > 512 tok.
+    // Fall back to an exact O(N) counting sort (or unstable sort for general keys) on unified memory.
+    if n > 4096 {
+        let host_keys = keys.to_vec1::<u32>()?;
+        let max_k = host_keys.iter().copied().max().unwrap_or(0) as usize;
+        let perm: Vec<u32> = if max_k < 4096 {
+            let mut counts = vec![0usize; max_k + 1];
+            for &k in &host_keys {
+                counts[k as usize] += 1;
+            }
+            let mut offsets = vec![0usize; max_k + 1];
+            let mut acc = 0usize;
+            for i in 0..=max_k {
+                offsets[i] = acc;
+                acc += counts[i];
+            }
+            let mut p = vec![0u32; n];
+            for (idx, &k) in host_keys.iter().enumerate() {
+                let slot = offsets[k as usize];
+                p[slot] = idx as u32;
+                offsets[k as usize] = slot + 1;
+            }
+            p
+        } else {
+            let mut p: Vec<u32> = (0..n as u32).collect();
+            p.sort_unstable_by_key(|&i| host_keys[i as usize]);
+            p
+        };
+        return Tensor::from_vec(perm, (n,), keys.device());
+    }
     let storage = keys.storage_and_layout().0;
     let Storage::Metal(s) = &*storage else {
         hanzo_ml::bail!("expected metal storage");
@@ -656,6 +690,665 @@ pub fn metal_moe_weighted_reduce_flat(
     Ok(Tensor::from((
         Storage::Metal(MetalStorage::new(output, device.clone(), out_elems, dtype)),
         Shape::from(vec![num_tokens, hidden]),
+    )))
+}
+
+/// Fused MoE softmax + top-k + optional renorm on Metal (1 threadgroup per token).
+/// Returns `(indices: U32 [T, topk], weights: F32 [T, topk])`.
+#[cfg(feature = "metal")]
+pub fn metal_moe_softmax_topk_renorm(
+    logits: &Tensor,
+    topk: usize,
+    renorm: bool,
+) -> Result<(Tensor, Tensor)> {
+    let (num_tokens, num_experts) = logits.dims2()?;
+    if num_experts > 512 || topk > 16 || topk > num_experts {
+        hanzo_ml::bail!(
+            "metal_moe_softmax_topk_renorm: unsupported num_experts={num_experts}, topk={topk}"
+        );
+    }
+    let logits = logits.contiguous()?;
+    let dtype = logits.dtype();
+    let (l_storage, l_layout) = logits.storage_and_layout();
+    let Storage::Metal(l_s) = &*l_storage else {
+        hanzo_ml::bail!("metal_moe_softmax_topk_renorm: logits must live on Metal");
+    };
+    let device = l_s.device();
+    let out_elems = num_tokens * topk;
+    let out_indices = device.new_buffer(out_elems, DType::U32, "moe-topk-indices")?;
+    let out_weights = device.new_buffer(out_elems, DType::F32, "moe-topk-weights")?;
+
+    let encoder = device.command_encoder()?;
+    encoder.set_label("moe-softmax-topk");
+    crate::metal_kernels::call_moe_softmax_topk_renorm(
+        device.device(),
+        &encoder,
+        &crate::metal_kernels::Kernels::new(),
+        dtype,
+        l_s.buffer(),
+        l_layout.start_offset() * dtype.size_in_bytes(),
+        &out_indices,
+        &out_weights,
+        num_tokens,
+        num_experts,
+        topk,
+        renorm,
+    )
+    .map_err(hanzo_ml::Error::wrap)?;
+
+    let indices = Tensor::from((
+        Storage::Metal(MetalStorage::new(
+            out_indices,
+            device.clone(),
+            out_elems,
+            DType::U32,
+        )),
+        Shape::from(vec![num_tokens, topk]),
+    ));
+    let weights = Tensor::from((
+        Storage::Metal(MetalStorage::new(
+            out_weights,
+            device.clone(),
+            out_elems,
+            DType::F32,
+        )),
+        Shape::from(vec![num_tokens, topk]),
+    ));
+    Ok((indices, weights))
+}
+
+/// Fused MoE weighted reduce + sigmoid-gated shared expert add on Metal.
+#[cfg(feature = "metal")]
+pub fn metal_moe_weighted_reduce_add_shared(
+    routed: &Tensor,
+    topk_weights: &Tensor,
+    shared: &Tensor,
+    shared_gate: &Tensor,
+    num_tokens: usize,
+    topk: usize,
+) -> Result<Tensor> {
+    let hidden = routed.dim(1)?;
+    let dtype = routed.dtype();
+    let routed = routed.contiguous()?;
+    let topk_weights = topk_weights
+        .flatten_all()?
+        .to_dtype(DType::F32)?
+        .contiguous()?;
+    let shared = if shared.dtype() == dtype {
+        shared.contiguous()?
+    } else {
+        shared.to_dtype(dtype)?.contiguous()?
+    };
+    let shared_gate = if shared_gate.dtype() == dtype {
+        shared_gate.flatten_all()?.contiguous()?
+    } else {
+        shared_gate.to_dtype(dtype)?.flatten_all()?.contiguous()?
+    };
+    let (r_st, r_lo) = routed.storage_and_layout();
+    let Storage::Metal(r_s) = &*r_st else {
+        hanzo_ml::bail!("expected metal");
+    };
+    let (w_st, w_lo) = topk_weights.storage_and_layout();
+    let Storage::Metal(w_s) = &*w_st else {
+        hanzo_ml::bail!("expected metal");
+    };
+    let (sh_st, sh_lo) = shared.storage_and_layout();
+    let Storage::Metal(sh_s) = &*sh_st else {
+        hanzo_ml::bail!("expected metal");
+    };
+    let (sg_st, sg_lo) = shared_gate.storage_and_layout();
+    let Storage::Metal(sg_s) = &*sg_st else {
+        hanzo_ml::bail!("expected metal");
+    };
+
+    let device = r_s.device();
+    let out_elems = num_tokens * hidden;
+    let output = device.new_buffer(out_elems, dtype, "moe-reduce-add-shared")?;
+    let encoder = device.command_encoder()?;
+    encoder.set_label("moe-reduce-add-shared");
+    crate::metal_kernels::call_moe_weighted_reduce_add_shared(
+        device.device(),
+        &encoder,
+        &crate::metal_kernels::Kernels::new(),
+        dtype,
+        r_s.buffer(),
+        r_lo.start_offset() * dtype.size_in_bytes(),
+        w_s.buffer(),
+        w_lo.start_offset() * DType::F32.size_in_bytes(),
+        sh_s.buffer(),
+        sh_lo.start_offset() * dtype.size_in_bytes(),
+        sg_s.buffer(),
+        sg_lo.start_offset() * dtype.size_in_bytes(),
+        &output,
+        num_tokens,
+        hidden,
+        topk,
+    )
+    .map_err(hanzo_ml::Error::wrap)?;
+
+    Ok(Tensor::from((
+        Storage::Metal(MetalStorage::new(output, device.clone(), out_elems, dtype)),
+        Shape::from(vec![num_tokens, hidden]),
+    )))
+}
+
+/// Fused Hyper-Connection per-stream RMSNorm on Metal:
+/// `x: [b, s, n, h]`, `weight: [n, h] F32` -> `[b, s, n, h]`.
+#[cfg(feature = "metal")]
+pub fn metal_hc_stream_norm(x: &Tensor, weight: &Tensor, eps: f32) -> Result<Tensor> {
+    let (b, s, n, h) = x.dims4()?;
+    let num_tokens = b * s;
+    let x = x.contiguous()?;
+    let weight = weight.contiguous()?;
+    let dtype = x.dtype();
+    let (x_st, x_lo) = x.storage_and_layout();
+    let Storage::Metal(x_s) = &*x_st else {
+        hanzo_ml::bail!("expected metal");
+    };
+    let (w_st, w_lo) = weight.storage_and_layout();
+    let Storage::Metal(w_s) = &*w_st else {
+        hanzo_ml::bail!("expected metal");
+    };
+    let device = x_s.device();
+    let out_elems = x.elem_count();
+    let output = device.new_buffer(out_elems, dtype, "hc-stream-norm")?;
+    let encoder = device.command_encoder()?;
+    encoder.set_label("hc-stream-norm");
+    crate::metal_kernels::call_hc_stream_norm(
+        device.device(),
+        &encoder,
+        &crate::metal_kernels::Kernels::new(),
+        dtype,
+        x_s.buffer(),
+        x_lo.start_offset() * dtype.size_in_bytes(),
+        w_s.buffer(),
+        w_lo.start_offset() * DType::F32.size_in_bytes(),
+        &output,
+        num_tokens,
+        n,
+        h,
+        eps,
+    )
+    .map_err(hanzo_ml::Error::wrap)?;
+    Ok(Tensor::from((
+        Storage::Metal(MetalStorage::new(output, device.clone(), out_elems, dtype)),
+        Shape::from(vec![b, s, n, h]),
+    )))
+}
+
+/// Fused split + `silu(r / n)` + `2*sigmoid(inj / n)` for merged HC `down_inject`.
+/// `di: [b, s, rank + n]` -> `(r_act: [b, s, rank] in di.dtype, inj_gate: [b, s, n] F32)`.
+#[cfg(feature = "metal")]
+pub fn metal_hc_split_silu_div(di: &Tensor, rank: usize, n_streams: usize) -> Result<(Tensor, Tensor)> {
+    let (b, s, total) = di.dims3()?;
+    if total != rank + n_streams {
+        hanzo_ml::bail!("metal_hc_split_silu_div: dim2 {total} != {rank} + {n_streams}");
+    }
+    let num_tokens = b * s;
+    let di = di.contiguous()?;
+    let dtype = di.dtype();
+    let (d_st, d_lo) = di.storage_and_layout();
+    let Storage::Metal(d_s) = &*d_st else {
+        hanzo_ml::bail!("expected metal");
+    };
+    let device = d_s.device();
+    let r_elems = num_tokens * rank;
+    let i_elems = num_tokens * n_streams;
+    let r_buf = device.new_buffer(r_elems, dtype, "hc-r-act")?;
+    let i_buf = device.new_buffer(i_elems, DType::F32, "hc-inj-gate")?;
+    let encoder = device.command_encoder()?;
+    encoder.set_label("hc-split-silu-div");
+    crate::metal_kernels::call_hc_split_silu_div(
+        device.device(),
+        &encoder,
+        &crate::metal_kernels::Kernels::new(),
+        dtype,
+        d_s.buffer(),
+        d_lo.start_offset() * dtype.size_in_bytes(),
+        &r_buf,
+        &i_buf,
+        num_tokens,
+        rank,
+        n_streams,
+    )
+    .map_err(hanzo_ml::Error::wrap)?;
+    let r_act = Tensor::from((
+        Storage::Metal(MetalStorage::new(r_buf, device.clone(), r_elems, dtype)),
+        Shape::from(vec![b, s, rank]),
+    ));
+    let inj_gate = Tensor::from((
+        Storage::Metal(MetalStorage::new(i_buf, device.clone(), i_elems, DType::F32)),
+        Shape::from(vec![b, s, n_streams]),
+    ));
+    Ok((r_act, inj_gate))
+}
+
+/// Fused `silu(r / n)` on Metal (preserves shape and dtype).
+#[cfg(feature = "metal")]
+pub fn metal_hc_silu_div(r: &Tensor, n_streams: usize) -> Result<Tensor> {
+    let r = r.contiguous()?;
+    let dtype = r.dtype();
+    let n_elems = r.elem_count();
+    let (r_st, r_lo) = r.storage_and_layout();
+    let Storage::Metal(r_s) = &*r_st else {
+        hanzo_ml::bail!("expected metal");
+    };
+    let device = r_s.device();
+    let out = device.new_buffer(n_elems, dtype, "hc-silu-div")?;
+    let encoder = device.command_encoder()?;
+    encoder.set_label("hc-silu-div");
+    crate::metal_kernels::call_hc_silu_div(
+        device.device(),
+        &encoder,
+        &crate::metal_kernels::Kernels::new(),
+        dtype,
+        r_s.buffer(),
+        r_lo.start_offset() * dtype.size_in_bytes(),
+        &out,
+        n_elems,
+        1.0f32 / (n_streams as f32),
+    )
+    .map_err(hanzo_ml::Error::wrap)?;
+    Ok(Tensor::from((
+        Storage::Metal(MetalStorage::new(out, device.clone(), n_elems, dtype)),
+        r.shape().clone(),
+    )))
+}
+
+/// Fused Hyper-Connection gated mean on Metal:
+/// `xn, g: [b, s, n, h]` -> `u: [b, s, h]`.
+#[cfg(feature = "metal")]
+pub fn metal_hc_gated_mean(xn: &Tensor, g: &Tensor) -> Result<Tensor> {
+    let (b, s, n, h) = xn.dims4()?;
+    let num_tokens = b * s;
+    let dtype = xn.dtype();
+    let xn = xn.contiguous()?;
+    let g = if g.dtype() == dtype {
+        g.contiguous()?
+    } else {
+        g.to_dtype(dtype)?.contiguous()?
+    };
+    let (x_st, x_lo) = xn.storage_and_layout();
+    let Storage::Metal(x_s) = &*x_st else {
+        hanzo_ml::bail!("expected metal");
+    };
+    let (g_st, g_lo) = g.storage_and_layout();
+    let Storage::Metal(g_s) = &*g_st else {
+        hanzo_ml::bail!("expected metal");
+    };
+    let device = x_s.device();
+    let out_elems = num_tokens * h;
+    let out = device.new_buffer(out_elems, dtype, "hc-gated-mean")?;
+    let encoder = device.command_encoder()?;
+    encoder.set_label("hc-gated-mean");
+    crate::metal_kernels::call_hc_gated_mean(
+        device.device(),
+        &encoder,
+        &crate::metal_kernels::Kernels::new(),
+        dtype,
+        x_s.buffer(),
+        x_lo.start_offset() * dtype.size_in_bytes(),
+        g_s.buffer(),
+        g_lo.start_offset() * dtype.size_in_bytes(),
+        &out,
+        num_tokens,
+        n,
+        h,
+    )
+    .map_err(hanzo_ml::Error::wrap)?;
+    Ok(Tensor::from((
+        Storage::Metal(MetalStorage::new(out, device.clone(), out_elems, dtype)),
+        Shape::from(vec![b, s, h]),
+    )))
+}
+
+/// Fused Hyper-Connection combine on Metal:
+/// `x: [b, s, n, h]`, `y: [b, s, h]`, `gate_or_inj: [b, s, n]` -> `[b, s, n, h]`.
+#[cfg(feature = "metal")]
+pub fn metal_hc_combine(
+    x: &Tensor,
+    y: &Tensor,
+    gate_or_inj: &Tensor,
+    precomputed: bool,
+) -> Result<Tensor> {
+    let (b, s, n, h) = x.dims4()?;
+    let num_tokens = b * s;
+    let dtype = x.dtype();
+    let x = x.contiguous()?;
+    let y = if y.dtype() == dtype {
+        y.contiguous()?
+    } else {
+        y.to_dtype(dtype)?.contiguous()?
+    };
+    let gate = if gate_or_inj.dtype() == DType::F32 {
+        gate_or_inj.contiguous()?
+    } else {
+        gate_or_inj.to_dtype(DType::F32)?.contiguous()?
+    };
+    let (x_st, x_lo) = x.storage_and_layout();
+    let Storage::Metal(x_s) = &*x_st else {
+        hanzo_ml::bail!("expected metal");
+    };
+    let (y_st, y_lo) = y.storage_and_layout();
+    let Storage::Metal(y_s) = &*y_st else {
+        hanzo_ml::bail!("expected metal");
+    };
+    let (g_st, g_lo) = gate.storage_and_layout();
+    let Storage::Metal(g_s) = &*g_st else {
+        hanzo_ml::bail!("expected metal");
+    };
+    let device = x_s.device();
+    let out_elems = x.elem_count();
+    let out = device.new_buffer(out_elems, dtype, "hc-combine")?;
+    let encoder = device.command_encoder()?;
+    encoder.set_label("hc-combine");
+    crate::metal_kernels::call_hc_combine(
+        device.device(),
+        &encoder,
+        &crate::metal_kernels::Kernels::new(),
+        dtype,
+        x_s.buffer(),
+        x_lo.start_offset() * dtype.size_in_bytes(),
+        y_s.buffer(),
+        y_lo.start_offset() * dtype.size_in_bytes(),
+        g_s.buffer(),
+        g_lo.start_offset() * DType::F32.size_in_bytes(),
+        &out,
+        num_tokens,
+        n,
+        h,
+        precomputed,
+    )
+    .map_err(hanzo_ml::Error::wrap)?;
+    Ok(Tensor::from((
+        Storage::Metal(MetalStorage::new(out, device.clone(), out_elems, dtype)),
+        Shape::from(vec![b, s, n, h]),
+    )))
+}
+
+/// Fused AFQ MoE decode `silu(gate(x, e)) * up(x, e)` in a single Metal pass.
+/// `x: [num_tokens, hidden]`, `expert_ids: Option<[num_tokens, topk] U32>`.
+/// Returns `[num_tokens, topk, inter]` when `expert_ids` is `Some`, or `[num_tokens, inter]` when `None`.
+#[cfg(feature = "metal")]
+#[allow(clippy::too_many_arguments)]
+pub fn afq_moe_gate_up_silu_decode(
+    x: &Tensor,
+    w_gate: &Tensor,
+    s_gate: &Tensor,
+    b_gate: &Tensor,
+    w_up: &Tensor,
+    s_up: &Tensor,
+    b_up: &Tensor,
+    expert_ids: Option<&Tensor>,
+    group_size: AfqGroupSize,
+    bits: AfqBits,
+) -> Result<Tensor> {
+    let (num_tokens, in_vec_size) = x.dims2()?;
+    let out_vec_size = w_gate.dim(D::Minus2)?;
+    let dtype = s_gate.dtype();
+    let x = if x.dtype() == dtype {
+        x.contiguous()?
+    } else {
+        x.to_dtype(dtype)?.contiguous()?
+    };
+    let topk = match expert_ids {
+        Some(ids) => ids.dim(1)?,
+        None => 1,
+    };
+    let ids_owned = match expert_ids {
+        Some(ids) => Some(ids.to_dtype(DType::U32)?.contiguous()?),
+        None => None,
+    };
+
+    let (x_st, x_lo) = x.storage_and_layout();
+    let Storage::Metal(x_s) = &*x_st else {
+        hanzo_ml::bail!("expected metal");
+    };
+    let (wg_st, _) = w_gate.storage_and_layout();
+    let Storage::Metal(wg_s) = &*wg_st else {
+        hanzo_ml::bail!("expected metal");
+    };
+    let (sg_st, _) = s_gate.storage_and_layout();
+    let Storage::Metal(sg_s) = &*sg_st else {
+        hanzo_ml::bail!("expected metal");
+    };
+    let (bg_st, _) = b_gate.storage_and_layout();
+    let Storage::Metal(bg_s) = &*bg_st else {
+        hanzo_ml::bail!("expected metal");
+    };
+    let (wu_st, _) = w_up.storage_and_layout();
+    let Storage::Metal(wu_s) = &*wu_st else {
+        hanzo_ml::bail!("expected metal");
+    };
+    let (su_st, _) = s_up.storage_and_layout();
+    let Storage::Metal(su_s) = &*su_st else {
+        hanzo_ml::bail!("expected metal");
+    };
+    let (bu_st, _) = b_up.storage_and_layout();
+    let Storage::Metal(bu_s) = &*bu_st else {
+        hanzo_ml::bail!("expected metal");
+    };
+
+    let device = x_s.device();
+    let out_elems = num_tokens * topk * out_vec_size;
+    let out = device.new_buffer(out_elems, dtype, "moe-qmv-gate-up-silu")?;
+    let encoder = device.command_encoder()?;
+    encoder.set_label("moe-qmv-gate-up-silu");
+
+    if let Some(ref ids) = ids_owned {
+        let (id_st, id_lo) = ids.storage_and_layout();
+        let Storage::Metal(id_s) = &*id_st else {
+            hanzo_ml::bail!("expected metal");
+        };
+        crate::metal_kernels::call_moe_qmv_fast_gate_up_silu(
+            device.device(),
+            &encoder,
+            &crate::metal_kernels::Kernels::new(),
+            dtype,
+            group_size as usize,
+            bits as usize,
+            wg_s.buffer(),
+            sg_s.buffer(),
+            bg_s.buffer(),
+            wu_s.buffer(),
+            su_s.buffer(),
+            bu_s.buffer(),
+            x_s.buffer(),
+            x_lo.start_offset() * dtype.size_in_bytes(),
+            Some((id_s.buffer(), id_lo.start_offset() * DType::U32.size_in_bytes())),
+            &out,
+            num_tokens,
+            in_vec_size,
+            out_vec_size,
+            topk,
+        )
+        .map_err(hanzo_ml::Error::wrap)?;
+        Ok(Tensor::from((
+            Storage::Metal(MetalStorage::new(out, device.clone(), out_elems, dtype)),
+            Shape::from(vec![num_tokens, topk, out_vec_size]),
+        )))
+    } else {
+        crate::metal_kernels::call_moe_qmv_fast_gate_up_silu(
+            device.device(),
+            &encoder,
+            &crate::metal_kernels::Kernels::new(),
+            dtype,
+            group_size as usize,
+            bits as usize,
+            wg_s.buffer(),
+            sg_s.buffer(),
+            bg_s.buffer(),
+            wu_s.buffer(),
+            su_s.buffer(),
+            bu_s.buffer(),
+            x_s.buffer(),
+            x_lo.start_offset() * dtype.size_in_bytes(),
+            None,
+            &out,
+            num_tokens,
+            in_vec_size,
+            out_vec_size,
+            1,
+        )
+        .map_err(hanzo_ml::Error::wrap)?;
+        Ok(Tensor::from((
+            Storage::Metal(MetalStorage::new(out, device.clone(), out_elems, dtype)),
+            Shape::from(vec![num_tokens, out_vec_size]),
+        )))
+    }
+}
+
+/// Fused AFQ MoE decode down projection + weighted reduce (+ optional shared expert down + gate).
+/// `act: [num_tokens, topk, inter]`, `expert_ids: [num_tokens, topk] U32`, `topk_weights: [num_tokens, topk] F32`.
+/// Returns `[num_tokens, hidden]`.
+#[cfg(feature = "metal")]
+#[allow(clippy::too_many_arguments)]
+pub fn afq_moe_down_weighted_decode(
+    act: &Tensor,
+    w_down: &Tensor,
+    s_down: &Tensor,
+    b_down: &Tensor,
+    expert_ids: &Tensor,
+    topk_weights: &Tensor,
+    shared: Option<(&Tensor, &Tensor, &Tensor, &Tensor, &Tensor)>,
+    group_size: AfqGroupSize,
+    bits: AfqBits,
+) -> Result<Tensor> {
+    let (num_tokens, topk, in_vec_size) = act.dims3()?;
+    let out_vec_size = w_down.dim(1)?;
+    let dtype = s_down.dtype();
+    let act = if act.dtype() == dtype {
+        act.contiguous()?
+    } else {
+        act.to_dtype(dtype)?.contiguous()?
+    };
+    let ids = expert_ids.to_dtype(DType::U32)?.contiguous()?;
+    let weights = topk_weights.to_dtype(DType::F32)?.contiguous()?;
+
+    let (a_st, a_lo) = act.storage_and_layout();
+    let Storage::Metal(a_s) = &*a_st else {
+        hanzo_ml::bail!("expected metal");
+    };
+    let (wd_st, _) = w_down.storage_and_layout();
+    let Storage::Metal(wd_s) = &*wd_st else {
+        hanzo_ml::bail!("expected metal");
+    };
+    let (sd_st, _) = s_down.storage_and_layout();
+    let Storage::Metal(sd_s) = &*sd_st else {
+        hanzo_ml::bail!("expected metal");
+    };
+    let (bd_st, _) = b_down.storage_and_layout();
+    let Storage::Metal(bd_s) = &*bd_st else {
+        hanzo_ml::bail!("expected metal");
+    };
+    let (id_st, id_lo) = ids.storage_and_layout();
+    let Storage::Metal(id_s) = &*id_st else {
+        hanzo_ml::bail!("expected metal");
+    };
+    let (tw_st, tw_lo) = weights.storage_and_layout();
+    let Storage::Metal(tw_s) = &*tw_st else {
+        hanzo_ml::bail!("expected metal");
+    };
+
+    let device = a_s.device();
+    let out_elems = num_tokens * out_vec_size;
+    let out = device.new_buffer(out_elems, dtype, "moe-qmv-down-weighted")?;
+    let encoder = device.command_encoder()?;
+    encoder.set_label("moe-qmv-down-weighted");
+
+    if let Some((sw, ss, sb, sact, sgate)) = shared {
+        let sact = if sact.dtype() == dtype {
+            sact.contiguous()?
+        } else {
+            sact.to_dtype(dtype)?.contiguous()?
+        };
+        let sgate = if sgate.dtype() == dtype {
+            sgate.flatten_all()?.contiguous()?
+        } else {
+            sgate.to_dtype(dtype)?.flatten_all()?.contiguous()?
+        };
+        let (sw_st, _) = sw.storage_and_layout();
+        let Storage::Metal(sw_s) = &*sw_st else {
+            hanzo_ml::bail!("expected metal");
+        };
+        let (ss_st, _) = ss.storage_and_layout();
+        let Storage::Metal(ss_s) = &*ss_st else {
+            hanzo_ml::bail!("expected metal");
+        };
+        let (sb_st, _) = sb.storage_and_layout();
+        let Storage::Metal(sb_s) = &*sb_st else {
+            hanzo_ml::bail!("expected metal");
+        };
+        let (sa_st, sa_lo) = sact.storage_and_layout();
+        let Storage::Metal(sa_s) = &*sa_st else {
+            hanzo_ml::bail!("expected metal");
+        };
+        let (sg_st, sg_lo) = sgate.storage_and_layout();
+        let Storage::Metal(sg_s) = &*sg_st else {
+            hanzo_ml::bail!("expected metal");
+        };
+        crate::metal_kernels::call_moe_qmv_fast_down_weighted(
+            device.device(),
+            &encoder,
+            &crate::metal_kernels::Kernels::new(),
+            dtype,
+            group_size as usize,
+            bits as usize,
+            wd_s.buffer(),
+            sd_s.buffer(),
+            bd_s.buffer(),
+            a_s.buffer(),
+            a_lo.start_offset() * dtype.size_in_bytes(),
+            id_s.buffer(),
+            id_lo.start_offset() * DType::U32.size_in_bytes(),
+            tw_s.buffer(),
+            tw_lo.start_offset() * DType::F32.size_in_bytes(),
+            Some((
+                sw_s.buffer(),
+                ss_s.buffer(),
+                sb_s.buffer(),
+                sa_s.buffer(),
+                sa_lo.start_offset() * dtype.size_in_bytes(),
+                sg_s.buffer(),
+                sg_lo.start_offset() * dtype.size_in_bytes(),
+            )),
+            &out,
+            num_tokens,
+            in_vec_size,
+            out_vec_size,
+            topk,
+        )
+        .map_err(hanzo_ml::Error::wrap)?;
+    } else {
+        crate::metal_kernels::call_moe_qmv_fast_down_weighted(
+            device.device(),
+            &encoder,
+            &crate::metal_kernels::Kernels::new(),
+            dtype,
+            group_size as usize,
+            bits as usize,
+            wd_s.buffer(),
+            sd_s.buffer(),
+            bd_s.buffer(),
+            a_s.buffer(),
+            a_lo.start_offset() * dtype.size_in_bytes(),
+            id_s.buffer(),
+            id_lo.start_offset() * DType::U32.size_in_bytes(),
+            tw_s.buffer(),
+            tw_lo.start_offset() * DType::F32.size_in_bytes(),
+            None,
+            &out,
+            num_tokens,
+            in_vec_size,
+            out_vec_size,
+            topk,
+        )
+        .map_err(hanzo_ml::Error::wrap)?;
+    }
+
+    Ok(Tensor::from((
+        Storage::Metal(MetalStorage::new(out, device.clone(), out_elems, dtype)),
+        Shape::from(vec![num_tokens, out_vec_size]),
     )))
 }
 
@@ -1366,7 +2059,7 @@ mod cpu_backend {
     }
 
     /// Scalar de‑quantiser (inverse of the above).
-    pub(crate) fn afq_dequantize_op(
+    pub fn afq_dequantize_op(
         w_q: &Tensor,
         scales: &Tensor,
         biases: &Tensor,
@@ -1859,7 +2552,7 @@ mod cuda_backend {
     }
 
     /// CUDA-accelerated AFQ dequantization
-    pub(crate) fn afq_dequantize_op(
+    pub fn afq_dequantize_op(
         w_q: &Tensor,
         scales: &Tensor,
         biases: &Tensor,

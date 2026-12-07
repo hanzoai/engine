@@ -431,17 +431,20 @@ mod tests {
 
 #[derive(Deserialize)]
 pub struct QuantizationConfigShim {
-    #[serde(default, alias = "quantization")]
+    #[serde(default)]
     quantization_config: Option<QuantizedConfig>,
+    #[serde(default)]
+    quantization: Option<QuantizedConfig>,
 }
 
 impl QuantizationConfigShim {
     pub fn get_quant_config_pack_factor(config: &str, dtype: DType) -> Result<usize> {
         let QuantizationConfigShim {
             quantization_config,
+            quantization,
         } = serde_json::from_str(config)?;
 
-        if let Some(quantization_config) = quantization_config {
+        if let Some(quantization_config) = quantization_config.or(quantization) {
             Ok(quantization_config.pack_factor(dtype))
         } else {
             Ok(1)

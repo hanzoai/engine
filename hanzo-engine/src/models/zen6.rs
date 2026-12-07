@@ -83,8 +83,14 @@ pub(crate) struct TextConfig {
     pub(crate) ngram_vocab_size_base: u64,
     pub(crate) make_ngram_vocab_size_divisible_by: u64,
     pub(crate) eos_token_id: u32,
+    #[serde(default = "default_ple_seed")]
+    pub(crate) seed: u64,
     #[serde(default)]
     pub(crate) tie_word_embeddings: bool,
+}
+
+fn default_ple_seed() -> u64 {
+    1234
 }
 
 /// The snapshot's config.json.
@@ -95,6 +101,8 @@ pub(crate) struct Config {
     pub(crate) architectures: Vec<String>,
     #[serde(default)]
     pub(crate) quantization_config: Option<serde_json::Value>,
+    #[serde(default)]
+    pub(crate) quantization: Option<serde_json::Value>,
 }
 
 impl Config {
@@ -102,10 +110,35 @@ impl Config {
         &self.text_config
     }
 
-    /// The checkpoint's quantization config (ModelOpt), which routes by the tensors present.
+    /// Detect the language-model tensor prefix in a safetensors snapshot:
+    /// `model.language_model` (HF/ModelOpt), `language_model.model` (mlx-vlm), or `model` (mlx-lm text).
+    pub(crate) fn prefix(vb: &hanzo_quant::ShardedVarBuilder) -> &'static str {
+        if vb.contains_tensor("model.language_model.embed_tokens.weight") {
+            "model.language_model"
+        } else if vb.contains_tensor("language_model.model.embed_tokens.weight") {
+            "language_model.model"
+        } else {
+            "model"
+        }
+    }
+
+    /// Pre-sanitized MLX checkpoints already fold `+1.0` into Gemma-style RMSNorm weights
+    /// and store `conv1d.weight` as `(C, K, 1)`.
+    pub(crate) fn is_mlx_folded(vb: &hanzo_quant::ShardedVarBuilder, prefix: &str) -> bool {
+        if prefix == "model.language_model" {
+            return false;
+        }
+        let lm = vb.pp(prefix);
+        !lm.contains_tensor("layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight")
+            && !lm.contains_tensor("layers.1.ple.ple_embedding.ngram_embedding.shards.0.weight")
+    }
+
+    /// The checkpoint's quantization config (ModelOpt or MLX AFQ), which routes by the tensors present.
     pub(crate) fn quant(&self) -> Result<Option<hanzo_quant::QuantizedConfig>> {
         self.quantization_config
-            .clone()
+            .as_ref()
+            .or(self.quantization.as_ref())
+            .cloned()
             .map(serde_json::from_value)
             .transpose()
             .map_err(|e| hanzo_ml::Error::Msg(format!("quantization_config: {e}")))
@@ -817,6 +850,7 @@ pub(crate) mod tests {
                 "quant_algo": "MIXED_PRECISION",
                 "quantized_layers": {}
             })),
+            quantization: None,
         }
     }
 

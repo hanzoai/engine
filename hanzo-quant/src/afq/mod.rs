@@ -711,6 +711,46 @@ impl AfqLayer {
             group_size: AfqGroupSize::try_from(group_size)?,
         }))
     }
+
+    pub fn from_parts(
+        w_q: Tensor,
+        scales: Tensor,
+        biases: Tensor,
+        bias: Option<Tensor>,
+        bits: usize,
+        group_size: usize,
+    ) -> Result<Arc<Self>> {
+        let zero_offset = |t: Tensor| -> Result<Tensor> {
+            let t = t.contiguous()?;
+            if t.layout().start_offset() == 0 {
+                return Ok(t);
+            }
+            let dev = t.device().clone();
+            let shape = t.shape().clone();
+            let out = match t.dtype() {
+                DType::U32 => Tensor::from_vec(t.flatten_all()?.to_vec1::<u32>()?, shape, &dev)?,
+                DType::F32 => Tensor::from_vec(t.flatten_all()?.to_vec1::<f32>()?, shape, &dev)?,
+                DType::F16 => {
+                    Tensor::from_vec(t.flatten_all()?.to_vec1::<half::f16>()?, shape, &dev)?
+                }
+                DType::BF16 => {
+                    Tensor::from_vec(t.flatten_all()?.to_vec1::<half::bf16>()?, shape, &dev)?
+                }
+                other => hanzo_ml::bail!("unsupported AFQ tensor dtype for re-zeroing: {other:?}"),
+            };
+            Ok(out)
+        };
+        Ok(Arc::new(Self {
+            w_q: zero_offset(w_q)?,
+            scales: zero_offset(scales)?,
+            bias,
+            biases: zero_offset(biases)?,
+            signs: None,
+            hadamard_block: 0,
+            bits: AfqBits::try_from(bits)?,
+            group_size: AfqGroupSize::try_from(group_size)?,
+        }))
+    }
 }
 
 impl QuantizedSerde for AfqLayer {

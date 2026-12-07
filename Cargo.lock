@@ -1079,6 +1079,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a6ef517f0926dd24a1582492c791b6a4818a4d94e789a334894aa15b0d12f55c"
 
 [[package]]
+name = "constant_time_eq"
+version = "0.6.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "144e7f1de087984240b7816d47f698b414979faa6f40839c5b86d6bd47db57b7"
+dependencies = [
+ "rustversion",
+]
+
+[[package]]
 name = "convert_case"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1566,9 +1575,9 @@ dependencies = [
 
 [[package]]
 name = "cudarc"
-version = "0.19.8"
+version = "0.19.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "42310153e06cf4cd532901f7096beb27504d681736a29ee90728ae4e2d93b2a8"
+checksum = "7359bf1de037ddada72729c3acec9b040f3468400c6e9e740b01ba0cd2e89562"
 dependencies = [
  "float8",
  "half",
@@ -3477,8 +3486,7 @@ dependencies = [
 [[package]]
 name = "hanzo-kernels"
 version = "0.11.44"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ad87c24b589d8fdab7b702d63cc1620e858ed9a8b016f75742293b75a8f3d713"
+source = "git+https://github.com/hanzoai/ml.git?rev=448071f558#448071f558aab6226c243cae275d5b64d2c8a4d8"
 dependencies = [
  "glob",
  "hanzo-bindgen-cuda",
@@ -3534,8 +3542,7 @@ dependencies = [
 [[package]]
 name = "hanzo-metal-kernels"
 version = "0.11.49"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "854b23ac42ca98d048bc30499855f89a633b8be8253db3d6a13721b71117aafb"
+source = "git+https://github.com/hanzoai/ml.git?rev=448071f558#448071f558aab6226c243cae275d5b64d2c8a4d8"
 dependencies = [
  "block2",
  "half",
@@ -3549,9 +3556,8 @@ dependencies = [
 
 [[package]]
 name = "hanzo-ml"
-version = "0.11.124"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "16d346754f6bae26669a3de1f4376284cb70f0018d86005ea05c406b1656dad5"
+version = "0.11.125"
+source = "git+https://github.com/hanzoai/ml.git?rev=448071f558#448071f558aab6226c243cae275d5b64d2c8a4d8"
 dependencies = [
  "accelerate-src",
  "ash",
@@ -3583,7 +3589,7 @@ dependencies = [
  "wgpu",
  "yoke",
  "zerocopy",
- "zip 8.6.0",
+ "zip 9.9.0",
 ]
 
 [[package]]
@@ -3717,9 +3723,8 @@ dependencies = [
 
 [[package]]
 name = "hanzo-rocm-kernels"
-version = "0.11.47"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e99c3f5aa31d004ee10e69096049526b4a9b95e3720420b9f6fdeaf60b91bb4f"
+version = "0.11.48"
+source = "git+https://github.com/hanzoai/ml.git?rev=448071f558#448071f558aab6226c243cae275d5b64d2c8a4d8"
 dependencies = [
  "dirs 5.0.1",
  "half",
@@ -8594,9 +8599,9 @@ dependencies = [
 
 [[package]]
 name = "typed-path"
-version = "0.12.3"
+version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8e28f89b80c87b8fb0cf04ab448d5dd0dd0ade2f8891bae878de66a75a28600e"
+checksum = "9ce898823d8cd0f028662d2f349694b1af0a5cc9be83f1d213a00d3147445e1e"
 
 [[package]]
 name = "typenum"
@@ -9756,6 +9761,20 @@ name = "zeroize"
 version = "1.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e13c156562582aa81c60cb29407084cdb54c4164760106ab78e6c5b0858cf64e"
+dependencies = [
+ "zeroize_derive",
+]
+
+[[package]]
+name = "zeroize_derive"
+version = "1.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3c50655cbb0fe3fc43170059e702f1ce5e19b84cec58dc87b037a09935c2f328"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
 
 [[package]]
 name = "zerotrie"
@@ -9806,14 +9825,20 @@ dependencies = [
 
 [[package]]
 name = "zip"
-version = "8.6.0"
+version = "9.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2d04a6b5381502aa6087c94c669499eb1602eb9c5e8198e534de571f7154809b"
+checksum = "07db37dec4a7c468df4723fba4cadb4822d1d0f10dbea367100b6a6881b2a9c9"
 dependencies = [
+ "constant_time_eq",
  "crc32fast",
+ "getrandom 0.4.3",
  "indexmap 2.14.0",
+ "libc",
  "memchr",
+ "nix 0.31.3",
  "typed-path",
+ "windows-sys 0.61.2",
+ "zeroize",
 ]
 
 [[package]]

@@ -376,8 +376,9 @@ pub fn causal_conv1d_metal(
     let type_suffix = match dtype {
         DType::F16 => "half",
         DType::BF16 => "bfloat16_t",
+        DType::F32 => "float",
         _ => hanzo_ml::bail!(
-            "causal_conv1d_metal: unsupported dtype {dtype:?}, expected F16 or BF16"
+            "causal_conv1d_metal: unsupported dtype {dtype:?}, expected F16, BF16, or F32"
         ),
     };
 
@@ -618,6 +619,686 @@ pub fn fused_gdn_gating_metal(
     _dt_bias: &hanzo_ml::Tensor,
 ) -> hanzo_ml::Result<(hanzo_ml::Tensor, hanzo_ml::Tensor)> {
     hanzo_ml::bail!("fused_gdn_gating_metal requires the metal feature")
+}
+
+/// Fused GDN gating on Metal for GGUF checkpoints where `neg_exp_a = -exp(A_log)` is precomputed.
+///
+/// b, a: [total_elements] (f32)
+/// neg_exp_a, dt_bias: [num_heads] (f32)
+/// Returns: (beta, g) in f32
+#[cfg(feature = "metal")]
+pub fn fused_gdn_gating_neg_exp_metal(
+    b: &Tensor,
+    a: &Tensor,
+    neg_exp_a: &Tensor,
+    dt_bias: &Tensor,
+) -> Result<(Tensor, Tensor)> {
+    let b = b.to_dtype(DType::F32)?.contiguous()?;
+    let a = a.to_dtype(DType::F32)?.contiguous()?;
+    let neg_exp_a = neg_exp_a.to_dtype(DType::F32)?.contiguous()?;
+    let dt_bias = dt_bias.to_dtype(DType::F32)?.contiguous()?;
+
+    let total_elements = b.elem_count();
+    let num_heads = neg_exp_a.elem_count();
+
+    let Device::Metal(dev) = b.device() else {
+        hanzo_ml::bail!("fused_gdn_gating_neg_exp_metal: expected Metal device");
+    };
+
+    let pipeline = load_pipeline(dev.device(), "fused_gdn_gating_neg_exp_f32")?;
+
+    let beta_out = Tensor::zeros(b.shape(), DType::F32, b.device())?;
+    let g_out = Tensor::zeros(b.shape(), DType::F32, b.device())?;
+
+    let (b_buf, b_off) = metal_buffer_and_offset(&b)?;
+    let (a_buf, a_off) = metal_buffer_and_offset(&a)?;
+    let (nea_buf, nea_off) = metal_buffer_and_offset(&neg_exp_a)?;
+    let (dtb_buf, dtb_off) = metal_buffer_and_offset(&dt_bias)?;
+    let (beta_buf, beta_off) = metal_buffer_and_offset(&beta_out)?;
+    let (g_buf, g_off) = metal_buffer_and_offset(&g_out)?;
+
+    let encoder = dev.command_encoder()?;
+    let encoder: &ComputeCommandEncoder = encoder.as_ref();
+    encoder.set_compute_pipeline_state(&pipeline);
+
+    encoder.set_input_buffer(0, Some(&b_buf), b_off);
+    encoder.set_input_buffer(1, Some(&a_buf), a_off);
+    encoder.set_input_buffer(2, Some(&nea_buf), nea_off);
+    encoder.set_input_buffer(3, Some(&dtb_buf), dtb_off);
+    encoder.set_output_buffer(4, Some(&beta_buf), beta_off);
+    encoder.set_output_buffer(5, Some(&g_buf), g_off);
+
+    let total = total_elements as i32;
+    let heads = num_heads as i32;
+    encoder.set_bytes(6, &total);
+    encoder.set_bytes(7, &heads);
+
+    let thread_groups = MTLSize {
+        width: total_elements.div_ceil(256),
+        height: 1,
+        depth: 1,
+    };
+    let threads_per_group = MTLSize {
+        width: 256,
+        height: 1,
+        depth: 1,
+    };
+    encoder.dispatch_thread_groups(thread_groups, threads_per_group);
+
+    Ok((beta_out, g_out))
+}
+
+/// Whether to route Qwen4 / Zen6 fused Metal ops through the `hanzo-kernel` DSL lowered MSL
+/// artifacts (`hanzo-ml/src/metal/dsl/*.metal`) instead of the hand-tuned `gdn.metal` peak path.
+/// Per `hanzo-kernel`'s perf-gated migration policy, the hand-tuned peak path stays default on
+/// Metal (73.9 vs 71.8 tok/s on M4 Max Qwen4-35B-A3B); set `HANZO_ZEN6_DSL=1` to force the
+/// 100% DSL-lowered Zen6 path on Metal (all 22 Zen6 MSL artifacts remain committed & verified).
+#[cfg(feature = "metal")]
+fn use_zen6_dsl() -> bool {
+    static USE_DSL: OnceLock<bool> = OnceLock::new();
+    *USE_DSL.get_or_init(|| {
+        matches!(
+            std::env::var("HANZO_ZEN6_DSL").as_deref(),
+            Ok("1") | Ok("true") | Ok("on") | Ok("dsl")
+        )
+    })
+}
+
+/// Allocate an uninitialized pooled Metal tensor without issuing a GPU zero-fill dispatch.
+/// Safe whenever the caller's Metal kernel writes every output element unconditionally.
+#[cfg(feature = "metal")]
+fn alloc_metal_uninit<S: Into<hanzo_ml::Shape>>(
+    dev: &hanzo_ml::MetalDevice,
+    shape: S,
+    dtype: DType,
+    label: &'static str,
+) -> Result<Tensor> {
+    let shape: hanzo_ml::Shape = shape.into();
+    let elems = shape.elem_count();
+    let buf = dev.new_buffer(elems, dtype, label)?;
+    let storage = hanzo_ml::MetalStorage::new(buf, dev.clone(), elems, dtype);
+    Ok(Tensor::from_storage(
+        Storage::Metal(storage),
+        shape,
+        hanzo_ml::op::BackpropOp::none(),
+        false,
+    ))
+}
+
+/// Fused hyper-connection gated mean on Metal: `(1/n) * sum_s sigmoid(g_s) * xn_s`.
+/// xn, g: [b, s, n, h] -> returns [b, s, h] in xn's dtype.
+#[cfg(feature = "metal")]
+pub fn hyper_mean_metal(xn: &Tensor, g: &Tensor) -> Result<Tensor> {
+    let (b, s, n, h) = xn.dims4()?;
+    let dtype = xn.dtype();
+    let type_suffix = match dtype {
+        DType::F16 => "half",
+        DType::BF16 => "bfloat16_t",
+        DType::F32 => "float",
+        _ => hanzo_ml::bail!("hyper_mean_metal: unsupported dtype {dtype:?}"),
+    };
+    let xn = xn.contiguous()?;
+    let g = if g.dtype() == dtype {
+        g.contiguous()?
+    } else {
+        g.to_dtype(dtype)?.contiguous()?
+    };
+
+    let Device::Metal(dev) = xn.device() else {
+        hanzo_ml::bail!("hyper_mean_metal: expected Metal device");
+    };
+    let num_tokens = b * s;
+    let out = alloc_metal_uninit(dev, (b, s, h), dtype, "hyper_mean")?;
+
+    let (xn_buf, xn_off) = metal_buffer_and_offset(&xn)?;
+    let (g_buf, g_off) = metal_buffer_and_offset(&g)?;
+    let (out_buf, out_off) = metal_buffer_and_offset(&out)?;
+
+    if use_zen6_dsl() {
+        dev.hyper_mean_dsl(
+            dtype,
+            (&xn_buf, xn_off),
+            (&g_buf, g_off),
+            (&out_buf, out_off),
+            num_tokens,
+            n,
+            h,
+        )?;
+        return Ok(out);
+    }
+
+    let pipeline = load_pipeline(dev.device(), &format!("hyper_mean_{type_suffix}"))?;
+    let encoder = dev.command_encoder()?;
+    let encoder: &ComputeCommandEncoder = encoder.as_ref();
+    encoder.set_compute_pipeline_state(&pipeline);
+    encoder.set_input_buffer(0, Some(&xn_buf), xn_off);
+    encoder.set_input_buffer(1, Some(&g_buf), g_off);
+    encoder.set_output_buffer(2, Some(&out_buf), out_off);
+
+    let nt_i = num_tokens as i32;
+    let n_i = n as i32;
+    let h_i = h as i32;
+    encoder.set_bytes(3, &nt_i);
+    encoder.set_bytes(4, &n_i);
+    encoder.set_bytes(5, &h_i);
+
+    let thread_groups = MTLSize {
+        width: h.div_ceil(256),
+        height: num_tokens,
+        depth: 1,
+    };
+    let threads_per_group = MTLSize {
+        width: 256,
+        height: 1,
+        depth: 1,
+    };
+    encoder.dispatch_thread_groups(thread_groups, threads_per_group);
+    Ok(out)
+}
+
+/// Fused hyper-connection combine on Metal: `x_s + 2 * sigmoid(inj_s / n) * y`.
+/// x: [b, s, n, h], y: [b, s, h], inj: [b, s, n] -> returns [b, s, n, h] in x's dtype.
+#[cfg(feature = "metal")]
+pub fn hyper_combine_metal(x: &Tensor, y: &Tensor, inj: &Tensor) -> Result<Tensor> {
+    let (b, s, n, h) = x.dims4()?;
+    let dtype = x.dtype();
+    let type_suffix = match dtype {
+        DType::F16 => "half",
+        DType::BF16 => "bfloat16_t",
+        DType::F32 => "float",
+        _ => hanzo_ml::bail!("hyper_combine_metal: unsupported dtype {dtype:?}"),
+    };
+    let x = x.contiguous()?;
+    let y = if y.dtype() == dtype {
+        y.contiguous()?
+    } else {
+        y.to_dtype(dtype)?.contiguous()?
+    };
+    let inj = if inj.dtype() == dtype {
+        inj.contiguous()?
+    } else {
+        inj.to_dtype(dtype)?.contiguous()?
+    };
+
+    let Device::Metal(dev) = x.device() else {
+        hanzo_ml::bail!("hyper_combine_metal: expected Metal device");
+    };
+    let num_tokens = b * s;
+    let out = alloc_metal_uninit(dev, (b, s, n, h), dtype, "hyper_combine")?;
+
+    let (x_buf, x_off) = metal_buffer_and_offset(&x)?;
+    let (y_buf, y_off) = metal_buffer_and_offset(&y)?;
+    let (inj_buf, inj_off) = metal_buffer_and_offset(&inj)?;
+    let (out_buf, out_off) = metal_buffer_and_offset(&out)?;
+
+    if use_zen6_dsl() {
+        dev.hyper_combine_dsl(
+            dtype,
+            (&x_buf, x_off),
+            (&y_buf, y_off),
+            (&inj_buf, inj_off),
+            (&out_buf, out_off),
+            num_tokens,
+            n,
+            h,
+        )?;
+        return Ok(out);
+    }
+
+    let pipeline = load_pipeline(dev.device(), &format!("hyper_combine_{type_suffix}"))?;
+    let encoder = dev.command_encoder()?;
+    let encoder: &ComputeCommandEncoder = encoder.as_ref();
+    encoder.set_compute_pipeline_state(&pipeline);
+    encoder.set_input_buffer(0, Some(&x_buf), x_off);
+    encoder.set_input_buffer(1, Some(&y_buf), y_off);
+    encoder.set_input_buffer(2, Some(&inj_buf), inj_off);
+    encoder.set_output_buffer(3, Some(&out_buf), out_off);
+
+    let nt_i = num_tokens as i32;
+    let n_i = n as i32;
+    let h_i = h as i32;
+    encoder.set_bytes(4, &nt_i);
+    encoder.set_bytes(5, &n_i);
+    encoder.set_bytes(6, &h_i);
+
+    let thread_groups = MTLSize {
+        width: h.div_ceil(256),
+        height: n,
+        depth: num_tokens,
+    };
+    let threads_per_group = MTLSize {
+        width: 256,
+        height: 1,
+        depth: 1,
+    };
+    encoder.dispatch_thread_groups(thread_groups, threads_per_group);
+    Ok(out)
+}
+
+/// Fused per-stream hyper-connection RMSNorm on Metal.
+/// x: [b, s, n, h] (F16/BF16/F32), weight: [n, h] (F32) -> [b, s, n, h] in x's dtype.
+#[cfg(feature = "metal")]
+pub fn hyper_rms_norm_metal(x: &Tensor, weight: &Tensor, eps: f32) -> Result<Tensor> {
+    let (b, s, n, h) = x.dims4()?;
+    let dtype = x.dtype();
+    let type_suffix = match dtype {
+        DType::F16 => "half",
+        DType::BF16 => "bfloat16_t",
+        DType::F32 => "float",
+        _ => hanzo_ml::bail!("hyper_rms_norm_metal: unsupported dtype {dtype:?}"),
+    };
+    let x = x.contiguous()?;
+    let weight = weight.to_dtype(DType::F32)?.contiguous()?;
+    let Device::Metal(dev) = x.device() else {
+        hanzo_ml::bail!("hyper_rms_norm_metal: expected Metal device");
+    };
+    let out = alloc_metal_uninit(dev, (b, s, n, h), dtype, "hyper_rms_norm")?;
+
+    let (x_buf, x_off) = metal_buffer_and_offset(&x)?;
+    let (w_buf, w_off) = metal_buffer_and_offset(&weight)?;
+    let (out_buf, out_off) = metal_buffer_and_offset(&out)?;
+
+    if use_zen6_dsl() {
+        dev.hyper_rms_norm_dsl(
+            dtype,
+            (&x_buf, x_off),
+            (&w_buf, w_off),
+            (&out_buf, out_off),
+            b * s,
+            n,
+            h,
+            eps,
+        )?;
+        return Ok(out);
+    }
+
+    let pipeline = load_pipeline(dev.device(), &format!("hyper_rms_norm_{type_suffix}"))?;
+    let encoder = dev.command_encoder()?;
+    let encoder: &ComputeCommandEncoder = encoder.as_ref();
+    encoder.set_compute_pipeline_state(&pipeline);
+    encoder.set_input_buffer(0, Some(&x_buf), x_off);
+    encoder.set_input_buffer(1, Some(&w_buf), w_off);
+    encoder.set_output_buffer(2, Some(&out_buf), out_off);
+
+    let n_i = n as i32;
+    let h_i = h as i32;
+    encoder.set_bytes(3, &n_i);
+    encoder.set_bytes(4, &h_i);
+    encoder.set_bytes(5, &eps);
+
+    let thread_groups = MTLSize {
+        width: n,
+        height: b * s,
+        depth: 1,
+    };
+    let threads_per_group = MTLSize {
+        width: 256,
+        height: 1,
+        depth: 1,
+    };
+    encoder.dispatch_thread_groups(thread_groups, threads_per_group);
+    Ok(out)
+}
+
+/// Fused `silu(r / n)` on Metal in f32, rounded once to r's dtype.
+#[cfg(feature = "metal")]
+pub fn hyper_silu_div_metal(r: &Tensor, n: usize) -> Result<Tensor> {
+    let dtype = r.dtype();
+    let type_suffix = match dtype {
+        DType::F16 => "half",
+        DType::BF16 => "bfloat16_t",
+        DType::F32 => "float",
+        _ => hanzo_ml::bail!("hyper_silu_div_metal: unsupported dtype {dtype:?}"),
+    };
+    let r = r.contiguous()?;
+    let total = r.elem_count();
+    let Device::Metal(dev) = r.device() else {
+        hanzo_ml::bail!("hyper_silu_div_metal: expected Metal device");
+    };
+    let out = alloc_metal_uninit(dev, r.shape().clone(), dtype, "hyper_silu_div")?;
+
+    let (r_buf, r_off) = metal_buffer_and_offset(&r)?;
+    let (out_buf, out_off) = metal_buffer_and_offset(&out)?;
+    let inv_n = 1.0f32 / (n as f32);
+
+    if use_zen6_dsl() {
+        dev.hyper_silu_div_dsl(dtype, (&r_buf, r_off), (&out_buf, out_off), total, inv_n)?;
+        return Ok(out);
+    }
+
+    let pipeline = load_pipeline(dev.device(), &format!("hyper_silu_div_{type_suffix}"))?;
+    let encoder = dev.command_encoder()?;
+    let encoder: &ComputeCommandEncoder = encoder.as_ref();
+    encoder.set_compute_pipeline_state(&pipeline);
+    encoder.set_input_buffer(0, Some(&r_buf), r_off);
+    encoder.set_output_buffer(1, Some(&out_buf), out_off);
+
+    let total_i = total as i32;
+    encoder.set_bytes(2, &total_i);
+    encoder.set_bytes(3, &inv_n);
+
+    let thread_groups = MTLSize {
+        width: total.div_ceil(256),
+        height: 1,
+        depth: 1,
+    };
+    let threads_per_group = MTLSize {
+        width: 256,
+        height: 1,
+        depth: 1,
+    };
+    encoder.dispatch_thread_groups(thread_groups, threads_per_group);
+    Ok(out)
+}
+
+/// Fused MoE softmax + top-k + optional renormalize on Metal (E <= 512).
+/// logits: [T, E] -> (indices [T, K] u32, scores [T, K] f32).
+#[cfg(feature = "metal")]
+pub fn moe_route_metal(logits: &Tensor, topk: usize, norm_topk: bool) -> Result<(Tensor, Tensor)> {
+    let (num_tokens, num_experts) = logits.dims2()?;
+    if num_experts > 512 {
+        hanzo_ml::bail!("moe_route_metal: num_experts {num_experts} > 512");
+    }
+    let logits = logits.to_dtype(DType::F32)?.contiguous()?;
+    let Device::Metal(dev) = logits.device() else {
+        hanzo_ml::bail!("moe_route_metal: expected Metal device");
+    };
+    let indices = alloc_metal_uninit(dev, (num_tokens, topk), DType::U32, "moe_route_idx")?;
+    let scores = alloc_metal_uninit(dev, (num_tokens, topk), DType::F32, "moe_route_sc")?;
+
+    let (l_buf, l_off) = metal_buffer_and_offset(&logits)?;
+    let (i_buf, i_off) = metal_buffer_and_offset(&indices)?;
+    let (s_buf, s_off) = metal_buffer_and_offset(&scores)?;
+
+    if use_zen6_dsl() {
+        dev.moe_route_dsl(
+            (&l_buf, l_off),
+            (&i_buf, i_off),
+            (&s_buf, s_off),
+            num_tokens,
+            num_experts,
+            topk,
+            norm_topk,
+        )?;
+        return Ok((indices, scores));
+    }
+
+    let pipeline = load_pipeline(dev.device(), "moe_route_f32")?;
+    let encoder = dev.command_encoder()?;
+    let encoder: &ComputeCommandEncoder = encoder.as_ref();
+    encoder.set_compute_pipeline_state(&pipeline);
+    encoder.set_input_buffer(0, Some(&l_buf), l_off);
+    encoder.set_output_buffer(1, Some(&i_buf), i_off);
+    encoder.set_output_buffer(2, Some(&s_buf), s_off);
+
+    let e_i = num_experts as i32;
+    let k_i = topk as i32;
+    let norm_i: i32 = if norm_topk { 1 } else { 0 };
+    encoder.set_bytes(3, &e_i);
+    encoder.set_bytes(4, &k_i);
+    encoder.set_bytes(5, &norm_i);
+
+    let thread_groups = MTLSize {
+        width: num_tokens,
+        height: 1,
+        depth: 1,
+    };
+    let threads_per_group = MTLSize {
+        width: 32,
+        height: 1,
+        depth: 1,
+    };
+    encoder.dispatch_thread_groups(thread_groups, threads_per_group);
+    Ok((indices, scores))
+}
+
+/// Fused single-step GDN decode mixer on Metal (batch=1, seq=1, head_k_dim=128, head_v_dim=128).
+/// Combines: gating (beta, decay) + L2-norm(q,k) + tile + in-place state recurrence + Gated RMSNorm.
+/// Updates `state` IN PLACE and returns `[1, 1, num_v_heads * 128]` in `out_dtype`.
+#[cfg(feature = "metal")]
+#[allow(clippy::too_many_arguments)]
+pub fn gdn_decode_mixer_128_metal(
+    mixed_qkv: &Tensor,
+    a: &Tensor,
+    b: &Tensor,
+    z: &Tensor,
+    neg_exp_a: &Tensor,
+    dt_bias: &Tensor,
+    norm_w: &Tensor,
+    state: &mut Tensor,
+    num_k_heads: usize,
+    num_v_heads: usize,
+    eps: f32,
+    use_sigmoid: bool,
+    out_dtype: DType,
+) -> Result<Tensor> {
+    let type_suffix = match out_dtype {
+        DType::F32 => "float",
+        DType::BF16 => "bfloat16_t",
+        DType::F16 => "half",
+        _ => hanzo_ml::bail!("gdn_decode_mixer_128_metal: unsupported out_dtype {out_dtype:?}"),
+    };
+    let mixed_qkv = mixed_qkv.to_dtype(DType::F32)?.contiguous()?;
+    let a = a.to_dtype(DType::F32)?.contiguous()?;
+    let b = b.to_dtype(DType::F32)?.contiguous()?;
+    let z = z.to_dtype(DType::F32)?.contiguous()?;
+    let neg_exp_a = neg_exp_a.to_dtype(DType::F32)?.contiguous()?;
+    let dt_bias = dt_bias.to_dtype(DType::F32)?.contiguous()?;
+    let norm_w = norm_w.to_dtype(DType::F32)?.contiguous()?;
+
+    let Device::Metal(dev) = mixed_qkv.device() else {
+        hanzo_ml::bail!("gdn_decode_mixer_128_metal: expected Metal device");
+    };
+    let out = alloc_metal_uninit(dev, (1, 1, num_v_heads * 128), out_dtype, "gdn_mixer_128")?;
+
+    let (qkv_buf, qkv_off) = metal_buffer_and_offset(&mixed_qkv)?;
+    let (a_buf, a_off) = metal_buffer_and_offset(&a)?;
+    let (b_buf, b_off) = metal_buffer_and_offset(&b)?;
+    let (z_buf, z_off) = metal_buffer_and_offset(&z)?;
+    let (nea_buf, nea_off) = metal_buffer_and_offset(&neg_exp_a)?;
+    let (dtb_buf, dtb_off) = metal_buffer_and_offset(&dt_bias)?;
+    let (nw_buf, nw_off) = metal_buffer_and_offset(&norm_w)?;
+    let (st_buf, st_off) = metal_buffer_and_offset(state)?;
+    let (out_buf, out_off) = metal_buffer_and_offset(&out)?;
+
+    if use_zen6_dsl() {
+        dev.gdn_decode_mixer_128_dsl(
+            out_dtype,
+            (&qkv_buf, qkv_off),
+            (&a_buf, a_off),
+            (&b_buf, b_off),
+            (&z_buf, z_off),
+            (&nea_buf, nea_off),
+            (&dtb_buf, dtb_off),
+            (&nw_buf, nw_off),
+            (&st_buf, st_off),
+            (&out_buf, out_off),
+            num_k_heads,
+            num_v_heads,
+            eps,
+            use_sigmoid,
+        )?;
+        return Ok(out);
+    }
+
+    let pipeline = load_pipeline(dev.device(), &format!("gdn_decode_mixer_128_{type_suffix}"))?;
+    let encoder = dev.command_encoder()?;
+    let encoder: &ComputeCommandEncoder = encoder.as_ref();
+    encoder.set_compute_pipeline_state(&pipeline);
+    encoder.set_input_buffer(0, Some(&qkv_buf), qkv_off);
+    encoder.set_input_buffer(1, Some(&a_buf), a_off);
+    encoder.set_input_buffer(2, Some(&b_buf), b_off);
+    encoder.set_input_buffer(3, Some(&z_buf), z_off);
+    encoder.set_input_buffer(4, Some(&nea_buf), nea_off);
+    encoder.set_input_buffer(5, Some(&dtb_buf), dtb_off);
+    encoder.set_input_buffer(6, Some(&nw_buf), nw_off);
+    encoder.set_output_buffer(7, Some(&st_buf), st_off);
+    encoder.set_output_buffer(8, Some(&out_buf), out_off);
+
+    let nk_i = num_k_heads as i32;
+    let sig_i: i32 = if use_sigmoid { 1 } else { 0 };
+    encoder.set_bytes(9, &nk_i);
+    encoder.set_bytes(10, &eps);
+    encoder.set_bytes(11, &sig_i);
+
+    let thread_groups = MTLSize {
+        width: num_v_heads,
+        height: 1,
+        depth: 1,
+    };
+    let threads_per_group = MTLSize {
+        width: 128,
+        height: 1,
+        depth: 1,
+    };
+    encoder.dispatch_thread_groups(thread_groups, threads_per_group);
+    Ok(out)
+}
+
+/// Fused per-head RMSNorm + partial NeoX RoPE on Metal.
+/// x: [B, H, S, D], weight: [D] (f32), cos/sin: [B, S, half] -> [B, H, S, D] in x's dtype.
+#[cfg(feature = "metal")]
+pub fn qk_norm_partial_rope_metal(
+    x: &Tensor,
+    weight: &Tensor,
+    cos: &Tensor,
+    sin: &Tensor,
+    eps: f32,
+) -> Result<Tensor> {
+    let (b, h, s, d) = x.dims4()?;
+    let half_rot = cos.dim(2)?;
+    if 2 * half_rot > 256 {
+        hanzo_ml::bail!("qk_norm_partial_rope_metal: rot_dim {} > 256", 2 * half_rot);
+    }
+    let dtype = x.dtype();
+    let type_suffix = match dtype {
+        DType::F16 => "half",
+        DType::BF16 => "bfloat16_t",
+        DType::F32 => "float",
+        _ => hanzo_ml::bail!("qk_norm_partial_rope_metal: unsupported dtype {dtype:?}"),
+    };
+    let x = x.contiguous()?;
+    let weight = weight.to_dtype(DType::F32)?.contiguous()?;
+    let cos = cos.to_dtype(DType::F32)?.contiguous()?;
+    let sin = sin.to_dtype(DType::F32)?.contiguous()?;
+
+    let Device::Metal(dev) = x.device() else {
+        hanzo_ml::bail!("qk_norm_partial_rope_metal: expected Metal device");
+    };
+    let out = alloc_metal_uninit(dev, (b, h, s, d), dtype, "qk_norm_rope")?;
+
+    let (x_buf, x_off) = metal_buffer_and_offset(&x)?;
+    let (w_buf, w_off) = metal_buffer_and_offset(&weight)?;
+    let (c_buf, c_off) = metal_buffer_and_offset(&cos)?;
+    let (s_buf, s_off) = metal_buffer_and_offset(&sin)?;
+    let (out_buf, out_off) = metal_buffer_and_offset(&out)?;
+
+    if use_zen6_dsl() {
+        dev.qk_norm_partial_rope_dsl(
+            dtype,
+            (&x_buf, x_off),
+            (&w_buf, w_off),
+            (&c_buf, c_off),
+            (&s_buf, s_off),
+            (&out_buf, out_off),
+            b,
+            h,
+            s,
+            d,
+            half_rot,
+            eps,
+        )?;
+        return Ok(out);
+    }
+
+    let pipeline = load_pipeline(dev.device(), &format!("qk_norm_partial_rope_{type_suffix}"))?;
+    let encoder = dev.command_encoder()?;
+    let encoder: &ComputeCommandEncoder = encoder.as_ref();
+    encoder.set_compute_pipeline_state(&pipeline);
+    encoder.set_input_buffer(0, Some(&x_buf), x_off);
+    encoder.set_input_buffer(1, Some(&w_buf), w_off);
+    encoder.set_input_buffer(2, Some(&c_buf), c_off);
+    encoder.set_input_buffer(3, Some(&s_buf), s_off);
+    encoder.set_output_buffer(4, Some(&out_buf), out_off);
+
+    let h_i = h as i32;
+    let s_i = s as i32;
+    let d_i = d as i32;
+    let half_i = half_rot as i32;
+    encoder.set_bytes(5, &h_i);
+    encoder.set_bytes(6, &s_i);
+    encoder.set_bytes(7, &d_i);
+    encoder.set_bytes(8, &half_i);
+    encoder.set_bytes(9, &eps);
+
+    let thread_groups = MTLSize {
+        width: h,
+        height: s,
+        depth: b,
+    };
+    let threads_per_group = MTLSize {
+        width: 256,
+        height: 1,
+        depth: 1,
+    };
+    encoder.dispatch_thread_groups(thread_groups, threads_per_group);
+    Ok(out)
+}
+
+/// Fused `y * sigmoid(gate)` on Metal (same shape & dtype).
+#[cfg(feature = "metal")]
+pub fn mul_sigmoid_metal(y: &Tensor, gate: &Tensor) -> Result<Tensor> {
+    let dtype = y.dtype();
+    let type_suffix = match dtype {
+        DType::F16 => "half",
+        DType::BF16 => "bfloat16_t",
+        DType::F32 => "float",
+        _ => hanzo_ml::bail!("mul_sigmoid_metal: unsupported dtype {dtype:?}"),
+    };
+    let y = y.contiguous()?;
+    let gate = if gate.dtype() == dtype {
+        gate.contiguous()?
+    } else {
+        gate.to_dtype(dtype)?.contiguous()?
+    };
+    let total = y.elem_count();
+    let Device::Metal(dev) = y.device() else {
+        hanzo_ml::bail!("mul_sigmoid_metal: expected Metal device");
+    };
+    let out = alloc_metal_uninit(dev, y.shape().clone(), dtype, "mul_sigmoid")?;
+
+    let (y_buf, y_off) = metal_buffer_and_offset(&y)?;
+    let (g_buf, g_off) = metal_buffer_and_offset(&gate)?;
+    let (out_buf, out_off) = metal_buffer_and_offset(&out)?;
+
+    if use_zen6_dsl() {
+        dev.mul_sigmoid_dsl(dtype, (&y_buf, y_off), (&g_buf, g_off), (&out_buf, out_off), total)?;
+        return Ok(out);
+    }
+
+    let pipeline = load_pipeline(dev.device(), &format!("mul_sigmoid_{type_suffix}"))?;
+    let encoder = dev.command_encoder()?;
+    let encoder: &ComputeCommandEncoder = encoder.as_ref();
+    encoder.set_compute_pipeline_state(&pipeline);
+    encoder.set_input_buffer(0, Some(&y_buf), y_off);
+    encoder.set_input_buffer(1, Some(&g_buf), g_off);
+    encoder.set_output_buffer(2, Some(&out_buf), out_off);
+
+    let total_i = total as i32;
+    encoder.set_bytes(3, &total_i);
+
+    let thread_groups = MTLSize {
+        width: total.div_ceil(256),
+        height: 1,
+        depth: 1,
+    };
+    let threads_per_group = MTLSize {
+        width: 256,
+        height: 1,
+        depth: 1,
+    };
+    encoder.dispatch_thread_groups(thread_groups, threads_per_group);
+    Ok(out)
 }
 
 #[cfg(all(test, feature = "metal"))]

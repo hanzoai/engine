@@ -41,7 +41,7 @@ rust-version = "1.88"
 [workspace.dependencies]
 openssl = { version = "0.10", features = ["vendored"] }
 # Hanzo ML crates.
-hanzo-ml = { version = "0.11.124" }
+hanzo-ml = { version = "0.11.125" }
 hanzo-nn = { version = "0.11.51" }
 hanzo-transformers = { version = "0.11.20" }
 hanzo-flash-attn = { version = "0.11.38" }
@@ -258,4 +258,9 @@ debug = true
 [profile.dev]
 debug = true
 opt-level = 3
+
+[patch.crates-io]
+hanzo-metal-kernels = { git = "https://github.com/hanzoai/ml.git", rev = "448071f558" }
+hanzo-ml = { git = "https://github.com/hanzoai/ml.git", rev = "448071f558" }
+
 

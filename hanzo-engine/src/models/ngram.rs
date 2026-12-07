@@ -95,6 +95,44 @@ impl Hash {
         )
     }
 
+    /// Reconstruct the n-gram hash constants deterministically from `TextConfig` (as MLX
+    /// pre-sanitized checkpoints omit the constant buffers).
+    pub(crate) fn from_config(text: &crate::models::zen6::TextConfig) -> Result<Self> {
+        const GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
+        const M1: u64 = 0xBF58_476D_1CE4_E5B9;
+        const M2: u64 = 0x94D0_49BB_1331_11EB;
+        let splitmix64 = |mut v: u64| -> u64 {
+            v = v.wrapping_add(GAMMA);
+            v = (v ^ (v >> 30)).wrapping_mul(M1);
+            v = (v ^ (v >> 27)).wrapping_mul(M2);
+            v ^ (v >> 31)
+        };
+        let half = (((1u64 << 63) - 1) / (text.vocab_size.max(1) as u64) / 2).max(1);
+        let mult: Vec<u64> = (0..text.ngram_size)
+            .map(|i| {
+                let s = text.seed.wrapping_add(GAMMA.wrapping_mul((i + 1) as u64));
+                2 * (splitmix64(s) % half) + 1
+            })
+            .collect();
+        let size = text.ngram_head_sizes();
+        let mut offset = Vec::with_capacity(size.len());
+        let mut acc = 0u64;
+        for &s in &size {
+            offset.push(acc);
+            acc += s;
+        }
+        Self::checked(
+            Self {
+                eos: text.eos_token_id,
+                heads: text.heads_per_ngram,
+                mult,
+                offset,
+                size,
+            },
+            Some(text.ngram_size),
+        )
+    }
+
     /// `hash` if its tables sit end to end, every row fits a u32 id and the counts agree.
     fn checked(hash: Self, order: Option<usize>) -> Result<Self> {
         let order = order.unwrap_or(hash.mult.len());
@@ -267,11 +305,239 @@ impl Fp8Table {
     }
 }
 
+/// Per-head AFQ-quantized n-gram tables (`ngram_embedding.{0..H-1}.{weight,scales,biases}`)
+/// memory-mapped on the host so only the queried rows are copied and dequantized per step.
+struct AfqHeadShard {
+    w_map: Arc<memmap2::Mmap>,
+    w_start: usize,
+    s_map: Arc<memmap2::Mmap>,
+    s_start: usize,
+    b_map: Arc<memmap2::Mmap>,
+    b_start: usize,
+    rows: usize,
+}
+
+pub(crate) struct AfqTable {
+    heads: Vec<AfqHeadShard>,
+    /// Packed `u32` words per row (`head_dim * bits / 32`).
+    w_cols: usize,
+    /// Scale/bias elements per row (`head_dim / group_size`).
+    s_cols: usize,
+    scale_dtype: DType,
+    bits: hanzo_quant::AfqBits,
+    group_size: hanzo_quant::AfqGroupSize,
+}
+
+impl AfqTable {
+    pub(crate) fn open(
+        weights: &[std::path::PathBuf],
+        prefix: &str,
+        num_heads: usize,
+        bits: usize,
+        group_size: usize,
+    ) -> Result<Self> {
+        use std::collections::HashMap;
+        use std::io::Read;
+
+        struct TensorLoc {
+            map: Arc<memmap2::Mmap>,
+            dtype: String,
+            shape: Vec<usize>,
+            start: usize,
+            stop: usize,
+        }
+
+        let mut locs: HashMap<String, TensorLoc> = HashMap::new();
+        let wanted_prefix = format!("{prefix}.");
+        for path in weights {
+            let mut f = std::fs::File::open(path).map_err(hanzo_ml::Error::wrap)?;
+            let mut len = [0u8; 8];
+            f.read_exact(&mut len).map_err(hanzo_ml::Error::wrap)?;
+            let n = u64::from_le_bytes(len) as usize;
+            let mut buf = vec![0u8; n];
+            f.read_exact(&mut buf).map_err(hanzo_ml::Error::wrap)?;
+            let header: HashMap<String, serde_json::Value> =
+                serde_json::from_slice(&buf).map_err(hanzo_ml::Error::wrap)?;
+            let matches: Vec<(String, String, Vec<usize>, usize, usize)> = header
+                .into_iter()
+                .filter_map(|(name, v)| {
+                    if !name.starts_with(&wanted_prefix) {
+                        return None;
+                    }
+                    let off = v.get("data_offsets")?.as_array()?;
+                    let dtype = v.get("dtype")?.as_str()?.to_string();
+                    let shape = v
+                        .get("shape")?
+                        .as_array()?
+                        .iter()
+                        .map(|d| d.as_u64().unwrap_or(0) as usize)
+                        .collect();
+                    Some((
+                        name,
+                        dtype,
+                        shape,
+                        8 + n + off[0].as_u64()? as usize,
+                        8 + n + off[1].as_u64()? as usize,
+                    ))
+                })
+                .collect();
+            if matches.is_empty() {
+                continue;
+            }
+            let map = Arc::new(unsafe { memmap2::Mmap::map(&f).map_err(hanzo_ml::Error::wrap)? });
+            for (name, dtype, shape, start, stop) in matches {
+                #[cfg(unix)]
+                {
+                    let page = 4096;
+                    let lo = start / page * page;
+                    if stop > lo {
+                        unsafe {
+                            libc::madvise(
+                                map.as_ptr().add(lo) as *mut libc::c_void,
+                                stop - lo,
+                                libc::MADV_RANDOM,
+                            );
+                        }
+                    }
+                }
+                locs.insert(
+                    name,
+                    TensorLoc {
+                        map: Arc::clone(&map),
+                        dtype,
+                        shape,
+                        start,
+                        stop,
+                    },
+                );
+            }
+        }
+
+        let mut heads = Vec::with_capacity(num_heads);
+        let mut w_cols = 0usize;
+        let mut s_cols = 0usize;
+        let mut scale_dtype = DType::BF16;
+
+        for h in 0..num_heads {
+            let wk = format!("{prefix}.{h}.weight");
+            let sk = format!("{prefix}.{h}.scales");
+            let bk = format!("{prefix}.{h}.biases");
+            let w = locs
+                .get(&wk)
+                .ok_or_else(|| hanzo_ml::Error::Msg(format!("missing {wk}")))?;
+            let s = locs
+                .get(&sk)
+                .ok_or_else(|| hanzo_ml::Error::Msg(format!("missing {sk}")))?;
+            let b = locs
+                .get(&bk)
+                .ok_or_else(|| hanzo_ml::Error::Msg(format!("missing {bk}")))?;
+            if w.dtype != "U32" || w.shape.len() != 2 {
+                bail!("{wk} is {} {:?}, expected 2-D U32", w.dtype, w.shape);
+            }
+            if s.shape.len() != 2 || b.shape != s.shape || s.shape[0] != w.shape[0] {
+                bail!("{sk}/{bk} shape mismatch with {wk}");
+            }
+            let sd = match s.dtype.as_str() {
+                "BF16" => DType::BF16,
+                "F16" => DType::F16,
+                "F32" => DType::F32,
+                other => bail!("{sk} unsupported scale dtype {other}"),
+            };
+            if h == 0 {
+                w_cols = w.shape[1];
+                s_cols = s.shape[1];
+                scale_dtype = sd;
+            } else if w.shape[1] != w_cols || s.shape[1] != s_cols || sd != scale_dtype {
+                bail!("{wk} width/dtype mismatch across n-gram heads");
+            }
+            let _ = (w.stop, s.stop, b.stop);
+            heads.push(AfqHeadShard {
+                w_map: Arc::clone(&w.map),
+                w_start: w.start,
+                s_map: Arc::clone(&s.map),
+                s_start: s.start,
+                b_map: Arc::clone(&b.map),
+                b_start: b.start,
+                rows: w.shape[0],
+            });
+        }
+
+        Ok(Self {
+            heads,
+            w_cols,
+            s_cols,
+            scale_dtype,
+            bits: hanzo_quant::AfqBits::try_from(bits)?,
+            group_size: hanzo_quant::AfqGroupSize::try_from(group_size)?,
+        })
+    }
+
+    fn gather_dequant(
+        &self,
+        global_rows: &[u32],
+        offsets: &[u64],
+        batch: usize,
+        seq: usize,
+        dev: &Device,
+    ) -> Result<Tensor> {
+        let num_heads = self.heads.len();
+        let total_rows = global_rows.len();
+        let w_row_bytes = self.w_cols * 4;
+        let s_row_bytes = self.s_cols * self.scale_dtype.size_in_bytes();
+
+        let mut w_bytes = Vec::with_capacity(total_rows * w_row_bytes);
+        let mut s_bytes = Vec::with_capacity(total_rows * s_row_bytes);
+        let mut b_bytes = Vec::with_capacity(total_rows * s_row_bytes);
+
+        for (idx, &gr) in global_rows.iter().enumerate() {
+            let h = idx % num_heads;
+            let local = (u64::from(gr) - offsets[h]) as usize;
+            let head = &self.heads[h];
+            if local >= head.rows {
+                bail!("n-gram head {h} row {local} >= {}", head.rows);
+            }
+            let wa = head.w_start + local * w_row_bytes;
+            let sa = head.s_start + local * s_row_bytes;
+            let ba = head.b_start + local * s_row_bytes;
+            w_bytes.extend_from_slice(&head.w_map[wa..wa + w_row_bytes]);
+            s_bytes.extend_from_slice(&head.s_map[sa..sa + s_row_bytes]);
+            b_bytes.extend_from_slice(&head.b_map[ba..ba + s_row_bytes]);
+        }
+
+        let w_t = Tensor::from_raw_buffer(
+            &w_bytes,
+            DType::U32,
+            &[total_rows, self.w_cols],
+            &Device::Cpu,
+        )?
+        .to_device(dev)?;
+        let s_t = Tensor::from_raw_buffer(
+            &s_bytes,
+            self.scale_dtype,
+            &[total_rows, self.s_cols],
+            &Device::Cpu,
+        )?
+        .to_device(dev)?;
+        let b_t = Tensor::from_raw_buffer(
+            &b_bytes,
+            self.scale_dtype,
+            &[total_rows, self.s_cols],
+            &Device::Cpu,
+        )?
+        .to_device(dev)?;
+        let deq = hanzo_quant::afq_dequantize_op(&w_t, &s_t, &b_t, self.group_size, self.bits)?;
+        let head_dim = deq.dim(1)?;
+        deq.reshape((batch, seq, num_heads * head_dim))?
+            .to_dtype(DType::BF16)
+    }
+}
+
 /// The table rows the hash picks from.
 pub(crate) enum Table {
     /// `per_layer_token_embd`, (rows, width), left on the CPU where the mmap serves it.
     Gguf(QTensor),
     Fp8(Fp8Table),
+    Afq(AfqTable),
 }
 
 /// The n-gram block: the hash, its table, and the gate + dilated conv that turn the gathered rows
@@ -331,28 +597,62 @@ impl Ngram {
         table: Fp8Table,
         eps: f64,
     ) -> Result<Self> {
+        let host = vb.clone().set_device(Device::Cpu);
+        let key = host.get_unchecked_dtype("key_proj.weight", DType::F32)?;
+        let value = host.get_unchecked_dtype("value_proj.weight", DType::F32)?;
+        Self::new_with_quant(
+            vb,
+            hash,
+            Table::Fp8(table),
+            eps,
+            &None,
+            false,
+            key.dim(1)?,
+            value.dim(0)?,
+            key.dim(0)? / value.dim(0)?,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_with_quant(
+        vb: &hanzo_quant::ShardedVarBuilder,
+        hash: Hash,
+        table: Table,
+        eps: f64,
+        quant: &Option<hanzo_quant::QuantizedConfig>,
+        folded: bool,
+        embed_dim: usize,
+        hidden: usize,
+        streams: usize,
+    ) -> Result<Self> {
         let dev = vb.device().clone();
         let host = vb.clone().set_device(Device::Cpu);
         let w = |name: &str| host.get_unchecked_dtype(&format!("{name}.weight"), DType::F32);
-        let key = w("key_proj")?;
-        let value = w("value_proj")?;
-        let lin = |name: &str, t: &Tensor| {
-            hanzo_quant::linear_no_bias(t.dim(1)?, t.dim(0)?, &None, vb.pp(name))
+        let gemma = |name: &str| -> Result<Tensor> {
+            let t = w(name)?.to_device(&dev)?;
+            if folded {
+                Ok(t)
+            } else {
+                t + 1.0
+            }
         };
-        let gemma = |name: &str| -> Result<Tensor> { w(name)?.to_device(&dev)? + 1.0 };
-        let conv = w("conv1d")?
-            .squeeze(1)?
-            .to_dtype(DType::BF16)?
-            .to_device(&dev)?;
+        let conv_raw = w("conv1d")?;
+        let conv = if conv_raw.dims().get(1) == Some(&1) {
+            conv_raw.squeeze(1)?
+        } else {
+            conv_raw.squeeze(2)?
+        }
+        .to_dtype(DType::BF16)?
+        .to_device(&dev)?;
         Ok(Self {
-            key: lin("key_proj", &key)?,
-            value: lin("value_proj", &value)?,
+            key: hanzo_quant::linear_no_bias(embed_dim, streams * hidden, quant, vb.pp("key_proj"))?,
+            value: hanzo_quant::linear_no_bias(embed_dim, hidden, quant, vb.pp("value_proj"))?,
             norm_query: gemma("norm_query")?,
             norm_key: gemma("norm_key")?,
             norm_conv: gemma("norm_conv")?,
             conv,
             hash,
-            table: Table::Fp8(table),
+            table,
             eps,
         })
     }
@@ -422,6 +722,7 @@ impl Ngram {
                 .affine(f64::from(table.scale), 0.0)?
                 .to_dtype(DType::BF16)
             }
+            Table::Afq(table) => table.gather_dequant(&rows, &self.hash.offset, ids.len(), seq, dev),
         }
     }
 
@@ -430,7 +731,7 @@ impl Ngram {
     pub(crate) fn row_bytes(&self, prior: &[u32], chunk: &[u32]) -> Result<Vec<u8>> {
         match &self.table {
             Table::Fp8(t) => t.bytes(&self.hash.rows(prior, chunk)),
-            Table::Gguf(_) => bail!("row bytes of a GGUF table"),
+            Table::Gguf(_) | Table::Afq(_) => bail!("row bytes of a non-FP8 table"),
         }
     }
 

@@ -51,10 +51,10 @@ type Pipelines = HashMap<(String, Option<ConstantValues>), ComputePipelineState>
 
 static LIBRARY: OnceLock<Library> = OnceLock::new();
 
+static PIPELINES: OnceLock<RwLock<Pipelines>> = OnceLock::new();
+
 #[derive(Debug)]
-pub struct Kernels {
-    pipelines: RwLock<Pipelines>,
-}
+pub struct Kernels;
 
 impl Default for Kernels {
     fn default() -> Self {
@@ -64,8 +64,11 @@ impl Default for Kernels {
 
 impl Kernels {
     pub fn new() -> Self {
-        let pipelines = RwLock::new(Pipelines::new());
-        Self { pipelines }
+        Self
+    }
+
+    fn pipelines(&self) -> &'static RwLock<Pipelines> {
+        PIPELINES.get_or_init(|| RwLock::new(Pipelines::new()))
     }
 
     /// Load the library from precompiled metallib, falling back to runtime compilation if needed.
@@ -305,20 +308,25 @@ impl Kernels {
         name: String,
         constants: Option<ConstantValues>,
     ) -> Result<ComputePipelineState, MetalKernelError> {
-        let mut pipelines = self.pipelines.write()?;
+        let pipelines_lock = self.pipelines();
         let key = (name, constants);
-        if let Some(pipeline) = pipelines.get(&key) {
-            Ok(pipeline.clone())
-        } else {
-            let (name, constants) = key;
-            let func = self.load_function(device, name.clone(), constants.as_ref())?;
-            let pipeline = device
-                .new_compute_pipeline_state_with_function(&func)
-                .map_err(|e| MetalKernelError::FailedToCreatePipeline(format!("{name}: {e}")))?;
-            pipelines.insert((name, constants), pipeline.clone());
-
-            Ok(pipeline)
+        {
+            let pipelines = pipelines_lock.read()?;
+            if let Some(pipeline) = pipelines.get(&key) {
+                return Ok(pipeline.clone());
+            }
         }
+        let mut pipelines = pipelines_lock.write()?;
+        if let Some(pipeline) = pipelines.get(&key) {
+            return Ok(pipeline.clone());
+        }
+        let (name, constants) = key;
+        let func = self.load_function(device, name.clone(), constants.as_ref())?;
+        let pipeline = device
+            .new_compute_pipeline_state_with_function(&func)
+            .map_err(|e| MetalKernelError::FailedToCreatePipeline(format!("{name}: {e}")))?;
+        pipelines.insert((name, constants), pipeline.clone());
+        Ok(pipeline)
     }
 
     /// Load the give pipeline
