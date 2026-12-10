@@ -151,6 +151,235 @@ pub fn hybrid_prefix_cache_enabled() -> bool {
     }
 }
 
+pub const ENV_ENGINE_HYBRID_RESIDENCY_POLICY: &str = "ENGINE_HYBRID_RESIDENCY_POLICY";
+/// Default GPU VRAM budget for hot Per-Layer Embedding (PLE) / N-gram tables before cold tables
+/// spill to pinned host memory with a GPU-resident MVCC `SparseMemoryOverlay`.
+pub const DEFAULT_PLE_GPU_BUDGET_BYTES: usize = 512 * 1024 * 1024;
+
+/// Precision stability floor for recurrent hybrid state surfaces (GDN state matrix + Conv1D ring).
+///
+/// Sub-16-bit formats (FP8/INT8/INT4) accumulate exponential drift across long recurrent horizons
+/// and are explicitly rejected/clamped up to at least BF16 (default FP32).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RecurrentPrecisionFloor {
+    /// Keep GDN recurrent state and Conv1D ring in FP32 for long-horizon stability (default).
+    #[default]
+    Fp32,
+    /// Allow BF16 recurrent state when VRAM-constrained, clamping any sub-16-bit request up to BF16.
+    Bf16,
+}
+
+impl RecurrentPrecisionFloor {
+    /// Minimum permitted storage dtype for recurrent / conv state.
+    pub fn min_dtype(self) -> DType {
+        match self {
+            Self::Fp32 => DType::F32,
+            Self::Bf16 => DType::BF16,
+        }
+    }
+
+    /// Enforce the stability floor on a requested state dtype (clamps FP8/U8/F16/etc. safely).
+    pub fn enforce_state_dtype(self, requested: DType) -> DType {
+        match self {
+            Self::Fp32 => DType::F32,
+            Self::Bf16 => match requested {
+                DType::F32 | DType::F64 => DType::F32,
+                DType::BF16 | DType::F16 => DType::BF16,
+                _ => DType::BF16,
+            },
+        }
+    }
+
+    /// Validate that a caller-requested recurrent/conv state dtype meets the stability floor.
+    pub fn validate_state_dtype(self, requested: DType) -> Result<DType> {
+        let ok = match self {
+            Self::Fp32 => matches!(requested, DType::F32 | DType::F64),
+            Self::Bf16 => matches!(requested, DType::BF16 | DType::F32 | DType::F64),
+        };
+        if !ok {
+            hanzo_ml::bail!(
+                "recurrent state dtype {requested:?} violates stability floor {self:?} (min {:?})",
+                self.min_dtype()
+            );
+        }
+        Ok(requested)
+    }
+}
+
+/// Residency tiering policy for Per-Layer Embedding (PLE) / N-gram tables.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PleResidencyTier {
+    /// Keep the full PLE/N-gram table resident in GPU VRAM.
+    GpuHot,
+    /// Keep immutable base PLE table in pinned host memory with a compact GPU-resident MVCC
+    /// `SparseMemoryOverlay` for hot overrides.
+    HostPinnedOverlay,
+    /// Automatically keep tables `<= gpu_budget_bytes` GPU-hot and tier larger tables to pinned host.
+    Auto { gpu_budget_bytes: usize },
+}
+
+impl Default for PleResidencyTier {
+    fn default() -> Self {
+        Self::Auto {
+            gpu_budget_bytes: DEFAULT_PLE_GPU_BUDGET_BYTES,
+        }
+    }
+}
+
+impl PleResidencyTier {
+    /// Resolve the effective residency tier for a PLE/N-gram table of `table_bytes`.
+    pub fn resolve(self, table_bytes: usize) -> Self {
+        match self {
+            Self::GpuHot => Self::GpuHot,
+            Self::HostPinnedOverlay => Self::HostPinnedOverlay,
+            Self::Auto { gpu_budget_bytes } => {
+                if table_bytes <= gpu_budget_bytes {
+                    Self::GpuHot
+                } else {
+                    Self::HostPinnedOverlay
+                }
+            }
+        }
+    }
+}
+
+/// Unified per-surface residency & compression policy for Qwen4 / Zen 7 hybrid architectures:
+/// - Attention KV pages follow [`KvPhasePolicy`] (BF16 prefill, FP8 E4M3 decode above threshold).
+/// - GDN recurrent + Conv1D state obey [`RecurrentPrecisionFloor`] (>= BF16 / default FP32).
+/// - PLE / N-gram tables obey [`PleResidencyTier`] (GPU-hot vs pinned host + GPU MVCC overlay).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HybridResidencyPolicy {
+    pub kv: KvPhasePolicy,
+    pub recurrent_floor: RecurrentPrecisionFloor,
+    pub ple: PleResidencyTier,
+}
+
+/// Exact per-surface VRAM & host byte accounting produced by [`HybridResidencyPolicy::estimate_budget`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HybridResidencyBudget {
+    pub kv_vram_bytes: usize,
+    pub gdn_recurrent_vram_bytes: usize,
+    pub gdn_conv_vram_bytes: usize,
+    pub ple_vram_bytes: usize,
+    pub ple_host_bytes: usize,
+    pub total_vram_bytes: usize,
+    /// Baseline VRAM if KV pages, GDN state, and PLE tables were all kept uncompressed in GPU VRAM.
+    pub naive_vram_bytes: usize,
+}
+
+impl HybridResidencyBudget {
+    /// Fractional VRAM reduction vs naive all-GPU BF16/FP32 residency in `[0.0, 1.0]`.
+    pub fn vram_reduction_ratio(&self) -> f64 {
+        if self.naive_vram_bytes == 0 || self.total_vram_bytes >= self.naive_vram_bytes {
+            return 0.0;
+        }
+        1.0 - (self.total_vram_bytes as f64 / self.naive_vram_bytes as f64)
+    }
+}
+
+/// Architectural dimensions for estimating per-request hybrid-state VRAM budgets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HybridBudgetDims {
+    pub context_len: usize,
+    pub kv_layers: usize,
+    pub kv_heads: usize,
+    pub kv_head_dim: usize,
+    pub gdn_layers: usize,
+    pub gdn_v_heads: usize,
+    pub gdn_k_dim: usize,
+    pub gdn_v_dim: usize,
+    pub gdn_conv_channels: usize,
+    pub gdn_conv_width: usize,
+    pub ple_base_table_bytes: usize,
+    pub ple_overlay_bytes: usize,
+}
+
+impl HybridResidencyPolicy {
+    /// Parse compact policy presets from `ENGINE_HYBRID_RESIDENCY_POLICY`:
+    /// - `"auto"` (default): phase-aware FP8 KV decode, FP32 GDN stability floor, 512 MiB PLE GPU auto-tier
+    /// - `"compact"` / `"low_vram"`: FP8 KV always, BF16 GDN floor, HostPinnedOverlay PLE
+    /// - `"max_quality"` / `"bf16_only"`: BF16 KV, FP32 GDN floor, GPU-hot PLE
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" | "default" => Some(Self::default()),
+            "compact" | "low_vram" => Some(Self {
+                kv: KvPhasePolicy::Fp8Always,
+                recurrent_floor: RecurrentPrecisionFloor::Bf16,
+                ple: PleResidencyTier::HostPinnedOverlay,
+            }),
+            "max_quality" | "bf16_only" => Some(Self {
+                kv: KvPhasePolicy::Bf16Only,
+                recurrent_floor: RecurrentPrecisionFloor::Fp32,
+                ple: PleResidencyTier::GpuHot,
+            }),
+            _ => None,
+        }
+    }
+
+    pub fn estimate_budget(
+        &self,
+        act_dtype: DType,
+        dims: &HybridBudgetDims,
+    ) -> HybridResidencyBudget {
+        let kv_vram_bytes = dims.context_len
+            * self.kv.kv_bytes_per_token(
+                act_dtype,
+                dims.context_len,
+                dims.kv_layers,
+                dims.kv_heads,
+                dims.kv_head_dim,
+            );
+        let naive_kv_bytes = dims.context_len
+            * 2
+            * dims.kv_layers
+            * dims.kv_heads
+            * dims.kv_head_dim
+            * act_dtype.size_in_bytes();
+
+        let rec_elem_bytes = self.recurrent_floor.min_dtype().size_in_bytes();
+        let gdn_recurrent_vram_bytes =
+            dims.gdn_layers * dims.gdn_v_heads * dims.gdn_k_dim * dims.gdn_v_dim * rec_elem_bytes;
+        let gdn_conv_vram_bytes =
+            dims.gdn_layers * dims.gdn_conv_channels * dims.gdn_conv_width * rec_elem_bytes;
+        let naive_gdn_bytes = dims.gdn_layers
+            * (dims.gdn_v_heads * dims.gdn_k_dim * dims.gdn_v_dim
+                + dims.gdn_conv_channels * dims.gdn_conv_width)
+            * DType::F32.size_in_bytes();
+
+        let (ple_vram_bytes, ple_host_bytes) = match self.ple.resolve(dims.ple_base_table_bytes) {
+            PleResidencyTier::GpuHot => (dims.ple_base_table_bytes + dims.ple_overlay_bytes, 0),
+            PleResidencyTier::HostPinnedOverlay | PleResidencyTier::Auto { .. } => {
+                (dims.ple_overlay_bytes, dims.ple_base_table_bytes)
+            }
+        };
+        let naive_ple_vram_bytes = dims.ple_base_table_bytes + dims.ple_overlay_bytes;
+
+        let total_vram_bytes =
+            kv_vram_bytes + gdn_recurrent_vram_bytes + gdn_conv_vram_bytes + ple_vram_bytes;
+        let naive_vram_bytes = naive_kv_bytes + naive_gdn_bytes + naive_ple_vram_bytes;
+
+        HybridResidencyBudget {
+            kv_vram_bytes,
+            gdn_recurrent_vram_bytes,
+            gdn_conv_vram_bytes,
+            ple_vram_bytes,
+            ple_host_bytes,
+            total_vram_bytes,
+            naive_vram_bytes,
+        }
+    }
+}
+
+pub fn active_hybrid_residency_policy() -> HybridResidencyPolicy {
+    std::env::var(ENV_ENGINE_HYBRID_RESIDENCY_POLICY)
+        .ok()
+        .and_then(|v| HybridResidencyPolicy::parse(&v))
+        .unwrap_or_else(|| HybridResidencyPolicy {
+            kv: active_kv_phase_policy(),
+            ..HybridResidencyPolicy::default()
+        })
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HybridPrefixStats {
     pub lookups: u64,
@@ -2316,5 +2545,131 @@ mod tests {
             64 + 4 * 24
         );
         Ok(())
+    }
+
+    #[test]
+    fn overlay_rev_isolates_hybrid_prefix_cache_without_flushing_other_revs() -> Result<()> {
+        let dev = Device::Cpu;
+        let cfg = HybridEvalConfig {
+            num_gdn_layers: 1,
+            num_attn_layers: 1,
+            num_heads: 4,
+            num_kv_heads: 2,
+            head_dim: 32,
+            hidden_size: 128,
+            system_tokens: 8,
+            repo_tokens: 8,
+            tool_schema_tokens: 8,
+            user_turn_tokens: 8,
+            assistant_turn_tokens: 4,
+            num_turns: 1,
+            repetitions: 1,
+        };
+        let tokens: Vec<u32> = (100..124).collect();
+        let prov_none = CacheProvenance::new(Some("tenant-a"), "qwen4-35b", None);
+        let prov_rev1 = prov_none.clone().with_overlay_rev(1);
+        let prov_rev2 = prov_none.clone().with_overlay_rev(2);
+        assert_ne!(prov_none.isolation_digest(), prov_rev1.isolation_digest());
+        assert_ne!(prov_rev1.isolation_digest(), prov_rev2.isolation_digest());
+        assert_ne!(
+            prov_rev1.token_chain_digest(&tokens),
+            prov_rev2.token_chain_digest(&tokens)
+        );
+
+        set_hybrid_prefix_cache_override(Some(true));
+        let mut contract = build_hybrid_contract(&cfg, 64, DType::F32, &dev)?;
+        contract.allocate_request(1)?;
+        let stream = HybridTokenStream::generate(&cfg, tokens.len(), 77, DType::F32, &dev)?;
+        let _ = forward_hybrid_chunk(&mut contract, 1, &stream)?;
+        let mut cache = HybridPrefixRadixCache::new(64, 64 * 1024 * 1024);
+
+        let mut query = tokens.clone();
+        query.extend_from_slice(&[900, 901, 902, 903]);
+
+        let ckpt1 = contract.export_prefix_checkpoint(1, prov_rev1.clone(), &tokens)?;
+        assert!(cache.insert(ckpt1));
+
+        // Exact MVCC rev1 matches; rev2 and unversioned None must NOT leak rev1 state.
+        let hit1 = cache.match_longest_prefix(&prov_rev1, &query);
+        assert!(hit1.is_some());
+        assert_eq!(hit1.unwrap().0.token_len, tokens.len());
+        assert!(cache.match_longest_prefix(&prov_rev2, &query).is_none());
+        assert!(cache.match_longest_prefix(&prov_none, &query).is_none());
+
+        // Inserting rev2 coexists cleanly with rev1 (snapshot isolation).
+        let ckpt2 = contract.export_prefix_checkpoint(1, prov_rev2.clone(), &tokens)?;
+        assert!(cache.insert(ckpt2));
+        assert!(cache.match_longest_prefix(&prov_rev1, &query).is_some());
+        assert!(cache.match_longest_prefix(&prov_rev2, &query).is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn hybrid_residency_policy_enforces_gdn_floor_and_plans_vram_budget() {
+        // Stability floor rejects sub-16-bit recurrent/conv state and clamps safely.
+        assert!(RecurrentPrecisionFloor::Fp32
+            .validate_state_dtype(DType::F8E4M3)
+            .is_err());
+        assert!(RecurrentPrecisionFloor::Bf16
+            .validate_state_dtype(DType::F8E4M3)
+            .is_err());
+        assert!(RecurrentPrecisionFloor::Bf16
+            .validate_state_dtype(DType::U8)
+            .is_err());
+        assert_eq!(
+            RecurrentPrecisionFloor::Fp32.enforce_state_dtype(DType::F8E4M3),
+            DType::F32
+        );
+        assert_eq!(
+            RecurrentPrecisionFloor::Bf16.enforce_state_dtype(DType::F8E4M3),
+            DType::BF16
+        );
+        assert_eq!(
+            RecurrentPrecisionFloor::Bf16
+                .validate_state_dtype(DType::BF16)
+                .unwrap(),
+            DType::BF16
+        );
+
+        // Representative Qwen4-35B-A3B 32K context + 2 GiB PLE base table + 16 MiB GPU MVCC overlay
+        let dims = HybridBudgetDims {
+            context_len: 32_768,
+            kv_layers: 10,
+            kv_heads: 2,
+            kv_head_dim: 256,
+            gdn_layers: 30,
+            gdn_v_heads: 32,
+            gdn_k_dim: 128,
+            gdn_v_dim: 128,
+            gdn_conv_channels: 4096,
+            gdn_conv_width: 4,
+            ple_base_table_bytes: 2 * 1024 * 1024 * 1024,
+            ple_overlay_bytes: 16 * 1024 * 1024,
+        };
+        let auto = HybridResidencyPolicy::default();
+        let budget = auto.estimate_budget(DType::BF16, &dims);
+        // 32K context > 2048 threshold => KV pages compress 2x to FP8 E4M3
+        assert_eq!(budget.kv_vram_bytes, 32_768 * 2 * 10 * 2 * 256);
+        // 2 GiB PLE table > 512 MiB GPU budget => tiered to HostPinnedOverlay, only 16 MiB overlay in VRAM
+        assert_eq!(budget.ple_vram_bytes, 16 * 1024 * 1024);
+        assert_eq!(budget.ple_host_bytes, 2 * 1024 * 1024 * 1024);
+        // GDN state stays at FP32 floor
+        assert_eq!(
+            budget.gdn_recurrent_vram_bytes,
+            30 * 32 * 128 * 128 * DType::F32.size_in_bytes()
+        );
+        assert!(
+            budget.vram_reduction_ratio() > 0.70,
+            "expected >70% VRAM reduction, got {:.1}%",
+            budget.vram_reduction_ratio() * 100.0
+        );
+
+        let compact = HybridResidencyPolicy::parse("compact").unwrap();
+        let compact_budget = compact.estimate_budget(DType::BF16, &dims);
+        assert_eq!(
+            compact_budget.gdn_recurrent_vram_bytes * 2,
+            budget.gdn_recurrent_vram_bytes
+        );
+        assert!(compact_budget.total_vram_bytes < budget.total_vram_bytes);
     }
 }
