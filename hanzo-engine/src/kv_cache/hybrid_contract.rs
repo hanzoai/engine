@@ -38,12 +38,18 @@ pub struct HybridReplayStep<'a> {
 const PROVENANCE_DOMAIN_TAG: &[u8] = b"hanzo.hybrid_prefix_provenance.v1";
 const CHAIN_DOMAIN_TAG: &[u8] = b"hanzo.hybrid_prefix_chain.v1";
 
-/// Tenant, model, and LoRA adapter identity isolating hybrid prefix cache entries.
+/// Tenant, model, LoRA adapter, and MVCC sparse-memory overlay revision isolating hybrid prefix
+/// cache entries.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct CacheProvenance {
     pub cache_salt: Option<String>,
     pub model_id: String,
     pub adapter_id: Option<String>,
+    /// Monotone MVCC revision stamp of an active `SparseMemoryOverlay` (EngramEdit / MoDE).
+    /// Bumping the overlay revision isolates subsequent hybrid KV+GDN+Conv1D prefix reuse
+    /// without flushing unrelated tenants or pinned snapshot revisions.
+    #[serde(default)]
+    pub overlay_rev: Option<u32>,
 }
 
 impl CacheProvenance {
@@ -52,7 +58,14 @@ impl CacheProvenance {
             cache_salt: cache_salt.map(str::to_owned),
             model_id: model_id.to_owned(),
             adapter_id: adapter_id.map(str::to_owned),
+            overlay_rev: None,
         }
+    }
+
+    /// Pin this provenance to a specific MVCC `SparseMemoryOverlay` revision.
+    pub fn with_overlay_rev(mut self, overlay_rev: u32) -> Self {
+        self.overlay_rev = Some(overlay_rev);
+        self
     }
 
     /// Length-prefixed domain-separated digest preventing field-boundary collisions.
@@ -74,6 +87,13 @@ impl CacheProvenance {
                 1u8.hash(&mut h);
                 a.len().hash(&mut h);
                 a.as_bytes().hash(&mut h);
+            }
+            None => 0u8.hash(&mut h),
+        }
+        match self.overlay_rev {
+            Some(rev) => {
+                1u8.hash(&mut h);
+                rev.hash(&mut h);
             }
             None => 0u8.hash(&mut h),
         }
