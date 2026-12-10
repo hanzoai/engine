@@ -1,3 +1,4 @@
+pub mod compiled_graph;
 pub(crate) mod deepseek2;
 pub(crate) mod deepseek2_mtp;
 pub(crate) mod deepseek3;

@@ -64,9 +64,16 @@ pub use kv_cache::{
     HybridMultiturnEvalReport, HybridPrefixCheckpoint, HybridPrefixRadixCache, HybridPrefixStats,
     HybridReplayStep, HybridRequestBinding, HybridResidencyBudget, HybridResidencyPolicy,
     HybridStateCheckpoint, HybridStateContract, KvPhaseEvalReport, KvPhasePointMetrics,
-    KvPhasePolicy, PleResidencyTier, ProvenanceIsolationReport, RecurrentPrecisionFloor,
-    SummaryStats, TurnReuseMetrics, DEFAULT_MIN_FP8_DECODE_CTX, DEFAULT_PLE_GPU_BUDGET_BYTES,
-    ENV_ENGINE_HYBRID_PREFIX_CACHE, ENV_ENGINE_HYBRID_RESIDENCY_POLICY, ENV_ENGINE_KV_PHASE_POLICY,
+    KvPhasePolicy, PleResidencyController, PleResidencyStats, PleResidencyTier,
+    ProvenanceIsolationReport, RecurrentPrecisionFloor, SummaryStats, TurnReuseMetrics,
+    DEFAULT_MIN_FP8_DECODE_CTX, DEFAULT_PLE_GPU_BUDGET_BYTES, ENV_ENGINE_HYBRID_PREFIX_CACHE,
+    ENV_ENGINE_HYBRID_RESIDENCY_POLICY, ENV_ENGINE_KV_PHASE_POLICY,
+};
+pub use models::compiled_graph::{
+    compiled_graph_enabled, detect_hw_profile, dtype_to_quant_format,
+    global_compiled_graph_runtime, set_compiled_graph_override, CompiledGraphRuntime,
+    CompiledRuntimeStats, PhysicalScratchArena, Qwen4MoeLayerSpec, ScratchArenaStats,
+    ENV_HANZO_COMPILED_GRAPH,
 };
 pub mod license;
 pub use license::{
