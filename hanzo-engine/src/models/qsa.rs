@@ -862,16 +862,69 @@ impl Batch {
                     .chunks_exact(seq)
                     .map(|row| row.iter().filter(|&&s| s >= 0).count())
                     .collect();
-                let tables: Option<(Vec<Vec<u32>>, usize)> =
-                    match (meta.block_tables.as_ref().and_then(pick), meta.block_size) {
-                        (Some(tables), Some(size)) => {
+                let tables: Option<(Vec<Vec<u32>>, usize)> = match meta.block_size {
+                    Some(size) => {
+                        let row0_cpu = if b_sz == 1 {
+                            meta.full_block_tables_row0_cpu
+                                .as_ref()
+                                .or(meta.block_tables_row0_cpu.as_ref())
+                                .filter(|r| !r.is_empty())
+                        } else {
+                            None
+                        };
+                        if let Some(row0) = row0_cpu {
+                            Some((vec![row0.iter().map(|&x| x as u32).collect()], size))
+                        } else if let Some(tables) = meta
+                            .full_block_tables
+                            .as_ref()
+                            .or(meta.block_tables.as_ref())
+                            .and_then(pick)
+                        {
                             let tables = tables.to_device(&Device::Cpu)?.to_vec2::<u32>()?;
                             // A decode forward repeats each sequence's table once per query row.
                             let per = (tables.len() / b_sz.max(1)).max(1);
                             Some((tables.into_iter().step_by(per).collect(), size))
+                        } else if let (Some(indptr), Some(indices)) = (
+                            meta.full_paged_kv_indptr
+                                .as_ref()
+                                .or(meta.paged_kv_indptr.as_ref())
+                                .and_then(pick),
+                            meta.full_paged_kv_indices
+                                .as_ref()
+                                .or(meta.paged_kv_indices.as_ref())
+                                .and_then(pick),
+                        ) {
+                            // FlashInfer CUDA decode omits dense `block_tables` (`use_standard_metadata=false`)
+                            // and supplies CSR `paged_kv_indptr` + `paged_kv_indices` instead.
+                            let indptr = indptr.to_device(&Device::Cpu)?.to_vec1::<i32>()?;
+                            let indices = indices.to_device(&Device::Cpu)?.to_vec1::<i32>()?;
+                            let rows = indptr.len().saturating_sub(1);
+                            if rows < b_sz {
+                                hanzo_ml::bail!(
+                                    "QSA: paged_kv_indptr has {rows} rows for {b_sz} sequences"
+                                );
+                            }
+                            let per = (rows / b_sz.max(1)).max(1);
+                            let mut out = Vec::with_capacity(b_sz);
+                            for b in 0..b_sz {
+                                let r = b * per;
+                                let start = indptr[r].max(0) as usize;
+                                let end = indptr[r + 1].max(start as i32) as usize;
+                                if end > indices.len() {
+                                    hanzo_ml::bail!(
+                                        "QSA: paged_kv_indptr slice {start}..{end} exceeds indices len {}",
+                                        indices.len()
+                                    );
+                                }
+                                out.push(indices[start..end].iter().map(|&x| x as u32).collect());
+                            }
+                            Some((out, size))
+                        } else {
+                            None
                         }
-                        _ => None,
-                    };
+                    }
+                    None => None,
+                };
                 (lens, tables)
             }
         };
@@ -1989,6 +2042,46 @@ mod tests {
             let got = run(&layer, &u, &chunks, true)?;
             within(&got, &want, 1e-5, &format!("chunks {chunks:?}"))?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn batch_reconstructs_block_tables_from_flashinfer_csr_and_row0_cpu() -> Result<()> {
+        let dev = Device::Cpu;
+        let loc = dev.location();
+
+        // 1. Multi-sequence FlashInfer decode (`block_tables = None`, CSR indptr/indices present,
+        //    repeated 2x per sequence to simulate 2-token speculative verification).
+        let mut meta_csr = PagedAttentionInputMetadata::dummy(&dev)?;
+        meta_csr.block_size = Some(32);
+        meta_csr.slot_mappings = std::collections::HashMap::from([(
+            loc,
+            Tensor::from_vec(vec![32i64, 33, 64, 65], (2, 2), &dev)?,
+        )]);
+        meta_csr.paged_kv_indptr = Some(std::collections::HashMap::from([(
+            loc,
+            Tensor::from_vec(vec![0i32, 2, 4, 5, 6], 5, &dev)?,
+        )]));
+        meta_csr.paged_kv_indices = Some(std::collections::HashMap::from([(
+            loc,
+            Tensor::from_vec(vec![7i32, 9, 7, 9, 12, 12, 0, 0], 8, &dev)?,
+        )]));
+
+        let batch_csr = Batch::new(LAYER_QSA, &[40, 20], 2, Some(&meta_csr), &dev)?;
+        assert_eq!(
+            batch_csr.tables,
+            Some((vec![vec![7u32, 9u32], vec![12u32]], 32))
+        );
+
+        // 2. Single-sequence decode with cached CPU row0 block table (zero D2H copy path).
+        let mut meta_row0 = PagedAttentionInputMetadata::dummy(&dev)?;
+        meta_row0.block_size = Some(32);
+        meta_row0.slot_mappings =
+            std::collections::HashMap::from([(loc, Tensor::from_vec(vec![41i64], (1, 1), &dev)?)]);
+        meta_row0.block_tables_row0_cpu = Some(std::sync::Arc::new(vec![3usize, 11usize]));
+
+        let batch_row0 = Batch::new(LAYER_QSA, &[41], 1, Some(&meta_row0), &dev)?;
+        assert_eq!(batch_row0.tables, Some((vec![vec![3u32, 11u32]], 32)));
         Ok(())
     }
 }
