@@ -3486,7 +3486,7 @@ dependencies = [
 [[package]]
 name = "hanzo-kernels"
 version = "0.11.44"
-source = "git+https://github.com/hanzoai/ml.git?rev=a3e4f621db788d34c8c161f433d66f8b3df6473d#a3e4f621db788d34c8c161f433d66f8b3df6473d"
+source = "git+https://github.com/hanzoai/ml.git?rev=1e0e75abd09c6384cd8f8cb879169f5b574104c5#1e0e75abd09c6384cd8f8cb879169f5b574104c5"
 dependencies = [
  "glob",
  "hanzo-bindgen-cuda",
@@ -3542,7 +3542,7 @@ dependencies = [
 [[package]]
 name = "hanzo-metal-kernels"
 version = "0.11.49"
-source = "git+https://github.com/hanzoai/ml.git?rev=a3e4f621db788d34c8c161f433d66f8b3df6473d#a3e4f621db788d34c8c161f433d66f8b3df6473d"
+source = "git+https://github.com/hanzoai/ml.git?rev=1e0e75abd09c6384cd8f8cb879169f5b574104c5#1e0e75abd09c6384cd8f8cb879169f5b574104c5"
 dependencies = [
  "block2",
  "half",
@@ -3557,7 +3557,7 @@ dependencies = [
 [[package]]
 name = "hanzo-ml"
 version = "0.11.125"
-source = "git+https://github.com/hanzoai/ml.git?rev=a3e4f621db788d34c8c161f433d66f8b3df6473d#a3e4f621db788d34c8c161f433d66f8b3df6473d"
+source = "git+https://github.com/hanzoai/ml.git?rev=1e0e75abd09c6384cd8f8cb879169f5b574104c5#1e0e75abd09c6384cd8f8cb879169f5b574104c5"
 dependencies = [
  "accelerate-src",
  "ash",
@@ -3724,7 +3724,7 @@ dependencies = [
 [[package]]
 name = "hanzo-rocm-kernels"
 version = "0.11.48"
-source = "git+https://github.com/hanzoai/ml.git?rev=a3e4f621db788d34c8c161f433d66f8b3df6473d#a3e4f621db788d34c8c161f433d66f8b3df6473d"
+source = "git+https://github.com/hanzoai/ml.git?rev=1e0e75abd09c6384cd8f8cb879169f5b574104c5#1e0e75abd09c6384cd8f8cb879169f5b574104c5"
 dependencies = [
  "dirs 5.0.1",
  "half",

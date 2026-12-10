@@ -260,7 +260,7 @@ debug = true
 opt-level = 3
 
 [patch.crates-io]
-hanzo-metal-kernels = { git = "https://github.com/hanzoai/ml.git", rev = "a3e4f621db788d34c8c161f433d66f8b3df6473d" }
-hanzo-ml = { git = "https://github.com/hanzoai/ml.git", rev = "a3e4f621db788d34c8c161f433d66f8b3df6473d" }
+hanzo-metal-kernels = { git = "https://github.com/hanzoai/ml.git", rev = "1e0e75abd09c6384cd8f8cb879169f5b574104c5" }
+hanzo-ml = { git = "https://github.com/hanzoai/ml.git", rev = "1e0e75abd09c6384cd8f8cb879169f5b574104c5" }
 
 

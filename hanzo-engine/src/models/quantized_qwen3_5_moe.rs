@@ -916,11 +916,9 @@ impl FusedMoe {
     /// `(ids [t, k], weights [t, k] f32)`: softmax in f32 over the logits, the top k by
     /// probability (ties to the lower index), renormalized in f32.
     pub(crate) fn route(&self, logits: &Tensor) -> Result<(Tensor, Tensor)> {
-        if let Some((indices, scores)) = hanzo_ml::zen6::try_moe_route(
-            logits,
-            self.num_experts_per_tok,
-            self.norm_topk_prob,
-        )? {
+        if let Some((indices, scores)) =
+            hanzo_ml::zen6::try_moe_route(logits, self.num_experts_per_tok, self.norm_topk_prob)?
+        {
             return Ok((indices, scores));
         }
         let routing_weights = hanzo_nn::ops::softmax_last_dim(&logits.to_dtype(DType::F32)?)?;
@@ -984,6 +982,7 @@ impl FusedMoe {
                 #[cfg(feature = "metal")]
                 if xs.device().is_metal()
                     && num_tokens > 1
+                    && num_tokens * self.num_experts_per_tok <= 4096
                     && self.gate_exps_had.is_none()
                     && self.up_exps_had.is_none()
                     && self.down_exps_had.is_none()
@@ -1066,6 +1065,142 @@ impl FusedMoe {
                                 }
                                 None => Ok(reduced),
                             };
+                        }
+                    }
+                }
+                // Canonical DSL persistent CSR-grouped AFQ MoE across CUDA, ROCm, Vulkan (all
+                // token counts) and Metal (large prefills >4096 slots, 2/6-bit, or gs=32/128).
+                // Zero intermediate gate/up tensors, BM=4 weight reuse, and fused down+reduce
+                // on decode/small speculative batches (T <= 16). Controlled by HANZO_ZEN6_DSL=0.
+                let afq_bits_val = |b: hanzo_quant::AfqBits| -> Option<usize> {
+                    match b {
+                        hanzo_quant::AfqBits::Two => Some(2),
+                        hanzo_quant::AfqBits::Three => Some(3),
+                        hanzo_quant::AfqBits::Four => Some(4),
+                        hanzo_quant::AfqBits::Six => Some(6),
+                        hanzo_quant::AfqBits::Eight => Some(8),
+                        hanzo_quant::AfqBits::Mxfp4 => None,
+                    }
+                };
+                let afq_gs_val = |gs: hanzo_quant::AfqGroupSize| -> usize {
+                    match gs {
+                        hanzo_quant::AfqGroupSize::Low => 32,
+                        hanzo_quant::AfqGroupSize::Med => 64,
+                        hanzo_quant::AfqGroupSize::High => 128,
+                    }
+                };
+                if !xs.device().is_cpu()
+                    && self.gate_exps_had.is_some() == self.up_exps_had.is_some()
+                {
+                    if let (Some(gi), Some(ui), Some(di)) =
+                        (gate.afq_inner(), up.afq_inner(), down.afq_inner())
+                    {
+                        if let (Some(g_bits), Some(d_bits)) =
+                            (afq_bits_val(gi.bits), afq_bits_val(di.bits))
+                        {
+                            if gi.bits == ui.bits
+                                && gi.group_size == ui.group_size
+                                && gi.bias.is_none()
+                                && ui.bias.is_none()
+                                && di.bias.is_none()
+                            {
+                                let g_gs = afq_gs_val(gi.group_size);
+                                let d_gs = afq_gs_val(di.group_size);
+                                let num_experts = gi.w_q.dim(0)?;
+                                let mm_dtype = gi.scales.dtype();
+                                let x_src = if self.gate_exps_had.is_some() {
+                                    xs_rot.unwrap()
+                                } else {
+                                    xs
+                                };
+                                let x_mm = if x_src.dtype() == mm_dtype {
+                                    x_src.clone()
+                                } else {
+                                    x_src.to_dtype(mm_dtype)?
+                                };
+                                if let Some(bins) =
+                                    hanzo_ml::moe_grouped::build_moe_csr_bins(&ids, num_experts)?
+                                {
+                                    if let Some(act) =
+                                        hanzo_ml::moe_grouped::try_moe_afq_gate_up_silu_with_bins(
+                                            &x_mm, gi.w_q, gi.scales, gi.biases, ui.w_q, ui.scales,
+                                            ui.biases, &bins, g_gs, g_bits, 0, // SiLU
+                                        )?
+                                    {
+                                        let act = match &self.down_exps_had {
+                                            Some(had) => had.forward(&act)?,
+                                            None => act,
+                                        };
+                                        let down_dtype = di.scales.dtype();
+                                        let act_down = if act.dtype() == down_dtype {
+                                            act
+                                        } else {
+                                            act.to_dtype(down_dtype)?
+                                        };
+                                        if num_tokens <= 16 {
+                                            let shared_down = match shared {
+                                                Some(sh) if sh.dtype() == down_dtype => {
+                                                    Some(sh.clone())
+                                                }
+                                                Some(sh) => Some(sh.to_dtype(down_dtype)?),
+                                                None => None,
+                                            };
+                                            if let Some(out) =
+                                                hanzo_ml::moe_grouped::try_moe_afq_down_weighted(
+                                                    &act_down,
+                                                    di.w_q,
+                                                    di.scales,
+                                                    di.biases,
+                                                    &ids,
+                                                    weights,
+                                                    shared_down.as_ref(),
+                                                    d_gs,
+                                                    d_bits,
+                                                )?
+                                            {
+                                                return if out.dtype() == xs.dtype() {
+                                                    Ok(out)
+                                                } else {
+                                                    out.to_dtype(xs.dtype())
+                                                };
+                                            }
+                                        }
+                                        if let Some(routed_down) =
+                                            hanzo_ml::moe_grouped::try_moe_afq_grouped_proj_with_bins(
+                                                &act_down,
+                                                di.w_q,
+                                                di.scales,
+                                                di.biases,
+                                                &bins,
+                                                d_gs,
+                                                d_bits,
+                                            )?
+                                        {
+                                            let routed_out = if routed_down.dtype() == xs.dtype() {
+                                                routed_down
+                                            } else {
+                                                routed_down.to_dtype(xs.dtype())?
+                                            };
+                                            let shared_matched = match shared {
+                                                Some(sh) if sh.dtype() == routed_out.dtype() => {
+                                                    Some(sh.clone())
+                                                }
+                                                Some(sh) => Some(sh.to_dtype(routed_out.dtype())?),
+                                                None => None,
+                                            };
+                                            if let Some(combined) =
+                                                hanzo_ml::zen6::try_moe_weighted_combine(
+                                                    &routed_out,
+                                                    weights,
+                                                    shared_matched.as_ref(),
+                                                )?
+                                            {
+                                                return Ok(combined);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -5232,6 +5367,255 @@ mod tests {
                     );
                 }
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn qwen35_afq_grouped_moe_dsl_matches_cpu_decode_and_prefill() -> Result<()> {
+        let gpu = {
+            #[cfg(feature = "cuda")]
+            {
+                Device::new_cuda(0).ok()
+            }
+            #[cfg(all(not(feature = "cuda"), feature = "metal"))]
+            {
+                Device::new_metal(0).ok()
+            }
+            #[cfg(all(not(feature = "cuda"), not(feature = "metal")))]
+            {
+                None::<Device>
+            }
+        };
+        let Some(dev) = gpu else {
+            return Ok(());
+        };
+
+        let num_experts = 8usize;
+        let topk = 2usize;
+        let hidden = 128usize;
+        let inter = 128usize;
+        let bits = 4usize;
+        let gs = 64usize;
+        let q_words_h = (hidden * bits) / 32;
+        let q_words_i = (inter * bits) / 32;
+        let ng_h = hidden / gs;
+        let ng_i = inter / gs;
+
+        let mk_bank = |rows: usize,
+                       qw: usize,
+                       ng: usize,
+                       seed: u32,
+                       d: &Device,
+                       dt: DType|
+         -> Result<Arc<dyn QuantMethod>> {
+            let w_q: Vec<u32> = (0..(num_experts * rows * qw))
+                .map(|i| {
+                    let v = (i as u32)
+                        .wrapping_mul(2654435761)
+                        .wrapping_add(seed.wrapping_mul(1013904223));
+                    v
+                })
+                .collect();
+            let scales: Vec<f32> = (0..(num_experts * rows * ng))
+                .map(|i| 0.015 + (((i as u32).wrapping_add(seed) % 13) as f32) * 0.002)
+                .collect();
+            let biases: Vec<f32> = (0..(num_experts * rows * ng))
+                .map(|i| -0.10 + (((i as u32).wrapping_add(seed * 3) % 9) as f32) * 0.02)
+                .collect();
+            let w_q = Tensor::from_vec(w_q, (num_experts, rows, qw), d)?;
+            let scales = Tensor::from_vec(scales, (num_experts, rows, ng), d)?.to_dtype(dt)?;
+            let biases = Tensor::from_vec(biases, (num_experts, rows, ng), d)?.to_dtype(dt)?;
+            Ok(hanzo_quant::AfqLayer::from_parts(
+                w_q, scales, biases, None, bits, gs,
+            )?)
+        };
+
+        let mk_moe = |d: &Device, dt: DType| -> Result<FusedMoe> {
+            let gate = mk_bank(inter, q_words_h, ng_h, 1, d, dt)?;
+            let up = mk_bank(inter, q_words_h, ng_h, 2, d, dt)?;
+            let down = mk_bank(hidden, q_words_i, ng_i, 3, d, dt)?;
+            let dummy = Arc::new(hanzo_quant::UnquantLinear::new(
+                hanzo_quant::QuantMethodConfig::Unquantized(hanzo_nn::Linear::new(
+                    Tensor::zeros((1, 1), DType::F32, d)?,
+                    None,
+                )),
+            )?) as Arc<dyn QuantMethod>;
+            Ok(FusedMoe {
+                gate: Gemm::Quant(dummy.clone()),
+                banks: Banks::Quant([gate, up, down]),
+                shared_gate: Gemm::Quant(dummy.clone()),
+                shared_gate_proj: dummy.clone(),
+                shared_up_proj: dummy.clone(),
+                shared_down_proj: dummy,
+                norm_topk_prob: true,
+                num_experts_per_tok: topk,
+                router_dtype: dt,
+                gate_exps_had: None,
+                up_exps_had: None,
+                down_exps_had: None,
+                shexp_gate_had: None,
+                shexp_up_had: None,
+                shexp_down_had: None,
+            })
+        };
+
+        for &dt in &[DType::F32, DType::BF16] {
+            let moe_cpu = mk_moe(&Device::Cpu, dt)?;
+            let moe_gpu = mk_moe(&dev, dt)?;
+            for &num_tokens in &[1usize, 24usize] {
+                let x_vals: Vec<f32> = (0..(num_tokens * hidden))
+                    .map(|i| ((i as f32) * 0.031 - 0.5).sin() * 0.5)
+                    .collect();
+                let sh_vals: Vec<f32> = (0..(num_tokens * hidden))
+                    .map(|i| ((i as f32) * 0.019 + 0.3).cos() * 0.2)
+                    .collect();
+                let mut id_vals = Vec::with_capacity(num_tokens * topk);
+                let mut w_vals = Vec::with_capacity(num_tokens * topk);
+                for t in 0..num_tokens {
+                    let e0 = ((t * 3 + 1) % num_experts) as u32;
+                    let e1 = ((e0 as usize + 1 + (t % (num_experts - 1))) % num_experts) as u32;
+                    id_vals.push(e0);
+                    id_vals.push(e1);
+                    w_vals.push(0.65f32);
+                    w_vals.push(0.35f32);
+                }
+                let x_cpu = Tensor::from_vec(x_vals.clone(), (num_tokens, hidden), &Device::Cpu)?
+                    .to_dtype(dt)?;
+                let sh_cpu = Tensor::from_vec(sh_vals.clone(), (num_tokens, hidden), &Device::Cpu)?
+                    .to_dtype(dt)?;
+                let ids_cpu = Tensor::from_vec(id_vals.clone(), (num_tokens, topk), &Device::Cpu)?;
+                let w_cpu = Tensor::from_vec(w_vals.clone(), (num_tokens, topk), &Device::Cpu)?;
+                let want = moe_cpu
+                    .experts_with_rot(&x_cpu, None, &ids_cpu, &w_cpu, Some(&sh_cpu))?
+                    .to_dtype(DType::F32)?
+                    .flatten_all()?
+                    .to_vec1::<f32>()?;
+
+                let x_gpu = Tensor::from_vec(x_vals, (num_tokens, hidden), &dev)?.to_dtype(dt)?;
+                let sh_gpu = Tensor::from_vec(sh_vals, (num_tokens, hidden), &dev)?.to_dtype(dt)?;
+                let ids_gpu = Tensor::from_vec(id_vals, (num_tokens, topk), &dev)?;
+                let w_gpu = Tensor::from_vec(w_vals, (num_tokens, topk), &dev)?;
+                let got = moe_gpu
+                    .experts_with_rot(&x_gpu, None, &ids_gpu, &w_gpu, Some(&sh_gpu))?
+                    .to_dtype(DType::F32)?
+                    .flatten_all()?
+                    .to_vec1::<f32>()?;
+
+                let mut max_rel = 0.0f32;
+                for (&g, &w) in got.iter().zip(want.iter()) {
+                    let rel = (g - w).abs() / w.abs().max(1.0);
+                    if rel > max_rel {
+                        max_rel = rel;
+                    }
+                }
+                let tol = if dt == DType::F32 { 1e-4 } else { 3.5e-2 };
+                assert!(
+                    max_rel < tol,
+                    "DSL AFQ grouped MoE mismatch (T={num_tokens}, dt={dt:?}): max_rel={max_rel:.6} >= {tol}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_qwen35_afq_grouped_moe_dsl_vs_eager() -> Result<()> {
+        let gpu = {
+            #[cfg(feature = "cuda")]
+            {
+                Device::new_cuda(0).ok()
+            }
+            #[cfg(all(not(feature = "cuda"), feature = "metal"))]
+            {
+                Device::new_metal(0).ok()
+            }
+            #[cfg(all(not(feature = "cuda"), not(feature = "metal")))]
+            {
+                None::<Device>
+            }
+        };
+        let Some(dev) = gpu else {
+            return Ok(());
+        };
+        // Representative Qwen4-35B-A3B AFQ-4bit gs=64 BF16 MoE layer
+        let num_experts = 128usize;
+        let topk = 8usize;
+        let hidden = 2048usize;
+        let inter = 512usize;
+        let bits = 4usize;
+        let gs = 64usize;
+        let dt = DType::BF16;
+        let mk_bank = |rows: usize, cols: usize, seed: u32| -> Result<Arc<dyn QuantMethod>> {
+            let qw = (cols * bits) / 32;
+            let ng = cols / gs;
+            let w_q = Tensor::from_vec(
+                (0..(num_experts * rows * qw))
+                    .map(|i| (i as u32).wrapping_mul(2654435761).wrapping_add(seed))
+                    .collect::<Vec<_>>(),
+                (num_experts, rows, qw),
+                &dev,
+            )?;
+            let scales = Tensor::full(0.02f32, (num_experts, rows, ng), &dev)?.to_dtype(dt)?;
+            let biases = Tensor::full(-0.05f32, (num_experts, rows, ng), &dev)?.to_dtype(dt)?;
+            Ok(hanzo_quant::AfqLayer::from_parts(
+                w_q, scales, biases, None, bits, gs,
+            )?)
+        };
+        let gate = mk_bank(inter, hidden, 1)?;
+        let up = mk_bank(inter, hidden, 2)?;
+        let down = mk_bank(hidden, inter, 3)?;
+        let dummy = Arc::new(hanzo_quant::UnquantLinear::new(
+            hanzo_quant::QuantMethodConfig::Unquantized(hanzo_nn::Linear::new(
+                Tensor::zeros((1, 1), DType::F32, &dev)?,
+                None,
+            )),
+        )?) as Arc<dyn QuantMethod>;
+        let moe = FusedMoe {
+            gate: Gemm::Quant(dummy.clone()),
+            banks: Banks::Quant([gate, up, down]),
+            shared_gate: Gemm::Quant(dummy.clone()),
+            shared_gate_proj: dummy.clone(),
+            shared_up_proj: dummy.clone(),
+            shared_down_proj: dummy,
+            norm_topk_prob: true,
+            num_experts_per_tok: topk,
+            router_dtype: dt,
+            gate_exps_had: None,
+            up_exps_had: None,
+            down_exps_had: None,
+            shexp_gate_had: None,
+            shexp_up_had: None,
+            shexp_down_had: None,
+        };
+        let dsl_enabled = std::env::var("HANZO_ZEN6_DSL").unwrap_or_else(|_| "1".into());
+        for &(num_tokens, iters) in &[(1usize, 30usize), (32usize, 15usize)] {
+            let x = Tensor::full(0.25f32, (num_tokens, hidden), &dev)?.to_dtype(dt)?;
+            let sh = Tensor::full(0.1f32, (num_tokens, hidden), &dev)?.to_dtype(dt)?;
+            let mut id_vals = Vec::with_capacity(num_tokens * topk);
+            let mut w_vals = Vec::with_capacity(num_tokens * topk);
+            for t in 0..num_tokens {
+                for k in 0..topk {
+                    id_vals.push(((t * 7 + k * 13) % num_experts) as u32);
+                    w_vals.push(1.0 / topk as f32);
+                }
+            }
+            let ids = Tensor::from_vec(id_vals, (num_tokens, topk), &dev)?;
+            let w = Tensor::from_vec(w_vals, (num_tokens, topk), &dev)?;
+            for _ in 0..5 {
+                let _ = moe.experts_with_rot(&x, None, &ids, &w, Some(&sh))?;
+            }
+            dev.synchronize()?;
+            let t0 = std::time::Instant::now();
+            for _ in 0..iters {
+                let _ = moe.experts_with_rot(&x, None, &ids, &w, Some(&sh))?;
+            }
+            dev.synchronize()?;
+            let ms = t0.elapsed().as_secs_f64() * 1e3 / iters as f64;
+            println!(
+                "BENCH_AFQ_MOE dsl={dsl_enabled} E={num_experts} topk={topk} H={hidden} I={inter} T={num_tokens}: {ms:.3} ms/layer"
+            );
         }
         Ok(())
     }
