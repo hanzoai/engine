@@ -8,7 +8,8 @@
 #[cfg(feature = "metal")]
 use hanzo_ml::backend::BackendStorage;
 #[cfg(feature = "metal")]
-use hanzo_ml::{DType, Device, Result, Storage, Tensor};
+use hanzo_ml::{DType, Device, Result, Storage};
+use hanzo_ml::Tensor;
 
 #[cfg(feature = "metal")]
 use hanzo_metal_kernels::metal::{

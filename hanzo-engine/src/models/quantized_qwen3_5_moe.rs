@@ -916,28 +916,12 @@ impl FusedMoe {
     /// `(ids [t, k], weights [t, k] f32)`: softmax in f32 over the logits, the top k by
     /// probability (ties to the lower index), renormalized in f32.
     pub(crate) fn route(&self, logits: &Tensor) -> Result<(Tensor, Tensor)> {
-        // ROCm / Metal: softmax, top-k and renormalization in one fused launch.
-        #[cfg(feature = "rocm")]
-        if logits.device().is_rocm() {
-            let (b, e) = logits.dims2()?;
-            if e <= 512 && b > 0 {
-                return hanzo_ml::quantized::moe_route(
-                    &logits.to_dtype(DType::F32)?,
-                    self.num_experts_per_tok,
-                    self.norm_topk_prob,
-                );
-            }
-        }
-        #[cfg(feature = "metal")]
-        if logits.device().is_metal() {
-            let (b, e) = logits.dims2()?;
-            if e <= 512 && b > 0 {
-                return crate::metal::gdn::moe_route_metal(
-                    logits,
-                    self.num_experts_per_tok,
-                    self.norm_topk_prob,
-                );
-            }
+        if let Some((indices, scores)) = hanzo_ml::zen6::try_moe_route(
+            logits,
+            self.num_experts_per_tok,
+            self.norm_topk_prob,
+        )? {
+            return Ok((indices, scores));
         }
         let routing_weights = hanzo_nn::ops::softmax_last_dim(&logits.to_dtype(DType::F32)?)?;
         let TopKOutput {
@@ -957,7 +941,7 @@ impl FusedMoe {
             Some(had) => Some(had.forward(xs)?),
             None => None,
         };
-        self.experts_with_rot(xs, xs_rot.as_ref(), ids, weights)
+        self.experts_with_rot(xs, xs_rot.as_ref(), ids, weights, None)
     }
 
     fn experts_with_rot(
@@ -966,6 +950,7 @@ impl FusedMoe {
         xs_rot: Option<&Tensor>,
         ids: &Tensor,
         weights: &Tensor,
+        shared: Option<&Tensor>,
     ) -> Result<Tensor> {
         let (num_tokens, hidden_dim) = xs.dims2()?;
         let xs_e = xs.reshape((num_tokens, 1, hidden_dim))?;
@@ -1069,10 +1054,17 @@ impl FusedMoe {
                             let reduced = hanzo_quant::metal_moe_weighted_reduce_flat(
                                 &flat_out, &flat_w, num_tokens, topk,
                             )?;
-                            return if reduced.dtype() != xs.dtype() {
-                                reduced.to_dtype(xs.dtype())
+                            let reduced = if reduced.dtype() != xs.dtype() {
+                                reduced.to_dtype(xs.dtype())?
                             } else {
-                                Ok(reduced)
+                                reduced
+                            };
+                            return match shared {
+                                Some(sh) => {
+                                    let dt = reduced.dtype();
+                                    reduced + sh.to_dtype(dt)?
+                                }
+                                None => Ok(reduced),
                             };
                         }
                     }
@@ -1103,32 +1095,28 @@ impl FusedMoe {
                 }
             }
         };
-        // Weighted expert-combine: out[t,:] = sum_e scores[t,e] * routed[t,e,:], accumulated in
-        // f32 and rounded once. Fused CUDA / ROCm / Metal kernels do it in one coalesced pass.
-        #[cfg(feature = "cuda")]
-        if routed.device().is_cuda() {
-            return crate::cuda::moe::moe_combine_cuda(&routed, weights);
+        // Weighted expert-combine (+ optional fused shared-expert residual):
+        // out[t,:] = (shared[t,:]?) + sum_e scores[t,e] * routed[t,e,:], accumulated in f32 and
+        // rounded once. Canonical DSL kernel runs in one coalesced pass across CUDA, Metal,
+        // ROCm, and Vulkan.
+        let shared_matched = match shared {
+            Some(sh) if sh.dtype() == routed.dtype() => Some(sh.clone()),
+            Some(sh) => Some(sh.to_dtype(routed.dtype())?),
+            None => None,
+        };
+        if let Some(combined) =
+            hanzo_ml::zen6::try_moe_weighted_combine(&routed, weights, shared_matched.as_ref())?
+        {
+            return Ok(combined);
         }
-        #[cfg(feature = "rocm")]
-        if routed.device().is_rocm() {
-            return hanzo_ml::quantized::moe_combine(&routed, weights);
-        }
-        #[cfg(feature = "metal")]
-        if routed.device().is_metal() {
-            let topk = self.num_experts_per_tok;
-            let flat_in = routed
-                .reshape((num_tokens * topk, hidden_dim))?
-                .contiguous()?;
-            let flat_w = weights.to_dtype(DType::F32)?.flatten_all()?.contiguous()?;
-            return hanzo_quant::metal_moe_weighted_reduce_flat(
-                &flat_in, &flat_w, num_tokens, topk,
-            );
-        }
-        routed
+        let mut combined = routed
             .to_dtype(DType::F32)?
             .broadcast_mul(&weights.to_dtype(DType::F32)?.unsqueeze(D::Minus1)?)?
-            .sum(D::Minus2)?
-            .to_dtype(routed.dtype())
+            .sum(D::Minus2)?;
+        if let Some(sh) = shared {
+            combined = (combined + sh.to_dtype(DType::F32)?)?;
+        }
+        combined.to_dtype(routed.dtype())
     }
 
     /// The sigmoid-gated shared expert over `xs` `[t, h]`.
@@ -1330,14 +1318,8 @@ impl FusedMoe {
             }
         }
 
-        let routed = self.experts_with_rot(&xs, xs_rot.as_ref(), &ids, &weights)?;
         let shared = self.shared_with_rot(&xs, xs_rot.as_ref())?;
-        let out = if self.router_dtype == DType::F32 {
-            (routed + shared)?
-        } else {
-            // routed + shared in f32, one rounding (the compiled add kernel)
-            (routed.to_dtype(DType::F32)? + shared.to_dtype(DType::F32)?)?
-        };
+        let out = self.experts_with_rot(&xs, xs_rot.as_ref(), &ids, &weights, Some(&shared))?;
         out.reshape((batch, seq_len, hidden_dim))?
             .to_dtype(original_dtype)
     }
@@ -1951,9 +1933,10 @@ impl GatedFullAttention {
     /// (`…mul_permute_sigmoid…`), which reads it from registers.
     pub(crate) fn output(&self, y: &Tensor, gate: &Tensor, dtype: DType) -> Result<Tensor> {
         let y = prof::timed(y.device(), &prof::FULL_ATTN_NS, || {
-            #[cfg(feature = "metal")]
-            if y.device().is_metal() && self.o_had.is_none() {
-                return crate::metal::gdn::mul_sigmoid_metal(y, gate);
+            if self.o_had.is_none() {
+                if let Some(out) = hanzo_ml::zen6::try_mul_sigmoid(y, gate)? {
+                    return Ok(out);
+                }
             }
             let gate = sigmoid(&gate.to_dtype(DType::F32)?)?;
             y.to_dtype(DType::F32)?.broadcast_mul(&gate)
@@ -2521,47 +2504,41 @@ impl QGatedDeltaNet {
         #[cfg(not(feature = "rocm"))]
         let use_rocm_mixer = false;
 
-        #[cfg(feature = "metal")]
-        let use_metal_decode_mixer = fast_cuda
-            && mixed_qkv.device().is_metal()
+        let use_dsl_decode_mixer = fast_cuda
             && batch_size == 1
             && seq_len == 1
             && cache.trail.is_none()
             && self.head_k_dim == 128
             && self.head_v_dim == 128
             && cache.recurrent_state.dtype() == DType::F32;
-        #[cfg(not(feature = "metal"))]
-        let use_metal_decode_mixer = false;
 
-        let y = if use_metal_decode_mixer {
-            #[cfg(feature = "metal")]
-            {
-                let y = crate::metal::gdn::gdn_decode_mixer_128_metal(
-                    &mixed_qkv,
-                    &a,
-                    &b,
-                    &z,
-                    &self.a,
-                    &self.dt_bias,
-                    &self.norm.weight,
-                    &mut cache.recurrent_state,
-                    self.num_k_heads,
-                    self.num_v_heads,
-                    self.norm.eps() as f32,
-                    self.norm.gates_with_sigmoid(),
-                    if self.out_had.is_none() {
-                        rd
-                    } else {
-                        DType::F32
-                    },
-                )?;
-                cache.seqlen_offset += seq_len;
-                y
-            }
-            #[cfg(not(feature = "metal"))]
-            {
-                unreachable!()
-            }
+        let dsl_mixer_out = if use_dsl_decode_mixer {
+            hanzo_ml::zen6::try_gdn_decode_mixer_128(
+                &mixed_qkv,
+                &a,
+                &b,
+                &z,
+                &self.a,
+                &self.dt_bias,
+                &self.norm.weight,
+                &mut cache.recurrent_state,
+                self.num_k_heads,
+                self.num_v_heads,
+                self.norm.eps() as f32,
+                self.norm.gates_with_sigmoid(),
+                if self.out_had.is_none() {
+                    rd
+                } else {
+                    DType::F32
+                },
+            )?
+        } else {
+            None
+        };
+
+        let y = if let Some(y) = dsl_mixer_out {
+            cache.seqlen_offset += seq_len;
+            y
         } else if use_rocm_mixer {
             #[cfg(feature = "rocm")]
             {

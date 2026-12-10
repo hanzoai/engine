@@ -79,9 +79,8 @@ impl Norm {
     }
 
     pub(crate) fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        #[cfg(feature = "metal")]
-        if x.device().is_metal() {
-            return crate::metal::gdn::hyper_rms_norm_metal(x, &self.weight, self.eps);
+        if let Some(out) = hanzo_ml::zen6::try_hyper_rms_norm(x, &self.weight, self.eps)? {
+            return Ok(out);
         }
         let x32 = x.to_dtype(DType::F32)?.contiguous()?;
         hanzo_nn::ops::rms_norm(&x32, &self.unit, self.eps)?
@@ -318,11 +317,7 @@ impl Branch {
         x: &Tensor,
         f: impl FnOnce(&Tensor) -> Result<Tensor>,
     ) -> Result<Tensor> {
-        #[cfg(feature = "metal")]
-        if x.device().is_metal()
-            && self.inject.is_none()
-            && matches!(x.dtype(), DType::F32 | DType::F16 | DType::BF16)
-        {
+        if self.inject.is_none() && matches!(x.dtype(), DType::F32 | DType::F16 | DType::BF16) {
             let xn = self.mixer.norm(x)?;
             let (b, s, n, h) = xn.dims4()?;
             let flat = xn.reshape((b, s, n * h))?;
@@ -333,11 +328,34 @@ impl Branch {
                     "merged down_inject width {total} smaller than stream count {n}"
                 ))
             })?;
-            let (r_act, inj_gate) = hanzo_quant::metal_hc_split_silu_div(&di, rank, n)?;
-            let g = self.mixer.up.forward(&r_act)?.reshape((b, s, n, h))?;
-            let u = hanzo_quant::metal_hc_gated_mean(&xn, &g)?;
+            if let Some((r_act, inj_gate)) =
+                hanzo_ml::zen6::try_hyper_split_silu_inj(&di, rank, n)?
+            {
+                let g = self.mixer.up.forward(&r_act)?.reshape((b, s, n, h))?;
+                let u = mean(&xn, &g)?;
+                let y = f(&u)?;
+                if let Some(out) = hanzo_ml::zen6::try_hyper_combine_gated(x, &y, &inj_gate)? {
+                    return Ok(out);
+                }
+                let y_e = y
+                    .to_dtype(DType::F32)?
+                    .unsqueeze(2)?
+                    .broadcast_mul(&inj_gate.to_dtype(DType::F32)?.unsqueeze(3)?)?;
+                return x
+                    .to_dtype(DType::F32)?
+                    .broadcast_add(&y_e)?
+                    .to_dtype(x.dtype());
+            }
+            let r = di.narrow(2, 0, rank)?;
+            let inj = di.narrow(2, rank, n)?;
+            let g = self
+                .mixer
+                .up
+                .forward(&silu(&r, n)?)?
+                .reshape((b, s, n, h))?;
+            let u = mean(&xn, &g)?;
             let y = f(&u)?;
-            return hanzo_quant::metal_hc_combine(x, &y, &inj_gate, true);
+            return combine(x, &y, &inj);
         }
         let xn = self.mixer.norm(x)?;
         let (u, inj) = self.mix_and_inject(&xn)?;
@@ -354,9 +372,8 @@ pub(crate) fn expand(e: &Tensor, n: usize) -> Result<Tensor> {
 
 /// `silu(r / n)` in f32, rounded once.
 fn silu(r: &Tensor, n: usize) -> Result<Tensor> {
-    #[cfg(feature = "metal")]
-    if r.device().is_metal() {
-        return crate::metal::gdn::hyper_silu_div_metal(r, n);
+    if let Some(out) = hanzo_ml::zen6::try_hyper_silu_div(r, n)? {
+        return Ok(out);
     }
     (r.to_dtype(DType::F32)? / n as f64)?
         .silu()?
@@ -365,9 +382,8 @@ fn silu(r: &Tensor, n: usize) -> Result<Tensor> {
 
 /// `(1/n) Σ_s σ(g_s) ⊙ xn_s` over `[b, s, n, h]`, accumulated in f32 and rounded once.
 fn mean(xn: &Tensor, g: &Tensor) -> Result<Tensor> {
-    #[cfg(feature = "metal")]
-    if xn.device().is_metal() {
-        return crate::metal::gdn::hyper_mean_metal(xn, g);
+    if let Some(out) = hanzo_ml::zen6::try_hyper_mean(xn, g)? {
+        return Ok(out);
     }
     let n = xn.dim(2)?;
     let gated = (sigmoid(&g.to_dtype(DType::F32)?)? * xn.to_dtype(DType::F32)?)?;
@@ -377,9 +393,8 @@ fn mean(xn: &Tensor, g: &Tensor) -> Result<Tensor> {
 /// `x_s + 2σ(inj_s / n) · y` for `x` `[b, s, n, h]`, `y` `[b, s, h]` and `inj` `[b, s, n]`, in
 /// f32 and rounded once.
 pub(crate) fn combine(x: &Tensor, y: &Tensor, inj: &Tensor) -> Result<Tensor> {
-    #[cfg(feature = "metal")]
-    if x.device().is_metal() {
-        return crate::metal::gdn::hyper_combine_metal(x, y, inj);
+    if let Some(out) = hanzo_ml::zen6::try_hyper_combine(x, y, inj)? {
+        return Ok(out);
     }
     let n = x.dim(2)?;
     let gate = (sigmoid(&(inj.to_dtype(DType::F32)? / n as f64)?)? * 2.0)?;
