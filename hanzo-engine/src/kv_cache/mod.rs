@@ -31,9 +31,10 @@ pub use phase_policy::{
     set_hybrid_prefix_cache_override, set_kv_phase_policy_override,
     verify_hybrid_prefix_provenance_isolation, HybridBudgetDims, HybridEvalConfig,
     HybridMultiturnEvalReport, HybridPrefixRadixCache, HybridPrefixStats, HybridResidencyBudget,
-    HybridResidencyPolicy, KvPhaseEvalReport, KvPhasePointMetrics, KvPhasePolicy, PleResidencyTier,
-    ProvenanceIsolationReport, RecurrentPrecisionFloor, SummaryStats, TurnReuseMetrics,
-    DEFAULT_MIN_FP8_DECODE_CTX, DEFAULT_PLE_GPU_BUDGET_BYTES, ENV_ENGINE_HYBRID_PREFIX_CACHE,
+    HybridResidencyPolicy, KvPhaseEvalReport, KvPhasePointMetrics, KvPhasePolicy,
+    PleResidencyController, PleResidencyStats, PleResidencyTier, ProvenanceIsolationReport,
+    RecurrentPrecisionFloor, SummaryStats, TurnReuseMetrics, DEFAULT_MIN_FP8_DECODE_CTX,
+    DEFAULT_PLE_GPU_BUDGET_BYTES, ENV_ENGINE_HYBRID_PREFIX_CACHE,
     ENV_ENGINE_HYBRID_RESIDENCY_POLICY, ENV_ENGINE_KV_PHASE_POLICY,
 };
 pub use rotating_cache::{RotatingCache, RotatingCacheSnapshot};

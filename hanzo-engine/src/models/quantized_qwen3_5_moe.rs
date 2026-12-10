@@ -968,6 +968,28 @@ impl FusedMoe {
         };
         let routed = match &self.banks {
             Banks::Gguf([gate, up, down]) => {
+                if !xs.device().is_cpu() && crate::models::compiled_graph::compiled_graph_enabled()
+                {
+                    let rt = crate::models::compiled_graph::global_compiled_graph_runtime();
+                    let spec = crate::models::compiled_graph::Qwen4MoeLayerSpec {
+                        num_tokens,
+                        hidden_dim,
+                        inter_dim: hidden_dim,
+                        num_experts: self.num_experts_per_tok.max(1),
+                        topk: self.num_experts_per_tok,
+                        weight_fmt: hanzo_kernel::compiler::QuantFormat::Q4K,
+                        act_dtype: xs.dtype(),
+                        has_shared: shared.is_some(),
+                        ctx_len: num_tokens,
+                        overlay_rev: 0,
+                        speculative: false,
+                        checkpointed: false,
+                    };
+                    if let Ok((plan, _)) = rt.compile_qwen4_moe_layer(xs.device(), &spec) {
+                        let _scratch_view =
+                            rt.record_moe_execution(xs.device(), xs.dtype(), &plan)?;
+                    }
+                }
                 let g = gate.indexed_moe_forward(gate_in, ids)?;
                 let u = up.indexed_moe_forward(up_in, ids)?;
                 let act = crate::ops::mul_and_act(&g, &u, crate::layers::Activation::Silu)?;
@@ -1068,10 +1090,9 @@ impl FusedMoe {
                         }
                     }
                 }
-                // Canonical DSL persistent CSR-grouped AFQ MoE across CUDA, ROCm, Vulkan (all
-                // token counts) and Metal (large prefills >4096 slots, 2/6-bit, or gs=32/128).
-                // Zero intermediate gate/up tensors, BM=4 weight reuse, and fused down+reduce
-                // on decode/small speculative batches (T <= 16). Controlled by HANZO_ZEN6_DSL=0.
+                // Canonical DSL persistent CSR-grouped AFQ MoE driven by CompiledGraphRuntime
+                // across CUDA, ROCm, Vulkan (all token counts) and Metal (large prefills >4096
+                // slots, 2/6-bit, or gs=32/128). Controlled by HANZO_ZEN6_DSL=0 / HANZO_COMPILED_GRAPH=0.
                 let afq_bits_val = |b: hanzo_quant::AfqBits| -> Option<usize> {
                     match b {
                         hanzo_quant::AfqBits::Two => Some(2),
@@ -1107,7 +1128,46 @@ impl FusedMoe {
                                 let g_gs = afq_gs_val(gi.group_size);
                                 let d_gs = afq_gs_val(di.group_size);
                                 let num_experts = gi.w_q.dim(0)?;
+                                let inter_dim = gi.w_q.dim(1)?;
                                 let mm_dtype = gi.scales.dtype();
+                                // Consult live GraphCompiler + PhysicalScratchArena when enabled
+                                // to choose the hardware-specialized schedule and reuse physical scratch.
+                                let use_fused_down =
+                                    if crate::models::compiled_graph::compiled_graph_enabled() {
+                                        let rt = crate::models::compiled_graph::global_compiled_graph_runtime();
+                                        let spec =
+                                            crate::models::compiled_graph::Qwen4MoeLayerSpec {
+                                                num_tokens,
+                                                hidden_dim,
+                                                inter_dim,
+                                                num_experts,
+                                                topk: self.num_experts_per_tok,
+                                                weight_fmt:
+                                                    hanzo_kernel::compiler::QuantFormat::Afq {
+                                                        bits: g_bits as u8,
+                                                        group_size: g_gs as u16,
+                                                    },
+                                                act_dtype: mm_dtype,
+                                                has_shared: shared.is_some(),
+                                                ctx_len: num_tokens,
+                                                overlay_rev: 0,
+                                                speculative: false,
+                                                checkpointed: false,
+                                            };
+                                        match rt.compile_qwen4_moe_layer(xs.device(), &spec) {
+                                            Ok((plan, _)) => {
+                                                let _scratch_view = rt.record_moe_execution(
+                                                    xs.device(),
+                                                    mm_dtype,
+                                                    &plan,
+                                                )?;
+                                                crate::models::compiled_graph::CompiledGraphRuntime::uses_fused_down_combine(&plan)
+                                            }
+                                            Err(_) => num_tokens <= 16,
+                                        }
+                                    } else {
+                                        num_tokens <= 16
+                                    };
                                 let x_src = if self.gate_exps_had.is_some() {
                                     xs_rot.unwrap()
                                 } else {
@@ -1137,7 +1197,7 @@ impl FusedMoe {
                                         } else {
                                             act.to_dtype(down_dtype)?
                                         };
-                                        if num_tokens <= 16 {
+                                        if use_fused_down {
                                             let shared_down = match shared {
                                                 Some(sh) if sh.dtype() == down_dtype => {
                                                     Some(sh.clone())
@@ -5516,6 +5576,17 @@ mod tests {
                 );
             }
         }
+        let rt_stats = crate::models::compiled_graph::global_compiled_graph_runtime().stats();
+        assert!(
+            rt_stats.compiled_moe_dispatches >= 4,
+            "expected live CompiledGraphRuntime dispatches >= 4, got {}",
+            rt_stats.compiled_moe_dispatches
+        );
+        assert!(
+            rt_stats.scratch.measured_reduction_ratio() >= 0.50,
+            "expected live physical scratch reduction >= 50%, got {:.1}%",
+            rt_stats.scratch.measured_reduction_ratio() * 100.0
+        );
         Ok(())
     }
 

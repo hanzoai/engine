@@ -217,6 +217,8 @@ pub struct HybridRequestBinding {
     pub recurrent_slot: usize,
     pub paged_block_table: Vec<u32>,
     pub context_len: usize,
+    /// Active MVCC `SparseMemoryOverlay` revision pinned to this live request.
+    pub overlay_rev: Option<u32>,
 }
 
 /// Atomic coordinator over a [`HybridCache`] plus per-request paged KV bindings.
@@ -225,6 +227,7 @@ pub struct HybridStateContract {
     bindings: HashMap<usize, HybridRequestBinding>,
     replay_config: ReplayGdnConfig,
     replay_pools: Vec<Option<ReplayGdnPool>>,
+    residency_policy: super::HybridResidencyPolicy,
 }
 
 impl HybridStateContract {
@@ -262,7 +265,48 @@ impl HybridStateContract {
             bindings: HashMap::new(),
             replay_config,
             replay_pools,
+            residency_policy: super::active_hybrid_residency_policy(),
         }
+    }
+
+    /// Override the active [`super::HybridResidencyPolicy`] enforced by this contract.
+    pub fn with_residency_policy(mut self, policy: super::HybridResidencyPolicy) -> Self {
+        self.residency_policy = policy;
+        self
+    }
+
+    pub const fn residency_policy(&self) -> super::HybridResidencyPolicy {
+        self.residency_policy
+    }
+
+    /// Validate that every recurrent pool satisfies `residency_policy.recurrent_floor`.
+    pub fn validate_residency_invariants(&self) -> Result<()> {
+        for layer in &self.cache.caches {
+            if let HybridLayerCache::Recurrent(pool) = layer {
+                let cfg = pool.config();
+                self.residency_policy
+                    .recurrent_floor
+                    .validate_state_dtype(cfg.state_dtype)?;
+                self.residency_policy
+                    .recurrent_floor
+                    .validate_state_dtype(cfg.conv_dtype)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Pin a live request to a specific MVCC `SparseMemoryOverlay` revision.
+    pub fn pin_overlay_rev(&mut self, request_id: usize, overlay_rev: u32) -> Result<()> {
+        let b = self
+            .bindings
+            .get_mut(&request_id)
+            .ok_or_else(|| hanzo_ml::Error::Msg(format!("unknown request_id {request_id}")))?;
+        b.overlay_rev = Some(overlay_rev);
+        Ok(())
+    }
+
+    pub fn request_overlay_rev(&self, request_id: usize) -> Option<u32> {
+        self.bindings.get(&request_id).and_then(|b| b.overlay_rev)
     }
 
     pub const fn replay_config(&self) -> ReplayGdnConfig {
@@ -279,8 +323,10 @@ impl HybridStateContract {
             .and_then(|p| p.as_ref().map(ReplayGdnPool::stats))
     }
 
-    /// Allocate a unified hybrid slot for `request_id` (GDN/Conv1D pool slot + empty KV binding).
+    /// Allocate a unified hybrid slot for `request_id` (GDN/Conv1D pool slot + empty KV binding),
+    /// enforcing live [`super::HybridResidencyPolicy`] precision invariants.
     pub fn allocate_request(&mut self, request_id: usize) -> Result<usize> {
+        self.validate_residency_invariants()?;
         if let Some(existing) = self.bindings.get(&request_id) {
             return Ok(existing.recurrent_slot);
         }
@@ -299,6 +345,7 @@ impl HybridStateContract {
                 recurrent_slot: slot,
                 paged_block_table: Vec::new(),
                 context_len: 0,
+                overlay_rev: None,
             },
         );
         Ok(slot)
@@ -696,13 +743,24 @@ impl HybridStateContract {
     pub fn export_prefix_checkpoint(
         &self,
         request_id: usize,
-        provenance: CacheProvenance,
+        mut provenance: CacheProvenance,
         tokens: &[u32],
     ) -> Result<HybridPrefixCheckpoint> {
         let binding = self
             .bindings
             .get(&request_id)
             .ok_or_else(|| hanzo_ml::Error::Msg(format!("unknown request_id {request_id}")))?;
+        if let Some(pinned_rev) = binding.overlay_rev {
+            match provenance.overlay_rev {
+                None => provenance.overlay_rev = Some(pinned_rev),
+                Some(given) if given != pinned_rev => {
+                    hanzo_ml::bail!(
+                        "export_prefix_checkpoint: provenance overlay_rev {given} != pinned request rev {pinned_rev}"
+                    );
+                }
+                Some(_) => {}
+            }
+        }
         let token_len = self
             .cache
             .recurrent_offset(binding.recurrent_slot)
@@ -763,7 +821,8 @@ impl HybridStateContract {
         })
     }
 
-    /// Restore a detached prefix checkpoint into `request_id` with fresh KV growth headroom.
+    /// Restore a detached prefix checkpoint into `request_id` with fresh KV growth headroom,
+    /// enforcing live MVCC `overlay_rev` isolation and recurrent precision floor invariants.
     pub fn import_prefix_checkpoint(
         &mut self,
         request_id: usize,
@@ -775,6 +834,22 @@ impl HybridStateContract {
                 ckpt.kv_layers.len(),
                 self.cache.caches.len()
             );
+        }
+        if let Some(pinned_rev) = self.request_overlay_rev(request_id) {
+            if ckpt.provenance.overlay_rev != Some(pinned_rev) {
+                hanzo_ml::bail!(
+                    "import_prefix_checkpoint: MVCC overlay_rev mismatch (checkpoint {:?} != pinned request rev {pinned_rev})",
+                    ckpt.provenance.overlay_rev
+                );
+            }
+        }
+        for snap in &ckpt.recurrent_snapshots {
+            self.residency_policy
+                .recurrent_floor
+                .validate_state_dtype(snap.recurrent_state.dtype())?;
+            self.residency_policy
+                .recurrent_floor
+                .validate_state_dtype(snap.conv_state.dtype())?;
         }
         let slot = self.allocate_request(request_id)?;
 
@@ -799,6 +874,9 @@ impl HybridStateContract {
         if let Some(binding) = self.bindings.get_mut(&request_id) {
             binding.paged_block_table = ckpt.paged_block_prefix.clone();
             binding.context_len = ckpt.token_len;
+            if binding.overlay_rev.is_none() {
+                binding.overlay_rev = ckpt.provenance.overlay_rev;
+            }
         }
         Ok(ckpt.token_len)
     }

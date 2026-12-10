@@ -380,6 +380,209 @@ pub fn active_hybrid_residency_policy() -> HybridResidencyPolicy {
         })
 }
 
+/// Live physical placement, eviction, and prefetch telemetry for [`PleResidencyController`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PleResidencyStats {
+    pub gpu_tables: usize,
+    pub host_tables: usize,
+    pub gpu_resident_bytes: usize,
+    pub host_resident_bytes: usize,
+    pub evictions_to_host: u64,
+    pub prefetches_to_gpu: u64,
+    pub gpu_hits: u64,
+    pub host_fallbacks: u64,
+}
+
+struct ManagedPleTable {
+    tensor: Tensor,
+    bytes: usize,
+    on_gpu: bool,
+    last_touch: u64,
+}
+
+/// Live residency controller enforcing [`PleResidencyTier`] across physical GPU and pinned host
+/// tensors with LRU eviction to host memory and on-demand GPU prefetch.
+pub struct PleResidencyController {
+    tier: PleResidencyTier,
+    tables: HashMap<String, ManagedPleTable>,
+    gpu_resident_bytes: usize,
+    host_resident_bytes: usize,
+    clock: u64,
+    evictions_to_host: u64,
+    prefetches_to_gpu: u64,
+    gpu_hits: u64,
+    host_fallbacks: u64,
+}
+
+impl PleResidencyController {
+    pub fn new(tier: PleResidencyTier) -> Self {
+        Self {
+            tier,
+            tables: HashMap::new(),
+            gpu_resident_bytes: 0,
+            host_resident_bytes: 0,
+            clock: 0,
+            evictions_to_host: 0,
+            prefetches_to_gpu: 0,
+            gpu_hits: 0,
+            host_fallbacks: 0,
+        }
+    }
+
+    fn budget_limit(&self) -> usize {
+        match self.tier {
+            PleResidencyTier::GpuHot => usize::MAX,
+            PleResidencyTier::HostPinnedOverlay => 0,
+            PleResidencyTier::Auto { gpu_budget_bytes } => gpu_budget_bytes,
+        }
+    }
+
+    fn evict_gpu_until_fits(&mut self, incoming_bytes: usize) -> Result<()> {
+        let limit = self.budget_limit();
+        while self.gpu_resident_bytes.saturating_add(incoming_bytes) > limit {
+            let victim = self
+                .tables
+                .iter()
+                .filter(|(_, t)| t.on_gpu)
+                .min_by_key(|(_, t)| t.last_touch)
+                .map(|(k, _)| k.clone());
+            let Some(victim_key) = victim else {
+                break;
+            };
+            if let Some(entry) = self.tables.get_mut(&victim_key) {
+                entry.tensor = entry.tensor.to_device(&Device::Cpu)?;
+                entry.on_gpu = false;
+                self.gpu_resident_bytes = self.gpu_resident_bytes.saturating_sub(entry.bytes);
+                self.host_resident_bytes = self.host_resident_bytes.saturating_add(entry.bytes);
+                self.evictions_to_host += 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// Place `tensor` under `table_id` according to the active [`PleResidencyTier`], evicting
+    /// coldest GPU tables to CPU if needed to honor `gpu_budget_bytes`.
+    pub fn place_table(
+        &mut self,
+        table_id: impl Into<String>,
+        tensor: Tensor,
+        preferred_gpu: &Device,
+    ) -> Result<bool> {
+        let key = table_id.into();
+        let bytes = tensor.elem_count() * tensor.dtype().size_in_bytes();
+        if let Some(prev) = self.tables.remove(&key) {
+            if prev.on_gpu {
+                self.gpu_resident_bytes = self.gpu_resident_bytes.saturating_sub(prev.bytes);
+            } else {
+                self.host_resident_bytes = self.host_resident_bytes.saturating_sub(prev.bytes);
+            }
+        }
+
+        self.clock += 1;
+        let wants_gpu = !preferred_gpu.is_cpu()
+            && matches!(self.tier.resolve(bytes), PleResidencyTier::GpuHot)
+            && bytes <= self.budget_limit();
+
+        if wants_gpu {
+            self.evict_gpu_until_fits(bytes)?;
+            let gpu_t = if format!("{:?}", tensor.device()) == format!("{preferred_gpu:?}") {
+                tensor
+            } else {
+                tensor.to_device(preferred_gpu)?
+            };
+            self.gpu_resident_bytes += bytes;
+            self.tables.insert(
+                key,
+                ManagedPleTable {
+                    tensor: gpu_t,
+                    bytes,
+                    on_gpu: true,
+                    last_touch: self.clock,
+                },
+            );
+            Ok(true)
+        } else {
+            let cpu_t = if tensor.device().is_cpu() {
+                tensor
+            } else {
+                tensor.to_device(&Device::Cpu)?
+            };
+            self.host_resident_bytes += bytes;
+            self.tables.insert(
+                key,
+                ManagedPleTable {
+                    tensor: cpu_t,
+                    bytes,
+                    on_gpu: false,
+                    last_touch: self.clock,
+                },
+            );
+            Ok(false)
+        }
+    }
+
+    /// Prefetch a host-resident PLE table onto `gpu_device` (evicting cold GPU tables if needed).
+    pub fn prefetch_to_gpu(&mut self, table_id: &str, gpu_device: &Device) -> Result<bool> {
+        let Some((bytes, already_gpu)) = self.tables.get(table_id).map(|t| (t.bytes, t.on_gpu))
+        else {
+            return Ok(false);
+        };
+        if already_gpu {
+            self.clock += 1;
+            if let Some(t) = self.tables.get_mut(table_id) {
+                t.last_touch = self.clock;
+            }
+            self.gpu_hits += 1;
+            return Ok(true);
+        }
+        if gpu_device.is_cpu() || bytes > self.budget_limit() {
+            self.host_fallbacks += 1;
+            return Ok(false);
+        }
+        self.evict_gpu_until_fits(bytes)?;
+        self.clock += 1;
+        if let Some(entry) = self.tables.get_mut(table_id) {
+            entry.tensor = entry.tensor.to_device(gpu_device)?;
+            entry.on_gpu = true;
+            entry.last_touch = self.clock;
+            self.host_resident_bytes = self.host_resident_bytes.saturating_sub(bytes);
+            self.gpu_resident_bytes += bytes;
+            self.prefetches_to_gpu += 1;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Access the managed tensor for `table_id`, updating LRU recency and hit/fallback counters.
+    pub fn get_table(&mut self, table_id: &str) -> Option<&Tensor> {
+        self.clock += 1;
+        let clk = self.clock;
+        let entry = self.tables.get_mut(table_id)?;
+        entry.last_touch = clk;
+        if entry.on_gpu {
+            self.gpu_hits += 1;
+        } else {
+            self.host_fallbacks += 1;
+        }
+        Some(&entry.tensor)
+    }
+
+    pub fn stats(&self) -> PleResidencyStats {
+        let gpu_tables = self.tables.values().filter(|t| t.on_gpu).count();
+        let host_tables = self.tables.len().saturating_sub(gpu_tables);
+        PleResidencyStats {
+            gpu_tables,
+            host_tables,
+            gpu_resident_bytes: self.gpu_resident_bytes,
+            host_resident_bytes: self.host_resident_bytes,
+            evictions_to_host: self.evictions_to_host,
+            prefetches_to_gpu: self.prefetches_to_gpu,
+            gpu_hits: self.gpu_hits,
+            host_fallbacks: self.host_fallbacks,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HybridPrefixStats {
     pub lookups: u64,
@@ -2671,5 +2874,94 @@ mod tests {
             budget.gdn_recurrent_vram_bytes
         );
         assert!(compact_budget.total_vram_bytes < budget.total_vram_bytes);
+    }
+
+    #[test]
+    fn live_ple_residency_eviction_prefetch_and_mvcc_request_pinning() -> Result<()> {
+        let gpu = {
+            #[cfg(feature = "cuda")]
+            {
+                Device::new_cuda(0).ok()
+            }
+            #[cfg(all(not(feature = "cuda"), feature = "metal"))]
+            {
+                Device::new_metal(0).ok()
+            }
+            #[cfg(all(not(feature = "cuda"), not(feature = "metal")))]
+            {
+                None::<Device>
+            }
+        };
+
+        // 1. Live MVCC overlay_rev request pinning + fail-closed cross-revision import rejection
+        let dev = Device::Cpu;
+        let cfg = HybridEvalConfig {
+            num_gdn_layers: 1,
+            num_attn_layers: 1,
+            num_heads: 4,
+            num_kv_heads: 2,
+            head_dim: 32,
+            hidden_size: 128,
+            system_tokens: 8,
+            repo_tokens: 8,
+            tool_schema_tokens: 8,
+            user_turn_tokens: 8,
+            assistant_turn_tokens: 4,
+            num_turns: 1,
+            repetitions: 1,
+        };
+        let tokens: Vec<u32> = (200..216).collect();
+        let mut contract = build_hybrid_contract(&cfg, 64, DType::F32, &dev)?;
+        contract.allocate_request(10)?;
+        contract.pin_overlay_rev(10, 7)?;
+        assert_eq!(contract.request_overlay_rev(10), Some(7));
+
+        let stream = HybridTokenStream::generate(&cfg, tokens.len(), 99, DType::F32, &dev)?;
+        let _ = forward_hybrid_chunk(&mut contract, 10, &stream)?;
+        // Export without explicit overlay_rev automatically inherits pinned request rev 7
+        let prov = CacheProvenance::new(Some("org-1"), "zen7", None);
+        let ckpt = contract.export_prefix_checkpoint(10, prov, &tokens)?;
+        assert_eq!(ckpt.provenance.overlay_rev, Some(7));
+
+        // Importing rev-7 checkpoint into a request pinned to rev 8 MUST fail closed!
+        contract.allocate_request(11)?;
+        contract.pin_overlay_rev(11, 8)?;
+        assert!(contract.import_prefix_checkpoint(11, &ckpt).is_err());
+
+        // Importing into a request pinned to matching rev 7 succeeds cleanly!
+        contract.allocate_request(12)?;
+        contract.pin_overlay_rev(12, 7)?;
+        assert_eq!(contract.import_prefix_checkpoint(12, &ckpt)?, tokens.len());
+
+        // 2. Live physical GPU/host PLE residency placement, LRU eviction & GPU prefetch
+        if let Some(gpu_dev) = gpu {
+            // Budget holds exactly 2 tables of 4096 bytes (1024 f32 each)
+            let mut ctrl = PleResidencyController::new(PleResidencyTier::Auto {
+                gpu_budget_bytes: 8192,
+            });
+            let t0 = Tensor::zeros((1024,), DType::F32, &Device::Cpu)?;
+            let t1 = Tensor::zeros((1024,), DType::F32, &Device::Cpu)?;
+            let t2 = Tensor::zeros((1024,), DType::F32, &Device::Cpu)?;
+
+            assert!(ctrl.place_table("ple.layer0", t0, &gpu_dev)?);
+            assert!(ctrl.place_table("ple.layer1", t1, &gpu_dev)?);
+            assert_eq!(ctrl.stats().gpu_tables, 2);
+            assert_eq!(ctrl.stats().evictions_to_host, 0);
+
+            // Touch layer0 so layer1 is LRU; placing layer2 MUST evict layer1 to CPU host!
+            assert!(!ctrl.get_table("ple.layer0").unwrap().device().is_cpu());
+            assert!(ctrl.place_table("ple.layer2", t2, &gpu_dev)?);
+            assert_eq!(ctrl.stats().gpu_tables, 2);
+            assert_eq!(ctrl.stats().host_tables, 1);
+            assert_eq!(ctrl.stats().evictions_to_host, 1);
+            assert!(ctrl.get_table("ple.layer1").unwrap().device().is_cpu());
+
+            // Prefetching evicted layer1 back to GPU succeeds and evicts coldest GPU table
+            assert!(ctrl.prefetch_to_gpu("ple.layer1", &gpu_dev)?);
+            assert_eq!(ctrl.stats().prefetches_to_gpu, 1);
+            assert_eq!(ctrl.stats().evictions_to_host, 2);
+            assert!(!ctrl.get_table("ple.layer1").unwrap().device().is_cpu());
+        }
+        Ok(())
     }
 }
