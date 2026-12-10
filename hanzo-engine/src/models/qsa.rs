@@ -412,6 +412,9 @@ fn rope(x: &Tensor, (cos, sin): &(Tensor, Tensor)) -> Result<Tensor> {
 /// `[G, dim]`, as `[rows, G]` f32 on their device. Products of bf16 values are exact in f32, so
 /// this is the served kernel's arithmetic up to the order of its sums.
 fn scores(q: &Tensor, kc: &Tensor) -> Result<Tensor> {
+    if let Some(s) = hanzo_ml::dflash2_qsa::try_qsa_index_score(q, kc)? {
+        return Ok(s);
+    }
     let (rows, heads, dim) = q.dims3()?;
     let g = kc.dim(0)?;
     let q = q
@@ -485,7 +488,26 @@ pub(crate) fn select(
         let cols = chunk.iter().map(|&i| visible(pos[i])).max().unwrap_or(0);
         let ids: Vec<u32> = chunk.iter().map(|&i| i as u32).collect();
         let ids = Tensor::from_vec(ids, chunk.len(), q.device())?;
-        let s = scores(&q.index_select(&ids, 0)?, &kc.narrow(0, 0, cols)?)?.to_vec2::<f32>()?;
+        let s_gpu = scores(&q.index_select(&ids, 0)?, &kc.narrow(0, 0, cols)?)?;
+        let uniform_cols = chunk.iter().all(|&i| visible(pos[i]) == cols);
+        if uniform_cols {
+            if let Some((_vals, top_ids)) =
+                hanzo_ml::dflash2_qsa::try_dflash2_topk(&s_gpu, cfg.blocks)?
+            {
+                let top_rows = top_ids.to_vec2::<u32>()?;
+                for (&i, top_row) in chunk.iter().zip(top_rows) {
+                    let mut kept: Vec<usize> = top_row
+                        .into_iter()
+                        .filter(|&idx| idx != u32::MAX)
+                        .map(|idx| idx as usize)
+                        .collect();
+                    kept.sort_unstable();
+                    out[i] = expand(kept, pos[i]);
+                }
+                continue;
+            }
+        }
+        let s = s_gpu.to_vec2::<f32>()?;
         let rows: Vec<Vec<u32>> = chunk
             .par_iter()
             .zip(s.par_iter())

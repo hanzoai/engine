@@ -392,6 +392,18 @@ impl BlockConv {
         half: usize,
         residual: Option<&Tensor>,
     ) -> Result<Tensor> {
+        if let Some(out) = hanzo_ml::dflash2_qsa::try_dflash2_block_conv(
+            hidden,
+            dynamic,
+            &self.base_kernel,
+            residual,
+            self.kernel_size,
+            self.group_size,
+            half,
+        )? {
+            return Ok(out);
+        }
+
         #[cfg(feature = "cuda")]
         if hidden.device().is_cuda()
             && matches!(hidden.dtype(), DType::F16 | DType::BF16 | DType::F32)
@@ -568,7 +580,49 @@ impl CandidateSelector {
         }
 
         let mut cuda_flat_ids: Option<Tensor> = None;
-        let (candidates, unary): (Vec<Vec<u32>>, Vec<Vec<f32>>) = if logits.device().is_metal()
+        let (candidates, unary): (Vec<Vec<u32>>, Vec<Vec<f32>>) =
+            if let Some((vals, ids)) = hanzo_ml::dflash2_qsa::try_dflash2_topk(logits, top_k)? {
+                if temperature < 1e-5 && !need_logits {
+                    let gate_hidden = self.hidden_projection.forward(hidden)?;
+                    if let Some(out_tokens) = hanzo_ml::dflash2_qsa::try_dflash2_greedy_walk(
+                        &vals,
+                        &ids,
+                        &gate_hidden,
+                        &self.predecessor_codebook,
+                        &self.successor_codebook,
+                        anchor_token,
+                    )? {
+                        let toks = out_tokens.to_vec1::<u32>()?;
+                        if let Some(bad_slot) = toks.iter().position(|&t| t == u32::MAX) {
+                            hanzo_ml::bail!("slot {bad_slot} has no finite logit");
+                        }
+                        return Ok((toks, None));
+                    }
+                }
+                let vals_h = vals.to_vec2::<f32>()?;
+                let ids_h = ids.to_vec2::<u32>()?;
+                let mut cands = Vec::with_capacity(slots);
+                let mut uns = Vec::with_capacity(slots);
+                let mut all_finite = true;
+                for s in 0..slots {
+                    let mut sc = Vec::with_capacity(top_k);
+                    let mut su = Vec::with_capacity(top_k);
+                    for (&id, &v) in ids_h[s].iter().zip(vals_h[s].iter()) {
+                        if id != u32::MAX && v.is_finite() {
+                            sc.push(id);
+                            su.push(v);
+                        } else {
+                            all_finite = false;
+                        }
+                    }
+                    cands.push(sc);
+                    uns.push(su);
+                }
+                if all_finite {
+                    cuda_flat_ids = Some(ids.flatten_all()?);
+                }
+                (cands, uns)
+            } else if logits.device().is_metal()
             && matches!(logits.dtype(), DType::F32 | DType::BF16 | DType::F16)
             && top_k > 0
             && top_k <= crate::metal::dflash2::DFLASH2_MAX_TOPK
@@ -3565,7 +3619,7 @@ mod tests {
 
         for dt in [DType::F32, DType::F16, DType::BF16] {
             let kernel_tol = match dt {
-                DType::F32 => 0.0,
+                DType::F32 => 1e-6,
                 DType::F16 => 2e-3,
                 DType::BF16 => 2e-2,
                 _ => unreachable!(),

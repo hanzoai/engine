@@ -1634,6 +1634,9 @@ fn top_k_indices_last_dim(scores: &Tensor, k: usize) -> Result<Tensor> {
     if k == 0 {
         return Tensor::zeros((rows, 0), DType::U32, dev);
     }
+    if let Some((_vals, ids)) = hanzo_ml::dflash2_qsa::try_dflash2_topk(scores, k)? {
+        return Ok(ids);
+    }
     #[cfg(feature = "metal")]
     if dev.is_metal()
         && k <= crate::metal::dflash2::DFLASH2_MAX_TOPK
