@@ -1817,12 +1817,10 @@ impl Qwen3VLRotaryEmbedding {
         k_weight: &Tensor,
         eps: f64,
     ) -> Result<(Tensor, Tensor)> {
-        #[cfg(feature = "metal")]
-        if q.device().is_metal() && cos.dim(D::Minus1)? <= 128 {
-            let q_out =
-                crate::metal::gdn::qk_norm_partial_rope_metal(q, q_weight, cos, sin, eps as f32)?;
-            let k_out =
-                crate::metal::gdn::qk_norm_partial_rope_metal(k, k_weight, cos, sin, eps as f32)?;
+        if let (Some(q_out), Some(k_out)) = (
+            hanzo_ml::zen6::try_qk_norm_partial_rope(q, q_weight, cos, sin, eps as f32)?,
+            hanzo_ml::zen6::try_qk_norm_partial_rope(k, k_weight, cos, sin, eps as f32)?,
+        ) {
             return Ok((q_out, k_out));
         }
         let one = |x: &Tensor, w: &Tensor| -> Result<Tensor> {
