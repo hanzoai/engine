@@ -774,6 +774,7 @@ impl Ngram {
         cache: &mut GdnLayerCache,
         mut probe: Option<&mut Vec<(&'static str, Tensor)>>,
     ) -> Result<Tensor> {
+        let no_probe = probe.is_none();
         let mut note = |name: &'static str, t: &Tensor| {
             if let Some(p) = probe.as_mut() {
                 p.push((name, t.clone()));
@@ -781,8 +782,53 @@ impl Ngram {
         };
         let (b, s, n, h) = x.dims4()?;
         let dtype = x.dtype();
-        let store = |t: &Tensor| -> Result<Tensor> { t.to_dtype(dtype)?.to_dtype(DType::F32) };
         let e = e.to_dtype(dtype)?;
+        if no_probe && !x.device().is_cpu() {
+            let key_q = self.key.forward(&e)?.to_dtype(dtype)?.reshape((b, s, n, h))?;
+            let value_q = self.value.forward(&e)?.to_dtype(dtype)?;
+            if let Some((gv_q, u_q)) = hanzo_ml::ple_ngram::try_ple_gate_norm(
+                x,
+                &key_q,
+                &value_q,
+                &self.norm_query,
+                &self.norm_key,
+                &self.norm_conv,
+                self.eps as f32,
+            )? {
+                let (c, rows) = self.history()?;
+                if cache.conv_state.dims3()? != (b, c, rows) {
+                    bail!(
+                        "n-gram conv state is {:?}, expected ({b}, {c}, {rows})",
+                        cache.conv_state.dims()
+                    );
+                }
+                let has_state = cache.seqlen_offset > 0;
+                let record_trail = cache.trail.is_some();
+                let u_3d = u_q.reshape((b, s, c))?;
+                let gv_3d = gv_q.reshape((b, s, c))?;
+                if let Some((delta_3d, state_out, trail_opt)) =
+                    hanzo_ml::ple_ngram::try_ple_dilated_conv_silu_add(
+                        &u_3d,
+                        &gv_3d,
+                        &self.conv,
+                        &cache.conv_state,
+                        self.hash.order(),
+                        has_state,
+                        record_trail,
+                    )?
+                {
+                    if let (Some(trail), Some(trail_t)) = (cache.trail.as_mut(), trail_opt) {
+                        trail.conv = (0..s)
+                            .map(|t| trail_t.narrow(0, t, 1)?.squeeze(0))
+                            .collect::<Result<Vec<_>>>()?;
+                    }
+                    cache.conv_state = state_out.to_dtype(cache.conv_state.dtype())?;
+                    cache.seqlen_offset += s;
+                    return delta_3d.reshape((b, s, n, h));
+                }
+            }
+        }
+        let store = |t: &Tensor| -> Result<Tensor> { t.to_dtype(dtype)?.to_dtype(DType::F32) };
         let key = store(&self.key.forward(&e)?)?.reshape((b, s, n, h))?;
         let value = store(&self.value.forward(&e)?)?;
         note("key", &key);
@@ -1483,6 +1529,94 @@ mod tests {
                 half::bf16::from_f32(float8::F8E4M3::from_bits(*b).to_f32() * scale.to_f32())
                     .to_f32();
             assert_eq!(e[i].to_bits(), want.to_bits(), "element {i}");
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn block_cuda_canonical_dsl_matches_cpu_and_trail() -> Result<()> {
+        let Ok(cuda_dev) = Device::new_cuda(0) else {
+            return Ok(());
+        };
+        let (ngram_cpu, weights) = fixture(17)?;
+        let (batch, head, tail) = (2, 5, 6);
+        let (x_cpu, e_cpu) = inputs(18, batch, head + tail)?;
+
+        // Build identical Ngram on CUDA from the same weights.
+        let quant = |t: &Tensor| -> Result<Arc<dyn QuantMethod>> {
+            gguf_qmm(QTensor::quantize(&t.to_device(&cuda_dev)?, GgmlDType::F32)?)
+        };
+        let key_t = Tensor::from_vec(
+            weights.key.iter().map(|&v| v as f32).collect(),
+            (STREAMS * HIDDEN, WIDTH),
+            &Device::Cpu,
+        )?;
+        let val_t = Tensor::from_vec(
+            weights.value.iter().map(|&v| v as f32).collect(),
+            (HIDDEN, WIDTH),
+            &Device::Cpu,
+        )?;
+        let ngram_gpu = Ngram {
+            hash: Hash {
+                eos: ngram_cpu.hash.eos,
+                heads: ngram_cpu.hash.heads,
+                mult: ngram_cpu.hash.mult.clone(),
+                offset: ngram_cpu.hash.offset.clone(),
+                size: ngram_cpu.hash.size.clone(),
+            },
+            table: Table::Gguf(QTensor::quantize(
+                &Tensor::zeros((1, 4), DType::F32, &Device::Cpu)?,
+                GgmlDType::F32,
+            )?),
+            key: quant(&key_t)?,
+            value: quant(&val_t)?,
+            norm_query: ngram_cpu.norm_query.to_device(&cuda_dev)?,
+            norm_key: ngram_cpu.norm_key.to_device(&cuda_dev)?,
+            norm_conv: ngram_cpu.norm_conv.to_device(&cuda_dev)?,
+            conv: ngram_cpu.conv.to_device(&cuda_dev)?,
+            eps: EPS,
+        };
+
+        let (c, rows) = ngram_gpu.history()?;
+        let mut cache_cpu = fresh(&ngram_cpu, batch)?;
+        let mut cache_gpu = GdnLayerCache {
+            conv_state: Tensor::zeros((batch, c, rows), DType::F32, &cuda_dev)?,
+            recurrent_state: Tensor::zeros(batch, DType::F32, &cuda_dev)?,
+            seqlen_offset: 0,
+            trail: None,
+        };
+
+        let x_gpu = x_cpu.to_device(&cuda_dev)?;
+        let e_gpu = e_cpu.to_device(&cuda_dev)?;
+
+        // Head chunk
+        let d_cpu_0 = ngram_cpu.forward(&x_cpu.narrow(1, 0, head)?, &e_cpu.narrow(1, 0, head)?, &mut cache_cpu)?;
+        let d_gpu_0 = ngram_gpu.forward(&x_gpu.narrow(1, 0, head)?, &e_gpu.narrow(1, 0, head)?, &mut cache_gpu)?;
+        let want0 = wide(&d_cpu_0.flatten_all()?.to_vec1::<f32>()?);
+        let g0 = gap(&d_gpu_0.to_device(&Device::Cpu)?, &want0)?;
+        assert!(g0 < 2e-5, "CUDA PLE head delta off by {g0:e}");
+
+        // Tail chunk with speculative conv-trail recording
+        cache_cpu.trail = Some(GdnTrail::default());
+        cache_gpu.trail = Some(GdnTrail::default());
+        let d_cpu_1 = ngram_cpu.forward(&x_cpu.narrow(1, head, tail)?, &e_cpu.narrow(1, head, tail)?, &mut cache_cpu)?;
+        let d_gpu_1 = ngram_gpu.forward(&x_gpu.narrow(1, head, tail)?, &e_gpu.narrow(1, head, tail)?, &mut cache_gpu)?;
+        let want1 = wide(&d_cpu_1.flatten_all()?.to_vec1::<f32>()?);
+        let g1 = gap(&d_gpu_1.to_device(&Device::Cpu)?, &want1)?;
+        assert!(g1 < 2e-5, "CUDA PLE tail delta off by {g1:e}");
+
+        let st_want = wide(&cache_cpu.conv_state.flatten_all()?.to_vec1::<f32>()?);
+        let gs = gap(&cache_gpu.conv_state.to_device(&Device::Cpu)?, &st_want)?;
+        assert!(gs < 2e-5, "CUDA PLE final conv_state off by {gs:e}");
+
+        let tr_cpu = cache_cpu.trail.expect("cpu trail").conv;
+        let tr_gpu = cache_gpu.trail.expect("gpu trail").conv;
+        assert_eq!(tr_cpu.len(), tr_gpu.len());
+        for (t, (wc, wg)) in tr_cpu.iter().zip(tr_gpu.iter()).enumerate() {
+            let tw = wide(&wc.flatten_all()?.to_vec1::<f32>()?);
+            let gt = gap(&wg.to_device(&Device::Cpu)?, &tw)?;
+            assert!(gt < 2e-5, "CUDA PLE conv trail step {t} off by {gt:e}");
         }
         Ok(())
     }
