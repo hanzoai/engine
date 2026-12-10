@@ -203,6 +203,14 @@ impl GdnLayerCache {
             return gated_delta_rule_recurrence(q, k, v, g, beta, &mut self.recurrent_state);
         };
         let seq_len = q.dim(1)?;
+        if !gdn_force_portable() && seq_len > 0 {
+            if let Some((out, rec_trail)) =
+                recurrence_dsl_with_trail(q, k, v, g, beta, &mut self.recurrent_state)?
+            {
+                trail.recurrent = rec_trail;
+                return Ok(out);
+            }
+        }
         #[cfg(feature = "cuda")]
         if q.device().is_cuda() && !gdn_force_portable() && seq_len > 0 {
             let (out, rec_trail) =
@@ -610,6 +618,60 @@ fn recurrence_cuda(
         )?
     };
     recurrence_unflatten(&out_bh, &s, q, v, state)
+}
+
+/// Backend-independent canonical DSL GDN recurrence with per-step state-trail recording
+/// (CUDA, Metal, ROCm, Vulkan) for transactional speculative rollback.
+fn recurrence_dsl_with_trail(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    g: &Tensor,
+    beta: &Tensor,
+    state: &mut Tensor,
+) -> Result<Option<(Tensor, Vec<Tensor>)>> {
+    if q.device().is_cpu() {
+        return Ok(None);
+    }
+    let (b, s_len, nh, kd) = q.dims4()?;
+    let vd = v.dim(D::Minus1)?;
+    if !matches!((kd, vd), (128, 128) | (64, 64)) {
+        return Ok(None);
+    }
+    let scale = 1.0 / (kd as f64).sqrt();
+    let seq_dim = |t: &Tensor, d: usize| -> Result<Tensor> {
+        if s_len == 1 {
+            return t.to_dtype(DType::F32)?.contiguous()?.reshape((b, nh, 1, d));
+        }
+        t.transpose(1, 2)?.contiguous()?.to_dtype(DType::F32)
+    };
+    let scalar = |t: &Tensor| -> Result<Tensor> {
+        if s_len == 1 {
+            return t.to_dtype(DType::F32)?.contiguous()?.reshape((b, nh, 1));
+        }
+        t.transpose(1, 2)?.contiguous()?.to_dtype(DType::F32)
+    };
+    let q_4d = (seq_dim(q, kd)? * scale)?;
+    let k_4d = seq_dim(k, kd)?;
+    let v_4d = seq_dim(v, vd)?;
+    let g_3d = scalar(g)?;
+    let beta_3d = scalar(beta)?;
+    let mut s = state.to_dtype(DType::F32)?.contiguous()?;
+    let Some((out_4d, trail_all)) =
+        hanzo_ml::dflash2_qsa::try_gdn_scan_trail(&q_4d, &k_4d, &v_4d, &g_3d, &beta_3d, &mut s)?
+    else {
+        return Ok(None);
+    };
+    *state = s;
+    let out = if s_len == 1 {
+        out_4d.reshape((b, 1, nh, vd))?.to_dtype(q.dtype())?
+    } else {
+        out_4d.transpose(1, 2)?.contiguous()?.to_dtype(q.dtype())?
+    };
+    let states = (0..s_len)
+        .map(|t| trail_all.narrow(0, t, 1)?.reshape((b, nh, kd, vd)))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(Some((out, states)))
 }
 
 #[cfg(feature = "cuda")]
