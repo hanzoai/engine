@@ -221,9 +221,8 @@ fn make_dummy_indices(x: &Tensor) -> Result<Tensor> {
     let count: usize = x_batches.iter().product();
     if count == 1 && x.device().is_metal() {
         static ZERO_U32: std::sync::OnceLock<Tensor> = std::sync::OnceLock::new();
-        let z = ZERO_U32.get_or_init(|| {
-            Tensor::zeros((1,), DType::U32, x.device()).expect("metal zero u32")
-        });
+        let z = ZERO_U32
+            .get_or_init(|| Tensor::zeros((1,), DType::U32, x.device()).expect("metal zero u32"));
         if z.device().same_device(x.device()) {
             return z.reshape(x_batches);
         }
@@ -879,7 +878,11 @@ pub fn metal_hc_stream_norm(x: &Tensor, weight: &Tensor, eps: f32) -> Result<Ten
 /// Fused split + `silu(r / n)` + `2*sigmoid(inj / n)` for merged HC `down_inject`.
 /// `di: [b, s, rank + n]` -> `(r_act: [b, s, rank] in di.dtype, inj_gate: [b, s, n] F32)`.
 #[cfg(feature = "metal")]
-pub fn metal_hc_split_silu_div(di: &Tensor, rank: usize, n_streams: usize) -> Result<(Tensor, Tensor)> {
+pub fn metal_hc_split_silu_div(
+    di: &Tensor,
+    rank: usize,
+    n_streams: usize,
+) -> Result<(Tensor, Tensor)> {
     let (b, s, total) = di.dims3()?;
     if total != rank + n_streams {
         hanzo_ml::bail!("metal_hc_split_silu_div: dim2 {total} != {rank} + {n_streams}");
@@ -917,7 +920,12 @@ pub fn metal_hc_split_silu_div(di: &Tensor, rank: usize, n_streams: usize) -> Re
         Shape::from(vec![b, s, rank]),
     ));
     let inj_gate = Tensor::from((
-        Storage::Metal(MetalStorage::new(i_buf, device.clone(), i_elems, DType::F32)),
+        Storage::Metal(MetalStorage::new(
+            i_buf,
+            device.clone(),
+            i_elems,
+            DType::F32,
+        )),
         Shape::from(vec![b, s, n_streams]),
     ));
     Ok((r_act, inj_gate))
@@ -1155,7 +1163,10 @@ pub fn afq_moe_gate_up_silu_decode(
             bu_s.buffer(),
             x_s.buffer(),
             x_lo.start_offset() * dtype.size_in_bytes(),
-            Some((id_s.buffer(), id_lo.start_offset() * DType::U32.size_in_bytes())),
+            Some((
+                id_s.buffer(),
+                id_lo.start_offset() * DType::U32.size_in_bytes(),
+            )),
             &out,
             num_tokens,
             in_vec_size,
@@ -2122,7 +2133,7 @@ mod cpu_backend {
         .to_dtype(scales.dtype())
     }
 
-    /// Very simple (and slow) matmul after full de‑quantisation.  Handles 2‑D tensors.
+    /// Very simple (and slow) matmul after full de‑quantisation.  Handles 2‑D and indexed MoE tensors.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn afq_mm_op(
         x: &Tensor,
@@ -2130,7 +2141,7 @@ mod cpu_backend {
         scales: &Tensor,
         biases: &Tensor,
         _lhs_indices: Option<&Tensor>,
-        _rhs_indices: Option<&Tensor>,
+        rhs_indices: Option<&Tensor>,
         group_size: usize,
         bits: usize,
         transpose: bool,
@@ -2140,6 +2151,19 @@ mod cpu_backend {
             hanzo_ml::bail!("mxfp4 matmul is only supported on Metal backend");
         }
         let w_f32 = afq_dequantize_op(w, scales, biases, group_size, bits)?.to_dtype(x.dtype())?;
+        if let Some(ids) = rhs_indices {
+            let flat_ids = ids.flatten_all()?.to_dtype(DType::U32)?;
+            let mut sel_shape = ids.dims().to_vec();
+            let (rows, cols) = (w_f32.dim(D::Minus2)?, w_f32.dim(D::Minus1)?);
+            sel_shape.push(rows);
+            sel_shape.push(cols);
+            let w_sel = w_f32.index_select(&flat_ids, 0)?.reshape(sel_shape)?;
+            return if transpose {
+                x.broadcast_matmul(&w_sel.transpose(D::Minus1, D::Minus2)?)
+            } else {
+                x.broadcast_matmul(&w_sel)
+            };
+        }
         if transpose {
             x.broadcast_matmul(&w_f32.t()?)
         } else {
@@ -3058,10 +3082,23 @@ mod cuda_backend {
             hanzo_ml::bail!("mxfp4 matmul is not supported on CUDA backend");
         }
 
-        // For indexed matmul, fall back to dequantize + matmul for now
+        // For indexed matmul, fall back to dequantize + index_select + matmul
         if _lhs_indices.is_some() || _rhs_indices.is_some() {
             let w_dequant =
                 afq_dequantize_op(w, scales, biases, group_size, bits)?.to_dtype(x.dtype())?;
+            if let Some(ids) = _rhs_indices {
+                let flat_ids = ids.flatten_all()?.to_dtype(DType::U32)?;
+                let mut sel_shape = ids.dims().to_vec();
+                let (rows, cols) = (w_dequant.dim(D::Minus2)?, w_dequant.dim(D::Minus1)?);
+                sel_shape.push(rows);
+                sel_shape.push(cols);
+                let w_sel = w_dequant.index_select(&flat_ids, 0)?.reshape(sel_shape)?;
+                return if transpose {
+                    x.broadcast_matmul(&w_sel.transpose(D::Minus1, D::Minus2)?)
+                } else {
+                    x.broadcast_matmul(&w_sel)
+                };
+            }
             return if transpose {
                 x.broadcast_matmul(&w_dequant.t()?)
             } else {
