@@ -1882,6 +1882,13 @@ impl GatedFullAttention {
         paged.write(k, v, &cache.0, &cache.1, meta)
     }
 
+    /// FP8 KV cache scales owned by this block's paged attention, if any.
+    pub(crate) fn kv_scales(&self) -> (Option<&Tensor>, Option<&Tensor>) {
+        self.paged_attn
+            .as_ref()
+            .map_or((None, None), PagedAttention::kv_scales)
+    }
+
     /// This block's MRoPE cos/sin for `[3, batch, seq]` position ids.
     pub(crate) fn rotary_cos_sin(
         &self,

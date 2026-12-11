@@ -39,6 +39,10 @@ pub mod paged_attention {
             hanzo_ml::bail!("Paged attention requires the CUDA or Metal feature flags.");
         }
 
+        pub fn kv_scales(&self) -> (Option<&Tensor>, Option<&Tensor>) {
+            (None, None)
+        }
+
         pub fn write(
             &self,
             _key: &Tensor,
