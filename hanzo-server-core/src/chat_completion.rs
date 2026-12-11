@@ -1479,4 +1479,84 @@ mod nano_tools_tests {
         assert!(msgs[3].content.is_none());
         assert!(msgs[4].tool_calls.as_ref().unwrap().is_empty());
     }
+
+    #[test]
+    fn agent_lifecycle_3plus_turns_streamed_parallel_cancellation_and_malformed() {
+        use crate::openai::ChatCompletionRequest;
+
+        // Reassemble streamed tool-call argument chunks for parallel calls
+        let streamed_a = [r#"{"city":"#, r#""Tokyo""#, r#","unit":"c"}"#].concat();
+        let streamed_b = [r#"{"path":"#, r#""/var/log"}"#].concat();
+
+        let req_json = serde_json::json!({
+            "model": "zen7",
+            "stream": true,
+            "messages": [
+                {"role": "system", "content": "You are a coding agent."},
+                {"role": "user", "content": "Check weather and logs."},
+                // Turn 1: parallel tool calls with distinct IDs + reasoning alias + null content
+                {
+                    "role": "assistant",
+                    "content": null,
+                    "reasoning": "Dispatching parallel calls.",
+                    "tool_calls": [
+                        {"id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": streamed_a}},
+                        {"id": "call_2", "function": {"name": "read_dir", "arguments": streamed_b}}
+                    ]
+                },
+                {"role": "tool", "tool_call_id": "call_1", "name": "get_weather", "content": "{\"temp\":22}"},
+                {"role": "tool", "tool_call_id": "call_2", "name": "read_dir", "content": "[\"a.log\"]"},
+                // Mid-stream cancellation (assistant with null content and no tool_calls) + context reuse
+                {"role": "assistant", "content": null},
+                {"role": "user", "content": "Retry with malformed args."},
+                // Turn 2: malformed JSON string + object args + null args + orphan tool result
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {"id": "call_3", "type": "function", "function": {"name": "bad_json", "arguments": "{broken"}},
+                        {"id": "call_4", "type": "function", "function": {"name": "obj_args", "arguments": {"k": 1}}},
+                        {"id": "call_5", "type": "function", "function": {"name": "null_args", "arguments": null}}
+                    ]
+                },
+                {"role": "tool", "tool_call_id": "call_3", "content": "err: invalid json"},
+                {"role": "tool", "tool_call_id": "call_orphan", "content": null},
+                // Turn 3: final tool call + result
+                {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [
+                        {"id": "call_6", "type": "function", "function": {"name": "finish", "arguments": "{\"status\":\"ok\"}"}}
+                    ]
+                },
+                {"role": "tool", "tool_call_id": "call_6", "content": "completed"}
+            ]
+        });
+
+        let req: ChatCompletionRequest = serde_json::from_value(req_json)
+            .expect("3-turn agent lifecycle ChatCompletionRequest must deserialize without error");
+        let msgs = req.messages.left().expect("message list");
+        assert_eq!(msgs.len(), 12);
+        // Verify Turn 1 parallel IDs & streamed arguments preserved
+        let t1_calls = msgs[2].tool_calls.as_ref().unwrap();
+        assert_eq!(t1_calls.len(), 2);
+        assert_eq!(t1_calls[0].id.as_deref(), Some("call_1"));
+        assert_eq!(
+            t1_calls[0].function.arguments,
+            r#"{"city":"Tokyo","unit":"c"}"#
+        );
+        assert_eq!(t1_calls[1].id.as_deref(), Some("call_2"));
+        assert_eq!(t1_calls[1].function.arguments, r#"{"path":"/var/log"}"#);
+        // Verify mid-stream cancellation preserved
+        assert_eq!(msgs[5].role, "assistant");
+        assert!(msgs[5].content.is_none());
+        assert!(msgs[5].tool_calls.is_none());
+        // Verify Turn 2 malformed/object/null args deserialized cleanly
+        let t2_calls = msgs[7].tool_calls.as_ref().unwrap();
+        assert_eq!(t2_calls[0].function.arguments, "{broken");
+        assert_eq!(t2_calls[1].function.arguments, r#"{"k":1}"#);
+        assert_eq!(t2_calls[2].function.arguments, "{}");
+        // Verify Turn 3 tool_call_id preserved
+        assert_eq!(msgs[11].tool_call_id.as_deref(), Some("call_6"));
+    }
 }

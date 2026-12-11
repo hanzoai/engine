@@ -24,8 +24,8 @@ use crate::pipeline::chat_template::{calculate_eos_tokens, BeginEndUnkPadTok, Ge
 #[cfg(feature = "cuda")]
 use crate::pipeline::cuda_graph::{
     capture_cuda_graph_with_output, cuda_decode_graphs_enabled, cuda_prefill_graphs_enabled,
-    CudaDecodeGraphKey, CudaDecodeGraphMetadataBuffers, CudaGraphHandle,
-    CUDA_DECODE_GRAPH_CACHE_CAPACITY,
+    zen6_cuda_decode_graphs_enabled, CudaDecodeGraphKey, CudaDecodeGraphMetadataBuffers,
+    CudaGraphHandle, CUDA_DECODE_GRAPH_CACHE_CAPACITY,
 };
 use crate::pipeline::loaders::DeviceMappedModelLoader;
 #[cfg(feature = "rocm")]
@@ -135,9 +135,13 @@ impl Model {
 
     #[cfg(any(feature = "cuda", feature = "rocm"))]
     fn variant_supports_decode_graph_static(&self) -> bool {
+        #[cfg(feature = "cuda")]
+        let zen6_enabled = zen6_cuda_decode_graphs_enabled();
+        #[cfg(not(feature = "cuda"))]
+        let zen6_enabled = false;
         match self {
             Model::Llama(model) => model.supports_decode_graph(),
-            model => gguf_graph_eligible_variant(model.variant_name()),
+            model => gguf_graph_eligible_variant_with_zen6(model.variant_name(), zen6_enabled),
         }
     }
 
@@ -145,7 +149,7 @@ impl Model {
     fn graph_single_seq_only(&self) -> bool {
         matches!(
             self,
-            Model::Qwen35(_) | Model::Qwen3MoE(_) | Model::Deepseek2(_)
+            Model::Qwen35(_) | Model::Qwen3MoE(_) | Model::Deepseek2(_) | Model::Zen6(_)
         )
     }
 
@@ -176,18 +180,26 @@ impl Model {
 /// materialized-MLA path is stable. Deepseek4 stays excluded because graph
 /// capture currently regresses its kernel-bound decode. Llama has a separate
 /// runtime-specific support test. Some Zen6-Nano GGUFs load as Qwen35;
-/// Model::Zen6 itself is not eligible.
+/// `Model::Zen6` is gated behind `ENGINE_ZEN6_CUDA_GRAPHS=1` (`zen6_enabled`)
+/// with staged PLE n-gram `Var`, QSA budget guard, and FP8 KV warmup deferral.
+#[allow(dead_code)]
+fn gguf_graph_eligible_variant_with_zen6(name: &str, zen6_enabled: bool) -> bool {
+    matches!(name, "Qwen" | "Qwen3" | "Qwen3MoE" | "Qwen35" | "Deepseek2")
+        || (zen6_enabled && name == "Zen6")
+}
+
 #[allow(dead_code)]
 fn gguf_graph_eligible_variant(name: &str) -> bool {
-    matches!(name, "Qwen" | "Qwen3" | "Qwen3MoE" | "Qwen35" | "Deepseek2")
+    gguf_graph_eligible_variant_with_zen6(name, false)
 }
 
 #[cfg(test)]
 mod gguf_decode_graph_eligibility_tests {
-    use super::gguf_graph_eligible_variant;
+    use super::{gguf_graph_eligible_variant, gguf_graph_eligible_variant_with_zen6};
     #[test]
     fn zen6_gguf_is_not_decode_graph_eligible() {
         assert!(!gguf_graph_eligible_variant("Zen6"));
+        assert!(gguf_graph_eligible_variant_with_zen6("Zen6", true));
         assert!(gguf_graph_eligible_variant("Qwen35"));
         assert!(gguf_graph_eligible_variant("Qwen3"));
         assert!(!gguf_graph_eligible_variant("Qwen3Next"));
@@ -451,6 +463,9 @@ struct CudaDecodeGraphEntry {
     key: CudaDecodeGraphKey,
     graph: CudaGraphHandle,
     input_ids: Var,
+    /// Stable device buffer for single-token Zen6 PLE n-gram rows, refreshed on host
+    /// before `graph.launch()` so `Model::Zen6` performs zero `DtoH` syncs under capture.
+    zen6_ngram: Option<Var>,
     metadata_buffers: CudaDecodeGraphMetadataBuffers,
     _metadata: PagedAttentionInputMetadata,
     logits: Tensor,
@@ -1506,6 +1521,29 @@ impl GGUFPipeline {
 
 #[cfg(feature = "cuda")]
 impl GGUFPipeline {
+    #[cfg(feature = "cuda")]
+    fn run_cuda_decode_forward(
+        &self,
+        input_ids: &Tensor,
+        precomputed_ngram: Option<&Tensor>,
+        prior: &[Vec<u32>],
+        seqlen_offsets: &[usize],
+        context_lens: Vec<(usize, usize)>,
+        paged_attn_meta: Option<(Vec<(Tensor, Tensor)>, &PagedAttentionInputMetadata)>,
+    ) -> Result<Tensor, hanzo_ml::Error> {
+        match self.model {
+            Model::Zen6(ref model) => model.forward_with_ngram(
+                input_ids,
+                precomputed_ngram,
+                prior,
+                seqlen_offsets,
+                context_lens,
+                paged_attn_meta,
+            ),
+            _ => self.run_decode_forward(input_ids, seqlen_offsets, context_lens, paged_attn_meta),
+        }
+    }
+
     /// Attempts to satisfy a single decode step via a captured CUDA graph. Returns
     /// `Ok(None)` when the graph path does not apply (caller runs eager). The GGUF
     /// analog of `NormalPipeline::try_cuda_decode_graph_forward`, structured like the
@@ -1514,6 +1552,7 @@ impl GGUFPipeline {
     fn try_cuda_decode_graph_forward(
         &self,
         input_ids: &Tensor,
+        prior: &[Vec<u32>],
         seqlen_offsets: &[usize],
         context_lens: &[(usize, usize)],
         kv_cache: &[(Tensor, Tensor)],
@@ -1525,11 +1564,18 @@ impl GGUFPipeline {
         if self.draft_needs_target_hiddens() {
             return Ok(None);
         }
+        let max_kv_len = metadata
+            .max_context_len
+            .unwrap_or_else(|| seqlen_offsets.iter().copied().max().unwrap_or(0) + 1);
         if let Some(ref lsa_cfg) = crate::attention::LsaConfig::global() {
-            let max_kv_len = metadata
-                .max_context_len
-                .unwrap_or_else(|| seqlen_offsets.iter().copied().max().unwrap_or(0) + 1);
             if lsa_cfg.active_for_seq_len(max_kv_len) {
+                return Ok(None);
+            }
+        }
+        // Zen6 QSA sparse selection reads top-k indices back to host once context exceeds
+        // `qsa_budget`; keep graph capture gated to the dense/in-budget regime.
+        if let Model::Zen6(ref model) = self.model {
+            if model.has_qsa() && max_kv_len > model.qsa_budget() {
                 return Ok(None);
             }
         }
@@ -1566,10 +1612,33 @@ impl GGUFPipeline {
             return Ok(None);
         }
 
+        // Defer CUDA graph capture while FP8 (`F8E4M3`) KV scale calibration is still active
+        // so `kv_scale_update` is never baked into the captured graph.
+        let is_fp8_kv = kv_cache
+            .first()
+            .is_some_and(|(k, _)| k.dtype() == hanzo_ml::DType::F8E4M3);
+        if is_fp8_kv
+            && state.eager_steps
+                < crate::paged_attention::layers::paged_attention::KV_SCALE_UPDATE_ITERATION as u64
+        {
+            state.eager_steps += 1;
+            return Ok(None);
+        }
+
+        let zen6_ngram = match self.model {
+            Model::Zen6(ref model) => Some(model.embed_ngram(prior, input_ids)?),
+            _ => None,
+        };
+
         // Cache hit: refresh the stable buffers in place and replay in one launch.
         if let Some(pos) = state.entries.iter().position(|entry| entry.key == key) {
             let mut entry = state.entries.remove(pos);
             entry.input_ids.set(input_ids)?;
+            if let (Some(ngram_var), Some(ngram_val)) =
+                (entry.zen6_ngram.as_ref(), zen6_ngram.as_ref())
+            {
+                ngram_var.set(ngram_val)?;
+            }
             entry.metadata_buffers.copy_from(metadata, seqlen_offsets)?;
             entry.graph.launch()?;
             self.forward_telemetry.record_decode_replay();
@@ -1589,8 +1658,10 @@ impl GGUFPipeline {
         };
         let _htod_cache_guard = cuda_device.enable_cuda_graph_htod_cache();
 
-        let warmup_logits = self.run_decode_forward(
+        let warmup_logits = self.run_cuda_decode_forward(
             input_ids,
+            zen6_ngram.as_ref(),
+            prior,
             seqlen_offsets,
             context_lens.to_vec(),
             Some((kv_cache.to_vec(), metadata)),
@@ -1600,6 +1671,8 @@ impl GGUFPipeline {
         match self.capture_cuda_decode_graph(
             key,
             input_ids,
+            zen6_ngram.as_ref(),
+            prior,
             &warmup_logits,
             seqlen_offsets,
             context_lens,
@@ -1631,13 +1704,15 @@ impl GGUFPipeline {
 
     /// Captures the decode forward into a CUDA graph against stable metadata and output buffers.
     /// Mirrors `NormalPipeline::capture_cuda_decode_graph` but dispatches the GGUF
-    /// `run_decode_forward` (no position_ids/flash_meta) instead of the safetensors
+    /// `run_cuda_decode_forward` (no position_ids/flash_meta) instead of the safetensors
     /// `ModelForwardContext`.
     #[allow(clippy::too_many_arguments)]
     fn capture_cuda_decode_graph(
         &self,
         key: CudaDecodeGraphKey,
         input_ids: &Tensor,
+        zen6_ngram: Option<&Tensor>,
+        prior: &[Vec<u32>],
         warmup_logits: &Tensor,
         seqlen_offsets: &[usize],
         context_lens: &[(usize, usize)],
@@ -1646,14 +1721,18 @@ impl GGUFPipeline {
         block_size: usize,
     ) -> Result<CudaDecodeGraphEntry, hanzo_ml::Error> {
         let input_ids_var = Var::from_tensor(input_ids)?;
+        let zen6_ngram_var = zen6_ngram.map(Var::from_tensor).transpose()?;
         let (metadata_buffers, rebound_metadata) =
             CudaDecodeGraphMetadataBuffers::new(metadata, seqlen_offsets, block_size)?;
         let graph_input_ids = input_ids_var.as_detached_tensor();
+        let graph_zen6_ngram = zen6_ngram_var.as_ref().map(Var::as_detached_tensor);
 
         let (graph, logits) =
             capture_cuda_graph_with_output(graph_input_ids.device(), warmup_logits, || {
-                self.run_decode_forward(
+                self.run_cuda_decode_forward(
                     &graph_input_ids,
+                    graph_zen6_ngram.as_ref(),
+                    prior,
                     seqlen_offsets,
                     context_lens.to_vec(),
                     Some((kv_cache.to_vec(), &rebound_metadata)),
@@ -1664,6 +1743,7 @@ impl GGUFPipeline {
             key,
             graph,
             input_ids: input_ids_var,
+            zen6_ngram: zen6_ngram_var,
             metadata_buffers,
             _metadata: rebound_metadata,
             logits,
@@ -2634,6 +2714,7 @@ impl Pipeline for GGUFPipeline {
             if let Some((ref kv_cache, meta)) = paged_attn_meta {
                 match self.try_cuda_decode_graph_forward(
                     &input_ids,
+                    &prior,
                     &seqlen_offsets,
                     &context_lens,
                     kv_cache,

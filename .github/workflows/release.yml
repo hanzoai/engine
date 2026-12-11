@@ -1,0 +1,77 @@
+name: Release Binaries
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to build and attach binaries to (e.g. v1.7.110)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-binaries-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: hanzo-engine-${{ matrix.asset_id }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - asset_id: darwin-arm64
+            os: macos-15
+            features: metal,accelerate
+          - asset_id: linux-amd64
+            os: ubuntu-latest
+            features: ""
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build hanzo-engine (${{ matrix.asset_id }})
+        run: |
+          set -euo pipefail
+          if [ -n "${{ matrix.features }}" ]; then
+            cargo build --release --package hanzo-cli --bin hanzo-engine --features "${{ matrix.features }}"
+          else
+            cargo build --release --package hanzo-cli --bin hanzo-engine
+          fi
+
+      - name: Package & checksum
+        run: |
+          set -euo pipefail
+          BIN="target/release/hanzo-engine"
+          test -f "$BIN"
+          strip "$BIN" || true
+          ASSET="hanzo-engine-${{ matrix.asset_id }}.tar.gz"
+          COPYFILE_DISABLE=1 tar -czf "$ASSET" -C target/release hanzo-engine
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "$ASSET" > "$ASSET.sha256"
+          else
+            shasum -a 256 "$ASSET" > "$ASSET.sha256"
+          fi
+
+      - name: Upload to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          ASSET="hanzo-engine-${{ matrix.asset_id }}.tar.gz"
+          gh release view "$TAG" >/dev/null 2>&1 || \
+            gh release create "$TAG" --title "hanzo-engine $TAG" --generate-notes
+          gh release upload "$TAG" "$ASSET" "$ASSET.sha256" --clobber

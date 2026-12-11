@@ -859,6 +859,27 @@ mod qwen4_prof {
 }
 
 impl ModelWeights {
+    #[allow(dead_code)]
+    pub fn has_qsa(&self) -> bool {
+        self.qsa.is_some()
+    }
+
+    #[allow(dead_code)]
+    pub fn qsa_budget(&self) -> usize {
+        self.indexer_budget
+    }
+
+    /// Precompute the PLE n-gram embedding tensor on host and upload to the model device.
+    /// Used by the CUDA decode graph path to stage `g` in a stable `Var` before `graph.launch()`
+    /// so `forward_with_ngram` performs zero `DtoH` syncs during capture or replay.
+    #[allow(dead_code)]
+    pub fn embed_ngram(&self, prior: &[Vec<u32>], input_ids: &Tensor) -> Result<Tensor> {
+        let Some(ngram) = self.layers[self.ngram_layer].ngram.as_ref() else {
+            hanzo_ml::bail!("layer {} has no n-gram block", self.ngram_layer);
+        };
+        ngram.embed(prior, &input_ids.to_vec2::<u32>()?, &self.device)
+    }
+
     /// Logits for `input_ids` (batch, seq). `prior[b]` holds the tokens before sequence b's chunk
     /// that the n-gram hash reads (at most `ngram_size - 1`, fewer at the sequence start).
     pub fn forward(
@@ -869,16 +890,44 @@ impl ModelWeights {
         context_lens: Vec<(usize, usize)>,
         metadata: Option<(Vec<(Tensor, Tensor)>, &PagedAttentionInputMetadata)>,
     ) -> Result<Tensor> {
+        self.forward_with_ngram(
+            input_ids,
+            None,
+            prior,
+            seqlen_offsets,
+            context_lens,
+            metadata,
+        )
+    }
+
+    /// Same as [`Self::forward`], accepting an optional precomputed PLE n-gram tensor `g`
+    /// staged outside CUDA graph capture to avoid `input_ids.to_vec2()` `DtoH` syncs.
+    pub fn forward_with_ngram(
+        &self,
+        input_ids: &Tensor,
+        precomputed_ngram: Option<&Tensor>,
+        prior: &[Vec<u32>],
+        seqlen_offsets: &[usize],
+        context_lens: Vec<(usize, usize)>,
+        metadata: Option<(Vec<(Tensor, Tensor)>, &PagedAttentionInputMetadata)>,
+    ) -> Result<Tensor> {
         let (b_sz, seq_len) = input_ids.dims2()?;
         let qprof = qwen4_prof::enabled() && seq_len == 1;
         let t_total = qwen4_prof::begin(qprof, &self.device)?;
         let e = self.tok_embeddings.forward(input_ids)?;
-        let Some(ngram) = self.layers[self.ngram_layer].ngram.as_ref() else {
-            hanzo_ml::bail!("layer {} has no n-gram block", self.ngram_layer);
+        let owned_g;
+        let g = match precomputed_ngram {
+            Some(g) => g,
+            None => {
+                let Some(ngram) = self.layers[self.ngram_layer].ngram.as_ref() else {
+                    hanzo_ml::bail!("layer {} has no n-gram block", self.ngram_layer);
+                };
+                owned_g = ngram.embed(prior, &input_ids.to_vec2::<u32>()?, e.device())?;
+                &owned_g
+            }
         };
-        let g = ngram.embed(prior, &input_ids.to_vec2::<u32>()?, e.device())?;
         trace("embed", 0, &e)?;
-        trace("ngram-rows", 0, &g)?;
+        trace("ngram-rows", 0, g)?;
         let mut x = expand(&e, self.streams)?;
 
         let mut hybrid_cache = self.cache.hybrid();
@@ -961,7 +1010,7 @@ impl ModelWeights {
             cos_sin: &cos_sin,
             paged: metadata.as_ref(),
             kv_layer: 0,
-            ngram: Some(&g),
+            ngram: Some(g),
             side,
             index,
             capture_attn_in: None,

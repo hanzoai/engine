@@ -850,31 +850,43 @@ impl Batch {
         let (lens, tables) = match paged {
             None => (vec![seq; b_sz], None),
             Some(meta) => {
-                let slots_t = pick(&meta.slot_mappings)
-                    .ok_or_else(|| hanzo_ml::Error::msg("QSA: no slot mapping"))?
-                    .to_device(&Device::Cpu)?
-                    .flatten_all()?;
-                let slots: Vec<i64> = match slots_t.dtype() {
-                    DType::I64 => slots_t.to_vec1::<i64>()?,
-                    DType::I32 => slots_t
-                        .to_vec1::<i32>()?
-                        .into_iter()
-                        .map(i64::from)
-                        .collect(),
-                    DType::U32 => slots_t
-                        .to_vec1::<u32>()?
-                        .into_iter()
-                        .map(|v| i64::from(v as i32))
-                        .collect(),
-                    other => hanzo_ml::bail!("QSA: unexpected slot_mapping dtype {other:?}"),
+                // Single-token single-sequence decode with host block table never has padded
+                // slots: skip `slot_mappings.to_device(&Device::Cpu)` to stay CUDA-graph safe.
+                let has_row0_cpu = b_sz == 1
+                    && meta
+                        .full_block_tables_row0_cpu
+                        .as_ref()
+                        .or(meta.block_tables_row0_cpu.as_ref())
+                        .is_some_and(|r| !r.is_empty());
+                let lens = if b_sz == 1 && seq == 1 && has_row0_cpu {
+                    vec![1]
+                } else {
+                    let slots_t = pick(&meta.slot_mappings)
+                        .ok_or_else(|| hanzo_ml::Error::msg("QSA: no slot mapping"))?
+                        .to_device(&Device::Cpu)?
+                        .flatten_all()?;
+                    let slots: Vec<i64> = match slots_t.dtype() {
+                        DType::I64 => slots_t.to_vec1::<i64>()?,
+                        DType::I32 => slots_t
+                            .to_vec1::<i32>()?
+                            .into_iter()
+                            .map(i64::from)
+                            .collect(),
+                        DType::U32 => slots_t
+                            .to_vec1::<u32>()?
+                            .into_iter()
+                            .map(|v| i64::from(v as i32))
+                            .collect(),
+                        other => hanzo_ml::bail!("QSA: unexpected slot_mapping dtype {other:?}"),
+                    };
+                    if slots.len() != b_sz * seq {
+                        hanzo_ml::bail!("QSA: {} slots for {b_sz} rows of {seq}", slots.len());
+                    }
+                    slots
+                        .chunks_exact(seq)
+                        .map(|row| row.iter().filter(|&&s| s >= 0).count())
+                        .collect()
                 };
-                if slots.len() != b_sz * seq {
-                    hanzo_ml::bail!("QSA: {} slots for {b_sz} rows of {seq}", slots.len());
-                }
-                let lens = slots
-                    .chunks_exact(seq)
-                    .map(|row| row.iter().filter(|&&s| s >= 0).count())
-                    .collect();
                 let tables: Option<(Vec<Vec<u32>>, usize)> = match meta.block_size {
                     Some(size) => {
                         let row0_cpu = if b_sz == 1 {
