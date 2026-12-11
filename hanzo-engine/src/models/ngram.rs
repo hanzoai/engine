@@ -556,6 +556,48 @@ pub(crate) struct Ngram {
     /// Depthwise conv taps, (streams · hidden, kernel), bf16.
     conv: Tensor,
     eps: f64,
+    /// Independently mountable, MVCC-versioned sparse N-gram & MoDE memory overlay (EngramEdit).
+    /// Zero overhead when no banks are mounted (`!overlay.is_active()`).
+    overlay: Arc<crate::memory::SparseMemoryOverlay>,
+}
+
+fn load_env_memory_overlay() -> Arc<crate::memory::SparseMemoryOverlay> {
+    let overlay = Arc::new(crate::memory::SparseMemoryOverlay::new());
+    if let Ok(paths) = std::env::var("HANZO_MEMORY_BANKS") {
+        for raw in paths.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let p = std::path::Path::new(raw);
+            match crate::memory::MemoryBank::load_hmem(p) {
+                Ok(bank) => {
+                    let id = bank.bank_id.clone();
+                    let ns = bank.namespace.clone();
+                    let rows = bank.rows.len();
+                    let bytes = bank.estimated_bytes();
+                    match overlay.mount(bank) {
+                        Ok(rev) => tracing::info!(
+                            bank_id = %id,
+                            namespace = %ns,
+                            mvcc_rev = rev,
+                            sparse_rows = rows,
+                            bytes,
+                            path = %p.display(),
+                            "Mounted Zen7 .hmem SparseMemoryOverlay bank"
+                        ),
+                        Err(e) => tracing::warn!(
+                            path = %p.display(),
+                            error = %e,
+                            "Failed to mount .hmem bank"
+                        ),
+                    }
+                }
+                Err(e) => tracing::warn!(
+                    path = %p.display(),
+                    error = %e,
+                    "Failed to load .hmem bank from HANZO_MEMORY_BANKS"
+                ),
+            }
+        }
+    }
+    overlay
 }
 
 impl Ngram {
@@ -585,6 +627,7 @@ impl Ngram {
             hash,
             table: Table::Gguf(table),
             eps,
+            overlay: load_env_memory_overlay(),
         })
     }
 
@@ -659,7 +702,27 @@ impl Ngram {
             hash,
             table,
             eps,
+            overlay: load_env_memory_overlay(),
         })
+    }
+
+    /// Handle to this PLE block's MVCC [`crate::memory::SparseMemoryOverlay`].
+    pub(crate) fn overlay(&self) -> &Arc<crate::memory::SparseMemoryOverlay> {
+        &self.overlay
+    }
+
+    /// Per-head embedding width of the immutable PLE table.
+    pub(crate) fn head_width(&self) -> Result<usize> {
+        match &self.table {
+            Table::Gguf(t) => Ok(t.shape().dims2()?.1),
+            Table::Fp8(t) => Ok(t.width),
+            Table::Afq(t) => Ok(t.w_cols * (32 / t.bits as usize)),
+        }
+    }
+
+    /// Hash `chunk` after `prior` into PLE table row indices (public helper for EngramEdit).
+    pub(crate) fn hash_rows(&self, prior: &[u32], chunk: &[u32]) -> Vec<u32> {
+        self.hash.rows(prior, chunk)
     }
 
     /// The conv history a sequence carries: (channels, rows), rows = (kernel - 1) · dilation, and
@@ -699,14 +762,17 @@ impl Ngram {
             .zip(ids)
             .flat_map(|(p, c)| self.hash.rows(p, c))
             .collect();
-        match &self.table {
+        let base = match &self.table {
             Table::Gguf(table) => {
-                let rows =
-                    Tensor::from_vec(rows, (ids.len(), seq, self.hash.size.len()), &Device::Cpu)?;
+                let row_t = Tensor::from_vec(
+                    rows.clone(),
+                    (ids.len(), seq, self.hash.size.len()),
+                    &Device::Cpu,
+                )?;
                 table
-                    .embedding(&rows)?
+                    .embedding(&row_t)?
                     .reshape((ids.len(), seq, ()))?
-                    .to_device(dev)
+                    .to_device(dev)?
             }
             // 16 x 160 bytes of E4M3 per token go up; the device dequantizes and rounds once to
             // bf16, as the served dequant kernel stores f32(fp8) · f32(scale).
@@ -725,12 +791,28 @@ impl Ngram {
                 .to_device(dev)?
                 .to_dtype(DType::F32)?
                 .affine(f64::from(table.scale), 0.0)?
-                .to_dtype(DType::BF16)
+                .to_dtype(DType::BF16)?
             }
             Table::Afq(table) => {
-                table.gather_dequant(&rows, &self.hash.offset, ids.len(), seq, dev)
+                table.gather_dequant(&rows, &self.hash.offset, ids.len(), seq, dev)?
+            }
+        };
+        if self.overlay.is_active() {
+            let head_width = self.head_width()?;
+            if let Some(delta) = self.overlay.eval_row_deltas(
+                &rows,
+                self.hash.size.len(),
+                head_width,
+                ids.len(),
+                seq,
+                None,
+                0,
+                dev,
+            )? {
+                return base.add(&delta.to_dtype(base.dtype())?);
             }
         }
+        Ok(base)
     }
 
     /// The raw table bytes of `chunk`'s rows (tests).
@@ -783,9 +865,27 @@ impl Ngram {
         let (b, s, n, h) = x.dims4()?;
         let dtype = x.dtype();
         let e = e.to_dtype(dtype)?;
+        let value_overlay_delta = if self.overlay.is_active() {
+            let h_mean: Vec<f32> = x
+                .to_dtype(DType::F32)?
+                .mean(2)?
+                .to_device(&Device::Cpu)?
+                .flatten_all()?
+                .to_vec1()?;
+            self.overlay.eval_value_proj_delta(&e, Some(&h_mean), h)?
+        } else {
+            None
+        };
         if no_probe && !x.device().is_cpu() {
-            let key_q = self.key.forward(&e)?.to_dtype(dtype)?.reshape((b, s, n, h))?;
-            let value_q = self.value.forward(&e)?.to_dtype(dtype)?;
+            let key_q = self
+                .key
+                .forward(&e)?
+                .to_dtype(dtype)?
+                .reshape((b, s, n, h))?;
+            let mut value_q = self.value.forward(&e)?.to_dtype(dtype)?;
+            if let Some(ref dv) = value_overlay_delta {
+                value_q = value_q.add(&dv.to_dtype(dtype)?)?;
+            }
             if let Some((gv_q, u_q)) = hanzo_ml::ple_ngram::try_ple_gate_norm(
                 x,
                 &key_q,
@@ -830,7 +930,11 @@ impl Ngram {
         }
         let store = |t: &Tensor| -> Result<Tensor> { t.to_dtype(dtype)?.to_dtype(DType::F32) };
         let key = store(&self.key.forward(&e)?)?.reshape((b, s, n, h))?;
-        let value = store(&self.value.forward(&e)?)?;
+        let mut value_raw = self.value.forward(&e)?;
+        if let Some(ref dv) = value_overlay_delta {
+            value_raw = value_raw.add(&dv.to_dtype(value_raw.dtype())?)?;
+        }
+        let value = store(&value_raw)?;
         note("key", &key);
         note("value", &value);
         let kn = norm_f32(&key, &self.norm_key, self.eps)?;
@@ -1576,6 +1680,7 @@ mod tests {
             norm_conv: ngram_cpu.norm_conv.to_device(&cuda_dev)?,
             conv: ngram_cpu.conv.to_device(&cuda_dev)?,
             eps: EPS,
+            overlay: Arc::new(crate::memory::SparseMemoryOverlay::new()),
         };
 
         let (c, rows) = ngram_gpu.history()?;
@@ -1591,8 +1696,16 @@ mod tests {
         let e_gpu = e_cpu.to_device(&cuda_dev)?;
 
         // Head chunk
-        let d_cpu_0 = ngram_cpu.forward(&x_cpu.narrow(1, 0, head)?, &e_cpu.narrow(1, 0, head)?, &mut cache_cpu)?;
-        let d_gpu_0 = ngram_gpu.forward(&x_gpu.narrow(1, 0, head)?, &e_gpu.narrow(1, 0, head)?, &mut cache_gpu)?;
+        let d_cpu_0 = ngram_cpu.forward(
+            &x_cpu.narrow(1, 0, head)?,
+            &e_cpu.narrow(1, 0, head)?,
+            &mut cache_cpu,
+        )?;
+        let d_gpu_0 = ngram_gpu.forward(
+            &x_gpu.narrow(1, 0, head)?,
+            &e_gpu.narrow(1, 0, head)?,
+            &mut cache_gpu,
+        )?;
         let want0 = wide(&d_cpu_0.flatten_all()?.to_vec1::<f32>()?);
         let g0 = gap(&d_gpu_0.to_device(&Device::Cpu)?, &want0)?;
         assert!(g0 < 2e-5, "CUDA PLE head delta off by {g0:e}");
@@ -1600,8 +1713,16 @@ mod tests {
         // Tail chunk with speculative conv-trail recording
         cache_cpu.trail = Some(GdnTrail::default());
         cache_gpu.trail = Some(GdnTrail::default());
-        let d_cpu_1 = ngram_cpu.forward(&x_cpu.narrow(1, head, tail)?, &e_cpu.narrow(1, head, tail)?, &mut cache_cpu)?;
-        let d_gpu_1 = ngram_gpu.forward(&x_gpu.narrow(1, head, tail)?, &e_gpu.narrow(1, head, tail)?, &mut cache_gpu)?;
+        let d_cpu_1 = ngram_cpu.forward(
+            &x_cpu.narrow(1, head, tail)?,
+            &e_cpu.narrow(1, head, tail)?,
+            &mut cache_cpu,
+        )?;
+        let d_gpu_1 = ngram_gpu.forward(
+            &x_gpu.narrow(1, head, tail)?,
+            &e_gpu.narrow(1, head, tail)?,
+            &mut cache_gpu,
+        )?;
         let want1 = wide(&d_cpu_1.flatten_all()?.to_vec1::<f32>()?);
         let g1 = gap(&d_gpu_1.to_device(&Device::Cpu)?, &want1)?;
         assert!(g1 < 2e-5, "CUDA PLE tail delta off by {g1:e}");

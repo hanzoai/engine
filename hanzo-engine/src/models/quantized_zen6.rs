@@ -941,6 +941,36 @@ impl ModelWeights {
         ngram.embed(prior, &input_ids.to_vec2::<u32>()?, &self.device)
     }
 
+    /// Handle to the MVCC [`crate::memory::SparseMemoryOverlay`] attached to this model's PLE
+    /// n-gram block, preserving the immutable pretrained table `E_0`.
+    pub fn memory_overlay(&self) -> Option<Arc<crate::memory::SparseMemoryOverlay>> {
+        self.layers
+            .get(self.ngram_layer)
+            .and_then(|l| l.ngram.as_ref())
+            .map(|n| Arc::clone(n.overlay()))
+    }
+
+    /// Current monotone MVCC revision of the mounted memory overlay (`0` = pure immutable base).
+    pub fn overlay_rev(&self) -> u32 {
+        self.memory_overlay().map_or(0, |o| o.rev())
+    }
+
+    /// Per-head embedding width of the PLE n-gram table (for compiling compatible `.hmem` banks).
+    pub fn ple_head_width(&self) -> Result<usize> {
+        let Some(ngram) = self.layers[self.ngram_layer].ngram.as_ref() else {
+            hanzo_ml::bail!("layer {} has no n-gram block", self.ngram_layer);
+        };
+        ngram.head_width()
+    }
+
+    /// Hash `chunk` after `prior` using this model's exact PLE n-gram hash constants.
+    pub fn ple_hash_rows(&self, prior: &[u32], chunk: &[u32]) -> Result<Vec<u32>> {
+        let Some(ngram) = self.layers[self.ngram_layer].ngram.as_ref() else {
+            hanzo_ml::bail!("layer {} has no n-gram block", self.ngram_layer);
+        };
+        Ok(ngram.hash_rows(prior, chunk))
+    }
+
     /// Computes the PLE n-gram embedding tensor on the model's device outside graph capture/replay
     /// so the captured forward never performs a DtoH `input_ids.to_vec2()` sync.
     #[allow(dead_code)]
@@ -2930,6 +2960,70 @@ pub(crate) mod tests {
         assert!(
             replays >= 8,
             "expected >=8 CUDA graph replays across 24 decode steps, got {replays}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_memory_overlay_mount_modulates_logits_and_unmount_restores_bit_exact_base(
+    ) -> Result<()> {
+        use crate::memory::{MemoryBank, MoDEGate, RowQuant};
+        let bytes = gguf(17)?;
+        let m = model(&bytes)?;
+        let overlay = m
+            .memory_overlay()
+            .expect("zen6 model has PLE memory overlay");
+        assert_eq!(m.overlay_rev(), 0);
+
+        let prompt = [1u32, 5, 3, 7];
+        let run_clean = |m: &ModelWeights| -> Result<Vec<f32>> {
+            m.cache.hybrid().reset();
+            let ids = Tensor::from_vec(prompt.to_vec(), (1, prompt.len()), &Device::Cpu)?;
+            let logits = m.forward(&ids, &[Vec::new()], &[0], vec![(prompt.len() - 1, 1)], None)?;
+            logits.to_dtype(DType::F32)?.flatten_all()?.to_vec1()
+        };
+
+        let base_logits = run_clean(&m)?;
+
+        // Build a .hmem bank targeting the exact hashed rows of `prompt`
+        let head_width = m.ple_head_width()?;
+        let hashed_rows = m.ple_hash_rows(&[], &prompt)?;
+        let mut bank = MemoryBank::new(
+            "zen7-test-overlay",
+            "org/hanzo",
+            head_width,
+            RowQuant::Int8,
+            MoDEGate::Constant { gain: 1.0 },
+        );
+        let delta: Vec<f32> = (0..head_width)
+            .map(|i| if i % 2 == 0 { 1.5 } else { -1.5 })
+            .collect();
+        for &r in &hashed_rows {
+            bank.insert_row(r, &delta)?;
+        }
+
+        let rev1 = overlay.mount(bank)?;
+        assert_eq!(rev1, 1);
+        assert_eq!(m.overlay_rev(), 1);
+        let edited_logits = run_clean(&m)?;
+        let shift = base_logits
+            .iter()
+            .zip(&edited_logits)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            shift > 1e-3,
+            "mounted SparseMemoryOverlay must measurably modulate output logits (shift={shift:e})"
+        );
+
+        // Roll back to rev 0 -> bit-for-bit identical base logits!
+        let rev2 = overlay.rollback_to(0)?;
+        assert_eq!(rev2, 2);
+        assert_eq!(m.overlay_rev(), 2);
+        let restored_logits = run_clean(&m)?;
+        assert_eq!(
+            restored_logits, base_logits,
+            "rollback_to(0) must restore bit-identical immutable foundation logits"
         );
         Ok(())
     }
