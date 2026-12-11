@@ -182,6 +182,11 @@ impl Config {
         self.blocks * self.ratio + self.ratio - 1
     }
 
+    /// Tokens per compressed key group.
+    pub(crate) fn ratio(&self) -> usize {
+        self.ratio
+    }
+
     /// Groups a query at `p` sees: those complete by `p`, `(p + 1) / ratio`.
     fn visible(&self, p: usize) -> usize {
         (p + 1) / self.ratio
@@ -1001,6 +1006,19 @@ impl Batch {
             tables,
             ends,
         })
+    }
+
+    /// Single-token decode batch for a captured CUDA/ROCm decode graph: avoids the DtoH
+    /// `slot_mappings` sync and requires the caller to stay within `cfg.width()` and off
+    /// group-closing boundaries (`(offset + 1) % cfg.ratio != 0`), so neither block tables
+    /// nor sparse `ends` are read.
+    pub(crate) fn decode_single_graph(cfg: Config, offset: usize) -> Self {
+        Self {
+            cfg,
+            spans: vec![(offset, 1)],
+            tables: None,
+            ends: None,
+        }
     }
 
     /// Sequence `b`'s pair of a cache entry: paged when the forward is, else from `eager`.

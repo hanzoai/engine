@@ -92,6 +92,7 @@ pub(crate) struct CudaDecodeGraphKey {
     input_dtype: DType,
     max_context_len: Option<usize>,
     full_max_context_len: Option<usize>,
+    recurrent_slot: Option<usize>,
     tensors: Vec<CudaGraphTensorKey>,
 }
 
@@ -247,8 +248,14 @@ impl CudaDecodeGraphKey {
                 metadata.full_block_tables.as_ref(),
                 block_size,
             ),
+            recurrent_slot: None,
             tensors,
         })
+    }
+
+    pub(crate) fn with_recurrent_slot(mut self, recurrent_slot: Option<usize>) -> Self {
+        self.recurrent_slot = recurrent_slot;
+        self
     }
 }
 
