@@ -488,6 +488,31 @@ mod tests {
         assert_eq!(md.len(), 2);
     }
 
+    /// Native Zen 7 / Qwen4MoE GGUF architecture spellings normalize cleanly to Zen6.
+    #[test]
+    fn zen7_and_qwen4moe_spellings_read_as_zen6() {
+        for raw_arch in ["zen7", "qwen4moe"] {
+            let arch = Value::String(raw_arch.to_string());
+            let blocks = Value::U32(48);
+            let block_key = format!("{raw_arch}.block_count");
+            let kv = [
+                ("general.architecture", &arch),
+                (block_key.as_str(), &blocks),
+            ];
+            let mut buf = Cursor::new(Vec::new());
+            gguf_file::write(&mut buf, &kv, &[]).unwrap();
+            let mut cur = Cursor::new(buf.into_inner());
+            let mut readers = [&mut cur];
+            let ct = Content::from_readers(&mut readers).unwrap();
+            assert!(matches!(ct.arch(), GGUFArchitecture::Zen6));
+            assert_eq!(ct.arch().to_string(), "zen6");
+            let md = ct.get_metadata();
+            assert_eq!(md["general.architecture"].to_string().unwrap(), "zen6");
+            assert_eq!(md["zen6.block_count"].to_u32().unwrap(), 48);
+            assert_eq!(md.len(), 2);
+        }
+    }
+
     #[test]
     fn malformed_split_count_does_not_panic() {
         let arch = Value::String("llama".to_string());

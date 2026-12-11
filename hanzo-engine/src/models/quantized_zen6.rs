@@ -1709,6 +1709,14 @@ pub(crate) mod tests {
             "zen6".parse::<NormalLoaderType>().unwrap(),
             NormalLoaderType::Zen6
         );
+        assert_eq!(
+            "zen7".parse::<NormalLoaderType>().unwrap(),
+            NormalLoaderType::Zen6
+        );
+        assert_eq!(
+            serde_json::from_str::<NormalLoaderType>("\"zen7\"").unwrap(),
+            NormalLoaderType::Zen6
+        );
     }
 
     /// The registered loader builds the tiny checkpoint from its config.json and runs it through

@@ -348,6 +348,24 @@ fn tojson(value: Value, kwargs: Kwargs) -> Result<Value, Error> {
     })
 }
 
+fn fromjson(value: Value) -> Result<Value, Error> {
+    if let Some(s) = value.as_str() {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            return Ok(Value::from(
+                std::collections::BTreeMap::<String, Value>::new(),
+            ));
+        }
+        serde_json::from_str::<serde_json::Value>(trimmed)
+            .map(Value::from_serialize)
+            .map_err(|err| {
+                Error::new(ErrorKind::InvalidOperation, "cannot parse JSON").with_source(err)
+            })
+    } else {
+        Ok(value)
+    }
+}
+
 fn strftime_now(fmt: String) -> Result<String, minijinja::Error> {
     let date = chrono::Utc::now();
     let date_string = date.format(&fmt).to_string();
@@ -368,20 +386,20 @@ fn expects_dict_tool_arguments(template: &str) -> bool {
     is_gemma4_tool_template(template)
         || template.contains("arguments|items")
         || template.contains("arguments | items")
+        || template.contains("arguments.items()")
         || template.contains("arguments is mapping")
+        || template.contains("Expected dict")
+        || (template.contains("<function=") && template.contains("<parameter="))
 }
 
 /// Parse tool_call `arguments` fields from JSON strings into objects.
 ///
 /// The OpenAI API returns `tool_calls[i].function.arguments` as a JSON string,
-/// but Qwen4 (`arguments is mapping` / `arguments | items`, raising on non-dict)
+/// but Qwen4 (`arguments is mapping` / `arguments | items` / `arguments.items()`, raising on non-dict)
 /// and Gemma 4 (`format_argument`) expect a mapping (object).
-fn parse_tool_call_arguments(
-    messages: &mut [IndexMap<String, MessageContent>],
-    strict_dict: bool,
-) {
-    let parse_arg_value = |val: &mut serde_json::Value| {
-        if let serde_json::Value::String(json_str) = val {
+fn parse_tool_call_arguments(messages: &mut [IndexMap<String, MessageContent>], strict_dict: bool) {
+    let parse_arg_value = |val: &mut serde_json::Value| match val {
+        serde_json::Value::String(json_str) => {
             let trimmed = json_str.trim();
             if trimmed.is_empty() {
                 *val = serde_json::Value::Object(serde_json::Map::new());
@@ -402,6 +420,17 @@ fn parse_tool_call_arguments(
                 *val = serde_json::Value::Object(m);
             }
         }
+        serde_json::Value::Null if strict_dict => {
+            *val = serde_json::Value::Object(serde_json::Map::new());
+        }
+        serde_json::Value::Object(_) => {}
+        other if strict_dict => {
+            let taken = std::mem::replace(other, serde_json::Value::Null);
+            let mut m = serde_json::Map::new();
+            m.insert("_raw".to_string(), taken);
+            *other = serde_json::Value::Object(m);
+        }
+        _ => {}
     };
 
     for message in messages.iter_mut() {
@@ -739,6 +768,7 @@ fn get_or_compile_chat_env(resolved_template: &str) -> Result<Arc<Environment<'s
     env.set_trim_blocks(true);
     env.add_function("raise_exception", raise_exception);
     env.add_filter("tojson", tojson);
+    env.add_filter("fromjson", fromjson);
     env.add_function("strftime_now", strftime_now);
     env.add_template_owned("chat_template", template)?;
 
@@ -815,7 +845,13 @@ pub fn apply_chat_template_to(
     // that iterate `arguments | items` / `arguments is mapping` (Qwen3.5/Qwen4 XML tools)
     // or Gemma 4 `<|"|>`.
     if expects_dict_tool_arguments(&resolved_template) {
-        let strict_dict = resolved_template.contains("Expected dict");
+        let strict_dict = !is_gemma4_tool_template(&resolved_template)
+            && (resolved_template.contains("Expected dict")
+                || resolved_template.contains("arguments|items")
+                || resolved_template.contains("arguments | items")
+                || resolved_template.contains("arguments.items()")
+                || (resolved_template.contains("<function=")
+                    && resolved_template.contains("<parameter=")));
         parse_tool_call_arguments(&mut messages, strict_dict);
     }
     if is_gemma4_tool_template(&resolved_template) {
@@ -1453,12 +1489,21 @@ mod tests {
             ]),
             IndexMap::from([
                 ("role".to_string(), Either::Left("tool".to_string())),
-                ("tool_call_id".to_string(), Either::Left("call_1".to_string())),
-                ("content".to_string(), Either::Left(r#"{"temp":22}"#.to_string())),
+                (
+                    "tool_call_id".to_string(),
+                    Either::Left("call_1".to_string()),
+                ),
+                (
+                    "content".to_string(),
+                    Either::Left(r#"{"temp":22}"#.to_string()),
+                ),
             ]),
             IndexMap::from([
                 ("role".to_string(), Either::Left("tool".to_string())),
-                ("tool_call_id".to_string(), Either::Left("call_orphan".to_string())),
+                (
+                    "tool_call_id".to_string(),
+                    Either::Left("call_orphan".to_string()),
+                ),
                 ("content".to_string(), Either::Left(String::new())),
             ]),
         ];
@@ -1479,8 +1524,203 @@ mod tests {
 
         assert!(rendered.contains("<function=get_weather>\n<parameter=city>\nTokyo\n</parameter>"));
         assert!(rendered.contains("<function=ping>\n</function>"));
-        assert!(rendered.contains("<function=raw_call>\n<parameter=_raw>\nnot-valid-json\n</parameter>"));
+        assert!(rendered
+            .contains("<function=raw_call>\n<parameter=_raw>\nnot-valid-json\n</parameter>"));
         assert!(rendered.contains("<think>Need weather and ping.</think>"));
         assert!(rendered.contains("<|im_start|>tool\n{\"temp\":22}<|im_end|>"));
+    }
+
+    /// Regression test for Engine #192: Qwen4 / OrcaRouter templates using `arguments.items()`,
+    /// `| fromjson`, two+ full tool turns, null/non-object arguments, and `<tool_response>` wrapping.
+    #[test]
+    fn qwen4_two_turn_python_items_and_fromjson_templates_render_cleanly() {
+        let py_items_tpl = ChatTemplateValue(Either::Left(
+            r#"{%- for message in messages -%}
+{%- if message.role == 'assistant' -%}
+<|im_start|>assistant
+{%- if message.reasoning_content %}<think>{{ message.reasoning_content }}</think>{% endif -%}{{ message.content | default('') }}
+{%- if message.tool_calls -%}
+{%- for tc in message.tool_calls -%}
+{%- set fn = tc.function -%}
+<tool_call>
+<function={{ fn.name }}>
+{%- for k, v in fn.arguments.items() -%}
+<parameter={{ k }}>
+{{ v if v is string else v | tojson }}
+</parameter>
+{%- endfor -%}
+</function>
+</tool_call>
+{%- endfor -%}
+{%- endif -%}<|im_end|>
+{%- elif message.role == 'tool' -%}
+{%- if loop.first or messages[loop.index0 - 1].role != 'tool' %}<|im_start|>user{% endif %}
+<tool_response>
+{{ message.content | default('') }}
+</tool_response>
+{%- if loop.last or messages[loop.index0 + 1].role != 'tool' %}<|im_end|>{% endif %}
+{%- else -%}
+<|im_start|>{{ message.role }}
+{{ message.content | default('') }}<|im_end|>
+{%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt %}<|im_start|>assistant
+{% endif -%}"#
+                .to_string(),
+        ));
+
+        let fromjson_tpl = ChatTemplateValue(Either::Left(
+            r#"{%- for message in messages -%}
+{%- if message.role == 'assistant' and message.tool_calls -%}
+{%- for tc in message.tool_calls -%}
+{%- set args = tc.function.arguments | fromjson -%}
+<call:{{ tc.function.name }}:{%- for k, v in args | items -%}{{ k }}={{ v }};{%- endfor -%}>
+{%- endfor -%}
+{%- elif message.role == 'tool' -%}
+<res:{{ message.content }}>
+{%- endif -%}
+{%- endfor -%}"#
+                .to_string(),
+        ));
+
+        let make_tc_val = |id: &str, name: &str, args: Value| {
+            let mut func = serde_json::Map::new();
+            func.insert("name".to_string(), Value::String(name.to_string()));
+            func.insert("arguments".to_string(), args);
+            IndexMap::from([
+                ("id".to_string(), Value::String(id.to_string())),
+                ("type".to_string(), Value::String("function".to_string())),
+                ("function".to_string(), Value::Object(func)),
+            ])
+        };
+
+        // Two complete tool turns with parallel calls, null/array/malformed args, and grouped tool responses.
+        let messages = vec![
+            user_text_message("Inspect repo and run tests"),
+            IndexMap::from([
+                ("role".to_string(), Either::Left("assistant".to_string())),
+                ("content".to_string(), Either::Left(String::new())),
+                (
+                    "reasoning_content".to_string(),
+                    Either::Left("Turn 1: read Cargo.toml and check status.".to_string()),
+                ),
+                (
+                    "tool_calls".to_string(),
+                    Either::Right(vec![
+                        make_tc_val(
+                            "call_1",
+                            "read_file",
+                            Value::String(r#"{"path":"Cargo.toml"}"#.to_string()),
+                        ),
+                        make_tc_val("call_2", "git_status", Value::Null),
+                    ]),
+                ),
+            ]),
+            IndexMap::from([
+                ("role".to_string(), Either::Left("tool".to_string())),
+                (
+                    "tool_call_id".to_string(),
+                    Either::Left("call_1".to_string()),
+                ),
+                (
+                    "content".to_string(),
+                    Either::Left("[workspace]".to_string()),
+                ),
+            ]),
+            IndexMap::from([
+                ("role".to_string(), Either::Left("tool".to_string())),
+                (
+                    "tool_call_id".to_string(),
+                    Either::Left("call_2".to_string()),
+                ),
+                ("content".to_string(), Either::Left("clean".to_string())),
+            ]),
+            IndexMap::from([
+                ("role".to_string(), Either::Left("assistant".to_string())),
+                ("content".to_string(), Either::Left(String::new())),
+                (
+                    "tool_calls".to_string(),
+                    Either::Right(vec![
+                        make_tc_val(
+                            "call_3",
+                            "run_cmd",
+                            Value::String(r#"["cargo","test"]"#.to_string()),
+                        ),
+                        make_tc_val(
+                            "call_4",
+                            "raw_cmd",
+                            Value::String("unterminated{".to_string()),
+                        ),
+                    ]),
+                ),
+            ]),
+            IndexMap::from([
+                ("role".to_string(), Either::Left("tool".to_string())),
+                (
+                    "tool_call_id".to_string(),
+                    Either::Left("call_3".to_string()),
+                ),
+                ("content".to_string(), Either::Left("ok".to_string())),
+            ]),
+        ];
+
+        let rendered_py = apply_chat_template_to(
+            messages.clone(),
+            true,
+            None,
+            None,
+            None,
+            &py_items_tpl,
+            None,
+            None,
+            None,
+            Vec::new(),
+        )
+        .expect("Qwen4 arguments.items() 2-turn tool template must render cleanly");
+
+        assert!(rendered_py
+            .contains("<function=read_file><parameter=path>\nCargo.toml\n</parameter></function>"));
+        assert!(rendered_py.contains("<function=git_status></function>"));
+        assert!(rendered_py.contains(
+            "<function=run_cmd><parameter=_raw>\n[\"cargo\",\"test\"]\n</parameter></function>"
+        ));
+        assert!(rendered_py.contains(
+            "<function=raw_cmd><parameter=_raw>\nunterminated{\n</parameter></function>"
+        ));
+        assert!(rendered_py.contains("<tool_response>\n[workspace]\n</tool_response>"));
+        assert!(rendered_py.contains("<tool_response>\nclean\n</tool_response>"));
+
+        let rendered_fromjson = apply_chat_template_to(
+            vec![
+                user_text_message("hi"),
+                IndexMap::from([
+                    ("role".to_string(), Either::Left("assistant".to_string())),
+                    ("content".to_string(), Either::Left(String::new())),
+                    (
+                        "tool_calls".to_string(),
+                        Either::Right(vec![make_tc_val(
+                            "c1",
+                            "search",
+                            Value::String(r#"{"q":"qwen4"}"#.to_string()),
+                        )]),
+                    ),
+                ]),
+                IndexMap::from([
+                    ("role".to_string(), Either::Left("tool".to_string())),
+                    ("content".to_string(), Either::Left("found".to_string())),
+                ]),
+            ],
+            false,
+            None,
+            None,
+            None,
+            &fromjson_tpl,
+            None,
+            None,
+            None,
+            Vec::new(),
+        )
+        .expect("fromjson filter must work for both raw JSON strings and pre-parsed dicts");
+        assert_eq!(rendered_fromjson, "<call:search:q=qwen4;><res:found>");
     }
 }
