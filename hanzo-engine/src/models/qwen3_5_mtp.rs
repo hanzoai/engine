@@ -188,6 +188,37 @@ impl SpeculativeProposer for Qwen3_5MtpProposer {
                 .to_dtype(self.head.dtype())?,
             other => hanzo_ml::bail!("Qwen3.5 MTP target hidden has shape {other:?}"),
         };
+        let debug_mtp = tracing::enabled!(
+            target: "hanzo_engine::speculative::mtp",
+            tracing::Level::DEBUG
+        );
+        if debug_mtp {
+            let h_vals = hidden
+                .to_device(&hanzo_ml::Device::Cpu)
+                .and_then(|t| t.to_dtype(DType::F32))
+                .and_then(|t| t.flatten_all())
+                .and_then(|t| t.to_vec1::<f32>());
+            if let Ok(vals) = h_vals {
+                let non_finite = vals.iter().filter(|v| !v.is_finite()).count();
+                let max_abs = vals
+                    .iter()
+                    .copied()
+                    .filter(|v| v.is_finite())
+                    .map(f32::abs)
+                    .fold(0.0f32, f32::max);
+                tracing::debug!(
+                    target: "hanzo_engine::speculative::mtp",
+                    seq_ids = ?ctx.seq_ids,
+                    anchors = ?ctx.sampled_tokens,
+                    mrope = ?mrope,
+                    hidden_shape = ?hidden.dims(),
+                    hidden_dtype = ?hidden.dtype(),
+                    hidden_max_abs = max_abs,
+                    hidden_non_finite = non_finite,
+                    "MTP propose input"
+                );
+            }
+        }
         let mut tokens = ctx.sampled_tokens.to_vec();
         self.head.reset();
 
@@ -204,6 +235,29 @@ impl SpeculativeProposer for Qwen3_5MtpProposer {
             let out = self.head.step(ctx.seq_ids, &embeds, &hidden, &positions)?;
             let step_logits = (self.heads.lm_head)(&out.head)?;
             let step_drafts = sample_drafts(&step_logits, ctx.sequences, &mut contexts, &ctx.rng)?;
+            if debug_mtp {
+                let l_vals = step_logits
+                    .to_device(&hanzo_ml::Device::Cpu)
+                    .and_then(|t| t.to_dtype(DType::F32))
+                    .and_then(|t| t.flatten_all())
+                    .and_then(|t| t.to_vec1::<f32>());
+                if let Ok(vals) = l_vals {
+                    let non_finite = vals.iter().filter(|v| !v.is_finite()).count();
+                    let max_val = vals
+                        .iter()
+                        .copied()
+                        .filter(|v| v.is_finite())
+                        .fold(f32::NEG_INFINITY, f32::max);
+                    tracing::debug!(
+                        target: "hanzo_engine::speculative::mtp",
+                        step,
+                        step_drafts = ?step_drafts,
+                        logits_max = max_val,
+                        logits_non_finite = non_finite,
+                        "MTP propose step"
+                    );
+                }
+            }
             logits.push(step_logits);
             if step + 1 < self.n_predict {
                 // The draft becomes the next step's input, one position on, off what the head

@@ -249,6 +249,7 @@ where
             continue;
         }
 
+        let proposal_for_log = tracing::enabled!(tracing::Level::DEBUG).then(|| proposal.clone());
         let cache_guard = cache.guard_for_reserved(*seq.id(), base_len, staged_len + 1);
         let outcome = finish_verified_step(
             target,
@@ -269,6 +270,8 @@ where
             seq_id = *seq.id(),
             accepted = outcome.accepted_drafts,
             proposed = outcome.proposed_drafts,
+            proposed_tokens = ?proposal_for_log,
+            continuation = ?outcome.continuation_token,
             "speculative verify step"
         );
         cache_outcomes.push(Some(SpeculativeCacheOutcome {
