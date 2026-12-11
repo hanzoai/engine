@@ -2940,13 +2940,11 @@ impl Pipeline for GGUFPipeline {
     }
 
     fn note_forward_sequences(&self, seq_ids: &[usize]) {
-        let paused = match seq_ids {
-            [id] => self
-                .draft_proposer
-                .as_ref()
-                .is_some_and(|p| p.is_paused_for_seq(Some(*id))),
-            _ => false,
-        };
+        let paused = !seq_ids.is_empty()
+            && self.draft_proposer.as_ref().is_some_and(|p| {
+                seq_ids.len() > crate::speculative::guard::LATENCY_BATCH_MAX
+                    || seq_ids.iter().all(|id| p.is_paused_for_seq(Some(*id)))
+            });
         match self.model {
             Model::Qwen35(ref model) => {
                 model.spec_capture.note_forward(seq_ids);
