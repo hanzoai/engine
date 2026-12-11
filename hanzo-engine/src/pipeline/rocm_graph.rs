@@ -153,6 +153,7 @@ pub(crate) struct RocmDecodeGraphKey {
     input_shape: Vec<usize>,
     input_dtype: DType,
     max_context_len: Option<usize>,
+    recurrent_slot: Option<usize>,
     tensors: Vec<RocmGraphTensorKey>,
 }
 
@@ -225,8 +226,14 @@ impl RocmDecodeGraphKey {
             input_shape: input_ids.dims().to_vec(),
             input_dtype: input_ids.dtype(),
             max_context_len: bucket_context_len(metadata.block_tables.as_ref(), block_size),
+            recurrent_slot: None,
             tensors,
         })
+    }
+
+    pub(crate) fn with_recurrent_slot(mut self, recurrent_slot: Option<usize>) -> Self {
+        self.recurrent_slot = recurrent_slot;
+        self
     }
 }
 
