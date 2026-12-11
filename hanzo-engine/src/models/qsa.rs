@@ -53,7 +53,7 @@ use crate::attention::AttentionMask;
 use crate::gguf::Content;
 use crate::layers::QRmsNorm;
 use crate::models::quantized_qwen3_5_moe::{gguf_qmm, GatedFullAttention};
-use crate::paged_attention::AttentionBackendKind;
+use crate::paged_attention::{AttentionBackendKind, PagedAttention};
 use crate::pipeline::text_models_inputs_processor::PagedAttentionInputMetadata;
 use crate::pipeline::KvCache;
 use crate::utils::gguf_metadata::ContentMetadata;
@@ -195,6 +195,7 @@ pub(crate) struct Indexer {
     k: Arc<dyn QuantMethod>,
     q_norm: QRmsNorm,
     k_norm: QRmsNorm,
+    paged: Option<PagedAttention>,
     cfg: Config,
 }
 
@@ -214,6 +215,7 @@ impl Indexer {
             k: gguf_qmm(tensor("k_proj")?)?,
             q_norm: QRmsNorm::new(tensor("q_norm")?, eps)?,
             k_norm: QRmsNorm::new(tensor("k_norm")?, eps)?,
+            paged: PagedAttention::new(cfg.dim, dev, None).ok(),
             cfg,
         })
     }
@@ -303,8 +305,31 @@ impl Indexer {
             k,
             q_norm: norm("q_layernorm")?,
             k_norm: norm("k_layernorm")?,
+            paged: PagedAttention::new(cfg.dim, vb.device(), None).ok(),
             cfg,
         })
+    }
+
+    /// Writes compressed (`closed`) and raw key rows into the layer's paged index entry using
+    /// the indexer's own FP8 scales (independent of the main attention K/V distribution).
+    pub(crate) fn write_paged(
+        &self,
+        closed: &Tensor,
+        raw: &Tensor,
+        cache: &(Tensor, Tensor),
+        meta: &PagedAttentionInputMetadata,
+    ) -> Result<()> {
+        let Some(paged) = &self.paged else {
+            hanzo_ml::bail!("a paged index write without paged attention support");
+        };
+        paged.write(closed, raw, &cache.0, &cache.1, meta)
+    }
+
+    /// FP8 scales for this indexer's paged `(closed, raw)` index cache.
+    pub(crate) fn kv_scales(&self) -> (Option<&Tensor>, Option<&Tensor>) {
+        self.paged
+            .as_ref()
+            .map_or((None, None), PagedAttention::kv_scales)
     }
 
     /// Queries `[B, S, heads, dim]`, normed in f32 and rounded once, then roped, and raw keys
@@ -545,19 +570,48 @@ pub(crate) enum Layout {
 }
 
 impl Layout {
-    /// The layouts of a paged `(K, V)` pair, which QSA reads only unquantized.
+    /// The layouts of a paged `(K, V)` pair. Standard caches support BF16/F16/F32 and scaled
+    /// F8E4M3; FlashInfer HND supports unquantized BF16/F16/F32.
     fn of(k: &Tensor, v: &Tensor) -> Result<(Self, Self)> {
-        if !matches!(k.dtype(), DType::BF16 | DType::F16 | DType::F32) || k.dtype() != v.dtype() {
+        if k.dtype() != v.dtype() {
             hanzo_ml::bail!(
-                "QSA reads an unquantized paged KV cache, got {:?}/{:?}",
+                "QSA paged KV cache dtypes disagree: {:?}/{:?}",
                 k.dtype(),
                 v.dtype()
             );
         }
-        Ok(match AttentionBackendKind::from_cache(k, v) {
-            AttentionBackendKind::Standard => (Self::Key, Self::Value),
-            AttentionBackendKind::FlashInfer => (Self::Hnd, Self::Hnd),
-        })
+        match AttentionBackendKind::from_cache(k, v) {
+            AttentionBackendKind::Standard => {
+                if k.rank() != 5 || v.rank() != 4 {
+                    hanzo_ml::bail!(
+                        "QSA Standard paged KV cache expects rank 5/4, got {}/{}",
+                        k.rank(),
+                        v.rank()
+                    );
+                }
+                if !matches!(
+                    k.dtype(),
+                    DType::BF16 | DType::F16 | DType::F32 | DType::F8E4M3
+                ) {
+                    hanzo_ml::bail!(
+                        "QSA paged KV cache does not support {:?}/{:?}",
+                        k.dtype(),
+                        v.dtype()
+                    );
+                }
+                Ok((Self::Key, Self::Value))
+            }
+            AttentionBackendKind::FlashInfer => {
+                if !matches!(k.dtype(), DType::BF16 | DType::F16 | DType::F32) {
+                    hanzo_ml::bail!(
+                        "QSA FlashInfer paged KV cache does not support {:?}/{:?}",
+                        k.dtype(),
+                        v.dtype()
+                    );
+                }
+                Ok((Self::Hnd, Self::Hnd))
+            }
+        }
     }
 
     /// `(heads, dim, run, per_block, starts)` of a cache: a token's `dim` values for one head sit
@@ -584,8 +638,16 @@ impl Layout {
     }
 
     /// Rows `[heads, n, dim]` of the tokens in blocks `block`, at offsets `offset`: one
-    /// `index_select` over the cache viewed as rows of its longest contiguous run.
-    fn rows(self, cache: &Tensor, block: &Tensor, offset: &Tensor) -> Result<Tensor> {
+    /// `index_select` over the cache viewed as rows of its longest contiguous run. For an
+    /// `F8E4M3` cache, dequantizes via `f32` with `scale` and rounds to `target_dtype`.
+    fn rows(
+        self,
+        cache: &Tensor,
+        block: &Tensor,
+        offset: &Tensor,
+        scale: Option<&Tensor>,
+        target_dtype: Option<DType>,
+    ) -> Result<Tensor> {
         let (heads, dim, run, per_block, starts) = self.runs(cache)?;
         let runs = cache.elem_count() / run;
         if runs > u32::MAX as usize {
@@ -600,12 +662,27 @@ impl Layout {
             .unsqueeze(1)?
             .broadcast_add(&Tensor::from_vec(starts, (1, m), dev)?)?
             .flatten_all()?;
-        cache
+        let mut out = cache
             .reshape((runs, run))?
             .index_select(&idx, 0)?
             .reshape((n, heads, dim))?
             .transpose(0, 1)?
-            .contiguous()
+            .contiguous()?;
+        if cache.dtype() == DType::F8E4M3 {
+            out = out.to_dtype(DType::F32)?;
+            if let Some(scale) = scale {
+                let scale = if scale.device().same_device(out.device()) {
+                    scale.clone()
+                } else {
+                    scale.to_device(out.device())?
+                };
+                out = out.broadcast_mul(&scale)?;
+            }
+            if let Some(dt) = target_dtype {
+                out = out.to_dtype(dt)?;
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -660,6 +737,9 @@ enum Pair<'a> {
     Paged {
         k: &'a Tensor,
         v: &'a Tensor,
+        k_scale: Option<&'a Tensor>,
+        v_scale: Option<&'a Tensor>,
+        target_dtype: Option<DType>,
         layout: (Layout, Layout),
         table: &'a [u32],
         size: usize,
@@ -679,11 +759,26 @@ impl<'a> Pair<'a> {
     }
 
     /// A paged pair and the block table of the sequence reading it.
+    #[allow(dead_code)]
     fn paged(cache: &'a (Tensor, Tensor), table: &'a [u32], size: usize) -> Result<Self> {
+        Self::paged_with_scales(cache, (None, None), None, table, size)
+    }
+
+    /// A paged pair with optional FP8 dequantization scales and target output dtype.
+    fn paged_with_scales(
+        cache: &'a (Tensor, Tensor),
+        scales: (Option<&'a Tensor>, Option<&'a Tensor>),
+        target_dtype: Option<DType>,
+        table: &'a [u32],
+        size: usize,
+    ) -> Result<Self> {
         let (k, v) = cache;
         Ok(Self::Paged {
             k,
             v,
+            k_scale: scales.0,
+            v_scale: scales.1,
+            target_dtype,
             layout: Layout::of(k, v)?,
             table,
             size,
@@ -713,9 +808,24 @@ impl<'a> Pair<'a> {
                 let cache = if key { k } else { v };
                 cache.index_select(ids, 2)?.squeeze(0)
             }
-            (Self::Paged { k, v, layout, .. }, At::Paged { block, offset }) => {
-                let (cache, layout) = if key { (k, layout.0) } else { (v, layout.1) };
-                layout.rows(cache, block, offset)
+            (
+                Self::Paged {
+                    k,
+                    v,
+                    k_scale,
+                    v_scale,
+                    target_dtype,
+                    layout,
+                    ..
+                },
+                At::Paged { block, offset },
+            ) => {
+                let (cache, layout, scale) = if key {
+                    (k, layout.0, *k_scale)
+                } else {
+                    (v, layout.1, *v_scale)
+                };
+                layout.rows(cache, block, offset, scale, *target_dtype)
             }
             _ => hanzo_ml::bail!("QSA: tokens placed for one kind of cache, read from another"),
         }
@@ -1009,9 +1119,13 @@ impl Batch {
         b: usize,
         eager: &KvCache,
         paged: Option<&'a (Tensor, Tensor)>,
+        scales: (Option<&'a Tensor>, Option<&'a Tensor>),
+        target_dtype: Option<DType>,
     ) -> Result<Pair<'a>> {
         match (paged, &self.tables) {
-            (Some(cache), Some((tables, size))) => Pair::paged(cache, &tables[b], *size),
+            (Some(cache), Some((tables, size))) => {
+                Pair::paged_with_scales(cache, scales, target_dtype, &tables[b], *size)
+            }
             (None, _) => Pair::eager(eager, b),
             (Some(_), None) => hanzo_ml::bail!("QSA: a paged cache without block tables"),
         }
@@ -1075,7 +1189,13 @@ pub(crate) fn forward(
         let prior = if p == 0 || p + n < cfg.ratio {
             None
         } else {
-            let index = batch.pair(b, store.index, index_paged)?;
+            let index = batch.pair(
+                b,
+                store.index,
+                index_paged,
+                indexer.kv_scales(),
+                Some(raw.dtype()),
+            )?;
             let tokens: Vec<u32> = (a - p..a).map(|t| t as u32).collect();
             Some(index.values(&index.at(&tokens)?)?.squeeze(0)?)
         };
@@ -1085,11 +1205,14 @@ pub(crate) fn forward(
     let closed = Tensor::stack(&closed, 0)?;
     match (index_paged, meta) {
         (Some(index), Some(meta)) => {
-            let rows = |t: &Tensor| {
-                t.reshape((b_sz * seq, 1, cfg.dim))?
-                    .to_dtype(index.0.dtype())
+            // `reshape_and_cache` accepts f16/bf16/f32 inputs and quantizes to F8E4M3 inside the
+            // kernel using the indexer's own scales; only cast when the cache is unquantized.
+            let write_dtype = match index.0.dtype() {
+                DType::F8E4M3 => raw.dtype(),
+                other => other,
             };
-            attn.write_paged(&rows(&closed)?, &rows(&raw)?, index, meta)?
+            let rows = |t: &Tensor| t.reshape((b_sz * seq, 1, cfg.dim))?.to_dtype(write_dtype);
+            indexer.write_paged(&rows(&closed)?, &rows(&raw)?, index, meta)?
         }
         _ => {
             store
@@ -1120,7 +1243,13 @@ pub(crate) fn forward(
         let kc = if (a + n) / cfg.ratio == 0 {
             Tensor::zeros((0, cfg.dim), raw.dtype(), raw.device())?
         } else {
-            let index = batch.pair(b, store.index, index_paged)?;
+            let index = batch.pair(
+                b,
+                store.index,
+                index_paged,
+                indexer.kv_scales(),
+                Some(raw.dtype()),
+            )?;
             index.keys(&ends[b].to_device(q.device())?)?.squeeze(0)?
         };
         let pos: Vec<usize> = (a..a + n).collect();
@@ -1128,7 +1257,7 @@ pub(crate) fn forward(
             .as_ref()
             .ok_or_else(|| hanzo_ml::Error::msg("QSA: missing indexer queries"))?;
         let sel = select(&iq.get(b)?.narrow(0, 0, n)?, &kc, &pos, &cfg)?;
-        let main = batch.pair(b, store.kv, main_paged)?;
+        let main = batch.pair(b, store.kv, main_paged, attn.kv_scales(), Some(q.dtype()))?;
         let y = sparse(&q.get(b)?.narrow(1, 0, n)?, &sel, &main, kv_heads)?;
         let y = Tensor::cat(
             &[
@@ -1777,6 +1906,9 @@ mod tests {
         let pair = Pair::Paged {
             k: &hnd.0,
             v: &hnd.1,
+            k_scale: None,
+            v_scale: None,
+            target_dtype: None,
             layout: (Layout::Hnd, Layout::Hnd),
             table: &table,
             size,
@@ -2149,6 +2281,323 @@ mod tests {
 
         let batch_row0 = Batch::new(LAYER_QSA, &[41], 1, Some(&meta_row0), &dev)?;
         assert_eq!(batch_row0.tables, Some((vec![vec![3u32, 11u32]], 32)));
+        Ok(())
+    }
+
+    /// Standard paged caches stored as `F8E4M3` (`x = 16`) read back and dequantize with per-cache
+    /// `k_scale`/`v_scale`, while FlashInfer HND continues to reject `F8E4M3`.
+    #[test]
+    fn fp8_paged_rows_dequantize_with_scales_and_match_reference() -> Result<()> {
+        use float8::F8E4M3;
+
+        let dev = Device::Cpu;
+        let (blocks, heads, dim, size, x, len) =
+            (6usize, 2usize, 32usize, 4usize, 16usize, 13usize);
+        let table = [5u32, 1, 3, 0];
+        let mut rng = StdRng::seed_from_u64(0x7173_61f8);
+        // Include values > 240 so non-unit k_scale / v_scale are exercised distinctly.
+        let k_raw: Vec<f32> = (0..len * heads * dim)
+            .map(|_| rng.random_range(-360.0f32..360.0))
+            .collect();
+        let v_raw: Vec<f32> = (0..len * heads * dim)
+            .map(|_| rng.random_range(-600.0f32..600.0))
+            .collect();
+        let k_scale_val = 360.0f32 / 240.0;
+        let v_scale_val = 600.0f32 / 240.0;
+
+        let n = blocks * heads * dim * size;
+        let mut kc = vec![F8E4M3::NAN; n];
+        let mut vc = vec![F8E4M3::NAN; n];
+        for t in 0..len {
+            let (b, o) = (table[t / size] as usize, t % size);
+            for h in 0..heads {
+                for d in 0..dim {
+                    let src = (t * heads + h) * dim + d;
+                    kc[(((b * heads + h) * (dim / x) + d / x) * size + o) * x + d % x] =
+                        F8E4M3::from_f32(k_raw[src] / k_scale_val);
+                    vc[((b * heads + h) * dim + d) * size + o] =
+                        F8E4M3::from_f32(v_raw[src] / v_scale_val);
+                }
+            }
+        }
+        let kc_t = Tensor::from_vec(kc, (blocks, heads, dim / x, size, x), &dev)?;
+        let vc_t = Tensor::from_vec(vc, (blocks, heads, dim, size), &dev)?;
+        let ks_t = Tensor::new(k_scale_val, &dev)?;
+        let vs_t = Tensor::new(v_scale_val, &dev)?;
+
+        let tokens = [12u32, 0, 7, 3, 4, 11];
+        let expected = |raw: &[f32], scale: f32, as_bf16: bool| -> Vec<f64> {
+            (0..heads)
+                .flat_map(|h| {
+                    tokens.iter().flat_map(move |&t| {
+                        raw[(t as usize * heads + h) * dim..(t as usize * heads + h + 1) * dim]
+                            .iter()
+                            .map(move |&v| {
+                                let dq = F8E4M3::from_f32(v / scale).to_f32() * scale;
+                                if as_bf16 {
+                                    half::bf16::from_f32(dq).to_f64()
+                                } else {
+                                    f64::from(dq)
+                                }
+                            })
+                    })
+                })
+                .collect()
+        };
+
+        let kv_pair = (kc_t, vc_t);
+        for (target_dt, as_bf16) in [(DType::F32, false), (DType::BF16, true)] {
+            let pair = Pair::paged_with_scales(
+                &kv_pair,
+                (Some(&ks_t), Some(&vs_t)),
+                Some(target_dt),
+                &table,
+                size,
+            )?;
+            let at = pair.at(&tokens)?;
+            let got_k = pair.keys(&at)?;
+            let got_v = pair.values(&at)?;
+            assert_eq!(got_k.dtype(), target_dt);
+            assert_eq!(got_v.dtype(), target_dt);
+            close(&got_k, &expected(&k_raw, k_scale_val, as_bf16), "fp8 keys")?;
+            close(
+                &got_v,
+                &expected(&v_raw, v_scale_val, as_bf16),
+                "fp8 values",
+            )?;
+        }
+
+        // FlashInfer HND layout must still reject F8E4M3.
+        let hnd = Tensor::zeros((blocks, heads, size, dim), DType::F8E4M3, &dev)?;
+        assert!(Layout::of(&hnd, &hnd).is_err());
+        Ok(())
+    }
+
+    /// End-to-end CUDA QSA paged-cache numerical parity between BF16 and F8E4M3 across both
+    /// dense (`<= width`, crossing group closes) and sparse (`> width`, reading back both FP8
+    /// `index` compressed keys and FP8 `main` K/V rows) decode steps.
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn cuda_fp8_qsa_paged_short_and_long_context_parity() -> Result<()> {
+        use crate::models::quantized_qwen3_5_moe::PropsGGUF;
+        use crate::paged_attention::PagedAttention;
+
+        let Ok(dev) = Device::new_cuda(0) else {
+            return Ok(());
+        };
+        let dir = tempfile::tempdir().map_err(hanzo_ml::Error::msg)?;
+        let (heads, kv_heads, hd) = (4usize, 2usize, 64usize);
+        let qsa_cfg = Config {
+            heads: 2,
+            dim: 64,
+            ratio: 4,
+            blocks: 2,
+        };
+        // width = 2 * 4 + 3 = 11; 20 tokens tests prefill + dense decode + group closes + sparse.
+        let total_len = 20usize;
+        let prefill_len = 7usize;
+        let block_size = 32usize;
+        let num_blocks = 2usize;
+        let hidden = 64usize;
+        let rot = 16usize;
+
+        let mut rng = StdRng::seed_from_u64(0x7173_61c0);
+        let mut tensors = Vec::new();
+        for (name, shape, shift) in [
+            ("attn_q", vec![2 * heads * hd, hidden], 0.0f32),
+            ("attn_k", vec![kv_heads * hd, hidden], 0.0),
+            ("attn_v", vec![kv_heads * hd, hidden], 0.0),
+            ("attn_output", vec![hidden, heads * hd], 0.0),
+            ("attn_q_norm", vec![hd], 1.0),
+            ("attn_k_norm", vec![hd], 1.0),
+            (
+                "indexer.q_proj",
+                vec![qsa_cfg.heads * qsa_cfg.dim, hidden],
+                0.0,
+            ),
+            ("indexer.k_proj", vec![qsa_cfg.dim, hidden], 0.0),
+            ("indexer.q_norm", vec![qsa_cfg.dim], 1.0),
+            ("indexer.k_norm", vec![qsa_cfg.dim], 1.0),
+        ] {
+            let n: usize = shape.iter().product();
+            let scale = if shape.len() == 1 { 0.15 } else { 0.25 };
+            let data: Vec<f32> = (0..n)
+                .map(|_| shift + rng.random_range(-scale..scale))
+                .collect();
+            let t = QTensor::quantize(
+                &Tensor::from_vec(data, shape, &Device::Cpu)?,
+                GgmlDType::F32,
+            )?;
+            tensors.push((format!("blk.3.{name}.weight"), t));
+        }
+        let path = dir.path().join("qsa_fp8.gguf");
+        let mut file = std::fs::File::create(&path).map_err(hanzo_ml::Error::msg)?;
+        let arch_val = gguf_file::Value::String("zen6".into());
+        gguf_file::write(
+            &mut file,
+            &[("general.architecture", &arch_val)],
+            &tensors
+                .iter()
+                .map(|(n, t)| (n.as_str(), t))
+                .collect::<Vec<_>>(),
+        )?;
+
+        let load_pair = || -> Result<(GatedFullAttention, Indexer, Qwen3VLRotaryEmbedding)> {
+            let mut files = [std::fs::File::open(&path).map_err(hanzo_ml::Error::msg)?];
+            let mut readers: Vec<&mut std::fs::File> = files.iter_mut().collect();
+            let mut ct = Content::from_readers(&mut readers)?;
+            let props = PropsGGUF {
+                head_count: heads,
+                head_count_kv: kv_heads,
+                block_count: 4,
+                embedding_length: hidden,
+                rms_norm_eps: EPS,
+                max_seq_len: 64,
+                rope_freq_base: THETA,
+                head_dim: hd,
+                rot_dim: rot,
+                mrope_section: vec![4, 2, 2],
+                full_attention_interval: 4,
+                conv_kernel: 4,
+                head_k_dim: 4,
+                head_v_dim: 4,
+                num_k_heads: 1,
+                num_v_heads: 1,
+                num_experts: None,
+                num_experts_per_tok: 0,
+                moe_intermediate_size: 0,
+                is_moe: false,
+                nextn_predict_layers: 0,
+            };
+            let rotary = Qwen3VLRotaryEmbedding::new(THETA, rot, &dev, vec![4, 2, 2])?;
+            let pa = PagedAttention::new(hd, &dev, None)?;
+            let attn = GatedFullAttention::load(
+                &mut ct,
+                "blk.3",
+                &props,
+                Arc::new(rotary.clone()),
+                Some(pa),
+                &dev,
+                DType::BF16,
+            )?
+            .qsa();
+            let indexer = Indexer::from_gguf(&mut ct, "blk.3", qsa_cfg, EPS, &dev)?;
+            Ok((attn, indexer, rotary))
+        };
+
+        let u_data: Vec<f32> = (0..total_len * hidden)
+            .map(|_| rng.random_range(-0.6f32..0.6))
+            .collect();
+        let u_all =
+            Tensor::from_vec(u_data, (1, total_len, hidden), &dev)?.to_dtype(DType::BF16)?;
+
+        let run_paged = |cache_dtype: DType| -> Result<Vec<Vec<f32>>> {
+            let (attn, indexer, rotary) = load_pair()?;
+            let x = 16 / cache_dtype.size_in_bytes();
+            let main_cache = (
+                Tensor::zeros(
+                    (num_blocks, kv_heads, hd / x, block_size, x),
+                    cache_dtype,
+                    &dev,
+                )?,
+                Tensor::zeros((num_blocks, kv_heads, hd, block_size), cache_dtype, &dev)?,
+            );
+            let index_cache = (
+                Tensor::zeros(
+                    (num_blocks, 1, qsa_cfg.dim / x, block_size, x),
+                    cache_dtype,
+                    &dev,
+                )?,
+                Tensor::zeros((num_blocks, 1, qsa_cfg.dim, block_size), cache_dtype, &dev)?,
+            );
+            let mut kv_dummy = KvCache::new_normal(2, 1, 1);
+            let mut idx_dummy = KvCache::new_normal(2, 1, 1);
+            let loc = dev.location();
+            let mut outs = Vec::new();
+
+            let mut steps: Vec<(usize, usize)> = vec![(0, prefill_len)];
+            for pos in prefill_len..total_len {
+                steps.push((pos, 1));
+            }
+            for (offset, seq) in steps {
+                let u_step = u_all.narrow(1, offset, seq)?;
+                let slots: Vec<i64> = (offset..offset + seq).map(|p| p as i64).collect();
+                let mut meta = PagedAttentionInputMetadata::dummy(&dev)?;
+                meta.block_size = Some(block_size);
+                meta.is_first_prompt_chunk = offset == 0;
+                meta.slot_mappings = std::collections::HashMap::from([(
+                    loc,
+                    Tensor::from_vec(slots, (1, seq), &dev)?,
+                )]);
+                let block_tbl = Tensor::from_vec(vec![0u32, 1u32], (1, num_blocks), &dev)?;
+                meta.block_tables = Some(std::collections::HashMap::from([(loc, block_tbl)]));
+                meta.block_tables_row0_cpu = Some(std::sync::Arc::new(vec![0usize, 1usize]));
+                let ctx_len = (offset + seq) as u32;
+                meta.context_lens = Some(std::collections::HashMap::from([(
+                    loc,
+                    Tensor::from_vec(vec![ctx_len], 1, &dev)?,
+                )]));
+                meta.max_context_len = Some(offset + seq);
+                meta.paged_context_lens_cpu = Some(vec![offset + seq]);
+
+                let mask = if seq > 1 {
+                    let mut m = vec![0.0f32; seq * seq];
+                    for r in 0..seq {
+                        for c in (r + 1)..seq {
+                            m[r * seq + c] = f32::NEG_INFINITY;
+                        }
+                    }
+                    AttentionMask::Custom(
+                        Tensor::from_vec(m, (1, 1, seq, seq), &dev)?.to_dtype(DType::BF16)?,
+                    )
+                } else {
+                    AttentionMask::None
+                };
+                let pos_vec: Vec<u32> = (offset..offset + seq).map(|p| p as u32).collect();
+                let planes = Tensor::from_vec(pos_vec.repeat(3), (3, 1, seq), &dev)?;
+                let cos_sin = rotary.compute_cos_sin(&planes, DType::BF16)?;
+                let batch = Batch::new(qsa_cfg, &[offset], seq, Some(&meta), &dev)?;
+                let out = forward(
+                    &attn,
+                    &indexer,
+                    &u_step,
+                    &mask,
+                    &cos_sin,
+                    &batch,
+                    Store {
+                        kv: &mut kv_dummy,
+                        index: &mut idx_dummy,
+                        paged: Some((&main_cache, &index_cache, &meta)),
+                    },
+                )?;
+                outs.push(out.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?);
+            }
+            Ok(outs)
+        };
+
+        let bf16_outs = run_paged(DType::BF16)?;
+        let fp8_outs = run_paged(DType::F8E4M3)?;
+        assert_eq!(bf16_outs.len(), fp8_outs.len());
+
+        for (step_idx, (a, b)) in bf16_outs.iter().zip(&fp8_outs).enumerate() {
+            let dot: f64 = a
+                .iter()
+                .zip(b)
+                .map(|(&x, &y)| f64::from(x) * f64::from(y))
+                .sum();
+            let na: f64 = a.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>().sqrt();
+            let nb: f64 = b.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>().sqrt();
+            let cos = dot / (na * nb + 1e-12);
+            let max_diff = a
+                .iter()
+                .zip(b)
+                .map(|(&x, &y)| (x - y).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                cos > 0.995 && max_diff < 0.15,
+                "FP8 vs BF16 QSA parity failed at step {step_idx}: cos={cos:.6}, max_diff={max_diff:.6}"
+            );
+        }
         Ok(())
     }
 }

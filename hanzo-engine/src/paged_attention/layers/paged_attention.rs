@@ -459,6 +459,30 @@ impl PagedAttention {
         })
     }
 
+    pub fn kv_scales(&self) -> (Option<&Tensor>, Option<&Tensor>) {
+        (self.k_scale.as_ref(), self.v_scale.as_ref())
+    }
+
+    fn maybe_update_kv_scales(
+        &self,
+        key: &Tensor,
+        value: &Tensor,
+        key_cache: &Tensor,
+    ) -> Result<()> {
+        if key_cache.dtype() == DType::F8E4M3 {
+            let (Some(k_scale), Some(v_scale)) = (&self.k_scale, &self.v_scale) else {
+                hanzo_ml::bail!(
+                    "F8E4M3 paged KV cache requires initialized k_scale and v_scale tensors"
+                );
+            };
+            if self.kv_updated_times.load(Ordering::Relaxed) < KV_SCALE_UPDATE_ITERATION {
+                kv_scale_update(key, value, k_scale, v_scale)?;
+                self.kv_updated_times.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        Ok(())
+    }
+
     #[allow(
         clippy::too_many_arguments,
         clippy::cast_possible_truncation,
@@ -479,17 +503,7 @@ impl PagedAttention {
     ) -> Result<Tensor> {
         if write_cache {
             if let Some(ref key_cache) = key_cache {
-                if key_cache.dtype() == DType::F8E4M3 {
-                    let (Some(k_scale), Some(v_scale)) = (&self.k_scale, &self.v_scale) else {
-                        hanzo_ml::bail!(
-                            "F8E4M3 paged KV cache requires initialized k_scale and v_scale tensors"
-                        );
-                    };
-                    if self.kv_updated_times.load(Ordering::Relaxed) < KV_SCALE_UPDATE_ITERATION {
-                        kv_scale_update(key, value, k_scale, v_scale)?;
-                        self.kv_updated_times.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
+                self.maybe_update_kv_scales(key, value, key_cache)?;
             }
         }
 
@@ -1234,6 +1248,21 @@ impl PagedAttention {
         value_cache: &Tensor,
         input_metadata: &PagedAttentionInputMetadata,
     ) -> Result<()> {
+        let key_packed;
+        let key = if cache_input_is_packed(key)? {
+            key
+        } else {
+            key_packed = key.contiguous()?;
+            &key_packed
+        };
+        let value_packed;
+        let value = if cache_input_is_packed(value)? {
+            value
+        } else {
+            value_packed = value.contiguous()?;
+            &value_packed
+        };
+        self.maybe_update_kv_scales(key, value, key_cache)?;
         let slot_mapping =
             resolve_tensor_for_device(&input_metadata.slot_mappings, key.device(), "slot_mapping")?
                 .flatten_all()?;
