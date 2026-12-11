@@ -14,7 +14,7 @@ pub mod encoder_cache;
 pub mod kv_cache_manager;
 #[cfg(test)]
 mod kv_isolation;
-mod layers;
+pub(crate) mod layers;
 mod scheduler;
 pub const _PAD_SLOT_ID: i64 = -1;
 
