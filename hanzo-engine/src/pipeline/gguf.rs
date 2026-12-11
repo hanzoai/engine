@@ -782,7 +782,12 @@ impl Loader for GGUFLoader {
         }
         let mmaps: Vec<std::sync::Arc<memmap2::Mmap>> = files
             .iter()
-            .map(|f| unsafe { memmap2::Mmap::map(f) }.map(std::sync::Arc::new))
+            .map(|f| {
+                let mm = unsafe { memmap2::Mmap::map(f) }?;
+                #[cfg(target_os = "linux")]
+                let _ = mm.advise(memmap2::Advice::Sequential);
+                Ok(std::sync::Arc::new(mm))
+            })
             .collect::<std::io::Result<_>>()?;
         let mut readers = files.iter_mut().collect::<Vec<_>>();
         let mut model = Content::from_readers(&mut readers)?;

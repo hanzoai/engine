@@ -985,9 +985,8 @@ impl FusedMoe {
                         speculative: false,
                         checkpointed: false,
                     };
-                    if let Ok((plan, _)) = rt.compile_qwen4_moe_layer(xs.device(), &spec) {
-                        let _scratch_view =
-                            rt.record_moe_execution(xs.device(), xs.dtype(), &plan)?;
+                    if rt.fast_compile_qwen4_moe_layer(xs.device(), &spec).is_ok() {
+                        rt.record_gguf_moe_dispatch();
                     }
                 }
                 let g = gate.indexed_moe_forward(gate_in, ids)?;
@@ -1154,7 +1153,7 @@ impl FusedMoe {
                                                 speculative: false,
                                                 checkpointed: false,
                                             };
-                                        match rt.compile_qwen4_moe_layer(xs.device(), &spec) {
+                                        match rt.fast_compile_qwen4_moe_layer(xs.device(), &spec) {
                                             Ok((plan, _)) => {
                                                 let _scratch_view = rt.record_moe_execution(
                                                     xs.device(),
@@ -2700,7 +2699,7 @@ impl QGatedDeltaNet {
         let use_rocm_mixer = false;
 
         let use_dsl_decode_mixer = fast_cuda
-            && batch_size == 1
+            && batch_size >= 1
             && seq_len == 1
             && cache.trail.is_none()
             && self.head_k_dim == 128

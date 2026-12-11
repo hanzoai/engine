@@ -17,18 +17,19 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use hanzo_kernel::compiler::{
     CompileError, CompiledPlan, ExecPhase, GraphCompiler, GraphIr, HwProfile, MoeSchedule, OpKind,
     PlanCacheStats, QuantFormat, StateEffect, StateKind,
 };
-use hanzo_ml::{DType, Device, Result, Tensor};
+use hanzo_ml::{DType, Device, DeviceLocation, Result, Tensor};
 use serde::{Deserialize, Serialize};
 
 pub const ENV_HANZO_COMPILED_GRAPH: &str = "HANZO_COMPILED_GRAPH";
 
 static COMPILED_GRAPH_OVERRIDE: OnceLock<Mutex<Option<bool>>> = OnceLock::new();
+static COMPILED_GRAPH_ENV_DEFAULT: OnceLock<bool> = OnceLock::new();
 
 /// Override compiled-graph execution in tests/benchmarks (`None` restores env/default).
 pub fn set_compiled_graph_override(enabled: Option<bool>) {
@@ -37,54 +38,55 @@ pub fn set_compiled_graph_override(enabled: Option<bool>) {
 }
 
 /// Whether the live compiled-graph executor + physical scratch arena is active (default `true`).
+#[inline]
 pub fn compiled_graph_enabled() -> bool {
     if let Some(mtx) = COMPILED_GRAPH_OVERRIDE.get() {
         if let Some(v) = *mtx.lock().expect("compiled graph override lock") {
             return v;
         }
     }
-    match std::env::var(ENV_HANZO_COMPILED_GRAPH).ok().as_deref() {
-        Some("0" | "false" | "FALSE" | "no" | "off") => false,
-        Some("1" | "true" | "TRUE" | "yes" | "on") => true,
-        _ => true,
-    }
+    *COMPILED_GRAPH_ENV_DEFAULT.get_or_init(|| {
+        match std::env::var(ENV_HANZO_COMPILED_GRAPH).ok().as_deref() {
+            Some("0" | "false" | "FALSE" | "no" | "off") => false,
+            Some("1" | "true" | "TRUE" | "yes" | "on") => true,
+            _ => true,
+        }
+    })
 }
 
-/// Detect the compiler [`HwProfile`] and driver capability tag for a live runtime [`Device`].
-pub fn detect_hw_profile(device: &Device) -> (HwProfile, String) {
+/// Detect the compiler [`HwProfile`] and static driver capability tag for a live runtime [`Device`].
+pub fn detect_hw_profile(device: &Device) -> (HwProfile, &'static str) {
     if device.is_cuda() {
         #[cfg(target_arch = "aarch64")]
         {
-            (HwProfile::NvidiaGb10, "cuda-aarch64-gb10".to_string())
+            (HwProfile::NvidiaGb10, "cuda-aarch64-gb10")
         }
         #[cfg(not(target_arch = "aarch64"))]
         {
-            (
-                HwProfile::NvidiaDatacenter,
-                "cuda-x86_64-datacenter".to_string(),
-            )
+            (HwProfile::NvidiaDatacenter, "cuda-x86_64-datacenter")
         }
     } else if device.is_metal() {
-        (HwProfile::AppleM1Max, "metal-apple-silicon".to_string())
+        (HwProfile::AppleM1Max, "metal-apple-silicon")
     } else if device.is_rocm() {
-        (HwProfile::AmdRadeon8060S, "rocm-hip-w64".to_string())
+        (HwProfile::AmdRadeon8060S, "rocm-hip-w64")
     } else if device.is_vulkan() {
-        (HwProfile::VulkanWave32, "vulkan-spirv".to_string())
+        (HwProfile::VulkanWave32, "vulkan-spirv")
     } else if device.is_cpu() {
         #[cfg(target_arch = "aarch64")]
         {
-            (HwProfile::Arm64Neon, "cpu-arm64-neon".to_string())
+            (HwProfile::Arm64Neon, "cpu-arm64-neon")
         }
         #[cfg(not(target_arch = "aarch64"))]
         {
-            (HwProfile::X86Avx512, "cpu-x86_64-avx512".to_string())
+            (HwProfile::X86Avx512, "cpu-x86_64-avx512")
         }
     } else {
-        (HwProfile::VulkanWave32, "generic-gpu".to_string())
+        (HwProfile::VulkanWave32, "generic-gpu")
     }
 }
 
 /// Convert a runtime activation [`DType`] to the compiler's [`QuantFormat`].
+#[inline]
 pub fn dtype_to_quant_format(dtype: DType) -> QuantFormat {
     match dtype {
         DType::F32 => QuantFormat::Fp32,
@@ -117,9 +119,9 @@ impl ScratchArenaStats {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct ArenaKey {
-    device_tag: String,
+    device: DeviceLocation,
     dtype: DType,
 }
 
@@ -166,7 +168,7 @@ impl PhysicalScratchArena {
         let required_bytes = planned_bytes.max(elems * elem_bytes).div_ceil(256) * 256;
         let required_elems = required_bytes.div_ceil(elem_bytes).max(elems.max(1));
         let key = ArenaKey {
-            device_tag: format!("{device:?}"),
+            device: device.location(),
             dtype,
         };
 
@@ -217,7 +219,7 @@ impl PhysicalScratchArena {
 }
 
 /// Live Qwen4 / Zen 7 MoE layer descriptor lowered into [`GraphIr`] for compilation.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Qwen4MoeLayerSpec {
     pub num_tokens: usize,
     pub hidden_dim: usize,
@@ -231,6 +233,12 @@ pub struct Qwen4MoeLayerSpec {
     pub overlay_rev: u32,
     pub speculative: bool,
     pub checkpointed: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct FastMoePlanKey {
+    device: DeviceLocation,
+    spec: Qwen4MoeLayerSpec,
 }
 
 /// Combined live telemetry from [`CompiledGraphRuntime`].
@@ -252,6 +260,8 @@ pub struct CompiledRuntimeStats {
 pub struct CompiledGraphRuntime {
     compiler: GraphCompiler,
     arena: PhysicalScratchArena,
+    fast_moe_cache: RwLock<HashMap<FastMoePlanKey, Arc<CompiledPlan>>>,
+    fast_plan_hits: AtomicU64,
     moe_dispatches: AtomicU64,
     attn_dispatches: AtomicU64,
     spec_rejections: AtomicU64,
@@ -260,6 +270,47 @@ pub struct CompiledGraphRuntime {
 impl CompiledGraphRuntime {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Zero-allocation steady-state lookup for a compiled Qwen4 / Zen 7 MoE layer plan.
+    ///
+    /// On cache hit (shared `RwLock` read), avoids rebuilding `GraphIr`, avoids heap `String`
+    /// allocations, and avoids re-running SHA-256 on every layer/token. On first encounter of a
+    /// `(device, spec)` tuple, compiles through the full SHA-256 collision-verified
+    /// [`GraphCompiler`] pipeline and caches the immutable [`Arc<CompiledPlan>`].
+    pub fn fast_compile_qwen4_moe_layer(
+        &self,
+        device: &Device,
+        spec: &Qwen4MoeLayerSpec,
+    ) -> std::result::Result<(Arc<CompiledPlan>, bool), CompileError> {
+        let key = FastMoePlanKey {
+            device: device.location(),
+            spec: *spec,
+        };
+        if let Ok(cache) = self.fast_moe_cache.read() {
+            if let Some(plan) = cache.get(&key) {
+                self.fast_plan_hits.fetch_add(1, Ordering::Relaxed);
+                return Ok((Arc::clone(plan), true));
+            }
+        }
+        let (plan, hit) = self.compile_qwen4_moe_layer(device, spec)?;
+        let arc = Arc::new(plan);
+        if let Ok(mut cache) = self.fast_moe_cache.write() {
+            // Bound fast-cache growth for arbitrary prefill lengths while keeping all steady-state
+            // decode and common prefill shapes hot.
+            if cache.len() >= 1024 {
+                cache.clear();
+            }
+            cache.insert(key, Arc::clone(&arc));
+        }
+        Ok((arc, hit))
+    }
+
+    /// Record a GGUF MoE dispatch using a cached compiled plan without locking the scratch arena
+    /// when the native GGUF kernel manages its own internal Q8_1 staging.
+    #[inline]
+    pub fn record_gguf_moe_dispatch(&self) {
+        self.moe_dispatches.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Build and compile the [`CompiledPlan`] for a live Qwen4 / Zen 7 MoE layer.
@@ -544,7 +595,7 @@ impl CompiledGraphRuntime {
             compiled_moe_dispatches: self.moe_dispatches.load(Ordering::Relaxed),
             compiled_attn_dispatches: self.attn_dispatches.load(Ordering::Relaxed),
             speculative_verify_rejections: self.spec_rejections.load(Ordering::Relaxed),
-            plan_cache_hits: pc.hits,
+            plan_cache_hits: pc.hits + self.fast_plan_hits.load(Ordering::Relaxed),
             plan_cache_misses: pc.misses,
             plan_cache_entries: pc.entries,
             plan_cache_hash_collisions: pc.hash_collisions,
@@ -635,6 +686,41 @@ mod tests {
             .unwrap();
         assert!(attn_plan.steps.iter().any(|s| s.split_kv.is_some()));
         assert_eq!(rt.stats().speculative_verify_rejections, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn fast_moe_plan_cache_serves_steady_state_without_recompilation() -> Result<()> {
+        let rt = CompiledGraphRuntime::new();
+        let dev = Device::Cpu;
+        let spec = Qwen4MoeLayerSpec {
+            num_tokens: 1,
+            hidden_dim: 2048,
+            inter_dim: 512,
+            num_experts: 256,
+            topk: 8,
+            weight_fmt: QuantFormat::Q4K,
+            act_dtype: DType::BF16,
+            has_shared: true,
+            ctx_len: 4096,
+            overlay_rev: 0,
+            speculative: false,
+            checkpointed: false,
+        };
+
+        let (p0, hit0) = rt.fast_compile_qwen4_moe_layer(&dev, &spec).unwrap();
+        assert!(!hit0);
+        for _ in 0..40 {
+            let (p, hit) = rt.fast_compile_qwen4_moe_layer(&dev, &spec).unwrap();
+            assert!(hit);
+            assert!(Arc::ptr_eq(&p0, &p));
+            rt.record_gguf_moe_dispatch();
+        }
+        let st = rt.stats();
+        assert_eq!(st.plan_cache_misses, 1);
+        assert_eq!(st.plan_cache_hits, 40);
+        assert_eq!(st.compiled_moe_dispatches, 40);
+        assert_eq!(st.scratch.physical_alloc_calls, 0);
         Ok(())
     }
 }

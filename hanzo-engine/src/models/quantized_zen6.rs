@@ -582,9 +582,13 @@ impl ModelConfig::FromGGUF for ModelWeights {
 
         let attention = |i: usize| (i + 1) % props.full_attention_interval == 0;
 
+        let t_load_start = std::time::Instant::now();
         let tok_embeddings = ct.tensor("token_embd.weight", device)?.dequantize(device)?;
         let output = gguf_qmm(ct.tensor("output.weight", device)?)?;
         let head = Mixer::from_gguf(&mut ct, "output_hc", streams, eps, device)?;
+        let embed_ms = t_load_start.elapsed().as_secs_f64() * 1000.0;
+
+        let t_ple = std::time::Instant::now();
         let ngram_dev = mapper.device_for(ngram_layer, false).unwrap_or(device);
         let mut ngram = Some(Ngram::load(
             &mut ct,
@@ -593,6 +597,7 @@ impl ModelConfig::FromGGUF for ModelWeights {
             f64::from(eps),
             ngram_dev,
         )?);
+        let ple_ms = t_ple.elapsed().as_secs_f64() * 1000.0;
 
         let rotary = Arc::new(Qwen3VLRotaryEmbedding::new_yarn(
             props.rope_freq_base,
@@ -603,6 +608,7 @@ impl ModelConfig::FromGGUF for ModelWeights {
         )?);
         let mut shape = None;
 
+        let t_layers = std::time::Instant::now();
         let mut layers = Vec::with_capacity(props.block_count);
         for i in NiceProgressBar::<_, 'b'>(
             0..props.block_count,
@@ -659,13 +665,26 @@ impl ModelConfig::FromGGUF for ModelWeights {
                 ngram: if i == ngram_layer { ngram.take() } else { None },
             });
         }
+        let layers_ms = t_layers.elapsed().as_secs_f64() * 1000.0;
 
         let Some(ngram) = layers[ngram_layer].ngram.as_ref() else {
             hanzo_ml::bail!("layer {ngram_layer} has no n-gram block");
         };
         let qsa = shape.ok_or_else(|| hanzo_ml::Error::msg("zen6 without attention"))?;
         let attention_layers = layers.iter().filter(|l| l.index.is_some()).count();
+        let t_kv = std::time::Instant::now();
         let cache = hybrid_cache(&props, &attention, ngram, attention_layers, dtype, device)?;
+        let kv_ms = t_kv.elapsed().as_secs_f64() * 1000.0;
+        let total_ms = t_load_start.elapsed().as_secs_f64() * 1000.0;
+        tracing::info!(
+            "zen6 startup_prof: layers={} embed_ms={:.1} ple_ms={:.1} layers_ms={:.1} kv_ms={:.1} total_ms={:.1}",
+            props.block_count,
+            embed_ms,
+            ple_ms,
+            layers_ms,
+            kv_ms,
+            total_ms,
+        );
 
         Ok(Self {
             tok_embeddings: Embedding::new(tok_embeddings, props.embedding_length),
