@@ -424,6 +424,15 @@ impl Loader for NormalLoader {
         } else {
             device.clone()
         };
+        let admission_weights_bytes =
+            crate::utils::memory_admission::sum_weight_file_bytes(paths.get_weight_filenames());
+        let admission_lease = crate::utils::memory_admission::ScopedLoadLease::acquire(
+            &device,
+            &self.model_id,
+            admission_weights_bytes,
+            0,
+        )?;
+
         crate::utils::cuda_mempool::set_pool_retain_all(&device)?;
 
         // If auto, convert to Map if not using nccl
@@ -1087,6 +1096,7 @@ impl Loader for NormalLoader {
             .and_then(GenerationConfig::generation_defaults);
         let eos = calculate_eos_tokens(&chat_template, gen_conf.as_ref(), &tokenizer);
         let sliding_window = model.config().sliding_window;
+        admission_lease.commit();
         Ok(Arc::new(Mutex::new(NormalPipeline {
             model,
             tokenizer: tokenizer.into(),
