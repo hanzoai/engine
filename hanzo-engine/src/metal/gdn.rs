@@ -1204,6 +1204,7 @@ pub fn gdn_decode_mixer_128_metal(
             (&out_buf, out_off),
             num_k_heads,
             num_v_heads,
+            1,
             eps,
             use_sigmoid,
         )?;
