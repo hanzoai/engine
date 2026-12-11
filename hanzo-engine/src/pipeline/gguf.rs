@@ -976,6 +976,21 @@ impl Loader for GGUFLoader {
             ModelConfig::ModelParams::new(quant, adapter)
         };
 
+        let model_name_for_admission = self
+            .model_id
+            .clone()
+            .unwrap_or_else(|| self.quantized_model_id.clone());
+        let admission_weights_bytes =
+            crate::utils::memory_admission::sum_weight_file_bytes(&weight_filenames);
+        // Atomic physical-memory admission BEFORE allocating GPU weight tensors (prevents
+        // concurrent/duplicate model loads from exhausting unified RAM; swap excluded).
+        let admission_lease = crate::utils::memory_admission::ScopedLoadLease::acquire(
+            device,
+            &model_name_for_admission,
+            admission_weights_bytes,
+            0,
+        )?;
+
         // Config into model:
         let model = match self.kind {
             ModelKind::GgufQuantized { .. } => match arch {
@@ -1148,6 +1163,7 @@ impl Loader for GGUFLoader {
             cuda_decode_graphs_enabled(),
             model.graph_single_seq_only(),
         );
+        admission_lease.commit();
         Ok(Arc::new(Mutex::new(GGUFPipeline {
             model,
             tokenizer: tokenizer.into(),

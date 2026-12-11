@@ -282,6 +282,12 @@ pub fn calculate_cache_config(
         anyhow::bail!("Num GPU blocks is 0. This means there is not enough memory. Either reduce the memory amount/utilization/context size or disable PagedAttention.");
     }
 
+    if model_weight_size_in_bytes.is_none() {
+        // Post-weight-load actual KV cache allocation: atomically enforce physical-memory
+        // admission (never counting swap) and update the process lease BEFORE allocating tensors.
+        crate::utils::memory_admission::admit_kv_allocation(device, mem_gpu * SIZE_IN_MB)?;
+    }
+
     if !silent {
         info!("Allocating {mem_gpu} MB for PagedAttention KV cache per GPU");
         info!("PagedAttention KV cache type is {dtype:?}");

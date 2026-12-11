@@ -361,6 +361,7 @@ pub use utils::debug::{
     default_hanzo_filter, initialize_hanzo_logging, initialize_logging,
     initialize_logging_with_filter, LogVerbosity,
 };
+pub use utils::memory_admission;
 pub use utils::memory_usage::MemoryUsage;
 pub use utils::normal::{ModelDType, TryIntoDType};
 pub use utils::{paged_attn_default, paged_attn_supported, using_flash_attn};
