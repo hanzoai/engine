@@ -31,6 +31,13 @@ pub enum AttentionBackendKind {
 
 impl AttentionBackendKind {
     pub fn from_cache(key_cache: &Tensor, value_cache: &Tensor) -> Self {
+        // FlashInfer's `reshape_and_cache_flashinfer` only supports f16/bf16/f32;
+        // FP8 (`F8E4M3`) KV caches must always route through Standard paged attention.
+        if key_cache.dtype() == hanzo_ml::DType::F8E4M3
+            || value_cache.dtype() == hanzo_ml::DType::F8E4M3
+        {
+            return Self::Standard;
+        }
         #[cfg(all(feature = "cuda", target_family = "unix"))]
         {
             if hanzo_paged_attn::is_flashinfer_cache(key_cache, value_cache) {
@@ -41,6 +48,22 @@ impl AttentionBackendKind {
         let _ = (key_cache, value_cache);
 
         Self::Standard
+    }
+}
+
+#[cfg(test)]
+mod fp8_backend_tests {
+    use super::AttentionBackendKind;
+    use hanzo_ml::{DType, Device, Tensor};
+
+    #[test]
+    fn fp8_kv_cache_routes_to_standard_backend() {
+        let k = Tensor::zeros((2, 4, 16, 64), DType::F8E4M3, &Device::Cpu).unwrap();
+        let v = Tensor::zeros((2, 4, 16, 64), DType::F8E4M3, &Device::Cpu).unwrap();
+        assert_eq!(
+            AttentionBackendKind::from_cache(&k, &v),
+            AttentionBackendKind::Standard
+        );
     }
 }
 

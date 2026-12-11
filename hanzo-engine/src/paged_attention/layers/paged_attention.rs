@@ -4,7 +4,7 @@ use hanzo_ml::{DType, Device, Result, Tensor};
 #[allow(unused_imports)]
 use hanzo_paged_attn::{kv_scale_update, paged_attention, reshape_and_cache};
 
-const KV_SCALE_UPDATE_ITERATION: i32 = 128;
+pub(crate) const KV_SCALE_UPDATE_ITERATION: i32 = 128;
 #[cfg(all(feature = "cuda", target_family = "unix"))]
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicI32, Ordering};
@@ -478,14 +478,17 @@ impl PagedAttention {
         write_cache: bool,
     ) -> Result<Tensor> {
         if write_cache {
-            if let (Some(k_scale), Some(v_scale), Some(key_cache)) =
-                (&self.k_scale, &self.v_scale, &key_cache)
-            {
-                if self.kv_updated_times.load(Ordering::Relaxed) < KV_SCALE_UPDATE_ITERATION
-                    && key_cache.dtype() == DType::F8E4M3
-                {
-                    kv_scale_update(key, value, k_scale, v_scale)?;
-                    self.kv_updated_times.fetch_add(1, Ordering::Relaxed);
+            if let Some(ref key_cache) = key_cache {
+                if key_cache.dtype() == DType::F8E4M3 {
+                    let (Some(k_scale), Some(v_scale)) = (&self.k_scale, &self.v_scale) else {
+                        hanzo_ml::bail!(
+                            "F8E4M3 paged KV cache requires initialized k_scale and v_scale tensors"
+                        );
+                    };
+                    if self.kv_updated_times.load(Ordering::Relaxed) < KV_SCALE_UPDATE_ITERATION {
+                        kv_scale_update(key, value, k_scale, v_scale)?;
+                        self.kv_updated_times.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
             }
         }

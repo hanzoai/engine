@@ -1723,4 +1723,186 @@ mod tests {
         .expect("fromjson filter must work for both raw JSON strings and pre-parsed dicts");
         assert_eq!(rendered_fromjson, "<call:search:q=qwen4;><res:found>");
     }
+
+    /// Full #192 agent execution lifecycle test: 3+ assistant/tool turns, parallel tool calls
+    /// with distinct IDs, streamed argument replay, mid-stream cancellation (empty assistant turn),
+    /// context reuse across turns, malformed tool JSON/responses, and orphan tool results.
+    #[test]
+    fn qwen4_full_agent_lifecycle_3plus_turns_cancellation_reuse_and_malformed() {
+        let qwen4_tpl = ChatTemplateValue(Either::Left(
+            r#"{%- for message in messages -%}
+{%- if message.role == 'assistant' -%}
+<|im_start|>assistant
+{%- if message.reasoning_content %}<think>{{ message.reasoning_content }}</think>{% endif -%}{{ message.content | default('') }}
+{%- if message.tool_calls -%}
+{%- for tc in message.tool_calls -%}
+{%- set fn = tc.function -%}
+<tool_call id="{{ tc.id }}">
+<function={{ fn.name }}>
+{%- for k, v in fn.arguments | items -%}
+<parameter={{ k }}>{{ v if v is string else v | tojson }}</parameter>
+{%- endfor -%}
+</function>
+</tool_call>
+{%- endfor -%}
+{%- endif -%}<|im_end|>
+{%- elif message.role == 'tool' -%}
+<|im_start|>user
+<tool_response id="{{ message.tool_call_id | default('') }}">{{ message.content | default('') }}</tool_response><|im_end|>
+{%- else -%}
+<|im_start|>{{ message.role }}
+{{ message.content | default('') }}<|im_end|>
+{%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt %}<|im_start|>assistant
+{% endif -%}"#
+                .to_string(),
+        ));
+
+        let make_tc = |id: &str, name: &str, args: Value| {
+            let mut func = serde_json::Map::new();
+            func.insert("name".to_string(), Value::String(name.to_string()));
+            func.insert("arguments".to_string(), args);
+            IndexMap::from([
+                ("id".to_string(), Value::String(id.to_string())),
+                ("type".to_string(), Value::String("function".to_string())),
+                ("function".to_string(), Value::Object(func)),
+            ])
+        };
+
+        // Reassemble streamed argument fragments for Turn 1 parallel call
+        let streamed_arg = ["{\"ci", "ty\":\"To", "kyo\",\"unit\":\"c\"}"].concat();
+
+        let messages = vec![
+            // Turn 1: user -> parallel tool calls (call_p1, call_p2) -> 2 tool responses
+            user_text_message("Check Tokyo weather and disk usage."),
+            IndexMap::from([
+                ("role".to_string(), Either::Left("assistant".to_string())),
+                ("content".to_string(), Either::Left(String::new())),
+                (
+                    "reasoning_content".to_string(),
+                    Either::Left("Turn 1 parallel dispatch".to_string()),
+                ),
+                (
+                    "tool_calls".to_string(),
+                    Either::Right(vec![
+                        make_tc("call_p1", "get_weather", Value::String(streamed_arg)),
+                        make_tc(
+                            "call_p2",
+                            "disk_usage",
+                            Value::String(r#"{"path":"/"}"#.to_string()),
+                        ),
+                    ]),
+                ),
+            ]),
+            IndexMap::from([
+                ("role".to_string(), Either::Left("tool".to_string())),
+                (
+                    "tool_call_id".to_string(),
+                    Either::Left("call_p1".to_string()),
+                ),
+                (
+                    "content".to_string(),
+                    Either::Left(r#"{"temp":22}"#.to_string()),
+                ),
+            ]),
+            IndexMap::from([
+                ("role".to_string(), Either::Left("tool".to_string())),
+                (
+                    "tool_call_id".to_string(),
+                    Either::Left("call_p2".to_string()),
+                ),
+                (
+                    "content".to_string(),
+                    Either::Left(r#"{"used_pct":41}"#.to_string()),
+                ),
+            ]),
+            // Mid-stream cancellation (empty assistant content, no tool_calls) + context reuse
+            IndexMap::from([
+                ("role".to_string(), Either::Left("assistant".to_string())),
+                ("content".to_string(), Either::Left(String::new())),
+            ]),
+            user_text_message("Continue and run diagnostics."),
+            // Turn 2: malformed JSON + null args + non-object array args + orphan tool result
+            IndexMap::from([
+                ("role".to_string(), Either::Left("assistant".to_string())),
+                ("content".to_string(), Either::Left(String::new())),
+                (
+                    "tool_calls".to_string(),
+                    Either::Right(vec![
+                        make_tc("call_m1", "diag_a", Value::String("{bad_json".to_string())),
+                        make_tc("call_m2", "diag_b", Value::Null),
+                        make_tc("call_m3", "diag_c", Value::String("[1,2,3]".to_string())),
+                    ]),
+                ),
+            ]),
+            IndexMap::from([
+                ("role".to_string(), Either::Left("tool".to_string())),
+                (
+                    "tool_call_id".to_string(),
+                    Either::Left("call_m1".to_string()),
+                ),
+                (
+                    "content".to_string(),
+                    Either::Left("partial_err".to_string()),
+                ),
+            ]),
+            IndexMap::from([
+                ("role".to_string(), Either::Left("tool".to_string())),
+                (
+                    "tool_call_id".to_string(),
+                    Either::Left("call_orphan_99".to_string()),
+                ),
+                ("content".to_string(), Either::Left(String::new())),
+            ]),
+            // Turn 3: final tool call + result
+            IndexMap::from([
+                ("role".to_string(), Either::Left("assistant".to_string())),
+                ("content".to_string(), Either::Left(String::new())),
+                (
+                    "tool_calls".to_string(),
+                    Either::Right(vec![make_tc(
+                        "call_t3",
+                        "summarize",
+                        Value::String(r#"{"ok":true}"#.to_string()),
+                    )]),
+                ),
+            ]),
+            IndexMap::from([
+                ("role".to_string(), Either::Left("tool".to_string())),
+                (
+                    "tool_call_id".to_string(),
+                    Either::Left("call_t3".to_string()),
+                ),
+                ("content".to_string(), Either::Left("done".to_string())),
+            ]),
+        ];
+
+        let rendered = apply_chat_template_to(
+            messages,
+            true,
+            None,
+            None,
+            None,
+            &qwen4_tpl,
+            None,
+            None,
+            None,
+            Vec::new(),
+        )
+        .expect(
+            "3-turn lifecycle with cancellation, reuse, and malformed args must render cleanly",
+        );
+
+        assert!(rendered.contains(r#"<tool_call id="call_p1">"#));
+        assert!(rendered.contains(r#"<tool_call id="call_p2">"#));
+        assert!(rendered.contains("<parameter=city>Tokyo</parameter>"));
+        assert!(rendered.contains("<parameter=path>/</parameter>"));
+        assert!(rendered.contains("<parameter=_raw>{bad_json</parameter>"));
+        assert!(rendered.contains("<function=diag_b></function>"));
+        assert!(rendered.contains("<parameter=_raw>[1,2,3]</parameter>"));
+        assert!(rendered.contains(r#"<tool_response id="call_orphan_99"></tool_response>"#));
+        assert!(rendered.contains(r#"<tool_call id="call_t3">"#));
+        assert!(rendered.contains(r#"<tool_response id="call_t3">done</tool_response>"#));
+    }
 }
