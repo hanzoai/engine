@@ -2096,7 +2096,7 @@ mod tests {
             Tensor::from_vec(vec![0u32, 1u32], (2, 1), &dev)?,
         )]));
         let batch = Batch::new(LAYER_QSA, &[0, 0], 3, Some(&meta), &dev)?;
-        assert_eq!(batch.lens, vec![2, 1]);
+        assert_eq!(batch.spans, vec![(0, 2), (0, 1)]);
         Ok(())
     }
 

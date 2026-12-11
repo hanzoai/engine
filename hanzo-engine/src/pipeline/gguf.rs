@@ -790,8 +790,7 @@ impl Loader for GGUFLoader {
             })
             .collect::<std::io::Result<_>>()?;
         let mut readers = files.iter_mut().collect::<Vec<_>>();
-        let mut model = Content::from_readers(&mut readers)?;
-        model.set_mmaps(mmaps);
+        let mut model = Content::from_readers_with_mmaps(&mut readers, mmaps)?;
         if let Some(factor) = self.config.rope_yarn_factor {
             model.extend_context(factor)?;
         }
