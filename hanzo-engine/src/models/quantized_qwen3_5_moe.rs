@@ -2705,34 +2705,114 @@ impl QGatedDeltaNet {
         #[cfg(not(feature = "rocm"))]
         let use_rocm_mixer = false;
 
-        let use_dsl_decode_mixer = fast_cuda
+        const DSL_GDN_VERIFY_MAX_TOKENS: usize = 8;
+        let use_dsl_decode_mixer = !is_probed
+            && (fast_cuda
+                || (cache.trail.is_some() && mixed_qkv.device().is_rocm())
+                || mixed_qkv.device().is_vulkan())
             && batch_size >= 1
-            && seq_len == 1
-            && cache.trail.is_none()
+            && (1..=DSL_GDN_VERIFY_MAX_TOKENS).contains(&seq_len)
             && self.head_k_dim == 128
             && self.head_v_dim == 128
             && cache.recurrent_state.dtype() == DType::F32;
 
+        let dsl_out_dtype = if self.out_had.is_none() {
+            rd
+        } else {
+            DType::F32
+        };
+
         let dsl_mixer_out = if use_dsl_decode_mixer {
-            hanzo_ml::zen6::try_gdn_decode_mixer_128(
-                &mixed_qkv,
-                &a,
-                &b,
-                &z,
-                &self.a,
-                &self.dt_bias,
-                &self.norm.weight,
-                &mut cache.recurrent_state,
-                self.num_k_heads,
-                self.num_v_heads,
-                self.norm.eps() as f32,
-                self.norm.gates_with_sigmoid(),
-                if self.out_had.is_none() {
-                    rd
+            if seq_len == 1 && cache.trail.is_none() {
+                hanzo_ml::zen6::try_gdn_decode_mixer_128(
+                    &mixed_qkv,
+                    &a,
+                    &b,
+                    &z,
+                    &self.a,
+                    &self.dt_bias,
+                    &self.norm.weight,
+                    &mut cache.recurrent_state,
+                    self.num_k_heads,
+                    self.num_v_heads,
+                    self.norm.eps() as f32,
+                    self.norm.gates_with_sigmoid(),
+                    dsl_out_dtype,
+                )?
+            } else {
+                // Multi-token verification block (seq_len = 2..=8) or trailed single-token step:
+                // execute the fused GDN decode mixer per token and snapshot the post-step recurrent
+                // state into `cache.trail.recurrent` for exact partial-acceptance rollback.
+                let mut ys = Vec::with_capacity(seq_len);
+                let mut rec_trail = cache.trail.as_ref().map(|_| Vec::with_capacity(seq_len));
+                let mut fell_back = false;
+                for t in 0..seq_len {
+                    let qkv_t = if seq_len == 1 {
+                        mixed_qkv.clone()
+                    } else {
+                        mixed_qkv.narrow(1, t, 1)?.contiguous()?
+                    };
+                    let a_t = if seq_len == 1 {
+                        a.clone()
+                    } else {
+                        a.narrow(1, t, 1)?.contiguous()?
+                    };
+                    let b_t = if seq_len == 1 {
+                        b.clone()
+                    } else {
+                        b.narrow(1, t, 1)?.contiguous()?
+                    };
+                    let z_t = if seq_len == 1 {
+                        z.clone()
+                    } else {
+                        z.narrow(1, t, 1)?.contiguous()?
+                    };
+                    match hanzo_ml::zen6::try_gdn_decode_mixer_128(
+                        &qkv_t,
+                        &a_t,
+                        &b_t,
+                        &z_t,
+                        &self.a,
+                        &self.dt_bias,
+                        &self.norm.weight,
+                        &mut cache.recurrent_state,
+                        self.num_k_heads,
+                        self.num_v_heads,
+                        self.norm.eps() as f32,
+                        self.norm.gates_with_sigmoid(),
+                        dsl_out_dtype,
+                    )? {
+                        Some(y_t) => {
+                            ys.push(y_t);
+                            if let Some(trail_vec) = rec_trail.as_mut() {
+                                trail_vec.push(cache.recurrent_state.copy()?);
+                            }
+                        }
+                        None => {
+                            if t == 0 {
+                                fell_back = true;
+                                break;
+                            }
+                            hanzo_ml::bail!(
+                                "gdn_decode_mixer_128 returned None mid-block at step {t}/{seq_len}"
+                            );
+                        }
+                    }
+                }
+                if fell_back {
+                    None
                 } else {
-                    DType::F32
-                },
-            )?
+                    if let (Some(trail), Some(rec)) = (cache.trail.as_mut(), rec_trail) {
+                        trail.recurrent = rec;
+                    }
+                    let y = if ys.len() == 1 {
+                        ys.pop().unwrap()
+                    } else {
+                        Tensor::cat(&ys, 1)?
+                    };
+                    Some(y)
+                }
+            }
         } else {
             None
         };

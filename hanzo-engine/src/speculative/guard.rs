@@ -16,10 +16,33 @@ struct SeqGuardState {
     low_streak: u32,
     backoff_shift: u32,
     cooldown_left: u32,
+    // Wall-clock net-throughput tracking (ms per committed token).
+    last_step_at: Option<std::time::Instant>,
+    plain_samples: u32,
+    spec_samples: u32,
+    ewma_plain_ms_per_tok: f64,
+    ewma_spec_ms_per_tok: f64,
+    slow_streak: u32,
+    last_stand_down_reason: Option<&'static str>,
 }
 
-const MAX_BACKOFF_SHIFT: u32 = 2;
-const LATENCY_BATCH_MAX: usize = 4;
+const MAX_BACKOFF_SHIFT: u32 = 4;
+pub(crate) const LATENCY_BATCH_MAX: usize = 4;
+/// Minimum wall-clock step time (ms) to count as a real inference forward (filters out
+/// microsecond synthetic unit tests that do not execute GPU forwards).
+const MIN_REAL_STEP_MS: f64 = 0.5;
+/// Require speculative decoding to beat plain decode by at least 2% wall-clock ms/token
+/// before staying active.
+const NET_SPEEDUP_RATIO: f64 = 0.98;
+
+fn throughput_guard_disabled() -> bool {
+    static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DISABLED.get_or_init(|| {
+        std::env::var("HANZO_SPEC_DISABLE_THROUGHPUT_GUARD")
+            .ok()
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    })
+}
 
 /// Bounded cooldown regression guard keyed by `seq_id`.
 #[derive(Clone, Debug)]
@@ -31,6 +54,9 @@ pub struct AdaptiveSpeculativeGuard {
     carry_across_seqs: bool,
     carried_backoff_shift: u32,
     carried_cooldown_left: u32,
+    carried_plain_ms_per_tok: f64,
+    carried_plain_samples: u32,
+    carried_reason: Option<&'static str>,
 }
 
 impl AdaptiveSpeculativeGuard {
@@ -43,6 +69,9 @@ impl AdaptiveSpeculativeGuard {
             carry_across_seqs: false,
             carried_backoff_shift: 0,
             carried_cooldown_left: 0,
+            carried_plain_ms_per_tok: 0.0,
+            carried_plain_samples: 0,
+            carried_reason: None,
         }
     }
 
@@ -59,6 +88,9 @@ impl AdaptiveSpeculativeGuard {
             if self.carry_across_seqs {
                 st.backoff_shift = self.carried_backoff_shift;
                 st.cooldown_left = self.carried_cooldown_left;
+                st.ewma_plain_ms_per_tok = self.carried_plain_ms_per_tok;
+                st.plain_samples = self.carried_plain_samples;
+                st.last_stand_down_reason = self.carried_reason;
             }
             self.seqs.insert(seq_id, st);
         }
@@ -81,20 +113,47 @@ impl AdaptiveSpeculativeGuard {
             .map(|s| s.backoff_shift)
             .min()
             .unwrap_or(0);
+        if let Some(best) = self
+            .seqs
+            .values()
+            .filter(|s| s.plain_samples > 0 && s.ewma_plain_ms_per_tok > 0.0)
+            .max_by_key(|s| s.plain_samples)
+        {
+            self.carried_plain_ms_per_tok = best.ewma_plain_ms_per_tok;
+            self.carried_plain_samples = best.plain_samples;
+        }
+        if let Some(reason) = self.seqs.values().find_map(|s| s.last_stand_down_reason) {
+            self.carried_reason = Some(reason);
+        }
     }
 
     /// Observe `current_counts = (total_draft_toks, total_draft_accepted)` for `seq_id` and
     /// update EWMA acceptance / cooldown state without ticking an active cooldown counter.
     /// Calling this repeatedly in the same round before `mark_proposed` is idempotent.
     pub fn observe(&mut self, seq_id: usize, current_counts: (usize, usize)) {
+        self.observe_with_elapsed(seq_id, current_counts, None);
+    }
+
+    /// Same as [`Self::observe`], also incorporating the measured wall-clock duration (`elapsed_ms`)
+    /// since the previous step so speculation stands down (`slower_than_plain_probe`) whenever its
+    /// ms/committed-token is worse than plain decode, even when acceptance is positive.
+    pub fn observe_with_elapsed(
+        &mut self,
+        seq_id: usize,
+        current_counts: (usize, usize),
+        elapsed_ms: Option<f64>,
+    ) {
         let min_accepted = self.min_accepted;
         let max_low_streak = self.max_low_streak;
         let cooldown_steps = self.cooldown_steps;
+        let use_tp_guard = !throughput_guard_disabled();
         let st = self.ensure_seq(seq_id);
         let delta_prop = current_counts.0.saturating_sub(st.prev_proposed);
         let delta_acc = current_counts.1.saturating_sub(st.prev_accepted);
         st.prev_proposed = current_counts.0;
         st.prev_accepted = current_counts.1;
+
+        let valid_elapsed = elapsed_ms.filter(|&ms| ms.is_finite() && ms >= MIN_REAL_STEP_MS);
 
         if st.armed && delta_prop > 0 {
             let acc_f = f32::from(u16::try_from(delta_acc).unwrap_or(u16::MAX));
@@ -104,22 +163,79 @@ impl AdaptiveSpeculativeGuard {
             } else {
                 st.ewma_accepted = 0.5 * st.ewma_accepted + 0.5 * acc_f;
             }
+            if let Some(ms) = valid_elapsed {
+                let committed = (1 + delta_acc) as f64;
+                let spec_ms_per_tok = ms / committed;
+                if st.spec_samples == 0 {
+                    st.ewma_spec_ms_per_tok = spec_ms_per_tok;
+                } else {
+                    st.ewma_spec_ms_per_tok = 0.5 * st.ewma_spec_ms_per_tok + 0.5 * spec_ms_per_tok;
+                }
+                st.spec_samples = st.spec_samples.saturating_add(1);
+            }
+
+            let mut trigger_reason: Option<&'static str> = None;
+
             if acc_f < min_accepted && st.ewma_accepted < min_accepted {
                 st.low_streak = st.low_streak.saturating_add(1);
+                let trigger_streak = if st.backoff_shift > 0 {
+                    1
+                } else {
+                    max_low_streak
+                };
+                if st.low_streak >= trigger_streak {
+                    trigger_reason = Some("adaptive_guard_cooldown");
+                }
             } else {
                 st.low_streak = 0;
+            }
+
+            // Wall-clock net-throughput check: if we have not yet measured plain decode latency
+            // on this hardware, schedule a 2-step plain calibration window after 2 real spec rounds.
+            if use_tp_guard && trigger_reason.is_none() && valid_elapsed.is_some() {
+                if st.plain_samples == 0 && st.spec_samples == 2 && st.cooldown_left == 0 {
+                    // Two plain steps: step 1 pauses capture & runs full-speed plain decode;
+                    // step 2 measures plain latency and re-arms capture for the next probe.
+                    st.cooldown_left = 2;
+                    st.last_stand_down_reason = Some("plain_baseline_calibration");
+                } else if st.plain_samples > 0 && st.spec_samples >= 2 {
+                    if st.ewma_spec_ms_per_tok > st.ewma_plain_ms_per_tok * NET_SPEEDUP_RATIO {
+                        st.slow_streak = st.slow_streak.saturating_add(1);
+                        let trigger_streak = if st.backoff_shift > 0 { 1 } else { 2 };
+                        if st.slow_streak >= trigger_streak {
+                            trigger_reason = Some("slower_than_plain_probe");
+                        }
+                    } else {
+                        st.slow_streak = 0;
+                        if st.low_streak == 0 {
+                            st.backoff_shift = 0;
+                        }
+                    }
+                } else if st.low_streak == 0 {
+                    st.backoff_shift = 0;
+                }
+            } else if trigger_reason.is_none() && st.low_streak == 0 {
                 st.backoff_shift = 0;
             }
-            let trigger_streak = if st.backoff_shift > 0 {
-                1
-            } else {
-                max_low_streak
-            };
-            if st.low_streak >= trigger_streak {
+
+            if let Some(reason) = trigger_reason {
                 let shift = st.backoff_shift.min(MAX_BACKOFF_SHIFT);
                 st.cooldown_left = cooldown_steps.saturating_mul(1u32 << shift);
                 st.backoff_shift = st.backoff_shift.saturating_add(1).min(MAX_BACKOFF_SHIFT);
                 st.low_streak = 0;
+                st.slow_streak = 0;
+                st.last_stand_down_reason = Some(reason);
+            }
+        } else if !st.armed && delta_prop == 0 {
+            // Plain 1-token decode step: update plain baseline ms/token once capture is paused
+            // (ignore step 0 right after cooldown entry while the previous capture step settles).
+            if let Some(ms) = valid_elapsed {
+                if st.plain_samples == 0 {
+                    st.ewma_plain_ms_per_tok = ms;
+                } else {
+                    st.ewma_plain_ms_per_tok = 0.7 * st.ewma_plain_ms_per_tok + 0.3 * ms;
+                }
+                st.plain_samples = st.plain_samples.saturating_add(1);
             }
         }
         st.armed = false;
@@ -139,6 +255,15 @@ impl AdaptiveSpeculativeGuard {
         };
         self.sync_carried();
         allowed
+    }
+
+    /// Stand-down reason tag recorded for `seq_id` when in cooldown.
+    pub fn stand_down_reason(&self, seq_id: usize) -> &'static str {
+        self.seqs
+            .get(&seq_id)
+            .and_then(|s| s.last_stand_down_reason)
+            .or(self.carried_reason)
+            .unwrap_or("adaptive_guard_cooldown")
     }
 
     /// Whether `seq_id` still has cooldown steps remaining before its next probe.
@@ -182,10 +307,11 @@ impl AdaptiveSpeculativeGuard {
 
 /// Self-guarding wrapper around a neural speculative proposer (e.g. an MTP head).
 ///
-/// Tracks accepted draft tokens via [`AdaptiveSpeculativeGuard`] and stands down during
-/// exponentially backed-off cooldown windows when acceptance falls below threshold. While in
-/// cooldown, `SpeculativeProposer::needs_target_hiddens` returns `false` so target decode
-/// forwards skip hidden capture and re-enter CUDA/ROCm/Vulkan decode graphs.
+/// Tracks accepted draft tokens and wall-clock ms/token via [`AdaptiveSpeculativeGuard`] and stands
+/// down during exponentially backed-off cooldown windows when acceptance falls below threshold or
+/// speculative decoding is net-slower than plain decode. While in cooldown,
+/// `SpeculativeProposer::needs_target_hiddens` returns `false` so target decode forwards skip
+/// hidden capture / MTP KV writes and re-enter CUDA/ROCm/Vulkan decode graphs.
 pub struct GuardedDraft {
     inner: Box<dyn super::proposer::SpeculativeProposer + Send + Sync>,
     guard: AdaptiveSpeculativeGuard,
@@ -193,8 +319,9 @@ pub struct GuardedDraft {
 
 impl GuardedDraft {
     /// Wrap `inner` with the default neural MTP guard: require EWMA >= `1.2` accepted tokens
-    /// per round, enter `16`-step cooldown after `2` low-yield rounds, and carry cooldown policy
-    /// across sequential turns.
+    /// per round and measured net wall-clock speedup over plain decode, enter `16`-step cooldown
+    /// (exponential backoff up to `256` steps) on regression, and carry cooldown policy across
+    /// sequential turns.
     pub fn new(inner: Box<dyn super::proposer::SpeculativeProposer + Send + Sync>) -> Self {
         Self::with_guard(
             inner,
@@ -225,8 +352,16 @@ impl super::proposer::SpeculativeProposer for GuardedDraft {
     }
 
     fn observe_outcomes(&mut self, seq_ids: &[usize], sequences: &[&crate::sequence::Sequence]) {
+        let now = std::time::Instant::now();
         for (&seq_id, seq) in seq_ids.iter().zip(sequences.iter()) {
-            self.guard.observe(seq_id, seq.draft_counts());
+            let elapsed_ms = self
+                .guard
+                .ensure_seq(seq_id)
+                .last_step_at
+                .replace(now)
+                .map(|prev| now.saturating_duration_since(prev).as_secs_f64() * 1e3);
+            self.guard
+                .observe_with_elapsed(seq_id, seq.draft_counts(), elapsed_ms);
         }
         self.inner.observe_outcomes(seq_ids, sequences);
     }
@@ -246,7 +381,7 @@ impl super::proposer::SpeculativeProposer for GuardedDraft {
         let mut cooled = false;
         for (&seq_id, seq) in ctx.seq_ids.iter().zip(ctx.sequences.iter()) {
             if !self.guard.check_or_tick_cooldown(seq_id) {
-                seq.record_speculative_stand_down("adaptive_guard_cooldown");
+                seq.record_speculative_stand_down(self.guard.stand_down_reason(seq_id));
                 cooled = true;
             }
         }
@@ -422,5 +557,37 @@ mod tests {
         assert_eq!(p6.proposals[0].tokens, vec![10, 11]);
         assert_eq!(calls.load(Ordering::Relaxed), 3);
         Ok(())
+    }
+
+    #[test]
+    fn guard_stands_down_when_positive_acceptance_is_net_slower() {
+        let mut guard = AdaptiveSpeculativeGuard::new(1.2, 2, 16);
+        // Simulate 2 rounds with 2/2 accepted (positive acceptance!) taking 120ms/round = 40ms/tok.
+        guard.mark_proposed(1);
+        guard.observe_with_elapsed(1, (2, 2), Some(120.0));
+        assert!(guard.check_or_tick_cooldown(1));
+        guard.mark_proposed(1);
+        guard.observe_with_elapsed(1, (4, 4), Some(120.0));
+        // Schedules 2-step plain baseline calibration window.
+        assert!(!guard.check_or_tick_cooldown(1));
+        assert_eq!(guard.stand_down_reason(1), "plain_baseline_calibration");
+        // Plain step 1 & 2 measure 23.5 ms/tok (< 40 ms/tok!).
+        guard.observe_with_elapsed(1, (4, 4), Some(23.5));
+        assert!(!guard.check_or_tick_cooldown(1));
+        guard.observe_with_elapsed(1, (4, 4), Some(23.5));
+        assert!(guard.check_or_tick_cooldown(1));
+
+        // Next 2 speculative rounds still accept 2/2, still take 120ms (40ms/tok > 23.5ms/tok).
+        guard.mark_proposed(1);
+        guard.observe_with_elapsed(1, (6, 6), Some(120.0));
+        assert!(guard.check_or_tick_cooldown(1));
+        guard.mark_proposed(1);
+        guard.observe_with_elapsed(1, (8, 8), Some(120.0));
+        assert!(
+            guard.in_cooldown(1),
+            "positive acceptance that is net slower than plain decode must enter cooldown"
+        );
+        assert_eq!(guard.stand_down_reason(1), "slower_than_plain_probe");
+        assert!(guard.global_in_cooldown());
     }
 }

@@ -1276,4 +1276,111 @@ mod tests {
         assert!(total_accepted > 0, "no draft was ever accepted");
         Ok(())
     }
+
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
+    #[test]
+    fn a_first_step_matches_the_reference_on_gpu() -> Result<()> {
+        use crate::device_map::DummyDeviceMapper;
+        use crate::paged_attention::AttentionImplementation;
+        use crate::utils::model_config::FromGGUF;
+
+        #[cfg(feature = "rocm")]
+        let dev = match Device::new_rocm(0) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("[mtp-gpu] skip: no rocm device ({e})");
+                return Ok(());
+            }
+        };
+        #[cfg(all(feature = "cuda", not(feature = "rocm")))]
+        let dev = match Device::new_cuda(0) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("[mtp-gpu] skip: no cuda device ({e})");
+                return Ok(());
+            }
+        };
+
+        let target_bytes = gguf(TARGET_SEED)?;
+        let head_bytes = head_gguf(&target_bytes, Tables::Borrowed)?;
+        let (d, w) = weights(&head_bytes)?;
+        let (_, table) = weights(&target_bytes)?;
+
+        for dtype in [DType::F32, DType::BF16, DType::F16] {
+            let mut tf = Cursor::new(target_bytes.clone());
+            let mut tr = [&mut tf];
+            let ct_t = Content::from_readers(&mut tr)?;
+            let target = ModelWeights::from_gguf(
+                ct_t,
+                &dev,
+                Box::new(DummyDeviceMapper {
+                    nm_device: dev.clone(),
+                }),
+                AttentionImplementation::Eager,
+                dtype,
+            )?;
+            let heads = target.shared_heads();
+
+            let mut hf = Cursor::new(head_bytes.clone());
+            let mut hr = [&mut hf];
+            let mut ct_h = Content::from_readers(&mut hr)?;
+            let file = Head::load(&mut ct_h, target.rotary.clone(), &dev, dtype)?;
+            let mut mtp = Mtp::new(
+                file.head,
+                heads.embed.clone(),
+                AnchorPositions::default(),
+                64,
+            );
+
+            let mut rng = StdRng::seed_from_u64(3);
+            let hs: Vec<f32> = (0..target.streams * d.hidden)
+                .map(|_| rng.random_range(-1.0..1.0))
+                .collect();
+            let hidden = Tensor::from_vec(hs.clone(), (1, 1, hs.len()), &dev)?.to_dtype(dtype)?;
+            let hs64: Vec<f64> = hs.into_iter().map(f64::from).collect();
+            let (want_carry, want_logits) = reference(&d, &w, &table, 5, &hs64, false);
+
+            let ids = Tensor::new(&[5u32], &dev)?.unsqueeze(0)?;
+            let embeds = (heads.embed)(&ids)?.to_dtype(dtype)?;
+            let pos = Tensor::from_vec(vec![9u32; 3], (3, 1, 1), &dev)?;
+            let out = mtp.draft(&[SEQ], &embeds, &hidden, &pos)?;
+            let logits_t = (heads.lm_head)(&out.head)?;
+
+            let carry = f64s(&out.carry)?;
+            let logits = f64s(&logits_t)?;
+            let carry_err = relative(&carry, &want_carry);
+            let logits_err = relative(&logits, &want_logits);
+            let want_argmax = want_logits
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .map(|(i, _)| i);
+            let got_argmax = logits
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .map(|(i, _)| i);
+            eprintln!(
+                "[mtp-gpu] dev={dev:?} dtype={dtype:?} carry_err={carry_err:.3e} logits_err={logits_err:.3e} argmax={got_argmax:?} (want={want_argmax:?})"
+            );
+            let bound = match dtype {
+                DType::F32 => 1e-2,
+                DType::F16 | DType::BF16 => 3e-2,
+                _ => 3e-2,
+            };
+            assert!(
+                carry_err < bound,
+                "[mtp-gpu] dtype={dtype:?} carry_err={carry_err:.3e} >= {bound}"
+            );
+            assert!(
+                logits_err < bound,
+                "[mtp-gpu] dtype={dtype:?} logits_err={logits_err:.3e} >= {bound}"
+            );
+            assert_eq!(
+                got_argmax, want_argmax,
+                "[mtp-gpu] dtype={dtype:?} argmax mismatch"
+            );
+        }
+        Ok(())
+    }
 }
