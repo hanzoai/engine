@@ -134,6 +134,116 @@ use self::text_models_inputs_processor::{
     FlashParams, PagedAttentionInputMetadata, PagedAttentionMeta,
 };
 
+/// Compute the next paged prefill chunk end position for `start..total`.
+///
+/// For hybrid (recurrent + attention) models, forces block-aligned stops at:
+/// 1. `snapshot_target` (when set to a valid block-aligned shared prefix boundary `< total`,
+///    e.g. a KV prefix hit like `1248` that missed the recurrent snapshot cache), and
+/// 2. `aligned = ((total - 1) / block_size) * block_size` (the longest reusable block boundary
+///    before the final token),
+/// so every hybrid prefill captures recurrent snapshots at both hot shared-prefix boundaries
+/// and the prompt's own aligned boundary — on all backends, not only CUDA/ROCm.
+pub(crate) fn next_hybrid_prefill_chunk_end(
+    start: usize,
+    total: usize,
+    max_chunk_size: usize,
+    block_size: usize,
+    has_hybrid: bool,
+    snapshot_target: Option<usize>,
+) -> usize {
+    let raw_end = start.saturating_add(max_chunk_size).min(total);
+    if !has_hybrid || block_size == 0 || total <= block_size {
+        return raw_end;
+    }
+    if let Some(target) = snapshot_target {
+        if target > 0 && target % block_size == 0 && start < target && target < raw_end {
+            return target;
+        }
+    }
+    let aligned = (total.saturating_sub(1) / block_size) * block_size;
+    if start < aligned && aligned < raw_end {
+        return aligned;
+    }
+    raw_end
+}
+
+/// Build the strict isolation scope for paged recurrent-prefix snapshots from model metadata
+/// and request tenant salt.
+pub(crate) fn recurrent_prefix_scope_from_parts(
+    model_name: &str,
+    meta: &GeneralMetadata,
+    cache_salt: Option<&str>,
+) -> crate::prefix_cacher::RecurrentPrefixScope {
+    fn mix(h: &mut u64, bytes: &[u8]) {
+        for &b in bytes {
+            *h ^= u64::from(b);
+            *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    mix(&mut h, &(model_name.len() as u64).to_le_bytes());
+    mix(&mut h, model_name.as_bytes());
+    mix(&mut h, &(meta.num_hidden_layers as u64).to_le_bytes());
+    mix(&mut h, &(meta.max_seq_len as u64).to_le_bytes());
+    mix(&mut h, format!("{:?}", meta.activation_dtype).as_bytes());
+    mix(
+        &mut h,
+        &(meta.sliding_window.unwrap_or(usize::MAX) as u64).to_le_bytes(),
+    );
+    if let Some(cfg) = meta.model_metadata.as_ref() {
+        for v in [
+            cfg.hidden_size(),
+            cfg.num_attn_heads(),
+            cfg.num_kv_heads(),
+            cfg.k_head_dim(),
+            cfg.v_head_dim(),
+        ] {
+            mix(&mut h, &(v as u64).to_le_bytes());
+        }
+    }
+
+    let weight_quant = match &meta.kind {
+        ModelKind::GgufQuantized { quant } | ModelKind::GgufAdapter { quant, .. } => {
+            Some(format!("{quant}"))
+        }
+        _ => None,
+    };
+    let kv_quant = meta
+        .cache_config
+        .as_ref()
+        .map(|cfg| format!("{:?}", cfg.cache_type));
+    let quantization = match (weight_quant, kv_quant) {
+        (Some(w), Some(k)) => Some(format!("w:{w}|kv:{k}")),
+        (Some(w), None) => Some(format!("w:{w}")),
+        (None, Some(k)) => Some(format!("kv:{k}")),
+        (None, None) => None,
+    };
+
+    let adapter = match &meta.kind {
+        ModelKind::Adapter { adapter } | ModelKind::GgufAdapter { adapter, .. } => {
+            Some(format!("{adapter}"))
+        }
+        _ if meta.is_xlora => Some("XLora".to_string()),
+        _ => None,
+    };
+
+    crate::prefix_cacher::RecurrentPrefixScope {
+        model_fingerprint: h,
+        quantization,
+        adapter,
+        cache_salt: cache_salt.map(str::to_owned),
+    }
+}
+
+/// Build the strict isolation scope for paged recurrent-prefix snapshots on a live pipeline.
+pub(crate) fn recurrent_prefix_scope(
+    pipeline: &(impl Pipeline + ?Sized),
+    seq: &Sequence,
+) -> crate::prefix_cacher::RecurrentPrefixScope {
+    let meta = pipeline.get_metadata();
+    recurrent_prefix_scope_from_parts(&pipeline.name(), &meta, seq.cache_salt())
+}
+
 const DEFAULT_PAGED_PREFILL_CHUNK_SIZE: usize = 4096;
 pub use crate::kv_cache::{
     Cache, CacheManager, EitherCache, HybridLayerCache, KvCache, LayerCaches, NormalCache,
@@ -1379,28 +1489,36 @@ pub trait Pipeline:
                     }
                 }
 
-                let chunk_size = if is_prompt
-                    && !return_raw_logits
-                    && !self.get_metadata().is_xlora
-                    && (self.device().is_cuda() || self.device().is_rocm())
-                {
-                    Some(DEFAULT_PAGED_PREFILL_CHUNK_SIZE)
-                } else {
-                    None
-                };
                 let has_hybrid = self.has_hybrid_cache();
                 let pa_block_size = metadata.block_size.max(1);
-                let should_chunk = chunk_size.is_some_and(|chunk_size| {
+                let max_chunk_size =
+                    if is_prompt && !return_raw_logits && !self.get_metadata().is_xlora {
+                        if self.device().is_cuda() || self.device().is_rocm() {
+                            Some(DEFAULT_PAGED_PREFILL_CHUNK_SIZE)
+                        } else if has_hybrid {
+                            // On non-CUDA/ROCm backends (Metal/Vulkan/CPU), still allow hybrid
+                            // models to split at block-aligned recurrent snapshot boundaries without
+                            // forcing arbitrary chunk splits on non-hybrid models.
+                            Some(usize::MAX)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                let should_chunk = max_chunk_size.is_some_and(|chunk_size| {
                     input_seqs.iter().any(|seq| {
                         let total = seq.get_toks().len();
                         let prefix = seq.prefix_cache_len();
-                        let aligned = if has_hybrid && total > pa_block_size {
-                            (total.saturating_sub(1) / pa_block_size) * pa_block_size
-                        } else {
-                            total
-                        };
-                        total.saturating_sub(prefix) > chunk_size
-                            || (has_hybrid && prefix < aligned && aligned < total)
+                        prefix < total
+                            && next_hybrid_prefill_chunk_end(
+                                prefix,
+                                total,
+                                chunk_size,
+                                pa_block_size,
+                                has_hybrid,
+                                seq.recurrent_snapshot_target(),
+                            ) < total
                     })
                 });
                 let originals_for_hybrid = if is_prompt && has_hybrid {
@@ -1412,111 +1530,119 @@ pub trait Pipeline:
                     Vec::new()
                 };
                 let (logits, raw_out_logits, embedding_logits, mut exec_duration) = {
-                    let inputs_iter = if let (Some(chunk_size), true) = (chunk_size, should_chunk) {
-                        let originals = input_seqs
-                            .iter()
-                            .map(|seq| (seq.get_toks().to_vec(), seq.prefix_cache_len()))
-                            .collect::<Vec<_>>();
-                        let mut starts = originals
-                            .iter()
-                            .map(|(_, prefix_len)| *prefix_len)
-                            .collect::<Vec<_>>();
-                        let total_lens = originals
-                            .iter()
-                            .map(|(tokens, _)| tokens.len())
-                            .collect::<Vec<_>>();
-                        let mut inputs = Vec::new();
-                        while starts
-                            .iter()
-                            .zip(total_lens.iter())
-                            .any(|(start, total)| *start < *total)
-                        {
-                            let active_indices = starts
+                    let inputs_iter =
+                        if let (Some(chunk_size), true) = (max_chunk_size, should_chunk) {
+                            let originals = input_seqs
+                                .iter()
+                                .map(|seq| {
+                                    (
+                                        seq.get_toks().to_vec(),
+                                        seq.prefix_cache_len(),
+                                        seq.recurrent_snapshot_target(),
+                                    )
+                                })
+                                .collect::<Vec<_>>();
+                            let mut starts = originals
+                                .iter()
+                                .map(|(_, prefix_len, _)| *prefix_len)
+                                .collect::<Vec<_>>();
+                            let total_lens = originals
+                                .iter()
+                                .map(|(tokens, _, _)| tokens.len())
+                                .collect::<Vec<_>>();
+                            let mut inputs = Vec::new();
+                            while starts
                                 .iter()
                                 .zip(total_lens.iter())
-                                .enumerate()
-                                .filter_map(|(idx, (start, total))| {
-                                    (*start < *total).then_some(idx)
-                                })
-                                .collect::<Vec<_>>();
+                                .any(|(start, total)| *start < *total)
+                            {
+                                let active_indices = starts
+                                    .iter()
+                                    .zip(total_lens.iter())
+                                    .enumerate()
+                                    .filter_map(|(idx, (start, total))| {
+                                        (*start < *total).then_some(idx)
+                                    })
+                                    .collect::<Vec<_>>();
 
-                            let mut next_ends = vec![0usize; input_seqs.len()];
-                            for &seq_idx in &active_indices {
-                                let start = starts[seq_idx];
-                                let total = total_lens[seq_idx];
-                                let aligned = if has_hybrid && total > pa_block_size {
-                                    (total.saturating_sub(1) / pa_block_size) * pa_block_size
-                                } else {
-                                    total
-                                };
-                                let raw_end = (start + chunk_size).min(total);
-                                let end = if start < aligned && raw_end > aligned {
-                                    aligned
-                                } else {
-                                    raw_end
-                                };
-                                next_ends[seq_idx] = end;
-                                let seq = &mut input_seqs[seq_idx];
-                                seq.set_prefix_cache_len(start);
-                                seq.set_prefill_toks(originals[seq_idx].0[..end].to_vec());
-                            }
+                                let mut next_ends = vec![0usize; input_seqs.len()];
+                                for &seq_idx in &active_indices {
+                                    let start = starts[seq_idx];
+                                    let total = total_lens[seq_idx];
+                                    let end = next_hybrid_prefill_chunk_end(
+                                        start,
+                                        total,
+                                        chunk_size,
+                                        pa_block_size,
+                                        has_hybrid,
+                                        originals[seq_idx].2,
+                                    );
+                                    next_ends[seq_idx] = end;
+                                    let seq = &mut input_seqs[seq_idx];
+                                    seq.set_prefix_cache_len(start);
+                                    seq.set_prefill_toks(originals[seq_idx].0[..end].to_vec());
+                                }
 
-                            let mut active_input_seqs = input_seqs
-                                .iter_mut()
-                                .enumerate()
-                                .filter_map(|(idx, seq)| {
-                                    active_indices.contains(&idx).then_some(&mut **seq)
-                                })
-                                .collect::<Vec<_>>();
-                            let mut processed =
-                                self.get_processor().inputs_processor().process_inputs(
-                                    self.tokenizer(),
-                                    active_input_seqs.as_mut_slice(),
-                                    is_prompt,
-                                    self.get_metadata().is_xlora,
-                                    &self.device(),
-                                    self.get_metadata().no_kv_cache,
-                                    None,
-                                    return_raw_logits,
-                                    self.get_metadata().sliding_window,
-                                    self.get_input_processor_config(),
-                                    Some(metadata.clone()),
-                                    self.device_mapper(),
-                                );
-                            drop(active_input_seqs);
-                            if let Ok(processed) = &mut processed {
-                                for seq_idx in &mut processed.seq_indices {
-                                    *seq_idx = active_indices[*seq_idx];
+                                let mut active_input_seqs = input_seqs
+                                    .iter_mut()
+                                    .enumerate()
+                                    .filter_map(|(idx, seq)| {
+                                        active_indices.contains(&idx).then_some(&mut **seq)
+                                    })
+                                    .collect::<Vec<_>>();
+                                let mut processed =
+                                    self.get_processor().inputs_processor().process_inputs(
+                                        self.tokenizer(),
+                                        active_input_seqs.as_mut_slice(),
+                                        is_prompt,
+                                        self.get_metadata().is_xlora,
+                                        &self.device(),
+                                        self.get_metadata().no_kv_cache,
+                                        None,
+                                        return_raw_logits,
+                                        self.get_metadata().sliding_window,
+                                        self.get_input_processor_config(),
+                                        Some(metadata.clone()),
+                                        self.device_mapper(),
+                                    );
+                                drop(active_input_seqs);
+                                if let Ok(processed) = &mut processed {
+                                    for seq_idx in &mut processed.seq_indices {
+                                        *seq_idx = active_indices[*seq_idx];
+                                    }
+                                }
+                                inputs.push(processed);
+                                for &seq_idx in &active_indices {
+                                    starts[seq_idx] = next_ends[seq_idx];
                                 }
                             }
-                            inputs.push(processed);
-                            for &seq_idx in &active_indices {
-                                starts[seq_idx] = next_ends[seq_idx];
+                            for (seq, (tokens, prefix_len, _)) in
+                                input_seqs.iter_mut().zip(originals.iter())
+                            {
+                                seq.set_prefix_cache_len(*prefix_len);
+                                seq.set_prefill_toks(tokens.clone());
+                                seq.set_recurrent_snapshot_target(None);
                             }
-                        }
-                        for (seq, (tokens, prefix_len)) in
-                            input_seqs.iter_mut().zip(originals.iter())
-                        {
-                            seq.set_prefix_cache_len(*prefix_len);
-                            seq.set_prefill_toks(tokens.clone());
-                        }
-                        inputs
-                    } else {
-                        vec![self.get_processor().inputs_processor().process_inputs(
-                            self.tokenizer(),
-                            input_seqs,
-                            is_prompt,
-                            self.get_metadata().is_xlora,
-                            &self.device(),
-                            self.get_metadata().no_kv_cache,
-                            None,
-                            return_raw_logits,
-                            self.get_metadata().sliding_window,
-                            self.get_input_processor_config(),
-                            Some(metadata),
-                            self.device_mapper(),
-                        )]
-                    };
+                            inputs
+                        } else {
+                            for seq in input_seqs.iter_mut() {
+                                seq.set_recurrent_snapshot_target(None);
+                            }
+                            vec![self.get_processor().inputs_processor().process_inputs(
+                                self.tokenizer(),
+                                input_seqs,
+                                is_prompt,
+                                self.get_metadata().is_xlora,
+                                &self.device(),
+                                self.get_metadata().no_kv_cache,
+                                None,
+                                return_raw_logits,
+                                self.get_metadata().sliding_window,
+                                self.get_input_processor_config(),
+                                Some(metadata),
+                                self.device_mapper(),
+                            )]
+                        };
 
                     let mut logits = vec![None; input_seqs.len()];
                     let len_inputs = inputs_iter.len();
@@ -1569,7 +1695,9 @@ pub trait Pipeline:
                                                 &seq.prefix_hash_keys(),
                                             );
                                         if block_hashes.len() >= num_blocks {
+                                            let scope = recurrent_prefix_scope(self, seq);
                                             prefix_cacher.add_paged_recurrent_prefix(
+                                                scope,
                                                 block_hashes[..num_blocks].to_vec(),
                                                 snapshots,
                                             );
@@ -2086,5 +2214,139 @@ mod tests {
         inputs.push(message);
 
         test_with_inputs(&templates, &expected_outputs, inputs);
+    }
+
+    #[test]
+    fn hybrid_prefill_chunk_plan_hits_demand_snapshot_target_1248_and_aligned_1280() {
+        let collect_chunks = |start: usize,
+                              total: usize,
+                              max_chunk_size: usize,
+                              block_size: usize,
+                              has_hybrid: bool,
+                              target: Option<usize>| {
+            let mut cur = start;
+            let mut chunks = Vec::new();
+            while cur < total {
+                let end = super::next_hybrid_prefill_chunk_end(
+                    cur,
+                    total,
+                    max_chunk_size,
+                    block_size,
+                    has_hybrid,
+                    target,
+                );
+                assert!(end > cur && end <= total);
+                chunks.push((cur, end));
+                cur = end;
+            }
+            chunks
+        };
+
+        // 1,310-token prompt after a miss at cached prefix length 1,248 (39 * 32):
+        // splits at 1248 (demand target) AND 1280 (aligned prompt boundary) on both CUDA and Metal/CPU.
+        assert_eq!(
+            collect_chunks(0, 1310, 4096, 32, true, Some(1248)),
+            vec![(0, 1248), (1248, 1280), (1280, 1310)]
+        );
+        assert_eq!(
+            collect_chunks(0, 1310, usize::MAX, 32, true, Some(1248)),
+            vec![(0, 1248), (1248, 1280), (1280, 1310)]
+        );
+
+        // Partial hit at 576 when KV prefix matched 1248: advances 576 -> 1248 -> 1280 -> 1310.
+        assert_eq!(
+            collect_chunks(576, 1310, 4096, 32, true, Some(1248)),
+            vec![(576, 1248), (1248, 1280), (1280, 1310)]
+        );
+
+        // Initial cold 1,310-token prompt (no target yet): splits at aligned 1280.
+        assert_eq!(
+            collect_chunks(0, 1310, 4096, 32, true, None),
+            vec![(0, 1280), (1280, 1310)]
+        );
+
+        // Non-hybrid model stays single-chunk within max_chunk_size.
+        assert_eq!(
+            collect_chunks(0, 1310, 4096, 32, false, Some(1248)),
+            vec![(0, 1310)]
+        );
+    }
+
+    #[test]
+    fn recurrent_prefix_scope_isolates_model_adapter_quant_and_salt() {
+        use crate::paged_attention::{CacheConfig, PagedCacheType};
+        use crate::pipeline::{
+            AdapterKind, GeneralMetadata, Modalities, ModelKind, QuantizationKind,
+        };
+        use hanzo_ml::DType;
+
+        let make_meta = |kind: ModelKind, cache_type: PagedCacheType| GeneralMetadata {
+            max_seq_len: 32768,
+            llg_factory: None,
+            no_kv_cache: false,
+            no_prefix_cache: false,
+            num_hidden_layers: 40,
+            eos_tok: vec![1],
+            kind,
+            is_xlora: false,
+            activation_dtype: DType::BF16,
+            sliding_window: None,
+            cache_config: Some(CacheConfig {
+                block_size: 32,
+                num_gpu_blocks: 256,
+                cache_type,
+            }),
+            cache_engine: None,
+            model_metadata: None,
+            modalities: Modalities {
+                input: vec![],
+                output: vec![],
+            },
+        };
+
+        let base_meta = make_meta(
+            ModelKind::GgufQuantized {
+                quant: QuantizationKind::Gguf,
+            },
+            PagedCacheType::F8E4M3,
+        );
+        let s_base =
+            super::recurrent_prefix_scope_from_parts("zen6-35b", &base_meta, Some("tenant-1"));
+        let s_same =
+            super::recurrent_prefix_scope_from_parts("zen6-35b", &base_meta, Some("tenant-1"));
+        assert_eq!(s_base, s_same);
+
+        // Different model name
+        let s_model =
+            super::recurrent_prefix_scope_from_parts("qwen4-27b", &base_meta, Some("tenant-1"));
+        assert_ne!(s_base, s_model);
+
+        // Different tenant salt
+        let s_salt =
+            super::recurrent_prefix_scope_from_parts("zen6-35b", &base_meta, Some("tenant-2"));
+        assert_ne!(s_base, s_salt);
+
+        // Different KV cache quantization
+        let bf16_meta = make_meta(
+            ModelKind::GgufQuantized {
+                quant: QuantizationKind::Gguf,
+            },
+            PagedCacheType::Auto,
+        );
+        let s_kv =
+            super::recurrent_prefix_scope_from_parts("zen6-35b", &bf16_meta, Some("tenant-1"));
+        assert_ne!(s_base, s_kv);
+
+        // Different LoRA adapter
+        let lora_meta = make_meta(
+            ModelKind::GgufAdapter {
+                adapter: AdapterKind::Lora,
+                quant: QuantizationKind::Gguf,
+            },
+            PagedCacheType::F8E4M3,
+        );
+        let s_lora =
+            super::recurrent_prefix_scope_from_parts("zen6-35b", &lora_meta, Some("tenant-1"));
+        assert_ne!(s_base, s_lora);
     }
 }

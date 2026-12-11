@@ -742,11 +742,15 @@ impl Engine {
                                                 seq.mm_features(),
                                                 &seq.prefix_hash_keys(),
                                             );
+                                            let scope = crate::pipeline::recurrent_prefix_scope(
+                                                &*pipeline, seq,
+                                            );
                                             if block_hashes.len() < num_prefix_blocks {
                                                 fallback_to_full_prompt = true;
                                             } else if let Some((matched_blocks, snapshots)) =
                                                 prefix_cacher
                                                     .get_longest_paged_recurrent_prefix(
+                                                        &scope,
                                                         &block_hashes[..num_prefix_blocks],
                                                     )
                                                     .filter(|(matched_blocks, snapshots)| {
@@ -764,6 +768,9 @@ impl Engine {
                                                         "Failed restoring paged recurrent prefix state for sequence {}: {e}",
                                                         seq.id()
                                                     );
+                                                    seq.set_recurrent_snapshot_target(Some(
+                                                        cached_prefix_len,
+                                                    ));
                                                     fallback_to_full_prompt = true;
                                                 } else if matched_blocks < num_prefix_blocks {
                                                     let matched_len = matched_blocks * block_size;
@@ -790,16 +797,31 @@ impl Engine {
                                                                 .num_computed_tokens
                                                                 .min(matched_len),
                                                         );
+                                                        // Capture the full KV-cached prefix boundary
+                                                        // during this incremental prefill so future
+                                                        // requests reuse the full shared prefix.
+                                                        seq.set_recurrent_snapshot_target(Some(
+                                                            cached_prefix_len,
+                                                        ));
                                                     } else {
+                                                        seq.set_recurrent_snapshot_target(Some(
+                                                            cached_prefix_len,
+                                                        ));
                                                         fallback_to_full_prompt = true;
                                                     }
+                                                } else {
+                                                    seq.set_recurrent_snapshot_target(None);
                                                 }
                                             } else {
                                                 tracing::warn!(
-                                                    "No recurrent prefix snapshot for sequence {} at cached prefix length {}; recomputing full prompt.",
+                                                    "No recurrent prefix snapshot for sequence {} at cached prefix length {}; recomputing full prompt and capturing snapshot at {}.",
                                                     seq.id(),
+                                                    cached_prefix_len,
                                                     cached_prefix_len
                                                 );
+                                                seq.set_recurrent_snapshot_target(Some(
+                                                    cached_prefix_len,
+                                                ));
                                                 fallback_to_full_prompt = true;
                                             }
                                         }
@@ -943,7 +965,10 @@ impl Engine {
                                     if block_hashes.len() < num_blocks {
                                         continue;
                                     }
+                                    let scope =
+                                        crate::pipeline::recurrent_prefix_scope(&*pipeline, seq);
                                     prefix_cacher.add_paged_recurrent_prefix(
+                                        scope,
                                         block_hashes[..num_blocks].to_vec(),
                                         snapshots,
                                     );

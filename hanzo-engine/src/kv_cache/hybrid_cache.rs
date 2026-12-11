@@ -728,6 +728,18 @@ impl HybridCache {
         slot_idx: usize,
         snapshots: &[RecurrentStateSnapshot],
     ) -> Result<()> {
+        let expected_pools = self
+            .caches
+            .iter()
+            .filter(|cache| matches!(cache, HybridLayerCache::Recurrent(_)))
+            .count();
+        if snapshots.len() != expected_pools {
+            hanzo_ml::bail!(
+                "Recurrent snapshot pool count mismatch: got {}, expected {}",
+                snapshots.len(),
+                expected_pools
+            );
+        }
         let mut snap_iter = snapshots.iter();
         for cache in &mut self.caches {
             if let HybridLayerCache::Recurrent(pool) = cache {
@@ -1135,6 +1147,30 @@ mod tests {
         assert_ne!(s2, s0);
         assert_ne!(s3, s0);
         assert_ne!(s2, s3);
+        Ok(())
+    }
+
+    #[test]
+    fn restore_recurrent_state_rejects_pool_count_mismatch() -> Result<()> {
+        let mut cache = HybridCache::new(
+            HybridCacheConfig {
+                layer_types: vec![HybridLayerType::Recurrent, HybridLayerType::Attention],
+                max_seq_len: 16,
+                pools: vec![
+                    config(&STATE, DType::F32, DType::F32),
+                    config(&[], DType::F32, DType::F32),
+                ],
+                side_kv: 0,
+            },
+            &Device::Cpu,
+        )?;
+        let slot = cache.allocate_seq().expect("slot");
+        let snaps = cache.snapshot_recurrent_state(slot)?;
+        assert_eq!(snaps.len(), 2);
+        // Dropping a pool snapshot must fail rather than partially restoring only pool 0.
+        assert!(cache.restore_recurrent_state(slot, &snaps[..1]).is_err());
+        assert!(cache.restore_recurrent_state(slot, &[]).is_err());
+        assert!(cache.restore_recurrent_state(slot, &snaps).is_ok());
         Ok(())
     }
 }

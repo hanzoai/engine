@@ -205,9 +205,30 @@ impl CacheElement {
     }
 }
 
+/// Isolation scope for paged recurrent-prefix snapshots.
+///
+/// A cached recurrent snapshot is only reusable when every isolation boundary matches:
+/// - `model_fingerprint`: model identity, layer count, max context, head dims, activation dtype
+/// - `quantization`: weight quantization and paged KV cache dtype
+/// - `adapter`: active LoRA / adapter scope, if any
+/// - `cache_salt`: tenant / session isolation salt (defense-in-depth alongside `BlockHash` salt)
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct RecurrentPrefixScope {
+    pub model_fingerprint: u64,
+    pub quantization: Option<String>,
+    pub adapter: Option<String>,
+    pub cache_salt: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct PagedRecurrentKey {
+    scope: RecurrentPrefixScope,
+    block_hashes: Vec<BlockHash>,
+}
+
 pub struct PrefixCacheManagerV2 {
     caches: IndexMap<Tokens, CacheElement>,
-    paged_recurrent_caches: IndexMap<Vec<BlockHash>, Vec<RecurrentStateSnapshot>>,
+    paged_recurrent_caches: IndexMap<PagedRecurrentKey, Vec<RecurrentStateSnapshot>>,
     n_on_device: usize,
     no_prefix_cache: bool,
     has_paged_attention: bool,
@@ -560,21 +581,26 @@ impl PrefixCacheManagerV2 {
         Ok(len)
     }
 
-    /// Add a recurrent-state snapshot for a paged-attention block-hash prefix key.
+    /// Add a recurrent-state snapshot for a scoped paged-attention block-hash prefix key.
     /// This is used by hybrid models to restore recurrent states alongside paged KV prefix hits.
     pub fn add_paged_recurrent_prefix(
         &mut self,
-        key: Vec<BlockHash>,
+        scope: RecurrentPrefixScope,
+        block_hashes: Vec<BlockHash>,
         snapshots: Vec<RecurrentStateSnapshot>,
     ) {
         if self.no_prefix_cache
             || !self.has_paged_attention
-            || key.is_empty()
+            || block_hashes.is_empty()
             || snapshots.is_empty()
         {
             return;
         }
 
+        let key = PagedRecurrentKey {
+            scope,
+            block_hashes,
+        };
         // Maintain LRU order by reinserting on update.
         let _ = self.paged_recurrent_caches.shift_remove(&key);
         self.paged_recurrent_caches.insert(key, snapshots);
@@ -589,34 +615,39 @@ impl PrefixCacheManagerV2 {
         }
     }
 
-    /// Lookup a recurrent-state snapshot for a paged-attention block-hash prefix key.
+    /// Lookup a recurrent-state snapshot for a scoped paged-attention block-hash prefix key.
     /// Returns a cloned snapshot and updates LRU order.
     pub fn get_paged_recurrent_prefix(
         &mut self,
-        key: &[BlockHash],
+        scope: &RecurrentPrefixScope,
+        block_hashes: &[BlockHash],
     ) -> Option<Vec<RecurrentStateSnapshot>> {
-        if self.no_prefix_cache || !self.has_paged_attention || key.is_empty() {
+        if self.no_prefix_cache || !self.has_paged_attention || block_hashes.is_empty() {
             return None;
         }
 
-        let key = key.to_vec();
+        let key = PagedRecurrentKey {
+            scope: scope.clone(),
+            block_hashes: block_hashes.to_vec(),
+        };
         let snapshots = self.paged_recurrent_caches.shift_remove(&key)?;
         let out = snapshots.clone();
         self.paged_recurrent_caches.insert(key, snapshots);
         Some(out)
     }
 
-    /// Lookup the longest recurrent-state snapshot matching any non-empty prefix of `key`.
-    /// Returns `(matched_num_blocks, snapshots)` and updates LRU order.
+    /// Lookup the longest recurrent-state snapshot matching any non-empty prefix of `block_hashes`
+    /// within the exact `scope`. Returns `(matched_num_blocks, snapshots)` and updates LRU order.
     pub fn get_longest_paged_recurrent_prefix(
         &mut self,
-        key: &[BlockHash],
+        scope: &RecurrentPrefixScope,
+        block_hashes: &[BlockHash],
     ) -> Option<(usize, Vec<RecurrentStateSnapshot>)> {
-        if self.no_prefix_cache || !self.has_paged_attention || key.is_empty() {
+        if self.no_prefix_cache || !self.has_paged_attention || block_hashes.is_empty() {
             return None;
         }
-        for len in (1..=key.len()).rev() {
-            if let Some(snapshots) = self.get_paged_recurrent_prefix(&key[..len]) {
+        for len in (1..=block_hashes.len()).rev() {
+            if let Some(snapshots) = self.get_paged_recurrent_prefix(scope, &block_hashes[..len]) {
                 return Some((len, snapshots));
             }
         }
@@ -1637,6 +1668,189 @@ mod tests {
             .flatten_all()?
             .to_vec1::<f32>()?;
         assert_eq!(cached_k, expected_k);
+        Ok(())
+    }
+
+    fn test_recurrent_snapshot(offset: usize) -> hanzo_ml::Result<RecurrentStateSnapshot> {
+        Ok(RecurrentStateSnapshot {
+            conv_state: Tensor::full(offset as f32, (1, 2, 3), &Device::Cpu)?,
+            recurrent_state: Tensor::full(offset as f32, (1, 1, 2, 2), &Device::Cpu)?,
+            seqlen_offset: offset,
+        })
+    }
+
+    #[test]
+    fn paged_recurrent_prefix_reuses_exact_1248_boundary_after_demand_capture(
+    ) -> hanzo_ml::Result<()> {
+        use crate::paged_attention::block_hash::{compute_block_hashes, salt_keys};
+
+        const BLOCK_SIZE: usize = 32;
+        const SHARED_LEN: usize = 1248; // 39 * 32
+        const PROMPT_LEN: usize = 1310; // 40 * 32 + 30
+
+        let mut mgr = PrefixCacheManagerV2::new(8, false, true);
+        let scope = super::RecurrentPrefixScope {
+            model_fingerprint: 0x2e06_0001,
+            quantization: Some("gguf:Q4_K_M|kv:F8E4M3".into()),
+            adapter: None,
+            cache_salt: Some("tenant-alpha".into()),
+        };
+        let extra = salt_keys(scope.cache_salt.as_deref());
+
+        let req1: Vec<u32> = (0..PROMPT_LEN as u32).collect();
+        let mut req2 = req1.clone();
+        // Diverge after the 1,248-token shared system prompt (inside block 39: 1248..1280).
+        for tok in &mut req2[SHARED_LEN..] {
+            *tok += 100_000;
+        }
+        let mut req3 = req1.clone();
+        for tok in &mut req3[SHARED_LEN..] {
+            *tok += 200_000;
+        }
+
+        let hashes1 = compute_block_hashes(&req1, BLOCK_SIZE, &[], &extra);
+        let hashes2 = compute_block_hashes(&req2, BLOCK_SIZE, &[], &extra);
+        let hashes3 = compute_block_hashes(&req3, BLOCK_SIZE, &[], &extra);
+        assert_eq!(hashes1.len(), 40);
+        assert_eq!(hashes1[..39], hashes2[..39]);
+        assert_ne!(hashes1[39], hashes2[39]);
+
+        // Request 1 only snapshots at aligned=1280 (block 40).
+        mgr.add_paged_recurrent_prefix(
+            scope.clone(),
+            hashes1[..40].to_vec(),
+            vec![test_recurrent_snapshot(1280)?],
+        );
+
+        // Request 2 hits KV prefix cache at 1248 (39 blocks) -> initial miss at <= 39 blocks.
+        assert!(mgr
+            .get_longest_paged_recurrent_prefix(&scope, &hashes2[..39])
+            .is_none());
+
+        // Demand-driven fallback prefill of Request 2 captures both the shared 1248 boundary
+        // (block 39) and its own 1280 boundary (block 40).
+        mgr.add_paged_recurrent_prefix(
+            scope.clone(),
+            hashes2[..39].to_vec(),
+            vec![test_recurrent_snapshot(1248)?],
+        );
+        mgr.add_paged_recurrent_prefix(
+            scope.clone(),
+            hashes2[..40].to_vec(),
+            vec![test_recurrent_snapshot(1280)?],
+        );
+
+        // Request 3 (same 1248-token prefix, new user suffix) hits exact snapshot at 39 blocks!
+        let (matched_blocks, restored) = mgr
+            .get_longest_paged_recurrent_prefix(&scope, &hashes3[..39])
+            .expect("expected recurrent snapshot reuse at len=1248");
+        assert_eq!(matched_blocks, 39);
+        assert_eq!(restored[0].seqlen_offset, SHARED_LEN);
+        Ok(())
+    }
+
+    #[test]
+    fn paged_recurrent_prefix_strictly_isolates_tenant_model_adapter_quant_and_tokens(
+    ) -> hanzo_ml::Result<()> {
+        use crate::paged_attention::block_hash::{compute_block_hashes, salt_keys};
+
+        const BLOCK_SIZE: usize = 32;
+        let mut mgr = PrefixCacheManagerV2::new(8, false, true);
+
+        let base_scope = super::RecurrentPrefixScope {
+            model_fingerprint: 0x1111_2222,
+            quantization: Some("gguf:Q4_K_M|kv:F8E4M3".into()),
+            adapter: Some("lora-a".into()),
+            cache_salt: Some("tenant-a".into()),
+        };
+        let toks: Vec<u32> = (0..128u32).collect();
+        let hashes = compute_block_hashes(
+            &toks,
+            BLOCK_SIZE,
+            &[],
+            &salt_keys(base_scope.cache_salt.as_deref()),
+        );
+        mgr.add_paged_recurrent_prefix(
+            base_scope.clone(),
+            hashes.clone(),
+            vec![test_recurrent_snapshot(128)?],
+        );
+
+        // Positive control: identical scope and prefix tokens reuse the snapshot.
+        let (matched, snaps) = mgr
+            .get_longest_paged_recurrent_prefix(&base_scope, &hashes)
+            .expect("matching scope+tokens must hit");
+        assert_eq!(matched, 4);
+        assert_eq!(snaps[0].seqlen_offset, 128);
+
+        // 1. Mismatched tenant/session salt (even if caller accidentally passes same block hashes).
+        let other_tenant = super::RecurrentPrefixScope {
+            cache_salt: Some("tenant-b".into()),
+            ..base_scope.clone()
+        };
+        assert!(mgr
+            .get_longest_paged_recurrent_prefix(&other_tenant, &hashes)
+            .is_none());
+        let unsalted = super::RecurrentPrefixScope {
+            cache_salt: None,
+            ..base_scope.clone()
+        };
+        assert!(mgr
+            .get_longest_paged_recurrent_prefix(&unsalted, &hashes)
+            .is_none());
+
+        // 2. Mismatched model / architecture fingerprint.
+        let other_model = super::RecurrentPrefixScope {
+            model_fingerprint: 0x9999_8888,
+            ..base_scope.clone()
+        };
+        assert!(mgr
+            .get_longest_paged_recurrent_prefix(&other_model, &hashes)
+            .is_none());
+
+        // 3. Mismatched LoRA / adapter.
+        let other_adapter = super::RecurrentPrefixScope {
+            adapter: Some("lora-b".into()),
+            ..base_scope.clone()
+        };
+        assert!(mgr
+            .get_longest_paged_recurrent_prefix(&other_adapter, &hashes)
+            .is_none());
+        let no_adapter = super::RecurrentPrefixScope {
+            adapter: None,
+            ..base_scope.clone()
+        };
+        assert!(mgr
+            .get_longest_paged_recurrent_prefix(&no_adapter, &hashes)
+            .is_none());
+
+        // 4. Mismatched quantization / KV dtype.
+        let other_quant = super::RecurrentPrefixScope {
+            quantization: Some("gguf:Q8_0|kv:BF16".into()),
+            ..base_scope.clone()
+        };
+        assert!(mgr
+            .get_longest_paged_recurrent_prefix(&other_quant, &hashes)
+            .is_none());
+
+        // 5. Mismatched prefix tokens (single token flipped in block 0).
+        let mut altered_toks = toks.clone();
+        altered_toks[0] ^= 1;
+        let altered_hashes = compute_block_hashes(
+            &altered_toks,
+            BLOCK_SIZE,
+            &[],
+            &salt_keys(base_scope.cache_salt.as_deref()),
+        );
+        assert!(mgr
+            .get_longest_paged_recurrent_prefix(&base_scope, &altered_hashes)
+            .is_none());
+
+        // 6. evict_all_caches() (e.g. after ReIsq) clears paged recurrent snapshots.
+        mgr.evict_all_caches()?;
+        assert!(mgr
+            .get_longest_paged_recurrent_prefix(&base_scope, &hashes)
+            .is_none());
         Ok(())
     }
 }
