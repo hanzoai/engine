@@ -230,7 +230,7 @@ pub enum NormalLoaderType {
     Olmo,
     #[serde(rename = "mamba")]
     Mamba,
-    #[serde(rename = "zen6")]
+    #[serde(rename = "zen6", alias = "zen7")]
     Zen6,
 }
 
@@ -315,8 +315,8 @@ impl FromStr for NormalLoaderType {
             "falcon" => Ok(Self::Falcon),
             "olmo" => Ok(Self::Olmo),
             "mamba" => Ok(Self::Mamba),
-            "zen6" => Ok(Self::Zen6),
-            a => Err(format!("Unknown architecture `{a}`. Possible architectures: `mistral`, `gemma`, `mixtral`, `llama`, `phi2`, `phi3`, `qwen2`, `gemma2`, `starcoder2`, `phi3.5moe`, `deepseekv2`, `deepseekv3`, `deepseekv32`, `deepseekv4`, `qwen3`, `glm4`, `glm4moelite`, `glm4moe`, `glm5moe`, `qwen3moe`, `smollm3`, `granitemoehybrid`, `gpt_oss`, `qwen3next`, `minimax_m2`, `gpt2`, `falcon`, `olmo`, `mamba`, `zen6`.")),
+            "zen6" | "zen7" => Ok(Self::Zen6),
+            a => Err(format!("Unknown architecture `{a}`. Possible architectures: `mistral`, `gemma`, `mixtral`, `llama`, `phi2`, `phi3`, `qwen2`, `gemma2`, `starcoder2`, `phi3.5moe`, `deepseekv2`, `deepseekv3`, `deepseekv32`, `deepseekv4`, `qwen3`, `glm4`, `glm4moelite`, `glm4moe`, `glm5moe`, `qwen3moe`, `smollm3`, `granitemoehybrid`, `gpt_oss`, `qwen3next`, `minimax_m2`, `gpt2`, `falcon`, `olmo`, `mamba`, `zen6`, `zen7`.")),
         }
     }
 }

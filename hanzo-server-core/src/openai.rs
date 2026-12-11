@@ -216,6 +216,22 @@ fn message_content_schema() -> Schema {
     )
 }
 
+fn default_tool_type() -> ToolType {
+    ToolType::Function
+}
+
+fn deserialize_tool_arguments<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Option::<Value>::deserialize(deserializer)?;
+    match val {
+        None | Some(Value::Null) => Ok("{}".to_string()),
+        Some(Value::String(s)) => Ok(s),
+        Some(other) => serde_json::to_string(&other).map_err(serde::de::Error::custom),
+    }
+}
+
 /// Represents a function call made by the assistant
 ///
 /// When using tool calling, this structure contains the details of a function
@@ -224,8 +240,12 @@ fn message_content_schema() -> Schema {
 pub struct FunctionCalled {
     /// The name of the function to call
     pub name: String,
-    /// The function arguments (JSON string)
-    #[serde(alias = "parameters")]
+    /// The function arguments (JSON string; accepts JSON object or null on replay)
+    #[serde(
+        alias = "parameters",
+        default,
+        deserialize_with = "deserialize_tool_arguments"
+    )]
     pub arguments: String,
 }
 
@@ -238,7 +258,7 @@ pub struct ToolCall {
     #[serde(default)]
     pub id: Option<String>,
     /// The type of tool being called
-    #[serde(rename = "type")]
+    #[serde(rename = "type", default = "default_tool_type")]
     pub tp: ToolType,
     ///  The function call details
     pub function: FunctionCalled,
@@ -285,7 +305,7 @@ pub struct Message {
     pub tool_call_id: Option<String>,
     /// Chain-of-thought carried back from a previous assistant turn. Templates that
     /// render `reasoning_content` need it to keep thinking continuous across turns.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, alias = "reasoning", skip_serializing_if = "Option::is_none")]
     pub reasoning_content: Option<String>,
 }
 

@@ -683,6 +683,7 @@ pub async fn parse_request(
                     None => {
                         if message.tool_calls.is_some()
                             || message.role == "tool"
+                            || message.role == "assistant"
                             || reasoning_content.is_some()
                         {
                             // Templates read structured `tool_calls` directly; keep `content`
@@ -701,35 +702,37 @@ pub async fn parse_request(
                     Either<String, Vec<IndexMap<String, Value>>>,
                 >| {
                     if let Some(ref tool_calls) = message.tool_calls {
-                        let tool_calls_vec: Vec<IndexMap<String, Value>> = tool_calls
-                            .iter()
-                            .map(|tc| {
-                                let mut tc_map = IndexMap::new();
-                                let id =
-                                    tc.id.clone().unwrap_or_else(|| tc.function.name.clone());
-                                tc_map.insert("id".to_string(), Value::String(id));
-                                tc_map.insert(
-                                    "type".to_string(),
-                                    Value::String("function".to_string()),
-                                );
-                                let mut function_map = serde_json::Map::new();
-                                function_map.insert(
-                                    "name".to_string(),
-                                    Value::String(tc.function.name.clone()),
-                                );
-                                function_map.insert(
-                                    "arguments".to_string(),
-                                    Value::String(tc.function.arguments.clone()),
-                                );
-                                tc_map.insert(
-                                    "function".to_string(),
-                                    Value::Object(function_map),
-                                );
-                                tc_map
-                            })
-                            .collect();
-                        message_map
-                            .insert("tool_calls".to_string(), Either::Right(tool_calls_vec));
+                        if !tool_calls.is_empty() {
+                            let tool_calls_vec: Vec<IndexMap<String, Value>> = tool_calls
+                                .iter()
+                                .map(|tc| {
+                                    let mut tc_map = IndexMap::new();
+                                    let id =
+                                        tc.id.clone().unwrap_or_else(|| tc.function.name.clone());
+                                    tc_map.insert("id".to_string(), Value::String(id));
+                                    tc_map.insert(
+                                        "type".to_string(),
+                                        Value::String("function".to_string()),
+                                    );
+                                    let mut function_map = serde_json::Map::new();
+                                    function_map.insert(
+                                        "name".to_string(),
+                                        Value::String(tc.function.name.clone()),
+                                    );
+                                    function_map.insert(
+                                        "arguments".to_string(),
+                                        Value::String(tc.function.arguments.clone()),
+                                    );
+                                    tc_map.insert(
+                                        "function".to_string(),
+                                        Value::Object(function_map),
+                                    );
+                                    tc_map
+                                })
+                                .collect();
+                            message_map
+                                .insert("tool_calls".to_string(), Either::Right(tool_calls_vec));
+                        }
                     }
                     if let Some(ref tool_call_id) = message.tool_call_id {
                         message_map.insert(
@@ -1425,5 +1428,55 @@ mod nano_tools_tests {
         assert_eq!(cleaned[0].role, "user");
         assert_eq!(cleaned[1].role, "assistant");
         assert_eq!(cleaned[2].role, "user");
+    }
+
+    #[test]
+    fn multiturn_qwen4_tool_replay_deserializes_edge_cases() {
+        use crate::openai::Message;
+
+        // Covers #192 fixtures: multiple calls, omitted type, object/null/string arguments,
+        // `reasoning` alias, null content on assistant/tool, empty tool_calls array, orphan tool result.
+        let payload = serde_json::json!([
+            {"role": "user", "content": "Run two tools"},
+            {
+                "role": "assistant",
+                "content": null,
+                "reasoning": "Calling both tools now.",
+                "tool_calls": [
+                    {
+                        "id": "call_a",
+                        "type": "function",
+                        "function": {"name": "get_weather", "arguments": "{\"city\":\"Tokyo\"}"}
+                    },
+                    {
+                        "id": "call_b",
+                        "function": {"name": "list_files", "arguments": {"path": "/tmp"}}
+                    },
+                    {
+                        "id": "call_c",
+                        "function": {"name": "ping", "arguments": null}
+                    }
+                ]
+            },
+            {"role": "tool", "tool_call_id": "call_a", "name": "get_weather", "content": "{\"temp\":22}"},
+            {"role": "tool", "tool_call_id": "call_orphan", "content": null},
+            {"role": "assistant", "content": null, "tool_calls": []}
+        ]);
+
+        let msgs: Vec<Message> = serde_json::from_value(payload)
+            .expect("multi-turn Qwen4/Zen7 tool replay payload must deserialize cleanly");
+        assert_eq!(msgs.len(), 5);
+        assert_eq!(
+            msgs[1].reasoning_content.as_deref(),
+            Some("Calling both tools now.")
+        );
+        let calls = msgs[1].tool_calls.as_ref().unwrap();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[0].function.arguments, r#"{"city":"Tokyo"}"#);
+        assert_eq!(calls[1].function.arguments, r#"{"path":"/tmp"}"#);
+        assert_eq!(calls[2].function.arguments, "{}");
+        assert_eq!(msgs[3].tool_call_id.as_deref(), Some("call_orphan"));
+        assert!(msgs[3].content.is_none());
+        assert!(msgs[4].tool_calls.as_ref().unwrap().is_empty());
     }
 }

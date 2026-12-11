@@ -52,7 +52,12 @@ pub enum GGUFArchitecture {
     /// zen6 (Qwen3.8-Flash-Next): Qwen3.5 blocks behind hyper-connections, plus a hashed n-gram
     /// memory. Upstream's converter writes `general.architecture = qwen4exp`; that spelling reads
     /// as this variant, `Content` moves the file's keys under `zen6`, and nothing writes it back.
-    #[strum(to_string = "zen6", serialize = "qwen4exp")]
+    #[strum(
+        to_string = "zen6",
+        serialize = "qwen4exp",
+        serialize = "qwen4moe",
+        serialize = "zen7"
+    )]
     Zen6,
     Mistral3,
     #[strum(serialize = "gpt-oss")]
