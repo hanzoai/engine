@@ -565,6 +565,10 @@ pub struct Sequence {
     prefix_cache_len: usize,
     /// Prefix-cache partition of the request; `None` shares with every other unsalted request.
     cache_salt: Option<String>,
+    /// Optional block-aligned prefix length where a hybrid model's paged prefill should
+    /// split and capture a recurrent prefix snapshot (set when a KV prefix cache hit
+    /// misses or partially hits the recurrent snapshot cache so subsequent requests reuse it).
+    recurrent_snapshot_target: Option<usize>,
 
     // Cache
     normal_cache: Vec<Option<KvCache>>,
@@ -694,6 +698,7 @@ impl Sequence {
             prefill_prompt_toks: None,
             prefix_cache_len: 0,
             cache_salt: None,
+            recurrent_snapshot_target: None,
             suffix,
             prefix,
             cumulative_logprob: 0.,
@@ -886,6 +891,16 @@ impl Sequence {
     /// Set the number of prefix tokens that are cached.
     pub fn set_prefix_cache_len(&mut self, len: usize) {
         self.prefix_cache_len = len;
+    }
+
+    /// Block-aligned prefix length requested for hybrid recurrent snapshot capture during prefill.
+    pub fn recurrent_snapshot_target(&self) -> Option<usize> {
+        self.recurrent_snapshot_target
+    }
+
+    /// Record a block-aligned prefix length where hybrid prefill should capture a recurrent snapshot.
+    pub fn set_recurrent_snapshot_target(&mut self, len: Option<usize>) {
+        self.recurrent_snapshot_target = len;
     }
 
     pub fn set_cache_salt(&mut self, salt: Option<String>) {

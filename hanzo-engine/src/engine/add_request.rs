@@ -68,8 +68,16 @@ impl Engine {
                 }
             }
             Request::ReIsq(level) => {
-                if let Err(e) = get_mut_arcmutex!(self.pipeline).re_isq_model(level) {
-                    warn!("ISQ requantization failed: {e:?}");
+                match get_mut_arcmutex!(self.pipeline).re_isq_model(level) {
+                    Ok(()) => {
+                        // In-situ requantization invalidates cached KV and recurrent prefix snapshots.
+                        if let Err(e) = get_mut_arcmutex!(self.prefix_cacher).evict_all_caches() {
+                            warn!("Failed to evict prefix caches after ISQ requantization: {e:?}");
+                        }
+                    }
+                    Err(e) => {
+                        warn!("ISQ requantization failed: {e:?}");
+                    }
                 }
             }
             Request::Tokenize(req) => self.tokenize_text(req).await,
