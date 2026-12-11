@@ -101,10 +101,30 @@ pub struct Content<'a, R: std::io::Seek + std::io::Read> {
 impl<'a, R: std::io::Seek + std::io::Read> Content<'a, R> {
     /// Create a `Content` from a set of file readers.
     pub fn from_readers(readers: &'a mut [&'a mut R]) -> Result<Self> {
+        Self::from_readers_with_mmaps(readers, Vec::new())
+    }
+
+    /// Create a `Content` from file readers paired with optional shard `mmaps`.
+    ///
+    /// When `mmaps` are supplied, header metadata and tensor tables (including 250K+ tokenizer
+    /// strings) are parsed directly from the mapped bytes via `std::io::Cursor` with zero
+    /// `read`/`lseek` syscalls. Otherwise each reader is wrapped in a 256 KiB `BufReader` so
+    /// unbuffered `File` handles do not issue hundreds of thousands of tiny 8-byte `read()` calls.
+    pub fn from_readers_with_mmaps(
+        readers: &'a mut [&'a mut R],
+        mmaps: Vec<std::sync::Arc<memmap2::Mmap>>,
+    ) -> Result<Self> {
         let mut contents = Vec::new();
         let n_readers = readers.len();
         for (i, reader) in readers.iter_mut().enumerate() {
-            match gguf_file::Content::read(reader) {
+            let parsed = if let Some(mm) = mmaps.get(i) {
+                let mut cursor = std::io::Cursor::new(&mm[..]);
+                gguf_file::Content::read(&mut cursor)
+            } else {
+                let mut buffered = std::io::BufReader::with_capacity(256 * 1024, &mut **reader);
+                gguf_file::Content::read(&mut buffered)
+            };
+            match parsed {
                 Ok(c) => {
                     contents.push(c);
                 }
@@ -211,7 +231,7 @@ impl<'a, R: std::io::Seek + std::io::Read> Content<'a, R> {
         Ok(Self {
             contents,
             readers,
-            mmaps: Vec::new(),
+            mmaps,
             stream_paths: Vec::new(),
             arch,
             all_metadata,
