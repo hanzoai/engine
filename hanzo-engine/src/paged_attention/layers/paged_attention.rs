@@ -206,8 +206,21 @@ fn new_token_lens_from_slot_mapping(
     } else {
         slot_mapping_cpu.reshape((batch_size, seq_len))?
     };
-    Ok(slot_mapping_cpu
-        .to_vec2::<i64>()?
+    let rows: Vec<Vec<i64>> = match slot_mapping_cpu.dtype() {
+        DType::I64 => slot_mapping_cpu.to_vec2::<i64>()?,
+        DType::I32 => slot_mapping_cpu
+            .to_vec2::<i32>()?
+            .into_iter()
+            .map(|row| row.into_iter().map(i64::from).collect())
+            .collect(),
+        DType::U32 => slot_mapping_cpu
+            .to_vec2::<u32>()?
+            .into_iter()
+            .map(|row| row.into_iter().map(|v| i64::from(v as i32)).collect())
+            .collect(),
+        other => hanzo_ml::bail!("unexpected slot_mapping dtype {other:?}"),
+    };
+    Ok(rows
         .into_iter()
         .map(|row| row.into_iter().filter(|&slot| slot != _PAD_SLOT_ID).count())
         .collect())
