@@ -850,11 +850,24 @@ impl Batch {
         let (lens, tables) = match paged {
             None => (vec![seq; b_sz], None),
             Some(meta) => {
-                let slots = pick(&meta.slot_mappings)
+                let slots_t = pick(&meta.slot_mappings)
                     .ok_or_else(|| hanzo_ml::Error::msg("QSA: no slot mapping"))?
                     .to_device(&Device::Cpu)?
-                    .flatten_all()?
-                    .to_vec1::<i64>()?;
+                    .flatten_all()?;
+                let slots: Vec<i64> = match slots_t.dtype() {
+                    DType::I64 => slots_t.to_vec1::<i64>()?,
+                    DType::I32 => slots_t
+                        .to_vec1::<i32>()?
+                        .into_iter()
+                        .map(i64::from)
+                        .collect(),
+                    DType::U32 => slots_t
+                        .to_vec1::<u32>()?
+                        .into_iter()
+                        .map(|v| i64::from(v as i32))
+                        .collect(),
+                    other => hanzo_ml::bail!("QSA: unexpected slot_mapping dtype {other:?}"),
+                };
                 if slots.len() != b_sz * seq {
                     hanzo_ml::bail!("QSA: {} slots for {b_sz} rows of {seq}", slots.len());
                 }
@@ -896,8 +909,26 @@ impl Batch {
                         ) {
                             // FlashInfer CUDA decode omits dense `block_tables` (`use_standard_metadata=false`)
                             // and supplies CSR `paged_kv_indptr` + `paged_kv_indices` instead.
-                            let indptr = indptr.to_device(&Device::Cpu)?.to_vec1::<i32>()?;
-                            let indices = indices.to_device(&Device::Cpu)?.to_vec1::<i32>()?;
+                            let indptr_t = indptr.to_device(&Device::Cpu)?;
+                            let indptr: Vec<i32> = match indptr_t.dtype() {
+                                DType::I32 => indptr_t.to_vec1::<i32>()?,
+                                DType::U32 => indptr_t
+                                    .to_vec1::<u32>()?
+                                    .into_iter()
+                                    .map(|v| v as i32)
+                                    .collect(),
+                                other => hanzo_ml::bail!("QSA: unexpected indptr dtype {other:?}"),
+                            };
+                            let indices_t = indices.to_device(&Device::Cpu)?;
+                            let indices: Vec<i32> = match indices_t.dtype() {
+                                DType::I32 => indices_t.to_vec1::<i32>()?,
+                                DType::U32 => indices_t
+                                    .to_vec1::<u32>()?
+                                    .into_iter()
+                                    .map(|v| v as i32)
+                                    .collect(),
+                                other => hanzo_ml::bail!("QSA: unexpected indices dtype {other:?}"),
+                            };
                             let rows = indptr.len().saturating_sub(1);
                             if rows < b_sz {
                                 hanzo_ml::bail!(
@@ -2042,6 +2073,30 @@ mod tests {
             let got = run(&layer, &u, &chunks, true)?;
             within(&got, &want, 1e-5, &format!("chunks {chunks:?}"))?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn vulkan_u32_slot_mapping_with_pad_sentinel_decodes_lengths() -> Result<()> {
+        let dev = Device::Cpu;
+        let loc = dev.location();
+        let mut meta = PagedAttentionInputMetadata::dummy(&dev)?;
+        meta.block_size = Some(32);
+        // Vulkan coerces I64 slot_mappings to U32 where _PAD_SLOT_ID (-1) is u32::MAX.
+        meta.slot_mappings = std::collections::HashMap::from([(
+            loc,
+            Tensor::from_vec(
+                vec![0u32, 1u32, u32::MAX, 4u32, u32::MAX, u32::MAX],
+                (2, 3),
+                &dev,
+            )?,
+        )]);
+        meta.block_tables = Some(std::collections::HashMap::from([(
+            loc,
+            Tensor::from_vec(vec![0u32, 1u32], (2, 1), &dev)?,
+        )]));
+        let batch = Batch::new(LAYER_QSA, &[0, 0], 3, Some(&meta), &dev)?;
+        assert_eq!(batch.lens, vec![2, 1]);
         Ok(())
     }
 
