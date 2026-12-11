@@ -93,6 +93,7 @@ pub(crate) struct CudaDecodeGraphKey {
     max_context_len: Option<usize>,
     full_max_context_len: Option<usize>,
     recurrent_slot: Option<usize>,
+    overlay_rev: u32,
     tensors: Vec<CudaGraphTensorKey>,
 }
 
@@ -249,12 +250,18 @@ impl CudaDecodeGraphKey {
                 block_size,
             ),
             recurrent_slot: None,
+            overlay_rev: 0,
             tensors,
         })
     }
 
     pub(crate) fn with_recurrent_slot(mut self, recurrent_slot: Option<usize>) -> Self {
         self.recurrent_slot = recurrent_slot;
+        self
+    }
+
+    pub(crate) fn with_overlay_rev(mut self, overlay_rev: u32) -> Self {
+        self.overlay_rev = overlay_rev;
         self
     }
 }

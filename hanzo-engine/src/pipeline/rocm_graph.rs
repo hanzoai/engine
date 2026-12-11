@@ -154,6 +154,7 @@ pub(crate) struct RocmDecodeGraphKey {
     input_dtype: DType,
     max_context_len: Option<usize>,
     recurrent_slot: Option<usize>,
+    overlay_rev: u32,
     tensors: Vec<RocmGraphTensorKey>,
 }
 
@@ -227,12 +228,18 @@ impl RocmDecodeGraphKey {
             input_dtype: input_ids.dtype(),
             max_context_len: bucket_context_len(metadata.block_tables.as_ref(), block_size),
             recurrent_slot: None,
+            overlay_rev: 0,
             tensors,
         })
     }
 
     pub(crate) fn with_recurrent_slot(mut self, recurrent_slot: Option<usize>) -> Self {
         self.recurrent_slot = recurrent_slot;
+        self
+    }
+
+    pub(crate) fn with_overlay_rev(mut self, overlay_rev: u32) -> Self {
+        self.overlay_rev = overlay_rev;
         self
     }
 }

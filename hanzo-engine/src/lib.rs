@@ -99,6 +99,7 @@ pub mod layers;
 mod layers_masker;
 mod layers_utils;
 pub mod matformer;
+pub mod memory;
 mod mla;
 mod models;
 pub mod zen;

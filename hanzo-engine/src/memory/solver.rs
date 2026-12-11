@@ -1,0 +1,1229 @@
+#![allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+
+//! Mathematical weight-space editing and quantization residual solvers for Zen7.
+//!
+//! Implements preservation-constrained, closed-form and incremental linear-algebra solvers:
+//! - Ridge / MEMIT closed-form solver via stable Cholesky solve (never explicit inversion)
+//! - EMMET equality-constrained batch editor
+//! - AlphaEdit null-space constrained projector (`P_perp = I - U_C U_C^T`)
+//! - Incremental Woodbury / Recursive Least Squares (RLS) updater
+//! - Gate-aware local Jacobian + bounded trust-region solver for Qwen4/Zen7's nonlinear PLE gate
+//! - Low-bit + low-rank SVD + sparse sensitive residual decomposition (`W ≈ Q_b(W) + U V^T + S`)
+//!   with optional QuaRot Walsh-Hadamard orthogonal rotation.
+
+use hanzo_ml::{bail, Result};
+
+/// Row-major `f64` dense matrix (`rows × cols`) for numerically stable offline/online solves.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Mat {
+    pub rows: usize,
+    pub cols: usize,
+    pub data: Vec<f64>,
+}
+
+impl Mat {
+    pub fn zeros(rows: usize, cols: usize) -> Self {
+        Self {
+            rows,
+            cols,
+            data: vec![0.0; rows * cols],
+        }
+    }
+
+    pub fn identity(n: usize) -> Self {
+        let mut m = Self::zeros(n, n);
+        for i in 0..n {
+            m[(i, i)] = 1.0;
+        }
+        m
+    }
+
+    pub fn from_vec(rows: usize, cols: usize, data: Vec<f64>) -> Result<Self> {
+        if data.len() != rows * cols {
+            bail!("Mat::from_vec length {} != {rows}x{cols}", data.len());
+        }
+        Ok(Self { rows, cols, data })
+    }
+
+    pub fn from_f32_slice(rows: usize, cols: usize, data: &[f32]) -> Result<Self> {
+        if data.len() != rows * cols {
+            bail!("Mat::from_f32_slice length {} != {rows}x{cols}", data.len());
+        }
+        Ok(Self {
+            rows,
+            cols,
+            data: data.iter().map(|&v| f64::from(v)).collect(),
+        })
+    }
+
+    pub fn to_f32_vec(&self) -> Vec<f32> {
+        self.data.iter().map(|&v| v as f32).collect()
+    }
+
+    pub fn transpose(&self) -> Self {
+        let mut out = Self::zeros(self.cols, self.rows);
+        for r in 0..self.rows {
+            for c in 0..self.cols {
+                out[(c, r)] = self[(r, c)];
+            }
+        }
+        out
+    }
+
+    pub fn matmul(&self, rhs: &Self) -> Result<Self> {
+        if self.cols != rhs.rows {
+            bail!(
+                "Mat::matmul shape mismatch: ({}x{}) * ({}x{})",
+                self.rows,
+                self.cols,
+                rhs.rows,
+                rhs.cols
+            );
+        }
+        let mut out = Self::zeros(self.rows, rhs.cols);
+        for i in 0..self.rows {
+            let a_row = &self.data[i * self.cols..(i + 1) * self.cols];
+            let o_row = &mut out.data[i * rhs.cols..(i + 1) * rhs.cols];
+            for k in 0..self.cols {
+                let aik = a_row[k];
+                if aik == 0.0 {
+                    continue;
+                }
+                let b_row = &rhs.data[k * rhs.cols..(k + 1) * rhs.cols];
+                for j in 0..rhs.cols {
+                    o_row[j] += aik * b_row[j];
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn add(&self, rhs: &Self) -> Result<Self> {
+        if self.rows != rhs.rows || self.cols != rhs.cols {
+            bail!("Mat::add shape mismatch");
+        }
+        Ok(Self {
+            rows: self.rows,
+            cols: self.cols,
+            data: self
+                .data
+                .iter()
+                .zip(&rhs.data)
+                .map(|(a, b)| a + b)
+                .collect(),
+        })
+    }
+
+    pub fn sub(&self, rhs: &Self) -> Result<Self> {
+        if self.rows != rhs.rows || self.cols != rhs.cols {
+            bail!("Mat::sub shape mismatch");
+        }
+        Ok(Self {
+            rows: self.rows,
+            cols: self.cols,
+            data: self
+                .data
+                .iter()
+                .zip(&rhs.data)
+                .map(|(a, b)| a - b)
+                .collect(),
+        })
+    }
+
+    pub fn scale(&self, s: f64) -> Self {
+        Self {
+            rows: self.rows,
+            cols: self.cols,
+            data: self.data.iter().map(|v| v * s).collect(),
+        }
+    }
+
+    pub fn frobenius_norm(&self) -> f64 {
+        self.data.iter().map(|v| v * v).sum::<f64>().sqrt()
+    }
+
+    pub fn max_abs(&self) -> f64 {
+        self.data
+            .iter()
+            .copied()
+            .map(f64::abs)
+            .fold(0.0f64, f64::max)
+    }
+}
+
+impl std::ops::Index<(usize, usize)> for Mat {
+    type Output = f64;
+    fn index(&self, (r, c): (usize, usize)) -> &f64 {
+        &self.data[r * self.cols + c]
+    }
+}
+
+impl std::ops::IndexMut<(usize, usize)> for Mat {
+    fn index_mut(&mut self, (r, c): (usize, usize)) -> &mut f64 {
+        &mut self.data[r * self.cols + c]
+    }
+}
+
+/// Lower-triangular Cholesky factorization `A = L L^T` for symmetric positive-definite `A`.
+/// Adds tiny progressive diagonal jitter only if needed to guard against near-singular inputs.
+pub fn cholesky_spd(a: &Mat) -> Result<Mat> {
+    if a.rows != a.cols {
+        bail!(
+            "cholesky_spd requires a square matrix, got {}x{}",
+            a.rows,
+            a.cols
+        );
+    }
+    let n = a.rows;
+    let mut jitter = 0.0f64;
+    for attempt in 0..8 {
+        let mut l = Mat::zeros(n, n);
+        let mut ok = true;
+        for i in 0..n {
+            for j in 0..=i {
+                let mut sum = 0.5 * (a[(i, j)] + a[(j, i)]);
+                if i == j {
+                    sum += jitter;
+                }
+                for k in 0..j {
+                    sum -= l[(i, k)] * l[(j, k)];
+                }
+                if i == j {
+                    if sum <= 1e-18 || !sum.is_finite() {
+                        ok = false;
+                        break;
+                    }
+                    l[(i, j)] = sum.sqrt();
+                } else {
+                    l[(i, j)] = sum / l[(j, j)];
+                }
+            }
+            if !ok {
+                break;
+            }
+        }
+        if ok {
+            return Ok(l);
+        }
+        jitter = if attempt == 0 { 1e-12 } else { jitter * 10.0 };
+    }
+    bail!("cholesky_spd failed: matrix is not positive definite even after diagonal jitter")
+}
+
+/// Solves `A X = B` for SPD `A` (`n × n`) and `B` (`n × m`) using Cholesky factorization.
+pub fn cholesky_solve(a: &Mat, b: &Mat) -> Result<Mat> {
+    if a.rows != a.cols || a.rows != b.rows {
+        bail!(
+            "cholesky_solve shape mismatch: A={}x{}, B={}x{}",
+            a.rows,
+            a.cols,
+            b.rows,
+            b.cols
+        );
+    }
+    let n = a.rows;
+    let m = b.cols;
+    let l = cholesky_spd(a)?;
+    // Forward substitution: L Y = B
+    let mut y = Mat::zeros(n, m);
+    for col in 0..m {
+        for i in 0..n {
+            let mut sum = b[(i, col)];
+            for k in 0..i {
+                sum -= l[(i, k)] * y[(k, col)];
+            }
+            y[(i, col)] = sum / l[(i, i)];
+        }
+    }
+    // Backward substitution: L^T X = Y
+    let mut x = Mat::zeros(n, m);
+    for col in 0..m {
+        for i in (0..n).rev() {
+            let mut sum = y[(i, col)];
+            for k in (i + 1)..n {
+                sum -= l[(k, i)] * x[(k, col)];
+            }
+            x[(i, col)] = sum / l[(i, i)];
+        }
+    }
+    Ok(x)
+}
+
+/// Symmetric Jacobi eigendecomposition: returns `(eigenvalues_desc, eigenvectors_cols)`.
+pub fn symmetric_eigen(a: &Mat, max_sweeps: usize) -> Result<(Vec<f64>, Mat)> {
+    if a.rows != a.cols {
+        bail!("symmetric_eigen requires square matrix");
+    }
+    let n = a.rows;
+    let mut d = Mat::zeros(n, n);
+    for i in 0..n {
+        for j in 0..n {
+            d[(i, j)] = 0.5 * (a[(i, j)] + a[(j, i)]);
+        }
+    }
+    let mut v = Mat::identity(n);
+    for _ in 0..max_sweeps {
+        let mut max_off = 0.0f64;
+        for p in 0..n {
+            for q in (p + 1)..n {
+                let apq = d[(p, q)];
+                let abs_apq = apq.abs();
+                if abs_apq > max_off {
+                    max_off = abs_apq;
+                }
+                if abs_apq <= 1e-15 {
+                    continue;
+                }
+                let app = d[(p, p)];
+                let aqq = d[(q, q)];
+                let tau = (aqq - app) / (2.0 * apq);
+                let t = if tau >= 0.0 {
+                    1.0 / (tau + (1.0 + tau * tau).sqrt())
+                } else {
+                    -1.0 / (-tau + (1.0 + tau * tau).sqrt())
+                };
+                let c = 1.0 / (1.0 + t * t).sqrt();
+                let s = t * c;
+
+                d[(p, p)] = app - t * apq;
+                d[(q, q)] = aqq + t * apq;
+                d[(p, q)] = 0.0;
+                d[(q, p)] = 0.0;
+
+                for r in 0..n {
+                    if r != p && r != q {
+                        let arp = d[(r, p)];
+                        let arq = d[(r, q)];
+                        d[(r, p)] = c * arp - s * arq;
+                        d[(p, r)] = d[(r, p)];
+                        d[(r, q)] = s * arp + c * arq;
+                        d[(q, r)] = d[(r, q)];
+                    }
+                    let vrp = v[(r, p)];
+                    let vrq = v[(r, q)];
+                    v[(r, p)] = c * vrp - s * vrq;
+                    v[(r, q)] = s * vrp + c * vrq;
+                }
+            }
+        }
+        if max_off <= 1e-13 {
+            break;
+        }
+    }
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&i, &j| d[(j, j)].total_cmp(&d[(i, i)]));
+    let evals: Vec<f64> = order.iter().map(|&i| d[(i, i)]).collect();
+    let mut evecs = Mat::zeros(n, n);
+    for (new_c, &old_c) in order.iter().enumerate() {
+        for r in 0..n {
+            evecs[(r, new_c)] = v[(r, old_c)];
+        }
+    }
+    Ok((evals, evecs))
+}
+
+/// Truncated SVD `A ≈ U * diag(S) * V^T` via symmetric eigen-decomposition of the smaller Gram
+/// matrix (`A^T A` or `A A^T`). Returns `(U [m × r], S [r], V [n × r])`.
+pub fn truncated_svd(a: &Mat, rank: usize) -> Result<(Mat, Vec<f64>, Mat)> {
+    let m = a.rows;
+    let n = a.cols;
+    let r = rank.min(m).min(n);
+    if r == 0 {
+        return Ok((Mat::zeros(m, 0), Vec::new(), Mat::zeros(n, 0)));
+    }
+    if n <= m {
+        let ata = a.transpose().matmul(a)?;
+        let (evals, evecs) = symmetric_eigen(&ata, 64)?;
+        let mut s = Vec::with_capacity(r);
+        let mut u = Mat::zeros(m, r);
+        let mut v = Mat::zeros(n, r);
+        for k in 0..r {
+            let sigma = evals[k].max(0.0).sqrt();
+            s.push(sigma);
+            for j in 0..n {
+                v[(j, k)] = evecs[(j, k)];
+            }
+            if sigma > 1e-15 {
+                for i in 0..m {
+                    let mut acc = 0.0;
+                    for j in 0..n {
+                        acc += a[(i, j)] * v[(j, k)];
+                    }
+                    u[(i, k)] = acc / sigma;
+                }
+            }
+        }
+        Ok((u, s, v))
+    } else {
+        let aat = a.matmul(&a.transpose())?;
+        let (evals, evecs) = symmetric_eigen(&aat, 64)?;
+        let mut s = Vec::with_capacity(r);
+        let mut u = Mat::zeros(m, r);
+        let mut v = Mat::zeros(n, r);
+        for k in 0..r {
+            let sigma = evals[k].max(0.0).sqrt();
+            s.push(sigma);
+            for i in 0..m {
+                u[(i, k)] = evecs[(i, k)];
+            }
+            if sigma > 1e-15 {
+                for j in 0..n {
+                    let mut acc = 0.0;
+                    for i in 0..m {
+                        acc += a[(i, j)] * u[(i, k)];
+                    }
+                    v[(j, k)] = acc / sigma;
+                }
+            }
+        }
+        Ok((u, s, v))
+    }
+}
+
+/// Diagnostics returned by preservation-constrained weight-space editors.
+#[derive(Clone, Debug)]
+pub struct EditDiagnostics {
+    pub residual_before: f64,
+    pub residual_after: f64,
+    pub preservation_drift: f64,
+    pub delta_frobenius: f64,
+}
+
+fn evaluate_edit(
+    w: &Mat,
+    dw: &Mat,
+    k: &Mat,
+    v: &Mat,
+    cov: Option<&Mat>,
+) -> Result<EditDiagnostics> {
+    let r_before = v.sub(&w.matmul(k)?)?.frobenius_norm();
+    let w_new = w.add(dw)?;
+    let r_after = v.sub(&w_new.matmul(k)?)?.frobenius_norm();
+    let preservation_drift = if let Some(c) = cov {
+        // sqrt(tr(dW C dW^T))
+        let dw_c = dw.matmul(c)?;
+        let mut tr = 0.0;
+        for i in 0..dw.rows {
+            for j in 0..dw.cols {
+                tr += dw_c[(i, j)] * dw[(i, j)];
+            }
+        }
+        tr.max(0.0).sqrt()
+    } else {
+        0.0
+    };
+    Ok(EditDiagnostics {
+        residual_before: r_before,
+        residual_after: r_after,
+        preservation_drift,
+        delta_frobenius: dw.frobenius_norm(),
+    })
+}
+
+/// Closed-form Ridge / MEMIT preservation-constrained solver:
+///
+/// ```text
+/// min_{ΔW} ||(W + ΔW) K - V||_F^2 + λ tr(ΔW C ΔW^T) + μ ||ΔW||_F^2
+/// ```
+///
+/// Solved via stable Cholesky solve: `(K K^T + λ C + μ I) (ΔW)^T = K (V - W K)^T`.
+/// Shapes: `W [d_out × d_in]`, `K [d_in × n_edits]`, `V [d_out × n_edits]`, `C [d_in × d_in]`.
+pub fn solve_ridge_memit(
+    w: &Mat,
+    k: &Mat,
+    v: &Mat,
+    cov: Option<&Mat>,
+    lambda: f64,
+    mu: f64,
+) -> Result<(Mat, EditDiagnostics)> {
+    let d_in = w.cols;
+    if k.rows != d_in || v.rows != w.rows || k.cols != v.cols {
+        bail!("solve_ridge_memit shape mismatch");
+    }
+    let residual = v.sub(&w.matmul(k)?)?; // [d_out × n_edits]
+    let kt = k.transpose();
+    let mut a = k.matmul(&kt)?; // [d_in × d_in]
+    if let Some(c) = cov {
+        if c.rows != d_in || c.cols != d_in {
+            bail!("solve_ridge_memit covariance shape mismatch");
+        }
+        for i in 0..d_in {
+            for j in 0..d_in {
+                a[(i, j)] += lambda * c[(i, j)];
+            }
+        }
+    }
+    for i in 0..d_in {
+        a[(i, i)] += mu.max(1e-12);
+    }
+    let rhs = k.matmul(&residual.transpose())?; // [d_in × d_out]
+    let dw_t = cholesky_solve(&a, &rhs)?; // [d_in × d_out]
+    let dw = dw_t.transpose();
+    let diag = evaluate_edit(w, &dw, k, v, cov)?;
+    Ok((dw, diag))
+}
+
+/// EMMET equality-constrained batch editor:
+///
+/// ```text
+/// min_{ΔW} tr(ΔW (λ C + μ I) ΔW^T)   subject to   (W + ΔW) K = V
+/// ```
+///
+/// Closed-form KKT solution via two stable Cholesky solves (no explicit inverse):
+/// 1. `M = λ C + μ I`, solve `M U = K` (`U = M^{-1} K`).
+/// 2. `G = K^T U + ε I`, solve `G Y^T = (V - W K)^T`.
+/// 3. `ΔW = Y U^T`.
+pub fn solve_emmet(
+    w: &Mat,
+    k: &Mat,
+    v: &Mat,
+    cov: Option<&Mat>,
+    lambda: f64,
+    mu: f64,
+    gram_eps: f64,
+) -> Result<(Mat, EditDiagnostics)> {
+    let d_in = w.cols;
+    let n_edits = k.cols;
+    if k.rows != d_in || v.rows != w.rows || v.cols != n_edits {
+        bail!("solve_emmet shape mismatch");
+    }
+    let mut m = Mat::zeros(d_in, d_in);
+    if let Some(c) = cov {
+        if c.rows != d_in || c.cols != d_in {
+            bail!("solve_emmet covariance shape mismatch");
+        }
+        for i in 0..d_in {
+            for j in 0..d_in {
+                m[(i, j)] = lambda * c[(i, j)];
+            }
+        }
+    }
+    for i in 0..d_in {
+        m[(i, i)] += mu.max(1e-8);
+    }
+    let u = cholesky_solve(&m, k)?; // [d_in × n_edits]
+    let mut gram = k.transpose().matmul(&u)?; // [n_edits × n_edits]
+    for i in 0..n_edits {
+        gram[(i, i)] += gram_eps.max(1e-10);
+    }
+    let residual = v.sub(&w.matmul(k)?)?; // [d_out × n_edits]
+    let y_t = cholesky_solve(&gram, &residual.transpose())?; // [n_edits × d_out]
+    let dw = y_t.transpose().matmul(&u.transpose())?; // [d_out × d_in]
+    let diag = evaluate_edit(w, &dw, k, v, cov)?;
+    Ok((dw, diag))
+}
+
+/// AlphaEdit null-space constrained solver:
+///
+/// Computes the orthonormal basis `U_C` of significant preservation directions in `C`
+/// (`eigenvalue > null_threshold * max_eigenvalue`), constructs the null-space projector
+/// `P_perp = I - U_C U_C^T`, and solves inside the null space:
+///
+/// ```text
+/// K_p = P_perp K
+/// (K_p K_p^T + μ I) Z^T = K_p (V - W K)^T
+/// ΔW = Z P_perp
+/// ```
+///
+/// Guarantees `ΔW U_C = 0` (exact preservation along protected activation subspace).
+pub fn solve_alpha_edit(
+    w: &Mat,
+    k: &Mat,
+    v: &Mat,
+    cov: &Mat,
+    mu: f64,
+    null_threshold: f64,
+) -> Result<(Mat, usize, EditDiagnostics)> {
+    let d_in = w.cols;
+    if cov.rows != d_in
+        || cov.cols != d_in
+        || k.rows != d_in
+        || v.rows != w.rows
+        || k.cols != v.cols
+    {
+        bail!("solve_alpha_edit shape mismatch");
+    }
+    let (evals, evecs) = symmetric_eigen(cov, 64)?;
+    let max_ev = evals.first().copied().unwrap_or(0.0).max(0.0);
+    let cut = max_ev * null_threshold.clamp(0.0, 1.0);
+    let kept_protected = evals.iter().take_while(|&&ev| ev > cut).count();
+
+    // P_perp = I - U_prot U_prot^T
+    let mut p_perp = Mat::identity(d_in);
+    for col in 0..kept_protected {
+        for i in 0..d_in {
+            let ui = evecs[(i, col)];
+            for j in 0..d_in {
+                p_perp[(i, j)] -= ui * evecs[(j, col)];
+            }
+        }
+    }
+
+    let k_proj = p_perp.matmul(k)?; // [d_in × n_edits]
+    let residual = v.sub(&w.matmul(k)?)?;
+    let mut a = k_proj.matmul(&k_proj.transpose())?;
+    for i in 0..d_in {
+        a[(i, i)] += mu.max(1e-10);
+    }
+    let rhs = k_proj.matmul(&residual.transpose())?;
+    let z_t = cholesky_solve(&a, &rhs)?;
+    let dw = z_t.transpose().matmul(&p_perp)?;
+    let diag = evaluate_edit(w, &dw, k, v, Some(cov))?;
+    Ok((dw, kept_protected, diag))
+}
+
+/// Incremental Woodbury / Recursive Least Squares (RLS) state for `O(d^2 b)` online memory updates.
+///
+/// Maintains `P = (K K^T + λ C + μ I)^{-1}` and `ΔW = R P` where `R = Σ_t (v_t - W k_t) k_t^T`,
+/// so inserting new knowledge `(K_new, V_new)` matches full-batch `solve_ridge_memit` without
+/// refactoring the full normal equations from scratch.
+#[derive(Clone, Debug)]
+pub struct WoodburyRlsState {
+    pub p_inv: Mat, // [d_in × d_in]
+    pub dw: Mat,    // [d_out × d_in]
+    pub n_updates: usize,
+}
+
+impl WoodburyRlsState {
+    /// Initialize from preservation covariance `C`, regularization `lambda`, `mu`, and output width.
+    pub fn new(d_out: usize, d_in: usize, cov: Option<&Mat>, lambda: f64, mu: f64) -> Result<Self> {
+        let mut base = Mat::zeros(d_in, d_in);
+        if let Some(c) = cov {
+            if c.rows != d_in || c.cols != d_in {
+                bail!("WoodburyRlsState covariance shape mismatch");
+            }
+            for i in 0..d_in {
+                for j in 0..d_in {
+                    base[(i, j)] = lambda * c[(i, j)];
+                }
+            }
+        }
+        for i in 0..d_in {
+            base[(i, i)] += mu.max(1e-12);
+        }
+        let p_inv = cholesky_solve(&base, &Mat::identity(d_in))?;
+        Ok(Self {
+            p_inv,
+            dw: Mat::zeros(d_out, d_in),
+            n_updates: 0,
+        })
+    }
+
+    /// Apply a rank-`b` Woodbury update for new keys `K_new [d_in × b]` and targets `V_new [d_out × b]`:
+    ///
+    /// ```text
+    /// G = (I_b + K_new^T P K_new)^{-1}
+    /// K_gain = P K_new G                          [d_in × b]
+    /// P_next = P - K_gain K_new^T P
+    /// ΔW_next = ΔW + (V_new - (W + ΔW) K_new) K_gain^T
+    /// ```
+    pub fn update_batch(&mut self, w_base: &Mat, k_new: &Mat, v_new: &Mat) -> Result<()> {
+        let b = k_new.cols;
+        if b == 0 {
+            return Ok(());
+        }
+        let pk = self.p_inv.matmul(k_new)?; // [d_in × b]
+        let mut s_mat = k_new.transpose().matmul(&pk)?; // [b × b]
+        for i in 0..b {
+            s_mat[(i, i)] += 1.0;
+        }
+        // Solve S * K_gain^T = (P K)^T  => K_gain = (S^{-1} (P K)^T)^T
+        let k_gain_t = cholesky_solve(&s_mat, &pk.transpose())?; // [b × d_in]
+        let k_gain = k_gain_t.transpose(); // [d_in × b]
+
+        // Prediction error using current W + ΔW:
+        let w_cur = w_base.add(&self.dw)?;
+        let err = v_new.sub(&w_cur.matmul(k_new)?)?; // [d_out × b]
+        let delta_inc = err.matmul(&k_gain_t)?; // [d_out × d_in]
+        self.dw = self.dw.add(&delta_inc)?;
+
+        // Update P_next = P - K_gain (P K)^T (symmetrized to prevent floating-point drift)
+        let p_dec = k_gain.matmul(&pk.transpose())?;
+        let mut p_next = self.p_inv.sub(&p_dec)?;
+        for i in 0..p_next.rows {
+            for j in (i + 1)..p_next.cols {
+                let sym = 0.5 * (p_next[(i, j)] + p_next[(j, i)]);
+                p_next[(i, j)] = sym;
+                p_next[(j, i)] = sym;
+            }
+        }
+        self.p_inv = p_next;
+        self.n_updates += b;
+        Ok(())
+    }
+}
+
+/// Qwen4/Zen7 nonlinear PLE gate parameters for gate-aware EngramEdit optimization.
+#[derive(Clone, Debug)]
+pub struct PleGateParams {
+    pub streams: usize,
+    pub hidden: usize,
+    pub w_key: Mat,           // [(streams * hidden) × e_dim]
+    pub w_value: Mat,         // [hidden × e_dim]
+    pub norm_query: Vec<f64>, // [streams * hidden]
+    pub norm_key: Vec<f64>,   // [streams * hidden]
+    pub eps: f64,
+}
+
+/// Evaluates Qwen4/Zen7's exact per-stream PLE gate and gated value `gv_s = g_s * (W_v e)`.
+/// Returns `(gates [streams], value [hidden], gv [streams * hidden])`.
+pub fn eval_ple_gate(
+    params: &PleGateParams,
+    x_streams: &[f64],
+    e: &[f64],
+) -> Result<(Vec<f64>, Vec<f64>, Vec<f64>)> {
+    let n = params.streams;
+    let h = params.hidden;
+    let e_dim = params.w_value.cols;
+    if x_streams.len() != n * h || e.len() != e_dim {
+        bail!("eval_ple_gate dimension mismatch");
+    }
+    // value = W_value @ e
+    let mut value = vec![0.0f64; h];
+    for i in 0..h {
+        let mut s = 0.0;
+        for j in 0..e_dim {
+            s += params.w_value[(i, j)] * e[j];
+        }
+        value[i] = s;
+    }
+    let scale = 1.0 / (h as f64).sqrt();
+    let mut gates = Vec::with_capacity(n);
+    let mut gv = vec![0.0f64; n * h];
+    for s_idx in 0..n {
+        let off = s_idx * h;
+        // key_s = (W_key @ e)[off..off+h]
+        let mut k_s = vec![0.0f64; h];
+        let mut k_sq = 0.0;
+        let mut q_sq = 0.0;
+        for i in 0..h {
+            let mut acc = 0.0;
+            for j in 0..e_dim {
+                acc += params.w_key[(off + i, j)] * e[j];
+            }
+            k_s[i] = acc;
+            k_sq += acc * acc;
+            let xi = x_streams[off + i];
+            q_sq += xi * xi;
+        }
+        let krstd = 1.0 / (k_sq / h as f64 + params.eps).sqrt();
+        let qrstd = 1.0 / (q_sq / h as f64 + params.eps).sqrt();
+        let mut dot = 0.0;
+        for i in 0..h {
+            let kn = k_s[i] * krstd * params.norm_key[off + i];
+            let qn = x_streams[off + i] * qrstd * params.norm_query[off + i];
+            dot += kn * qn;
+        }
+        let score = dot * scale;
+        let signed_sqrt = score.signum() * score.abs().max(1e-6).sqrt();
+        let gate = 1.0 / (1.0 + (-signed_sqrt).exp());
+        gates.push(gate);
+        for i in 0..h {
+            gv[off + i] = gate * value[i];
+        }
+    }
+    Ok((gates, value, gv))
+}
+
+/// Gate-aware local Jacobian + bounded trust-region solver for Qwen4/Zen7's nonlinear PLE block.
+///
+/// Finds a bounded N-gram embedding delta `Δe` (`||Δe||_2 <= max_norm`) such that:
+/// `gv_s(e_0 + Δe) ≈ target_gv_s` across all `streams` (opening the nonlinear PLE gate AND
+/// aligning the projected value simultaneously), using central-difference/exact local Jacobians
+/// with damped Gauss-Newton steps and trust-region projection.
+pub fn solve_ple_gate_aware_delta(
+    params: &PleGateParams,
+    x_streams: &[f64],
+    e_base: &[f64],
+    target_value: &[f64],
+    target_gate: f64,
+    max_norm: f64,
+    iters: usize,
+    damping: f64,
+) -> Result<(Vec<f64>, f64, f64, Vec<f64>)> {
+    let n = params.streams;
+    let h = params.hidden;
+    let e_dim = e_base.len();
+    if target_value.len() != h {
+        bail!("solve_ple_gate_aware_delta target_value len != hidden");
+    }
+    let mut target_gv = vec![0.0f64; n * h];
+    for s in 0..n {
+        for i in 0..h {
+            target_gv[s * h + i] = target_gate * target_value[i];
+        }
+    }
+    let loss_fn = |de: &[f64]| -> Result<(f64, Vec<f64>, Vec<f64>)> {
+        let e_cur: Vec<f64> = e_base.iter().zip(de).map(|(a, b)| a + b).collect();
+        let (gates, _, gv) = eval_ple_gate(params, x_streams, &e_cur)?;
+        let mut r = Vec::with_capacity(n * h);
+        let mut sq = 0.0;
+        for i in 0..(n * h) {
+            let diff = gv[i] - target_gv[i];
+            r.push(diff);
+            sq += diff * diff;
+        }
+        Ok((sq.sqrt(), r, gates))
+    };
+
+    let mut de = vec![0.0f64; e_dim];
+    let (loss_before, _, _) = loss_fn(&de)?;
+
+    // Analytical Jacobian of gv(e) with respect to e via exact chain rule through RMSNorm + sign*sqrt + sigmoid.
+    let mut cur_damp = damping.max(1e-4);
+    for _ in 0..iters {
+        let e_cur: Vec<f64> = e_base.iter().zip(&de).map(|(a, b)| a + b).collect();
+        let (gates, value, gv) = eval_ple_gate(params, x_streams, &e_cur)?;
+        let cur_err_sq: f64 = gv
+            .iter()
+            .zip(&target_gv)
+            .map(|(a, b)| (a - b) * (a - b))
+            .sum();
+
+        // Compute J [n*h × e_dim]
+        let mut j_mat = Mat::zeros(n * h, e_dim);
+        let scale = 1.0 / (h as f64).sqrt();
+        for s_idx in 0..n {
+            let off = s_idx * h;
+            let mut k_s = vec![0.0f64; h];
+            let mut k_sq = 0.0;
+            let mut q_sq = 0.0;
+            for i in 0..h {
+                let mut acc = 0.0;
+                for j in 0..e_dim {
+                    acc += params.w_key[(off + i, j)] * e_cur[j];
+                }
+                k_s[i] = acc;
+                k_sq += acc * acc;
+                let xi = x_streams[off + i];
+                q_sq += xi * xi;
+            }
+            let krstd = 1.0 / (k_sq / h as f64 + params.eps).sqrt();
+            let qrstd = 1.0 / (q_sq / h as f64 + params.eps).sqrt();
+            let mut qn_w = vec![0.0f64; h];
+            let mut dot = 0.0;
+            for i in 0..h {
+                let qn = x_streams[off + i] * qrstd * params.norm_query[off + i];
+                qn_w[i] = qn * params.norm_key[off + i];
+                dot += k_s[i] * krstd * qn_w[i];
+            }
+            let score = dot * scale;
+            let abs_s = score.abs().max(1e-6);
+            let d_signed_d_score = 0.5 / abs_s.sqrt();
+            let g = gates[s_idx];
+            let d_gate_d_score = g * (1.0 - g) * d_signed_d_score;
+
+            // d(dot)/d(k_s[i]) = krstd * qn_w[i] - (dot * krstd^2 / h) * k_s[i]
+            let coeff = (dot * krstd * krstd) / (h as f64);
+            let mut d_gate_de = vec![0.0f64; e_dim];
+            for i in 0..h {
+                let d_score_dk = scale * (krstd * qn_w[i] - coeff * k_s[i]);
+                let w_factor = d_gate_d_score * d_score_dk;
+                for j in 0..e_dim {
+                    d_gate_de[j] += w_factor * params.w_key[(off + i, j)];
+                }
+            }
+            // d(gv[off + i])/d(e[j]) = g * W_v[i, j] + value[i] * d_gate_de[j]
+            for i in 0..h {
+                let row = off + i;
+                let vi = value[i];
+                for j in 0..e_dim {
+                    j_mat[(row, j)] = g * params.w_value[(i, j)] + vi * d_gate_de[j];
+                }
+            }
+        }
+
+        // Gauss-Newton step: (J^T J + damp * I) step = -J^T r
+        let mut r_mat = Mat::zeros(n * h, 1);
+        for i in 0..(n * h) {
+            r_mat[(i, 0)] = gv[i] - target_gv[i];
+        }
+        let jt = j_mat.transpose();
+        let mut h_mat = jt.matmul(&j_mat)?;
+        for j in 0..e_dim {
+            h_mat[(j, j)] += cur_damp;
+        }
+        let neg_grad = jt.matmul(&r_mat)?.scale(-1.0);
+        let step_mat = cholesky_solve(&h_mat, &neg_grad)?;
+
+        // Trust-region ball projection ||de_cand||_2 <= max_norm
+        let mut cand = vec![0.0f64; e_dim];
+        let mut norm_sq = 0.0;
+        for j in 0..e_dim {
+            cand[j] = de[j] + step_mat[(j, 0)];
+            norm_sq += cand[j] * cand[j];
+        }
+        let norm = norm_sq.sqrt();
+        if norm > max_norm && norm > 0.0 {
+            let s = max_norm / norm;
+            for v in &mut cand {
+                *v *= s;
+            }
+        }
+        let (cand_err, _, _) = loss_fn(&cand)?;
+        if cand_err * cand_err < cur_err_sq {
+            de = cand;
+            cur_damp = (cur_damp * 0.5).max(1e-5);
+        } else {
+            cur_damp = (cur_damp * 4.0).min(1e4);
+        }
+    }
+    let (loss_after, _, final_gates) = loss_fn(&de)?;
+    Ok((de, loss_before, loss_after, final_gates))
+}
+
+/// In-place orthonormal Walsh-Hadamard transform (QuaRot rotation) for power-of-two length slices.
+pub fn fwht_inplace(x: &mut [f64]) -> Result<()> {
+    let n = x.len();
+    if n == 0 || !n.is_power_of_two() {
+        bail!("fwht_inplace requires power-of-two length, got {n}");
+    }
+    let mut len = 1usize;
+    while len < n {
+        let step = len * 2;
+        for i in (0..n).step_by(step) {
+            for j in 0..len {
+                let u = x[i + j];
+                let v = x[i + j + len];
+                x[i + j] = u + v;
+                x[i + j + len] = u - v;
+            }
+        }
+        len = step;
+    }
+    let inv_sqrt_n = 1.0 / (n as f64).sqrt();
+    for v in x.iter_mut() {
+        *v *= inv_sqrt_n;
+    }
+    Ok(())
+}
+
+/// Candidate quantization precision for Workstream B decomposition `W ≈ Q_b(W) + U V^T + S`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuantPrecision {
+    /// 1.58-bit ternary `{-1, 0, +1}` with per-group scale (PTQ1_0 / BitNet-style).
+    Ternary1_58,
+    /// 2-bit asymmetric/symmetric per-group quantization (PQ2_0).
+    Int2,
+    /// 3-bit per-group quantization.
+    Int3,
+    /// 4-bit per-group quantization.
+    Int4,
+    /// 8-bit per-group quantization.
+    Int8,
+}
+
+impl QuantPrecision {
+    pub fn bits_per_weight(self) -> f64 {
+        match self {
+            Self::Ternary1_58 => 1.585,
+            Self::Int2 => 2.0,
+            Self::Int3 => 3.0,
+            Self::Int4 => 4.0,
+            Self::Int8 => 8.0,
+        }
+    }
+}
+
+/// Result of decomposing `W ≈ Q_b(W) + U V^T + S` with optional QuaRot Walsh-Hadamard rotation.
+#[derive(Clone, Debug)]
+pub struct QuantDecompositionReport {
+    pub precision: QuantPrecision,
+    pub group_size: usize,
+    pub used_hadamard: bool,
+    pub low_rank: usize,
+    pub sparse_nnz: usize,
+    pub rel_err_quant_only: f64,
+    pub rel_err_quant_plus_lowrank: f64,
+    pub rel_err_full: f64,
+    pub bf16_bytes: usize,
+    pub compressed_bytes: usize,
+    pub compression_ratio: f64,
+}
+
+fn quantize_dequantize_group(vals: &[f64], prec: QuantPrecision) -> Vec<f64> {
+    let mut out = vec![0.0f64; vals.len()];
+    match prec {
+        QuantPrecision::Ternary1_58 => {
+            // Absmean scaling: scale = mean(|w|), q = round(clip(w / scale, -1, 1)).
+            let mean_abs = vals.iter().map(|v| v.abs()).sum::<f64>() / vals.len().max(1) as f64;
+            if mean_abs <= 1e-12 {
+                return out;
+            }
+            for (o, &v) in out.iter_mut().zip(vals) {
+                let q = (v / mean_abs).round().clamp(-1.0, 1.0);
+                *o = q * mean_abs;
+            }
+        }
+        QuantPrecision::Int2
+        | QuantPrecision::Int3
+        | QuantPrecision::Int4
+        | QuantPrecision::Int8 => {
+            let bits = match prec {
+                QuantPrecision::Int2 => 2,
+                QuantPrecision::Int3 => 3,
+                QuantPrecision::Int4 => 4,
+                QuantPrecision::Int8 => 8,
+                _ => unreachable!(),
+            };
+            let qmax = ((1i32 << (bits - 1)) - 1) as f64;
+            let qmin = -(1i32 << (bits - 1)) as f64;
+            let max_abs = vals.iter().map(|v| v.abs()).fold(0.0f64, f64::max);
+            if max_abs <= 1e-12 {
+                return out;
+            }
+            let scale = max_abs / qmax;
+            for (o, &v) in out.iter_mut().zip(vals) {
+                let q = (v / scale).round().clamp(qmin, qmax);
+                *o = q * scale;
+            }
+        }
+    }
+    out
+}
+
+/// Decompose a weight matrix as `W ≈ Q_b(W) + U V^T + S` with optional QuaRot Walsh-Hadamard
+/// rotation on the input dimension (when `cols` is a power of two).
+pub fn decompose_quant_lowrank_sparse(
+    w: &Mat,
+    precision: QuantPrecision,
+    group_size: usize,
+    low_rank: usize,
+    sparse_frac: f64,
+    use_hadamard: bool,
+) -> Result<(Mat, QuantDecompositionReport)> {
+    let w_norm = w.frobenius_norm().max(1e-12);
+    let apply_had = use_hadamard && w.cols.is_power_of_two();
+
+    // Optional QuaRot orthogonal rotation on rows: W_rot = W H
+    let mut w_work = w.clone();
+    if apply_had {
+        for r in 0..w.rows {
+            let row = &mut w_work.data[r * w.cols..(r + 1) * w.cols];
+            fwht_inplace(row)?;
+        }
+    }
+
+    // 1. Base low-bit quantization Q_b(W_work)
+    let gs = group_size.max(1);
+    let mut q_work = Mat::zeros(w.rows, w.cols);
+    for r in 0..w.rows {
+        let src = &w_work.data[r * w.cols..(r + 1) * w.cols];
+        let dst = &mut q_work.data[r * w.cols..(r + 1) * w.cols];
+        for start in (0..w.cols).step_by(gs) {
+            let end = (start + gs).min(w.cols);
+            let dq = quantize_dequantize_group(&src[start..end], precision);
+            dst[start..end].copy_from_slice(&dq);
+        }
+    }
+
+    // Inverse Hadamard to measure error in original weight space (orthogonal -> same norm!)
+    let mut q_base = q_work.clone();
+    if apply_had {
+        for r in 0..w.rows {
+            fwht_inplace(&mut q_base.data[r * w.cols..(r + 1) * w.cols])?;
+        }
+    }
+    let res1 = w.sub(&q_base)?;
+    let rel_err_quant_only = res1.frobenius_norm() / w_norm;
+
+    // 2. Numerical SVD low-rank residual U V^T on R1 = W - Q_b(W)
+    let mut recon = q_base;
+    if low_rank > 0 {
+        let (u, s, v) = truncated_svd(&res1, low_rank)?;
+        let r = s.len();
+        let mut us = u;
+        for i in 0..us.rows {
+            for k in 0..r {
+                us[(i, k)] *= s[k];
+            }
+        }
+        let lr = us.matmul(&v.transpose())?;
+        recon = recon.add(&lr)?;
+    }
+    let res2 = w.sub(&recon)?;
+    let rel_err_quant_plus_lowrank = res2.frobenius_norm() / w_norm;
+
+    // 3. Sparse sensitive exceptions S (top-k largest magnitude residuals of R2)
+    let total = w.rows * w.cols;
+    let sparse_nnz = ((total as f64) * sparse_frac.clamp(0.0, 0.25)).round() as usize;
+    if sparse_nnz > 0 {
+        let mut idxs: Vec<usize> = (0..total).collect();
+        idxs.select_nth_unstable_by(sparse_nnz.min(total - 1), |&a, &b| {
+            res2.data[b].abs().total_cmp(&res2.data[a].abs())
+        });
+        for &idx in &idxs[..sparse_nnz.min(total)] {
+            recon.data[idx] += res2.data[idx];
+        }
+    }
+    let rel_err_full = w.sub(&recon)?.frobenius_norm() / w_norm;
+
+    // Exact compressed storage accounting:
+    // - Base weights: bits_per_weight * total / 8 + 2 bytes per group (FP16 scale)
+    // - Low-rank U (m×r) + V (n×r) in BF16 (2 bytes each)
+    // - Sparse residual S: 2 bytes value (BF16) + 4 bytes index (u32) = 6 bytes/nnz
+    let n_groups = w.rows * w.cols.div_ceil(gs);
+    let base_bytes =
+        ((total as f64) * precision.bits_per_weight() / 8.0).ceil() as usize + n_groups * 2;
+    let lr_bytes = (w.rows + w.cols) * low_rank.min(w.rows.min(w.cols)) * 2;
+    let sparse_bytes = sparse_nnz * 6;
+    let compressed_bytes = base_bytes + lr_bytes + sparse_bytes;
+    let bf16_bytes = total * 2;
+
+    Ok((
+        recon,
+        QuantDecompositionReport {
+            precision,
+            group_size: gs,
+            used_hadamard: apply_had,
+            low_rank: low_rank.min(w.rows.min(w.cols)),
+            sparse_nnz,
+            rel_err_quant_only,
+            rel_err_quant_plus_lowrank,
+            rel_err_full,
+            bf16_bytes,
+            compressed_bytes,
+            compression_ratio: bf16_bytes as f64 / compressed_bytes.max(1) as f64,
+        },
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rand::{rngs::StdRng, Rng, SeedableRng};
+
+    fn rand_mat(rng: &mut StdRng, rows: usize, cols: usize, scale: f64) -> Mat {
+        let data = (0..rows * cols)
+            .map(|_| rng.random_range(-scale..scale))
+            .collect();
+        Mat { rows, cols, data }
+    }
+
+    #[test]
+    fn ridge_emmet_alphaedit_and_woodbury_rls_verify() -> Result<()> {
+        let mut rng = StdRng::seed_from_u64(20261211);
+        let d_in = 16;
+        let d_out = 12;
+        let n_preserve = 6;
+        let n_edits = 4;
+
+        let w = rand_mat(&mut rng, d_out, d_in, 0.5);
+        let k_pres = rand_mat(&mut rng, d_in, n_preserve, 1.0);
+        let cov = k_pres.matmul(&k_pres.transpose())?; // rank-6 preservation subspace in R^16
+        let k_new = rand_mat(&mut rng, d_in, n_edits, 1.0);
+        let v_new = rand_mat(&mut rng, d_out, n_edits, 1.0);
+
+        // 1. Ridge / MEMIT reduces residual cleanly
+        let (dw_ridge, diag_ridge) = solve_ridge_memit(&w, &k_new, &v_new, Some(&cov), 0.5, 1e-4)?;
+        assert!(
+            diag_ridge.residual_after < 0.35 * diag_ridge.residual_before,
+            "ridge residual did not drop: {diag_ridge:?}"
+        );
+
+        // 2. EMMET achieves near-exact equality constraint (W + dW) K = V
+        let (_dw_emmet, diag_emmet) = solve_emmet(&w, &k_new, &v_new, Some(&cov), 1.0, 1e-3, 1e-9)?;
+        assert!(
+            diag_emmet.residual_after < 1e-6,
+            "EMMET equality residual too large: {diag_emmet:?}"
+        );
+
+        // 3. AlphaEdit null-space projection guarantees near-zero drift on preserved keys
+        let (dw_alpha, protected_dim, diag_alpha) =
+            solve_alpha_edit(&w, &k_new, &v_new, &cov, 1e-6, 1e-6)?;
+        assert_eq!(protected_dim, n_preserve);
+        let drift_on_preserved = dw_alpha.matmul(&k_pres)?.frobenius_norm();
+        assert!(
+            drift_on_preserved < 1e-10,
+            "AlphaEdit leaked into preserved subspace: {drift_on_preserved:e}"
+        );
+        assert!(
+            diag_alpha.residual_after < 1e-4,
+            "AlphaEdit failed to fit new keys inside 10-D null space: {diag_alpha:?}"
+        );
+
+        // 4. Incremental Woodbury RLS matches full-batch solve_ridge_memit to < 1e-8!
+        let mut rls = WoodburyRlsState::new(d_out, d_in, Some(&cov), 0.5, 1e-4)?;
+        for col in 0..n_edits {
+            let mut kc = Mat::zeros(d_in, 1);
+            let mut vc = Mat::zeros(d_out, 1);
+            for r in 0..d_in {
+                kc[(r, 0)] = k_new[(r, col)];
+            }
+            for r in 0..d_out {
+                vc[(r, 0)] = v_new[(r, col)];
+            }
+            rls.update_batch(&w, &kc, &vc)?;
+        }
+        let rls_vs_batch = rls.dw.sub(&dw_ridge)?.max_abs();
+        assert!(
+            rls_vs_batch < 1e-8,
+            "Woodbury RLS diverged from full-batch solve: max_abs={rls_vs_batch:e}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ple_gate_aware_solver_opens_nonlinear_gate_and_hits_target() -> Result<()> {
+        let mut rng = StdRng::seed_from_u64(77);
+        let streams = 4;
+        let hidden = 8;
+        let e_dim = 16;
+        let params = PleGateParams {
+            streams,
+            hidden,
+            w_key: rand_mat(&mut rng, streams * hidden, e_dim, 0.4),
+            w_value: rand_mat(&mut rng, hidden, e_dim, 0.4),
+            norm_query: vec![1.0; streams * hidden],
+            norm_key: vec![1.0; streams * hidden],
+            eps: 1e-6,
+        };
+        let x_streams: Vec<f64> = (0..streams * hidden)
+            .map(|_| rng.random_range(-1.0..1.0))
+            .collect();
+        let e_base: Vec<f64> = (0..e_dim).map(|_| rng.random_range(-0.2..0.2)).collect();
+        let target_val: Vec<f64> = (0..hidden).map(|_| rng.random_range(-0.5..0.5)).collect();
+
+        let (de, before, after, gates) = solve_ple_gate_aware_delta(
+            &params,
+            &x_streams,
+            &e_base,
+            &target_val,
+            0.85,
+            6.0,
+            25,
+            1e-2,
+        )?;
+        let de_norm = de.iter().map(|v| v * v).sum::<f64>().sqrt();
+        assert!(de_norm <= 6.0 + 1e-6, "trust region violated: {de_norm}");
+        assert!(
+            after < 0.25 * before,
+            "gate-aware PLE solver failed to reduce nonlinear residual: before={before:.4} after={after:.4} gates={gates:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn quant_lowrank_sparse_with_hadamard_reduces_error_monotonically() -> Result<()> {
+        let mut rng = StdRng::seed_from_u64(99);
+        let mut w = rand_mat(&mut rng, 32, 64, 0.25);
+        // Inject heavy-tailed activation/weight outliers (like real transformer weights)
+        for i in 0..8 {
+            w[(i * 3, i * 7)] = 4.5;
+        }
+        let (_, r_plain) =
+            decompose_quant_lowrank_sparse(&w, QuantPrecision::Ternary1_58, 32, 4, 0.02, false)?;
+        let (_, r_had) =
+            decompose_quant_lowrank_sparse(&w, QuantPrecision::Ternary1_58, 32, 4, 0.02, true)?;
+        assert!(
+            r_had.rel_err_quant_only < r_plain.rel_err_quant_only,
+            "QuaRot Hadamard should reduce outlier quantization error: plain={:.4} had={:.4}",
+            r_plain.rel_err_quant_only,
+            r_had.rel_err_quant_only
+        );
+        assert!(r_had.rel_err_quant_plus_lowrank < r_had.rel_err_quant_only);
+        assert!(r_had.rel_err_full < r_had.rel_err_quant_plus_lowrank);
+        assert!(r_had.compression_ratio > 2.5);
+        Ok(())
+    }
+}

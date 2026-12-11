@@ -168,6 +168,14 @@ impl Model {
     }
 
     #[cfg(any(feature = "cuda", feature = "rocm"))]
+    fn overlay_rev(&self) -> u32 {
+        match self {
+            Model::Zen6(model) => model.overlay_rev(),
+            _ => 0,
+        }
+    }
+
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
     fn advance_hybrid_seqlen_offset(&self, seqlen_offsets: &[usize]) {
         match self {
             Model::Zen6(model) => model.advance_hybrid_seqlen_offset(seqlen_offsets),
@@ -1651,7 +1659,8 @@ impl GGUFPipeline {
         };
         let block_size = cache_config.block_size;
         let key = CudaDecodeGraphKey::new(input_ids, metadata, block_size)?
-            .with_recurrent_slot(self.model.active_recurrent_slot());
+            .with_recurrent_slot(self.model.active_recurrent_slot())
+            .with_overlay_rev(self.model.overlay_rev());
 
         let mut state = self
             .cuda_decode_graph
@@ -2123,7 +2132,8 @@ impl GGUFPipeline {
         };
         let block_size = cache_config.block_size;
         let key = RocmDecodeGraphKey::new(input_ids, metadata, block_size)?
-            .with_recurrent_slot(self.model.active_recurrent_slot());
+            .with_recurrent_slot(self.model.active_recurrent_slot())
+            .with_overlay_rev(self.model.overlay_rev());
 
         let ngram_embed = match self.model {
             Model::Zen6(ref model) => Some(model.compute_decode_ngram_embed(prior, input_ids)?),
