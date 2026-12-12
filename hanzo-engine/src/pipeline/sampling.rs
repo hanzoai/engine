@@ -34,6 +34,7 @@ fn parse_text_and_tool_calls(
 
 /// One streamed delta's content and tool calls. Calls are read from the answer only: with a
 /// reasoning parser, from its content delta, never the raw text, which holds the think block too.
+#[cfg(test)]
 fn parse_streaming_text_and_tool_calls(
     content_delta: Option<String>,
     raw_delta: &str,
@@ -143,40 +144,51 @@ pub(crate) async fn finish_or_add_toks_to_seq(
         is_done = Some(stop);
     }
 
-    // If we can have a tool and we got a tool, stop the sequence early.
-    // Doesn't conflict with the logic below because it does the same thing anyway.
-    if let Some(ref t) = seq.tools {
-        if let Ok(Some(ref d)) = seq.peek_delta() {
-            let (_tool_use_still_possible, tool_use_is_done) =
-                t.prefix_could_be_tool(d.as_str())?;
-
-            if tool_use_is_done
-                && parse_text_tools(d, seq.tools.clone()).is_ok_and(|(_, calls)| !calls.is_empty())
-            {
-                seq.set_state(SequenceState::Done(StopReason::Eos));
-                seq.release_held();
-                is_done = Some(StopReason::Eos);
+    // When `parallel_tool_calls` is explicitly disabled (`false`), stop a non-streaming
+    // sequence early once the first complete tool call is emitted outside reasoning.
+    // When parallel tool calling is enabled (the default), never stop early so the model
+    // can emit all independent tool calls in the same turn before natural EOS.
+    if !seq.get_mut_group().is_streaming && is_done.is_none() && !seq.in_reasoning() {
+        if let Some(ref t) = seq.tools {
+            if !t.parallel_tool_calls() {
+                let answer = if seq.reasoning_mode().is_some() {
+                    seq.get_response_content()
+                } else {
+                    seq.peek_delta().ok().flatten()
+                };
+                if let Some(answer) = answer {
+                    if parse_text_tools(answer.as_str(), Some(t.clone()))
+                        .is_ok_and(|(_, calls)| !calls.is_empty())
+                    {
+                        seq.set_state(SequenceState::Done(StopReason::ToolCalls));
+                        seq.release_held();
+                        is_done = Some(StopReason::ToolCalls);
+                    }
+                }
             }
         }
-    };
+    }
 
     // Mid-stream grammar activation for tool calls.
-    // When a tool call prefix is detected and no grammar is already active,
-    // build a format-specific grammar and activate it so subsequent tokens
-    // are constrained to valid tool call syntax.
-    // For Harmony mode, tool calls are signaled by token-level markers (not
-    // text prefixes), so we also check HarmonyContext for new tool calls.
-    //
-    // Skip when the sequence is already done — peek_delta() still contains
-    // the tool call prefix from earlier generation, which would spuriously
-    // re-activate the grammar on a completed sequence.
-    if matches!(seq.recognizer, SequenceRecognizer::None) && is_done.is_none() {
+    // When a tool call prefix is detected outside reasoning and no grammar is already active,
+    // build a format-specific grammar and activate it so subsequent tokens are constrained
+    // to valid tool call syntax. Only inspect the unclosed tail after already-completed
+    // tool call blocks so previous calls never spuriously re-trigger grammar activation.
+    if matches!(seq.recognizer, SequenceRecognizer::None)
+        && is_done.is_none()
+        && !seq.in_reasoning()
+        && !seq.has_pending_recognizer()
+    {
         // Try text-based detection first, then Harmony token-based detection.
         let grm = if let Some(ref t) = seq.tools {
-            seq.peek_delta()
-                .ok()
-                .flatten()
-                .and_then(|text| t.build_tool_call_grammar(text.as_str()))
+            let answer_tail = if seq.reasoning_mode().is_some() {
+                seq.get_response_content()
+                    .map(|s| crate::tools::stream::unclosed_tool_call_tail(&s).to_string())
+            } else {
+                let full = String::from_utf8_lossy(seq.completion_bytes());
+                Some(crate::tools::stream::unclosed_tool_call_tail(&full).to_string())
+            };
+            answer_tail.and_then(|text| t.build_tool_call_grammar(text.as_str()))
         } else {
             None
         };
@@ -212,66 +224,102 @@ pub(crate) async fn finish_or_add_toks_to_seq(
 
     // Handle streaming requests
     if seq.get_mut_group().is_streaming {
-        let mut tool_use_still_possible = false;
-        let mut tool_use_is_done = false;
-        if let Some(ref t) = seq.tools {
-            if let Ok(Some(ref d)) = seq.peek_delta() {
-                (tool_use_still_possible, tool_use_is_done) = t.prefix_could_be_tool(d.as_str())?;
-            }
-        };
+        if is_done.is_some() && seq.reasoning_mode().is_some() {
+            seq.finalize_reasoning();
+        }
+        let delta_result = seq.get_delta();
+        let delta_opt = crate::handle_seq_error_stateaware_ok!(delta_result, seq)
+            .or_else(|| is_done.map(|_| String::new()));
 
-        // Send chunks when:
-        // 1. Tool call is not possible (!tool_use_still_possible) - normal streaming
-        // 2. Tool call is complete (tool_use_is_done) - send the tool call
-        // 3. Sequence is done (is_done.is_some()) - send buffered output as text since it wasn't a valid tool call
-        if !tool_use_still_possible || tool_use_is_done || is_done.is_some() {
-            if is_done.is_some() && seq.reasoning_mode().is_some() {
-                seq.finalize_reasoning();
-            }
-            let delta_result = seq.get_delta();
-            if let Some(delta) = crate::handle_seq_error_stateaware_ok!(delta_result, seq) {
-                if seq.get_mut_group().is_chat {
-                    let (content_delta, reasoning_delta, tool_calls) = if seq.is_harmony_mode() {
-                        let content_delta = seq.get_response_content_delta();
-                        let reasoning_delta = seq.get_reasoning_content_delta();
-                        // In Harmony mode, only finalize tool calls when the sequence is done
-                        // (EOS token or stop string), not when we first detect a tool call.
-                        // This ensures tool call arguments are fully generated.
-                        let tool_calls = if is_done.is_some() && seq.has_harmony_tool_calls() {
-                            // Sequence is done and has tool calls - finalize and send them
-                            is_done = Some(StopReason::ToolCalls);
-                            let harmony_tool_calls = seq.get_harmony_tool_calls();
-                            harmony_tool_calls
-                                .into_iter()
-                                .enumerate()
-                                .map(|(i, tc)| ToolCallResponse {
-                                    index: i,
-                                    id: tc.id,
-                                    tp: ToolCallType::Function,
-                                    function: CalledFunction {
-                                        name: tc.name,
-                                        arguments: tc.arguments,
-                                    },
-                                })
-                                .collect()
-                        } else {
-                            vec![]
-                        };
-                        (content_delta, reasoning_delta, tool_calls)
+        let mut emit_chunk = false;
+        let mut stream_model_error: Option<String> = None;
+
+        if let Some(delta) = delta_opt {
+            if seq.get_mut_group().is_chat {
+                let (content_delta, reasoning_delta, tool_calls) = if seq.is_harmony_mode() {
+                    let content_delta = seq.get_response_content_delta();
+                    let reasoning_delta = seq.get_reasoning_content_delta();
+                    // In Harmony mode, only finalize tool calls when the sequence is done
+                    // (EOS token or stop string), not when we first detect a tool call.
+                    // This ensures tool call arguments are fully generated.
+                    let tool_calls = if is_done.is_some() && seq.has_harmony_tool_calls() {
+                        // Sequence is done and has tool calls - finalize and send them
+                        is_done = Some(StopReason::ToolCalls);
+                        let harmony_tool_calls = seq.get_harmony_tool_calls();
+                        harmony_tool_calls
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, tc)| ToolCallResponse {
+                                index: i,
+                                id: tc.id,
+                                tp: ToolCallType::Function,
+                                function: CalledFunction {
+                                    name: tc.name,
+                                    arguments: tc.arguments,
+                                },
+                            })
+                            .collect()
                     } else {
-                        // A call's own text is not content.
-                        let (content_delta, tool_calls) = parse_streaming_text_and_tool_calls(
-                            seq.get_response_content_delta(),
-                            delta.as_str(),
-                            seq.reasoning_mode().is_some(),
-                            seq.tools.clone(),
+                        vec![]
+                    };
+                    (content_delta, reasoning_delta, tool_calls)
+                } else {
+                    let reasoning_delta = seq.get_reasoning_content_delta();
+                    let raw_answer_delta = if seq.reasoning_mode().is_some() {
+                        seq.get_response_content_delta()
+                    } else {
+                        (!delta.is_empty()).then(|| delta.clone())
+                    };
+                    let (content_delta, tool_calls) = if let Some(matcher) = seq.tools.clone() {
+                        let step = seq.tool_stream_mut().push(
+                            raw_answer_delta.as_deref().unwrap_or(""),
+                            &matcher,
+                            is_done.is_some(),
                         )?;
-                        if !tool_calls.is_empty() {
+                        if step.stop_after_single_call {
+                            seq.set_state(SequenceState::Done(StopReason::ToolCalls));
+                            seq.release_held();
+                            is_done = Some(StopReason::ToolCalls);
+                        } else if is_done.is_some() && seq.tool_stream().has_emitted_calls() {
                             is_done = Some(StopReason::ToolCalls);
                         }
-                        (content_delta, seq.get_reasoning_content_delta(), tool_calls)
+                        (step.content, step.tool_calls)
+                    } else {
+                        (raw_answer_delta, vec![])
                     };
+                    (content_delta, reasoning_delta, tool_calls)
+                };
 
+                if is_done.is_some() {
+                    if let Some(schema) = seq.structured_output_schema() {
+                        let final_content = if seq.reasoning_mode().is_some() {
+                            seq.get_response_content()
+                        } else {
+                            let full = String::from_utf8_lossy(seq.completion_bytes());
+                            let trimmed = full.trim_start();
+                            (!trimmed.is_empty()).then(|| trimmed.to_string())
+                        };
+                        if let Err(err_msg) = crate::structured_output::validate_structured_output(
+                            final_content.as_deref(),
+                            schema,
+                        ) {
+                            stream_model_error = Some(err_msg);
+                        }
+                    } else if !seq.tool_stream().has_emitted_calls()
+                        && !seq.has_harmony_tool_calls()
+                        && seq.tools.as_ref().is_some_and(|t| t.must_call())
+                    {
+                        stream_model_error = Some(crate::tools::FORCED_CALL_DECLINED.to_string());
+                    }
+                }
+
+                let has_payload = content_delta.is_some()
+                    || reasoning_delta.is_some()
+                    || !tool_calls.is_empty()
+                    || is_done.is_some();
+
+                if has_payload && stream_model_error.is_none() {
+                    emit_chunk = true;
                     seq.add_streaming_chunk_choice_to_group(crate::ChunkChoice {
                         delta: crate::Delta {
                             content: fixup_sentencepiece!(Option content_delta),
@@ -292,30 +340,55 @@ pub(crate) async fn finish_or_add_toks_to_seq(
                             None
                         },
                     });
-                } else {
-                    seq.add_streaming_completion_chunk_choice_to_group(
-                        crate::CompletionChunkChoice {
-                            text: fixup_sentencepiece!(delta),
-                            index: seq.get_response_index(),
-                            finish_reason: is_done.map(|x| x.to_string()),
-                            logprobs: if seq.return_logprobs() {
-                                Some(crate::CompletionLogprobs::new(
-                                    &[crate::ResponseLogprob {
-                                        token: delta,
-                                        bytes: logprobs.bytes.clone().map(|b| b.into_bytes()),
-                                        logprob: logprobs.logprob,
-                                        top_logprobs: logprobs.top_logprobs.unwrap().clone(),
-                                    }],
-                                    0,
-                                ))
-                            } else {
-                                None
-                            },
-                        },
-                    );
                 }
+            } else {
+                emit_chunk = true;
+                seq.add_streaming_completion_chunk_choice_to_group(crate::CompletionChunkChoice {
+                    text: fixup_sentencepiece!(delta),
+                    index: seq.get_response_index(),
+                    finish_reason: is_done.map(|x| x.to_string()),
+                    logprobs: if seq.return_logprobs() {
+                        Some(crate::CompletionLogprobs::new(
+                            &[crate::ResponseLogprob {
+                                token: delta,
+                                bytes: logprobs.bytes.clone().map(|b| b.into_bytes()),
+                                logprob: logprobs.logprob,
+                                top_logprobs: logprobs.top_logprobs.unwrap().clone(),
+                            }],
+                            0,
+                        ))
+                    } else {
+                        None
+                    },
+                });
             }
+        }
 
+        if let Some(err_msg) = stream_model_error {
+            seq.update_time_info();
+            let usage = record_group_finish_with_status(
+                this.drafter(),
+                seq,
+                true,
+                crate::engine::ledger::TerminalStatus::Error,
+            );
+            let partial = crate::ChatCompletionResponse {
+                id: seq.id().to_string(),
+                choices: vec![],
+                created: seq.creation_time(),
+                model: this.name(),
+                system_fingerprint: crate::SYSTEM_FINGERPRINT.to_string(),
+                object: "chat.completion".to_string(),
+                usage,
+                agentic_tool_calls: None,
+                files: None,
+                session_id: None,
+            };
+            let _ = seq
+                .get_mut_group()
+                .send_chat_model_error(err_msg, partial, seq.responder())
+                .await;
+        } else if emit_chunk {
             // Send usage on final chunk, recording terminal status after delivery check.
             let final_snapshot = if let Some(reason) = is_done {
                 seq.update_time_info();
@@ -461,7 +534,7 @@ pub(crate) async fn finish_or_add_toks_to_seq(
             } else {
                 text
             };
-            let mut declined = false;
+            let mut non_stream_model_error: Option<String> = None;
             if is_chat {
                 let (text_new, tool_calls, reasoning_content) =
                     if let Some(mode) = seq.reasoning_mode() {
@@ -502,10 +575,21 @@ pub(crate) async fn finish_or_add_toks_to_seq(
                 if !tool_calls.is_empty() {
                     reason = StopReason::ToolCalls;
                 }
-                // A request that had to call a tool and did not is refused,
-                // not answered with text.
-                declined = tool_calls.is_empty()
-                    && seq.tools.as_ref().is_some_and(|tools| tools.must_call());
+                // Validate strict structured output against final content (never reasoning_content).
+                if let Some(schema) = seq.structured_output_schema() {
+                    if let Err(err_msg) = crate::structured_output::validate_structured_output(
+                        text_new.as_deref(),
+                        schema,
+                    ) {
+                        non_stream_model_error = Some(err_msg);
+                    }
+                } else if tool_calls.is_empty()
+                    && seq.tools.as_ref().is_some_and(|tools| tools.must_call())
+                {
+                    // A request that had to call a tool and did not is refused,
+                    // not answered with text.
+                    non_stream_model_error = Some(crate::tools::FORCED_CALL_DECLINED.to_string());
+                }
 
                 let choice = crate::Choice {
                     finish_reason: fixup_sentencepiece!(reason),
@@ -542,7 +626,7 @@ pub(crate) async fn finish_or_add_toks_to_seq(
 
             // Ensure timing info is synced to group before sending response
             seq.update_time_info();
-            let non_stream_status = if declined {
+            let non_stream_status = if non_stream_model_error.is_some() {
                 crate::engine::ledger::TerminalStatus::Error
             } else {
                 status_for_stop_reason(reason)
@@ -563,13 +647,9 @@ pub(crate) async fn finish_or_add_toks_to_seq(
                     files: None,
                     session_id: None,
                 };
-                if declined {
+                if let Some(err_msg) = non_stream_model_error {
                     group
-                        .send_chat_model_error(
-                            crate::tools::FORCED_CALL_DECLINED.to_string(),
-                            response,
-                            seq.responder(),
-                        )
+                        .send_chat_model_error(err_msg, response, seq.responder())
                         .await
                         .map_err(hanzo_ml::Error::msg)?;
                 } else {
@@ -909,6 +989,97 @@ mod tests {
             parse_streaming_text_and_tool_calls(None, &raw, true, Some(matcher)).unwrap();
         assert_eq!(text, None);
         assert!(calls.is_empty());
+    }
+
+    #[test]
+    fn reasoning_plus_parallel_tool_calls_streaming_and_non_streaming_parity() {
+        use crate::reasoning_parsers::{ReasoningMode, TagReasoningContext};
+        use crate::sampler::Logprobs;
+
+        let tool = weather_tool();
+        let matcher = Arc::new(
+            ToolCallingMatcher::new(ToolChoice::Auto, Some(&[tool]))
+                .unwrap()
+                .with_xml_calls(true)
+                .with_parallel_tool_calls(true),
+        );
+
+        // Model reasons (even mentioning <tool_call> inside <think>), closes </think>,
+        // then emits 2 parallel XML tool calls.
+        let tokens = [
+            "Need ",
+            "<tool_call> for both cities.",
+            "</think>",
+            "<tool_call>\n<function=get_weather>\n<parameter=city>\nTokyo\n</parameter>\n</function>\n</tool_call>",
+            "\n",
+            "<tool_call>\n<function=get_weather>\n<parameter=city>\nDublin\n</parameter>\n</function>\n</tool_call>",
+        ];
+
+        let mut seq = crate::sequence::test_sequence(vec![1, 2], None);
+        seq.enable_reasoning(
+            ReasoningMode::TagBased,
+            Box::new(TagReasoningContext::new_in_think_block()),
+        );
+        seq.tools = Some(matcher.clone());
+
+        let mut streamed_reasoning = String::new();
+        let mut streamed_content = String::new();
+        let mut streamed_calls = Vec::new();
+
+        for (i, tok) in tokens.iter().enumerate() {
+            let lp = Logprobs {
+                token: (10 + i) as u32,
+                logprob: 0.0,
+                bytes: Some((*tok).to_string()),
+                top_logprobs: None,
+            };
+            seq.add_token(lp, tok.as_bytes().to_vec(), &None);
+            if let Some(r) = seq.get_reasoning_content_delta() {
+                streamed_reasoning.push_str(&r);
+            }
+            if let Some(ans) = seq.get_response_content_delta() {
+                let step = seq.tool_stream_mut().push(&ans, &matcher, false).unwrap();
+                assert!(!step.stop_after_single_call);
+                if let Some(c) = step.content {
+                    streamed_content.push_str(&c);
+                }
+                streamed_calls.extend(step.tool_calls);
+            }
+        }
+        seq.finalize_reasoning();
+        let final_ans = seq.get_response_content_delta().unwrap_or_default();
+        let final_step = seq
+            .tool_stream_mut()
+            .push(&final_ans, &matcher, true)
+            .unwrap();
+        if let Some(c) = final_step.content {
+            streamed_content.push_str(&c);
+        }
+        streamed_calls.extend(final_step.tool_calls);
+
+        // Non-streaming view of the exact same sequence
+        let ns_reasoning = seq.get_reasoning_content().unwrap();
+        let ns_answer = seq.get_response_content().unwrap();
+        let (ns_content, ns_calls) =
+            parse_text_and_tool_calls(ns_answer.as_str(), Some(matcher)).unwrap();
+
+        assert_eq!(streamed_reasoning, "Need <tool_call> for both cities.");
+        assert_eq!(streamed_reasoning, ns_reasoning);
+        assert!(streamed_content.is_empty());
+        assert_eq!(ns_content, None);
+        assert_eq!(streamed_calls.len(), 2);
+        assert_eq!(ns_calls.len(), 2);
+        assert_eq!(streamed_calls[0].index, 0);
+        assert_eq!(streamed_calls[1].index, 1);
+        assert_ne!(streamed_calls[0].id, streamed_calls[1].id);
+        assert_eq!(
+            streamed_calls[0].function.arguments,
+            ns_calls[0].function.arguments
+        );
+        assert_eq!(
+            streamed_calls[1].function.arguments,
+            ns_calls[1].function.arguments
+        );
     }
 
     #[test]

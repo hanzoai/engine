@@ -661,7 +661,24 @@ pub async fn parse_request(
     } else {
         oairequest.tools
     };
-    let template = controls::template(&reasoning, defaults)?;
+    let mut template = controls::template(&reasoning, defaults)?;
+    let has_structured_constraint = oairequest.grammar.is_some()
+        || matches!(
+            oairequest.response_format,
+            Some(ResponseFormat::JsonSchema { .. } | ResponseFormat::JsonObject)
+        );
+    let explicit_reasoning = reasoning.enable_thinking.is_some()
+        || reasoning.reasoning_effort.is_some()
+        || reasoning.max_thinking_tokens.is_some();
+    if has_structured_constraint && !explicit_reasoning {
+        // Default thinking off for structured output / grammar requests unless the caller
+        // explicitly opted into reasoning. This prevents models whose template prefills
+        // `<think>` (e.g. Zen 7 / Qwen 4) from trapping schema JSON inside reasoning_content
+        // or wasting max_tokens budget before emitting the JSON payload.
+        template.enable_thinking = Some(false);
+        template.reasoning_effort = None;
+        template.thinking = false;
+    }
 
     let stop_toks = convert_stop_tokens(oairequest.stop_seqs);
 
@@ -1085,7 +1102,7 @@ pub async fn parse_request(
         Some(Grammar::Llguidance(llguidance)) => Constraint::Llguidance(llguidance),
         None => match oairequest.response_format {
             Some(ResponseFormat::JsonSchema {
-                json_schema: JsonSchemaResponseFormat { name: _, schema },
+                json_schema: JsonSchemaResponseFormat { schema, .. },
             }) => Constraint::JsonSchema(schema),
             Some(ResponseFormat::JsonObject) => Constraint::JsonSchema(json!({"type": "object"})),
             Some(ResponseFormat::Text) => Constraint::None,
@@ -1122,6 +1139,7 @@ pub async fn parse_request(
             constraint,
             tool_choice,
             tools,
+            parallel_tool_calls: oairequest.parallel_tool_calls,
             logits_processors: None,
             return_raw_logits: false,
             web_search_options: oairequest.web_search_options,

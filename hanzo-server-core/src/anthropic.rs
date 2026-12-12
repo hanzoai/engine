@@ -686,7 +686,9 @@ fn resolve_response_format(
     Ok(Some(ResponseFormat::JsonSchema {
         json_schema: JsonSchemaResponseFormat {
             name: OUTPUT_SCHEMA_NAME.to_string(),
+            description: None,
             schema: format.schema.clone(),
+            strict: Some(true),
         },
     }))
 }

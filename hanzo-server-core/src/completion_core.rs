@@ -9,7 +9,8 @@ use axum::{
     Json,
 };
 use hanzo_engine::{
-    DrySamplingParams, Hanzo, StopTokens as InternalStopTokens, FORCED_CALL_DECLINED,
+    is_structured_output_error, DrySamplingParams, Hanzo, StopTokens as InternalStopTokens,
+    FORCED_CALL_DECLINED,
 };
 use serde_json::Value;
 
@@ -61,10 +62,10 @@ pub(crate) fn error_response(
     ApiError::from_error(e, status).into_response()
 }
 
-/// The error a model error is: a forced tool call the model declined is a 502, any other failure
-/// mid-generation a 500.
+/// The error a model error is: a forced tool call the model declined or a structured output
+/// contract violation is a 502, any other failure mid-generation a 500.
 pub(crate) fn model_error(message: &str) -> ApiError {
-    let status = if message == FORCED_CALL_DECLINED {
+    let status = if message == FORCED_CALL_DECLINED || is_structured_output_error(message) {
         StatusCode::BAD_GATEWAY
     } else {
         StatusCode::INTERNAL_SERVER_ERROR
@@ -172,6 +173,20 @@ mod tests {
         assert_eq!(status, StatusCode::BAD_GATEWAY);
         assert_eq!(body["error"]["message"], FORCED_CALL_DECLINED);
         assert_eq!(body["error"]["type"], "server_error");
+
+        let structured_err = format!(
+            "{} final content is empty (no structured JSON emitted)",
+            hanzo_engine::STRUCTURED_OUTPUT_ERROR_PREFIX
+        );
+        let (status, body) = body_of(model_error_response(
+            &structured_err,
+            serde_json::json!({"id": "2"}),
+        ))
+        .await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert_eq!(body["error"]["message"], structured_err);
+        assert_eq!(body["error"]["type"], "server_error");
+        assert_eq!(body["partial_response"]["id"], "2");
 
         let json_error = crate::handler_core::JsonError::new("not found".to_string());
         let (status, body) = body_of(crate::handler_core::ErrorToResponse::to_response(

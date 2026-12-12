@@ -267,6 +267,9 @@ pub struct NormalRequest {
     pub suffix: Option<String>,
     pub tools: Option<Vec<Tool>>,
     pub tool_choice: Option<ToolChoice>,
+    /// Whether the model may emit multiple tool calls in one turn (`None` defaults to `true`).
+    #[serde(default)]
+    pub parallel_tool_calls: Option<bool>,
     #[serde(skip)]
     pub logits_processors: Option<Vec<Arc<dyn CustomLogitsProcessor>>>,
     pub return_raw_logits: bool,
@@ -318,6 +321,7 @@ impl NormalRequest {
             id,
             tools,
             tool_choice,
+            parallel_tool_calls: None,
             return_logprobs: false,
             is_streaming: false,
             constraint: Constraint::None,

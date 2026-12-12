@@ -319,6 +319,7 @@ pub fn parse_request(
                 None => Constraint::None,
             },
             tool_choice: oairequest.tool_choice,
+            parallel_tool_calls: None,
             tools: oairequest.tools,
             logits_processors: None,
             return_raw_logits: false,

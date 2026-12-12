@@ -2,6 +2,7 @@ pub(crate) mod grammar;
 pub(crate) mod parsers;
 mod request;
 mod response;
+pub(crate) mod stream;
 
 use hanzo_ml::Result;
 pub use request::*;
@@ -36,6 +37,8 @@ pub struct ToolCallingMatcher {
     tools: Option<Arc<Vec<crate::Tool>>>,
     /// The model writes calls as Qwen XML, which the JSON call grammar would corrupt.
     xml: bool,
+    /// Whether the caller allows multiple tool calls in a single turn (OpenAI default: `true`).
+    parallel_tool_calls: bool,
 }
 
 // Same as CalledFunction, but has different cases for variations on the names
@@ -139,6 +142,7 @@ impl ToolCallingMatcher {
             known_tool_names,
             tools: tools_arc,
             xml: false,
+            parallel_tool_calls: true,
         })
     }
 
@@ -149,7 +153,25 @@ impl ToolCallingMatcher {
         self
     }
 
-    fn tools(&self) -> &[crate::Tool] {
+    /// Control whether multiple tool calls may be emitted in one turn (`true` by default).
+    pub fn with_parallel_tool_calls(mut self, parallel: bool) -> Self {
+        self.parallel_tool_calls = parallel;
+        self
+    }
+
+    pub fn parallel_tool_calls(&self) -> bool {
+        self.parallel_tool_calls
+    }
+
+    pub fn is_xml(&self) -> bool {
+        self.xml
+    }
+
+    pub fn tool_choice(&self) -> &ToolChoice {
+        &self.tool_choice
+    }
+
+    pub(crate) fn tools(&self) -> &[crate::Tool] {
         self.tools.as_deref().map_or(&[], Vec::as_slice)
     }
 
@@ -256,7 +278,7 @@ impl ToolCallingMatcher {
             return Ok(Vec::new());
         };
 
-        // Filter out hallucinated tool names.
+        // Filter out hallucinated tool names and re-index contiguously.
         if let Some(ref known) = self.known_tool_names {
             calls.retain(|tc| {
                 let valid = known.contains(&tc.function.name);
@@ -269,6 +291,12 @@ impl ToolCallingMatcher {
                 }
                 valid
             });
+        }
+        if !self.parallel_tool_calls {
+            calls.truncate(1);
+        }
+        for (idx, tc) in calls.iter_mut().enumerate() {
+            tc.index = idx;
         }
 
         Ok(calls)

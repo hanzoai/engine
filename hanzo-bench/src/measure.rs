@@ -93,6 +93,7 @@ fn request(
         suffix: None,
         tools: None,
         tool_choice: None,
+        parallel_tool_calls: None,
         logits_processors: None,
         return_raw_logits: false,
         web_search_options: None,

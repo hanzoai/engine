@@ -593,6 +593,11 @@ pub struct Sequence {
     completion_bytes: Vec<u8>,
     stream_idx: usize,
     pub recognizer: SequenceRecognizer,
+    /// Deferred structured-output recognizer waiting for an opening reasoning block
+    /// (`<think>...</think>` / `<|channel>thought\n...<channel|>`) to close.
+    pending_recognizer: Option<SequenceRecognizer>,
+    /// JSON Schema for strict structured-output validation (`response_format: json_schema` / `json_object`).
+    structured_output_schema: Option<serde_json::Value>,
     scheduling_urgency: usize, // The number of passes since scheduling
 
     // GPU things
@@ -609,6 +614,8 @@ pub struct Sequence {
     /// (as opposed to a user-specified grammar). Used to safely deactivate
     /// the grammar when the tool call body is complete.
     tool_grammar_active: bool,
+    /// Incremental streaming state machine for answer-channel tool calls.
+    tool_stream: crate::tools::stream::ToolCallStreamState,
 
     // Unified reasoning parser (think tags, channel tags, or Harmony)
     reasoning_parser: Option<Box<dyn ReasoningParser>>,
@@ -695,6 +702,8 @@ impl Sequence {
             response_index,
             creation_time,
             recognizer,
+            pending_recognizer: None,
+            structured_output_schema: None,
             prefill_prompt_toks: None,
             prefix_cache_len: 0,
             cache_salt: None,
@@ -721,6 +730,7 @@ impl Sequence {
             ),
             tools,
             tool_grammar_active: false,
+            tool_stream: crate::tools::stream::ToolCallStreamState::new(),
             sequence_stepping_type,
             return_raw_logits,
             token_offset: 0,
@@ -1062,6 +1072,16 @@ impl Sequence {
         }
         if thinking.forced.front() == Some(&tok.token) {
             thinking.forced.pop_front();
+        }
+        // When a reasoning block closes and a structured-output recognizer was deferred
+        // until after `</think>`, activate it now and discard any trailing forced whitespace
+        // tokens (e.g. `\n\n` after `</think>`) so token 0 of final content is governed by
+        // the structured grammar.
+        if was_reasoning && !now_reasoning {
+            if let Some(pending) = self.pending_recognizer.take() {
+                self.recognizer = pending;
+                self.thinking.forced.clear();
+            }
         }
 
         self.cumulative_logprob += tok.logprob;
@@ -1648,6 +1668,36 @@ impl Sequence {
         self.reasoning_parser.is_some()
     }
 
+    /// Defer a structured-output recognizer until the current opening reasoning block closes.
+    pub fn set_pending_recognizer(&mut self, recognizer: SequenceRecognizer) {
+        self.pending_recognizer = Some(recognizer);
+    }
+
+    /// True when a structured-output recognizer is queued to activate when reasoning closes.
+    pub fn has_pending_recognizer(&self) -> bool {
+        self.pending_recognizer.is_some()
+    }
+
+    /// Record the requested JSON Schema so final content is strictly validated at completion.
+    pub fn set_structured_output_schema(&mut self, schema: serde_json::Value) {
+        self.structured_output_schema = Some(schema);
+    }
+
+    /// Requested structured-output JSON Schema, if this sequence came from `json_schema` / `json_object`.
+    pub fn structured_output_schema(&self) -> Option<&serde_json::Value> {
+        self.structured_output_schema.as_ref()
+    }
+
+    /// Mutable access to the per-sequence incremental streaming tool-call state machine.
+    pub fn tool_stream_mut(&mut self) -> &mut crate::tools::stream::ToolCallStreamState {
+        &mut self.tool_stream
+    }
+
+    /// Read-only access to the per-sequence incremental streaming tool-call state machine.
+    pub fn tool_stream(&self) -> &crate::tools::stream::ToolCallStreamState {
+        &self.tool_stream
+    }
+
     /// Enable reasoning with the given parser and mode.
     pub fn enable_reasoning(&mut self, mode: ReasoningMode, parser: Box<dyn ReasoningParser>) {
         self.reasoning_parser = Some(parser);
@@ -2228,6 +2278,61 @@ mod tests {
         push(&mut seq, 13, " more");
         assert_eq!(seq.forced_token(), None);
         assert_eq!(seq.reasoning_tokens(), 2);
+    }
+
+    #[test]
+    fn deferred_structured_recognizer_activates_on_think_close_and_drops_forced_whitespace() {
+        let mut seq = thinking_sequence();
+        // Use a real LLGuidance JSON-object matcher backed by a single-byte token environment
+        // so we prove end-to-end activation & token masking right as `</think>` closes.
+        let env = toktrie::ApproximateTokEnv::single_byte_env();
+        let factory = llguidance::ParserFactory::new_simple(&env).unwrap();
+        let grm = crate::pipeline::llg::llg_grammar_from_constraint(
+            &crate::Constraint::JsonSchema(serde_json::json!({"type": "object"})),
+        )
+        .unwrap()
+        .unwrap();
+        let matcher = crate::pipeline::llg::constraint_from_llg_grammar(&factory, grm).unwrap();
+
+        // Defer structured recognizer while inside `<think>`, with a thinking budget of 1.
+        seq.set_pending_recognizer(SequenceRecognizer::Llguidance(Box::new(matcher)));
+        seq.set_thinking_budget(1, CLOSE.to_vec());
+        assert!(seq.has_pending_recognizer());
+        assert!(matches!(seq.recognizer, SequenceRecognizer::None));
+
+        // Token 1 inside `<think>` spends the budget and queues CLOSE (`[100, 101, 102]`).
+        push(&mut seq, 10, "thinking");
+        assert!(seq.in_reasoning());
+        assert!(seq.has_pending_recognizer());
+        assert_eq!(seq.forced_token(), Some(CLOSE[0]));
+
+        // Lead sentence stays in reasoning; recognizer stays deferred.
+        push(&mut seq, CLOSE[0], CLOSE_TEXT[0]);
+        assert!(seq.in_reasoning());
+        assert!(seq.has_pending_recognizer());
+        assert_eq!(seq.forced_token(), Some(CLOSE[1]));
+
+        // `</think>` transitions Reasoning -> Content, activates LLGuidance immediately,
+        // and clears trailing `\n\n` from `thinking.forced` so token 0 of final content is
+        // governed directly by the JSON schema grammar.
+        push(&mut seq, CLOSE[1], CLOSE_TEXT[1]);
+        assert!(!seq.in_reasoning());
+        assert!(!seq.has_pending_recognizer());
+        assert!(matches!(seq.recognizer, SequenceRecognizer::Llguidance(_)));
+        assert_eq!(seq.forced_token(), None);
+        if let SequenceRecognizer::Llguidance(ref mut llg) = seq.recognizer {
+            assert_eq!(llg.validate_tokens(&[u32::from(b'{')]).unwrap(), 1);
+            assert_eq!(llg.validate_tokens(&[u32::from(b'H')]).unwrap(), 0);
+        }
+
+        // Final JSON tokens go exclusively into content, never reasoning_content.
+        push(&mut seq, 1, "{}");
+        seq.finalize_reasoning();
+        assert_eq!(
+            seq.get_reasoning_content().as_deref(),
+            Some("thinking\n\nTime is up, answering.\n")
+        );
+        assert_eq!(seq.get_response_content().as_deref(), Some("{}"));
     }
 
     #[test]

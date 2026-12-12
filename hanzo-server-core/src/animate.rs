@@ -141,6 +141,7 @@ async fn animate_inner(state: SharedState, req: AnimateRequest) -> Result<Vec<u8
         suffix: None,
         constraint: Constraint::None,
         tool_choice: None,
+        parallel_tool_calls: None,
         tools: None,
         logits_processors: None,
         return_raw_logits: false,

@@ -1905,4 +1905,170 @@ mod tests {
         assert!(rendered.contains(r#"<tool_call id="call_t3">"#));
         assert!(rendered.contains(r#"<tool_response id="call_t3">done</tool_response>"#));
     }
+
+    #[test]
+    fn zen7_template_closes_think_when_disabled_and_reorders_out_of_order_tool_results() {
+        let zen7_tpl = ChatTemplateValue(Either::Left(
+            r#"
+{%- macro render_tool_calls(tool_calls) -%}
+{%- for tc in tool_calls -%}
+<tool_call>
+<function={{ tc.function.name }}>
+{%- for k, v in tc.function.arguments | items -%}
+<parameter={{ k }}>
+{{ v }}
+</parameter>
+{%- endfor -%}
+</function>
+</tool_call>
+{%- endfor -%}
+{%- endmacro -%}
+{%- set effort = 'off' if enable_thinking is defined and enable_thinking == false else 'high' -%}
+{%- set order = namespace(messages=[], call_ids=[], pending=[], unresolved=false) -%}
+{%- for message in messages + [none] -%}
+    {%- if message is none or message.get('role') != 'tool' -%}
+        {%- if not order.unresolved -%}
+            {%- set order.pending = order.pending | sort(attribute='position') -%}
+        {%- endif -%}
+        {%- for item in order.pending -%}
+            {%- set order.messages = order.messages + [item.message] -%}
+        {%- endfor -%}
+        {%- set order.pending = [] -%}
+        {%- set order.unresolved = false -%}
+        {%- if message is not none -%}
+            {%- if message.get('role') == 'assistant' -%}
+                {%- set order.call_ids = [] -%}
+                {%- for call in message.get('tool_calls') or [] -%}
+                    {%- if call is mapping and call.get('id') is not none -%}
+                        {%- set order.call_ids = order.call_ids + [call.id | string] -%}
+                    {%- endif -%}
+                {%- endfor -%}
+            {%- endif -%}
+            {%- set order.messages = order.messages + [message] -%}
+        {%- endif -%}
+    {%- else -%}
+        {%- set cid = message.get('tool_call_id') -%}
+        {%- set match = namespace(position=none) -%}
+        {%- for call_id in order.call_ids -%}
+            {%- if cid is not none and call_id == (cid | string) and match.position is none -%}
+                {%- set match.position = loop.index0 -%}
+            {%- endif -%}
+        {%- endfor -%}
+        {%- if match.position is none -%}
+            {%- set order.unresolved = true -%}
+        {%- endif -%}
+        {%- set order.pending = order.pending + [{'position': match.position, 'message': message}] -%}
+    {%- endif -%}
+{%- endfor -%}
+{%- set messages = order.messages -%}
+{%- for message in messages -%}
+{%- if message.role == 'user' -%}<|im_start|>user
+{{ message.content }}<|im_end|>
+{%- elif message.role == 'assistant' -%}<|im_start|>assistant
+<think>{{ message.reasoning_content | default('') }}</think>{{ message.content | default('') }}{%- if message.tool_calls %}{{ render_tool_calls(message.tool_calls) }}{% endif %}<|im_end|>
+{%- elif message.role == 'tool' -%}<|im_start|>tool
+{{ message.content }}
+<|im_end|>
+{%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}<|im_start|>assistant
+<think>{%- if effort == 'off' -%}</think>{%- endif -%}{%- endif -%}
+"#
+                .to_string(),
+        ));
+
+        // 1. Structured output default (`enable_thinking: Some(false)`): prompt closes `<think></think>`.
+        let rendered_off = apply_chat_template_to(
+            vec![user_text_message("Return JSON.")],
+            true,
+            Some(false),
+            None,
+            None,
+            &zen7_tpl,
+            None,
+            None,
+            None,
+            Vec::new(),
+        )
+        .unwrap();
+        assert!(
+            rendered_off.trim_end().ends_with("<think></think>"),
+            "enable_thinking=false must close think block before generation; got: {rendered_off}"
+        );
+
+        // 2. Out-of-order + mixed success/error tool results reorder to match call_ids.
+        let make_tc = |id: &str, name: &str, args: &str| {
+            let mut func = serde_json::Map::new();
+            func.insert("name".to_string(), Value::String(name.to_string()));
+            func.insert("arguments".to_string(), Value::String(args.to_string()));
+            IndexMap::from([
+                ("id".to_string(), Value::String(id.to_string())),
+                ("type".to_string(), Value::String("function".to_string())),
+                ("function".to_string(), Value::Object(func)),
+            ])
+        };
+
+        let messages = vec![
+            user_text_message("Weather in Tokyo and Dublin?"),
+            IndexMap::from([
+                ("role".to_string(), Either::Left("assistant".to_string())),
+                ("content".to_string(), Either::Left(String::new())),
+                (
+                    "tool_calls".to_string(),
+                    Either::Right(vec![
+                        make_tc("call-tokyo", "get_weather", r#"{"city":"Tokyo"}"#),
+                        make_tc("call-dublin", "get_weather", r#"{"city":"Dublin"}"#),
+                    ]),
+                ),
+            ]),
+            // Out-of-order: Dublin error arrives BEFORE Tokyo success
+            IndexMap::from([
+                ("role".to_string(), Either::Left("tool".to_string())),
+                (
+                    "tool_call_id".to_string(),
+                    Either::Left("call-dublin".to_string()),
+                ),
+                (
+                    "content".to_string(),
+                    Either::Left(r#"{"error":"timeout","city":"Dublin"}"#.to_string()),
+                ),
+            ]),
+            IndexMap::from([
+                ("role".to_string(), Either::Left("tool".to_string())),
+                (
+                    "tool_call_id".to_string(),
+                    Either::Left("call-tokyo".to_string()),
+                ),
+                (
+                    "content".to_string(),
+                    Either::Left(r#"{"temp_c":21,"city":"Tokyo"}"#.to_string()),
+                ),
+            ]),
+        ];
+
+        let rendered_tools = apply_chat_template_to(
+            messages,
+            true,
+            None,
+            None,
+            None,
+            &zen7_tpl,
+            None,
+            None,
+            None,
+            Vec::new(),
+        )
+        .unwrap();
+
+        let tokyo_pos = rendered_tools
+            .find(r#"{"temp_c":21,"city":"Tokyo"}"#)
+            .expect("Tokyo tool result present");
+        let dublin_pos = rendered_tools
+            .find(r#"{"error":"timeout","city":"Dublin"}"#)
+            .expect("Dublin error result present");
+        assert!(
+            tokyo_pos < dublin_pos,
+            "out-of-order tool results must reorder to match assistant tool_calls order"
+        );
+    }
 }

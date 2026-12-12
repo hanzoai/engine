@@ -542,7 +542,11 @@ fn llguidance_schema() -> Schema {
 #[derive(Debug, Clone, Deserialize, Serialize, ToSchema)]
 pub struct JsonSchemaResponseFormat {
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
     pub schema: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strict: Option<bool>,
 }
 
 /// Response format for model output

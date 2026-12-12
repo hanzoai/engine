@@ -130,6 +130,7 @@ async fn transcribe_inner(state: SharedState, req: Request) -> Result<String> {
         suffix: None,
         constraint: Constraint::None,
         tool_choice: None,
+        parallel_tool_calls: None,
         tools: None,
         logits_processors: None,
         return_raw_logits: false,

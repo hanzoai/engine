@@ -122,6 +122,7 @@ mod scheduler;
 mod sequence;
 pub mod speculative;
 pub mod speech_models;
+pub mod structured_output;
 mod toml_selector;
 mod tools;
 mod topology;
@@ -356,6 +357,9 @@ pub use speculative::{MtpConfig, SpeculativeConfig};
 pub use speech_models::{utils as speech_utils, SpeechGenerationConfig, SpeechLoaderType};
 use tokio::runtime::Runtime;
 use toml_selector::{TomlLoaderArgs, TomlSelector};
+pub use structured_output::{
+    is_structured_output_error, validate_structured_output, STRUCTURED_OUTPUT_ERROR_PREFIX,
+};
 pub use tools::{ToolCallResponse, ToolCallType, ToolCallbacks, ToolChoice, FORCED_CALL_DECLINED};
 pub use topology::{LayerTopology, Topology};
 pub use utils::debug::{
@@ -1250,6 +1254,7 @@ impl Hanzo {
                     suffix: None,
                     tool_choice: None,
                     tools: None,
+                    parallel_tool_calls: None,
                     logits_processors: None,
                     return_raw_logits: false,
                     web_search_options: None,

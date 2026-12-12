@@ -11,14 +11,14 @@ use super::ToolFormatParser;
 use crate::{tools::CalledFunctionParameters, Tool};
 
 const PREFIX: &str = "<tool_calls";
-pub(super) const START: &str = "<tool_calls>";
+pub(crate) const START: &str = "<tool_calls>";
 pub(super) const END: &str = "</tool_calls>";
 
 /// Parses one JSON value from `rest` and requires it be immediately followed, modulo
 /// whitespace, by `</tool_calls>` — so a closing tag inside a string argument cannot end
 /// the call early the way a plain `str::find` would. Returns the raw JSON body text and
 /// the byte offset in `rest` immediately after the closing tag.
-pub(super) fn locate_call(rest: &str) -> Option<(&str, usize)> {
+pub(crate) fn locate_call(rest: &str) -> Option<(&str, usize)> {
     let mut stream =
         serde_json::Deserializer::from_str(rest).into_iter::<Vec<CalledFunctionParameters>>();
     let calls = stream.next()?.ok()?;

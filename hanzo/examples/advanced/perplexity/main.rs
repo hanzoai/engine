@@ -51,6 +51,7 @@ async fn process_chunk(runner: &Hanzo, chunk: Vec<u32>) -> anyhow::Result<(Tenso
         suffix: None,
         tools: None,
         tool_choice: None,
+        parallel_tool_calls: None,
         logits_processors: None,
         return_raw_logits: true,
         web_search_options: None,

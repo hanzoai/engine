@@ -7,7 +7,7 @@ mod deepseek;
 mod gemma4;
 mod gemma4_strict;
 pub(crate) mod harmony;
-mod hunyuan;
+pub(crate) mod hunyuan;
 mod llama;
 mod mistral_nemo;
 mod qwen;

@@ -1614,11 +1614,13 @@ async fn parse_openresponses_request(
             TextFormat::JsonSchema {
                 name,
                 schema,
-                strict: _,
+                strict,
             } => crate::openai::ResponseFormat::JsonSchema {
                 json_schema: crate::openai::JsonSchemaResponseFormat {
                     name,
+                    description: None,
                     schema: schema.unwrap_or(serde_json::Value::Object(Default::default())),
+                    strict,
                 },
             },
             TextFormat::JsonObject => crate::openai::ResponseFormat::JsonObject,

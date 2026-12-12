@@ -3,8 +3,8 @@ use crate::{
     diffusion_models::animation::AnimationGenerationParams,
     pipeline::{KvCache, NormalCache, SupportedModality},
     prefix_cacher::MatchingCache,
-    request::{DetokenizationRequest, NormalRequest, TokenizationRequest},
-    sequence::SeqStepType,
+    request::{Constraint, DetokenizationRequest, NormalRequest, TokenizationRequest},
+    sequence::{SeqStepType, SequenceRecognizer},
     tools::{ToolCallingMatcher, ToolChoice},
     ModelCategory, RequestMessage, Response,
 };
@@ -215,6 +215,7 @@ impl Engine {
                 .get_chat_template()
                 .as_ref()
                 .is_some_and(|ch_t| ch_t.uses_xml_tool_calls());
+        let parallel_tool_calls = request.parallel_tool_calls.unwrap_or(true);
         let matcher = Arc::new(
             handle_seq_error!(
                 ToolCallingMatcher::new(
@@ -223,7 +224,8 @@ impl Engine {
                 ),
                 request.response
             )
-            .with_xml_calls(xml_calls),
+            .with_xml_calls(xml_calls)
+            .with_parallel_tool_calls(parallel_tool_calls),
         );
         // A forced call starts in the prompt, rendered with thinking off.
         let prefill = if is_chat {
@@ -287,7 +289,15 @@ impl Engine {
             } => {
                 let pipeline = &*get_mut_arcmutex!(self.pipeline);
                 let tools = request.tools.unwrap_or_default();
+                let has_constraint = !matches!(request.constraint, Constraint::None);
+                // Disable implicit thinking when a forced tool-call prefill or a structured
+                // output / grammar constraint is active unless the caller explicitly requested
+                // thinking. Templates like Zen 7 / Qwen 4 otherwise prefill `<think>` while
+                // the JSON grammar forbids `</think>`, trapping valid JSON in reasoning_content.
                 let enable_thinking = if prefill.is_some() {
+                    Some(false)
+                } else if has_constraint && enable_thinking.is_none() && reasoning_effort.is_none()
+                {
                     Some(false)
                 } else {
                     enable_thinking
@@ -737,6 +747,9 @@ impl Engine {
             );
 
             seq.set_cache_salt(request.cache_salt.clone());
+            if let Constraint::JsonSchema(ref schema) = request.constraint {
+                seq.set_structured_output_schema(schema.clone());
+            }
             if let Some(params) = animation_params {
                 seq.set_animation_params(params);
             }
@@ -801,6 +814,16 @@ impl Engine {
                         );
                     }
                 }
+            }
+
+            // If the prompt opened a reasoning block (explicit thinking with structured output,
+            // or a template that unconditionally prefills `<think>`), defer the structured-output
+            // grammar until the reasoning block closes (`</think>` / `<channel|>`). Applying a
+            // JSON/regex grammar while inside `<think>` forbids the closing tag and traps the
+            // entire structured payload inside `reasoning_content` with `content: null`.
+            if seq.in_reasoning() && !matches!(seq.recognizer, SequenceRecognizer::None) {
+                let deferred = std::mem::replace(&mut seq.recognizer, SequenceRecognizer::None);
+                seq.set_pending_recognizer(deferred);
             }
 
             // Per-request generation controls.
