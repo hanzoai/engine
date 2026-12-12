@@ -147,8 +147,8 @@ impl Loader for DiffusionLmLoader {
             .get_gen_conf_filename()
             .map(|f| serde_json::from_str(&std::fs::read_to_string(f).unwrap()).unwrap());
         let chat_template = get_chat_template(paths, None, None, None, None);
-        let llg_factory = build_llg_factory(tokenizer.clone())?;
         let eos = calculate_eos_tokens(&chat_template, gen_conf.as_ref(), &tokenizer);
+        let llg_factory = build_llg_factory(tokenizer.clone(), eos.first().copied())?;
 
         let max_seq_len = model.max_seq_len();
         Ok(Arc::new(Mutex::new(DiffusionLmPipeline {

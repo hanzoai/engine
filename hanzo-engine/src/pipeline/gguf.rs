@@ -1179,7 +1179,6 @@ impl Loader for GGUFLoader {
             Model::GptOss(ref p) => p.max_seq_len,
             Model::Glm4Moe(ref p) => p.max_seq_len,
         };
-        let llg_factory = build_llg_factory(tokenizer.clone())?;
         let num_hidden_layers = match model {
             Model::Llama(ref model) => model.cache.normal().0.len(),
             Model::Phi2(ref model) => model.cache.normal().0.len(),
@@ -1221,6 +1220,7 @@ impl Loader for GGUFLoader {
             .as_ref()
             .and_then(GenerationConfig::generation_defaults);
         let eos = calculate_eos_tokens(&chat_template, gen_conf.as_ref(), &tokenizer);
+        let llg_factory = build_llg_factory(tokenizer.clone(), eos.first().copied())?;
         #[cfg(feature = "cuda")]
         info!(
             "cuda_decode_graph eligibility: model={} eligible={} enabled={} single_seq_only={}",
