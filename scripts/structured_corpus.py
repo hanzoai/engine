@@ -165,7 +165,8 @@ def main():
                     try: parsed = json.loads(r["content"])
                     except Exception: pass
                 ok = parsed is not None and validate(parsed, schema)
-                row[m] = {"valid": ok, "explicit_error": "error" in r, "in_reasoning": bool(r.get("reasoning")) and not r.get("content"), "finish": r.get("finish"), "ms": round(r["ms"])}
+                same = parsed is not None and r.get("reasoning") is not None and (lambda x: x == parsed)(norm(r["reasoning"]))
+                row[m] = {"channel": ok and not same, "valid": ok, "explicit_error": "error" in r, "in_reasoning": bool(r.get("reasoning")) and not r.get("content"), "finish": r.get("finish"), "ms": round(r["ms"])}
                 if a.raw or not ok: row[m]["raw"] = {k: r.get(k) for k in ("content", "reasoning", "error")}
                 row[m]["parsed"] = parsed
             row["parity"] = row["body"]["parsed"] == row["stream"]["parsed"] and row["body"]["valid"] == row["stream"]["valid"]
@@ -183,15 +184,26 @@ def main():
                 matched = sum(1 for w in want if any(g[0] == w[0] and g[1] == w[1] for g in got))
                 argsok = sum(1 for c in calls if c["name"] in schemas and norm(c["args"]) is not None and validate(norm(c["args"]), schemas[c["name"]]))
                 ids = [c["id"] for c in calls]
-                row[m] = {"calls": len(calls), "matched": matched, "args_valid": argsok, "ids": len(set(ids)) == len(ids) and all(ids),
+                leaked = "<tool_call>" in ((r.get("content") or "") + (r.get("reasoning") or ""))
+                row[m] = {"channel": bool(calls) and not leaked and r.get("finish") == "tool_calls", "calls": len(calls), "matched": matched, "args_valid": argsok, "ids": len(set(ids)) == len(ids) and all(ids),
                           "indexes": [c.get("index") for c in calls], "finish": r.get("finish"), "explicit_error": "error" in r, "ms": round(r["ms"])}
                 if matched < len(want): row[m]["raw"] = {"calls": calls, "content": r.get("content"), "reasoning": (r.get("reasoning") or "")[:300], "error": r.get("error")}
+            cont = None
+            if res["body"].get("calls") and len(res["body"]["calls"]) >= 2:
+                cs = res["body"]["calls"]
+                msgs = body["messages"] + [{"role": "assistant", "content": None, "tool_calls": [{"id": c["id"], "type": "function", "function": {"name": c["name"], "arguments": c["args"]}} for c in cs]}] \
+                       + [{"role": "tool", "tool_call_id": c["id"], "content": json.dumps({"result": "ok-%d" % i, "tool": c["name"]})} for i, c in reversed(list(enumerate(cs)))]
+                cr = {m: call(a.base, key, dict(body, messages=msgs), m == "stream") for m in ("body", "stream")}
+                cont = all("error" not in x and not x.get("calls") and bool((x.get("content") or "").strip()) for x in cr.values())
+                for x in cr.values(): lat.append(x["ms"])
+            row["continuation"] = cont
             key_of = lambda m: sorted((c["name"], json.dumps(norm(c["args"]), sort_keys=True)) for c in res[m].get("calls", []))
             row["parity"] = key_of("body") == key_of("stream")
             rows["tools"].append(row)
     out = {"label": a.base, "reps": a.reps}
     sv = [(m, r[m]) for r in rows["struct"] for m in ("body", "stream")]
     out["structured"] = {"cases": len(rows["struct"]) , **{m: {"schema_valid_pct": pct(sum(x["valid"] for mm, x in sv if mm == m), sum(1 for mm, _ in sv if mm == m)),
+                         "channel_pct": pct(sum(x["channel"] for mm, x in sv if mm == m), sum(1 for mm, _ in sv if mm == m)),
                          "in_reasoning_pct": pct(sum(x["in_reasoning"] for mm, x in sv if mm == m), sum(1 for mm, _ in sv if mm == m)),
                          "explicit_error_pct": pct(sum(x["explicit_error"] for mm, x in sv if mm == m), sum(1 for mm, _ in sv if mm == m))} for m in ("body", "stream")},
                          "parity_pct": pct(sum(r["parity"] for r in rows["struct"]), len(rows["struct"]))}
@@ -200,8 +212,9 @@ def main():
         sel = [(x, w) for mm, x, w in tv if mm == m]
         want = sum(w for _, w in sel); calls = sum(x["calls"] for x, _ in sel)
         return {"recall_pct": pct(sum(x["matched"] for x, _ in sel), want), "args_valid_pct": pct(sum(x["args_valid"] for x, _ in sel), calls),
-                "unique_id_pct": pct(sum(x["ids"] for x, _ in sel), len(sel)), "two_calls_pct": pct(sum(x["calls"] >= w for x, w in sel), len(sel))}
-    out["tools"] = {"cases": len(rows["tools"]), "body": tsum("body"), "stream": tsum("stream"), "parity_pct": pct(sum(r["parity"] for r in rows["tools"]), len(rows["tools"]))}
+                "unique_id_pct": pct(sum(x["ids"] for x, _ in sel), len(sel)), "two_calls_pct": pct(sum(x["calls"] >= w for x, w in sel), len(sel)), "channel_pct": pct(sum(x["channel"] for x, _ in sel), len(sel))}
+    out["tools"] = {"cases": len(rows["tools"]), "body": tsum("body"), "stream": tsum("stream"), "parity_pct": pct(sum(r["parity"] for r in rows["tools"]), len(rows["tools"])),
+                    "continuation_pct": pct(sum(1 for r in rows["tools"] if r["continuation"]), sum(1 for r in rows["tools"] if r["continuation"] is not None))}
     lat.sort()
     out["latency_ms"] = {"p50": round(statistics.median(lat)), "p95": round(lat[int(0.95 * (len(lat) - 1))]), "n": len(lat)}
     out["rounds"] = {"ok_pct": None, "rows": None}
