@@ -370,6 +370,7 @@ pub async fn completions(
             .and_then(|o| o.include_usage)
             .unwrap_or(false),
         single_call: false,
+        structured: false,
     };
 
     let salt = crate::tenant::cache_salt(&headers, oairequest.cache_salt.take());

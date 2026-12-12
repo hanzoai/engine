@@ -64,7 +64,9 @@ pub(crate) fn error_response(
 /// The error a model error is: a forced tool call the model declined is a 502, any other failure
 /// mid-generation a 500.
 pub(crate) fn model_error(message: &str) -> ApiError {
-    let status = if message == FORCED_CALL_DECLINED {
+    let status = if message == FORCED_CALL_DECLINED
+        || message.starts_with(crate::shape::STRUCTURED_FAILED)
+    {
         StatusCode::BAD_GATEWAY
     } else {
         StatusCode::INTERNAL_SERVER_ERROR

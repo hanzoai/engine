@@ -127,6 +127,23 @@ impl ToolCallingMatcher {
         }
     }
 
+    /// Whether a complete call in `text` ends the model's turn. Qwen XML writes its calls one
+    /// block after another and ends the turn itself, so the first closed block is not the last:
+    /// the turn ends only when prose follows the blocks. Every other format writes all its calls
+    /// as one value, complete when it parses.
+    pub fn call_ends_turn(&self, text: &str) -> bool {
+        const OPEN: &str = "<tool_call>";
+        const CLOSE: &str = "</tool_call>";
+        if !self.xml {
+            return true;
+        }
+        let Some(at) = text.rfind(CLOSE) else {
+            return true;
+        };
+        let after = text[at + CLOSE.len()..].trim();
+        !after.is_empty() && !OPEN.starts_with(after) && !after.starts_with(OPEN)
+    }
+
     pub fn new(tool_choice: ToolChoice, tools: Option<&[crate::Tool]>) -> anyhow::Result<Self> {
         let known_tool_names = tools.map(|t| {
             t.iter()
@@ -418,5 +435,57 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].function.name, "get_weather");
         assert_eq!(calls[0].function.arguments, r#"{"city":"Paris"}"#);
+    }
+    const WEATHER: &str = "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>";
+    const CLOCK: &str = "<tool_call>\n<function=get_time>\n<parameter=timezone>\nAsia/Tokyo\n</parameter>\n</function>\n</tool_call>";
+
+    #[test]
+    fn a_closed_call_does_not_end_a_qwen_turn_until_prose_follows() {
+        let tools = [tool("get_weather")];
+        let xml = matcher(ToolChoice::Auto, &tools, true);
+        // Another call may follow a closed one: nothing, or the start of its opener, is no end.
+        assert!(!xml.call_ends_turn(WEATHER));
+        assert!(!xml.call_ends_turn(&format!("{WEATHER}\n")));
+        assert!(!xml.call_ends_turn(&format!("{WEATHER}<tool")));
+        assert!(!xml.call_ends_turn(&format!("{WEATHER}<tool_call>\n<function=get_ti")));
+        // Prose after the calls is the end of the turn.
+        assert!(xml.call_ends_turn(&format!("{WEATHER}\nDone. The weather is fine.")));
+        // A format whose calls are one value ends the turn when that value parses.
+        let json = matcher(ToolChoice::Auto, &tools, false);
+        assert!(json.call_ends_turn(WEATHER));
+    }
+
+    #[test]
+    fn parallel_calls_each_have_their_own_id_and_their_own_arguments() {
+        let tools = [tool("get_weather"), tool("get_time")];
+        let auto = Arc::new(matcher(ToolChoice::Auto, &tools, true));
+        let (text, calls) =
+            parse_text_tools(&format!("{WEATHER}{CLOCK}{WEATHER}"), Some(auto)).unwrap();
+        assert_eq!(text, None);
+        assert_eq!(calls.len(), 3);
+        let names: Vec<_> = calls.iter().map(|c| c.function.name.as_str()).collect();
+        assert_eq!(names, ["get_weather", "get_time", "get_weather"]);
+        let indexes: Vec<_> = calls.iter().map(|c| c.index).collect();
+        assert_eq!(indexes, [0, 1, 2]);
+        let ids: std::collections::HashSet<_> = calls.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids.len(), 3);
+        assert_eq!(calls[0].function.arguments, r#"{"city":"Paris"}"#);
+        assert_eq!(calls[1].function.arguments, r#"{"timezone":"Asia/Tokyo"}"#);
+    }
+
+    #[test]
+    fn a_call_cut_short_is_not_a_call_and_its_siblings_still_are() {
+        let tools = [tool("get_weather"), tool("get_time")];
+        let auto = Arc::new(matcher(ToolChoice::Auto, &tools, true));
+        // The second block never closed: only the first is a call.
+        let cut = "<tool_call>\n<function=get_time>\n<parameter=timezone>\nAsia/To";
+        let (_, calls) = parse_text_tools(&format!("{WEATHER}{cut}"), Some(auto.clone())).unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].function.name, "get_weather");
+        // A call to an unknown tool is dropped and the known one stays.
+        let ghost = "<tool_call>\n<function=launch>\n</function>\n</tool_call>";
+        let (_, calls) = parse_text_tools(&format!("{ghost}{CLOCK}"), Some(auto)).unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].function.name, "get_time");
     }
 }

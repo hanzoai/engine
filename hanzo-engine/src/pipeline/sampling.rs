@@ -151,6 +151,7 @@ pub(crate) async fn finish_or_add_toks_to_seq(
                 t.prefix_could_be_tool(d.as_str())?;
 
             if tool_use_is_done
+                && t.call_ends_turn(d)
                 && parse_text_tools(d, seq.tools.clone()).is_ok_and(|(_, calls)| !calls.is_empty())
             {
                 seq.set_state(SequenceState::Done(StopReason::Eos));
@@ -260,13 +261,26 @@ pub(crate) async fn finish_or_add_toks_to_seq(
                         (content_delta, reasoning_delta, tool_calls)
                     } else {
                         // A call's own text is not content.
-                        let (content_delta, tool_calls) = parse_streaming_text_and_tool_calls(
+                        let (content_delta, mut tool_calls) = parse_streaming_text_and_tool_calls(
                             seq.get_response_content_delta(),
                             delta.as_str(),
                             seq.reasoning_mode().is_some(),
                             seq.tools.clone(),
                         )?;
-                        if !tool_calls.is_empty() {
+                        // Each call of the turn has its own index, whichever chunk carries it.
+                        for call in &mut tool_calls {
+                            call.index += seq.streamed_calls;
+                        }
+                        seq.streamed_calls += tool_calls.len();
+                        let turn_over = seq
+                            .tools
+                            .as_ref()
+                            .is_some_and(|t| t.call_ends_turn(delta.as_str()));
+                        let ended =
+                            matches!(is_done, Some(StopReason::Eos | StopReason::StopTok(_)));
+                        if seq.streamed_calls > 0
+                            && ((!tool_calls.is_empty() && turn_over) || ended)
+                        {
                             is_done = Some(StopReason::ToolCalls);
                         }
                         (content_delta, seq.get_reasoning_content_delta(), tool_calls)
@@ -707,7 +721,11 @@ pub async fn sample_sequence(
         )?
     };
 
+    // The request's grammar describes the answer: the think block is written free, and the
+    // grammar starts at the token after its close.
+    let answering = seq.grammar_binds();
     let bias_if_not_allowed = match &mut seq.recognizer {
+        SequenceRecognizer::Llguidance(_) if !answering => None,
         SequenceRecognizer::Llguidance(ref mut llg) => {
             if !llg.is_stopped()
                 && llg
@@ -769,6 +787,7 @@ pub async fn sample_sequence(
     };
 
     match seq.recognizer {
+        SequenceRecognizer::Llguidance(_) if !answering => {}
         SequenceRecognizer::Llguidance(ref mut llg) => {
             if !llg.is_stopped() {
                 llg.consume_token(second_logprobs_response.token)
@@ -857,6 +876,109 @@ mod tests {
         seq.set_thinking_budget(0, vec![4, 2]);
         // Greedy would pick 1; the close's first token comes out instead.
         assert_eq!(draw(&mut seq, &shared_rng(0)).await, 4);
+    }
+
+    /// A byte-level tokenizer whose only extra tokens are the think tags: every byte is a token.
+    fn byte_tokenizer() -> tokenizers::Tokenizer {
+        use tokenizers::pre_tokenizers::byte_level::ByteLevel;
+
+        let mut alphabet: Vec<char> = ByteLevel::alphabet().into_iter().collect();
+        alphabet.sort();
+        let vocab: serde_json::Map<String, serde_json::Value> = alphabet
+            .iter()
+            .enumerate()
+            .map(|(id, c)| (c.to_string(), serde_json::json!(id)))
+            .collect();
+        let special = |id: usize, content: &str| {
+            serde_json::json!({"id": id, "content": content, "single_word": false, "lstrip": false,
+                "rstrip": false, "normalized": false, "special": true})
+        };
+        let n = alphabet.len();
+        let byte_level = serde_json::json!({"type": "ByteLevel", "add_prefix_space": false,
+            "trim_offsets": true, "use_regex": true});
+        serde_json::json!({
+            "version": "1.0", "truncation": null, "padding": null,
+            "added_tokens": [special(n, "<think>"), special(n + 1, "</think>")],
+            "normalizer": null, "pre_tokenizer": byte_level, "post_processor": null,
+            "decoder": byte_level,
+            "model": {"type": "BPE", "vocab": vocab, "merges": []},
+        })
+        .to_string()
+        .parse()
+        .unwrap()
+    }
+
+    fn json_object_recognizer(tokenizer: &tokenizers::Tokenizer) -> SequenceRecognizer {
+        let factory = crate::pipeline::llg::build_llg_factory(tokenizer.clone()).unwrap();
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {"a": {"type": "integer"}},
+            "required": ["a"],
+            "additionalProperties": false
+        });
+        let grammar = crate::pipeline::llg::llg_grammar_from_constraint(
+            &crate::Constraint::JsonSchema(schema),
+        )
+        .unwrap()
+        .unwrap();
+        SequenceRecognizer::Llguidance(Box::new(
+            crate::pipeline::llg::constraint_from_llg_grammar(&factory, grammar).unwrap(),
+        ))
+    }
+
+    /// Draws one token from logits that put everything on `favoured`.
+    async fn draw_favouring(seq: &mut Sequence, vocab: usize, favoured: u32) -> u32 {
+        let mut logits = vec![0f32; vocab];
+        logits[favoured as usize] = 10.0;
+        let logits = Tensor::from_vec(logits, (1, 1, vocab), &hanzo_ml::Device::Cpu).unwrap();
+        sample_sequence(logits, seq, false, shared_rng(0), false, false, false)
+            .await
+            .unwrap()
+            .token
+    }
+
+    fn feed(seq: &mut Sequence, token: u32, text: &str) {
+        let logprobs = crate::sampler::Logprobs {
+            token,
+            logprob: 0.0,
+            bytes: None,
+            top_logprobs: None,
+        };
+        seq.add_token(logprobs, text.as_bytes().to_vec(), &None);
+    }
+
+    #[tokio::test]
+    async fn a_request_grammar_waits_out_the_think_block_and_then_binds_the_answer() {
+        let tokenizer = byte_tokenizer();
+        let vocab = tokenizer.get_vocab_size(true);
+        let id = |t: &str| tokenizer.token_to_id(t).unwrap();
+        let (x, close) = (id("x"), id("</think>"));
+
+        let mut seq = crate::sequence::test_sequence(vec![1, 2], None);
+        seq.recognizer = json_object_recognizer(&tokenizer);
+        seq.enable_reasoning(
+            crate::reasoning_parsers::ReasoningMode::TagBased,
+            Box::new(crate::reasoning_parsers::TagReasoningContext::new_in_think_block()),
+        );
+        // Inside the think block the model writes what it likes, `x` is no JSON.
+        assert_eq!(draw_favouring(&mut seq, vocab, x).await, x);
+        feed(&mut seq, x, "x");
+        // The close is the model's own token, taken though the grammar has no `</think>`.
+        assert_eq!(draw_favouring(&mut seq, vocab, close).await, close);
+        feed(&mut seq, close, "</think>");
+        // The answer starts the grammar fresh: `x` is refused, an object opens.
+        let first = draw_favouring(&mut seq, vocab, x).await;
+        assert_ne!(first, x);
+        let opened = tokenizer.id_to_token(first).unwrap();
+        assert!(
+            ["{", "Ġ", "Ċ", "ĉ", "č"].contains(&opened.as_str()),
+            "opened with {opened}"
+        );
+
+        // A prompt that wrote no think block is all answer: the grammar binds from the first token.
+        let mut seq = crate::sequence::test_sequence(vec![1, 2], None);
+        seq.recognizer = json_object_recognizer(&tokenizer);
+        assert_ne!(draw_favouring(&mut seq, vocab, x).await, x);
     }
 
     #[test]

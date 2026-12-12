@@ -609,6 +609,8 @@ pub struct Sequence {
     /// (as opposed to a user-specified grammar). Used to safely deactivate
     /// the grammar when the tool call body is complete.
     tool_grammar_active: bool,
+    /// Tool calls already sent on the stream: the next call's index.
+    pub(crate) streamed_calls: usize,
 
     // Unified reasoning parser (think tags, channel tags, or Harmony)
     reasoning_parser: Option<Box<dyn ReasoningParser>>,
@@ -721,6 +723,7 @@ impl Sequence {
             ),
             tools,
             tool_grammar_active: false,
+            streamed_calls: 0,
             sequence_stepping_type,
             return_raw_logits,
             token_offset: 0,
@@ -1137,10 +1140,17 @@ impl Sequence {
             .is_some_and(|parser| parser.in_reasoning())
     }
 
+    /// Whether the sequence's grammar binds the next token. A request grammar describes the
+    /// answer, so it is idle while the sequence is inside its think block; a tool call's grammar
+    /// opens only in an answer, so it always binds.
+    pub(crate) fn grammar_binds(&self) -> bool {
+        self.is_tool_grammar_active() || !self.in_reasoning()
+    }
+
     /// Caps the think block at `budget` generated tokens. When they are spent
     /// and the block is still open, `close` is written into the stream as ordinary generated
-    /// tokens, on the same state, and the answer follows. A sequence under a grammar is not
-    /// forced: the close would break the grammar.
+    /// tokens, on the same state, and the answer follows. A request grammar is idle inside the
+    /// block, so the close never meets it.
     pub fn set_thinking_budget(&mut self, budget: usize, close: Vec<u32>) {
         self.thinking.budget = Some(budget);
         self.thinking.close = close;
@@ -1152,11 +1162,7 @@ impl Sequence {
             .thinking
             .budget
             .is_some_and(|budget| self.thinking.spent >= budget);
-        if spent
-            && self.thinking.forced.is_empty()
-            && self.in_reasoning()
-            && matches!(self.recognizer, SequenceRecognizer::None)
-        {
+        if spent && self.thinking.forced.is_empty() && self.in_reasoning() {
             let close = self.thinking.close.clone();
             self.thinking.forced.extend(close);
         }
@@ -2216,6 +2222,25 @@ mod tests {
             Some("Let me think\n\nTime is up, answering.\n")
         );
         assert_eq!(seq.get_response_content().as_deref(), Some("\n\n42"));
+    }
+
+    #[test]
+    fn a_request_grammar_binds_the_answer_and_not_the_think_block() {
+        let mut seq = thinking_sequence();
+        assert!(!seq.grammar_binds());
+        push(&mut seq, 10, "weighing the schema");
+        assert!(!seq.grammar_binds());
+        // The `</think>` token itself is still sampled free; the next token is the answer's.
+        push(&mut seq, 11, "</think>");
+        assert!(seq.grammar_binds());
+        push(&mut seq, 12, "{");
+        assert!(seq.grammar_binds());
+        // A prompt that wrote no think block is all answer.
+        assert!(test_sequence(vec![1], None).grammar_binds());
+        // A tool call's grammar opens in an answer and binds wherever it is.
+        let mut seq = thinking_sequence();
+        seq.set_tool_grammar_active(true);
+        assert!(seq.grammar_binds());
     }
 
     #[test]

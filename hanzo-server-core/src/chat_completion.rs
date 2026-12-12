@@ -331,6 +331,9 @@ impl futures::Stream for ChatCompletionStreamer {
                 if let Some(tail) = self.tail.take() {
                     return Poll::Ready(Some(Event::default().json_data(tail)));
                 }
+                if let Some(message) = self.unstructured.take() {
+                    return Poll::Ready(Some(Ok(error_event(model_error(&message)))));
+                }
                 // https://platform.openai.com/docs/api-reference/completions/create
                 // If true, returns a stream of events that happen during the Run as server-sent events, terminating when the Run enters a terminal state with a data: [DONE] message.
                 self.done_state = DoneState::Done;
@@ -377,6 +380,9 @@ impl futures::Stream for ChatCompletionStreamer {
 
                     let this = &mut *self;
                     this.first_call.chunk(&mut response);
+                    if let Some(message) = this.structured.chunk(&response) {
+                        this.unstructured = Some(message);
+                    }
 
                     if let Some(on_chunk) = &this.on_chunk {
                         response = on_chunk(response);
@@ -479,7 +485,13 @@ impl ChatCompletionResponder {
             response
         };
         match self {
-            Self::Json(response) => Self::Json(frame(response)),
+            Self::Json(response) => {
+                let response = frame(response);
+                match framing.unstructured(&response) {
+                    Some(message) => Self::ModelError(message, response),
+                    None => Self::Json(response),
+                }
+            }
             Self::ModelError(msg, response) => Self::ModelError(msg, frame(response)),
             other => other,
         }
@@ -1204,6 +1216,10 @@ pub async fn chatcompletions(
             .and_then(|o| o.include_usage)
             .unwrap_or(false),
         single_call: oairequest.parallel_tool_calls == Some(false),
+        structured: matches!(
+            oairequest.response_format,
+            Some(ResponseFormat::JsonSchema { .. } | ResponseFormat::JsonObject)
+        ),
     };
     if matches!(oairequest.agent_permission, Some(AgentPermission::Ask)) && !is_streaming {
         return ChatCompletionResponder::ValidationError(Box::new(JsonError::new(
