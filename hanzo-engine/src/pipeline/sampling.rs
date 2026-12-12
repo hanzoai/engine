@@ -133,6 +133,16 @@ pub(crate) async fn finish_or_add_toks_to_seq(
     let tok_env = metadata.tok_env().ok_or(hanzo_ml::Error::Msg(
         "`finish_or_add_toks_to_seq` requires the pipeline to have a token trie".to_string(),
     ))?;
+    // Belt-and-suspenders: if a request grammar (not a mid-stream tool grammar) reached its
+    // stop state by consuming its own EOS token, terminate as EOS before appending that token.
+    if is_done.is_none()
+        && !seq.is_tool_grammar_active()
+        && matches!(&seq.recognizer, SequenceRecognizer::Llguidance(llg) if llg.is_stopped())
+        && logprobs.token == tok_env.tok_trie().eos_token()
+    {
+        seq.set_state(SequenceState::Done(StopReason::Eos));
+        is_done = Some(StopReason::Eos);
+    }
     // Include special tokens when tool calling is active (so tool parsers can see
     // delimiters like <tool_call>, [TOOL_CALLS], <|python_tag|>) or when think tag
     // mode is enabled (so <think>/<\/think> delimiters are visible in the output).
@@ -931,7 +941,7 @@ mod tests {
     }
 
     fn json_object_recognizer(tokenizer: &tokenizers::Tokenizer) -> SequenceRecognizer {
-        let factory = crate::pipeline::llg::build_llg_factory(tokenizer.clone()).unwrap();
+        let factory = crate::pipeline::llg::build_llg_factory(tokenizer.clone(), None).unwrap();
         let schema = serde_json::json!({
             "type": "object",
             "properties": {"a": {"type": "integer"}},
