@@ -331,6 +331,9 @@ impl futures::Stream for ChatCompletionStreamer {
                 if let Some(tail) = self.tail.take() {
                     return Poll::Ready(Some(Event::default().json_data(tail)));
                 }
+                if let Some(message) = self.unstructured.take() {
+                    return Poll::Ready(Some(Ok(error_event(model_error(&message)))));
+                }
                 // https://platform.openai.com/docs/api-reference/completions/create
                 // If true, returns a stream of events that happen during the Run as server-sent events, terminating when the Run enters a terminal state with a data: [DONE] message.
                 self.done_state = DoneState::Done;
@@ -377,6 +380,9 @@ impl futures::Stream for ChatCompletionStreamer {
 
                     let this = &mut *self;
                     this.first_call.chunk(&mut response);
+                    if let Some(message) = this.structured.chunk(&response) {
+                        this.unstructured = Some(message);
+                    }
 
                     if let Some(on_chunk) = &this.on_chunk {
                         response = on_chunk(response);
@@ -479,7 +485,13 @@ impl ChatCompletionResponder {
             response
         };
         match self {
-            Self::Json(response) => Self::Json(frame(response)),
+            Self::Json(response) => {
+                let response = frame(response);
+                match framing.unstructured(&response) {
+                    Some(message) => Self::ModelError(message, response),
+                    None => Self::Json(response),
+                }
+            }
             Self::ModelError(msg, response) => Self::ModelError(msg, frame(response)),
             other => other,
         }
@@ -661,7 +673,26 @@ pub async fn parse_request(
     } else {
         oairequest.tools
     };
-    let template = controls::template(&reasoning, defaults)?;
+    let mut template = controls::template(&reasoning, defaults)?;
+    // When a top-level structured output constraint (json_object, json_schema, or
+    // explicit grammar) is active and the caller did not explicitly request thinking,
+    // disable thinking in the chat template so the template does not emit an unclosed
+    // `<think>` block whose constrained JSON output would be misclassified into
+    // `reasoning_content` with `content: null`.
+    let structured_thinking = resolve_structured_thinking(
+        template.enable_thinking,
+        reasoning.enable_thinking,
+        reasoning.reasoning_effort.is_some(),
+        oairequest.grammar.as_ref(),
+        oairequest.response_format.as_ref(),
+    );
+    if structured_thinking == Some(false) && template.enable_thinking != Some(false) {
+        // Clear any server-default `reasoning_effort` so templates such as Qwen4/Zen7
+        // do not raise `Conflicting thinking settings: enable_thinking=false with reasoning_effort=...`.
+        template.reasoning_effort = None;
+        template.thinking = false;
+    }
+    template.enable_thinking = structured_thinking;
 
     let stop_toks = convert_stop_tokens(oairequest.stop_seqs);
 
@@ -1184,6 +1215,11 @@ pub async fn chatcompletions(
     oairequest.code_execution_permission = None;
 
     let is_streaming = oairequest.stream.unwrap_or(false);
+    let structured_schema = match &oairequest.response_format {
+        Some(ResponseFormat::JsonSchema { json_schema }) => Some(json_schema.schema.clone()),
+        Some(ResponseFormat::JsonObject) => Some(json!({"type": "object"})),
+        _ => None,
+    };
     let framing = Framing {
         model: defaults.served_name.clone(),
         include_usage: oairequest
@@ -1192,6 +1228,8 @@ pub async fn chatcompletions(
             .and_then(|o| o.include_usage)
             .unwrap_or(false),
         single_call: oairequest.parallel_tool_calls == Some(false),
+        structured: structured_schema.is_some(),
+        structured_schema,
     };
     if matches!(oairequest.agent_permission, Some(AgentPermission::Ask)) && !is_streaming {
         return ChatCompletionResponder::ValidationError(Box::new(JsonError::new(
@@ -1558,5 +1596,127 @@ mod nano_tools_tests {
         assert_eq!(t2_calls[2].function.arguments, "{}");
         // Verify Turn 3 tool_call_id preserved
         assert_eq!(msgs[11].tool_call_id.as_deref(), Some("call_6"));
+    }
+
+    #[test]
+    fn structured_response_format_disables_default_thinking_unless_explicit() {
+        let json_obj = ResponseFormat::JsonObject;
+        let json_schema = ResponseFormat::JsonSchema {
+            json_schema: JsonSchemaResponseFormat {
+                name: "out".to_string(),
+                schema: serde_json::json!({"type": "object"}),
+            },
+        };
+        let text = ResponseFormat::Text;
+        let grm = Grammar::Regex("[0-9]+".to_string());
+
+        // Implicit thinking defaults to Some(false) for JsonObject, JsonSchema, and Grammar.
+        assert_eq!(
+            resolve_structured_thinking(None, None, false, None, Some(&json_obj)),
+            Some(false)
+        );
+        assert_eq!(
+            resolve_structured_thinking(Some(true), None, false, None, Some(&json_schema)),
+            Some(false)
+        );
+        assert_eq!(
+            resolve_structured_thinking(None, None, false, Some(&grm), None),
+            Some(false)
+        );
+
+        // Explicit caller enable_thinking=true or reasoning_effort is preserved.
+        assert_eq!(
+            resolve_structured_thinking(Some(true), Some(true), false, None, Some(&json_obj)),
+            Some(true)
+        );
+        assert_eq!(
+            resolve_structured_thinking(Some(true), None, true, None, Some(&json_schema)),
+            Some(true)
+        );
+
+        // Plain Text / None preserves template default.
+        assert_eq!(
+            resolve_structured_thinking(Some(true), None, false, None, Some(&text)),
+            Some(true)
+        );
+        assert_eq!(
+            resolve_structured_thinking(None, None, false, None, None),
+            None
+        );
+    }
+
+    #[test]
+    fn multi_round_out_of_order_tool_results_mixed_outcomes_and_parallel_flag() {
+        use crate::openai::ChatCompletionRequest;
+
+        let req_json = serde_json::json!({
+            "model": "zen7",
+            "parallel_tool_calls": true,
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "quote_card",
+                    "strict": true,
+                    "schema": {
+                        "type": "object",
+                        "properties": {
+                            "symbol": {"type": "string"},
+                            "price": {"type": "number"},
+                            "stance": {"type": "string", "enum": ["bull", "bear", "neutral"]}
+                        },
+                        "required": ["symbol", "price", "stance"],
+                        "additionalProperties": false
+                    }
+                }
+            },
+            "messages": [
+                {"role": "user", "content": "Fetch AAPL and USD/EUR in parallel, then summarize."},
+                {
+                    "role": "assistant",
+                    "content": null,
+                    "reasoning_content": "Dispatching both lookups concurrently.",
+                    "tool_calls": [
+                        {"id": "call_quote_1", "type": "function", "function": {"name": "get_quote", "arguments": "{\"symbol\":\"AAPL\"}"}},
+                        {"id": "call_fx_2", "type": "function", "function": {"name": "get_fx_rate", "arguments": "{\"base\":\"USD\",\"quote\":\"EUR\"}"}}
+                    ]
+                },
+                {"role": "tool", "tool_call_id": "call_fx_2", "name": "get_fx_rate", "content": "{\"error\":\"upstream timeout\"}"},
+                {"role": "tool", "tool_call_id": "call_quote_1", "name": "get_quote", "content": "{\"symbol\":\"AAPL\",\"price\":225.5}"}
+            ]
+        });
+
+        let req: ChatCompletionRequest = serde_json::from_value(req_json)
+            .expect("out-of-order parallel tool results + strict json_schema must deserialize");
+        assert_eq!(req.parallel_tool_calls, Some(true));
+        assert!(matches!(
+            req.response_format,
+            Some(crate::openai::ResponseFormat::JsonSchema { .. })
+        ));
+        let msgs = req.messages.left().expect("messages");
+        assert_eq!(msgs.len(), 4);
+        assert_eq!(msgs[2].tool_call_id.as_deref(), Some("call_fx_2"));
+        assert_eq!(msgs[3].tool_call_id.as_deref(), Some("call_quote_1"));
+    }
+}
+
+fn resolve_structured_thinking(
+    template_enable_thinking: Option<bool>,
+    explicit_enable_thinking: Option<bool>,
+    has_explicit_reasoning_effort: bool,
+    grammar: Option<&Grammar>,
+    response_format: Option<&ResponseFormat>,
+) -> Option<bool> {
+    let has_structured_constraint = grammar.is_some()
+        || matches!(
+            response_format,
+            Some(ResponseFormat::JsonObject | ResponseFormat::JsonSchema { .. })
+        );
+    if has_structured_constraint
+        && explicit_enable_thinking.is_none()
+        && !has_explicit_reasoning_effort
+    {
+        Some(false)
+    } else {
+        template_enable_thinking
     }
 }

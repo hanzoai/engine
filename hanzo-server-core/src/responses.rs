@@ -1734,6 +1734,8 @@ pub async fn create_response(
         model: defaults.served_name.clone(),
         include_usage: false,
         single_call: oairequest.parallel_tool_calls == Some(false),
+        structured: false,
+        structured_schema: None,
     };
 
     // Handle background processing

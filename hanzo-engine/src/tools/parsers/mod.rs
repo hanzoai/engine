@@ -94,6 +94,46 @@ static PARSERS: std::sync::LazyLock<Vec<Box<dyn ToolFormatParser>>> =
         ]
     });
 
+/// Known tool-call opener delimiters across supported model families.
+const TOOL_CALL_OPENERS: &[&str] = &[
+    "<|tool_call>",
+    "<tool_calls>",
+    "<tool_call>",
+    "<|python_tag|>",
+    "[TOOL_CALLS]",
+    "<｜tool▁call▁begin｜>",
+];
+
+/// Returns the earliest byte offset in `text` where either a complete tool-call opener
+/// begins OR a trailing suffix of `text` is a partial prefix of a known tool-call opener.
+///
+/// Used by streaming tool/content separation to flush plain answer text immediately while
+/// holding any potential opener across token boundaries.
+pub fn find_opener_or_partial_suffix(text: &str) -> Option<usize> {
+    let mut earliest: Option<usize> = None;
+
+    for opener in TOOL_CALL_OPENERS {
+        if let Some(pos) = text.find(opener) {
+            earliest = Some(earliest.map_or(pos, |e| e.min(pos)));
+        }
+    }
+
+    let text_bytes = text.as_bytes();
+    for opener in TOOL_CALL_OPENERS {
+        let opener_bytes = opener.as_bytes();
+        let max_suffix = (opener_bytes.len().saturating_sub(1)).min(text_bytes.len());
+        for suffix_len in (1..=max_suffix).rev() {
+            let start = text_bytes.len() - suffix_len;
+            if text.is_char_boundary(start) && text_bytes[start..] == opener_bytes[..suffix_len] {
+                earliest = Some(earliest.map_or(start, |e| e.min(start)));
+                break;
+            }
+        }
+    }
+
+    earliest
+}
+
 /// Check whether `text` could contain a tool call prefix from any supported
 /// format.
 pub fn contains_tool_call_prefix(text: &str) -> bool {
@@ -101,18 +141,38 @@ pub fn contains_tool_call_prefix(text: &str) -> bool {
 }
 
 /// Build a tool call grammar for the first matching format detected in
-/// `text`.  Returns `None` if no format matches or if the format is not
-/// yet ready for grammar activation (e.g. DeepSeek before the JSON fence).
+/// `text`.  Returns `None` if no format matches, if every matching block in
+/// `text` is already closed (so grammar does not spuriously re-activate between
+/// parallel tool calls), or if the format is not yet ready for grammar
+/// activation (e.g. DeepSeek before the JSON fence).
 pub fn build_tool_call_grammar(text: &str, tools: &[Tool]) -> Option<TopLevelGrammar> {
     for parser in PARSERS.iter() {
-        if parser.could_be_tool_call(text) {
-            // DeepSeek: wait until the JSON fence is present so we don't
-            // activate grammar before the function name is complete.
-            if parser.format() == ToolCallFormat::DeepSeek && !text.contains("```json\n") {
-                return None;
-            }
-            return Some(parser.tool_call_grammar(tools, text));
+        if !parser.could_be_tool_call(text) {
+            continue;
         }
+        // Strip already-completed tool call blocks so a closed first call does
+        // not re-trigger grammar activation before the second call's opener.
+        // Only treat `parse` output as complete if it is non-empty valid JSON
+        // (e.g. `LlamaParser::parse("<|python_tag|>")` returns `Some("")` for
+        // a bare opener).
+        let unclosed = match parser.parse(text, tools).ok().flatten() {
+            Some(ref parsed)
+                if !parsed.trim().is_empty()
+                    && serde_json::from_str::<serde_json::Value>(parsed).is_ok() =>
+            {
+                parser.outside(text)
+            }
+            _ => text.to_string(),
+        };
+        if !parser.could_be_tool_call(&unclosed) {
+            continue;
+        }
+        // DeepSeek: wait until the JSON fence is present in the unclosed call
+        // so we don't activate grammar before the function name is complete.
+        if parser.format() == ToolCallFormat::DeepSeek && !unclosed.contains("```json\n") {
+            return None;
+        }
+        return Some(parser.tool_call_grammar(tools, &unclosed));
     }
     None
 }

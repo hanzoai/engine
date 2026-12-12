@@ -2,10 +2,12 @@ pub(crate) mod grammar;
 pub(crate) mod parsers;
 mod request;
 mod response;
+pub mod stream;
 
 use hanzo_ml::Result;
 pub use request::*;
 pub use response::*;
+pub use stream::{ToolStreamState, ToolStreamStep};
 use serde::de::{self, Deserializer, MapAccess, Visitor};
 use serde_json::{Map, Value};
 use std::collections::HashMap;
@@ -36,6 +38,8 @@ pub struct ToolCallingMatcher {
     tools: Option<Arc<Vec<crate::Tool>>>,
     /// The model writes calls as Qwen XML, which the JSON call grammar would corrupt.
     xml: bool,
+    /// Whether the request permits emitting multiple tool calls in a single turn.
+    parallel_tool_calls: bool,
 }
 
 // Same as CalledFunction, but has different cases for variations on the names
@@ -87,10 +91,10 @@ where
 
 /// Fixup potentially broken JSON
 /// 1) allow/handle arguments as maps in quotations
-fn fix_broken_json(raw: &str) -> anyhow::Result<String> {
-    // Only apply the fix if the first pattern matches - otherwise we might corrupt valid JSON
-    // where arguments is a properly escaped string containing `}`
-    if raw.contains(r#""arguments":"{"#) {
+pub(crate) fn fix_broken_json(raw: &str) -> anyhow::Result<String> {
+    // Only apply the fix if both patterns match - otherwise we might corrupt valid JSON
+    // where arguments is a properly escaped string or a malformed inner JSON string.
+    if raw.contains(r#""arguments":"{"#) && raw.contains(r#"}"}"#) {
         // 1) Delete the opening quote that shouldn't be there
         let tmp = raw.replacen(r#""arguments":"{"#, r#""arguments":{"#, 1);
         // 2) Delete the closing quote that matches it
@@ -127,6 +131,23 @@ impl ToolCallingMatcher {
         }
     }
 
+    /// Whether a complete call in `text` ends the model's turn. Qwen XML writes its calls one
+    /// block after another and ends the turn itself, so the first closed block is not the last:
+    /// the turn ends only when prose follows the blocks. Every other format writes all its calls
+    /// as one value, complete when it parses.
+    pub fn call_ends_turn(&self, text: &str) -> bool {
+        const OPEN: &str = "<tool_call>";
+        const CLOSE: &str = "</tool_call>";
+        if !self.xml {
+            return true;
+        }
+        let Some(at) = text.rfind(CLOSE) else {
+            return true;
+        };
+        let after = text[at + CLOSE.len()..].trim();
+        !after.is_empty() && !OPEN.starts_with(after) && !after.starts_with(OPEN)
+    }
+
     pub fn new(tool_choice: ToolChoice, tools: Option<&[crate::Tool]>) -> anyhow::Result<Self> {
         let known_tool_names = tools.map(|t| {
             t.iter()
@@ -139,6 +160,7 @@ impl ToolCallingMatcher {
             known_tool_names,
             tools: tools_arc,
             xml: false,
+            parallel_tool_calls: true,
         })
     }
 
@@ -147,6 +169,37 @@ impl ToolCallingMatcher {
     pub fn with_xml_calls(mut self, xml: bool) -> Self {
         self.xml = xml;
         self
+    }
+
+    /// Controls whether multiple parallel tool calls may be emitted in one turn.
+    pub fn with_parallel_tool_calls(mut self, parallel: bool) -> Self {
+        self.parallel_tool_calls = parallel;
+        self
+    }
+
+    /// Returns `true` when multiple parallel tool calls are permitted in one turn.
+    pub fn parallel_tool_calls(&self) -> bool {
+        self.parallel_tool_calls
+    }
+
+    /// Returns `true` when `tool_choice` is `None`.
+    pub fn is_none_choice(&self) -> bool {
+        matches!(self.tool_choice, ToolChoice::None)
+    }
+
+    /// Returns `true` when `text` starts like a bare JSON tool call (object or array) that is
+    /// still incomplete and could complete into a valid call.
+    pub fn could_be_raw_json_tool_prefix(&self, text: &str) -> bool {
+        if self.is_none_choice() {
+            return false;
+        }
+        let trimmed = text.trim_start();
+        if !(trimmed.starts_with('{') || trimmed.starts_with('[')) {
+            return false;
+        }
+        let (obj_possible, _) = could_be_json::<CalledFunctionParameters>(trimmed);
+        let (arr_possible, _) = could_be_json::<Vec<CalledFunctionParameters>>(trimmed);
+        obj_possible || arr_possible
     }
 
     fn tools(&self) -> &[crate::Tool] {
@@ -250,13 +303,39 @@ impl ToolCallingMatcher {
                     })
                 })
                 .collect::<anyhow::Result<Vec<_>>>()?
+        } else if let Ok(Value::Array(items)) = serde_json::from_str::<Value>(&message) {
+            // Resilient element-by-element parsing: one malformed sibling call must not
+            // discard valid parallel tool calls in the same turn.
+            let mut parsed = Vec::new();
+            for item in items {
+                match serde_json::from_value::<CalledFunctionParameters>(item) {
+                    Ok(deser) => {
+                        let id = format!("call-{}", Uuid::new_v4());
+                        parsed.push(ToolCallResponse {
+                            index: parsed.len(),
+                            id,
+                            tp: ToolCallType::Function,
+                            function: CalledFunction {
+                                name: deser.name,
+                                arguments: serde_json::to_string(&deser.parameters)?,
+                            },
+                        });
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            "Skipping malformed tool call element in parallel batch: {err}"
+                        );
+                    }
+                }
+            }
+            parsed
         } else {
             // A call that `must_call` required and did not come is the caller's to refuse, once
             // the output is complete (`FORCED_CALL_DECLINED`); text mid-stream is not an error.
             return Ok(Vec::new());
         };
 
-        // Filter out hallucinated tool names.
+        // Filter out hallucinated tool names and keep indices contiguous (`0, 1, ...`).
         if let Some(ref known) = self.known_tool_names {
             calls.retain(|tc| {
                 let valid = known.contains(&tc.function.name);
@@ -269,6 +348,9 @@ impl ToolCallingMatcher {
                 }
                 valid
             });
+            for (idx, tc) in calls.iter_mut().enumerate() {
+                tc.index = idx;
+            }
         }
 
         Ok(calls)
@@ -418,5 +500,57 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].function.name, "get_weather");
         assert_eq!(calls[0].function.arguments, r#"{"city":"Paris"}"#);
+    }
+    const WEATHER: &str = "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>";
+    const CLOCK: &str = "<tool_call>\n<function=get_time>\n<parameter=timezone>\nAsia/Tokyo\n</parameter>\n</function>\n</tool_call>";
+
+    #[test]
+    fn a_closed_call_does_not_end_a_qwen_turn_until_prose_follows() {
+        let tools = [tool("get_weather")];
+        let xml = matcher(ToolChoice::Auto, &tools, true);
+        // Another call may follow a closed one: nothing, or the start of its opener, is no end.
+        assert!(!xml.call_ends_turn(WEATHER));
+        assert!(!xml.call_ends_turn(&format!("{WEATHER}\n")));
+        assert!(!xml.call_ends_turn(&format!("{WEATHER}<tool")));
+        assert!(!xml.call_ends_turn(&format!("{WEATHER}<tool_call>\n<function=get_ti")));
+        // Prose after the calls is the end of the turn.
+        assert!(xml.call_ends_turn(&format!("{WEATHER}\nDone. The weather is fine.")));
+        // A format whose calls are one value ends the turn when that value parses.
+        let json = matcher(ToolChoice::Auto, &tools, false);
+        assert!(json.call_ends_turn(WEATHER));
+    }
+
+    #[test]
+    fn parallel_calls_each_have_their_own_id_and_their_own_arguments() {
+        let tools = [tool("get_weather"), tool("get_time")];
+        let auto = Arc::new(matcher(ToolChoice::Auto, &tools, true));
+        let (text, calls) =
+            parse_text_tools(&format!("{WEATHER}{CLOCK}{WEATHER}"), Some(auto)).unwrap();
+        assert_eq!(text, None);
+        assert_eq!(calls.len(), 3);
+        let names: Vec<_> = calls.iter().map(|c| c.function.name.as_str()).collect();
+        assert_eq!(names, ["get_weather", "get_time", "get_weather"]);
+        let indexes: Vec<_> = calls.iter().map(|c| c.index).collect();
+        assert_eq!(indexes, [0, 1, 2]);
+        let ids: std::collections::HashSet<_> = calls.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids.len(), 3);
+        assert_eq!(calls[0].function.arguments, r#"{"city":"Paris"}"#);
+        assert_eq!(calls[1].function.arguments, r#"{"timezone":"Asia/Tokyo"}"#);
+    }
+
+    #[test]
+    fn a_call_cut_short_is_not_a_call_and_its_siblings_still_are() {
+        let tools = [tool("get_weather"), tool("get_time")];
+        let auto = Arc::new(matcher(ToolChoice::Auto, &tools, true));
+        // The second block never closed: only the first is a call.
+        let cut = "<tool_call>\n<function=get_time>\n<parameter=timezone>\nAsia/To";
+        let (_, calls) = parse_text_tools(&format!("{WEATHER}{cut}"), Some(auto.clone())).unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].function.name, "get_weather");
+        // A call to an unknown tool is dropped and the known one stays.
+        let ghost = "<tool_call>\n<function=launch>\n</function>\n</tool_call>";
+        let (_, calls) = parse_text_tools(&format!("{ghost}{CLOCK}"), Some(auto)).unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].function.name, "get_time");
     }
 }

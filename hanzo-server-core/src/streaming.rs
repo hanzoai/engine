@@ -9,7 +9,7 @@ use tokio::sync::mpsc::Receiver;
 
 use crate::{
     error::ApiError,
-    shape::{FirstCall, Framing},
+    shape::{FirstCall, Framing, Structured},
     types::SharedState,
 };
 
@@ -49,6 +49,10 @@ pub struct BaseStreamer<R, C, D> {
     pub framing: Framing,
     /// Drops tool calls after the first when parallel calls are off.
     pub first_call: FirstCall,
+    /// Judges the answer of a `response_format` request as it streams.
+    pub structured: Structured,
+    /// Why the finished answer is not the JSON asked for: sent as an error before `[DONE]`.
+    pub unstructured: Option<String>,
     /// The usage chunk, sent just before `[DONE]` when `include_usage` is on.
     pub tail: Option<Value>,
 }
@@ -72,6 +76,8 @@ pub(crate) fn base_create_streamer<R, C, D>(
         on_chunk,
         on_done,
         first_call: FirstCall::new(framing.single_call),
+        structured: Structured::with_schema(framing.structured, framing.structured_schema.clone()),
+        unstructured: None,
         framing,
         tail: None,
     }

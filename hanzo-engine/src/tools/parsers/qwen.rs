@@ -48,10 +48,12 @@ impl ToolFormatParser for QwenParser {
     }
 
     fn tool_call_grammar(&self, tools: &[Tool], _text: &str) -> TopLevelGrammar {
-        // `</tool_call>` is matched as a special token via bare
-        // angle-bracket syntax (not a string literal).
+        // `</tool_call>` and `<tool_call>` are matched as special tokens via bare
+        // angle-bracket syntax (not string literals). Allow 1 or more parallel
+        // `<tool_call>` blocks in a single assistant turn.
         crate::tools::grammar::build_json_format_grammar(
-            r#"start: @json_body </tool_call>"#.to_string(),
+            r#"start: @json_body </tool_call> (/[ \t\r\n]*/ <tool_call> /[ \t\r\n]*/ @json_body </tool_call>)*"#
+                .to_string(),
             tools,
             "arguments",
             false,
@@ -66,21 +68,31 @@ impl ToolFormatParser for QwenParser {
 
     fn parse(&self, message: &str, tools: &[Tool]) -> hanzo_ml::Result<Option<String>> {
         let mut calls = Vec::new();
+        let mut first_unparsed: Option<String> = None;
         for caps in block().captures_iter(message) {
             let inner = caps.name("inner").unwrap().as_str();
             let call = if inner.starts_with("<function=") {
                 xml_call(inner, tools)
             } else {
-                serde_json::from_str::<Value>(inner).ok()
+                serde_json::from_str::<Value>(inner).ok().or_else(|| {
+                    crate::tools::fix_broken_json(inner)
+                        .ok()
+                        .and_then(|repaired| serde_json::from_str::<Value>(&repaired).ok())
+                })
             };
-            // A block that is neither is left for the caller's JSON repair to see.
+            // Preserve every valid call block; only fall back to raw text for JSON
+            // repair when no valid block was parsed at all.
             match call {
                 Some(call) => calls.push(call),
-                None => return Ok(Some(inner.to_string())),
+                None => {
+                    if first_unparsed.is_none() {
+                        first_unparsed = Some(inner.to_string());
+                    }
+                }
             }
         }
         Ok(match calls.len() {
-            0 => None,
+            0 => first_unparsed,
             1 => Some(calls.remove(0).to_string()),
             _ => Some(Value::Array(calls).to_string()),
         })
@@ -314,5 +326,38 @@ mod tests {
     #[test]
     fn text_without_a_block_is_not_a_call() {
         assert!(QwenParser.parse("no tools here", &[]).unwrap().is_none());
+    }
+
+    #[test]
+    fn qwen_tool_call_grammar_allows_parallel_tool_calls() {
+        let tools = vec![
+            Tool {
+                tp: crate::ToolType::Function,
+                function: crate::Function {
+                    name: "get_weather".to_string(),
+                    description: Some("Get weather".to_string()),
+                    parameters: None,
+                    strict: None,
+                },
+            },
+            Tool {
+                tp: crate::ToolType::Function,
+                function: crate::Function {
+                    name: "get_time".to_string(),
+                    description: Some("Get time".to_string()),
+                    parameters: None,
+                    strict: None,
+                },
+            },
+        ];
+        let grm = QwenParser.tool_call_grammar(&tools, "<tool_call>");
+        let lark = grm.grammars[0]
+            .lark_grammar
+            .as_deref()
+            .expect("qwen grammar must contain lark start rule");
+        assert!(
+            lark.contains("<tool_call>") && lark.contains(")*"),
+            "qwen grammar must allow repeated parallel <tool_call> blocks, got: {lark}"
+        );
     }
 }

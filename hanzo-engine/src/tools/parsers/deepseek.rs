@@ -30,6 +30,16 @@ impl ToolFormatParser for DeepSeekParser {
         super::ToolCallFormat::DeepSeek
     }
 
+    fn outside(&self, message: &str) -> String {
+        let re = DEEPSEEK_REGEX.get_or_init(|| {
+            Regex::new(
+                r"(?s)<｜tool▁call▁begin｜>function<｜tool▁sep｜>(?P<name>[^\n]+)\n```json\n(?P<json>.+?)\n```<｜tool▁call▁end｜>",
+            )
+            .unwrap()
+        });
+        re.replace_all(message, "").into_owned()
+    }
+
     /// Grammar activates after the ` ```json\n` fence.  Covers the JSON
     /// arguments object, closing ` ``` ` fence, and `<｜tool▁call▁end｜>`
     /// end delimiter (matched as a special token via bare angle-bracket

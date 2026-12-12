@@ -1,7 +1,7 @@
 //! What the client reads back: usage details, the `timings` object, the served model id,
 //! `stream_options.include_usage` framing, and one tool call when parallel calls are off.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use hanzo_engine::{ChatCompletionChunkResponse, ChatCompletionResponse, Usage};
 use serde::Serialize;
@@ -16,6 +16,11 @@ pub struct Framing {
     pub include_usage: bool,
     /// `parallel_tool_calls: false`: only the first tool call is kept.
     pub single_call: bool,
+    /// `response_format` asked for JSON: an answer that is not JSON is an error, not a 200.
+    pub structured: bool,
+    /// Optional JSON Schema from `response_format` (`json_schema` or `json_object`) validated
+    /// against the finalized JSON content on both streaming and non-streaming responses.
+    pub structured_schema: Option<Value>,
 }
 
 impl Framing {
@@ -26,6 +31,133 @@ impl Framing {
         if let Some(model) = &self.model {
             response.model = model.clone();
         }
+    }
+
+    /// Why a finished response is not the JSON `response_format` asked for, if it is not.
+    pub fn unstructured(&self, response: &ChatCompletionResponse) -> Option<String> {
+        if !self.structured && self.structured_schema.is_none() {
+            return None;
+        }
+        response.choices.iter().find_map(|choice| {
+            verdict(
+                choice.message.content.as_deref(),
+                choice.message.reasoning_content.is_some(),
+                choice
+                    .message
+                    .tool_calls
+                    .as_ref()
+                    .is_some_and(|c| !c.is_empty()),
+                Some(choice.finish_reason.as_str()),
+                self.structured_schema.as_ref(),
+            )
+        })
+    }
+}
+
+/// Errors about a `response_format` answer start with this, and are the model's failure, not
+/// the server's.
+pub const STRUCTURED_FAILED: &str = "structured output";
+
+/// Why one choice is not the JSON asked for. A tool call answers in place of the JSON; a stop at
+/// the token limit is an unfinished document whatever its prefix parses as; reasoning is never
+/// promoted to the answer.
+fn verdict(
+    content: Option<&str>,
+    reasoned: bool,
+    called: bool,
+    finish: Option<&str>,
+    schema: Option<&Value>,
+) -> Option<String> {
+    if called {
+        return None;
+    }
+    if finish == Some("length") {
+        return Some(format!(
+            "{STRUCTURED_FAILED} is incomplete: the token limit ended it before the JSON closed"
+        ));
+    }
+    let content = content.map(str::trim).filter(|c| !c.is_empty());
+    let Some(content) = content else {
+        return Some(if reasoned {
+            format!("{STRUCTURED_FAILED} is missing: the model wrote only reasoning, no answer")
+        } else {
+            format!("{STRUCTURED_FAILED} is missing: the model wrote no answer")
+        });
+    };
+    if let Err(e) = serde_json::from_str::<Value>(content) {
+        return Some(format!("{STRUCTURED_FAILED} is not valid JSON: {e}"));
+    }
+    if let Some(schema) = schema {
+        if let Err(err) = hanzo_engine::validate_structured_json(Some(content), schema) {
+            return Some(format!("{STRUCTURED_FAILED} schema mismatch: {err}"));
+        }
+    }
+    None
+}
+
+/// Reads a stream the way [`Framing::unstructured`] reads a finished body: what each choice
+/// sent, judged once every choice has finished.
+#[derive(Debug, Default)]
+pub struct Structured {
+    on: bool,
+    schema: Option<Value>,
+    content: HashMap<usize, String>,
+    reasoned: HashSet<usize>,
+    called: HashSet<usize>,
+    finished: HashMap<usize, String>,
+}
+
+impl Structured {
+    pub fn new(on: bool) -> Self {
+        Self::with_schema(on, None)
+    }
+
+    pub fn with_schema(on: bool, schema: Option<Value>) -> Self {
+        Self {
+            on: on || schema.is_some(),
+            schema,
+            ..Self::default()
+        }
+    }
+
+    /// One chunk in; the failure out once the last choice has finished and its answer is not
+    /// the JSON asked for.
+    pub fn chunk(&mut self, chunk: &ChatCompletionChunkResponse) -> Option<String> {
+        if !self.on {
+            return None;
+        }
+        for choice in &chunk.choices {
+            let at = choice.index;
+            if let Some(text) = &choice.delta.content {
+                self.content.entry(at).or_default().push_str(text);
+            }
+            if choice.delta.reasoning_content.is_some() {
+                self.reasoned.insert(at);
+            }
+            if choice
+                .delta
+                .tool_calls
+                .as_ref()
+                .is_some_and(|c| !c.is_empty())
+            {
+                self.called.insert(at);
+            }
+            if let Some(reason) = &choice.finish_reason {
+                self.finished.insert(at, reason.clone());
+            }
+        }
+        if chunk.choices.is_empty() || !chunk.choices.iter().all(|c| c.finish_reason.is_some()) {
+            return None;
+        }
+        self.finished.iter().find_map(|(at, reason)| {
+            verdict(
+                self.content.get(at).map(String::as_str),
+                self.reasoned.contains(at),
+                self.called.contains(at),
+                Some(reason.as_str()),
+                self.schema.as_ref(),
+            )
+        })
     }
 }
 
@@ -288,6 +420,8 @@ mod tests {
             model: Some("served".to_string()),
             include_usage: true,
             single_call: false,
+            structured: false,
+            structured_schema: None,
         };
         let plain = chat_chunk(None, None, None);
         let (frame, tail) = chunk(&plain, None, &framing);
@@ -329,5 +463,160 @@ mod tests {
         let mut both = chat_chunk(Some(vec![call(0, "a"), call(1, "b")]), None, None);
         on.chunk(&mut both);
         assert_eq!(both.choices[0].delta.tool_calls.as_ref().unwrap().len(), 2);
+    }
+    /// One answer as a finished body and as a stream, so the two are judged on the same text.
+    fn answered(
+        content: Option<&str>,
+        reasoning: Option<&str>,
+        calls: Option<Vec<ToolCallResponse>>,
+        finish: &str,
+    ) -> (Option<String>, Option<String>) {
+        let framing = Framing {
+            structured: true,
+            ..Framing::default()
+        };
+        let body = hanzo_engine::ChatCompletionResponse {
+            id: "1".into(),
+            choices: vec![hanzo_engine::Choice {
+                finish_reason: finish.into(),
+                index: 0,
+                message: hanzo_engine::ResponseMessage {
+                    content: content.map(str::to_string),
+                    role: "assistant".into(),
+                    tool_calls: calls.clone(),
+                    reasoning_content: reasoning.map(str::to_string),
+                },
+                logprobs: None,
+            }],
+            created: 1,
+            model: "m".into(),
+            system_fingerprint: "local".into(),
+            object: "chat.completion".into(),
+            usage: Usage::default(),
+            agentic_tool_calls: None,
+            files: None,
+            session_id: None,
+        };
+        let mut stream = Structured::new(true);
+        let mut verdict = None;
+        // The answer arrives in two halves, the finish on the last.
+        let (a, b) = content.map_or((None, None), |c| {
+            let at = c.len() / 2;
+            (Some(c[..at].to_string()), Some(c[at..].to_string()))
+        });
+        for (part, finish) in [(a, None), (b, Some(finish))] {
+            let mut c = chat_chunk(calls.clone(), finish, None);
+            c.choices[0].delta.content = part;
+            c.choices[0].delta.reasoning_content = reasoning.map(str::to_string);
+            verdict = stream.chunk(&c).or(verdict);
+        }
+        (framing.unstructured(&body), verdict)
+    }
+
+    #[test]
+    fn structured_output_is_json_in_content_or_an_explicit_error_in_stream_and_body_alike() {
+        let json = Some(r#"{"name":"Alice","age":30}"#);
+        // Valid JSON in content passes, with or without the reasoning that preceded it.
+        for reasoning in [None, Some("the schema wants name and age")] {
+            let (body, stream) = answered(json, reasoning, None, "stop");
+            assert_eq!((body, stream), (None, None));
+        }
+        // Reasoning is never promoted to the answer: JSON only there is a missing answer.
+        let (body, stream) = answered(None, json, None, "stop");
+        assert_eq!(body, stream);
+        assert!(body.unwrap().contains("only reasoning"));
+        // Nothing at all.
+        let (body, stream) = answered(None, None, None, "stop");
+        assert_eq!(body, stream);
+        assert!(body.unwrap().contains("no answer"));
+        // Cut off by the token limit: incomplete, even where the prefix is whole JSON.
+        let (body, stream) = answered(Some(r#"{"name":"Al"#), None, None, "length");
+        assert_eq!(body, stream);
+        assert!(body.unwrap().contains("incomplete"));
+        let (body, stream) = answered(json, None, None, "length");
+        assert_eq!(body, stream);
+        assert!(body.unwrap().contains("incomplete"));
+        // Not JSON.
+        let (body, stream) = answered(Some("Sure! Here you go"), None, None, "stop");
+        assert_eq!(body, stream);
+        assert!(body.unwrap().contains("not valid JSON"));
+        // A tool call answers instead of the JSON.
+        let (body, stream) = answered(None, None, Some(vec![call(0, "a")]), "tool_calls");
+        assert_eq!((body, stream), (None, None));
+        // A request that did not ask for JSON is never judged.
+        let mut off = Structured::new(false);
+        let mut c = chat_chunk(None, Some("stop"), None);
+        c.choices[0].delta.content = Some("hello".into());
+        assert_eq!(off.chunk(&c), None);
+    }
+
+    #[test]
+    fn structured_schema_rejects_schema_violations_in_both_stream_and_body() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "symbol": { "type": "string" },
+                "price": { "type": "number" },
+                "stance": { "type": "string", "enum": ["bull", "bear", "neutral"] }
+            },
+            "required": ["symbol", "price", "stance"],
+            "additionalProperties": false
+        });
+        let check = |content: &str| {
+            let framing = Framing {
+                structured: true,
+                structured_schema: Some(schema.clone()),
+                ..Framing::default()
+            };
+            let body = hanzo_engine::ChatCompletionResponse {
+                id: "1".into(),
+                choices: vec![hanzo_engine::Choice {
+                    finish_reason: "stop".into(),
+                    index: 0,
+                    message: hanzo_engine::ResponseMessage {
+                        content: Some(content.into()),
+                        role: "assistant".into(),
+                        tool_calls: None,
+                        reasoning_content: None,
+                    },
+                    logprobs: None,
+                }],
+                created: 1,
+                model: "zen7".into(),
+                system_fingerprint: "local".into(),
+                object: "chat.completion".into(),
+                usage: Usage::default(),
+                agentic_tool_calls: None,
+                files: None,
+                session_id: None,
+            };
+            let mut stream = Structured::with_schema(true, Some(schema.clone()));
+            let mid = content.len() / 2;
+            let mut c1 = chat_chunk(None, None, None);
+            c1.choices[0].delta.content = Some(content[..mid].to_string());
+            let mut c2 = chat_chunk(None, Some("stop"), None);
+            c2.choices[0].delta.content = Some(content[mid..].to_string());
+            let s_verdict = stream.chunk(&c1).or_else(|| stream.chunk(&c2));
+            (framing.unstructured(&body), s_verdict)
+        };
+
+        // Conforming JSON passes both body and stream
+        let (b, s) = check(r#"{"symbol":"AAPL","price":225.5,"stance":"bull"}"#);
+        assert_eq!(b, None);
+        assert_eq!(s, None);
+
+        // Syntactically valid JSON violating enum, required, or additionalProperties fails both
+        for bad in [
+            r#"{"symbol":"AAPL","price":225.5,"stance":"moon"}"#,
+            r#"{"symbol":"AAPL","price":225.5}"#,
+            r#"{"symbol":"AAPL","price":225.5,"stance":"bull","extra":1}"#,
+        ] {
+            let (b, s) = check(bad);
+            assert!(
+                b.as_deref().is_some_and(|m| m.starts_with(STRUCTURED_FAILED)),
+                "body must reject schema violation {bad}, got {b:?}"
+            );
+            assert_eq!(b, s, "stream and body verdicts must match for {bad}");
+        }
     }
 }
