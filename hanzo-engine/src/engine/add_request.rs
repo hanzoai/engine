@@ -287,10 +287,12 @@ impl Engine {
             } => {
                 let pipeline = &*get_mut_arcmutex!(self.pipeline);
                 let tools = request.tools.unwrap_or_default();
-                let enable_thinking = if prefill.is_some() {
-                    Some(false)
+                let (enable_thinking, reasoning_effort) = if prefill.is_some() {
+                    // Forced tool prefill runs with thinking off; also clear `reasoning_effort`
+                    // so templates such as Qwen4/Zen7 do not raise `Conflicting thinking settings`.
+                    (Some(false), None)
                 } else {
-                    enable_thinking
+                    (enable_thinking, reasoning_effort)
                 };
                 let template = pipeline.get_processor().process(
                     pipeline,

@@ -611,6 +611,8 @@ pub struct Sequence {
     tool_grammar_active: bool,
     /// Tool calls already sent on the stream: the next call's index.
     pub(crate) streamed_calls: usize,
+    /// Per-sequence streaming tool/content separation state machine.
+    tool_stream: crate::tools::ToolStreamState,
 
     // Unified reasoning parser (think tags, channel tags, or Harmony)
     reasoning_parser: Option<Box<dyn ReasoningParser>>,
@@ -724,6 +726,7 @@ impl Sequence {
             tools,
             tool_grammar_active: false,
             streamed_calls: 0,
+            tool_stream: crate::tools::ToolStreamState::new(),
             sequence_stepping_type,
             return_raw_logits,
             token_offset: 0,
@@ -1663,6 +1666,16 @@ impl Sequence {
     /// Check if this sequence is in Harmony mode
     pub fn is_harmony_mode(&self) -> bool {
         self.reasoning_mode == Some(ReasoningMode::Harmony)
+    }
+
+    /// Mutable handle to the per-sequence streaming tool/content state machine.
+    pub fn tool_stream_mut(&mut self) -> &mut crate::tools::ToolStreamState {
+        &mut self.tool_stream
+    }
+
+    /// Read-only handle to the per-sequence streaming tool/content state machine.
+    pub fn tool_stream(&self) -> &crate::tools::ToolStreamState {
+        &self.tool_stream
     }
 
     /// Get the reasoning content delta since last call (for streaming).

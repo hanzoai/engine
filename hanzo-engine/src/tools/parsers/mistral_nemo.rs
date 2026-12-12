@@ -28,13 +28,12 @@ impl ToolFormatParser for MistralNemoParser {
     }
 
     fn parse(&self, message: &str, _tools: &[Tool]) -> hanzo_ml::Result<Option<String>> {
-        if let Some(inner) = message
-            .strip_prefix("[TOOL_CALLS][")
-            .and_then(|s| s.strip_suffix("]"))
-        {
-            Ok(Some(inner.to_string()))
-        } else {
-            Ok(None)
+        if let Some(rest) = message.strip_prefix("[TOOL_CALLS]") {
+            let trimmed = rest.trim();
+            if trimmed.starts_with('[') && trimmed.ends_with(']') {
+                return Ok(Some(trimmed.to_string()));
+            }
         }
+        Ok(None)
     }
 }

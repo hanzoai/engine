@@ -18,6 +18,9 @@ pub struct Framing {
     pub single_call: bool,
     /// `response_format` asked for JSON: an answer that is not JSON is an error, not a 200.
     pub structured: bool,
+    /// Optional JSON Schema from `response_format` (`json_schema` or `json_object`) validated
+    /// against the finalized JSON content on both streaming and non-streaming responses.
+    pub structured_schema: Option<Value>,
 }
 
 impl Framing {
@@ -32,7 +35,7 @@ impl Framing {
 
     /// Why a finished response is not the JSON `response_format` asked for, if it is not.
     pub fn unstructured(&self, response: &ChatCompletionResponse) -> Option<String> {
-        if !self.structured {
+        if !self.structured && self.structured_schema.is_none() {
             return None;
         }
         response.choices.iter().find_map(|choice| {
@@ -45,6 +48,7 @@ impl Framing {
                     .as_ref()
                     .is_some_and(|c| !c.is_empty()),
                 Some(choice.finish_reason.as_str()),
+                self.structured_schema.as_ref(),
             )
         })
     }
@@ -62,6 +66,7 @@ fn verdict(
     reasoned: bool,
     called: bool,
     finish: Option<&str>,
+    schema: Option<&Value>,
 ) -> Option<String> {
     if called {
         return None;
@@ -79,9 +84,15 @@ fn verdict(
             format!("{STRUCTURED_FAILED} is missing: the model wrote no answer")
         });
     };
-    serde_json::from_str::<Value>(content)
-        .err()
-        .map(|e| format!("{STRUCTURED_FAILED} is not valid JSON: {e}"))
+    if let Err(e) = serde_json::from_str::<Value>(content) {
+        return Some(format!("{STRUCTURED_FAILED} is not valid JSON: {e}"));
+    }
+    if let Some(schema) = schema {
+        if let Err(err) = hanzo_engine::validate_structured_json(Some(content), schema) {
+            return Some(format!("{STRUCTURED_FAILED} schema mismatch: {err}"));
+        }
+    }
+    None
 }
 
 /// Reads a stream the way [`Framing::unstructured`] reads a finished body: what each choice
@@ -89,6 +100,7 @@ fn verdict(
 #[derive(Debug, Default)]
 pub struct Structured {
     on: bool,
+    schema: Option<Value>,
     content: HashMap<usize, String>,
     reasoned: HashSet<usize>,
     called: HashSet<usize>,
@@ -97,8 +109,13 @@ pub struct Structured {
 
 impl Structured {
     pub fn new(on: bool) -> Self {
+        Self::with_schema(on, None)
+    }
+
+    pub fn with_schema(on: bool, schema: Option<Value>) -> Self {
         Self {
-            on,
+            on: on || schema.is_some(),
+            schema,
             ..Self::default()
         }
     }
@@ -138,6 +155,7 @@ impl Structured {
                 self.reasoned.contains(at),
                 self.called.contains(at),
                 Some(reason.as_str()),
+                self.schema.as_ref(),
             )
         })
     }
@@ -403,6 +421,7 @@ mod tests {
             include_usage: true,
             single_call: false,
             structured: false,
+            structured_schema: None,
         };
         let plain = chat_chunk(None, None, None);
         let (frame, tail) = chunk(&plain, None, &framing);
@@ -529,5 +548,75 @@ mod tests {
         let mut c = chat_chunk(None, Some("stop"), None);
         c.choices[0].delta.content = Some("hello".into());
         assert_eq!(off.chunk(&c), None);
+    }
+
+    #[test]
+    fn structured_schema_rejects_schema_violations_in_both_stream_and_body() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "symbol": { "type": "string" },
+                "price": { "type": "number" },
+                "stance": { "type": "string", "enum": ["bull", "bear", "neutral"] }
+            },
+            "required": ["symbol", "price", "stance"],
+            "additionalProperties": false
+        });
+        let check = |content: &str| {
+            let framing = Framing {
+                structured: true,
+                structured_schema: Some(schema.clone()),
+                ..Framing::default()
+            };
+            let body = hanzo_engine::ChatCompletionResponse {
+                id: "1".into(),
+                choices: vec![hanzo_engine::Choice {
+                    finish_reason: "stop".into(),
+                    index: 0,
+                    message: hanzo_engine::ResponseMessage {
+                        content: Some(content.into()),
+                        role: "assistant".into(),
+                        tool_calls: None,
+                        reasoning_content: None,
+                    },
+                    logprobs: None,
+                }],
+                created: 1,
+                model: "zen7".into(),
+                system_fingerprint: "local".into(),
+                object: "chat.completion".into(),
+                usage: Usage::default(),
+                agentic_tool_calls: None,
+                files: None,
+                session_id: None,
+            };
+            let mut stream = Structured::with_schema(true, Some(schema.clone()));
+            let mid = content.len() / 2;
+            let mut c1 = chat_chunk(None, None, None);
+            c1.choices[0].delta.content = Some(content[..mid].to_string());
+            let mut c2 = chat_chunk(None, Some("stop"), None);
+            c2.choices[0].delta.content = Some(content[mid..].to_string());
+            let s_verdict = stream.chunk(&c1).or_else(|| stream.chunk(&c2));
+            (framing.unstructured(&body), s_verdict)
+        };
+
+        // Conforming JSON passes both body and stream
+        let (b, s) = check(r#"{"symbol":"AAPL","price":225.5,"stance":"bull"}"#);
+        assert_eq!(b, None);
+        assert_eq!(s, None);
+
+        // Syntactically valid JSON violating enum, required, or additionalProperties fails both
+        for bad in [
+            r#"{"symbol":"AAPL","price":225.5,"stance":"moon"}"#,
+            r#"{"symbol":"AAPL","price":225.5}"#,
+            r#"{"symbol":"AAPL","price":225.5,"stance":"bull","extra":1}"#,
+        ] {
+            let (b, s) = check(bad);
+            assert!(
+                b.as_deref().is_some_and(|m| m.starts_with(STRUCTURED_FAILED)),
+                "body must reject schema violation {bad}, got {b:?}"
+            );
+            assert_eq!(b, s, "stream and body verdicts must match for {bad}");
+        }
     }
 }

@@ -679,13 +679,20 @@ pub async fn parse_request(
     // disable thinking in the chat template so the template does not emit an unclosed
     // `<think>` block whose constrained JSON output would be misclassified into
     // `reasoning_content` with `content: null`.
-    template.enable_thinking = resolve_structured_thinking(
+    let structured_thinking = resolve_structured_thinking(
         template.enable_thinking,
         reasoning.enable_thinking,
         reasoning.reasoning_effort.is_some(),
         oairequest.grammar.as_ref(),
         oairequest.response_format.as_ref(),
     );
+    if structured_thinking == Some(false) && template.enable_thinking != Some(false) {
+        // Clear any server-default `reasoning_effort` so templates such as Qwen4/Zen7
+        // do not raise `Conflicting thinking settings: enable_thinking=false with reasoning_effort=...`.
+        template.reasoning_effort = None;
+        template.thinking = false;
+    }
+    template.enable_thinking = structured_thinking;
 
     let stop_toks = convert_stop_tokens(oairequest.stop_seqs);
 
@@ -1208,6 +1215,11 @@ pub async fn chatcompletions(
     oairequest.code_execution_permission = None;
 
     let is_streaming = oairequest.stream.unwrap_or(false);
+    let structured_schema = match &oairequest.response_format {
+        Some(ResponseFormat::JsonSchema { json_schema }) => Some(json_schema.schema.clone()),
+        Some(ResponseFormat::JsonObject) => Some(json!({"type": "object"})),
+        _ => None,
+    };
     let framing = Framing {
         model: defaults.served_name.clone(),
         include_usage: oairequest
@@ -1216,10 +1228,8 @@ pub async fn chatcompletions(
             .and_then(|o| o.include_usage)
             .unwrap_or(false),
         single_call: oairequest.parallel_tool_calls == Some(false),
-        structured: matches!(
-            oairequest.response_format,
-            Some(ResponseFormat::JsonSchema { .. } | ResponseFormat::JsonObject)
-        ),
+        structured: structured_schema.is_some(),
+        structured_schema,
     };
     if matches!(oairequest.agent_permission, Some(AgentPermission::Ask)) && !is_streaming {
         return ChatCompletionResponder::ValidationError(Box::new(JsonError::new(
@@ -1633,6 +1643,59 @@ mod nano_tools_tests {
             resolve_structured_thinking(None, None, false, None, None),
             None
         );
+    }
+
+    #[test]
+    fn multi_round_out_of_order_tool_results_mixed_outcomes_and_parallel_flag() {
+        use crate::openai::ChatCompletionRequest;
+
+        let req_json = serde_json::json!({
+            "model": "zen7",
+            "parallel_tool_calls": true,
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "quote_card",
+                    "strict": true,
+                    "schema": {
+                        "type": "object",
+                        "properties": {
+                            "symbol": {"type": "string"},
+                            "price": {"type": "number"},
+                            "stance": {"type": "string", "enum": ["bull", "bear", "neutral"]}
+                        },
+                        "required": ["symbol", "price", "stance"],
+                        "additionalProperties": false
+                    }
+                }
+            },
+            "messages": [
+                {"role": "user", "content": "Fetch AAPL and USD/EUR in parallel, then summarize."},
+                {
+                    "role": "assistant",
+                    "content": null,
+                    "reasoning_content": "Dispatching both lookups concurrently.",
+                    "tool_calls": [
+                        {"id": "call_quote_1", "type": "function", "function": {"name": "get_quote", "arguments": "{\"symbol\":\"AAPL\"}"}},
+                        {"id": "call_fx_2", "type": "function", "function": {"name": "get_fx_rate", "arguments": "{\"base\":\"USD\",\"quote\":\"EUR\"}"}}
+                    ]
+                },
+                {"role": "tool", "tool_call_id": "call_fx_2", "name": "get_fx_rate", "content": "{\"error\":\"upstream timeout\"}"},
+                {"role": "tool", "tool_call_id": "call_quote_1", "name": "get_quote", "content": "{\"symbol\":\"AAPL\",\"price\":225.5}"}
+            ]
+        });
+
+        let req: ChatCompletionRequest = serde_json::from_value(req_json)
+            .expect("out-of-order parallel tool results + strict json_schema must deserialize");
+        assert_eq!(req.parallel_tool_calls, Some(true));
+        assert!(matches!(
+            req.response_format,
+            Some(crate::openai::ResponseFormat::JsonSchema { .. })
+        ));
+        let msgs = req.messages.left().expect("messages");
+        assert_eq!(msgs.len(), 4);
+        assert_eq!(msgs[2].tool_call_id.as_deref(), Some("call_fx_2"));
+        assert_eq!(msgs[3].tool_call_id.as_deref(), Some("call_quote_1"));
     }
 }
 

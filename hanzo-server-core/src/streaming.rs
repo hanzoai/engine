@@ -76,7 +76,7 @@ pub(crate) fn base_create_streamer<R, C, D>(
         on_chunk,
         on_done,
         first_call: FirstCall::new(framing.single_call),
-        structured: Structured::new(framing.structured),
+        structured: Structured::with_schema(framing.structured, framing.structured_schema.clone()),
         unstructured: None,
         framing,
         tail: None,

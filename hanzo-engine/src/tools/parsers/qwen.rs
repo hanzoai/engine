@@ -68,21 +68,31 @@ impl ToolFormatParser for QwenParser {
 
     fn parse(&self, message: &str, tools: &[Tool]) -> hanzo_ml::Result<Option<String>> {
         let mut calls = Vec::new();
+        let mut first_unparsed: Option<String> = None;
         for caps in block().captures_iter(message) {
             let inner = caps.name("inner").unwrap().as_str();
             let call = if inner.starts_with("<function=") {
                 xml_call(inner, tools)
             } else {
-                serde_json::from_str::<Value>(inner).ok()
+                serde_json::from_str::<Value>(inner).ok().or_else(|| {
+                    crate::tools::fix_broken_json(inner)
+                        .ok()
+                        .and_then(|repaired| serde_json::from_str::<Value>(&repaired).ok())
+                })
             };
-            // A block that is neither is left for the caller's JSON repair to see.
+            // Preserve every valid call block; only fall back to raw text for JSON
+            // repair when no valid block was parsed at all.
             match call {
                 Some(call) => calls.push(call),
-                None => return Ok(Some(inner.to_string())),
+                None => {
+                    if first_unparsed.is_none() {
+                        first_unparsed = Some(inner.to_string());
+                    }
+                }
             }
         }
         Ok(match calls.len() {
-            0 => None,
+            0 => first_unparsed,
             1 => Some(calls.remove(0).to_string()),
             _ => Some(Value::Array(calls).to_string()),
         })

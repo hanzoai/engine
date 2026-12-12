@@ -2,10 +2,12 @@ pub(crate) mod grammar;
 pub(crate) mod parsers;
 mod request;
 mod response;
+pub mod stream;
 
 use hanzo_ml::Result;
 pub use request::*;
 pub use response::*;
+pub use stream::{ToolStreamState, ToolStreamStep};
 use serde::de::{self, Deserializer, MapAccess, Visitor};
 use serde_json::{Map, Value};
 use std::collections::HashMap;
@@ -36,6 +38,8 @@ pub struct ToolCallingMatcher {
     tools: Option<Arc<Vec<crate::Tool>>>,
     /// The model writes calls as Qwen XML, which the JSON call grammar would corrupt.
     xml: bool,
+    /// Whether the request permits emitting multiple tool calls in a single turn.
+    parallel_tool_calls: bool,
 }
 
 // Same as CalledFunction, but has different cases for variations on the names
@@ -87,10 +91,10 @@ where
 
 /// Fixup potentially broken JSON
 /// 1) allow/handle arguments as maps in quotations
-fn fix_broken_json(raw: &str) -> anyhow::Result<String> {
-    // Only apply the fix if the first pattern matches - otherwise we might corrupt valid JSON
-    // where arguments is a properly escaped string containing `}`
-    if raw.contains(r#""arguments":"{"#) {
+pub(crate) fn fix_broken_json(raw: &str) -> anyhow::Result<String> {
+    // Only apply the fix if both patterns match - otherwise we might corrupt valid JSON
+    // where arguments is a properly escaped string or a malformed inner JSON string.
+    if raw.contains(r#""arguments":"{"#) && raw.contains(r#"}"}"#) {
         // 1) Delete the opening quote that shouldn't be there
         let tmp = raw.replacen(r#""arguments":"{"#, r#""arguments":{"#, 1);
         // 2) Delete the closing quote that matches it
@@ -156,6 +160,7 @@ impl ToolCallingMatcher {
             known_tool_names,
             tools: tools_arc,
             xml: false,
+            parallel_tool_calls: true,
         })
     }
 
@@ -164,6 +169,37 @@ impl ToolCallingMatcher {
     pub fn with_xml_calls(mut self, xml: bool) -> Self {
         self.xml = xml;
         self
+    }
+
+    /// Controls whether multiple parallel tool calls may be emitted in one turn.
+    pub fn with_parallel_tool_calls(mut self, parallel: bool) -> Self {
+        self.parallel_tool_calls = parallel;
+        self
+    }
+
+    /// Returns `true` when multiple parallel tool calls are permitted in one turn.
+    pub fn parallel_tool_calls(&self) -> bool {
+        self.parallel_tool_calls
+    }
+
+    /// Returns `true` when `tool_choice` is `None`.
+    pub fn is_none_choice(&self) -> bool {
+        matches!(self.tool_choice, ToolChoice::None)
+    }
+
+    /// Returns `true` when `text` starts like a bare JSON tool call (object or array) that is
+    /// still incomplete and could complete into a valid call.
+    pub fn could_be_raw_json_tool_prefix(&self, text: &str) -> bool {
+        if self.is_none_choice() {
+            return false;
+        }
+        let trimmed = text.trim_start();
+        if !(trimmed.starts_with('{') || trimmed.starts_with('[')) {
+            return false;
+        }
+        let (obj_possible, _) = could_be_json::<CalledFunctionParameters>(trimmed);
+        let (arr_possible, _) = could_be_json::<Vec<CalledFunctionParameters>>(trimmed);
+        obj_possible || arr_possible
     }
 
     fn tools(&self) -> &[crate::Tool] {
@@ -267,13 +303,39 @@ impl ToolCallingMatcher {
                     })
                 })
                 .collect::<anyhow::Result<Vec<_>>>()?
+        } else if let Ok(Value::Array(items)) = serde_json::from_str::<Value>(&message) {
+            // Resilient element-by-element parsing: one malformed sibling call must not
+            // discard valid parallel tool calls in the same turn.
+            let mut parsed = Vec::new();
+            for item in items {
+                match serde_json::from_value::<CalledFunctionParameters>(item) {
+                    Ok(deser) => {
+                        let id = format!("call-{}", Uuid::new_v4());
+                        parsed.push(ToolCallResponse {
+                            index: parsed.len(),
+                            id,
+                            tp: ToolCallType::Function,
+                            function: CalledFunction {
+                                name: deser.name,
+                                arguments: serde_json::to_string(&deser.parameters)?,
+                            },
+                        });
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            "Skipping malformed tool call element in parallel batch: {err}"
+                        );
+                    }
+                }
+            }
+            parsed
         } else {
             // A call that `must_call` required and did not come is the caller's to refuse, once
             // the output is complete (`FORCED_CALL_DECLINED`); text mid-stream is not an error.
             return Ok(Vec::new());
         };
 
-        // Filter out hallucinated tool names.
+        // Filter out hallucinated tool names and keep indices contiguous (`0, 1, ...`).
         if let Some(ref known) = self.known_tool_names {
             calls.retain(|tc| {
                 let valid = known.contains(&tc.function.name);
@@ -286,6 +348,9 @@ impl ToolCallingMatcher {
                 }
                 valid
             });
+            for (idx, tc) in calls.iter_mut().enumerate() {
+                tc.index = idx;
+            }
         }
 
         Ok(calls)
