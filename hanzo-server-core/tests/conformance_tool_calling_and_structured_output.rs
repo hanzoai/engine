@@ -61,6 +61,7 @@ fn test_streaming_tool_call_deltas_and_done_lifecycle() {
         model: Some("hanzo-served-v1".to_string()),
         include_usage: true,
         single_call: false,
+        structured: false,
     };
     let mut first_call = FirstCall::new(framing.single_call);
 
@@ -174,6 +175,7 @@ fn test_shape_framing_and_first_call_parallel_control() {
         model: Some("served-model-id".to_string()),
         include_usage: true,
         single_call: false,
+        structured: false,
     };
     let usage = Usage {
         completion_tokens: 10,
