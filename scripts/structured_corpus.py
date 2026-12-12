@@ -148,14 +148,14 @@ def rounds(base, key, model):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("base"); ap.add_argument("model"); ap.add_argument("--key-env"); ap.add_argument("--reps", type=int, default=1)
-    ap.add_argument("--json"); ap.add_argument("--raw", action="store_true")
+    ap.add_argument("--thinking", action="store_true", help="ask for reasoning_effort high on every request"); ap.add_argument("--json"); ap.add_argument("--raw", action="store_true")
     a = ap.parse_args()
     key = os.environ.get(a.key_env) if a.key_env else None
     rows = {"struct": [], "tools": []}; lat = []
     for rep in range(a.reps):
         for name, prompt, schema in STRUCT:
             body = {"model": a.model, "temperature": 0, "max_tokens": 1500, "messages": [{"role": "user", "content": prompt}],
-                    "response_format": {"type": "json_schema", "json_schema": {"name": name, "strict": True, "schema": schema}}}
+                    "response_format": {"type": "json_schema", "json_schema": {"name": name, "strict": True, "schema": schema}}, **({"reasoning_effort": "high"} if a.thinking else {})}
             res = {m: call(a.base, key, body, m == "stream") for m in ("body", "stream")}
             row = {"case": name}
             for m, r in res.items():
@@ -172,7 +172,7 @@ def main():
             rows["struct"].append(row)
         for name, prompt, tools, want in TOOLS:
             body = {"model": a.model, "temperature": 0, "max_tokens": 1500, "messages": [{"role": "user", "content": prompt + SUFFIX}],
-                    "tools": tools, "parallel_tool_calls": True}
+                    "tools": tools, "parallel_tool_calls": True, **({"reasoning_effort": "high"} if a.thinking else {})}
             res = {m: call(a.base, key, body, m == "stream") for m in ("body", "stream")}
             row = {"case": name, "want": len(want)}
             schemas = {t["function"]["name"]: t["function"]["parameters"] for t in tools}
