@@ -20,7 +20,7 @@ hanzo targets field-level OpenAI API compatibility. Most OpenAI client libraries
 - `stream`
 - `stop`
 - `tools`, `tool_choice`
-- `response_format` (`text`, `json_schema`)
+- `response_format` (`text`, `json_object`, `json_schema`)
 - `logit_bias`
 - `logprobs`, `top_logprobs`
 - `presence_penalty`, `frequency_penalty`
@@ -30,7 +30,7 @@ hanzo targets field-level OpenAI API compatibility. Most OpenAI client libraries
 
 - `tool_choice`: `"auto"`, `"none"`, and specific function objects work. `"required"` is unsupported; use a specific function object to force tool use.
 - `tools[*].function.strict`: accepted on function tools. When `true`, hanzo constrains generated tool arguments to the tool's `parameters` JSON Schema. See [strict tool calling](/hanzo/guides/agents/strict-tool-calling/).
-- `response_format` with `json_schema`: uses llguidance for constrained decoding. Output shape may differ from OpenAI's on ambiguous schemas. `json_object` is not accepted.
+- `response_format` with `json_object` and `json_schema`: uses llguidance for constrained decoding. Output shape may differ from OpenAI's on ambiguous schemas. Thinking is disabled by default when a structured output constraint is active unless explicitly enabled.
 
 ### Silently ignored
 

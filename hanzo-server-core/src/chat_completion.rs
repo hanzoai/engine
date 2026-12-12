@@ -661,7 +661,19 @@ pub async fn parse_request(
     } else {
         oairequest.tools
     };
-    let template = controls::template(&reasoning, defaults)?;
+    let mut template = controls::template(&reasoning, defaults)?;
+    // When a top-level structured output constraint (json_object, json_schema, or
+    // explicit grammar) is active and the caller did not explicitly request thinking,
+    // disable thinking in the chat template so the template does not emit an unclosed
+    // `<think>` block whose constrained JSON output would be misclassified into
+    // `reasoning_content` with `content: null`.
+    template.enable_thinking = resolve_structured_thinking(
+        template.enable_thinking,
+        reasoning.enable_thinking,
+        reasoning.reasoning_effort.is_some(),
+        oairequest.grammar.as_ref(),
+        oairequest.response_format.as_ref(),
+    );
 
     let stop_toks = convert_stop_tokens(oairequest.stop_seqs);
 
@@ -1558,5 +1570,74 @@ mod nano_tools_tests {
         assert_eq!(t2_calls[2].function.arguments, "{}");
         // Verify Turn 3 tool_call_id preserved
         assert_eq!(msgs[11].tool_call_id.as_deref(), Some("call_6"));
+    }
+
+    #[test]
+    fn structured_response_format_disables_default_thinking_unless_explicit() {
+        let json_obj = ResponseFormat::JsonObject;
+        let json_schema = ResponseFormat::JsonSchema {
+            json_schema: JsonSchemaResponseFormat {
+                name: "out".to_string(),
+                schema: serde_json::json!({"type": "object"}),
+            },
+        };
+        let text = ResponseFormat::Text;
+        let grm = Grammar::Regex("[0-9]+".to_string());
+
+        // Implicit thinking defaults to Some(false) for JsonObject, JsonSchema, and Grammar.
+        assert_eq!(
+            resolve_structured_thinking(None, None, false, None, Some(&json_obj)),
+            Some(false)
+        );
+        assert_eq!(
+            resolve_structured_thinking(Some(true), None, false, None, Some(&json_schema)),
+            Some(false)
+        );
+        assert_eq!(
+            resolve_structured_thinking(None, None, false, Some(&grm), None),
+            Some(false)
+        );
+
+        // Explicit caller enable_thinking=true or reasoning_effort is preserved.
+        assert_eq!(
+            resolve_structured_thinking(Some(true), Some(true), false, None, Some(&json_obj)),
+            Some(true)
+        );
+        assert_eq!(
+            resolve_structured_thinking(Some(true), None, true, None, Some(&json_schema)),
+            Some(true)
+        );
+
+        // Plain Text / None preserves template default.
+        assert_eq!(
+            resolve_structured_thinking(Some(true), None, false, None, Some(&text)),
+            Some(true)
+        );
+        assert_eq!(
+            resolve_structured_thinking(None, None, false, None, None),
+            None
+        );
+    }
+}
+
+fn resolve_structured_thinking(
+    template_enable_thinking: Option<bool>,
+    explicit_enable_thinking: Option<bool>,
+    has_explicit_reasoning_effort: bool,
+    grammar: Option<&Grammar>,
+    response_format: Option<&ResponseFormat>,
+) -> Option<bool> {
+    let has_structured_constraint = grammar.is_some()
+        || matches!(
+            response_format,
+            Some(ResponseFormat::JsonObject | ResponseFormat::JsonSchema { .. })
+        );
+    if has_structured_constraint
+        && explicit_enable_thinking.is_none()
+        && !has_explicit_reasoning_effort
+    {
+        Some(false)
+    } else {
+        template_enable_thinking
     }
 }

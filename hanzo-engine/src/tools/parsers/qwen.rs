@@ -48,10 +48,12 @@ impl ToolFormatParser for QwenParser {
     }
 
     fn tool_call_grammar(&self, tools: &[Tool], _text: &str) -> TopLevelGrammar {
-        // `</tool_call>` is matched as a special token via bare
-        // angle-bracket syntax (not a string literal).
+        // `</tool_call>` and `<tool_call>` are matched as special tokens via bare
+        // angle-bracket syntax (not string literals). Allow 1 or more parallel
+        // `<tool_call>` blocks in a single assistant turn.
         crate::tools::grammar::build_json_format_grammar(
-            r#"start: @json_body </tool_call>"#.to_string(),
+            r#"start: @json_body </tool_call> (/[ \t\r\n]*/ <tool_call> /[ \t\r\n]*/ @json_body </tool_call>)*"#
+                .to_string(),
             tools,
             "arguments",
             false,
@@ -314,5 +316,38 @@ mod tests {
     #[test]
     fn text_without_a_block_is_not_a_call() {
         assert!(QwenParser.parse("no tools here", &[]).unwrap().is_none());
+    }
+
+    #[test]
+    fn qwen_tool_call_grammar_allows_parallel_tool_calls() {
+        let tools = vec![
+            Tool {
+                tp: crate::ToolType::Function,
+                function: crate::Function {
+                    name: "get_weather".to_string(),
+                    description: Some("Get weather".to_string()),
+                    parameters: None,
+                    strict: None,
+                },
+            },
+            Tool {
+                tp: crate::ToolType::Function,
+                function: crate::Function {
+                    name: "get_time".to_string(),
+                    description: Some("Get time".to_string()),
+                    parameters: None,
+                    strict: None,
+                },
+            },
+        ];
+        let grm = QwenParser.tool_call_grammar(&tools, "<tool_call>");
+        let lark = grm.grammars[0]
+            .lark_grammar
+            .as_deref()
+            .expect("qwen grammar must contain lark start rule");
+        assert!(
+            lark.contains("<tool_call>") && lark.contains(")*"),
+            "qwen grammar must allow repeated parallel <tool_call> blocks, got: {lark}"
+        );
     }
 }
