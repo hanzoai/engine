@@ -186,9 +186,13 @@ pub enum Command {
         #[arg(long)]
         adapter: PathBuf,
 
-        /// Output GGUF.
+        /// Output GGUF. Must not exist.
         #[arg(long)]
         out: PathBuf,
+
+        /// Record the base's hashes for tensors `<gguf>.base.json` does not hold yet.
+        #[arg(long)]
+        bind: bool,
     },
 
     /// LoRA fine-tune a model on {"prompt","completion"} JSONL (native, Tinker-shaped)

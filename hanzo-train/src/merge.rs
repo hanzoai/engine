@@ -1,12 +1,18 @@
 //! Merge a LoRA adapter into a quantized GGUF.
 //!
 //! Each adapted weight becomes `base + scale * up @ down`, quantized back to the type the GGUF
-//! already stores it in, so the file keeps its size and every other byte. A weight is written only
-//! if the GGUF's copy matches the base, which catches a wrong checkpoint or a wrong name.
+//! already stores it in, so the file keeps its size and every other byte.
+//!
+//! The base is identified by hash. `<gguf>.base.json` records, per tensor, the blake3 of the base
+//! weight and of the GGUF's bytes. A merge needs every adapted tensor to match its record. A tensor
+//! with no record is refused unless `bind` is set; binding accepts the GGUF's copy only when its
+//! error against the base is within [`BOUND`] times what quantizing that base gives, which a
+//! different checkpoint misses by far. The output is written to a temporary file in its directory
+//! and renamed into place without replacing anything.
 
 use std::{
     collections::{BTreeMap, HashMap},
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::{Seek, SeekFrom, Write},
     path::{Path, PathBuf},
 };
@@ -17,16 +23,44 @@ use hanzo_ml::{
     safetensors::MmapedSafetensors,
     DType, Device, Tensor,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-/// Relative error above which a GGUF tensor is not a quantization of the base weight.
-const MATCH: f32 = 0.5;
+/// Most a bound GGUF tensor's error may exceed the error of quantizing its base weight.
+const BOUND: f32 = 1.5;
+
+/// What the manifest records for one tensor.
+#[derive(Serialize, Deserialize, PartialEq)]
+struct Record {
+    base: String,
+    gguf: String,
+}
+
+fn manifest_path(gguf: &Path) -> PathBuf {
+    let mut name = gguf.as_os_str().to_owned();
+    name.push(".base.json");
+    PathBuf::from(name)
+}
+
+fn digest(bytes: &[u8]) -> String {
+    blake3::hash(bytes).to_hex().to_string()
+}
+
+fn weight_digest(weight: &Tensor) -> Result<String> {
+    let bytes: Vec<u8> = weight
+        .flatten_all()?
+        .to_vec1::<f32>()?
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    Ok(digest(&bytes))
+}
 
 #[derive(Debug)]
 pub struct MergeReport {
     pub tensors: usize,
-    /// Largest relative error between a GGUF tensor and its base weight.
-    pub worst_match: f32,
+    /// Tensors newly recorded in the manifest by this merge.
+    pub bound: usize,
 }
 
 /// The LoRA factors of one module: `up` is `[out, r]`, `down` is `[r, in]`.
@@ -168,9 +202,22 @@ fn relative_error(a: &Tensor, b: &Tensor) -> Result<f32> {
     Ok((error / norm).sqrt())
 }
 
-/// Write `gguf` with `adapter_dir` merged in to `out`. `base_dir` is the checkpoint `gguf` came from.
-pub fn merge(gguf: &Path, base_dir: &Path, adapter_dir: &Path, out: &Path) -> Result<MergeReport> {
+/// Write `gguf` with `adapter_dir` merged in to `out`. `base_dir` is the checkpoint `gguf` came from;
+/// `bind` records tensors the manifest does not yet hold.
+pub fn merge(
+    gguf: &Path,
+    base_dir: &Path,
+    adapter_dir: &Path,
+    out: &Path,
+    bind: bool,
+) -> Result<MergeReport> {
     ensure!(!out.exists(), "{} exists", out.display());
+    let manifest_file = manifest_path(gguf);
+    let mut manifest: BTreeMap<String, Record> = if manifest_file.exists() {
+        serde_json::from_value(json(&manifest_file)?)?
+    } else {
+        BTreeMap::new()
+    };
     let (modules, scale) = adapter(adapter_dir)?;
     let mut base = Base::open(base_dir)?;
     let mut source = File::open(gguf).with_context(|| gguf.display().to_string())?;
@@ -178,7 +225,7 @@ pub fn merge(gguf: &Path, base_dir: &Path, adapter_dir: &Path, out: &Path) -> Re
 
     // Every weight is checked and quantized before anything is written.
     let mut patches = Vec::with_capacity(modules.len());
-    let mut worst_match = 0f32;
+    let mut bound = 0usize;
     for (module, factors) in &modules {
         let name = gguf_name(module)?;
         let info = content
@@ -202,9 +249,35 @@ pub fn merge(gguf: &Path, base_dir: &Path, adapter_dir: &Path, out: &Path) -> Re
             current.shape(),
             weight.shape()
         );
-        let error = relative_error(&current.dequantize(&Device::Cpu)?, &weight)?;
-        ensure!(error < MATCH, "{name} does not match the base ({error:.2})");
-        worst_match = worst_match.max(error);
+        let seen = Record {
+            base: weight_digest(&weight)?,
+            gguf: digest(&current.data()?),
+        };
+        match manifest.get(&name) {
+            Some(recorded) => ensure!(
+                *recorded == seen,
+                "{name} does not match its recorded base: the checkpoint or the GGUF changed"
+            ),
+            None => {
+                ensure!(
+                    bind,
+                    "{name} has no recorded base in {}; check the checkpoint and pass --bind",
+                    manifest_file.display()
+                );
+                let dense = current.dequantize(&Device::Cpu)?;
+                let own = QTensor::quantize(&weight, info.ggml_dtype)?.dequantize(&Device::Cpu)?;
+                let (found, floor) = (
+                    relative_error(&dense, &weight)?,
+                    relative_error(&own, &weight)?,
+                );
+                ensure!(
+                    found <= floor * BOUND,
+                    "{name} does not match the base: error {found:.4}, quantizing the base gives {floor:.4}"
+                );
+                manifest.insert(name.clone(), seen);
+                bound += 1;
+            }
+        }
 
         let merged = (weight + (up.matmul(&down)? * scale)?)?;
         let quantized = QTensor::quantize(&merged, info.ggml_dtype)?;
@@ -216,18 +289,29 @@ pub fn merge(gguf: &Path, base_dir: &Path, adapter_dir: &Path, out: &Path) -> Re
         patches.push((content.tensor_data_offset + info.offset, bytes.into_owned()));
     }
 
-    let part = out.with_extension("part");
-    fs::copy(gguf, &part)?;
-    let mut target = OpenOptions::new().write(true).open(&part)?;
+    let dir = out
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut target = tempfile::Builder::new()
+        .prefix(".merge-")
+        .tempfile_in(dir)?;
+    std::io::copy(&mut File::open(gguf)?, target.as_file_mut())?;
     for (at, bytes) in &patches {
-        target.seek(SeekFrom::Start(*at))?;
-        target.write_all(bytes)?;
+        target.as_file_mut().seek(SeekFrom::Start(*at))?;
+        target.as_file_mut().write_all(bytes)?;
     }
-    target.sync_all()?;
-    fs::rename(&part, out)?;
+    target.as_file().sync_all()?;
+    target.persist_noclobber(out).map_err(|e| e.error)?;
+    if bound > 0 {
+        let mut record = tempfile::Builder::new().prefix(".base-").tempfile_in(dir)?;
+        record.write_all(&serde_json::to_vec_pretty(&manifest)?)?;
+        record.as_file().sync_all()?;
+        record.persist(&manifest_file).map_err(|e| e.error)?;
+    }
     Ok(MergeReport {
         tensors: modules.len(),
-        worst_match,
+        bound,
     })
 }
 
@@ -330,8 +414,8 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let expected = fixture(dir.path(), mlx, linear);
             let (input, out) = (dir.path().join("in.gguf"), dir.path().join("out.gguf"));
-            let report = merge(&input, dir.path(), dir.path(), &out).unwrap();
-            assert_eq!(report.tensors, 1);
+            let report = merge(&input, dir.path(), dir.path(), &out, true).unwrap();
+            assert_eq!((report.tensors, report.bound), (1, 1));
 
             let name = if linear {
                 "blk.0.ssm_out.weight"
@@ -376,8 +460,76 @@ mod tests {
             )],
         );
         let out = dir.path().join("out.gguf");
-        let error = merge(&dir.path().join("in.gguf"), dir.path(), dir.path(), &out).unwrap_err();
+        let error = merge(
+            &dir.path().join("in.gguf"),
+            dir.path(),
+            dir.path(),
+            &out,
+            true,
+        )
+        .unwrap_err();
         assert!(error.to_string().contains("does not match"), "{error}");
         assert!(!out.exists());
+    }
+
+    #[test]
+    fn unbound_gguf_is_refused_then_bound_then_pinned() {
+        let dir = tempfile::tempdir().unwrap();
+        fixture(dir.path(), false, false);
+        let input = dir.path().join("in.gguf");
+        let run =
+            |name: &str, bind| merge(&input, dir.path(), dir.path(), &dir.path().join(name), bind);
+
+        let error = run("a.gguf", false).unwrap_err();
+        assert!(error.to_string().contains("--bind"), "{error}");
+        assert!(!dir.path().join("a.gguf").exists());
+
+        assert_eq!(run("b.gguf", true).unwrap().bound, 1);
+        assert_eq!(run("c.gguf", false).unwrap().bound, 0);
+
+        // The same shapes under different weights: the recorded hash refuses them.
+        save(
+            &dir.path().join("w.safetensors"),
+            &[(
+                "model.layers.0.self_attn.q_proj.weight",
+                &random((OUT, IN), 1.0),
+            )],
+        );
+        let error = run("d.gguf", false).unwrap_err();
+        assert!(error.to_string().contains("recorded base"), "{error}");
+        assert!(!dir.path().join("d.gguf").exists());
+    }
+
+    #[test]
+    fn output_is_never_replaced_and_leaves_no_partial_file() {
+        let dir = tempfile::tempdir().unwrap();
+        fixture(dir.path(), false, false);
+        let out = dir.path().join("out.gguf");
+        fs::write(&out, b"keep").unwrap();
+        let error = merge(
+            &dir.path().join("in.gguf"),
+            dir.path(),
+            dir.path(),
+            &out,
+            true,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("exists"), "{error}");
+        assert_eq!(fs::read(&out).unwrap(), b"keep");
+
+        fs::remove_file(&out).unwrap();
+        merge(
+            &dir.path().join("in.gguf"),
+            dir.path(),
+            dir.path(),
+            &out,
+            true,
+        )
+        .unwrap();
+        let stray = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| e.file_name().to_string_lossy().starts_with(".merge-"));
+        assert!(!stray);
     }
 }

@@ -144,13 +144,14 @@ async fn main() -> Result<()> {
             base,
             adapter,
             out,
+            bind,
         } => {
-            let report = hanzo_train::merge::merge(&gguf, &base, &adapter, &out)?;
+            let report = hanzo_train::merge::merge(&gguf, &base, &adapter, &out, bind)?;
             println!(
-                "{}: {} tensors merged, worst base match {:.3}",
+                "{}: {} tensors merged, {} newly bound to the base",
                 out.display(),
                 report.tensors,
-                report.worst_match
+                report.bound
             );
         }
 
