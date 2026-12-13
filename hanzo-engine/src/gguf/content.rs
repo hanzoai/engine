@@ -94,6 +94,10 @@ pub struct Content<'a, R: std::io::Seek + std::io::Read> {
     // expert banks (rank-3 tensors) are kept on disk and preaded per-expert through the LRU cache
     // instead of loaded resident -- the low-memory mode for huge MoEs (e.g. GLM-5.2).
     stream_paths: Vec<std::path::PathBuf>,
+    // Paired one-per-shard with `contents`. With `mmaps` and a non-CPU device, tensors are
+    // deduplicated across models by content hash (see `hanzo_ml::quantized::gguf_file`), and the
+    // digests are cached beside each shard (`<file>.blake3.json`).
+    shared: Vec<(std::path::PathBuf, Option<hanzo_ml::quantized::Sidecar>)>,
     arch: GGUFArchitecture,
     all_metadata: HashMap<String, Value>,
 }
@@ -233,6 +237,7 @@ impl<'a, R: std::io::Seek + std::io::Read> Content<'a, R> {
             readers,
             mmaps,
             stream_paths: Vec::new(),
+            shared: Vec::new(),
             arch,
             all_metadata,
         })
@@ -242,6 +247,13 @@ impl<'a, R: std::io::Seek + std::io::Read> Content<'a, R> {
     pub fn set_mmaps(&mut self, mmaps: Vec<std::sync::Arc<memmap2::Mmap>>) {
         debug_assert_eq!(mmaps.len(), self.contents.len());
         self.mmaps = mmaps;
+    }
+
+    /// Deduplicate tensors across co-resident models by content hash. `paths` must be paired
+    /// one-per-shard with the readers and the mmaps. CPU loads stay lazy and are not hashed.
+    pub fn set_shared_paths(&mut self, paths: Vec<std::path::PathBuf>) {
+        debug_assert_eq!(paths.len(), self.contents.len());
+        self.shared = paths.into_iter().map(|p| (p, None)).collect();
     }
 
     /// Enable disk-streaming of stacked expert banks. `paths` must be paired one-per-shard with the
@@ -315,6 +327,23 @@ impl<'a, R: std::io::Seek + std::io::Read> Content<'a, R> {
             }
             let mmap = self.mmaps.get(i).cloned();
             let tensor_info = self.contents[i].tensor_infos.get(name).unwrap();
+            if let (Some(mmap), Some((path, sidecar))) = (&mmap, self.shared.get_mut(i)) {
+                if !device.is_cpu() {
+                    if sidecar.is_none() {
+                        *sidecar = Some(hanzo_ml::quantized::Sidecar::open(path)?);
+                    }
+                    let sc = sidecar.as_mut().expect("opened above");
+                    let digest = match sc.get(name) {
+                        Some(d) => d,
+                        None => {
+                            let d = tensor_info.digest(mmap, offset)?;
+                            sc.put(name, d);
+                            d
+                        }
+                    };
+                    return tensor_info.read_mmap_shared(mmap, offset, device, Some(digest));
+                }
+            }
             return match mmap {
                 Some(mmap) => tensor_info.read_mmap(&mmap, offset, device),
                 None => tensor_info.read(&mut *self.readers[i], offset, device),
@@ -592,5 +621,17 @@ mod tests {
         let bad = Value::String("not-a-number".to_string());
         parse(&[("general.architecture", &arch), ("split.count", &bad)])
             .expect("a non-integer split.count must be ignored, not `.unwrap()`-panicked");
+    }
+}
+
+impl<R: std::io::Seek + std::io::Read> Drop for Content<'_, R> {
+    fn drop(&mut self) {
+        for (_, sidecar) in self.shared.iter_mut() {
+            if let Some(sc) = sidecar {
+                if let Err(e) = sc.save() {
+                    tracing::warn!("could not write tensor digest sidecar: {e}");
+                }
+            }
+        }
     }
 }
