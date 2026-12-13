@@ -160,10 +160,12 @@ fn validate_config(config: &CliConfig) -> Result<()> {
     }
 
     if let Some(default_id) = default_model_id {
-        let has_model = models.iter().any(|model| model.model_id == *default_id);
+        let has_model = models.iter().any(|model| {
+            model.model_id == *default_id || model.alias.as_deref() == Some(default_id.as_str())
+        });
         if !has_model {
             anyhow::bail!(
-                "default_model_id '{}' does not match any model_id in [[models]]",
+                "default_model_id '{}' does not match any model_id or alias in [[models]]",
                 default_id
             );
         }
@@ -292,5 +294,25 @@ mod tests {
             cfg.sandbox.network.is_none(),
             "network is left to the profile"
         );
+    }
+
+    #[test]
+    fn default_model_id_matches_alias_when_model_id_is_path() {
+        let toml = r#"
+command = "serve"
+default_model_id = "zen7"
+
+[[models]]
+kind = "auto"
+model_id = "/data/models/zen7-35b-a3b-nvfp4-v71"
+alias = "zen7"
+
+[[models]]
+kind = "text"
+model_id = "/data/models/zen7-mini-35b-a3b-gguf"
+alias = "zen7-mini"
+"#;
+        let cfg: CliConfig = toml::from_str(toml).expect("parse multi-model config with aliases");
+        validate_config(&cfg).expect("default_model_id matching alias must validate");
     }
 }

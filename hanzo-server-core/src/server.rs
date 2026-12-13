@@ -1310,6 +1310,25 @@ impl ServerBuilder {
 
         // Log all models loaded
         info!("All models loaded: `{}`", loaded_model_ids.join("`, `"));
+        let res_stats = hanzo_engine::resident_registry::canonical_stats();
+        info!(
+            "ResidentRegistry dedup summary: nvfp4_fused(entries={}, hits={}, misses={}), nvfp4_stacked(entries={}, hits={}, misses={}), fp8_ple(entries={}, hits={}, misses={}), afq_ple(entries={}, hits={}, misses={}), gguf_tensors(entries={}, hits={}, misses={})",
+            res_stats.nvfp4_fused.live_entries,
+            res_stats.nvfp4_fused.hits,
+            res_stats.nvfp4_fused.misses,
+            res_stats.nvfp4_stacked.live_entries,
+            res_stats.nvfp4_stacked.hits,
+            res_stats.nvfp4_stacked.misses,
+            res_stats.fp8_ple.live_entries,
+            res_stats.fp8_ple.hits,
+            res_stats.fp8_ple.misses,
+            res_stats.afq_ple.live_entries,
+            res_stats.afq_ple.hits,
+            res_stats.afq_ple.misses,
+            res_stats.gguf_tensors.live_entries,
+            res_stats.gguf_tensors.hits,
+            res_stats.gguf_tensors.misses,
+        );
 
         // Log default model
         if let Some(ref default_id) = self.default_model_id {
