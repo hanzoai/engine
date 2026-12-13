@@ -521,50 +521,52 @@ impl SparseCsrResidual {
         let (m_rows, k_in) = x_c.dims2()?;
         let n_out = self.n_out;
 
-        let (x_st, x_l) = x_c.storage_and_layout();
-        let (rp_st, rp_l) = self.row_ptr_dev.storage_and_layout();
-        let (ci_st, ci_l) = self.col_idx_dev.storage_and_layout();
-        let (val_st, val_l) = self.values_dev.storage_and_layout();
-        let (y_st, y_l) = y_out.storage_and_layout();
+        // The storage guards borrow `y_out`, so they end before it is returned.
+        {
+            let (x_st, x_l) = x_c.storage_and_layout();
+            let (rp_st, rp_l) = self.row_ptr_dev.storage_and_layout();
+            let (ci_st, ci_l) = self.col_idx_dev.storage_and_layout();
+            let (val_st, val_l) = self.values_dev.storage_and_layout();
+            let (y_st, y_l) = y_out.storage_and_layout();
 
-        let (
-            Storage::Metal(x_ms),
-            Storage::Metal(rp_ms),
-            Storage::Metal(ci_ms),
-            Storage::Metal(val_ms),
-            Storage::Metal(y_ms),
-        ) = (&*x_st, &*rp_st, &*ci_st, &*val_st, &*y_st)
-        else {
-            bail!("SparseCsrResidual::add_metal expected Metal storages");
-        };
-        let dev = x_ms.device();
-        let encoder = dev.command_encoder()?;
-        crate::metal_kernels::call_csr_residual_add(
-            dev.device(),
-            &encoder,
-            &crate::metal_kernels::Kernels::new(),
-            dtype,
-            (x_ms.buffer(), x_l.start_offset() * dtype.size_in_bytes()),
-            (
-                rp_ms.buffer(),
-                rp_l.start_offset() * std::mem::size_of::<u32>(),
-            ),
-            (
-                ci_ms.buffer(),
-                ci_l.start_offset() * std::mem::size_of::<u32>(),
-            ),
-            (
-                val_ms.buffer(),
-                val_l.start_offset() * std::mem::size_of::<f32>(),
-            ),
-            (y_ms.buffer(), y_l.start_offset() * dtype.size_in_bytes()),
-            m_rows,
-            n_out,
-            k_in,
-            self.gain,
-        )
-        .map_err(hanzo_ml::Error::wrap)?;
-        drop((x_st, rp_st, ci_st, val_st, y_st));
+            let (
+                Storage::Metal(x_ms),
+                Storage::Metal(rp_ms),
+                Storage::Metal(ci_ms),
+                Storage::Metal(val_ms),
+                Storage::Metal(y_ms),
+            ) = (&*x_st, &*rp_st, &*ci_st, &*val_st, &*y_st)
+            else {
+                bail!("SparseCsrResidual::add_metal expected Metal storages");
+            };
+            let dev = x_ms.device();
+            let encoder = dev.command_encoder()?;
+            crate::metal_kernels::call_csr_residual_add(
+                dev.device(),
+                &encoder,
+                &crate::metal_kernels::Kernels::new(),
+                dtype,
+                (x_ms.buffer(), x_l.start_offset() * dtype.size_in_bytes()),
+                (
+                    rp_ms.buffer(),
+                    rp_l.start_offset() * std::mem::size_of::<u32>(),
+                ),
+                (
+                    ci_ms.buffer(),
+                    ci_l.start_offset() * std::mem::size_of::<u32>(),
+                ),
+                (
+                    val_ms.buffer(),
+                    val_l.start_offset() * std::mem::size_of::<f32>(),
+                ),
+                (y_ms.buffer(), y_l.start_offset() * dtype.size_in_bytes()),
+                m_rows,
+                n_out,
+                k_in,
+                self.gain,
+            )
+            .map_err(hanzo_ml::Error::wrap)?;
+        }
         Ok(y_out)
     }
 }
