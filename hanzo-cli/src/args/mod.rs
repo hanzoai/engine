@@ -153,6 +153,25 @@ pub enum Command {
         emit_config: Option<PathBuf>,
     },
 
+    /// Check a served model against written behaviour cases
+    Eval {
+        /// Base URL of an OpenAI-compatible server.
+        #[arg(long)]
+        url: String,
+
+        /// Model name to request.
+        #[arg(long)]
+        model: String,
+
+        /// Cases: JSONL of {"kind","q","need","never","ignore","test"}.
+        #[arg(long)]
+        cases: PathBuf,
+
+        /// Where to write one verdict per case.
+        #[arg(long)]
+        out: PathBuf,
+    },
+
     /// Merge a LoRA adapter into a GGUF, keeping each tensor's quantized type
     Merge {
         /// GGUF to merge into.
