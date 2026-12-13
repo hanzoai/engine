@@ -1413,14 +1413,31 @@ mod tests {
             rep_gpu.sqnr_total_db
         );
 
+        let x1_cpu = Tensor::randn(0.0f32, 1.0f32, (1, k_in), &Device::Cpu)?;
+        let y1_cpu = op_cpu.forward(&x1_cpu)?;
+        let y1_gpu = op_gpu.forward(&x1_cpu.to_device(&dev)?)?;
+        let y1_diff: f32 = y1_cpu
+            .sub(&y1_gpu.to_device(&Device::Cpu)?)?
+            .abs()?
+            .flatten_all()?
+            .to_vec1::<f32>()?
+            .into_iter()
+            .fold(0.0f32, f32::max);
+        assert!(
+            y1_diff < 1e-3,
+            "Metal single-row LowBitResidualLinear (F32) diverged from CPU reference: max_diff={y1_diff}"
+        );
+
         let x_cpu = Tensor::randn(0.0f32, 1.0f32, (2, 4, k_in), &Device::Cpu)?;
         let y_cpu = op_cpu.forward(&x_cpu)?;
         let y_cpu_vec = y_cpu.flatten_all()?.to_vec1::<f32>()?;
+        let y_cpu_l2: f64 = y_cpu_vec.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
 
-        for (dtype, tol) in [
-            (DType::F32, 2e-2f32),
-            (DType::BF16, 1.5e-1f32),
-            (DType::F16, 5e-2f32),
+        // Batched Metal PQ2_0 matmul uses half-precision `simdgroup_half8x8` (~0.2% rel error).
+        for (dtype, max_tol, rel_l2_tol) in [
+            (DType::F32, 0.1f32, 1e-2f64),
+            (DType::F16, 0.1f32, 1e-2f64),
+            (DType::BF16, 0.2f32, 2e-2f64),
         ] {
             let x_gpu = x_cpu.to_device(&dev)?.to_dtype(dtype)?;
             let y_gpu = op_gpu.forward(&x_gpu)?;
@@ -1436,29 +1453,54 @@ mod tests {
                 .zip(&y_gpu_vec)
                 .map(|(a, b)| (a - b).abs())
                 .fold(0.0f32, f32::max);
+            let diff_l2: f64 = y_cpu_vec
+                .iter()
+                .zip(&y_gpu_vec)
+                .map(|(&a, &b)| {
+                    let d = f64::from(a - b);
+                    d * d
+                })
+                .sum();
+            let rel_l2 = (diff_l2 / y_cpu_l2.max(1e-12)).sqrt();
             assert!(
-                max_diff < tol,
-                "Metal LowBitResidualLinear ({dtype:?}) diverged from CPU reference: max_diff={max_diff} (tol={tol})"
+                max_diff < max_tol && rel_l2 < rel_l2_tol,
+                "Metal batched LowBitResidualLinear ({dtype:?}) diverged from CPU reference: max_diff={max_diff} (tol={max_tol}), rel_l2={rel_l2:.5} (tol={rel_l2_tol})"
             );
         }
 
-        // Verify direct Metal CSR kernel parity against CPU CSR reference (< 1e-5 in F32).
+        // Verify direct Metal CSR kernel parity across F32/F16/BF16 and generic CSR path.
         let sp_cpu = op_cpu.sparse.read().unwrap().clone().unwrap();
         let sp_gpu = op_gpu.sparse.read().unwrap().clone().unwrap();
         let x2_cpu = x_cpu.reshape((8, k_in))?;
         let y0_cpu = Tensor::randn(0.0f32, 0.5f32, (8, n_out), &Device::Cpu)?;
+        for (dtype, csr_tol) in [
+            (DType::F32, 1e-5f32),
+            (DType::F16, 2e-2f32),
+            (DType::BF16, 5e-2f32),
+        ] {
+            let x2_d = x2_cpu.to_dtype(dtype)?;
+            let y0_d = y0_cpu.to_dtype(dtype)?;
+            let res_cpu = sp_cpu.add_to_output_2d(&x2_d, &y0_d)?.to_dtype(DType::F32)?;
+            let res_gpu = sp_gpu
+                .add_to_output_2d(&x2_d.to_device(&dev)?, &y0_d.to_device(&dev)?)?
+                .to_dtype(DType::F32)?
+                .to_device(&Device::Cpu)?;
+            let csr_diff: f32 = res_cpu
+                .sub(&res_gpu)?
+                .abs()?
+                .flatten_all()?
+                .to_vec1::<f32>()?
+                .into_iter()
+                .fold(0.0f32, f32::max);
+            assert!(
+                csr_diff < csr_tol,
+                "Metal CSR kernel ({dtype:?}) max_diff={csr_diff} (tol={csr_tol})"
+            );
+        }
+
         let res_cpu = sp_cpu.add_to_output_2d(&x2_cpu, &y0_cpu)?;
-        let res_gpu =
-            sp_gpu.add_to_output_2d(&x2_cpu.to_device(&dev)?, &y0_cpu.to_device(&dev)?)?;
         let res_generic =
             sp_gpu.add_device_generic(&x2_cpu.to_device(&dev)?, &y0_cpu.to_device(&dev)?)?;
-        let csr_diff_metal: f32 = res_cpu
-            .sub(&res_gpu.to_device(&Device::Cpu)?)?
-            .abs()?
-            .flatten_all()?
-            .to_vec1::<f32>()?
-            .into_iter()
-            .fold(0.0f32, f32::max);
         let csr_diff_generic: f32 = res_cpu
             .sub(&res_generic.to_device(&Device::Cpu)?)?
             .abs()?
@@ -1466,10 +1508,6 @@ mod tests {
             .to_vec1::<f32>()?
             .into_iter()
             .fold(0.0f32, f32::max);
-        assert!(
-            csr_diff_metal < 1e-5,
-            "Metal CSR kernel max_diff={csr_diff_metal}"
-        );
         assert!(
             csr_diff_generic < 1e-5,
             "Generic device CSR path max_diff={csr_diff_generic}"
