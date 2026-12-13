@@ -150,10 +150,11 @@ async fn main() -> Result<()> {
         } => {
             let report = hanzo_train::merge::merge(&gguf, &base, &adapter, &out, bind)?;
             println!(
-                "{}: {} tensors merged, {} newly bound to the base",
+                "{}: {} tensors merged, {} newly bound to the base (adapter blake3:{})",
                 out.display(),
                 report.tensors,
-                report.bound
+                report.bound,
+                &report.adapter_digest[..12]
             );
         }
 

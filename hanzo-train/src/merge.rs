@@ -64,6 +64,8 @@ pub struct MergeReport {
     pub tensors: usize,
     /// Tensors newly recorded in the manifest by this merge.
     pub bound: usize,
+    /// blake3 digest over `adapter_config.json` and the adapter weights file.
+    pub adapter_digest: String,
 }
 
 /// The LoRA factors of one module: `up` is `[out, r]`, `down` is `[r, in]`.
@@ -198,10 +200,12 @@ fn declared(config: &Value, modules: &BTreeMap<String, Factors>) -> Result<()> {
     Ok(())
 }
 
-/// Factors by module (`layers.24.self_attn.q_proj`) and their scale, from a PEFT directory
-/// (`lora_A` is `[r, in]`) or an MLX one (`lora_a` is `[in, r]`).
-fn adapter(dir: &Path) -> Result<(BTreeMap<String, Factors>, f64)> {
-    let config = json(&dir.join("adapter_config.json"))?;
+/// Factors by module (`layers.24.self_attn.q_proj`), their scale, and adapter content digest,
+/// from a PEFT directory (`lora_A` is `[r, in]`) or an MLX one (`lora_a` is `[in, r]`).
+fn adapter(dir: &Path) -> Result<(BTreeMap<String, Factors>, f64, String)> {
+    let config_path = dir.join("adapter_config.json");
+    let config_bytes = fs::read(&config_path).with_context(|| config_path.display().to_string())?;
+    let config: Value = serde_json::from_slice(&config_bytes)?;
     supported(&config)?;
     let scale = match config["lora_parameters"]["scale"].as_f64() {
         Some(scale) => scale,
@@ -220,6 +224,10 @@ fn adapter(dir: &Path) -> Result<(BTreeMap<String, Factors>, f64)> {
     let (Some(file), None) = (found.next(), found.next()) else {
         bail!("{} needs exactly one adapter weights file", dir.display());
     };
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&config_bytes);
+    std::io::copy(&mut File::open(&file)?, &mut hasher)?;
+    let adapter_digest = hasher.finalize().to_hex().to_string();
     let weights = unsafe { MmapedSafetensors::new(file)? };
 
     let mut modules: BTreeMap<String, Factors> = BTreeMap::new();
@@ -248,7 +256,7 @@ fn adapter(dir: &Path) -> Result<(BTreeMap<String, Factors>, f64)> {
     }
     ensure!(!modules.is_empty(), "the adapter is empty");
     declared(&config, &modules)?;
-    Ok((modules, scale))
+    Ok((modules, scale, adapter_digest))
 }
 
 /// The name llama.cpp's converter gives a Qwen MoE decoder module.
@@ -289,14 +297,19 @@ pub fn merge(
     out: &Path,
     bind: bool,
 ) -> Result<MergeReport> {
-    ensure!(!out.exists(), "{} exists", out.display());
+    // Reject any existing path at `out`, including dangling symlinks (which `Path::exists` misses).
+    ensure!(
+        fs::symlink_metadata(out).is_err(),
+        "{} exists",
+        out.display()
+    );
     let manifest_file = manifest_path(gguf);
     let mut manifest: BTreeMap<String, Record> = if manifest_file.exists() {
         serde_json::from_value(json(&manifest_file)?)?
     } else {
         BTreeMap::new()
     };
-    let (modules, scale) = adapter(adapter_dir)?;
+    let (modules, scale, adapter_digest) = adapter(adapter_dir)?;
     let mut base = Base::open(base_dir)?;
     // All work is on a private copy, so the bytes checked are the bytes published even if the
     // source changes meanwhile. It is removed unless every weight passes.
@@ -390,6 +403,7 @@ pub fn merge(
     Ok(MergeReport {
         tensors: modules.len(),
         bound,
+        adapter_digest,
     })
 }
 
@@ -609,6 +623,21 @@ mod tests {
             .filter_map(|e| e.ok())
             .any(|e| e.file_name().to_string_lossy().starts_with(".merge-"));
         assert!(!stray);
+
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("dangling.gguf");
+            std::os::unix::fs::symlink(dir.path().join("missing-target.gguf"), &link).unwrap();
+            let err = merge(
+                &dir.path().join("in.gguf"),
+                dir.path(),
+                dir.path(),
+                &link,
+                true,
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains("exists"), "{err}");
+        }
     }
 
     #[test]
