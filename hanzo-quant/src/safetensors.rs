@@ -242,6 +242,31 @@ struct SafeTensors_<'a>(SafeTensors<'a>);
 pub struct MmapedSafetensors {
     safetensors: Vec<yoke::Yoke<SafeTensors_<'static>, memmap2::Mmap>>,
     routing: Option<HashMap<String, usize>>,
+    /// `(st_dev, st_ino)` of each mapped file; `None` where the platform has no inode.
+    identity: Vec<Option<(u64, u64)>>,
+}
+
+/// `(file inode, tensor name, dtype, device)`: the same inode holds the same bytes, so a
+/// tensor already resident for one model is reused by every other model that maps it.
+type ResidentKey = (u64, u64, String, DType, String);
+
+static RESIDENT: std::sync::LazyLock<std::sync::Mutex<HashMap<ResidentKey, Tensor>>> =
+    std::sync::LazyLock::new(Default::default);
+
+#[cfg(unix)]
+fn file_identity(file: &std::fs::File) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    file.metadata().ok().map(|m| (m.dev(), m.ino()))
+}
+
+#[cfg(not(unix))]
+fn file_identity(_: &std::fs::File) -> Option<(u64, u64)> {
+    None
+}
+
+/// Number of tensors currently shared through the content-identity cache.
+pub fn resident_tensor_count() -> usize {
+    RESIDENT.lock().map(|m| m.len()).unwrap_or(0)
 }
 
 impl MmapedSafetensors {
@@ -253,6 +278,7 @@ impl MmapedSafetensors {
     pub unsafe fn new<P: AsRef<Path>>(p: P) -> Result<Self> {
         let p = p.as_ref();
         let file = std::fs::File::open(p).map_err(|e| Error::from(e).with_path(p))?;
+        let id = file_identity(&file);
         let file = memmap2::MmapOptions::new()
             .map(&file)
             .map_err(|e| Error::from(e).with_path(p))?;
@@ -267,6 +293,7 @@ impl MmapedSafetensors {
         Ok(Self {
             safetensors: vec![safetensors],
             routing: None,
+            identity: vec![id],
         })
     }
 
@@ -280,9 +307,11 @@ impl MmapedSafetensors {
     pub unsafe fn multi<P: AsRef<Path>>(paths: &[P]) -> Result<Self> {
         let mut routing = HashMap::new();
         let mut safetensors = vec![];
+        let mut identity = vec![];
         for (index, p) in paths.iter().enumerate() {
             let p = p.as_ref();
             let file = std::fs::File::open(p).map_err(|e| Error::from(e).with_path(p))?;
+            identity.push(file_identity(&file));
             let file = memmap2::MmapOptions::new()
                 .map(&file)
                 .map_err(|e| Error::from(e).with_path(p))?;
@@ -302,11 +331,43 @@ impl MmapedSafetensors {
         Ok(Self {
             safetensors,
             routing: Some(routing),
+            identity,
         })
     }
 
     pub fn load(&self, name: &str, dev: &Device, dtype: Option<DType>) -> Result<Tensor> {
-        self.get(name)?.load(dev, dtype)
+        let view = self.get(name)?;
+        let (Some(index), Some(dtype)) = (self.index_of(name), dtype) else {
+            return view.load(dev, dtype);
+        };
+        let Some((d, i)) = self.identity[index] else {
+            return view.load(dev, Some(dtype));
+        };
+        let key = (
+            d,
+            i,
+            name.to_string(),
+            dtype,
+            format!("{:?}", dev.location()),
+        );
+        if let Some(t) = RESIDENT
+            .lock()
+            .map_err(|e| Error::Msg(e.to_string()))?
+            .get(&key)
+        {
+            return Ok(t.clone());
+        }
+        // Load outside the lock; a racing duplicate load is dropped in favour of the first.
+        let t = view.load(dev, Some(dtype))?;
+        let mut map = RESIDENT.lock().map_err(|e| Error::Msg(e.to_string()))?;
+        Ok(map.entry(key).or_insert(t).clone())
+    }
+
+    fn index_of(&self, name: &str) -> Option<usize> {
+        match &self.routing {
+            None => Some(0),
+            Some(r) => r.get(name).copied(),
+        }
     }
 
     pub fn tensors(&self) -> Vec<(String, st::TensorView<'_>)> {
@@ -797,5 +858,47 @@ impl Backend for ShardedSafeTensors {
                 b.as_ref().contains_tensor(name)
             }
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod resident_tests {
+    use super::*;
+
+    #[test]
+    fn hardlinked_shards_share_one_resident_tensor() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("hanzo-dedupe-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let a = dir.join("a.safetensors");
+        let b = dir.join("b.safetensors");
+        let c = dir.join("c.safetensors");
+        let dev = Device::Cpu;
+        let t = Tensor::new(&[1f32, 2., 3., 4.], &dev)?.reshape((2, 2))?;
+        let tensors: HashMap<String, Tensor> = [("w".to_string(), t)].into();
+        hanzo_ml::safetensors::save(&tensors, &a)?;
+        std::fs::hard_link(&a, &b)?;
+        // Same content, different inode: must NOT be shared.
+        std::fs::copy(&a, &c)?;
+
+        let before = resident_tensor_count();
+        let (ma, mb, mc) = unsafe {
+            (
+                MmapedSafetensors::new(&a)?,
+                MmapedSafetensors::new(&b)?,
+                MmapedSafetensors::new(&c)?,
+            )
+        };
+        let ta = ma.load("w", &dev, Some(DType::F32))?;
+        let tb = mb.load("w", &dev, Some(DType::F32))?;
+        assert_eq!(resident_tensor_count(), before + 1);
+        let (sa, _) = ta.storage_and_layout();
+        let (sb, _) = tb.storage_and_layout();
+        assert!(std::ptr::eq(&*sa as *const Storage, &*sb as *const Storage));
+        drop((sa, sb));
+        let tc = mc.load("w", &dev, Some(DType::F32))?;
+        assert_eq!(resident_tensor_count(), before + 2);
+        assert_eq!(ta.to_vec2::<f32>()?, tc.to_vec2::<f32>()?);
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 }
