@@ -1376,6 +1376,42 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "metal")]
+    #[test]
+    fn metal_csr_residual_matches_cpu_reference() -> Result<()> {
+        let dev = Device::new_metal(0)?;
+        let (n_out, k_in) = (128usize, 256usize);
+        let w_vec = synthetic_heavy_tailed_weight(n_out, k_in, 99);
+        let w = Tensor::from_vec(w_vec, (n_out, k_in), &Device::Cpu)?;
+        let build = |dev: &Device| {
+            LowBitResidualLinear::from_weight(&w, GgmlDType::PQ2_0, 128, 11, 8, 0.01, None, dev)
+        };
+        let sp_cpu = build(&Device::Cpu)?
+            .0
+            .sparse
+            .read()
+            .unwrap()
+            .clone()
+            .unwrap();
+        let sp_gpu = build(&dev)?.0.sparse.read().unwrap().clone().unwrap();
+
+        let x = Tensor::randn(0.0f32, 1.0f32, (8, k_in), &Device::Cpu)?;
+        let y = Tensor::randn(0.0f32, 0.5f32, (8, n_out), &Device::Cpu)?;
+        let want = sp_cpu.add_to_output_2d(&x, &y)?;
+        let got = sp_gpu.add_to_output_2d(&x.to_device(&dev)?, &y.to_device(&dev)?)?;
+        let diff = want
+            .sub(&got.to_device(&Device::Cpu)?)?
+            .abs()?
+            .flatten_all()?
+            .max(0)?
+            .to_scalar::<f32>()?;
+        assert!(
+            diff < 1e-5,
+            "Metal CSR kernel diverged from the CPU reference by {diff}"
+        );
+        Ok(())
+    }
+
     #[test]
     fn independent_residual_writes_and_bias_and_zero_nnz_edge_cases() -> Result<()> {
         let (n_out, k_in) = (64usize, 128usize);
