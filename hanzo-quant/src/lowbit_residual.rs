@@ -564,6 +564,7 @@ impl SparseCsrResidual {
             self.gain,
         )
         .map_err(hanzo_ml::Error::wrap)?;
+        drop(encoder);
         drop((x_st, rp_st, ci_st, val_st, y_st));
         Ok(y_out)
     }
