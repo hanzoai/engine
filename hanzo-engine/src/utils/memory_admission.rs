@@ -40,6 +40,10 @@ pub const LARGE_MODEL_THRESHOLD_BYTES: usize = 8 * GIB;
 /// Default runtime/activation overhead added to each admitted model's weight + KV reservation.
 pub const DEFAULT_RUNTIME_OVERHEAD_BYTES: usize = 2 * GIB;
 
+/// Reduced runtime/activation overhead for additional co-resident models sharing the same process,
+/// CUDA context, and workspace pools.
+pub const DEFAULT_SAME_PID_OVERHEAD_BYTES: usize = 512 * MIB;
+
 /// Minimum infrastructure reserve enforced on >=16 GiB unified-memory hosts so an environment
 /// override cannot silently zero out OS/database headroom.
 const MIN_INFRA_RESERVE_BYTES: usize = 2 * GIB;
@@ -261,20 +265,28 @@ pub struct SharedWeightInode {
     pub bytes: usize,
 }
 
-/// Weight footprint split into private (per-process wired) bytes and `MAP_SHARED` file inodes
-/// whose physical RAM pages are shared by the OS page cache across processes.
+/// Weight footprint split into private (per-process wired) bytes, `MAP_SHARED` file inodes
+/// whose physical RAM pages are shared across processes, in-process safetensors shards
+/// deduplicated across co-resident models in the same PID, and FP8 PLE host-mmap shards.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WeightFootprint {
     pub private_bytes: usize,
     pub shared_inodes: Vec<SharedWeightInode>,
+    pub in_process_inodes: Vec<SharedWeightInode>,
+    pub fp8_ple_bytes: usize,
+    pub has_fp8_ple: bool,
 }
 
 impl WeightFootprint {
     pub fn total_bytes(&self) -> usize {
         self.shared_inodes
             .iter()
+            .chain(self.in_process_inodes.iter())
             .map(|s| s.bytes)
-            .fold(self.private_bytes, usize::saturating_add)
+            .fold(
+                self.private_bytes.saturating_add(self.fp8_ple_bytes),
+                usize::saturating_add,
+            )
     }
 }
 
@@ -295,6 +307,12 @@ pub struct MemoryLeaseRecord {
     /// `MAP_SHARED` weight inodes opened by this lease (e.g. shared PLE GGUF tables).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shared_inodes: Vec<SharedWeightInode>,
+    /// Safetensors weight inodes resident within this process (deduplicated only within same PID).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub in_process_inodes: Vec<SharedWeightInode>,
+    /// Whether this lease mapped host-resident FP8 PLE shard(s) via `Fp8Table::open_shared`.
+    #[serde(default)]
+    pub has_fp8_ple: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -803,6 +821,53 @@ impl AdmissionController {
         phys: PhysicalMemory,
         policy: AdmissionPolicy,
         alive_fn: FAlive,
+        rss_fn: FRss,
+        peer_shared_inos_fn: FSharedInos,
+    ) -> anyhow::Result<MemoryLeaseRecord>
+    where
+        FAlive: FnMut(u32, Option<u64>) -> bool,
+        FRss: FnMut(u32) -> usize,
+        FSharedInos: FnMut(u32) -> Vec<u64>,
+    {
+        self.acquire_with_probes_full(
+            lease_id,
+            pid,
+            start_ticks,
+            model_id,
+            private_weights_bytes,
+            shared_inodes,
+            Vec::new(),
+            0,
+            false,
+            kv_bytes,
+            overhead_bytes,
+            phys,
+            policy,
+            alive_fn,
+            rss_fn,
+            peer_shared_inos_fn,
+        )
+    }
+
+    /// Full testable atomic reservation core supporting cross-process `MAP_SHARED` inode
+    /// deduplication plus same-PID safetensors inode & FP8 PLE content deduplication.
+    #[allow(clippy::too_many_arguments)]
+    pub fn acquire_with_probes_full<FAlive, FRss, FSharedInos>(
+        &self,
+        lease_id: String,
+        pid: u32,
+        start_ticks: Option<u64>,
+        model_id: String,
+        private_weights_bytes: usize,
+        shared_inodes: Vec<SharedWeightInode>,
+        in_process_inodes: Vec<SharedWeightInode>,
+        fp8_ple_bytes: usize,
+        has_fp8_ple: bool,
+        kv_bytes: usize,
+        overhead_bytes: usize,
+        phys: PhysicalMemory,
+        policy: AdmissionPolicy,
+        alive_fn: FAlive,
         mut rss_fn: FRss,
         mut peer_shared_inos_fn: FSharedInos,
     ) -> anyhow::Result<MemoryLeaseRecord>
@@ -829,10 +894,13 @@ impl AdmissionController {
 
         // Collect all `MAP_SHARED` weight inodes already held by live peer leases (either recorded
         // explicitly in the ledger or discovered in `/proc/<peer_pid>/maps` for backward
-        // compatibility with older binaries).
+        // compatibility with older binaries), plus same-PID safetensors inodes & FP8 PLE state.
         let mut peer_dev_inos: std::collections::HashSet<(u64, u64)> =
             std::collections::HashSet::new();
         let mut peer_inos_only: std::collections::HashSet<u64> = std::collections::HashSet::new();
+        let mut same_pid_inodes: std::collections::HashSet<(u64, u64)> =
+            std::collections::HashSet::new();
+        let mut same_pid_has_fp8_ple = false;
         for peer in &other_leases {
             for s in &peer.shared_inodes {
                 peer_dev_inos.insert((s.dev, s.ino));
@@ -840,6 +908,14 @@ impl AdmissionController {
             }
             for ino in peer_shared_inos_fn(peer.pid) {
                 peer_inos_only.insert(ino);
+            }
+            if peer.pid == pid {
+                for s in &peer.in_process_inodes {
+                    same_pid_inodes.insert((s.dev, s.ino));
+                }
+                if peer.has_fp8_ple {
+                    same_pid_has_fp8_ple = true;
+                }
             }
         }
 
@@ -858,11 +934,43 @@ impl AdmissionController {
             }
         }
 
-        let weights_bytes = private_weights_bytes.saturating_add(newly_charged_shared_bytes);
-        if deduped_shared_bytes > 0 {
+        // Deduplicate safetensors shards ONLY against peer leases belonging to the SAME PID
+        // (`from-config` co-resident models sharing `ResidentRegistry` tensors/hardlinks).
+        // Cross-PID processes NEVER deduplicate GPU safetensors weights.
+        let mut deduped_in_proc_bytes = 0usize;
+        let mut newly_charged_in_proc_bytes = 0usize;
+        for s in &in_process_inodes {
+            if same_pid_inodes.contains(&(s.dev, s.ino)) {
+                deduped_in_proc_bytes = deduped_in_proc_bytes.saturating_add(s.bytes);
+            } else {
+                newly_charged_in_proc_bytes = newly_charged_in_proc_bytes.saturating_add(s.bytes);
+            }
+        }
+
+        // Deduplicate FP8 PLE host mmap tables ONLY within the SAME PID (`Fp8Table::open_shared`
+        // content-fingerprint sharing across e.g. 1-file `zen7` and 5-file `coder`/`cyber`).
+        let (newly_charged_fp8_ple_bytes, deduped_fp8_ple_bytes) =
+            if has_fp8_ple && same_pid_has_fp8_ple {
+                (0usize, fp8_ple_bytes)
+            } else {
+                (fp8_ple_bytes, 0usize)
+            };
+
+        let weights_bytes = private_weights_bytes
+            .saturating_add(newly_charged_shared_bytes)
+            .saturating_add(newly_charged_in_proc_bytes)
+            .saturating_add(newly_charged_fp8_ple_bytes);
+        if deduped_shared_bytes > 0 || deduped_in_proc_bytes > 0 || deduped_fp8_ple_bytes > 0 {
             info!(
-                "Unified-memory admission deduplicated {:.2} GiB of MAP_SHARED weight inode(s) already resident in peer lease(s) for model '{}'",
+                "Unified-memory admission deduplicated {:.2} GiB (shared_ple={:.2} GiB, same_pid_shards={:.2} GiB, same_pid_fp8_ple={:.2} GiB) for model '{}'",
+                to_gib(
+                    deduped_shared_bytes
+                        .saturating_add(deduped_in_proc_bytes)
+                        .saturating_add(deduped_fp8_ple_bytes)
+                ),
                 to_gib(deduped_shared_bytes),
+                to_gib(deduped_in_proc_bytes),
+                to_gib(deduped_fp8_ple_bytes),
                 model_id,
             );
         }
@@ -871,24 +979,31 @@ impl AdmissionController {
             .saturating_add(kv_bytes)
             .saturating_add(overhead_bytes);
 
-        // Invariant 0: By default, at most `max_concurrent_large_models` (1) large (>= 8 GiB)
-        // inference instances may coexist on a constrained unified-memory node. Small sidecars
-        // (e.g., 2 GiB classifiers) still coexist cleanly within the physical RAM budget.
+        // Invariant 0: By default, at most `max_concurrent_large_models` (1) distinct external PIDs
+        // holding large (>= 8 GiB) inference instances may coexist on a unified-memory node.
+        // Co-resident models loaded sequentially inside a single `from-config` PID are governed by
+        // physical RAM invariants 1 & 2 below rather than blocked as a rival process.
         if weights_bytes >= LARGE_MODEL_THRESHOLD_BYTES {
-            let active_large: Vec<&MemoryLeaseRecord> = other_leases
-                .iter()
-                .copied()
-                .filter(|l| l.weights_bytes >= LARGE_MODEL_THRESHOLD_BYTES)
-                .collect();
-            if active_large.len() >= policy.max_concurrent_large_models {
-                let holders = format_holders(&active_large);
+            let mut active_large_by_pid: Vec<&MemoryLeaseRecord> = Vec::new();
+            let mut seen_large_pids: std::collections::HashSet<u32> =
+                std::collections::HashSet::new();
+            for l in &other_leases {
+                if l.pid != pid
+                    && l.weights_bytes >= LARGE_MODEL_THRESHOLD_BYTES
+                    && seen_large_pids.insert(l.pid)
+                {
+                    active_large_by_pid.push(l);
+                }
+            }
+            if active_large_by_pid.len() >= policy.max_concurrent_large_models {
+                let holders = format_holders(&active_large_by_pid);
                 anyhow::bail!(
                     "ERR_UNIFIED_MEMORY_ADMISSION_DENIED: model '{}' ({:.2} GiB weights) rejected — \
                      {} large inference instance(s) already active{} (max_concurrent_large_models={}). \
                      Stop/unload the existing model before loading another.",
                     model_id,
                     to_gib(weights_bytes),
-                    active_large.len(),
+                    active_large_by_pid.len(),
                     holders,
                     policy.max_concurrent_large_models,
                 );
@@ -929,10 +1044,15 @@ impl AdmissionController {
 
         // Invariant 2: Live physical RAM headroom MUST cover incremental unmaterialized bytes plus
         // the strict infrastructure reserve floor (swap is NEVER treated as capacity).
-        // For other leases still mid-load, deduct any reserved bytes not yet reflected in their RSS.
-        let other_unmaterialized: usize = other_leases
-            .iter()
-            .map(|l| l.total_bytes.saturating_sub(rss_fn(l.pid)))
+        // Group reserved totals per unique PID before subtracting that PID's live RSS so co-resident
+        // leases in the same PID do not subtract the same RSS multiple times.
+        let mut reserved_by_pid: HashMap<u32, usize> = HashMap::new();
+        for l in &other_leases {
+            *reserved_by_pid.entry(l.pid).or_insert(0) += l.total_bytes;
+        }
+        let other_unmaterialized: usize = reserved_by_pid
+            .into_iter()
+            .map(|(peer_pid, total)| total.saturating_sub(rss_fn(peer_pid)))
             .fold(0usize, usize::saturating_add);
 
         let incremental_need = match &prior_self {
@@ -970,6 +1090,16 @@ impl AdmissionController {
         } else {
             shared_inodes
         };
+        let preserved_in_process = if in_process_inodes.is_empty() {
+            prior_self
+                .as_ref()
+                .map(|p| p.in_process_inodes.clone())
+                .unwrap_or_default()
+        } else {
+            in_process_inodes
+        };
+        let preserved_has_fp8_ple =
+            has_fp8_ple || prior_self.as_ref().is_some_and(|p| p.has_fp8_ple);
 
         let record = MemoryLeaseRecord {
             lease_id: lease_id.clone(),
@@ -982,6 +1112,8 @@ impl AdmissionController {
             total_bytes: requested_total,
             updated_at_unix: now_unix(),
             shared_inodes: preserved_shared,
+            in_process_inodes: preserved_in_process,
+            has_fp8_ple: preserved_has_fp8_ple,
         };
 
         ledger.version = 1;
@@ -1124,11 +1256,62 @@ fn is_shared_ple_gguf(path: &Path) -> bool {
     lower.ends_with(".gguf") && (lower.contains("-ple-") || lower.contains("_ple_"))
 }
 
-/// Splits model weight files into private wired bytes vs. `MAP_SHARED` page-cache-deduplicated
-/// inodes (such as shared `Zen7-35B-A3B-PLE-Q8_0.gguf` tables).
+fn ple_mlock_enabled() -> bool {
+    std::env::var("HANZO_PLE_MLOCK")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+        .unwrap_or(false)
+}
+
+fn ple_effective_bytes(raw: usize) -> usize {
+    if ple_mlock_enabled() {
+        raw
+    } else {
+        raw / 4
+    }
+}
+
+/// Inspects only the JSON header of a `.safetensors` shard to detect PLE-only host-mmap shards.
+pub(crate) fn is_safetensors_ple_only_shard(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut f) = File::open(path) else {
+        return false;
+    };
+    let mut len_buf = [0u8; 8];
+    if f.read_exact(&mut len_buf).is_err() {
+        return false;
+    }
+    let header_len = u64::from_le_bytes(len_buf) as usize;
+    if header_len == 0 || header_len > 32 * 1024 * 1024 {
+        return false;
+    }
+    let mut hdr_bytes = vec![0u8; header_len];
+    if f.read_exact(&mut hdr_bytes).is_err() {
+        return false;
+    }
+    let Ok(serde_json::Value::Object(map)) = serde_json::from_slice::<serde_json::Value>(&hdr_bytes) else {
+        return false;
+    };
+    let mut saw_ple = false;
+    for k in map.keys() {
+        if k == "__metadata__" {
+            continue;
+        }
+        if k.contains(".ple.") || k.contains("ngram_embedding") {
+            saw_ple = true;
+        } else {
+            return false;
+        }
+    }
+    saw_ple
+}
+
+/// Splits model weight files into private wired bytes, `MAP_SHARED` page-cache-deduplicated
+/// inodes, in-process safetensors inodes, and FP8 PLE host-mmap working-set bytes.
 pub fn classify_weight_files(paths: &[PathBuf]) -> WeightFootprint {
     let mut footprint = WeightFootprint::default();
     let mut seen_shared: std::collections::HashSet<(u64, u64)> = std::collections::HashSet::new();
+    let mut seen_in_process: std::collections::HashSet<(u64, u64)> = std::collections::HashSet::new();
+    let mut seen_fp8_ple: std::collections::HashSet<(u64, u64)> = std::collections::HashSet::new();
     for p in paths {
         let Ok(meta) = fs::metadata(p) else {
             continue;
@@ -1137,10 +1320,27 @@ pub fn classify_weight_files(paths: &[PathBuf]) -> WeightFootprint {
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
+            let key = (meta.dev(), meta.ino());
             if is_shared_ple_gguf(p) {
-                let key = (meta.dev(), meta.ino());
                 if seen_shared.insert(key) {
                     footprint.shared_inodes.push(SharedWeightInode {
+                        dev: key.0,
+                        ino: key.1,
+                        bytes: ple_effective_bytes(bytes),
+                    });
+                }
+                continue;
+            }
+            if p.extension().and_then(|s| s.to_str()).is_some_and(|ext| ext.eq_ignore_ascii_case("safetensors")) {
+                if is_safetensors_ple_only_shard(p) {
+                    footprint.has_fp8_ple = true;
+                    if seen_fp8_ple.insert(key) {
+                        footprint.fp8_ple_bytes = footprint
+                            .fp8_ple_bytes
+                            .saturating_add(ple_effective_bytes(bytes));
+                    }
+                } else if seen_in_process.insert(key) {
+                    footprint.in_process_inodes.push(SharedWeightInode {
                         dev: key.0,
                         ino: key.1,
                         bytes,
@@ -1182,23 +1382,66 @@ pub fn admit_model_load_with_shared(
     shared_inodes: Vec<SharedWeightInode>,
     initial_kv_bytes: usize,
 ) -> anyhow::Result<Option<Arc<AdmissionGuard>>> {
+    admit_model_load_with_footprint(
+        device,
+        model_id,
+        WeightFootprint {
+            private_bytes: private_weights_bytes,
+            shared_inodes,
+            in_process_inodes: Vec::new(),
+            fp8_ple_bytes: 0,
+            has_fp8_ple: false,
+        },
+        initial_kv_bytes,
+    )
+}
+
+/// Variant of [`admit_model_load`] that consumes a classified [`WeightFootprint`] with cross-PID
+/// `MAP_SHARED` dedup plus same-PID safetensors inode & FP8 PLE content dedup.
+pub fn admit_model_load_with_footprint(
+    device: &Device,
+    model_id: &str,
+    footprint: WeightFootprint,
+    initial_kv_bytes: usize,
+) -> anyhow::Result<Option<Arc<AdmissionGuard>>> {
     if !is_unified_memory_device(device) {
         return Ok(None);
     }
     let controller = AdmissionController::default_host();
+    let has_prior_self_lease = {
+        let state = process_leases().lock().unwrap_or_else(|e| e.into_inner());
+        !state.leases.is_empty()
+    };
+    let overhead_bytes = if has_prior_self_lease {
+        DEFAULT_SAME_PID_OVERHEAD_BYTES
+    } else {
+        DEFAULT_RUNTIME_OVERHEAD_BYTES
+    };
     let lease_id = format!(
         "pid-{}-{}-{}",
         std::process::id(),
         now_unix(),
-        private_weights_bytes ^ initial_kv_bytes
+        footprint.total_bytes() ^ initial_kv_bytes
     );
-    let rec = controller.acquire_with_shared_inodes(
+    let phys = PhysicalMemory::read_host()?;
+    let policy = AdmissionPolicy::for_host(phys);
+    let rec = controller.acquire_with_probes_full(
         lease_id.clone(),
+        std::process::id(),
+        current_process_start_ticks(std::process::id()),
         model_id.to_string(),
-        private_weights_bytes,
-        shared_inodes,
+        footprint.private_bytes,
+        footprint.shared_inodes,
+        footprint.in_process_inodes,
+        footprint.fp8_ple_bytes,
+        footprint.has_fp8_ple,
         initial_kv_bytes,
-        DEFAULT_RUNTIME_OVERHEAD_BYTES,
+        overhead_bytes,
+        phys,
+        policy,
+        is_pid_alive,
+        live_pid_rss_bytes,
+        live_pid_shared_inodes,
     )?;
     info!(
         "Unified-memory admission granted: model='{}' weights={:.2} GiB kv={:.2} GiB overhead={:.2} GiB total={:.2} GiB (lease={}, ledger={})",
@@ -1265,11 +1508,10 @@ impl ScopedLoadLease {
         initial_kv_bytes: usize,
     ) -> anyhow::Result<Self> {
         let footprint = classify_weight_files(paths);
-        let guard = admit_model_load_with_shared(
+        let guard = admit_model_load_with_footprint(
             device,
             model_id,
-            footprint.private_bytes,
-            footprint.shared_inodes,
+            footprint,
             initial_kv_bytes,
         )?;
         Ok(Self {
@@ -1743,5 +1985,176 @@ drm-memory-gtt:\t29410208 KiB
         let live = "193327 (hanzo-engine) S 193233 193327 193233 0 -1 4227084 0 0 0 0 0 0 0 0 20 0 1 0 12267103 0 0";
         assert!(is_linux_proc_stat_alive(live, Some(12267103)));
         assert!(!is_linux_proc_stat_alive(live, Some(99999999)));
+    }
+
+    #[test]
+    fn same_pid_multimodel_dedups_in_process_inodes_and_fp8_ple_while_blocking_cross_pid() {
+        let path = temp_ledger("same-pid-multimodel");
+        let ctrl = AdmissionController::with_path(path.clone());
+        let policy = AdmissionPolicy {
+            infra_reserve_bytes: 24 * GIB,
+            host_budget_bytes: 97 * GIB,
+            max_concurrent_large_models: 1,
+        };
+        let base_shard = SharedWeightInode { dev: 1, ino: 100, bytes: 15 * GIB };
+        let coder_delta = SharedWeightInode { dev: 1, ino: 200, bytes: 9 * GIB };
+        let cyber_delta = SharedWeightInode { dev: 1, ino: 300, bytes: 9 * GIB };
+        let mini_ple = SharedWeightInode { dev: 1, ino: 400, bytes: 5 * GIB };
+
+        // Model 1 (zen7): 15 GiB base shard + 5 GiB FP8 PLE + 2 GiB overhead = 22 GiB
+        let m1 = ctrl
+            .acquire_with_probes_full(
+                "m1".into(),
+                5001,
+                Some(111),
+                "zen7".into(),
+                0,
+                Vec::new(),
+                vec![base_shard.clone()],
+                5 * GIB,
+                true,
+                0,
+                2 * GIB,
+                dgx_gb10_phys(95, 0),
+                policy,
+                |_, _| true,
+                |_| 0,
+                |_| Vec::new(),
+            )
+            .expect("model 1 must fit");
+        assert_eq!(m1.weights_bytes, 20 * GIB);
+        assert!(m1.has_fp8_ple);
+
+        // Model 2 (zen7-coder) in SAME PID: shares base_shard + FP8 PLE -> only 9 GiB delta charged!
+        let m2 = ctrl
+            .acquire_with_probes_full(
+                "m2".into(),
+                5001,
+                Some(111),
+                "zen7-coder".into(),
+                0,
+                Vec::new(),
+                vec![base_shard.clone(), coder_delta],
+                5 * GIB,
+                true,
+                0,
+                DEFAULT_SAME_PID_OVERHEAD_BYTES,
+                dgx_gb10_phys(70, 0),
+                policy,
+                |_, _| true,
+                |pid| if pid == 5001 { 22 * GIB } else { 0 },
+                |_| Vec::new(),
+            )
+            .expect("model 2 in same PID must be admitted and deduplicated");
+        assert_eq!(m2.weights_bytes, 9 * GIB);
+
+        // Model 3 (zen7-cyber) in SAME PID: shares base_shard + FP8 PLE -> only 9 GiB delta charged!
+        let m3 = ctrl
+            .acquire_with_probes_full(
+                "m3".into(),
+                5001,
+                Some(111),
+                "zen7-cyber".into(),
+                0,
+                Vec::new(),
+                vec![base_shard.clone(), cyber_delta],
+                5 * GIB,
+                true,
+                0,
+                DEFAULT_SAME_PID_OVERHEAD_BYTES,
+                dgx_gb10_phys(60, 0),
+                policy,
+                |_, _| true,
+                |pid| if pid == 5001 { 32 * GIB } else { 0 },
+                |_| Vec::new(),
+            )
+            .expect("model 3 in same PID must be admitted and deduplicated");
+        assert_eq!(m3.weights_bytes, 9 * GIB);
+
+        // Model 4 (zen7-mini GGUF) in SAME PID: 13 GiB private + 5 GiB shared PLE = 18 GiB
+        let m4 = ctrl
+            .acquire_with_probes_full(
+                "m4".into(),
+                5001,
+                Some(111),
+                "zen7-mini".into(),
+                13 * GIB,
+                vec![mini_ple],
+                Vec::new(),
+                0,
+                false,
+                0,
+                DEFAULT_SAME_PID_OVERHEAD_BYTES,
+                dgx_gb10_phys(50, 0),
+                policy,
+                |_, _| true,
+                |pid| if pid == 5001 { 42 * GIB } else { 0 },
+                |_| Vec::new(),
+            )
+            .expect("model 4 in same PID must be admitted");
+        assert_eq!(m4.weights_bytes, 18 * GIB);
+
+        // Cross-PID process (PID 5002) MUST STILL BE REJECTED by max_concurrent_large_models=1
+        // and MUST NOT deduplicate PID 5001's in_process_inodes.
+        let rival_err = ctrl
+            .acquire_with_probes_full(
+                "rival".into(),
+                5002,
+                Some(222),
+                "rival-zen7".into(),
+                0,
+                Vec::new(),
+                vec![base_shard],
+                0,
+                false,
+                0,
+                2 * GIB,
+                dgx_gb10_phys(80, 0),
+                policy,
+                |_, _| true,
+                |_| 60 * GIB,
+                |_| Vec::new(),
+            )
+            .expect_err("rival external PID must still be blocked by max_concurrent_large_models=1")
+            .to_string();
+        assert!(rival_err.contains("max_concurrent_large_models=1"), "{rival_err}");
+
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn safetensors_ple_only_shard_detection() {
+        let dir = std::env::temp_dir().join(format!("hanzo-st-ple-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let write_st = |name: &str, header: &str| -> PathBuf {
+            let p = dir.join(name);
+            let bytes = header.as_bytes();
+            let mut out = Vec::with_capacity(8 + bytes.len());
+            out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+            out.extend_from_slice(bytes);
+            fs::write(&p, out).unwrap();
+            p
+        };
+
+        let ple_only = write_st(
+            "ple.safetensors",
+            r#"{"__metadata__":{"format":"pt"},"model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight":{"dtype":"F8_E4M3","shape":[10,10],"data_offsets":[0,0]}}"#,
+        );
+        let mixed = write_st(
+            "mixed.safetensors",
+            r#"{"model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight":{"dtype":"F8_E4M3","shape":[10,10],"data_offsets":[0,0]},"model.language_model.layers.0.self_attn.q_proj.weight":{"dtype":"BF16","shape":[10,10],"data_offsets":[0,0]}}"#,
+        );
+        let loop_w = write_st(
+            "zen7_loop_weights.safetensors",
+            r#"{"zen7_loop.step_embed.weight":{"dtype":"BF16","shape":[3,10],"data_offsets":[0,0]}}"#,
+        );
+
+        assert!(is_safetensors_ple_only_shard(&ple_only));
+        assert!(!is_safetensors_ple_only_shard(&mixed));
+        assert!(!is_safetensors_ple_only_shard(&loop_w));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
