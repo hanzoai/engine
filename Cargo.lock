@@ -3260,6 +3260,7 @@ dependencies = [
  "rustyline",
  "serde",
  "serde_json",
+ "tempfile",
  "tokenizers 0.21.4",
  "tokio",
  "toml 0.9.12+spec-1.1.0",
