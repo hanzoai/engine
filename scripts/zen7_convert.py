@@ -5,7 +5,7 @@
 
 Weights are never touched: large files are symlinked, every other file is copied or rewritten.
 
-  (default)       prose only: README*.md, chat_template.jinja comments, manifest strings.
+  (default)       prose only (never URLs, repo ids or code): README*.md and chat_template.jinja comments. Provenance manifests are untouched.
   --rename-code   `*_<base>.py` -> `zen7_*.py`, `Zen7*` tokenizer/processor classes, `auto_map`,
                   `tokenizer_class`, `processor_class`. Needs `trust_remote_code` consumers to
                   resolve `auto_map`, which they do.
@@ -17,10 +17,12 @@ This file is one of two that spell the base's names, because converting needs th
 (the other is hanzo-engine/src/legacy.rs).
 """
 import argparse
+import io
 import json
 import re
 import shutil
 import sys
+import tokenize
 from pathlib import Path
 
 MODIFIED = "# Modified by Hanzo AI, Inc. and Zoo Labs Foundation. Original distributed under Apache-2.0.\n"
@@ -56,6 +58,47 @@ def sub(text, pairs):
     return text
 
 
+# URLs, repo ids and the names of code files that are not renamed in this run.
+URL = re.compile(r"https?://\S+|\b[\w.-]+/Qwen4[\w.-]*|\b\w*qwen4\w*\.py\b", re.I)
+
+
+def prose(text):
+    """PROSE_SUBS outside URLs and repo ids."""
+    text = text.replace("Qwen/Qwen4-35B-A3B", "zenlm/zen7-35b-a3b")
+    out, last = [], 0
+    for m in URL.finditer(text):
+        out.append(sub(text[last:m.start()], PROSE_SUBS))
+        out.append(m.group())
+        last = m.end()
+    out.append(sub(text[last:], PROSE_SUBS))
+    return "".join(out)
+
+
+def prose_py(text):
+    """PROSE_SUBS in comments and strings of a Python file; identifiers are CODE_SUBS' job."""
+    lines = text.splitlines(keepends=True)
+    edits = []
+    for tok in tokenize.generate_tokens(io.StringIO(text).readline):
+        if tok.type in (tokenize.COMMENT, tokenize.STRING) and tok.start[0] == tok.end[0]:
+            edits.append((tok.start, tok.end))
+        elif tok.type == tokenize.STRING:  # multi-line: rewrite the whole span by lines
+            edits.append((tok.start, tok.end))
+    for (sr, sc), (er, ec) in reversed(edits):
+        if sr == er:
+            lines[sr - 1] = lines[sr - 1][:sc] + prose(lines[sr - 1][sc:ec]) + lines[sr - 1][ec:]
+        else:
+            lines[sr - 1] = lines[sr - 1][:sc] + prose(lines[sr - 1][sc:])
+            for i in range(sr, er - 1):
+                lines[i] = prose(lines[i])
+            lines[er - 1] = prose(lines[er - 1][:ec]) + lines[er - 1][ec:]
+    return "".join(lines)
+
+
+def prose_jinja(text):
+    """PROSE_SUBS inside `{# ... #}` comments only."""
+    return re.sub(r"\{#.*?#\}", lambda m: prose(m.group()), text, flags=re.S)
+
+
 def flip_config(cfg):
     cfg["architectures"] = ["Zen7ForCausalLM"]
     for node in (cfg, cfg.get("text_config", {}), cfg.get("vision_config", {})):
@@ -73,6 +116,8 @@ def convert(src: Path, dst: Path, rename_code: bool, flip: bool):
     dst.mkdir(parents=True, exist_ok=True)
     for f in sorted(p for p in src.rglob("*") if p.is_file()):
         rel = f.relative_to(src)
+        if {".git", ".cache"} & set(rel.parts):
+            continue
         name = f.name
         # Attribution files keep the base's name by design.
         if name in ("LICENSE", "NOTICE") or name.endswith(WEIGHT_SUFFIXES):
@@ -83,34 +128,36 @@ def convert(src: Path, dst: Path, rename_code: bool, flip: bool):
             else:
                 shutil.copy2(f, out)
             continue
-        text = f.read_text(encoding="utf-8")
-        if name.endswith(".py"):
-            if not rename_code:
-                shutil.copy2(f, dst / rel)
-                continue
-            text = sub(sub(text, CODE_SUBS), PROSE_SUBS)
-            if not text.startswith(MODIFIED):
-                text = MODIFIED + text
-            rel = rel.with_name(CODE_FILES.get(name, name))
-        elif name.endswith(".md") or name.endswith(".jinja"):
-            text = sub(text, CODE_SUBS if rename_code else [])
-            text = sub(text, PROSE_SUBS)
-        elif name.endswith(".json"):
-            if name == "config.json":
-                cfg = json.loads(text)
-                if flip:
-                    cfg = flip_config(cfg)
-                text = json.dumps(cfg, indent=2, ensure_ascii=False) + "\n"
-            elif rename_code and name in (
-                "tokenizer_config.json", "processor_config.json",
-                "preprocessor_config.json", "video_preprocessor_config.json",
-            ):
-                text = sub(text, CODE_SUBS)
-            else:
-                text = sub(text, [("qwen4", "base"), ("Qwen4", "Base")]) if name.endswith("manifest.json") else text
+        raw = f.read_bytes()
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            text = None
         out = dst / rel
         out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(text, encoding="utf-8")
+        if text is None:
+            out.write_bytes(raw)
+            continue
+        if name.endswith(".py"):
+            if rename_code:
+                text = prose_py(sub(text, CODE_SUBS))
+                if not text.startswith(MODIFIED):
+                    text = MODIFIED + text
+                out = out.with_name(CODE_FILES.get(name, name))
+        elif name.endswith(".md"):
+            text = prose(sub(text, CODE_SUBS if rename_code else []))
+        elif name.endswith(".jinja"):
+            text = prose_jinja(sub(text, CODE_SUBS if rename_code else []))
+        elif name == "config.json":
+            if flip:
+                text = json.dumps(flip_config(json.loads(text)), indent=2, ensure_ascii=False) + "\n"
+        elif rename_code and name in (
+            "tokenizer_config.json", "processor_config.json",
+            "preprocessor_config.json", "video_preprocessor_config.json",
+        ):
+            text = sub(text, CODE_SUBS)
+        # Bytes in, bytes out: no newline translation, so untouched files stay byte-identical.
+        out.write_bytes(text.encode("utf-8"))
 
 
 def main():

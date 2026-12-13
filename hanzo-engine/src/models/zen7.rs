@@ -11,7 +11,9 @@
 //!   `zen7-cyber`, and `zen7-science` by routing and composing specialized memory banks without
 //!   conventional SFT, RL, or full checkpoint rebaking.
 
-pub use crate::legacy::THREE_GRAM_ROW_START;
+/// First row of the PLE table that belongs to the 3-gram overlay; rows below it are the immutable
+/// 2-gram table.
+pub const THREE_GRAM_ROW_START: u32 = crate::legacy::THREE_GRAM_ROW_START;
 pub use crate::memory::{
     MemoryBank, OverlaySelection, OverlaySnapshot, RequestMemoryScope, RowQuant,
     SparseMemoryOverlay as EngineSparseMemoryOverlay,

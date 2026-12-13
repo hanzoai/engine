@@ -8,13 +8,13 @@ nowhere else.
 
 | Where | Name |
 |---|---|
-| engine `--arch`, loader type, logs, errors | `zen7` |
+| engine `--arch`, loader type, errors | `zen7` |
 | `config.json` `model_type` | `zen7` |
 | `config.json` `architectures` | `["Zen7ForCausalLM"]` |
 | nested configs | `zen7_text`, `zen7_vision` |
 | code files in a checkpoint | `zen7_*.py` (`encoding_zen7.py`, `tokenization_zen7.py`, `processing_zen7.py`, `zen7_detector.py`) |
 | tokenizer, processor classes | `Zen7Tokenizer`, `Zen7Processor`, `Zen7ChatEncoder`, `Zen7Detector` |
-| GGUF `general.architecture` | `zen7` |
+| GGUF `general.architecture` | `zen7` (`zen6` is also read) |
 | repos | `zenlm/zen7-*` |
 
 Checkpoints published before this standard carry the base's identifiers in `config.json` and GGUF.

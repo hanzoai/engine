@@ -32,13 +32,15 @@ pub(crate) fn is_gguf_architecture(s: &str) -> bool {
 #[cfg(test)]
 pub(crate) mod spellings {
     pub(crate) const MODEL_TYPE: &str = super::MODEL_TYPES[0];
+    pub(crate) const ARCHITECTURES: [&str; 2] = super::ARCHITECTURES;
     pub(crate) const ARCHITECTURE: &str = super::ARCHITECTURES[1];
     pub(crate) const TEXT_MODEL_TYPE: &str = "qwen4_moe_text";
     pub(crate) const GGUF_ARCHITECTURES: [&str; 2] = super::GGUF_ARCHITECTURES;
 }
 
-/// The base's name for the first 3-gram row of the PLE table; re-exported as `THREE_GRAM_ROW_START`.
-pub use hanzo_ml::ple_ngram::QWEN4_THREE_GRAM_ROW_START as THREE_GRAM_ROW_START;
+/// `hanzo_ml` still names the first 3-gram row of the PLE table after the base; `models::zen7`
+/// exposes it as `THREE_GRAM_ROW_START`.
+pub(crate) use hanzo_ml::ple_ngram::QWEN4_THREE_GRAM_ROW_START as THREE_GRAM_ROW_START;
 
 #[cfg(test)]
 mod tests {
@@ -54,7 +56,9 @@ mod tests {
         .concat();
         let printed = [
             NormalLoaderType::Zen6.to_string(),
-            NormalLoaderType::from_causal_lm_name("unknown").unwrap_err().to_string(),
+            NormalLoaderType::from_causal_lm_name("unknown")
+                .unwrap_err()
+                .to_string(),
             "unknown".parse::<NormalLoaderType>().unwrap_err(),
         ];
         for p in &printed {

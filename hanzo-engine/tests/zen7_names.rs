@@ -3,53 +3,66 @@
 //! identifiers until vLLM and transformers register Zen 7 (`src/legacy.rs`,
 //! `scripts/zen7_convert.py`, the checkpoint qualification workflow).
 
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::process::Command;
 
 const ALLOWED: [&str; 8] = [
     "LICENSE",
     "LICENSE-APACHE",
     "NOTICE",
-    "models/manifests",
+    "models/manifests/",
     "hanzo-engine/src/legacy.rs",
     "scripts/zen7_convert.py",
     ".github/workflows/zenlm-qualify.yml",
     "hanzo-engine/tests/zen7_names.rs",
 ];
-const SKIP_DIRS: [&str; 3] = ["target", ".git", "node_modules"];
 
-fn walk(root: &Path, dir: &Path, hits: &mut Vec<String>) {
-    for entry in fs::read_dir(dir).unwrap().flatten() {
-        let path: PathBuf = entry.path();
-        let rel = path
-            .strip_prefix(root)
-            .unwrap()
-            .to_string_lossy()
-            .replace('\\', "/");
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if ALLOWED.contains(&rel.as_str()) || SKIP_DIRS.contains(&name.as_str()) {
-            continue;
-        }
-        if name.to_ascii_lowercase().contains("qwen4") {
-            hits.push(format!("{rel}: file name"));
-        }
-        if path.is_dir() {
-            walk(root, &path, hits);
-        } else if let Ok(text) = fs::read_to_string(&path) {
-            for (i, line) in text.lines().enumerate() {
-                if line.to_ascii_lowercase().contains("qwen4") {
-                    hits.push(format!("{rel}:{}", i + 1));
-                }
-            }
-        }
-    }
+fn spells_base(s: &str) -> bool {
+    let s = s.to_ascii_lowercase();
+    ["qwen4", "qwen-4", "qwen_4", "qwen 4"]
+        .iter()
+        .any(|n| s.contains(n))
 }
 
 #[test]
 fn no_upstream_name_outside_attribution_and_legacy_matching() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let listed = Command::new("git")
+        .args([
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+        ])
+        .current_dir(root)
+        .output()
+        .expect("git ls-files");
+    assert!(listed.status.success(), "git ls-files failed");
     let mut hits = Vec::new();
-    walk(root, root, &mut hits);
+    for rel in String::from_utf8(listed.stdout)
+        .unwrap()
+        .split('\0')
+        .filter(|r| !r.is_empty())
+    {
+        if ALLOWED
+            .iter()
+            .any(|a| rel == *a || (a.ends_with('/') && rel.starts_with(a)))
+        {
+            continue;
+        }
+        if spells_base(rel) {
+            hits.push(format!("{rel}: file name"));
+        }
+        // Symlinks and deleted paths read as errors and are skipped; binary files are not text.
+        if let Ok(text) = std::fs::read_to_string(root.join(rel)) {
+            for (i, line) in text.lines().enumerate() {
+                if spells_base(line) {
+                    hits.push(format!("{rel}:{}", i + 1));
+                }
+            }
+        }
+    }
     assert!(
         hits.is_empty(),
         "upstream name remains:\n{}",

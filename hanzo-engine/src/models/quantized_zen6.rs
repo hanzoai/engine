@@ -2935,6 +2935,12 @@ pub(crate) mod tests {
     #[test]
     fn from_causal_lm_name_maps_zen6() {
         use crate::pipeline::NormalLoaderType;
+        for legacy in crate::legacy::spellings::ARCHITECTURES {
+            assert_eq!(
+                NormalLoaderType::from_causal_lm_name(legacy).unwrap(),
+                NormalLoaderType::Zen6
+            );
+        }
         let t = NormalLoaderType::from_causal_lm_name("Zen7ForCausalLM").unwrap();
         assert_eq!(t, NormalLoaderType::Zen6);
         assert_eq!(t.to_string(), "zen7");
@@ -3290,14 +3296,15 @@ pub(crate) mod tests {
     /// Both checkpoints must load cleanly and produce matching logits!
     #[test]
     fn zen7_nvfp4_modelopt_and_compressed_tensors_parity() -> Result<()> {
-        use crate::legacy::spellings::ARCHITECTURE as LEGACY_ARCHITECTURE;
         use crate::pipeline::text_models_inputs_processor::FlashParams;
         use crate::pipeline::QuantizationConfigShim;
         use crate::pipeline::{
             ModelForwardContext, NormalLoaderType, NormalLoadingMetadata, NormalModel,
             NormalModelLoader,
         };
-        for arch in ["Zen7ForCausalLM", LEGACY_ARCHITECTURE] {
+        for arch in
+            std::iter::once("Zen7ForCausalLM").chain(crate::legacy::spellings::ARCHITECTURES)
+        {
             assert_eq!(
                 NormalLoaderType::from_causal_lm_name(arch).unwrap(),
                 NormalLoaderType::Zen6
@@ -3369,11 +3376,10 @@ pub(crate) mod tests {
         let ct_logits = run_variant("Zen7ForCausalLM", true)?;
         // A checkpoint published under the legacy class name loads through the same path and
         // yields the same logits.
-        let legacy_logits = run_variant(LEGACY_ARCHITECTURE, false)?;
-        assert_eq!(
-            modelopt_logits, legacy_logits,
-            "legacy architecture must load identically"
-        );
+        for legacy in crate::legacy::spellings::ARCHITECTURES {
+            let legacy_logits = run_variant(legacy, false)?;
+            assert_eq!(modelopt_logits, legacy_logits, "{legacy} must load identically");
+        }
         assert!(modelopt_logits.iter().all(|v| v.is_finite()));
         assert!(ct_logits.iter().all(|v| v.is_finite()));
         assert_eq!(modelopt_logits.len(), ct_logits.len());

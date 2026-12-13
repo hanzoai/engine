@@ -291,7 +291,11 @@ mod tests {
             ("DeepseekV3ForCausalLM", NormalLoaderType::DeepSeekV3),
             ("DeepseekV4ForCausalLM", NormalLoaderType::DeepSeekV4),
             (
-                crate::legacy::spellings::ARCHITECTURE,
+                crate::legacy::spellings::ARCHITECTURES[0],
+                NormalLoaderType::Zen6,
+            ),
+            (
+                crate::legacy::spellings::ARCHITECTURES[1],
                 NormalLoaderType::Zen6,
             ),
             ("Zen7ForCausalLM", NormalLoaderType::Zen6),
