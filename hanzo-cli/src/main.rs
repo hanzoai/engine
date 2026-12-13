@@ -135,8 +135,10 @@ async fn main() -> Result<()> {
             model,
             cases,
             out,
+            max_tokens,
+            seed,
         } => {
-            run_eval(&url, &model, &cases, &out).await?;
+            run_eval(&url, &model, &cases, &out, max_tokens, seed).await?;
         }
 
         Command::Merge {

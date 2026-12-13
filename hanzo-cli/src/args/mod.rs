@@ -163,13 +163,21 @@ pub enum Command {
         #[arg(long)]
         model: String,
 
-        /// Cases: JSONL of {"kind","q","need","never","ignore","test"}.
+        /// Cases: JSONL of {"kind","q","need","never","ignore","test":[[call,value]]}.
         #[arg(long)]
         cases: PathBuf,
 
         /// Where to write one verdict per case.
         #[arg(long)]
         out: PathBuf,
+
+        /// Token budget for each reply.
+        #[arg(long, default_value_t = 700)]
+        max_tokens: usize,
+
+        /// Sampling seed sent with each request.
+        #[arg(long, default_value_t = 0)]
+        seed: u64,
     },
 
     /// Merge a LoRA adapter into a GGUF, keeping each tensor's quantized type

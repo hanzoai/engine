@@ -44,6 +44,7 @@ either = { workspace = true }
 indexmap = { workspace = true }
 regex = { workspace = true }
 reqwest = { workspace = true }
+tempfile = { workspace = true }
 include_dir = { workspace = true }
 mime_guess = { workspace = true }
 tower-http = { workspace = true, features = ["fs"] }

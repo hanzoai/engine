@@ -11,7 +11,7 @@
 //! and renamed into place without replacing anything.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs::{self, File},
     io::{Seek, SeekFrom, Write},
     path::{Path, PathBuf},
@@ -28,6 +28,9 @@ use serde_json::{Map, Value};
 
 /// Most a bound GGUF tensor's error may exceed the error of quantizing its base weight.
 const BOUND: f32 = 1.5;
+
+/// What adapter keys may carry before `layers.`; anything else is another part of the model.
+const PREFIXES: [&str; 3] = ["base_model.model.model.", "base_model.model.", "model."];
 
 /// What the manifest records for one tensor.
 #[derive(Serialize, Deserialize, PartialEq)]
@@ -135,10 +138,71 @@ fn json(path: &Path) -> Result<Value> {
     Ok(serde_json::from_str(&text)?)
 }
 
+/// Refuse adapter options that change the merge arithmetic and are not implemented.
+fn supported(config: &Value) -> Result<()> {
+    for flag in ["use_rslora", "use_dora", "fan_in_fan_out"] {
+        ensure!(
+            config[flag] != Value::Bool(true),
+            "{flag} adapters are not supported"
+        );
+    }
+    for table in ["rank_pattern", "alpha_pattern"] {
+        ensure!(
+            config[table].as_object().is_none_or(Map::is_empty),
+            "per-module {table} is not supported"
+        );
+    }
+    if let Some(kind) = config["fine_tune_type"].as_str() {
+        ensure!(kind == "lora", "{kind} adapters are not supported");
+    }
+    if let Some(bias) = config["bias"].as_str() {
+        ensure!(bias == "none", "bias adapters are not supported");
+    }
+    Ok(())
+}
+
+/// The weights must cover exactly the targets and layers the config declares.
+fn declared(config: &Value, modules: &BTreeMap<String, Factors>) -> Result<()> {
+    let (mut layers, mut parts) = (BTreeSet::new(), BTreeSet::new());
+    for module in modules.keys() {
+        let (layer, part) = module
+            .strip_prefix("layers.")
+            .and_then(|rest| rest.split_once('.'))
+            .with_context(|| format!("unexpected module {module}"))?;
+        layers.insert(layer.parse::<u64>()?);
+        parts.insert(part);
+    }
+    if let Some(want) = config["lora_parameters"]["keys"].as_array() {
+        let want: BTreeSet<&str> = want.iter().filter_map(Value::as_str).collect();
+        ensure!(
+            parts == want,
+            "the adapter declares targets {want:?} and holds {parts:?}"
+        );
+    }
+    if let Some(want) = config["layers"].as_array() {
+        let want: BTreeSet<u64> = want.iter().filter_map(Value::as_u64).collect();
+        ensure!(
+            layers == want,
+            "the adapter declares layers {want:?} and holds {layers:?}"
+        );
+    }
+    if let Some(want) = config["target_modules"].as_array() {
+        let want: Vec<&str> = want.iter().filter_map(Value::as_str).collect();
+        let is = |part: &str, target: &str| part == target || part.ends_with(&format!(".{target}"));
+        ensure!(
+            parts.iter().all(|p| want.iter().any(|t| is(p, t)))
+                && want.iter().all(|t| parts.iter().any(|p| is(p, t))),
+            "the adapter declares targets {want:?} and holds {parts:?}"
+        );
+    }
+    Ok(())
+}
+
 /// Factors by module (`layers.24.self_attn.q_proj`) and their scale, from a PEFT directory
 /// (`lora_A` is `[r, in]`) or an MLX one (`lora_a` is `[in, r]`).
 fn adapter(dir: &Path) -> Result<(BTreeMap<String, Factors>, f64)> {
     let config = json(&dir.join("adapter_config.json"))?;
+    supported(&config)?;
     let scale = match config["lora_parameters"]["scale"].as_f64() {
         Some(scale) => scale,
         None => {
@@ -149,30 +213,41 @@ fn adapter(dir: &Path) -> Result<(BTreeMap<String, Factors>, f64)> {
             alpha / rank
         }
     };
-    let file = ["adapter_model.safetensors", "adapters.safetensors"]
+    let mut found = ["adapter_model.safetensors", "adapters.safetensors"]
         .iter()
         .map(|name| dir.join(name))
-        .find(|path| path.exists())
-        .with_context(|| format!("no adapter weights in {}", dir.display()))?;
+        .filter(|path| path.exists());
+    let (Some(file), None) = (found.next(), found.next()) else {
+        bail!("{} needs exactly one adapter weights file", dir.display());
+    };
     let weights = unsafe { MmapedSafetensors::new(file)? };
 
     let mut modules: BTreeMap<String, Factors> = BTreeMap::new();
     for (key, _) in weights.tensors() {
-        let (module, factor) = key
-            .find("layers.")
-            .and_then(|at| key[at..].split_once(".lora_"))
+        let name = PREFIXES
+            .iter()
+            .find_map(|prefix| key.strip_prefix(prefix))
+            .unwrap_or(&key);
+        let (module, factor) = name
+            .split_once(".lora_")
+            .filter(|(module, _)| module.starts_with("layers."))
             .with_context(|| format!("unexpected adapter key {key}"))?;
         let tensor = weights.load(&key, &Device::Cpu)?.to_dtype(DType::F32)?;
         let slot = modules.entry(module.to_string()).or_default();
-        match factor {
-            "A.weight" => slot.down = Some(tensor),
-            "B.weight" => slot.up = Some(tensor),
-            "a" => slot.down = Some(tensor.t()?.contiguous()?),
-            "b" => slot.up = Some(tensor.t()?.contiguous()?),
+        let (side, tensor) = match factor {
+            "A.weight" => (&mut slot.down, tensor),
+            "B.weight" => (&mut slot.up, tensor),
+            "a" => (&mut slot.down, tensor.t()?.contiguous()?),
+            "b" => (&mut slot.up, tensor.t()?.contiguous()?),
             _ => bail!("unexpected adapter key {key}"),
-        }
+        };
+        ensure!(
+            side.replace(tensor).is_none(),
+            "{module} has two {factor} factors"
+        );
     }
     ensure!(!modules.is_empty(), "the adapter is empty");
+    declared(&config, &modules)?;
     Ok((modules, scale))
 }
 
@@ -191,6 +266,9 @@ fn gguf_name(module: &str) -> Result<String> {
         "mlp.shared_expert.gate_proj" => "ffn_gate_shexp",
         "mlp.shared_expert.up_proj" => "ffn_up_shexp",
         "mlp.shared_expert.down_proj" => "ffn_down_shexp",
+        _ if part.contains("experts") || part.contains("switch_mlp") => {
+            bail!("{module}: routed experts are stacked in the GGUF, which is not supported")
+        }
         _ => bail!("no GGUF name for module {module}"),
     };
     Ok(format!("blk.{layer}.{part}.weight"))
@@ -220,11 +298,23 @@ pub fn merge(
     };
     let (modules, scale) = adapter(adapter_dir)?;
     let mut base = Base::open(base_dir)?;
-    let mut source = File::open(gguf).with_context(|| gguf.display().to_string())?;
-    let content = gguf_file::Content::read(&mut source)?;
+    // All work is on a private copy, so the bytes checked are the bytes published even if the
+    // source changes meanwhile. It is removed unless every weight passes.
+    let dir = out
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut target = tempfile::Builder::new()
+        .prefix(".merge-")
+        .tempfile_in(dir)?;
+    let file = target.as_file_mut();
+    std::io::copy(
+        &mut File::open(gguf).with_context(|| gguf.display().to_string())?,
+        file,
+    )?;
+    file.rewind()?;
+    let content = gguf_file::Content::read(file)?;
 
-    // Every weight is checked and quantized before anything is written.
-    let mut patches = Vec::with_capacity(modules.len());
     let mut bound = 0usize;
     for (module, factors) in &modules {
         let name = gguf_name(module)?;
@@ -242,7 +332,7 @@ pub fn merge(
             weight = weight.index_select(&order, 1)?.contiguous()?;
             down = down.index_select(&order, 1)?.contiguous()?;
         }
-        let current = content.tensor(&mut source, &name, &Device::Cpu)?;
+        let current = content.tensor(file, &name, &Device::Cpu)?;
         ensure!(
             current.shape() == weight.shape(),
             "{name} is {:?} in the GGUF and {:?} in the base",
@@ -286,22 +376,10 @@ pub fn merge(
             bytes.len() == current.data()?.len(),
             "{name} changed size when quantized"
         );
-        patches.push((content.tensor_data_offset + info.offset, bytes.into_owned()));
+        file.seek(SeekFrom::Start(content.tensor_data_offset + info.offset))?;
+        file.write_all(&bytes)?;
     }
-
-    let dir = out
-        .parent()
-        .filter(|d| !d.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let mut target = tempfile::Builder::new()
-        .prefix(".merge-")
-        .tempfile_in(dir)?;
-    std::io::copy(&mut File::open(gguf)?, target.as_file_mut())?;
-    for (at, bytes) in &patches {
-        target.as_file_mut().seek(SeekFrom::Start(*at))?;
-        target.as_file_mut().write_all(bytes)?;
-    }
-    target.as_file().sync_all()?;
+    file.sync_all()?;
     target.persist_noclobber(out).map_err(|e| e.error)?;
     if bound > 0 {
         let mut record = tempfile::Builder::new().prefix(".base-").tempfile_in(dir)?;
@@ -531,5 +609,80 @@ mod tests {
             .filter_map(|e| e.ok())
             .any(|e| e.file_name().to_string_lossy().starts_with(".merge-"));
         assert!(!stray);
+    }
+
+    #[test]
+    fn refuses_ambiguous_and_unsupported_adapters() {
+        let dir = tempfile::tempdir().unwrap();
+        fixture(dir.path(), true, false);
+        let factor = random((IN, RANK), 0.5);
+        save(
+            &dir.path().join("adapters.safetensors"),
+            &[
+                ("model.layers.0.self_attn.q_proj.lora_a", &factor),
+                ("layers.0.self_attn.q_proj.lora_a", &factor),
+            ],
+        );
+        let refusal = |dir: &Path| {
+            let out = dir.join("out.gguf");
+            let error = merge(&dir.join("in.gguf"), dir, dir, &out, true).unwrap_err();
+            assert!(!out.exists());
+            format!("{error:#}")
+        };
+        assert!(refusal(dir.path()).contains("two a factors"));
+
+        for (config, expected) in [
+            (r#"{"r":4,"lora_alpha":8,"use_rslora":true}"#, "use_rslora"),
+            (r#"{"r":4,"lora_alpha":8,"use_dora":true}"#, "use_dora"),
+            (
+                r#"{"r":4,"lora_alpha":8,"alpha_pattern":{"q_proj":16}}"#,
+                "alpha_pattern",
+            ),
+            (
+                r#"{"r":4,"lora_alpha":8,"target_modules":["q_proj","v_proj"]}"#,
+                "declares targets",
+            ),
+            (
+                r#"{"r":4,"lora_alpha":8,"layers":[0,1]}"#,
+                "declares layers",
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            fixture(dir.path(), false, false);
+            fs::write(dir.path().join("adapter_config.json"), config).unwrap();
+            let error = refusal(dir.path());
+            assert!(error.contains(expected), "{config}: {error}");
+        }
+
+        let routed = gguf_name("layers.0.mlp.experts.3.up_proj").unwrap_err();
+        assert!(routed.to_string().contains("routed experts"), "{routed}");
+    }
+
+    #[test]
+    fn only_the_adapted_bytes_change_and_one_of_many_merges_publishes() {
+        let dir = tempfile::tempdir().unwrap();
+        fixture(dir.path(), true, false);
+        let (input, out) = (dir.path().join("in.gguf"), dir.path().join("out.gguf"));
+        let published = std::thread::scope(|s| {
+            let runs: Vec<_> = (0..4)
+                .map(|_| s.spawn(|| merge(&input, dir.path(), dir.path(), &out, true).is_ok()))
+                .collect();
+            runs.into_iter()
+                .map(|run| run.join().unwrap())
+                .filter(|ok| *ok)
+                .count()
+        });
+        assert_eq!(published, 1);
+
+        let name = "blk.0.attn_q.weight";
+        let mut file = File::open(&input).unwrap();
+        let content = gguf_file::Content::read(&mut file).unwrap();
+        let start = (content.tensor_data_offset + content.tensor_infos[name].offset) as usize;
+        let end = start + read(&input, name).data().unwrap().len();
+        let (before, after) = (fs::read(&input).unwrap(), fs::read(&out).unwrap());
+        assert_eq!(before.len(), after.len());
+        assert_eq!(before[..start], after[..start]);
+        assert_eq!(before[end..], after[end..]);
+        assert_ne!(before[start..end], after[start..end]);
     }
 }
