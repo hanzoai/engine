@@ -24,6 +24,7 @@ pub(crate) mod hyper;
 pub(crate) mod llada;
 pub(crate) mod llama;
 pub(crate) mod llama_train;
+pub mod loop_runtime;
 pub(crate) mod mamba;
 pub(crate) mod minimax_m2;
 pub(crate) mod mistral;

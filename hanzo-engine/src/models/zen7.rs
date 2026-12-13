@@ -15,6 +15,9 @@ pub use crate::memory::{
     MemoryBank, OverlaySelection, OverlaySnapshot, RequestMemoryScope, RowQuant,
     SparseMemoryOverlay as EngineSparseMemoryOverlay,
 };
+pub use crate::models::loop_runtime::{
+    LoopConfig, LoopRuntime, LoopWeights, RecurrentLoopConfig, RecurrentPassHook, SHatMode,
+};
 pub use crate::models::ngram::ModeServingSession;
 pub use crate::models::quantized_zen6::ModelWeights as Zen7ModelWeights;
 #[allow(unused_imports)]

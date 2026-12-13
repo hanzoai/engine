@@ -27,6 +27,9 @@ use crate::layers::{CausalMaskConfig, CausalMasker, Qwen3VLRotaryEmbedding, Yarn
 use crate::layers_masker::PastKvLenCache;
 use crate::models::gdn::{forward_pooled, PoolSlots};
 use crate::models::hyper::{expand, Branch, Mixer};
+use crate::models::loop_runtime::{
+    CorePassCache, LoopCacheSpec, LoopConfig, LoopRuntime, RecurrentLoopConfig, RecurrentPassHook,
+};
 use crate::models::ngram::{Hash, Ngram};
 use crate::models::qsa;
 use crate::models::quantized_qwen3_5_moe::{
@@ -318,6 +321,216 @@ impl Layer {
         qwen4_prof::end(t_ffn, out.device(), &qwen4_prof::FFN_BRANCH_NS)?;
         Ok(out)
     }
+
+    /// Execute one Core layer during an extra recurrent pass (`pass_id >= 1`), reading and writing
+    /// ONLY pass `pass_id`'s independent [`CorePassCache`] (leaving the base `HybridCache` and
+    /// `PagedAttention` untouched) and injecting `router_bias` into the MoE router.
+    #[allow(clippy::too_many_arguments)]
+    fn forward_extra_pass<'a>(
+        &self,
+        i: usize,
+        core_rel: usize,
+        x: Tensor,
+        pass_cache: &mut CorePassCache,
+        slot_ids: &[u32],
+        seqlen_offsets: &[usize],
+        input_ids: &Tensor,
+        slots: &dyn Fn() -> Result<PoolSlots<'a>>,
+        trail: bool,
+        mask: &DeviceMappedMask,
+        cos_sin: &(Tensor, Tensor),
+        eager_qsa_batch: Option<&qsa::Batch>,
+        qsa_cfg: Option<qsa::Config>,
+        ngram_embed: Option<&Tensor>,
+        overlay_selection: Option<&crate::memory::OverlaySelection>,
+        router_bias: Option<&Tensor>,
+        capture_attn_in: &mut Option<Option<Tensor>>,
+    ) -> Result<Tensor> {
+        let mut x = x;
+        if let Some(ngram) = &self.ngram {
+            let Some(pool) = pass_cache.ngram_pool.as_mut() else {
+                hanzo_ml::bail!("loop extra pass cache has no n-gram pool for layer {i}");
+            };
+            let Some(g) = ngram_embed else {
+                hanzo_ml::bail!("layer {i} needs the n-gram embeddings");
+            };
+            let g = g.to_device(x.device())?;
+            let delta = forward_pooled(pool, slots()?, i, trail, |cache| {
+                ngram.forward_with_selection(&x, &g, cache, overlay_selection)
+            })?;
+            x = (x.to_dtype(DType::F32)? + delta)?.to_dtype(x.dtype())?;
+        }
+        let (b_sz, seq_len, _, _) = x.dims4()?;
+        x = match &self.mix {
+            LayerImpl::FullAttention(attn) => {
+                if b_sz == 1 {
+                    let slot = slot_ids[0] as usize;
+                    let (kv_cache, index_cache) = pass_cache.attn_caches_mut(slot, core_rel)?;
+                    let attn_mask = mask.get(x.device());
+                    let capture_slot = capture_attn_in.as_mut();
+                    match (&self.index, index_cache, eager_qsa_batch) {
+                        (Some(indexer), Some(rows), Some(batch)) => {
+                            let store = qsa::Store {
+                                kv: kv_cache,
+                                index: rows,
+                                paged: None,
+                            };
+                            self.attn.apply(&x, |u| {
+                                if let Some(slot) = capture_slot {
+                                    *slot = Some(u.clone());
+                                }
+                                qsa::forward(attn, indexer, u, &attn_mask, cos_sin, batch, store)
+                            })?
+                        }
+                        (None, _, _) => self.attn.apply(&x, |u| {
+                            if let Some(slot) = capture_slot {
+                                *slot = Some(u.clone());
+                            }
+                            attn.forward(u, &attn_mask, cos_sin, kv_cache, None)
+                        })?,
+                        (Some(_), _, _) => {
+                            hanzo_ml::bail!(
+                                "loop extra pass layer {i} missing QSA index cache or batch"
+                            );
+                        }
+                    }
+                } else {
+                    let capture_slot = capture_attn_in.as_mut();
+                    self.attn.apply(&x, |u| {
+                        if let Some(slot) = capture_slot {
+                            *slot = Some(u.clone());
+                        }
+                        let mut ys = Vec::with_capacity(b_sz);
+                        for b in 0..b_sz {
+                            let slot = slot_ids[b] as usize;
+                            let offset_b = seqlen_offsets.get(b).copied().unwrap_or(0);
+                            let u_b = u.narrow(0, b, 1)?;
+                            let ids_b = input_ids.narrow(0, b, 1)?.to_device(u_b.device())?;
+                            let off_arr = [offset_b];
+                            let off_slice: &[usize] = &off_arr;
+                            let mask_b = CausalMasker.make_causal_mask(
+                                &ids_b,
+                                &off_slice as &dyn PastKvLenCache,
+                                u_b.dtype(),
+                                &CausalMaskConfig::gguf(),
+                            )?;
+                            let cos_b = if cos_sin.0.dim(0)? == b_sz {
+                                cos_sin.0.narrow(0, b, 1)?
+                            } else {
+                                cos_sin.0.clone()
+                            };
+                            let sin_b = if cos_sin.1.dim(0)? == b_sz {
+                                cos_sin.1.narrow(0, b, 1)?
+                            } else {
+                                cos_sin.1.clone()
+                            };
+                            let cos_sin_b = (cos_b, sin_b);
+                            let (kv_cache, index_cache) =
+                                pass_cache.attn_caches_mut(slot, core_rel)?;
+                            let y_b = match (&self.index, index_cache, qsa_cfg) {
+                                (Some(indexer), Some(rows), Some(cfg)) => {
+                                    let batch_b = qsa::Batch::new(
+                                        cfg,
+                                        off_slice,
+                                        seq_len,
+                                        None,
+                                        u_b.device(),
+                                    )?;
+                                    let store = qsa::Store {
+                                        kv: kv_cache,
+                                        index: rows,
+                                        paged: None,
+                                    };
+                                    qsa::forward(
+                                        attn, indexer, &u_b, &mask_b, &cos_sin_b, &batch_b, store,
+                                    )?
+                                }
+                                (None, _, _) => {
+                                    attn.forward(&u_b, &mask_b, &cos_sin_b, kv_cache, None)?
+                                }
+                                (Some(_), _, _) => {
+                                    hanzo_ml::bail!(
+                                        "loop extra pass layer {i} missing QSA index cache or config"
+                                    );
+                                }
+                            };
+                            ys.push(y_b);
+                        }
+                        Tensor::cat(&ys, 0)
+                    })?
+                }
+            }
+            LayerImpl::LinearAttention(gdn) => {
+                let Some(pool) = pass_cache
+                    .gdn_pools
+                    .get_mut(core_rel)
+                    .and_then(Option::as_mut)
+                else {
+                    hanzo_ml::bail!(
+                        "loop extra pass cache layer {i} (core {core_rel}) has no GDN pool"
+                    );
+                };
+                let pool_slots = slots()?;
+                let capture_slot = capture_attn_in.as_mut();
+                self.attn.apply(&x, |u| {
+                    if let Some(slot) = capture_slot {
+                        *slot = Some(u.clone());
+                    }
+                    forward_pooled(pool, pool_slots, i, trail, |cache| gdn.forward(u, cache))
+                })?
+            }
+        };
+        let out = self
+            .ffn
+            .apply(&x, |v| self.moe.forward_with_router_bias(v, router_bias))?;
+        Ok(out)
+    }
+}
+
+/// Model-shape metadata preserved so a sibling [`LoopRuntime`] can be attached after load
+/// (including on the GGUF door where filesystem paths live outside [`ModelConfig::FromGGUF`]).
+#[derive(Clone)]
+struct LoopModelMeta {
+    hidden_size: usize,
+    num_experts: usize,
+    gdn_config: RecurrentLayerConfig,
+    ngram_pool_config: Option<RecurrentLayerConfig>,
+}
+
+fn gdn_pool_config(props: &PropsGGUF, dtype: DType) -> RecurrentLayerConfig {
+    let key_dim = props.num_k_heads * props.head_k_dim;
+    RecurrentLayerConfig {
+        conv_dim: key_dim * 2 + props.num_v_heads * props.head_v_dim,
+        conv_width: props.conv_kernel,
+        state_dims: vec![props.num_v_heads, props.head_k_dim, props.head_v_dim],
+        conv_dtype: dtype,
+        state_dtype: DType::F32,
+    }
+}
+
+fn make_loop_cache_spec(
+    cfg: &LoopConfig,
+    layers: &[Layer],
+    ngram_layer: usize,
+    has_qsa: bool,
+    max_seq_len: usize,
+    meta: &LoopModelMeta,
+) -> LoopCacheSpec {
+    let core_is_attention = (cfg.core_start..cfg.core_end)
+        .map(|lid| matches!(layers[lid].mix, LayerImpl::FullAttention(_)))
+        .collect();
+    let ngram_pool_config = if (cfg.core_start..cfg.core_end).contains(&ngram_layer) {
+        meta.ngram_pool_config.clone()
+    } else {
+        None
+    };
+    LoopCacheSpec {
+        core_is_attention,
+        has_qsa,
+        max_seq_len,
+        gdn_config: meta.gdn_config.clone(),
+        ngram_pool_config,
+    }
 }
 
 pub struct ModelWeights {
@@ -345,6 +558,10 @@ pub struct ModelWeights {
     pub(crate) spec_capture: crate::speculative::HiddenPrefixCapture,
     /// The attention layers' shape and the layers that hold paged K/V (safetensors path).
     meta: Option<crate::paged_attention::KvLayers<crate::paged_attention::ModelConfigMetadata>>,
+    /// Optional native Loop-in-Middle recurrence runtime (`1..=3` passes over Core layers).
+    loop_runtime: Option<LoopRuntime>,
+    /// Model-shape metadata for constructing independent per-pass Core caches.
+    loop_meta: LoopModelMeta,
 }
 
 /// The hybrid cache: one pool per gated delta-net layer (f32 state, conv history in `dtype`),
@@ -367,14 +584,7 @@ fn hybrid_cache(
             }
         })
         .collect();
-    let key_dim = props.num_k_heads * props.head_k_dim;
-    let gdn = RecurrentLayerConfig {
-        conv_dim: key_dim * 2 + props.num_v_heads * props.head_v_dim,
-        conv_width: props.conv_kernel,
-        state_dims: vec![props.num_v_heads, props.head_k_dim, props.head_v_dim],
-        conv_dtype: dtype,
-        state_dtype: DType::F32,
-    };
+    let gdn = gdn_pool_config(props, dtype);
     let recurrent = layer_types
         .iter()
         .filter(|t| **t == HybridLayerType::Recurrent)
@@ -505,6 +715,39 @@ impl ModelWeights {
             dtype,
             &device,
         )?;
+        let loop_meta = LoopModelMeta {
+            hidden_size: text.hidden_size,
+            num_experts: text.num_experts,
+            gdn_config: gdn_pool_config(&props, dtype),
+            ngram_pool_config: Some(ngram.pool(dtype)?),
+        };
+        let loop_runtime = if let Some(loop_cfg) = cfg.zen7_loop.as_ref() {
+            let dir = weights
+                .first()
+                .and_then(|p| p.parent())
+                .unwrap_or_else(|| std::path::Path::new("."));
+            LoopRuntime::try_load_from_dir(
+                dir,
+                Some(loop_cfg),
+                props.block_count,
+                text.num_experts,
+                streams,
+                text.hidden_size,
+                |lcfg| {
+                    make_loop_cache_spec(
+                        lcfg,
+                        &layers,
+                        ngram_layer,
+                        true,
+                        props.max_seq_len,
+                        &loop_meta,
+                    )
+                },
+                &device,
+            )?
+        } else {
+            None
+        };
         Ok(Self {
             tok_embeddings: Embedding::new(tok_embeddings, text.hidden_size),
             streams,
@@ -540,6 +783,8 @@ impl ModelWeights {
                     width: text.indexer_head_dim,
                 },
             )),
+            loop_runtime,
+            loop_meta,
         })
     }
 }
@@ -688,6 +933,12 @@ impl ModelConfig::FromGGUF for ModelWeights {
             total_ms,
         );
 
+        let loop_meta = LoopModelMeta {
+            hidden_size: props.embedding_length,
+            num_experts: props.num_experts.unwrap_or(0),
+            gdn_config: gdn_pool_config(&props, dtype),
+            ngram_pool_config: Some(ngram.pool(dtype)?),
+        };
         Ok(Self {
             tok_embeddings: Embedding::new(tok_embeddings, props.embedding_length),
             streams,
@@ -706,6 +957,8 @@ impl ModelConfig::FromGGUF for ModelWeights {
             mtp: Default::default(),
             spec_capture: crate::speculative::HiddenPrefixCapture::default(),
             meta: None,
+            loop_runtime: None,
+            loop_meta,
         })
     }
 }
@@ -891,6 +1144,12 @@ impl ModelWeights {
         if self.mtp.lock().map_or(true, |slot| slot.is_some()) {
             return false;
         }
+        // Multi-pass Loop-in-Middle executes extra Core passes with dynamic per-pass mixers and
+        // independent caches; stay eager when `num_passes > 1` while leaving single-pass decode
+        // graph capture untouched.
+        if self.loop_passes() > 1 {
+            return false;
+        }
         if let Some(cfg) = self.qsa {
             if offset + 1 > cfg.width() || (offset + 1) % cfg.ratio() == 0 {
                 return false;
@@ -1046,6 +1305,86 @@ impl ModelWeights {
         self.streams
     }
 
+    /// Discover and attach a sibling Loop-in-Middle sidecar (`zen7_loop_weights.safetensors` +
+    /// config) from `dir`. Returns `Ok(true)` if attached, `Ok(false)` when absent, or `Err` on
+    /// malformed config or corrupt/incomplete weights.
+    pub fn attach_loop_from_dir(&mut self, dir: &std::path::Path) -> Result<bool> {
+        let rt = LoopRuntime::try_load_from_dir(
+            dir,
+            None,
+            self.layers.len(),
+            self.loop_meta.num_experts,
+            self.streams,
+            self.loop_meta.hidden_size,
+            |lcfg| {
+                make_loop_cache_spec(
+                    lcfg,
+                    &self.layers,
+                    self.ngram_layer,
+                    self.qsa.is_some(),
+                    self.max_seq_len,
+                    &self.loop_meta,
+                )
+            },
+            &self.device,
+        )?;
+        let attached = rt.is_some();
+        self.loop_runtime = rt;
+        Ok(attached)
+    }
+
+    /// Build a [`LoopCacheSpec`] matching this model's layer schedule and recurrent state shapes.
+    pub fn build_loop_cache_spec(&self, cfg: &LoopConfig) -> LoopCacheSpec {
+        make_loop_cache_spec(
+            cfg,
+            &self.layers,
+            self.ngram_layer,
+            self.qsa.is_some(),
+            self.max_seq_len,
+            &self.loop_meta,
+        )
+    }
+
+    /// Attach or detach a preconstructed [`LoopRuntime`].
+    pub fn set_loop_runtime(&mut self, runtime: Option<LoopRuntime>) {
+        self.loop_runtime = runtime;
+    }
+
+    /// Active Loop-in-Middle runtime, when loaded.
+    pub fn loop_runtime(&self) -> Option<&LoopRuntime> {
+        self.loop_runtime.as_ref()
+    }
+
+    /// Current default number of Core passes (`1` when no loop runtime is attached).
+    pub fn loop_passes(&self) -> usize {
+        self.loop_runtime
+            .as_ref()
+            .map_or(1, RecurrentLoopConfig::default_passes)
+    }
+
+    /// Update the runtime default number of Core passes (`1..=max_passes`).
+    pub fn set_loop_passes(&self, passes: usize) -> Result<()> {
+        match &self.loop_runtime {
+            Some(rt) => rt.set_default_passes(passes),
+            None if passes == 1 => Ok(()),
+            None => {
+                hanzo_ml::bail!("cannot set loop_passes={passes}: no Loop-in-Middle weights loaded")
+            }
+        }
+    }
+
+    fn resolve_effective_passes(&self, override_passes: Option<usize>) -> Result<usize> {
+        match &self.loop_runtime {
+            Some(rt) => rt.resolve_passes(override_passes),
+            None => match override_passes {
+                None | Some(1) => Ok(1),
+                Some(p) => hanzo_ml::bail!(
+                    "requested loop_passes={p}, but no Loop-in-Middle weights are loaded"
+                ),
+            },
+        }
+    }
+
     /// Reset the hybrid recurrent + KV cache and bind single-sequence slot `0` (for standalone
     /// evaluation and Stage-1 semantic memory compilation).
     pub fn reset_single_slot_cache(&self) -> Result<()> {
@@ -1054,6 +1393,9 @@ impl ModelWeights {
         let slot = cache.allocate_seq().unwrap_or(0) as u32;
         cache.set_state_indices(Some(Tensor::new(&[slot], &self.device)?));
         cache.set_state_indices_host(Some(vec![slot]));
+        if let Some(rt) = &self.loop_runtime {
+            rt.reset_caches();
+        }
         Ok(())
     }
 
@@ -1188,6 +1530,7 @@ impl ModelWeights {
             true,
             &[],
             &[],
+            None,
         )
     }
 
@@ -1212,6 +1555,34 @@ impl ModelWeights {
             false,
             &all,
             &[],
+            None,
+        )
+    }
+
+    /// Same as [`Self::forward`], overriding the Loop-in-Middle pass count (`Some(1..=3)`) for
+    /// this request without mutating the model's default pass count.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_with_loop_passes(
+        &self,
+        input_ids: &Tensor,
+        prior: &[Vec<u32>],
+        seqlen_offsets: &[usize],
+        context_lens: Vec<(usize, usize)>,
+        metadata: Option<(Vec<(Tensor, Tensor)>, &PagedAttentionInputMetadata)>,
+        loop_passes: Option<usize>,
+    ) -> Result<Tensor> {
+        let all = [crate::memory::RequestMemoryScope::all()];
+        self.forward_inner(
+            input_ids,
+            prior,
+            None,
+            seqlen_offsets,
+            context_lens,
+            metadata,
+            false,
+            &all,
+            &[],
+            loop_passes,
         )
     }
 
@@ -1240,6 +1611,7 @@ impl ModelWeights {
             false,
             &scopes,
             &snaps,
+            None,
         )
     }
 
@@ -1266,6 +1638,7 @@ impl ModelWeights {
             false,
             scopes,
             pinned_snapshots,
+            None,
         )
     }
 
@@ -1292,6 +1665,7 @@ impl ModelWeights {
             false,
             &all,
             &[],
+            None,
         )
     }
 
@@ -1307,7 +1681,14 @@ impl ModelWeights {
         graph_decode: bool,
         scopes: &[crate::memory::RequestMemoryScope],
         pinned_snapshots: &[Option<Arc<crate::memory::OverlaySnapshot>>],
+        loop_passes: Option<usize>,
     ) -> Result<Tensor> {
+        let effective_passes = self.resolve_effective_passes(loop_passes)?;
+        if graph_decode && effective_passes > 1 {
+            hanzo_ml::bail!(
+                "CUDA/ROCm decode graph capture is disabled when Loop-in-Middle num_passes={effective_passes} > 1"
+            );
+        }
         let (b_sz, seq_len) = input_ids.dims2()?;
         let qprof = qwen4_prof::enabled() && seq_len == 1;
         let t_total = qwen4_prof::begin(qprof, &self.device)?;
@@ -1464,48 +1845,201 @@ impl ModelWeights {
         } else {
             None
         };
-        for (i, layer) in self.layers.iter().enumerate() {
-            if let Some(ref mapper) = self.mapper {
-                x = mapper.map(x, i)?;
-            }
-            // Qwen4 DFlash 2 taps the pre-attention Hyper-Connection block input of layer `l + 1`
-            // (`target_layer_ids = [19, 23, 27, 31, 35]` -> layers 20, 24, 28, 32, 36).
-            let want_u = !capture_layers.is_empty() && i > 0 && capture_layers.contains(&(i - 1));
-            step.capture_attn_in = if want_u { Some(None) } else { None };
-            if prof {
-                let is_attn = matches!(layer.mix, LayerImpl::FullAttention(_));
-                let has_ng = layer.ngram.is_some();
-                let t0 = std::time::Instant::now();
-                x = layer.forward(i, x, &mut step)?;
-                let _ = x.device().synchronize();
-                let dt = t0.elapsed().as_nanos();
-                if has_ng {
-                    t_ngram += dt;
-                } else if is_attn {
-                    t_attn += dt;
-                } else {
-                    t_gdn += dt;
+        // Strict single-pass bypass invariant: when `effective_passes == 1` (or no loop runtime),
+        // skip the entire recurrence hook including `RMSMatch` and `pass_bias` for bit-identical
+        // single-pass behavior and zero extra compute.
+        if effective_passes == 1 {
+            for (i, layer) in self.layers.iter().enumerate() {
+                if let Some(ref mapper) = self.mapper {
+                    x = mapper.map(x, i)?;
                 }
-                let _ = &mut t_moe;
-            } else {
-                x = layer.forward(i, x, &mut step)?;
-            }
-            if want_u {
-                if let Some(Some(tapped)) = step.capture_attn_in.take() {
-                    let target_id = i - 1;
-                    for (slot_idx, &lid) in capture_layers.iter().enumerate() {
-                        if lid == target_id {
-                            captured[slot_idx] = Some(tapped.clone());
+                // Qwen4 DFlash 2 taps the pre-attention Hyper-Connection block input of layer `l + 1`
+                // (`target_layer_ids = [19, 23, 27, 31, 35]` -> layers 20, 24, 28, 32, 36).
+                let want_u =
+                    !capture_layers.is_empty() && i > 0 && capture_layers.contains(&(i - 1));
+                step.capture_attn_in = if want_u { Some(None) } else { None };
+                if prof {
+                    let is_attn = matches!(layer.mix, LayerImpl::FullAttention(_));
+                    let has_ng = layer.ngram.is_some();
+                    let t0 = std::time::Instant::now();
+                    x = layer.forward(i, x, &mut step)?;
+                    let _ = x.device().synchronize();
+                    let dt = t0.elapsed().as_nanos();
+                    if has_ng {
+                        t_ngram += dt;
+                    } else if is_attn {
+                        t_attn += dt;
+                    } else {
+                        t_gdn += dt;
+                    }
+                    let _ = &mut t_moe;
+                } else {
+                    x = layer.forward(i, x, &mut step)?;
+                }
+                if want_u {
+                    if let Some(Some(tapped)) = step.capture_attn_in.take() {
+                        let target_id = i - 1;
+                        for (slot_idx, &lid) in capture_layers.iter().enumerate() {
+                            if lid == target_id {
+                                captured[slot_idx] = Some(tapped.clone());
+                            }
                         }
                     }
                 }
+                trace("layer", i, &x)?;
+                // Metal recycles pooled buffers without a completion check; drain large prefill
+                // chunks (`seq_len >= 64`) while keeping small speculative verification blocks
+                // (`seq_len = 2..16`) pipelined without 40 host sync bubbles.
+                if seq_len >= 64 && x.device().is_metal() {
+                    x.device().synchronize()?;
+                }
             }
-            trace("layer", i, &x)?;
-            // Metal recycles pooled buffers without a completion check; drain large prefill
-            // chunks (`seq_len >= 64`) while keeping small speculative verification blocks
-            // (`seq_len = 2..16`) pipelined without 40 host sync bubbles.
-            if seq_len >= 64 && x.device().is_metal() {
-                x.device().synchronize()?;
+        } else {
+            let rt = self.loop_runtime.as_ref().ok_or_else(|| {
+                hanzo_ml::Error::Msg(format!(
+                    "internal error: effective_passes={effective_passes} without loop_runtime"
+                ))
+            })?;
+            let core_range = rt.core_range();
+            let slot_ids: Vec<u32> = if let Some(ref host) = state_indices_host {
+                host.clone()
+            } else if let Some(ref dev_idx) = state_indices {
+                dev_idx.to_vec1::<u32>()?
+            } else {
+                hanzo_ml::bail!("missing recurrent state indices for Loop-in-Middle forward");
+            };
+            let eager_qsa_batch_owned = if b_sz == 1 && metadata.is_some() {
+                self.qsa
+                    .map(|cfg| qsa::Batch::new(cfg, &[offset], seq_len, None, &self.device))
+                    .transpose()?
+            } else {
+                None
+            };
+            let eager_qsa_batch = eager_qsa_batch_owned.as_ref().or(batch.as_ref());
+
+            // 1. Prelude (`0..core_start`) on base HybridCache / PagedAttention.
+            for i in 0..core_range.start {
+                if let Some(ref mapper) = self.mapper {
+                    x = mapper.map(x, i)?;
+                }
+                let want_u =
+                    !capture_layers.is_empty() && i > 0 && capture_layers.contains(&(i - 1));
+                step.capture_attn_in = if want_u { Some(None) } else { None };
+                x = self.layers[i].forward(i, x, &mut step)?;
+                if want_u {
+                    if let Some(Some(tapped)) = step.capture_attn_in.take() {
+                        let target_id = i - 1;
+                        for (slot_idx, &lid) in capture_layers.iter().enumerate() {
+                            if lid == target_id {
+                                captured[slot_idx] = Some(tapped.clone());
+                            }
+                        }
+                    }
+                }
+                trace("layer", i, &x)?;
+                if seq_len >= 64 && x.device().is_metal() {
+                    x.device().synchronize()?;
+                }
+            }
+            let anchor = x.clone();
+
+            // 2. Pass 0 (`core_start..core_end`) on base HybridCache / PagedAttention
+            //    (frozen stock pass: zero pass_bias, zero workspace entry / cross-pass mixer).
+            for i in core_range.start..core_range.end {
+                if let Some(ref mapper) = self.mapper {
+                    x = mapper.map(x, i)?;
+                }
+                step.capture_attn_in = None;
+                x = self.layers[i].forward(i, x, &mut step)?;
+                trace("layer", i, &x)?;
+                if seq_len >= 64 && x.device().is_metal() {
+                    x.device().synchronize()?;
+                }
+            }
+            let mut s_prev = x;
+
+            // 3. Recurrent passes `p = 1..effective_passes` over Core layers using independent
+            //    per-pass/per-slot KV, QSA-index, and GDN caches inside `LoopRuntime`.
+            {
+                let mut loop_caches = rt.caches();
+                for p in 1..effective_passes {
+                    let is_final_pass = p + 1 == effective_passes;
+                    let mut h = rt.on_core_entry(&anchor, &s_prev, p)?;
+                    let pass_cache = loop_caches.pass_mut(p)?;
+                    pass_cache.prepare_slots(&slot_ids, seqlen_offsets)?;
+                    for (rel_i, lid) in (core_range.start..core_range.end).enumerate() {
+                        if let Some(ref mapper) = self.mapper {
+                            h = mapper.map(h, lid)?;
+                        }
+                        h = rt.on_layer_entry(lid, &h, &s_prev, p)?;
+                        let router_bias = rt.router_bias(p, lid)?;
+                        let want_u = is_final_pass
+                            && !capture_layers.is_empty()
+                            && lid > 0
+                            && capture_layers.contains(&(lid - 1));
+                        let mut capture_slot = if want_u { Some(None) } else { None };
+                        h = self.layers[lid].forward_extra_pass(
+                            lid,
+                            rel_i,
+                            h,
+                            pass_cache,
+                            &slot_ids,
+                            seqlen_offsets,
+                            input_ids,
+                            &slots,
+                            trail,
+                            &mask,
+                            &cos_sin,
+                            eager_qsa_batch,
+                            self.qsa,
+                            Some(g),
+                            overlay_selection.as_ref(),
+                            router_bias.as_ref(),
+                            &mut capture_slot,
+                        )?;
+                        if want_u {
+                            if let Some(Some(tapped)) = capture_slot.take() {
+                                let target_id = lid - 1;
+                                for (slot_idx, &cap_lid) in capture_layers.iter().enumerate() {
+                                    if cap_lid == target_id {
+                                        captured[slot_idx] = Some(tapped.clone());
+                                    }
+                                }
+                            }
+                        }
+                        trace("loop-layer", lid, &h)?;
+                        if seq_len >= 64 && h.device().is_metal() {
+                            h.device().synchronize()?;
+                        }
+                    }
+                    s_prev = h;
+                }
+            }
+            x = s_prev;
+
+            // 4. Coda (`core_end..num_layers`) on base HybridCache / PagedAttention.
+            for i in core_range.end..self.layers.len() {
+                if let Some(ref mapper) = self.mapper {
+                    x = mapper.map(x, i)?;
+                }
+                let want_u =
+                    !capture_layers.is_empty() && i > 0 && capture_layers.contains(&(i - 1));
+                step.capture_attn_in = if want_u { Some(None) } else { None };
+                x = self.layers[i].forward(i, x, &mut step)?;
+                if want_u {
+                    if let Some(Some(tapped)) = step.capture_attn_in.take() {
+                        let target_id = i - 1;
+                        for (slot_idx, &lid) in capture_layers.iter().enumerate() {
+                            if lid == target_id {
+                                captured[slot_idx] = Some(tapped.clone());
+                            }
+                        }
+                    }
+                }
+                trace("layer", i, &x)?;
+                if seq_len >= 64 && x.device().is_metal() {
+                    x.device().synchronize()?;
+                }
             }
         }
 
@@ -1615,14 +2149,17 @@ impl crate::pipeline::NormalModel for ModelWeights {
         ctx: &mut crate::pipeline::ModelForwardContext<'_>,
     ) -> Result<Tensor> {
         let metadata = ctx.paged_metadata();
-        self.forward_with_batch_memory(
+        self.forward_inner(
             input_ids,
             ctx.prior(),
+            None,
             ctx.seqlen_offsets(),
             ctx.context_lens_vec(),
             metadata,
+            false,
             ctx.memory_scopes(),
             ctx.memory_snapshots(),
+            ctx.loop_passes(),
         )
     }
     fn memory_overlay_snapshot(
@@ -4639,6 +5176,641 @@ pub(crate) mod tests {
             "Seq 1 active in mixed-rev batch diverged from isolated tenant/beta: {}",
             max_diff(&b2_l1, &ref_p1_beta)
         );
+        Ok(())
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Native Loop-in-Middle (`loop_runtime`) end-to-end tests
+    // ---------------------------------------------------------------------------------------
+
+    fn make_gguf_loop_cfg() -> LoopConfig {
+        LoopConfig {
+            architecture: "Zen7-Test-Loop".into(),
+            weights_file: crate::models::loop_runtime::DEFAULT_WEIGHTS_FILE.into(),
+            num_passes: 3,
+            core_start: 2,
+            core_end: 4,
+            mixer_layers: vec![3],
+            s_hat_mode: crate::models::loop_runtime::SHatMode::RmsMatch,
+            delta_rms_match: true,
+            pass_bias_shape: [2, 2, EXPERTS],
+        }
+    }
+
+    fn attach_synthetic_loop(m: &mut ModelWeights, seed: u64) -> Result<LoopConfig> {
+        let cfg = make_gguf_loop_cfg();
+        cfg.validate(m.layers.len(), EXPERTS)?;
+        let dir = tempfile::tempdir().map_err(hanzo_ml::Error::msg)?;
+        let path = dir.path().join(&cfg.weights_file);
+        let tensors = crate::models::loop_runtime::tests::build_synthetic_loop_tensors(
+            &cfg, STREAMS, HIDDEN, 4, 4, seed,
+        )?;
+        hanzo_ml::safetensors::save(&tensors, &path)?;
+        let weights = crate::models::loop_runtime::LoopWeights::load_safetensors(
+            &path, &cfg, STREAMS, HIDDEN, &m.device,
+        )?;
+        let spec = m.build_loop_cache_spec(&cfg);
+        let rt = LoopRuntime::new(cfg.clone(), weights, spec, &m.device)?;
+        m.set_loop_runtime(Some(rt));
+        Ok(cfg)
+    }
+
+    fn max_abs_diff_f32(a: &Tensor, b: &Tensor) -> Result<f32> {
+        let av = a.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+        let bv = b.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+        assert_eq!(av.len(), bv.len());
+        Ok(av
+            .iter()
+            .zip(&bv)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max))
+    }
+
+    #[test]
+    fn loop_single_pass_bypass_is_bit_exact_and_gates_decode_graph() -> Result<()> {
+        let bytes = gguf(101)?;
+        let plain = model(&bytes)?;
+        let mut looped = model(&bytes)?;
+        attach_synthetic_loop(&mut looped, 777)?;
+
+        // Decode graph gating: disabled for multi-pass (> 1), preserved untouched for 1 pass.
+        assert!(plain.can_use_decode_graph(&[1]));
+        assert!(
+            !looped.can_use_decode_graph(&[1]),
+            "3 passes must disable decode graph"
+        );
+        looped.set_loop_passes(2)?;
+        assert!(
+            !looped.can_use_decode_graph(&[1]),
+            "2 passes must disable decode graph"
+        );
+        looped.set_loop_passes(1)?;
+        assert!(
+            looped.can_use_decode_graph(&[1]),
+            "1 pass must keep decode graph enabled"
+        );
+
+        // Compare prefill + 2 decode steps: plain vs looped at default_passes == 1.
+        let prompt = Tensor::from_vec(vec![1u32, 4, 7, 11], (1, 4), &Device::Cpu)?;
+        let d1 = Tensor::from_vec(vec![5u32], (1, 1), &Device::Cpu)?;
+        let d2 = Tensor::from_vec(vec![13u32], (1, 1), &Device::Cpu)?;
+
+        plain.reset_single_slot_cache()?;
+        looped.reset_single_slot_cache()?;
+
+        let p0 = plain.forward(&prompt, &[vec![]], &[0], vec![(3, 1)], None)?;
+        let l0 = looped.forward(&prompt, &[vec![]], &[0], vec![(3, 1)], None)?;
+        assert_eq!(
+            max_abs_diff_f32(&p0, &l0)?,
+            0.0,
+            "prefill single-pass must be bit-exact"
+        );
+
+        let p1 = plain.forward(&d1, &[vec![7, 11]], &[4], vec![(0, 1)], None)?;
+        let l1 = looped.forward(&d1, &[vec![7, 11]], &[4], vec![(0, 1)], None)?;
+        assert_eq!(
+            max_abs_diff_f32(&p1, &l1)?,
+            0.0,
+            "decode-1 single-pass must be bit-exact"
+        );
+
+        // Also verify per-request override `Some(1)` while `default_passes == 3`.
+        looped.set_loop_passes(3)?;
+        let p2 = plain.forward(&d2, &[vec![11, 5]], &[5], vec![(0, 1)], None)?;
+        let l2 = looped.forward_with_loop_passes(
+            &d2,
+            &[vec![11, 5]],
+            &[5],
+            vec![(0, 1)],
+            None,
+            Some(1),
+        )?;
+        assert_eq!(
+            max_abs_diff_f32(&p2, &l2)?,
+            0.0,
+            "per-request override Some(1) must be bit-exact even when default_passes == 3"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn loop_two_and_three_pass_forward_matches_reference_equations() -> Result<()> {
+        let bytes = gguf(202)?;
+        let mut m = model(&bytes)?;
+        let cfg = attach_synthetic_loop(&mut m, 888)?;
+
+        let prompt = Tensor::from_vec(vec![2u32, 6, 10, 14], (1, 4), &Device::Cpu)?;
+        let prior = [vec![]];
+
+        // Run model with 1, 2, and 3 passes from clean state.
+        m.reset_single_slot_cache()?;
+        let logits_1 =
+            m.forward_with_loop_passes(&prompt, &prior, &[0], vec![(3, 1)], None, Some(1))?;
+        m.reset_single_slot_cache()?;
+        let logits_2 =
+            m.forward_with_loop_passes(&prompt, &prior, &[0], vec![(3, 1)], None, Some(2))?;
+        m.reset_single_slot_cache()?;
+        let logits_3 =
+            m.forward_with_loop_passes(&prompt, &prior, &[0], vec![(3, 1)], None, Some(3))?;
+
+        assert!(
+            max_abs_diff_f32(&logits_1, &logits_2)? > 1e-4,
+            "2-pass loop must differ from 1-pass baseline"
+        );
+        assert!(
+            max_abs_diff_f32(&logits_2, &logits_3)? > 1e-4,
+            "3-pass loop must differ from 2-pass"
+        );
+
+        // Hand-stepped exact transcription of `_archive/zen7_qwen4.py`:
+        // Prelude (L0..L2) -> anchor -> Pass 0 (L2..L4) -> s_0 ->
+        // Pass 1 (workspace_entry + L2 w/ bias[0,0] + mixer[3] + L3 w/ bias[0,1]) -> s_1 ->
+        // Pass 2 (workspace_entry + L2 w/ bias[1,0] + mixer[3] + L3 w/ bias[1,1]) -> s_2 -> Head.
+        let ref_m = model(&bytes)?;
+        ref_m.reset_single_slot_cache()?;
+        let e = ref_m.tok_embeddings.forward(&prompt)?;
+        let g = ref_m.layers[ref_m.ngram_layer]
+            .ngram
+            .as_ref()
+            .unwrap()
+            .embed(&prior, &prompt.to_vec2::<u32>()?, &Device::Cpu)?;
+        let x0 = expand(&e, ref_m.streams)?;
+        let cos_sin = text_mrope(&ref_m.rotary, &Device::Cpu, &[0], 4, e.dtype(), None)?;
+        let qsa_cfg = ref_m.qsa.unwrap();
+        let qsa_batch = qsa::Batch::new(qsa_cfg, &[0], 4, None, &Device::Cpu)?;
+
+        let rt = m.loop_runtime().unwrap();
+        let weights = rt.weights();
+
+        // Helper running one Core pass with explicit fresh per-pass caches and optional router bias.
+        let run_ref_core = |mut h: Tensor,
+                            pass_id: usize,
+                            s_prev: Option<&Tensor>,
+                            gdn_pool: &mut crate::kv_cache::RecurrentStatePool,
+                            kv: &mut crate::kv_cache::KvCache,
+                            idx_kv: &mut crate::kv_cache::KvCache|
+         -> Result<Tensor> {
+            let off_slice: &[usize] = &[0usize];
+            let mask = CausalMasker.make_causal_mask(
+                &prompt,
+                &off_slice as &dyn PastKvLenCache,
+                ref_m.dtype,
+                &CausalMaskConfig::gguf(),
+            )?;
+            // Layer 2 (GDN + MoE)
+            let b2 = weights.router_bias(pass_id, 2, &cfg)?;
+            if let LayerImpl::LinearAttention(gdn) = &ref_m.layers[2].mix {
+                h = ref_m.layers[2].attn.apply(&h, |u| {
+                    forward_pooled(
+                        gdn_pool,
+                        PoolSlots::One { slot: 0, offset: 0 },
+                        2,
+                        false,
+                        |c| gdn.forward(u, c),
+                    )
+                })?;
+            }
+            h = ref_m.layers[2].ffn.apply(&h, |v| {
+                ref_m.layers[2].moe.forward_with_router_bias(v, b2.as_ref())
+            })?;
+
+            // Mixer before Layer 3 (on passes >= 1)
+            if pass_id >= 1 {
+                h = weights.mixers[&3].apply(&h, s_prev.unwrap(), pass_id)?;
+            }
+
+            // Layer 3 (QSA FullAttention + MoE)
+            let b3 = weights.router_bias(pass_id, 3, &cfg)?;
+            if let LayerImpl::FullAttention(attn) = &ref_m.layers[3].mix {
+                let indexer = ref_m.layers[3].index.as_ref().unwrap();
+                let store = qsa::Store {
+                    kv,
+                    index: idx_kv,
+                    paged: None,
+                };
+                h = ref_m.layers[3].attn.apply(&h, |u| {
+                    qsa::forward(attn, indexer, u, &mask, &cos_sin, &qsa_batch, store)
+                })?;
+            }
+            h = ref_m.layers[3].ffn.apply(&h, |v| {
+                ref_m.layers[3].moe.forward_with_router_bias(v, b3.as_ref())
+            })?;
+            Ok(h)
+        };
+
+        // Run Prelude (L0, L1)
+        let anchor = {
+            let mut hc = ref_m.cache.hybrid();
+            let mask = CausalMasker.make_causal_mask(
+                &prompt,
+                &*hc as &dyn PastKvLenCache,
+                ref_m.dtype,
+                &CausalMaskConfig::gguf(),
+            )?;
+            let dmask = DeviceMappedMask::from_single(mask);
+            let slots = || Ok(PoolSlots::One { slot: 0, offset: 0 });
+            let side = ref_m.layers.len();
+            let mut step = Step {
+                cache: &mut *hc,
+                slots: &slots,
+                trail: false,
+                mask: &dmask,
+                cos_sin: &cos_sin,
+                paged: None,
+                kv_layer: 0,
+                ngram: Some(&g),
+                side,
+                index: Some(Index {
+                    batch: &qsa_batch,
+                    eager: side + 1,
+                    paged: 1,
+                }),
+                capture_attn_in: None,
+                overlay_selection: None,
+            };
+            let h = ref_m.layers[0].forward(0, x0, &mut step)?;
+            ref_m.layers[1].forward(1, h, &mut step)?
+        };
+
+        let make_fresh_core_caches = || -> Result<(
+            crate::kv_cache::RecurrentStatePool,
+            crate::kv_cache::KvCache,
+            crate::kv_cache::KvCache,
+        )> {
+            let mut pool = crate::kv_cache::RecurrentStatePool::new(
+                ref_m.loop_meta.gdn_config.clone(),
+                &Device::Cpu,
+            )?;
+            let _ = pool.allocate();
+            let kv = crate::kv_cache::KvCache::new_normal(2, ref_m.max_seq_len, 64);
+            let idx = crate::kv_cache::KvCache::new_normal(2, ref_m.max_seq_len, 64);
+            Ok((pool, kv, idx))
+        };
+
+        let (mut p0_gdn, mut p0_kv, mut p0_idx) = make_fresh_core_caches()?;
+        let s_0 = run_ref_core(
+            anchor.clone(),
+            0,
+            None,
+            &mut p0_gdn,
+            &mut p0_kv,
+            &mut p0_idx,
+        )?;
+
+        let (mut p1_gdn, mut p1_kv, mut p1_idx) = make_fresh_core_caches()?;
+        let x_1 = weights.workspace_entry.apply(&anchor, &s_0, 1)?;
+        let s_1 = run_ref_core(x_1, 1, Some(&s_0), &mut p1_gdn, &mut p1_kv, &mut p1_idx)?;
+
+        let (mut p2_gdn, mut p2_kv, mut p2_idx) = make_fresh_core_caches()?;
+        let x_2 = weights.workspace_entry.apply(&anchor, &s_1, 2)?;
+        let s_2 = run_ref_core(x_2, 2, Some(&s_1), &mut p2_gdn, &mut p2_kv, &mut p2_idx)?;
+
+        let project = |s_final: &Tensor| -> Result<Tensor> {
+            let h = ref_m.head.mix(&ref_m.head.norm(s_final)?)?;
+            let h = extract_logits(&h, vec![(3, 1)])?;
+            ref_m.output.forward(&h.contiguous()?)
+        };
+
+        let ref_logits_2 = project(&s_1)?;
+        let ref_logits_3 = project(&s_2)?;
+
+        let diff2 = max_abs_diff_f32(&logits_2, &ref_logits_2)?;
+        let diff3 = max_abs_diff_f32(&logits_3, &ref_logits_3)?;
+        assert!(
+            diff2 <= 1e-5,
+            "2-pass logits diverged from reference: {diff2:e}"
+        );
+        assert!(
+            diff3 <= 1e-5,
+            "3-pass logits diverged from reference: {diff3:e}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn loop_kv_and_gdn_cache_invariance_and_multi_slot_isolation() -> Result<()> {
+        let bytes = gguf(303)?;
+        let mut m = model(&bytes)?;
+        attach_synthetic_loop(&mut m, 999)?;
+
+        let tokens = [3u32, 7, 1, 9, 12, 4, 8, 2];
+
+        for num_passes in [2usize, 3] {
+            m.reset_single_slot_cache()?;
+            m.set_loop_passes(num_passes)?;
+
+            // Prefill 5 tokens
+            let prefill = Tensor::from_vec(tokens[..5].to_vec(), (1, 5), &Device::Cpu)?;
+            let _ = m.forward(&prefill, &[vec![]], &[0], vec![(4, 1)], None)?;
+
+            let check_counts = |expected: usize| {
+                let hc = m.cache.hybrid();
+                // Base attention (layer 3) and QSA index (layer 5 = side + 1) MUST equal `expected`
+                // — zero duplicate token insertion!
+                match hc.get(3) {
+                    Some(HybridLayerCache::Attention(kv)) => {
+                        assert_eq!(
+                            kv.current_seq_len(),
+                            expected,
+                            "pass={num_passes}: base attn KV len duplicated!"
+                        );
+                    }
+                    other => panic!("unexpected layer 3 cache: {other:?}"),
+                }
+                match hc.get(5) {
+                    Some(HybridLayerCache::Attention(idx_kv)) => {
+                        assert_eq!(
+                            idx_kv.current_seq_len(),
+                            expected,
+                            "pass={num_passes}: base QSA index KV len duplicated!"
+                        );
+                    }
+                    other => panic!("unexpected layer 5 index cache: {other:?}"),
+                }
+                // All base GDN pools (layers 0, 1, 2) + PLE side pool (layer 4) MUST agree at `expected`!
+                assert_eq!(
+                    hc.recurrent_offset(0),
+                    Some(expected),
+                    "pass={num_passes}: base GDN recurrent offset corrupted!"
+                );
+                drop(hc);
+
+                // Extra-pass independent caches
+                let caches = m.loop_runtime().unwrap().caches();
+                assert_eq!(caches.gdn_offset(1, 0, 0), Some(expected));
+                assert_eq!(caches.attn_kv_len(1, 0, 1), Some(expected));
+                assert_eq!(caches.attn_index_len(1, 0, 1), Some(expected));
+                if num_passes == 3 {
+                    assert_eq!(caches.gdn_offset(2, 0, 0), Some(expected));
+                    assert_eq!(caches.attn_kv_len(2, 0, 1), Some(expected));
+                    assert_eq!(caches.attn_index_len(2, 0, 1), Some(expected));
+                } else {
+                    assert_eq!(caches.gdn_offset(2, 0, 0), Some(0));
+                    assert_eq!(caches.attn_kv_len(2, 0, 1), None);
+                }
+            };
+
+            check_counts(5);
+
+            // 3 single-token decode steps (total = 8 tokens)
+            for step_i in 0..3 {
+                let pos = 5 + step_i;
+                let step_tok = Tensor::from_vec(vec![tokens[pos]], (1, 1), &Device::Cpu)?;
+                let prior = vec![tokens[pos - 2], tokens[pos - 1]];
+                let _ = m.forward(&step_tok, &[prior], &[pos], vec![(0, 1)], None)?;
+                check_counts(pos + 1);
+            }
+        }
+
+        // Mixed-pass-count & multi-slot isolation test:
+        // Run isolated references for Request A (3 passes) and Request B (2 passes), then run
+        // them interleaved on separate slots (slot 0 and slot 1) of a shared model + test slot 0
+        // reuse at offset 0.
+        let req_a_pre = Tensor::from_vec(vec![1u32, 2, 3], (1, 3), &Device::Cpu)?;
+        let req_a_dec = Tensor::from_vec(vec![4u32], (1, 1), &Device::Cpu)?;
+        let req_b_pre = Tensor::from_vec(vec![10u32, 11, 12], (1, 3), &Device::Cpu)?;
+        let req_b_dec = Tensor::from_vec(vec![13u32], (1, 1), &Device::Cpu)?;
+
+        // Isolated reference A (3 passes)
+        m.reset_single_slot_cache()?;
+        let ref_a_0 =
+            m.forward_with_loop_passes(&req_a_pre, &[vec![]], &[0], vec![(2, 1)], None, Some(3))?;
+        let ref_a_1 = m.forward_with_loop_passes(
+            &req_a_dec,
+            &[vec![2, 3]],
+            &[3],
+            vec![(0, 1)],
+            None,
+            Some(3),
+        )?;
+
+        // Isolated reference B (2 passes)
+        m.reset_single_slot_cache()?;
+        let _ref_b_0 =
+            m.forward_with_loop_passes(&req_b_pre, &[vec![]], &[0], vec![(2, 1)], None, Some(2))?;
+        let ref_b_1 = m.forward_with_loop_passes(
+            &req_b_dec,
+            &[vec![11, 12]],
+            &[3],
+            vec![(0, 1)],
+            None,
+            Some(2),
+        )?;
+
+        // Interleaved execution across two slots on the same model (manual base KV save/restore
+        // mirroring `HybridCacheManager`, while extra-pass caches stay slot-isolated natively).
+        m.reset_single_slot_cache()?;
+        let slot_b = {
+            let mut hc = m.cache.hybrid();
+            hc.allocate_seq().unwrap() as u32
+        };
+        assert_eq!(slot_b, 1);
+
+        let save_base_kv = |m: &ModelWeights| -> Vec<Option<crate::kv_cache::KvCache>> {
+            let hc = m.cache.hybrid();
+            hc.caches
+                .iter()
+                .map(|c| match c {
+                    HybridLayerCache::Attention(kv) => Some(kv.clone()),
+                    HybridLayerCache::Recurrent(_) => None,
+                })
+                .collect()
+        };
+        let load_base_kv = |m: &ModelWeights,
+                            slot: u32,
+                            saved: Option<&[Option<crate::kv_cache::KvCache>]>|
+         -> Result<()> {
+            let mut hc = m.cache.hybrid();
+            hc.set_state_indices(Some(Tensor::new(&[slot], &Device::Cpu)?));
+            hc.set_state_indices_host(Some(vec![slot]));
+            for (idx, c) in hc.caches.iter_mut().enumerate() {
+                if let HybridLayerCache::Attention(kv) = c {
+                    match saved.and_then(|s| s.get(idx)).and_then(|o| o.as_ref()) {
+                        Some(prev) => *kv = prev.clone(),
+                        None => kv.reset(),
+                    }
+                }
+            }
+            Ok(())
+        };
+
+        // 1. Prefill A on slot 0 (3 passes)
+        load_base_kv(&m, 0, None)?;
+        let _ =
+            m.forward_with_loop_passes(&req_a_pre, &[vec![]], &[0], vec![(2, 1)], None, Some(3))?;
+        let kv_a = save_base_kv(&m);
+
+        // 2. Prefill B on slot 1 (2 passes)
+        load_base_kv(&m, slot_b, None)?;
+        let _ =
+            m.forward_with_loop_passes(&req_b_pre, &[vec![]], &[0], vec![(2, 1)], None, Some(2))?;
+        let kv_b = save_base_kv(&m);
+
+        // 3. Decode A on slot 0 (3 passes) — must match isolated ref_a_1!
+        load_base_kv(&m, 0, Some(&kv_a))?;
+        let got_a_1 = m.forward_with_loop_passes(
+            &req_a_dec,
+            &[vec![2, 3]],
+            &[3],
+            vec![(0, 1)],
+            None,
+            Some(3),
+        )?;
+        assert!(
+            max_abs_diff_f32(&got_a_1, &ref_a_1)? <= 1e-5,
+            "Slot 0 (3-pass) contaminated by Slot 1 (2-pass)!"
+        );
+
+        // 4. Decode B on slot 1 (2 passes) — must match isolated ref_b_1!
+        load_base_kv(&m, slot_b, Some(&kv_b))?;
+        let got_b_1 = m.forward_with_loop_passes(
+            &req_b_dec,
+            &[vec![11, 12]],
+            &[3],
+            vec![(0, 1)],
+            None,
+            Some(2),
+        )?;
+        assert!(
+            max_abs_diff_f32(&got_b_1, &ref_b_1)? <= 1e-5,
+            "Slot 1 (2-pass) contaminated by Slot 0 (3-pass)!"
+        );
+
+        // 5. Reuse slot 0 at offset 0 (new request without explicit reset_caches) — must match ref_a_0!
+        load_base_kv(&m, 0, None)?;
+        let _ = m.cache.hybrid().reset_seq(0);
+        let reused_a_0 =
+            m.forward_with_loop_passes(&req_a_pre, &[vec![]], &[0], vec![(2, 1)], None, Some(3))?;
+        assert!(
+            max_abs_diff_f32(&reused_a_0, &ref_a_0)? <= 1e-5,
+            "Reused slot 0 at offset 0 retained stale extra-pass state!"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn loop_safetensors_and_gguf_sidecar_loading_and_corrupt_rejection() -> Result<()> {
+        // --- 1. Safetensors (`ModelWeights::new`) path ---
+        let st_dir = tempfile::tempdir().map_err(hanzo_ml::Error::msg)?;
+        let files = tiny_checkpoint(st_dir.path())?;
+        let mut cfg = tiny_config();
+        let st_loop_cfg = LoopConfig {
+            architecture: "Zen7-Tiny-Loop".into(),
+            weights_file: crate::models::loop_runtime::DEFAULT_WEIGHTS_FILE.into(),
+            num_passes: 3,
+            core_start: 2,
+            core_end: 4,
+            mixer_layers: vec![3],
+            s_hat_mode: crate::models::loop_runtime::SHatMode::RmsMatch,
+            delta_rms_match: true,
+            pass_bias_shape: [2, 2, cfg.text().num_experts],
+        };
+        cfg.zen7_loop = Some(st_loop_cfg.clone());
+
+        // (a) Sidecar absent -> optional, loads cleanly in single-pass mode.
+        {
+            let (vb, _) = Recorder::over(&files, DType::F32, &Device::Cpu)?;
+            let m = ModelWeights::new(
+                &cfg,
+                vb,
+                &files,
+                Box::new(DummyDeviceMapper {
+                    nm_device: Device::Cpu,
+                }),
+                AttentionImplementation::Eager,
+                DType::F32,
+            )?;
+            assert!(m.loop_runtime().is_none());
+            assert_eq!(m.loop_passes(), 1);
+        }
+
+        // (b) Valid sibling sidecar -> loads and runs 1/2/3 passes cleanly.
+        let sidecar_path = st_dir.path().join(&st_loop_cfg.weights_file);
+        let st_tensors = crate::models::loop_runtime::tests::build_synthetic_loop_tensors(
+            &st_loop_cfg,
+            cfg.text().hc_count,
+            cfg.text().hidden_size,
+            4,
+            4,
+            555,
+        )?;
+        hanzo_ml::safetensors::save(&st_tensors, &sidecar_path)?;
+        {
+            let (vb, _) = Recorder::over(&files, DType::F32, &Device::Cpu)?;
+            let m = ModelWeights::new(
+                &cfg,
+                vb,
+                &files,
+                Box::new(DummyDeviceMapper {
+                    nm_device: Device::Cpu,
+                }),
+                AttentionImplementation::Eager,
+                DType::F32,
+            )?;
+            assert!(m.loop_runtime().is_some());
+            assert_eq!(m.loop_passes(), 3);
+            assert!(!m.can_use_decode_graph(&[1]));
+            m.reset_single_slot_cache()?;
+            let ids = Tensor::from_vec(vec![1u32, 2, 3], (1, 3), &Device::Cpu)?;
+            let logits = m.forward(&ids, &[vec![]], &[0], vec![(2, 1)], None)?;
+            assert_eq!(logits.dims(), &[1, 1, cfg.text().vocab_size]);
+        }
+
+        // (c) Corrupt sidecar (missing tensor) -> fails cleanly!
+        let mut corrupt = st_tensors;
+        corrupt.remove("zen7_loop.pass_bias");
+        hanzo_ml::safetensors::save(&corrupt, &sidecar_path)?;
+        {
+            let (vb, _) = Recorder::over(&files, DType::F32, &Device::Cpu)?;
+            let res = ModelWeights::new(
+                &cfg,
+                vb,
+                &files,
+                Box::new(DummyDeviceMapper {
+                    nm_device: Device::Cpu,
+                }),
+                AttentionImplementation::Eager,
+                DType::F32,
+            );
+            assert!(
+                res.is_err(),
+                "corrupt sidecar must fail ModelWeights::new cleanly"
+            );
+        }
+
+        // --- 2. GGUF (`ModelWeights::from_gguf` + `attach_loop_from_dir`) path ---
+        let bytes = gguf(404)?;
+        let mut gm = model(&bytes)?;
+        let gguf_dir = tempfile::tempdir().map_err(hanzo_ml::Error::msg)?;
+        assert!(!gm.attach_loop_from_dir(gguf_dir.path())?);
+
+        let gguf_loop_cfg = make_gguf_loop_cfg();
+        std::fs::write(
+            gguf_dir.path().join("config.json"),
+            serde_json::json!({ "zen7_loop": gguf_loop_cfg }).to_string(),
+        )
+        .map_err(hanzo_ml::Error::msg)?;
+        // Config present, weights absent -> optional Ok(false)
+        assert!(!gm.attach_loop_from_dir(gguf_dir.path())?);
+
+        let gguf_tensors = crate::models::loop_runtime::tests::build_synthetic_loop_tensors(
+            &gguf_loop_cfg,
+            STREAMS,
+            HIDDEN,
+            4,
+            4,
+            666,
+        )?;
+        hanzo_ml::safetensors::save(
+            &gguf_tensors,
+            gguf_dir.path().join(&gguf_loop_cfg.weights_file),
+        )?;
+        assert!(gm.attach_loop_from_dir(gguf_dir.path())?);
+        assert_eq!(gm.loop_passes(), 3);
+        gm.reset_single_slot_cache()?;
+        let ids = Tensor::from_vec(vec![1u32, 3, 5], (1, 3), &Device::Cpu)?;
+        let out = gm.forward(&ids, &[vec![]], &[0], vec![(2, 1)], None)?;
+        assert_eq!(out.dims(), &[1, 1, VOCAB]);
         Ok(())
     }
 }

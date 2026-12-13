@@ -1091,7 +1091,13 @@ impl Loader for GGUFLoader {
                 GGUFArchitecture::Qwen35 | GGUFArchitecture::Qwen35MoE => {
                     Model::Qwen35(QQwen35::try_from(model_config)?)
                 }
-                GGUFArchitecture::Zen6 => Model::Zen6(QZen6::try_from(model_config)?),
+                GGUFArchitecture::Zen6 => {
+                    let mut m = QZen6::try_from(model_config)?;
+                    if let Some(dir) = weight_filenames.first().and_then(|p| p.parent()) {
+                        m.attach_loop_from_dir(dir)?;
+                    }
+                    Model::Zen6(m)
+                }
                 GGUFArchitecture::Deepseek2 | GGUFArchitecture::GlmDsa => {
                     Model::Deepseek2(QDeepSeek2::try_from(model_config)?)
                 }

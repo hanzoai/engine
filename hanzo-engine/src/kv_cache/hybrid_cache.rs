@@ -100,6 +100,14 @@ impl RecurrentStatePool {
         Ok(())
     }
 
+    /// Grow the pool until its capacity is at least `min_capacity`.
+    pub fn ensure_capacity(&mut self, min_capacity: usize) -> Result<()> {
+        while self.capacity < min_capacity {
+            self.grow()?;
+        }
+        Ok(())
+    }
+
     /// Allocate a state slot for a new sequence. Returns the slot index.
     /// The pool grows dynamically if no free slots are available.
     /// The slot's state is reset to zeros to prevent state bleeding.

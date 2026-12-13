@@ -364,6 +364,8 @@ pub(crate) struct ModelForwardContext<'a> {
     memory_snapshots: &'a [Option<Arc<crate::memory::OverlaySnapshot>>],
     /// Per-sequence authorized tenant namespace scopes for programmable memory banks.
     memory_scopes: &'a [crate::memory::RequestMemoryScope],
+    /// Optional per-request override for Loop-in-Middle recurrent pass count (`1..=3`).
+    loop_passes: Option<usize>,
 }
 
 #[allow(dead_code)]
@@ -385,6 +387,7 @@ impl<'a> ModelForwardContext<'a> {
             prior: &[],
             memory_snapshots: &[],
             memory_scopes: &[],
+            loop_passes: None,
         }
     }
 
@@ -405,6 +408,7 @@ impl<'a> ModelForwardContext<'a> {
             prior: &[],
             memory_snapshots: &[],
             memory_scopes: &[],
+            loop_passes: None,
         }
     }
 
@@ -426,6 +430,14 @@ impl<'a> ModelForwardContext<'a> {
         }
     }
 
+    /// The same context requesting an explicit Loop-in-Middle pass count (`Some(1..=3)`).
+    pub(crate) fn with_loop_passes(self, loop_passes: Option<usize>) -> Self {
+        Self {
+            loop_passes,
+            ..self
+        }
+    }
+
     pub(crate) fn prior(&self) -> &[Vec<u32>] {
         self.prior
     }
@@ -436,6 +448,10 @@ impl<'a> ModelForwardContext<'a> {
 
     pub(crate) fn memory_scopes(&self) -> &[crate::memory::RequestMemoryScope] {
         self.memory_scopes
+    }
+
+    pub(crate) fn loop_passes(&self) -> Option<usize> {
+        self.loop_passes
     }
 
     pub(crate) fn cache(&self) -> &ForwardCache<'a> {
