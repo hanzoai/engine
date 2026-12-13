@@ -1374,6 +1374,108 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "metal")]
+    #[test]
+    fn metal_fused_lowbit_residual_matches_cpu_reference_across_dtypes() -> Result<()> {
+        let Ok(dev) = Device::new_metal(0) else {
+            return Ok(());
+        };
+        let (n_out, k_in) = (128usize, 256usize);
+        let w_vec = synthetic_heavy_tailed_weight(n_out, k_in, 99);
+        let w_cpu = Tensor::from_vec(w_vec, (n_out, k_in), &Device::Cpu)?;
+        let (op_cpu, _) = LowBitResidualLinear::from_weight(
+            &w_cpu,
+            GgmlDType::PQ2_0,
+            128,
+            11,
+            8,
+            0.01,
+            None,
+            &Device::Cpu,
+        )?;
+        let (op_gpu, rep_gpu) = LowBitResidualLinear::from_weight(
+            &w_cpu,
+            GgmlDType::PQ2_0,
+            128,
+            11,
+            8,
+            0.01,
+            None,
+            &dev,
+        )?;
+        assert!(
+            rep_gpu.sqnr_total_db > rep_gpu.sqnr_with_sparse_db
+                && rep_gpu.sqnr_with_sparse_db > rep_gpu.sqnr_quant_only_db,
+            "expected monotonic SQNR gain: quant={:.2} -> +sparse={:.2} -> total={:.2} dB",
+            rep_gpu.sqnr_quant_only_db,
+            rep_gpu.sqnr_with_sparse_db,
+            rep_gpu.sqnr_total_db
+        );
+
+        let x_cpu = Tensor::randn(0.0f32, 1.0f32, (2, 4, k_in), &Device::Cpu)?;
+        let y_cpu = op_cpu.forward(&x_cpu)?;
+        let y_cpu_vec = y_cpu.flatten_all()?.to_vec1::<f32>()?;
+
+        for (dtype, tol) in [
+            (DType::F32, 2e-2f32),
+            (DType::BF16, 1.5e-1f32),
+            (DType::F16, 5e-2f32),
+        ] {
+            let x_gpu = x_cpu.to_device(&dev)?.to_dtype(dtype)?;
+            let y_gpu = op_gpu.forward(&x_gpu)?;
+            assert_eq!(y_gpu.dtype(), dtype);
+            assert_eq!(y_gpu.dims(), &[2, 4, n_out]);
+            let y_gpu_vec = y_gpu
+                .to_dtype(DType::F32)?
+                .to_device(&Device::Cpu)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            let max_diff = y_cpu_vec
+                .iter()
+                .zip(&y_gpu_vec)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff < tol,
+                "Metal LowBitResidualLinear ({dtype:?}) diverged from CPU reference: max_diff={max_diff} (tol={tol})"
+            );
+        }
+
+        // Verify direct Metal CSR kernel parity against CPU CSR reference (< 1e-5 in F32).
+        let sp_cpu = op_cpu.sparse.read().unwrap().clone().unwrap();
+        let sp_gpu = op_gpu.sparse.read().unwrap().clone().unwrap();
+        let x2_cpu = x_cpu.reshape((8, k_in))?;
+        let y0_cpu = Tensor::randn(0.0f32, 0.5f32, (8, n_out), &Device::Cpu)?;
+        let res_cpu = sp_cpu.add_to_output_2d(&x2_cpu, &y0_cpu)?;
+        let res_gpu =
+            sp_gpu.add_to_output_2d(&x2_cpu.to_device(&dev)?, &y0_cpu.to_device(&dev)?)?;
+        let res_generic =
+            sp_gpu.add_device_generic(&x2_cpu.to_device(&dev)?, &y0_cpu.to_device(&dev)?)?;
+        let csr_diff_metal: f32 = res_cpu
+            .sub(&res_gpu.to_device(&Device::Cpu)?)?
+            .abs()?
+            .flatten_all()?
+            .to_vec1::<f32>()?
+            .into_iter()
+            .fold(0.0f32, f32::max);
+        let csr_diff_generic: f32 = res_cpu
+            .sub(&res_generic.to_device(&Device::Cpu)?)?
+            .abs()?
+            .flatten_all()?
+            .to_vec1::<f32>()?
+            .into_iter()
+            .fold(0.0f32, f32::max);
+        assert!(
+            csr_diff_metal < 1e-5,
+            "Metal CSR kernel max_diff={csr_diff_metal}"
+        );
+        assert!(
+            csr_diff_generic < 1e-5,
+            "Generic device CSR path max_diff={csr_diff_generic}"
+        );
+        Ok(())
+    }
+
     #[test]
     fn independent_residual_writes_and_bias_and_zero_nnz_edge_cases() -> Result<()> {
         let (n_out, k_in) = (64usize, 128usize);
