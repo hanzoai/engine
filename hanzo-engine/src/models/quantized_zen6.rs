@@ -3378,7 +3378,10 @@ pub(crate) mod tests {
         // yields the same logits.
         for legacy in crate::legacy::spellings::ARCHITECTURES {
             let legacy_logits = run_variant(legacy, false)?;
-            assert_eq!(modelopt_logits, legacy_logits, "{legacy} must load identically");
+            assert_eq!(
+                modelopt_logits, legacy_logits,
+                "{legacy} must load identically"
+            );
         }
         assert!(modelopt_logits.iter().all(|v| v.is_finite()));
         assert!(ct_logits.iter().all(|v| v.is_finite()));
