@@ -1206,22 +1206,7 @@ mod tests {
             // 1. Exact algebraic check (< 1e-5): compressed residual terms match dense (U V^T + S) exactly.
             let x2 = x.reshape((6, k_in))?;
             let q_only_y = op.qweight.forward(&h.apply(&x2, false)?)?;
-            let mut res_dense = Tensor::zeros((n_out, k_in), DType::F32, &Device::Cpu)?;
-            if let Some(ref lr) = *op.low_rank.read().unwrap() {
-                let uv = lr.u_t.t()?.matmul(&lr.v.t()?)?;
-                res_dense = res_dense.add(&uv)?;
-            }
-            if let Some(ref sp) = *op.sparse.read().unwrap() {
-                let mut s_dense = vec![0.0f32; n_out * k_in];
-                for r in 0..n_out {
-                    for p in sp.row_ptr[r]..sp.row_ptr[r + 1] {
-                        s_dense[r * k_in + sp.col_idx[p as usize] as usize] =
-                            sp.gain * sp.values[p as usize];
-                    }
-                }
-                let s_t = Tensor::from_vec(s_dense, (n_out, k_in), &Device::Cpu)?;
-                res_dense = res_dense.add(&s_t)?;
-            }
+            let res_dense = dense_residual(&op, n_out, k_in)?;
             let y_exact_ref = q_only_y
                 .add(&x2.matmul(&res_dense.t()?)?)?
                 .reshape((2, 3, n_out))?;
@@ -1376,6 +1361,27 @@ mod tests {
     }
 
     #[cfg(feature = "metal")]
+    /// Dense `U V^T + S` of an operator, for exact references.
+    fn dense_residual(op: &LowBitResidualLinear, n_out: usize, k_in: usize) -> Result<Tensor> {
+        let mut res_dense = Tensor::zeros((n_out, k_in), DType::F32, &Device::Cpu)?;
+        if let Some(ref lr) = *op.low_rank.read().unwrap() {
+            let uv = lr.u_t.t()?.matmul(&lr.v.t()?)?;
+            res_dense = res_dense.add(&uv)?;
+        }
+        if let Some(ref sp) = *op.sparse.read().unwrap() {
+            let mut s_dense = vec![0.0f32; n_out * k_in];
+            for r in 0..n_out {
+                for p in sp.row_ptr[r]..sp.row_ptr[r + 1] {
+                    s_dense[r * k_in + sp.col_idx[p as usize] as usize] =
+                        sp.gain * sp.values[p as usize];
+                }
+            }
+            let s_t = Tensor::from_vec(s_dense, (n_out, k_in), &Device::Cpu)?;
+            res_dense = res_dense.add(&s_t)?;
+        }
+        Ok(res_dense)
+    }
+
     #[test]
     fn metal_fused_lowbit_residual_matches_cpu_reference_across_dtypes() -> Result<()> {
         let Ok(dev) = Device::new_metal(0) else {
@@ -1454,18 +1460,34 @@ mod tests {
             "Metal LowRankResidual diverged from CPU: max_diff={low_rank_diff}"
         );
 
-        // 2. Verify end-to-end LowBitResidualLinear::forward parity across F32 / F16 / BF16.
-        // Note: `QTensor::quantize(..., GgmlDType::PQ2_0)` + Metal PQ2_0 kernels in `hanzo-ml`
-        // introduce ~4.9e-2 max_diff (< 1e-2 relative L2) between independent CPU vs Metal builds.
+        // 2. End-to-end parity across F32 / F16 / BF16, against the exact dense reference
+        // `x @ (Q_b(WH) H^T + U V^T + S)^T`. CPU and Metal quantize the weight to identical bytes,
+        // so the only Metal error is its own arithmetic. The CPU path is not the reference: it also
+        // quantizes the activation to 8 bits (about 0.5% relative L2, 0.2 absolute here).
         let x_cpu = Tensor::randn(0.0f32, 1.0f32, (2, 4, k_in), &Device::Cpu)?;
-        let y_cpu = op_cpu.forward(&x_cpu)?;
-        let y_cpu_vec = y_cpu.flatten_all()?.to_vec1::<f32>()?;
-        let y_cpu_l2: f64 = y_cpu_vec.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
+        let h = op_cpu.hadamard.as_ref().unwrap();
+        let q_deq = QTensor::quantize(&h.apply(&w_cpu, false)?, GgmlDType::PQ2_0)?
+            .dequantize(&Device::Cpu)?;
+        let w_hat = h
+            .apply(&q_deq, true)?
+            .add(&dense_residual(&op_cpu, n_out, k_in)?)?;
+        let y_exact = x_cpu
+            .reshape((8, k_in))?
+            .matmul(&w_hat.t()?)?
+            .reshape((2, 4, n_out))?;
+        let y_exact_vec = y_exact.flatten_all()?.to_vec1::<f32>()?;
+        let y_exact_l2: f64 = y_exact_vec
+            .iter()
+            .map(|&v| f64::from(v) * f64::from(v))
+            .sum();
 
         for (dtype, max_tol, rel_l2_tol) in [
-            (DType::F32, 0.1f32, 1e-2f64),
-            (DType::F16, 0.1f32, 1e-2f64),
-            (DType::BF16, 0.2f32, 2e-2f64),
+            // Measured on Apple GPU (outputs of magnitude ~16): F32 4.6e-5 / 4e-6, F16 6.8e-3 /
+            // 4.4e-4, BF16 8.6e-2 / 3.9e-3. The half types are bounded by their own epsilon
+            // (F16 2^-11, BF16 2^-8); the tolerances are about 3x the measurement.
+            (DType::F32, 1e-3f32, 1e-4f64),
+            (DType::F16, 3e-2f32, 2e-3f64),
+            (DType::BF16, 0.25f32, 1e-2f64),
         ] {
             let x_gpu = x_cpu.to_device(&dev)?.to_dtype(dtype)?;
             let y_gpu = op_gpu.forward(&x_gpu)?;
@@ -1476,12 +1498,12 @@ mod tests {
                 .to_device(&Device::Cpu)?
                 .flatten_all()?
                 .to_vec1::<f32>()?;
-            let max_diff = y_cpu_vec
+            let max_diff = y_exact_vec
                 .iter()
                 .zip(&y_gpu_vec)
                 .map(|(a, b)| (a - b).abs())
                 .fold(0.0f32, f32::max);
-            let diff_l2: f64 = y_cpu_vec
+            let diff_l2: f64 = y_exact_vec
                 .iter()
                 .zip(&y_gpu_vec)
                 .map(|(&a, &b)| {
@@ -1489,10 +1511,11 @@ mod tests {
                     d * d
                 })
                 .sum();
-            let rel_l2 = (diff_l2 / y_cpu_l2.max(1e-12)).sqrt();
+            let rel_l2 = (diff_l2 / y_exact_l2.max(1e-12)).sqrt();
+            eprintln!("METAL {dtype:?} vs exact: max_diff={max_diff} rel_l2={rel_l2:.6}");
             assert!(
                 max_diff < max_tol && rel_l2 < rel_l2_tol,
-                "Metal LowBitResidualLinear ({dtype:?}) diverged from CPU reference: max_diff={max_diff} (tol={max_tol}), rel_l2={rel_l2:.5} (tol={rel_l2_tol})"
+                "Metal LowBitResidualLinear ({dtype:?}) diverged from the exact reference: max_diff={max_diff} (tol={max_tol}), rel_l2={rel_l2:.6} (tol={rel_l2_tol})"
             );
         }
 
@@ -1508,7 +1531,9 @@ mod tests {
         ] {
             let x2_d = x2_cpu.to_dtype(dtype)?;
             let y0_d = y0_cpu.to_dtype(dtype)?;
-            let res_cpu = sp_cpu.add_to_output_2d(&x2_d, &y0_d)?.to_dtype(DType::F32)?;
+            let res_cpu = sp_cpu
+                .add_to_output_2d(&x2_d, &y0_d)?
+                .to_dtype(DType::F32)?;
             let res_gpu = sp_gpu
                 .add_to_output_2d(&x2_d.to_device(&dev)?, &y0_d.to_device(&dev)?)?
                 .to_dtype(DType::F32)?
