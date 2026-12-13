@@ -153,6 +153,25 @@ pub enum Command {
         emit_config: Option<PathBuf>,
     },
 
+    /// Merge a LoRA adapter into a GGUF, keeping each tensor's quantized type
+    Merge {
+        /// GGUF to merge into.
+        #[arg(long)]
+        gguf: PathBuf,
+
+        /// Local safetensors checkpoint the GGUF was converted from.
+        #[arg(long)]
+        base: PathBuf,
+
+        /// Adapter directory (PEFT or MLX layout).
+        #[arg(long)]
+        adapter: PathBuf,
+
+        /// Output GGUF.
+        #[arg(long)]
+        out: PathBuf,
+    },
+
     /// LoRA fine-tune a model on {"prompt","completion"} JSONL (native, Tinker-shaped)
     Train {
         /// Base model: a Hugging Face repo id or a local directory.

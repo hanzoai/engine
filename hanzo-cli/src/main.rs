@@ -130,6 +130,21 @@ async fn main() -> Result<()> {
             run_tune(model_type, cli.global, profile, json, emit_config).await?;
         }
 
+        Command::Merge {
+            gguf,
+            base,
+            adapter,
+            out,
+        } => {
+            let report = hanzo_train::merge::merge(&gguf, &base, &adapter, &out)?;
+            println!(
+                "{}: {} tensors merged, worst base match {:.3}",
+                out.display(),
+                report.tensors,
+                report.worst_match
+            );
+        }
+
         Command::Train {
             model,
             data,
