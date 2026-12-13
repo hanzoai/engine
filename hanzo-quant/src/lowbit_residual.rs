@@ -1413,27 +1413,55 @@ mod tests {
             rep_gpu.sqnr_total_db
         );
 
+        let max_abs_diff = |a: &Tensor, b: &Tensor| -> Result<f32> {
+            Ok(a.to_dtype(DType::F32)?
+                .to_device(&Device::Cpu)?
+                .sub(&b.to_dtype(DType::F32)?.to_device(&Device::Cpu)?)?
+                .abs()?
+                .flatten_all()?
+                .to_vec1::<f32>()?
+                .into_iter()
+                .fold(0.0f32, f32::max))
+        };
+
+        // 1. Verify stage-by-stage Metal parity for HadamardRotation and LowRankResidual (< 1e-4).
         let x1_cpu = Tensor::randn(0.0f32, 1.0f32, (1, k_in), &Device::Cpu)?;
-        let y1_cpu = op_cpu.forward(&x1_cpu)?;
-        let y1_gpu = op_gpu.forward(&x1_cpu.to_device(&dev)?)?;
-        let y1_diff: f32 = y1_cpu
-            .sub(&y1_gpu.to_device(&Device::Cpu)?)?
-            .abs()?
-            .flatten_all()?
-            .to_vec1::<f32>()?
-            .into_iter()
-            .fold(0.0f32, f32::max);
+        let x1_gpu = x1_cpu.to_device(&dev)?;
+        let h_cpu = op_cpu.hadamard.as_ref().unwrap().apply(&x1_cpu, false)?;
+        let h_gpu = op_gpu.hadamard.as_ref().unwrap().apply(&x1_gpu, false)?;
+        let hadamard_diff = max_abs_diff(&h_cpu, &h_gpu)?;
         assert!(
-            y1_diff < 1e-3,
-            "Metal single-row LowBitResidualLinear (F32) diverged from CPU reference: max_diff={y1_diff}"
+            hadamard_diff < 1e-4,
+            "Metal HadamardRotation diverged from CPU: max_diff={hadamard_diff}"
+        );
+        let lr_cpu = op_cpu
+            .low_rank
+            .read()
+            .unwrap()
+            .clone()
+            .unwrap()
+            .forward_2d(&x1_cpu, DType::F32)?;
+        let lr_gpu = op_gpu
+            .low_rank
+            .read()
+            .unwrap()
+            .clone()
+            .unwrap()
+            .forward_2d(&x1_gpu, DType::F32)?;
+        let low_rank_diff = max_abs_diff(&lr_cpu, &lr_gpu)?;
+        assert!(
+            low_rank_diff < 1e-4,
+            "Metal LowRankResidual diverged from CPU: max_diff={low_rank_diff}"
         );
 
+        // 2. Verify end-to-end LowBitResidualLinear::forward parity across F32 / F16 / BF16.
+        // Note: `QTensor::quantize(..., GgmlDType::PQ2_0)` + Metal PQ2_0 kernels in `hanzo-ml`
+        // introduce ~4.9e-2 max_diff (< 1e-2 relative L2) between independent CPU vs Metal builds.
         let x_cpu = Tensor::randn(0.0f32, 1.0f32, (2, 4, k_in), &Device::Cpu)?;
         let y_cpu = op_cpu.forward(&x_cpu)?;
         let y_cpu_vec = y_cpu.flatten_all()?.to_vec1::<f32>()?;
         let y_cpu_l2: f64 = y_cpu_vec.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
 
-        // Batched Metal PQ2_0 matmul uses half-precision `simdgroup_half8x8` (~0.2% rel error).
         for (dtype, max_tol, rel_l2_tol) in [
             (DType::F32, 0.1f32, 1e-2f64),
             (DType::F16, 0.1f32, 1e-2f64),
@@ -1464,11 +1492,11 @@ mod tests {
             let rel_l2 = (diff_l2 / y_cpu_l2.max(1e-12)).sqrt();
             assert!(
                 max_diff < max_tol && rel_l2 < rel_l2_tol,
-                "Metal batched LowBitResidualLinear ({dtype:?}) diverged from CPU reference: max_diff={max_diff} (tol={max_tol}), rel_l2={rel_l2:.5} (tol={rel_l2_tol})"
+                "Metal LowBitResidualLinear ({dtype:?}) diverged from CPU reference: max_diff={max_diff} (tol={max_tol}), rel_l2={rel_l2:.5} (tol={rel_l2_tol})"
             );
         }
 
-        // Verify direct Metal CSR kernel parity across F32/F16/BF16 and generic CSR path.
+        // 3. Verify direct Metal CSR kernel (`csr_residual_add_{f32,f16,bf16}`) + generic CSR path.
         let sp_cpu = op_cpu.sparse.read().unwrap().clone().unwrap();
         let sp_gpu = op_gpu.sparse.read().unwrap().clone().unwrap();
         let x2_cpu = x_cpu.reshape((8, k_in))?;
