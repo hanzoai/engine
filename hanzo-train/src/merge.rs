@@ -56,6 +56,29 @@ impl Base {
         })
     }
 
+    /// llama.cpp tiles linear attention's value heads where the checkpoint groups them by key
+    /// head, so `out_proj` has its input columns in this order in the GGUF.
+    fn tiled_value_heads(&self) -> Result<Tensor> {
+        let config = json(&self.dir.join("config.json"))?;
+        let text = config.get("text_config").unwrap_or(&config);
+        let field = |name: &str| {
+            text[name]
+                .as_u64()
+                .map(|n| n as u32)
+                .with_context(|| format!("config.json has no {name}"))
+        };
+        let keys = field("linear_num_key_heads")?;
+        let per_key = field("linear_num_value_heads")? / keys;
+        let dim = field("linear_value_head_dim")?;
+        let order: Vec<u32> = (0..per_key)
+            .flat_map(|v| {
+                (0..keys).flat_map(move |k| (0..dim).map(move |d| (k * per_key + v) * dim + d))
+            })
+            .collect();
+        let len = order.len();
+        Ok(Tensor::from_vec(order, len, &Device::Cpu)?)
+    }
+
     fn weight(&mut self, module: &str) -> Result<Tensor> {
         let suffix = format!(".{module}.weight");
         let mut keys = self.map.keys().filter(|k| k.ends_with(&suffix));
@@ -162,7 +185,16 @@ pub fn merge(gguf: &Path, base_dir: &Path, adapter_dir: &Path, out: &Path) -> Re
             .tensor_infos
             .get(&name)
             .with_context(|| format!("{name} is not in the GGUF"))?;
-        let weight = base.weight(module)?;
+        let (Some(up), Some(down)) = (&factors.up, &factors.down) else {
+            bail!("{module} is missing a LoRA factor");
+        };
+        let mut weight = base.weight(module)?;
+        let mut down = down.clone();
+        if module.ends_with("linear_attn.out_proj") {
+            let order = base.tiled_value_heads()?;
+            weight = weight.index_select(&order, 1)?.contiguous()?;
+            down = down.index_select(&order, 1)?.contiguous()?;
+        }
         let current = content.tensor(&mut source, &name, &Device::Cpu)?;
         ensure!(
             current.shape() == weight.shape(),
@@ -174,10 +206,7 @@ pub fn merge(gguf: &Path, base_dir: &Path, adapter_dir: &Path, out: &Path) -> Re
         ensure!(error < MATCH, "{name} does not match the base ({error:.2})");
         worst_match = worst_match.max(error);
 
-        let (Some(up), Some(down)) = (&factors.up, &factors.down) else {
-            bail!("{module} is missing a LoRA factor");
-        };
-        let merged = (weight + (up.matmul(down)? * scale)?)?;
+        let merged = (weight + (up.matmul(&down)? * scale)?)?;
         let quantized = QTensor::quantize(&merged, info.ggml_dtype)?;
         let bytes = quantized.data()?;
         ensure!(
@@ -220,29 +249,43 @@ mod tests {
         hanzo_ml::safetensors::save(&map, path).unwrap();
     }
 
-    /// A base checkpoint, its Q8_0 GGUF and an MLX or PEFT adapter; returns the expected weight.
-    fn fixture(dir: &Path, mlx: bool) -> Tensor {
+    /// Two key heads with two value heads each, 16 wide: grouped [0 1 2 3] is tiled [0 2 1 3].
+    fn tile(t: &Tensor) -> Tensor {
+        let blocks = [0, 2, 1, 3].map(|b| t.narrow(1, b * 16, 16).unwrap());
+        Tensor::cat(&blocks, 1).unwrap().contiguous().unwrap()
+    }
+
+    /// A base checkpoint, its Q8_0 GGUF and an MLX or PEFT adapter for one attention module;
+    /// returns the weight the merged GGUF should hold.
+    fn fixture(dir: &Path, mlx: bool, linear: bool) -> Tensor {
+        let (hf, gguf) = if linear {
+            ("linear_attn.out_proj", "blk.0.ssm_out.weight")
+        } else {
+            ("self_attn.q_proj", "blk.0.attn_q.weight")
+        };
+        let key = format!("model.layers.0.{hf}");
+        let stored = |t: &Tensor| if linear { tile(t) } else { t.clone() };
         let weight = random((OUT, IN), 1.0);
         let other = random((OUT, IN), 1.0);
         fs::write(
             dir.join("model.safetensors.index.json"),
-            r#"{"weight_map":{"model.layers.0.self_attn.q_proj.weight":"w.safetensors"}}"#,
+            format!(r#"{{"weight_map":{{"{key}.weight":"w.safetensors"}}}}"#),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("config.json"),
+            r#"{"text_config":{"linear_num_key_heads":2,"linear_num_value_heads":4,"linear_value_head_dim":16}}"#,
         )
         .unwrap();
         save(
             &dir.join("w.safetensors"),
-            &[("model.layers.0.self_attn.q_proj.weight", &weight)],
+            &[(&format!("{key}.weight"), &weight)],
         );
 
-        let q = QTensor::quantize(&weight, GgmlDType::Q8_0).unwrap();
+        let q = QTensor::quantize(&stored(&weight), GgmlDType::Q8_0).unwrap();
         let untouched = QTensor::quantize(&other, GgmlDType::Q8_0).unwrap();
         let mut file = File::create(dir.join("in.gguf")).unwrap();
-        gguf_file::write(
-            &mut file,
-            &[],
-            &[("blk.0.attn_q.weight", &q), ("other.weight", &untouched)],
-        )
-        .unwrap();
+        gguf_file::write(&mut file, &[], &[(gguf, &q), ("other.weight", &untouched)]).unwrap();
 
         let down = random((RANK, IN), 0.5);
         let up = random((OUT, RANK), 0.5);
@@ -258,8 +301,8 @@ mod tests {
             save(
                 &dir.join("adapters.safetensors"),
                 &[
-                    ("model.layers.0.self_attn.q_proj.lora_a", &a),
-                    ("model.layers.0.self_attn.q_proj.lora_b", &b),
+                    (&format!("{key}.lora_a"), &a),
+                    (&format!("{key}.lora_b"), &b),
                 ],
             );
         } else {
@@ -267,18 +310,12 @@ mod tests {
             save(
                 &dir.join("adapter_model.safetensors"),
                 &[
-                    (
-                        "base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight",
-                        &down,
-                    ),
-                    (
-                        "base_model.model.model.layers.0.self_attn.q_proj.lora_B.weight",
-                        &up,
-                    ),
+                    (&format!("base_model.model.{key}.lora_A.weight"), &down),
+                    (&format!("base_model.model.{key}.lora_B.weight"), &up),
                 ],
             );
         }
-        (weight + (up.matmul(&down).unwrap() * scale).unwrap()).unwrap()
+        stored(&(weight + (up.matmul(&down).unwrap() * scale).unwrap()).unwrap())
     }
 
     fn read(path: &Path, name: &str) -> QTensor {
@@ -289,16 +326,19 @@ mod tests {
 
     #[test]
     fn merges_mlx_and_peft_adapters() {
-        for mlx in [true, false] {
+        for (mlx, linear) in [(true, false), (false, false), (true, true), (false, true)] {
             let dir = tempfile::tempdir().unwrap();
-            let expected = fixture(dir.path(), mlx);
+            let expected = fixture(dir.path(), mlx, linear);
             let (input, out) = (dir.path().join("in.gguf"), dir.path().join("out.gguf"));
             let report = merge(&input, dir.path(), dir.path(), &out).unwrap();
             assert_eq!(report.tensors, 1);
 
-            let merged = read(&out, "blk.0.attn_q.weight")
-                .dequantize(&Device::Cpu)
-                .unwrap();
+            let name = if linear {
+                "blk.0.ssm_out.weight"
+            } else {
+                "blk.0.attn_q.weight"
+            };
+            let merged = read(&out, name).dequantize(&Device::Cpu).unwrap();
             assert!(relative_error(&merged, &expected).unwrap() < 0.02);
             assert_eq!(
                 read(&out, "other.weight").data().unwrap(),
@@ -327,7 +367,7 @@ mod tests {
     #[test]
     fn refuses_another_base() {
         let dir = tempfile::tempdir().unwrap();
-        fixture(dir.path(), true);
+        fixture(dir.path(), true, false);
         save(
             &dir.path().join("w.safetensors"),
             &[(
