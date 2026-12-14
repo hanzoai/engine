@@ -24,6 +24,7 @@ pub mod cublaslt;
 #[cfg(all(feature = "cuda", feature = "cutile"))]
 pub mod cutile;
 pub mod distributed;
+pub mod execution_profile;
 mod dummy;
 #[cfg(all(feature = "cuda", has_nvfp4_cutlass_kernels))]
 pub mod experts;
