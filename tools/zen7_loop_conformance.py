@@ -204,7 +204,7 @@ def quality(a):
     random.Random(3).shuffle(items)
     items = items[: a.n_prompts]
     out = {}
-    for passes in (1, a.passes):
+    for passes in a.only or (1, a.passes):
         def code(_):
             d = chat(a, CODE, passes, max_tokens=6000, logprobs=False, thinking=True, temperature=0.3)
             return code_ok(d["choices"][0]["message"].get("content")), d["usage"]["completion_tokens"]
@@ -265,6 +265,7 @@ def main():
     q.add_argument("--n-code", type=int, default=16)
     q.add_argument("--max-tokens", type=int, default=2048)
     q.add_argument("--conc", type=int, default=2)
+    q.add_argument("--only", type=int, nargs="+", help="run only these pass counts")
     q.add_argument("--out", required=True)
     cp = sub.add_parser("compare")
     cp.add_argument("a")
