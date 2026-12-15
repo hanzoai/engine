@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use hanzo_ml::cuda::cudarc;
-use hanzo_ml::cuda::cudarc::driver::{CudaSlice, CudaStream, DevicePtr};
+use hanzo_ml::cuda::cudarc::driver::{CudaSlice, CudaStream};
 use hanzo_ml::{
     quantized::{GgmlDType, QTensor},
     CudaDevice, CudaStorage, DType, Device, Result, Shape, Storage, Tensor,
@@ -51,6 +51,19 @@ pub fn supports(dtype: GgmlDType) -> bool {
 
 /// Maximum flattened batch handled by the CUDA launcher table.
 pub const MMVQ_MAX_BATCH: usize = 8;
+
+/// Effective MMVQ batch threshold (defaults to [`MMVQ_MAX_BATCH`]; `HANZO_GGUF_MMVQ_MAX_BATCH=0`
+/// routes all `M >= 1` through `fast_mmq` for strict cross-`M=8` invariance).
+pub fn mmvq_max_batch() -> usize {
+    static CAP: OnceLock<usize> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("HANZO_GGUF_MMVQ_MAX_BATCH")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .map(|v| v.min(MMVQ_MAX_BATCH))
+            .unwrap_or(MMVQ_MAX_BATCH)
+    })
+}
 
 struct WorkspaceSlot {
     slice: CudaSlice<u8>,
@@ -1123,6 +1136,123 @@ mod fused_glu_oracle {
             .to_vec1::<f32>()?;
         assert!(y_mmvq.iter().all(|v| v.is_finite() && *v == 0.0));
         assert!(y_mmq.iter().all(|v| v.is_finite() && *v == 0.0));
+        Ok(())
+    }
+
+    #[test]
+    fn mmvq_vs_mmq_bf16_and_fused_parity() -> Result<()> {
+        let dev = Device::new_cuda(0)?;
+        let (n, k) = (256usize, 2048usize);
+        let mk_w = |seed: usize| -> Result<Tensor> {
+            let data: Vec<f32> = (0..n * k)
+                .map(|i| ((((i + seed) * 2654435761 % 997) as f32) / 997.0 - 0.5) * 0.2)
+                .collect();
+            Tensor::from_vec(data, (n, k), &dev)
+        };
+        let x_bf16 = Tensor::from_vec(
+            (0..16 * k)
+                .map(|i| (((i * 1103515245 + 12345) % 997) as f32 / 997.0 - 0.5) * 2.0)
+                .collect::<Vec<f32>>(),
+            (16, k),
+            &dev,
+        )?
+        .to_dtype(DType::BF16)?;
+
+        for &dt in &[GgmlDType::Q4K, GgmlDType::Q6K, GgmlDType::Q8_0] {
+            let q1 = QTensor::quantize(&mk_w(0)?, dt)?;
+            let q2 = QTensor::quantize(&mk_w(1337)?, dt)?;
+            let q3 = QTensor::quantize(&mk_w(7919)?, dt)?;
+
+            let mut worst_plain_bf16 = 0f32;
+            let mut worst_glu_bf16 = 0f32;
+            let mut worst_qkv_bf16 = 0f32;
+            for m in [1usize, 4, 8] {
+                let xm = x_bf16.narrow(0, 0, m)?;
+                let p_mmvq = plain(&q1, &xm)?.to_dtype(DType::F32)?;
+                let p_mmq = super::super::fast_mmq::plain(&q1, &xm)?.to_dtype(DType::F32)?;
+                let dp = (&p_mmvq - &p_mmq)?.abs()?.max_all()?.to_scalar::<f32>()?;
+                worst_plain_bf16 = worst_plain_bf16.max(dp);
+
+                let g_mmvq =
+                    fused_glu(&q1, &q2, &xm, GluActivationType::Silu)?.to_dtype(DType::F32)?;
+                let g_gate = super::super::fast_mmq::plain(&q1, &xm)?;
+                let g_up = super::super::fast_mmq::plain(&q2, &xm)?;
+                let g_mmq = (g_gate.silu()? * g_up)?.to_dtype(DType::F32)?;
+                let dg = (&g_mmvq - &g_mmq)?.abs()?.max_all()?.to_scalar::<f32>()?;
+                worst_glu_bf16 = worst_glu_bf16.max(dg);
+
+                let (fq, fk, fv) = fused_qkv(&q1, &q2, &q3, &xm)?;
+                let mq = super::super::fast_mmq::plain(&q1, &xm)?;
+                let mk = super::super::fast_mmq::plain(&q2, &xm)?;
+                let mv = super::super::fast_mmq::plain(&q3, &xm)?;
+                let dq = (&fq.to_dtype(DType::F32)? - &mq.to_dtype(DType::F32)?)?
+                    .abs()?
+                    .max_all()?
+                    .to_scalar::<f32>()?;
+                let dk = (&fk.to_dtype(DType::F32)? - &mk.to_dtype(DType::F32)?)?
+                    .abs()?
+                    .max_all()?
+                    .to_scalar::<f32>()?;
+                let dv = (&fv.to_dtype(DType::F32)? - &mv.to_dtype(DType::F32)?)?
+                    .abs()?
+                    .max_all()?
+                    .to_scalar::<f32>()?;
+                worst_qkv_bf16 = worst_qkv_bf16.max(dq.max(dk).max(dv));
+            }
+            println!(
+                "{dt:?} BF16 K={k}: plain={worst_plain_bf16:.4e} fused_glu={worst_glu_bf16:.4e} fused_qkv={worst_qkv_bf16:.4e}"
+            );
+        }
+
+        // Also check K=4096 (16 superblocks — e.g. Zen7 attn_output/ssm_out) for M=1 vs M=2..8
+        // nwarps (8 vs 4) row0 drift and compare MMVQ vs MMQ latency on this GPU.
+        let (n4, k4) = (2048usize, 4096usize);
+        let w4_data: Vec<f32> = (0..n4 * k4)
+            .map(|i| (((i * 2654435761 % 997) as f32) / 997.0 - 0.5) * 0.2)
+            .collect();
+        let q4k = QTensor::quantize(&Tensor::from_vec(w4_data, (n4, k4), &dev)?, GgmlDType::Q4K)?;
+        let x4_f32 = Tensor::from_vec(
+            (0..16 * k4)
+                .map(|i| (((i * 1103515245 + 12345) % 997) as f32 / 997.0 - 0.5) * 2.0)
+                .collect::<Vec<f32>>(),
+            (16, k4),
+            &dev,
+        )?;
+        let x4_bf16 = x4_f32.to_dtype(DType::BF16)?;
+
+        let r0_mmvq_m1_f32 = plain(&q4k, &x4_f32.narrow(0, 0, 1)?)?;
+        let r0_mmvq_m2_f32 = plain(&q4k, &x4_f32.narrow(0, 0, 2)?)?.narrow(0, 0, 1)?;
+        let r0_mmvq_m1_bf16 = plain(&q4k, &x4_bf16.narrow(0, 0, 1)?)?.to_dtype(DType::F32)?;
+        let r0_mmvq_m2_bf16 = plain(&q4k, &x4_bf16.narrow(0, 0, 2)?)?.narrow(0, 0, 1)?.to_dtype(DType::F32)?;
+        let r0_mmq_m1_bf16 = super::super::fast_mmq::plain(&q4k, &x4_bf16.narrow(0, 0, 1)?)?.to_dtype(DType::F32)?;
+        let r0_mmq_m16_bf16 = super::super::fast_mmq::plain(&q4k, &x4_bf16.narrow(0, 0, 16)?)?.narrow(0, 0, 1)?.to_dtype(DType::F32)?;
+        let d_m1_m2_f32 = (&r0_mmvq_m1_f32 - &r0_mmvq_m2_f32)?.abs()?.max_all()?.to_scalar::<f32>()?;
+        let d_m1_m2_bf16 = (&r0_mmvq_m1_bf16 - &r0_mmvq_m2_bf16)?.abs()?.max_all()?.to_scalar::<f32>()?;
+        let d_mmq_m1_m16_bf16 = (&r0_mmq_m1_bf16 - &r0_mmq_m16_bf16)?.abs()?.max_all()?.to_scalar::<f32>()?;
+        println!(
+            "Q4K K=4096 N=2048: mmvq(m1 vs m2) f32={d_m1_m2_f32:.4e} bf16={d_m1_m2_bf16:.4e} | mmq(m1 vs m16) bf16={d_mmq_m1_m16_bf16:.4e}"
+        );
+
+        let iters = 30usize;
+        for m in [1usize, 2, 4, 8] {
+            let xm = x4_bf16.narrow(0, 0, m)?;
+            let _ = plain(&q4k, &xm)?;
+            let _ = super::super::fast_mmq::plain(&q4k, &xm)?;
+            dev.synchronize()?;
+            let t0 = std::time::Instant::now();
+            for _ in 0..iters {
+                let _ = plain(&q4k, &xm)?;
+            }
+            dev.synchronize()?;
+            let us_mmvq = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+            let t1 = std::time::Instant::now();
+            for _ in 0..iters {
+                let _ = super::super::fast_mmq::plain(&q4k, &xm)?;
+            }
+            dev.synchronize()?;
+            let us_mmq = t1.elapsed().as_secs_f64() * 1e6 / iters as f64;
+            println!("Q4K K=4096 N=2048 M={m}: mmvq={us_mmvq:.1}us mmq={us_mmq:.1}us");
+        }
         Ok(())
     }
 }

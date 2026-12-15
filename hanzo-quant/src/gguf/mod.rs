@@ -105,16 +105,7 @@ impl GgufMatMul {
             unreachable!("uses_fast_mmvq() requires QTensor weights")
         };
 
-        let mmvq_cap = {
-            static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-            *CAP.get_or_init(|| {
-                std::env::var("HANZO_GGUF_MMVQ_MAX_BATCH")
-                    .ok()
-                    .and_then(|v| v.parse::<usize>().ok())
-                    .map(|v| v.min(fast_mmvq::MMVQ_MAX_BATCH))
-                    .unwrap_or(fast_mmvq::MMVQ_MAX_BATCH)
-            })
-        };
+        let mmvq_cap = fast_mmvq::mmvq_max_batch();
 
         // Batch 1..=mmvq_cap: use MMVQ (decode kernel)
         if mmvq_cap > 0 && (1..=mmvq_cap).contains(&flat_batch) {
