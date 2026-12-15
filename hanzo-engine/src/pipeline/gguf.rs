@@ -1753,9 +1753,7 @@ impl GGUFPipeline {
             .cuda_decode_graph
             .lock()
             .expect("CUDA graph mutex poisoned");
-        if state.disabled
-            || (effective_passes > 1 && state.failed_multi_passes.contains(&effective_passes))
-        {
+        if state.disabled || (effective_passes > 1 && state.failed_multi_passes.contains(&effective_passes)) {
             return Ok(None);
         }
 
@@ -1856,9 +1854,7 @@ impl GGUFPipeline {
                     );
                 } else {
                     if !state.disabled {
-                        warn!(
-                            "CUDA decode graph capture failed; falling back to eager decode: {err}"
-                        );
+                        warn!("CUDA decode graph capture failed; falling back to eager decode: {err}");
                     }
                     state.disabled = true;
                     state.entries.clear();

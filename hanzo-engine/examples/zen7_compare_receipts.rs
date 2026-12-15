@@ -424,7 +424,11 @@ fn summarize_eval(ev: &NormalizedEval<'_>) -> ReceiptBaselineSummary {
         ttft_ms: ev.latency.ttft_ms,
         decode_ms_per_tok: ev.latency.decode_ms_per_tok,
         decode_tok_per_sec: ev.latency.decode_tok_per_sec,
-        decode_cv_pct: ev.latency.decode_ms_per_tok_dist.as_ref().map(|d| d.cv_pct),
+        decode_cv_pct: ev
+            .latency
+            .decode_ms_per_tok_dist
+            .as_ref()
+            .map(|d| d.cv_pct),
         contention_status: status,
         contention_warnings: warnings,
     }
@@ -590,7 +594,12 @@ fn fmt_nll_t(t: &PairedNllTTest) -> String {
     let star = if t.significant_at_05 { "*" } else { "" };
     format!(
         "{:+.4} [{:+.4}, {:+.4}] (t={:+.2}, p={:.4}{})",
-        t.mean_diff, t.ci_95.lower, t.ci_95.upper, t.t_stat, t.p_value_two_sided, star
+        t.mean_diff,
+        t.ci_95.lower,
+        t.ci_95.upper,
+        t.t_stat,
+        t.p_value_two_sided,
+        star
     )
 }
 
@@ -614,28 +623,26 @@ fn render_markdown(report: &ComparisonReport) -> String {
 
     let push_abs_row = |md: &mut String, s: &ReceiptBaselineSummary, is_base: bool| {
         let tag = if is_base { " (base)" } else { "" };
-        let ctrl_str = s.controls_ci_95.map_or_else(
-            || "n/a".to_string(),
-            |ci| {
+        let ctrl_str = s
+            .controls_ci_95
+            .map_or_else(|| "n/a".to_string(), |ci| {
                 format!(
                     "{:.1}% [{:.1}%, {:.1}%]",
                     ci.mean * 100.0,
                     ci.lower * 100.0,
                     ci.upper * 100.0
                 )
-            },
-        );
-        let gate_str = s.gate_ci_95.map_or_else(
-            || "n/a".to_string(),
-            |ci| {
+            });
+        let gate_str = s
+            .gate_ci_95
+            .map_or_else(|| "n/a".to_string(), |ci| {
                 format!(
                     "{:.1}% [{:.1}%, {:.1}%]",
                     ci.mean * 100.0,
                     ci.lower * 100.0,
                     ci.upper * 100.0
                 )
-            },
-        );
+            });
         let aux_str = match (
             s.identity_ci_95,
             s.tool_calling_ci_95,
@@ -862,9 +869,7 @@ mod tests {
     fn comparator_computes_paired_stats_and_speed_ratios() {
         let base_r = sample_receipt(
             "zen7-mini-loop-qualify/v2",
-            &[
-                true, false, false, false, false, false, false, false, false, false,
-            ],
+            &[true, false, false, false, false, false, false, false, false, false],
             0.0,
             25.0,
         );
