@@ -92,6 +92,7 @@ fn main() -> Result<(), String> {
 
         println!("cargo:rerun-if-changed=build.rs");
         println!("cargo:rerun-if-env-changed=CUDA_NVCC_FLAGS");
+        println!("cargo:rerun-if-env-changed=CUDA_COMPUTE_CAP");
         ensure_real_nvcc();
         let build_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
 

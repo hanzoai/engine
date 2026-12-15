@@ -28,7 +28,7 @@ use super::CacheConfig;
 /// Bucket key: (sequence length, has_images && is_prompt, token_offset)
 /// We bucket sequences by these criteria to ensure all sequences in a batch have the same
 /// length, avoiding padding issues with flash attention varlen.
-type BucketKey = (usize, bool, usize);
+type BucketKey = (usize, bool, usize, bool);
 
 /// Allow sequences to wait for 64 scheduling passes before warning of deprivation.
 const WAITING_TIMEOUT: usize = 64;
@@ -173,6 +173,7 @@ impl PagedAttentionScheduler {
                 effective_len,
                 seq_guard.images().is_some() && seq_guard.is_prompt(),
                 seq_guard.token_offset(),
+                seq_guard.is_prompt() && seq_guard.prefix_cache_len() > 0,
             );
             drop(seq_guard);
 
@@ -186,7 +187,7 @@ impl PagedAttentionScheduler {
         // Find the bucket with the shortest sequence length
         let min_key = *buckets
             .keys()
-            .min_by_key(|(len, _, _)| *len)
+            .min_by_key(|(len, _, _, _)| *len)
             .expect("No sequence buckets");
 
         let selected = buckets.remove(&min_key).unwrap();

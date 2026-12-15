@@ -426,12 +426,15 @@ fn pass_limits() -> Result<Limits> {
         }
     };
     let served = recurrence::served_passes();
-    let default = served
-        .or(read("ENGINE_ZEN7_PASSES", "HANZO_ZEN7_PASSES")?)
-        .unwrap_or(1);
-    let max = served
-        .or(read("ENGINE_ZEN7_MAX_PASSES", "HANZO_ZEN7_MAX_PASSES")?)
-        .unwrap_or(default);
+    let env_default = read("ENGINE_ZEN7_PASSES", "HANZO_ZEN7_PASSES")?;
+    let env_max = read("ENGINE_ZEN7_MAX_PASSES", "HANZO_ZEN7_MAX_PASSES")?;
+    let default = served.or(env_default).unwrap_or(1);
+    let max = match (served, env_max) {
+        (Some(s), Some(m)) => s.max(m),
+        (Some(s), None) => s,
+        (None, Some(m)) => m,
+        (None, None) => default,
+    };
     if default > max {
         hanzo_ml::bail!("ENGINE_ZEN7_PASSES={default} exceeds ENGINE_ZEN7_MAX_PASSES={max}");
     }

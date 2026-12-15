@@ -277,7 +277,7 @@ pub enum PoolSlots<'a> {
 pub fn forward_pooled(
     pool: &mut RecurrentStatePool,
     slots: PoolSlots<'_>,
-    layer_idx: usize,
+    _layer_idx: usize,
     trail: bool,
     forward: impl FnOnce(&mut GdnLayerCache) -> Result<Tensor>,
 ) -> Result<Tensor> {
@@ -292,20 +292,24 @@ pub fn forward_pooled(
             (ids, offsets)
         }
     };
-    let Some(&first_offset) = start_offsets.first() else {
+    if start_offsets.is_empty() {
         hanzo_ml::bail!("Hybrid recurrent state indices are empty.");
-    };
-    // A layer forward asks one thing of the offset: is this the start of a sequence, which
-    // zero-pads the conv, or a continuation, which carries its state. Sequences of different
-    // lengths batch freely; a new one cannot share a forward with a continuing one.
-    if start_offsets
-        .iter()
-        .any(|&o| (o == 0) != (first_offset == 0))
-    {
-        hanzo_ml::bail!(
-            "Hybrid layer {layer_idx}: a new sequence shares a forward with a continuing one."
-        );
     }
+    let max_offset = start_offsets.iter().copied().max().unwrap_or(0);
+    let has_zero = start_offsets.iter().any(|&o| o == 0);
+    // Mixed batches (e.g. a passes=1 sequence riding alongside a passes=3 sequence in an
+    // unrolled extra-pass layer, or a cold prompt alongside a prefix-cached continuation) have
+    // both offset==0 and offset>0 rows. Ensuring every offset==0 slot holds zeroed conv and
+    // recurrent state makes the continuation path mathematically identical to zero-padding for
+    // those rows while preserving exact carried state for offset>0 rows.
+    if has_zero && max_offset > 0 {
+        for (&id, &offset) in slot_ids.iter().zip(&start_offsets) {
+            if offset == 0 {
+                pool.reset_slot(id as usize)?;
+            }
+        }
+    }
+    let effective_offset = max_offset;
     let (conv_state, recurrent_state) = match &slots {
         PoolSlots::One { slot, .. } => (
             pool.conv_state.narrow(0, *slot, 1)?,
@@ -319,7 +323,7 @@ pub fn forward_pooled(
     let mut cache = GdnLayerCache {
         conv_state,
         recurrent_state,
-        seqlen_offset: first_offset,
+        seqlen_offset: effective_offset,
         trail: trail.then(GdnTrail::default),
     };
     let out = forward(&mut cache)?;
@@ -353,7 +357,7 @@ pub fn forward_pooled(
             }
         }
     }
-    let advanced = cache.seqlen_offset.saturating_sub(first_offset);
+    let advanced = cache.seqlen_offset.saturating_sub(effective_offset);
     for (&id, &offset) in slot_ids.iter().zip(&start_offsets) {
         pool.set_seqlen_offset(id as usize, offset + advanced);
     }

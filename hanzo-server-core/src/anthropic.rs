@@ -101,6 +101,9 @@ pub struct AnthropicMessagesRequest {
     /// hanzo extension, mirrors the chat completions field of the same name.
     #[serde(default)]
     pub reasoning_effort: Option<String>,
+    /// hanzo extension, mirrors the chat completions passes field (1..=9 or "auto").
+    #[serde(default)]
+    pub passes: Option<hanzo_engine::recurrence::Passes>,
     #[serde(default)]
     pub session_id: Option<String>,
     #[serde(default)]
@@ -1101,7 +1104,7 @@ impl AnthropicMessagesRequest {
             chat_template_kwargs: None,
             max_tool_rounds: self.max_tool_rounds,
             truncate_sequence: self.truncate_sequence,
-            passes: None,
+            passes: self.passes,
         })
     }
 }
