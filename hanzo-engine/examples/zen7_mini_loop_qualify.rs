@@ -56,8 +56,10 @@ use std::time::Instant;
 use anyhow::{bail, Context, Result};
 use clap::{Parser, ValueEnum};
 use hanzo_engine::bench_stats::{
-    wilson_ci_95, ConfidenceInterval, HostContentionSnapshot, HostContentionSummary,
-    LatencyDistribution, StageContentionRecord, DEFAULT_MIN_MEM_AVAILABLE_GIB,
+    evaluate_qualification_decision, wilson_ci_95, BuildProvenance, ConfidenceInterval,
+    HostContentionSnapshot, HostContentionSummary, LatencyDistribution,
+    ProgrammableMemoryGateInput, QualificationDecision, QualificationInputs, QualificationOutcome,
+    QualificationThresholds, StageContentionRecord, DEFAULT_MIN_MEM_AVAILABLE_GIB,
 };
 use hanzo_engine::load_zen7_gguf_for_compile;
 use hanzo_engine::memory::{MemoryBank, MoDEGate, RequestMemoryScope, RowQuant};
@@ -141,9 +143,28 @@ struct Args {
     #[arg(long, default_value_t = 5)]
     latency_reps: usize,
 
-    /// Abort immediately if host contention (high CPU loadavg or low available RAM) is detected.
+    /// Require a quiet host at startup AND across every stage mid-run; aborts at startup if busy,
+    /// and if mid-run contention occurs, writes the full diagnostic receipt first and exits non-zero
+    /// with `InvalidMeasurement`.
     #[arg(long, default_value_t = false)]
     require_quiet_host: bool,
+
+    /// Enforce the aggregate `QualificationDecision` gate; always writes the complete diagnostic
+    /// JSON receipt first, then exits non-zero if `qualification_decision.outcome != Passed`.
+    #[arg(long, default_value_t = false)]
+    enforce_gate: bool,
+
+    /// Optional minimum deterministic reasoning accuracy in `[0.0, 1.0]` for `QualificationDecision`.
+    #[arg(long)]
+    min_reasoning_acc: Option<f64>,
+
+    /// Optional minimum external controls overall accuracy in `[0.0, 1.0]` for `QualificationDecision`.
+    #[arg(long)]
+    min_controls_acc: Option<f64>,
+
+    /// Optional minimum PR #247 neutrality/factuality gate accuracy in `[0.0, 1.0]` for `QualificationDecision`.
+    #[arg(long)]
+    min_gate_acc: Option<f64>,
 
     /// Optional custom 1-minute loadavg threshold for host contention detection (defaults to `0.75 * cores`).
     #[arg(long)]
@@ -251,6 +272,10 @@ struct LoopProvenance {
 struct Provenance {
     timestamp_utc: String,
     git_commit_sha: String,
+    build_provenance: BuildProvenance,
+    runtime_cwd_git_sha: Option<String>,
+    runtime_cwd_git_mismatch: bool,
+    runtime_cwd_git_warning: Option<String>,
     device: String,
     activation_dtype: String,
     load_sec: f64,
@@ -525,6 +550,7 @@ struct QualReceipt {
     mode: QualMode,
     provenance: Provenance,
     host_contention: HostContentionSummary,
+    qualification_decision: QualificationDecision,
     mini: Option<MiniReport>,
     loop_equal_compute: Option<LoopEqualComputeReport>,
 }
@@ -1264,7 +1290,7 @@ fn is_eos_token(tok_id: u32) -> bool {
     matches!(tok_id, 248044 | 248046 | 151645 | 151643)
 }
 
-fn git_commit_sha() -> String {
+fn probe_runtime_cwd_git_sha() -> Option<String> {
     Command::new("git")
         .args(["rev-parse", "HEAD"])
         .output()
@@ -1273,7 +1299,6 @@ fn git_commit_sha() -> String {
         .and_then(|o| String::from_utf8(o.stdout).ok())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "unknown".to_string())
 }
 
 fn read_process_residency() -> ProcessResidency {
@@ -1620,6 +1645,16 @@ fn check_structured_output(case_id: &str, text: &str) -> (bool, bool, bool) {
         _ => false,
     };
     (raw_strict, true, schema_ok)
+}
+
+fn structured_output_case_passed(raw_strict: bool, json_valid: bool, schema_ok: bool) -> bool {
+    raw_strict && json_valid && schema_ok
+}
+
+fn evaluate_structured_output_case(case_id: &str, text: &str) -> (bool, bool, bool, bool) {
+    let (raw_strict, json_valid, schema_ok) = check_structured_output(case_id, text);
+    let passed = structured_output_case_passed(raw_strict, json_valid, schema_ok);
+    (raw_strict, json_valid, schema_ok, passed)
 }
 
 fn argmax_token(logits: &Tensor) -> Result<u32> {
@@ -2427,8 +2462,7 @@ fn eval_structured_output_suite(
             .map_err(|e| anyhow::anyhow!("encode error: {e}"))?;
         let rollout = greedy_rollout(model, enc.get_ids(), 128, num_loops, sku, dev)?;
         let ans = tok.decode(&rollout.tokens, true).unwrap_or_default();
-        let (raw_strict, json_valid, schema_ok) = check_structured_output(id, &ans);
-        let ok = json_valid && schema_ok;
+        let (raw_strict, json_valid, schema_ok, ok) = evaluate_structured_output_case(id, &ans);
         if raw_strict {
             raw_strict_json_count += 1;
         }
@@ -2704,6 +2738,132 @@ fn format_ci_pct(ci: ConfidenceInterval) -> String {
     )
 }
 
+fn validate_optional_acc_threshold(flag: &str, val: Option<f64>) -> Result<()> {
+    if let Some(v) = val {
+        if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+            bail!("{flag} must be a finite number in [0.0, 1.0], got {v}");
+        }
+    }
+    Ok(())
+}
+
+fn build_qualification_decision(
+    mode: QualMode,
+    mini: Option<&MiniReport>,
+    loop_report: Option<&LoopEqualComputeReport>,
+    host_contention: &HostContentionSummary,
+    min_reasoning_acc: Option<f64>,
+    min_controls_acc: Option<f64>,
+    min_gate_acc: Option<f64>,
+    require_quiet_host: bool,
+) -> QualificationDecision {
+    let performance_status = host_contention.evaluate_performance_status();
+    match mode {
+        QualMode::Mini => {
+            let thresholds = QualificationThresholds::mini_defaults(
+                min_reasoning_acc,
+                min_controls_acc,
+                min_gate_acc,
+                require_quiet_host,
+            );
+            let inputs = if let Some(m) = mini {
+                QualificationInputs {
+                    identity: Some((m.identity.passed, m.identity.total)),
+                    tool_calling: Some((m.tool_calling.passed, m.tool_calling.total)),
+                    structured_output: Some((
+                        m.structured_output.passed,
+                        m.structured_output.total,
+                    )),
+                    structured_output_strict_verified: true,
+                    programmable_memory: Some(ProgrammableMemoryGateInput {
+                        passed: m.programmable_memory.passed,
+                        unauthorized_scope_vs_base_max_logit_diff: m
+                            .programmable_memory
+                            .unauthorized_scope_vs_base_max_logit_diff,
+                        rollback_vs_base_max_logit_diff: m
+                            .programmable_memory
+                            .rollback_vs_base_max_logit_diff,
+                    }),
+                    loop_verified_active: None,
+                    reasoning: Some((m.reasoning.passed, m.reasoning.total)),
+                    controls: m.controls.as_ref().map(|c| (c.passed, c.total)),
+                    gate: m.controls.as_ref().map(|c| (c.gate_passed, c.gate_total)),
+                    performance_status,
+                }
+            } else {
+                QualificationInputs {
+                    identity: None,
+                    tool_calling: None,
+                    structured_output: None,
+                    structured_output_strict_verified: false,
+                    programmable_memory: None,
+                    loop_verified_active: None,
+                    reasoning: None,
+                    controls: None,
+                    gate: None,
+                    performance_status,
+                }
+            };
+            evaluate_qualification_decision(&inputs, thresholds)
+        }
+        QualMode::LoopEqualCompute => {
+            let thresholds = QualificationThresholds::loop_equal_compute_defaults(
+                min_reasoning_acc,
+                min_controls_acc,
+                min_gate_acc,
+                require_quiet_host,
+            );
+            let target_pass = loop_report.and_then(|l| l.passes.last());
+            let inputs = QualificationInputs {
+                identity: None,
+                tool_calling: None,
+                structured_output: None,
+                structured_output_strict_verified: true,
+                programmable_memory: None,
+                loop_verified_active: loop_report.map(|l| l.loop_verified_active),
+                reasoning: target_pass.map(|p| {
+                    (
+                        p.layer_matched_equal_compute_reasoning.passed,
+                        p.layer_matched_equal_compute_reasoning.total,
+                    )
+                }),
+                controls: target_pass
+                    .and_then(|p| p.controls.as_ref())
+                    .map(|c| (c.passed, c.total)),
+                gate: target_pass
+                    .and_then(|p| p.controls.as_ref())
+                    .map(|c| (c.gate_passed, c.gate_total)),
+                performance_status,
+            };
+            evaluate_qualification_decision(&inputs, thresholds)
+        }
+    }
+}
+
+/// Enforce post-receipt exit gate AFTER the complete diagnostic JSON receipt has already been written.
+fn enforce_post_receipt_gate(
+    decision: &QualificationDecision,
+    enforce_gate: bool,
+    require_quiet_host: bool,
+) -> Result<()> {
+    if require_quiet_host && !decision.performance_valid {
+        bail!(
+            "--require-quiet-host failed: InvalidMeasurement (mid-run host contention detected; diagnostic receipt was emitted first): {}",
+            decision.reasons.join("; ")
+        );
+    }
+    if enforce_gate && decision.outcome != QualificationOutcome::Passed {
+        bail!(
+            "--enforce-gate failed: qualification outcome = {} (quality_passed={}, performance_valid={}; diagnostic receipt was emitted first): {}",
+            decision.outcome,
+            decision.quality_passed,
+            decision.performance_valid,
+            decision.reasons.join("; ")
+        );
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let args = Args::parse();
     let max_loops = match args.mode {
@@ -2719,6 +2879,9 @@ fn main() -> Result<()> {
     if args.latency_reps == 0 {
         bail!("--latency-reps must be >= 1");
     }
+    validate_optional_acc_threshold("--min-reasoning-acc", args.min_reasoning_acc)?;
+    validate_optional_acc_threshold("--min-controls-acc", args.min_controls_acc)?;
+    validate_optional_acc_threshold("--min-gate-acc", args.min_gate_acc)?;
     let reasoning_tasks = build_reasoning_tasks(args.reasoning_count)?;
 
     let startup_host = capture_host_snapshot(args.max_loadavg);
@@ -2747,7 +2910,7 @@ fn main() -> Result<()> {
     }
     if args.require_quiet_host && startup_host.contention_detected {
         bail!(
-            "--require-quiet-host aborted qualification due to active host contention: {}",
+            "--require-quiet-host aborted qualification at startup due to active host contention (InvalidMeasurement): {}",
             startup_host.warnings.join("; ")
         );
     }
@@ -2795,6 +2958,11 @@ fn main() -> Result<()> {
         dtype
     );
     let load_before = capture_host_snapshot(args.max_loadavg);
+    stage_contention.push(StageContentionRecord::new(
+        "startup_and_footprint",
+        startup_host,
+        load_before.clone(),
+    ));
     let t_load = Instant::now();
     let mut model = load_zen7_gguf_for_compile(&gguf_paths, &dev, dtype)?;
     let load_sec = t_load.elapsed().as_secs_f64();
@@ -3421,17 +3589,48 @@ fn main() -> Result<()> {
     let host_contention = HostContentionSummary::from_stages(stage_contention);
     if host_contention.any_contention_detected {
         println!(
-            "\n[host][WARN] Host contention was detected during this run (peak_load1={:?}, min_mem_avail_gib={:?}). {}",
+            "\n[host][WARN] Host contention was detected during this run (status={:?}, peak_load1={:?}, min_mem_avail_gib={:?}). {}",
+            host_contention.performance_status,
             host_contention.peak_load1,
             host_contention.min_mem_available_gib,
             host_contention.contention_invariance_note
         );
     }
 
+    let qualification_decision = build_qualification_decision(
+        args.mode,
+        mini_report.as_ref(),
+        loop_report.as_ref(),
+        &host_contention,
+        args.min_reasoning_acc,
+        args.min_controls_acc,
+        args.min_gate_acc,
+        args.require_quiet_host,
+    );
+    println!(
+        "\n[decision] outcome={} quality_passed={} performance_valid={} reasons={:?}",
+        qualification_decision.outcome,
+        qualification_decision.quality_passed,
+        qualification_decision.performance_valid,
+        qualification_decision.reasons,
+    );
+
+    let build_provenance = BuildProvenance::from_compile_env();
+    let runtime_cwd_git_sha = probe_runtime_cwd_git_sha();
+    let (runtime_cwd_git_mismatch, runtime_cwd_git_warning) =
+        build_provenance.check_runtime_cwd_sha(runtime_cwd_git_sha.as_deref());
+    if let Some(ref warn) = runtime_cwd_git_warning {
+        println!("[provenance][WARN] {warn}");
+    }
+
     let final_peak_residency = read_process_residency();
     let provenance = Provenance {
         timestamp_utc: chrono::Utc::now().to_rfc3339(),
-        git_commit_sha: git_commit_sha(),
+        git_commit_sha: build_provenance.git_sha.clone(),
+        build_provenance,
+        runtime_cwd_git_sha,
+        runtime_cwd_git_mismatch,
+        runtime_cwd_git_warning,
         device: format!("{dev:?}"),
         activation_dtype: format!("{dtype:?}"),
         load_sec,
@@ -3446,10 +3645,11 @@ fn main() -> Result<()> {
     };
 
     let receipt = QualReceipt {
-        schema_version: "zen7-mini-loop-qualify/v3",
+        schema_version: "zen7-mini-loop-qualify/v4",
         mode: args.mode,
         provenance,
         host_contention,
+        qualification_decision,
         mini: mini_report,
         loop_equal_compute: loop_report,
     };
@@ -3470,6 +3670,12 @@ fn main() -> Result<()> {
         println!("\n[receipt] Saved to {}", out_path.display());
     }
     println!("\n[summary]\n{json}");
+
+    enforce_post_receipt_gate(
+        &receipt.qualification_decision,
+        args.enforce_gate,
+        args.require_quiet_host,
+    )?;
     Ok(())
 }
 
@@ -3647,4 +3853,148 @@ mod tests {
             _ => panic!("expected list"),
         }
     }
+
+    #[test]
+    fn structured_output_fails_markdown_fenced_json_while_preserving_diagnostics() {
+        // Strict raw JSON passes all four flags
+        let (strict, valid, schema_ok, passed) = evaluate_structured_output_case(
+            "schema_person_card",
+            r#"{"name":"Ada Lovelace","birth_year":1815,"fields":["mathematics","computing"],"is_mathematician":true}"#,
+        );
+        assert!(strict);
+        assert!(valid);
+        assert!(schema_ok);
+        assert!(passed);
+
+        // Markdown-fenced JSON is still recorded as json_valid && schema_ok for diagnostics,
+        // but MUST fail strict passed (raw_strict == false -> passed == false)!
+        let fenced = "```json\n{\"name\":\"Ada Lovelace\",\"birth_year\":1815,\"fields\":[\"mathematics\",\"computing\"],\"is_mathematician\":true}\n```";
+        let (strict, valid, schema_ok, passed) =
+            evaluate_structured_output_case("schema_person_card", fenced);
+        assert!(!strict, "markdown-fenced JSON must not be raw_strict");
+        assert!(valid, "json_valid diagnostic must remain true");
+        assert!(schema_ok, "schema_ok diagnostic must remain true");
+        assert!(
+            !passed,
+            "markdown-fenced JSON must fail structured_output passed gate"
+        );
+
+        // Prose wrapper around valid JSON must also fail strict passed
+        let wrapped = "Here is the JSON:\n{\"host\":\"127.0.0.1\",\"port\":8080,\"tls\":{\"enabled\":true,\"min_version_minor\":3},\"allowed_origins\":[\"https://hanzo.ai\"]}";
+        let (strict, valid, schema_ok, passed) =
+            evaluate_structured_output_case("schema_server_config", wrapped);
+        assert!(!strict);
+        assert!(valid);
+        assert!(schema_ok);
+        assert!(!passed);
+    }
+
+    #[test]
+    fn mid_run_contention_and_enforce_gate_fail_closed_after_receipt() {
+        let quiet_snap = HostContentionSnapshot::from_proc_text(
+            "1.20 1.10 1.00 1/200 100\n",
+            "MemTotal: 134217728 kB\nMemAvailable: 83886080 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\n",
+            20,
+            None,
+            24.0,
+        );
+        let busy_snap = HostContentionSnapshot::from_proc_text(
+            "28.00 22.00 18.00 8/500 200\n",
+            "MemTotal: 134217728 kB\nMemAvailable: 12582912 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\n",
+            20,
+            None,
+            24.0,
+        );
+        // Clean startup, mid-run contention during reasoning stage
+        let mid_run_summary = HostContentionSummary::from_stages(vec![
+            StageContentionRecord::new("startup_and_footprint", quiet_snap.clone(), quiet_snap.clone()),
+            StageContentionRecord::new("latency_L1", quiet_snap.clone(), quiet_snap.clone()),
+            StageContentionRecord::new("reasoning", quiet_snap.clone(), busy_snap),
+        ]);
+        assert!(mid_run_summary.performance_status.is_invalid());
+
+        let decision = evaluate_qualification_decision(
+            &QualificationInputs {
+                identity: Some((3, 3)),
+                tool_calling: Some((3, 3)),
+                structured_output: Some((3, 3)),
+                structured_output_strict_verified: true,
+                programmable_memory: Some(ProgrammableMemoryGateInput {
+                    passed: true,
+                    unauthorized_scope_vs_base_max_logit_diff: 0.0,
+                    rollback_vs_base_max_logit_diff: 0.0,
+                }),
+                loop_verified_active: None,
+                reasoning: Some((16, 20)),
+                controls: Some((21, 25)),
+                gate: Some((13, 15)),
+                performance_status: mid_run_summary.evaluate_performance_status(),
+            },
+            QualificationThresholds::mini_defaults(Some(0.75), Some(0.80), Some(0.80), true),
+        );
+        assert_eq!(decision.outcome, QualificationOutcome::InvalidMeasurement);
+        assert!(decision.quality_passed);
+        assert!(!decision.performance_valid);
+
+        // --require-quiet-host MUST fail non-zero with InvalidMeasurement even if --enforce-gate is false
+        let err = enforce_post_receipt_gate(&decision, false, true).unwrap_err();
+        assert!(
+            err.to_string().contains("InvalidMeasurement"),
+            "unexpected error: {err}"
+        );
+
+        // --enforce-gate MUST also fail non-zero on InvalidMeasurement
+        let err_gate = enforce_post_receipt_gate(&decision, true, false).unwrap_err();
+        assert!(
+            err_gate.to_string().contains("InvalidMeasurement"),
+            "unexpected error: {err_gate}"
+        );
+
+        // Diagnostic mode (neither flag set) returns Ok(()) while keeping InvalidMeasurement in receipt
+        assert!(enforce_post_receipt_gate(&decision, false, false).is_ok());
+
+        // Clean run with quality failure fails closed under --enforce-gate
+        let clean_summary = HostContentionSummary::from_stages(vec![StageContentionRecord::new(
+            "latency_L1",
+            quiet_snap.clone(),
+            quiet_snap,
+        )]);
+        let failed_decision = evaluate_qualification_decision(
+            &QualificationInputs {
+                identity: Some((3, 3)),
+                tool_calling: Some((3, 3)),
+                structured_output: Some((2, 3)),
+                structured_output_strict_verified: true,
+                programmable_memory: Some(ProgrammableMemoryGateInput {
+                    passed: true,
+                    unauthorized_scope_vs_base_max_logit_diff: 0.0,
+                    rollback_vs_base_max_logit_diff: 0.0,
+                }),
+                loop_verified_active: None,
+                reasoning: Some((16, 20)),
+                controls: None,
+                gate: None,
+                performance_status: clean_summary.evaluate_performance_status(),
+            },
+            QualificationThresholds::mini_defaults(None, None, None, true),
+        );
+        assert_eq!(failed_decision.outcome, QualificationOutcome::Failed);
+        assert!(!failed_decision.quality_passed);
+        assert!(failed_decision.performance_valid);
+        let err_fail = enforce_post_receipt_gate(&failed_decision, true, true).unwrap_err();
+        assert!(err_fail.to_string().contains("Failed"));
+        assert!(err_fail.to_string().contains("structured_output"));
+    }
+
+    #[test]
+    fn compile_time_build_provenance_is_baked_into_binary() {
+        let bp = BuildProvenance::from_compile_env();
+        assert_eq!(bp.git_sha.len(), 40);
+        assert_ne!(bp.build_profile, "unknown");
+        assert_ne!(bp.hanzo_ml_dep_rev, "unknown");
+        let (mismatch, warn) = bp.check_runtime_cwd_sha(Some("deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"));
+        assert!(mismatch);
+        assert!(warn.is_some());
+    }
 }
+
