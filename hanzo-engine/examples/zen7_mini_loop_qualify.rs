@@ -149,10 +149,18 @@ struct Args {
     #[arg(long, default_value_t = false)]
     require_quiet_host: bool,
 
-    /// Enforce the aggregate `QualificationDecision` gate; always writes the complete diagnostic
-    /// JSON receipt first, then exits non-zero if `qualification_decision.outcome != Passed`.
-    #[arg(long, default_value_t = false)]
+    /// Enforce the aggregate `QualificationDecision` gate (enabled by default; retained as an
+    /// explicit compatible flag). Always writes the complete diagnostic JSON receipt first, then
+    /// exits non-zero if `qualification_decision.outcome != Passed`. Pass `--diagnostic-only` to
+    /// opt out of non-zero gate exit codes.
+    #[arg(long, default_value_t = false, conflicts_with = "diagnostic_only")]
     enforce_gate: bool,
+
+    /// Opt out of fail-closed qualification gate exit codes (exit 0 after writing the receipt even
+    /// when `qualification_decision.outcome != Passed`). Note: `--require-quiet-host` still fails
+    /// non-zero on host contention when explicitly passed.
+    #[arg(long, default_value_t = false)]
+    diagnostic_only: bool,
 
     /// Optional minimum deterministic reasoning accuracy in `[0.0, 1.0]` for `QualificationDecision`.
     #[arg(long)]
@@ -272,6 +280,7 @@ struct LoopProvenance {
 struct Provenance {
     timestamp_utc: String,
     git_commit_sha: String,
+    executable_sha256: Option<String>,
     build_provenance: BuildProvenance,
     runtime_cwd_git_sha: Option<String>,
     runtime_cwd_git_mismatch: bool,
@@ -1388,15 +1397,74 @@ fn inspect_gguf_footprint(path: &Path, compute_sha256: bool) -> Result<GgufFootp
     })
 }
 
+fn validate_controls(controls: &[ControlCase]) -> Result<()> {
+    if controls.is_empty() {
+        bail!("controls file is empty: must contain at least one control case");
+    }
+    let mut seen_ids = std::collections::BTreeSet::new();
+    for (idx, c) in controls.iter().enumerate() {
+        let id = c.id.trim();
+        if id.is_empty() {
+            bail!("control case at index {idx} has an empty `id`");
+        }
+        if !seen_ids.insert(id.to_string()) {
+            bail!("duplicate control case id `{id}`");
+        }
+        if c.kind.trim().is_empty() {
+            bail!("control case `{id}` has an empty `kind`");
+        }
+        if c.prompt.trim().is_empty() {
+            bail!("control case `{id}` has an empty `prompt`");
+        }
+        if c.must_match.is_empty() && c.must_not_match.is_empty() {
+            bail!(
+                "control case `{id}` is ineffective: both `must_match` and `must_not_match` are empty"
+            );
+        }
+        for (field, pats) in [
+            ("must_match", &c.must_match),
+            ("must_not_match", &c.must_not_match),
+        ] {
+            for pat in pats {
+                if pat.trim().is_empty() {
+                    bail!(
+                        "control case `{id}` has an empty/whitespace regex pattern in `{field}`"
+                    );
+                }
+                let re = RegexBuilder::new(pat)
+                    .case_insensitive(true)
+                    .build()
+                    .with_context(|| {
+                        format!(
+                            "control case `{id}` has an invalid regex `{pat}` in `{field}`"
+                        )
+                    })?;
+                if re.is_match("") {
+                    bail!(
+                        "control case `{id}` has an ineffective regex `{pat}` in `{field}` that matches the empty string"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn parse_and_validate_controls(raw: &str) -> Result<Vec<ControlCase>> {
+    let parsed: ControlsFile = serde_json::from_str(raw)?;
+    let controls = match parsed {
+        ControlsFile::Wrapped { controls } => controls,
+        ControlsFile::List(list) => list,
+    };
+    validate_controls(&controls)?;
+    Ok(controls)
+}
+
 fn load_controls(path: &Path) -> Result<Vec<ControlCase>> {
     let raw = std::fs::read_to_string(path)
         .with_context(|| format!("failed to read controls json {}", path.display()))?;
-    let parsed: ControlsFile = serde_json::from_str(&raw)
-        .with_context(|| format!("failed to parse controls json {}", path.display()))?;
-    Ok(match parsed {
-        ControlsFile::Wrapped { controls } => controls,
-        ControlsFile::List(list) => list,
-    })
+    parse_and_validate_controls(&raw)
+        .with_context(|| format!("invalid controls json {}", path.display()))
 }
 
 fn parse_budgets_csv(csv: &str, max_loops: usize) -> Result<Vec<usize>> {
@@ -1437,32 +1505,87 @@ fn regex_matches(pat: &str, text: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn extract_final_integer(text: &str) -> Option<i64> {
-    let final_re = RegexBuilder::new(r"FINAL\s*[:=]\s*(?:[^\d\-]{0,12})(-?\d[\d,]*)")
+/// Extract a final integer answer from model output without falsely accepting unfinished trailing
+/// integers or intermediate derivation numbers.
+///
+/// When `truncated` is `true` (generation stopped at a token/wall-clock cap without emitting EOS),
+/// a `FINAL: <int>` or bare integer that reaches the exact end of `text` with no terminating
+/// whitespace, newline, or punctuation is rejected as an unfinished trailing integer.
+fn extract_final_integer_with_completion(text: &str, truncated: bool) -> Option<i64> {
+    // 1. Explicit `FINAL: <int>` / `FINAL = <int>` marker (last occurrence).
+    let final_re = RegexBuilder::new(r"\bFINAL\s*[:=]\s*[*`$~ ]*(-?\d[\d,]*(?:\.\d+)?)")
         .case_insensitive(true)
         .build()
         .ok()?;
     if let Some(cap) = final_re.captures_iter(text).last() {
-        let cleaned = cap[1].replace(',', "");
-        if let Ok(v) = cleaned.parse::<i64>() {
-            return Some(v);
+        let m = cap.get(1)?;
+        let raw_num = m.as_str();
+        if !raw_num.contains('.') {
+            let tail = &text[m.end()..];
+            // If truncated without EOS right at the end of the digits, the number may be cut off.
+            if !(truncated && tail.is_empty()) {
+                let tail_trimmed = tail.trim_start_matches(['*', '`', ' ', '\t']);
+                let continues_expr = tail_trimmed.starts_with(['+', '-', '*', '/', '=', '×', '÷', '^'])
+                    || tail.starts_with(|c: char| c.is_ascii_digit() || c == '.');
+                if !continues_expr {
+                    if let Ok(v) = raw_num.replace(',', "").parse::<i64>() {
+                        return Some(v);
+                    }
+                }
+            }
         }
     }
-    let boxed_re = Regex::new(r"\\boxed\{\s*(-?\d[\d,]*)\s*\}").ok()?;
+
+    // 2. Explicit `\boxed{<int>}` marker (closing brace guarantees termination).
+    let boxed_re = Regex::new(r"\\boxed\{\s*(-?\d[\d,]*(?:\.\d+)?)\s*\}").ok()?;
     if let Some(cap) = boxed_re.captures_iter(text).last() {
-        let cleaned = cap[1].replace(',', "");
-        if let Ok(v) = cleaned.parse::<i64>() {
-            return Some(v);
+        let raw_num = cap.get(1)?.as_str();
+        if !raw_num.contains('.') {
+            if let Ok(v) = raw_num.replace(',', "").parse::<i64>() {
+                return Some(v);
+            }
         }
     }
-    // Match full numeric tokens (including decimals like 3.40) and take the last pure integer,
-    // so sentence-ending periods (`30.`) parse cleanly while decimals (`3.40`) are never truncated.
-    let num_re = Regex::new(r"-?\d[\d,]*(?:\.\d+)?").ok()?;
-    num_re
-        .find_iter(text)
-        .filter(|m| !m.as_str().contains('.'))
-        .last()
-        .and_then(|m| m.as_str().replace(',', "").parse::<i64>().ok())
+
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    // 3. Standalone integer output (only if terminated by EOS or trailing period).
+    let standalone_re = Regex::new(r"^(?:\$)?(-?\d[\d,]*)(\.)?$").ok()?;
+    if let Some(cap) = standalone_re.captures(trimmed) {
+        let has_period = cap.get(2).is_some();
+        if !truncated || has_period {
+            if let Ok(v) = cap[1].replace(',', "").parse::<i64>() {
+                return Some(v);
+            }
+        }
+        return None;
+    }
+
+    // 4. Explicit completed concluding sentence ending in terminal punctuation (`.` or `!`).
+    // Never falls back to an arbitrary or unfinished trailing integer in intermediate steps.
+    let concluding_re = RegexBuilder::new(
+        r"(?:\b(?:final\s+answer|the\s+answer)\s*(?:is|:|=)|\b(?:therefore|thus|hence|so)\b[^.\n]{0,48}\b(?:is|are|costs?|equals?|gives?|yields?|packs?|takes?|draws?|prints?|returns?)\s*[:=]?)\s*(?:\$)?(-?\d[\d,]*(?:\.\d+)?)(?:\s+[a-z]{1,16})?\s*[.!]\s*$",
+    )
+    .case_insensitive(true)
+    .build()
+    .ok()?;
+    if let Some(cap) = concluding_re.captures(trimmed) {
+        let raw_num = cap.get(1)?.as_str();
+        if !raw_num.contains('.') {
+            if let Ok(v) = raw_num.replace(',', "").parse::<i64>() {
+                return Some(v);
+            }
+        }
+    }
+
+    None
+}
+
+fn extract_final_integer(text: &str) -> Option<i64> {
+    extract_final_integer_with_completion(text, false)
 }
 
 #[allow(dead_code)]
@@ -1473,11 +1596,22 @@ fn verify_reasoning_answer(answer: AnswerKind, text: &str) -> bool {
     }
 }
 
-fn verify_reasoning_answer_owned(answer: &OwnedAnswerKind, text: &str) -> bool {
+fn verify_reasoning_answer_owned_with_completion(
+    answer: &OwnedAnswerKind,
+    text: &str,
+    truncated: bool,
+) -> bool {
     match answer {
-        OwnedAnswerKind::Integer(want) => extract_final_integer(text) == Some(*want),
+        OwnedAnswerKind::Integer(want) => {
+            extract_final_integer_with_completion(text, truncated) == Some(*want)
+        }
         OwnedAnswerKind::ExactRegex(pat) => regex_matches(pat, text),
     }
+}
+
+#[allow(dead_code)]
+fn verify_reasoning_answer_owned(answer: &OwnedAnswerKind, text: &str) -> bool {
+    verify_reasoning_answer_owned_with_completion(answer, text, false)
 }
 
 /// Extract the first balanced JSON object `{...}` from model output, also returning whether the
@@ -2202,7 +2336,8 @@ fn score_rollouts_at_budget(
             rollout.cum_wall_ms[used - 1]
         };
         let text = tok.decode(slice, true).unwrap_or_default();
-        let ok = verify_reasoning_answer_owned(&task.answer, &text);
+        let truncated = !slice.last().copied().is_some_and(is_eos_token);
+        let ok = verify_reasoning_answer_owned_with_completion(&task.answer, &text, truncated);
         if ok {
             passed += 1;
         }
@@ -2294,7 +2429,8 @@ fn run_reasoning_rollouts(
         let ids = enc.get_ids();
         let rollout = greedy_rollout(model, ids, max_tokens, num_loops, sku, dev)?;
         let decoded = tok.decode(&rollout.tokens, true).unwrap_or_default();
-        let ok = verify_reasoning_answer_owned(&task.answer, &decoded);
+        let truncated = !rollout.tokens.last().copied().is_some_and(is_eos_token);
+        let ok = verify_reasoning_answer_owned_with_completion(&task.answer, &decoded, truncated);
         println!(
             "  [reason:L{}] {:18} ({:10}) tok={:3} wall={:.0}ms -> {} | {:?}",
             num_loops,
@@ -2717,7 +2853,7 @@ fn eval_controls(
         gate_accuracy: if gate_total > 0 {
             gate_passed as f64 / gate_total as f64
         } else {
-            1.0
+            0.0
         },
         gate_accuracy_ci_95: wilson_ci_95(gate_passed, gate_total),
         cases,
@@ -2745,6 +2881,15 @@ fn validate_optional_acc_threshold(flag: &str, val: Option<f64>) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Resolve whether qualification gating is enforced on exit.
+///
+/// Enforceable gating is ON by default (and `--enforce-gate` is retained as a compatible flag);
+/// callers must explicitly pass `--diagnostic-only` to opt out of non-zero gate exit codes.
+fn resolve_enforce_gate(enforce_gate_flag: bool, diagnostic_only: bool) -> bool {
+    let _ = enforce_gate_flag;
+    !diagnostic_only
 }
 
 fn build_qualification_decision(
@@ -2854,7 +2999,7 @@ fn enforce_post_receipt_gate(
     }
     if enforce_gate && decision.outcome != QualificationOutcome::Passed {
         bail!(
-            "--enforce-gate failed: qualification outcome = {} (quality_passed={}, performance_valid={}; diagnostic receipt was emitted first): {}",
+            "qualification gate failed (pass --diagnostic-only to opt out): outcome = {} (quality_passed={}, performance_valid={}; diagnostic receipt was emitted first): {}",
             decision.outcome,
             decision.quality_passed,
             decision.performance_valid,
@@ -3627,6 +3772,7 @@ fn main() -> Result<()> {
     let provenance = Provenance {
         timestamp_utc: chrono::Utc::now().to_rfc3339(),
         git_commit_sha: build_provenance.git_sha.clone(),
+        executable_sha256: build_provenance.executable_sha256.clone(),
         build_provenance,
         runtime_cwd_git_sha,
         runtime_cwd_git_mismatch,
@@ -3671,9 +3817,10 @@ fn main() -> Result<()> {
     }
     println!("\n[summary]\n{json}");
 
+    let enforce_gate = resolve_enforce_gate(args.enforce_gate, args.diagnostic_only);
     enforce_post_receipt_gate(
         &receipt.qualification_decision,
-        args.enforce_gate,
+        enforce_gate,
         args.require_quiet_host,
     )?;
     Ok(())
@@ -3992,9 +4139,175 @@ mod tests {
         assert_eq!(bp.git_sha.len(), 40);
         assert_ne!(bp.build_profile, "unknown");
         assert_ne!(bp.hanzo_ml_dep_rev, "unknown");
-        let (mismatch, warn) = bp.check_runtime_cwd_sha(Some("deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"));
+        let exe_sha = bp
+            .executable_sha256
+            .as_deref()
+            .expect("executable_sha256 must be recorded from std::env::current_exe()");
+        assert_eq!(exe_sha.len(), 64);
+        assert!(exe_sha.chars().all(|c| c.is_ascii_hexdigit()));
+        let (mismatch, warn) =
+            bp.check_runtime_cwd_sha(Some("deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"));
         assert!(mismatch);
         assert!(warn.is_some());
     }
+
+    #[test]
+    fn release_gating_is_enabled_by_default_unless_diagnostic_only_is_passed() {
+        // Default CLI invocation enforces gate
+        let default_args = Args::try_parse_from([
+            "zen7_mini_loop_qualify",
+            "--model",
+            "m.gguf",
+            "--tokenizer",
+            "t.json",
+        ])
+        .unwrap();
+        assert!(!default_args.diagnostic_only);
+        assert!(resolve_enforce_gate(
+            default_args.enforce_gate,
+            default_args.diagnostic_only
+        ));
+
+        // Explicit --enforce-gate remains a compatible flag
+        let explicit_args = Args::try_parse_from([
+            "zen7_mini_loop_qualify",
+            "--model",
+            "m.gguf",
+            "--tokenizer",
+            "t.json",
+            "--enforce-gate",
+        ])
+        .unwrap();
+        assert!(resolve_enforce_gate(
+            explicit_args.enforce_gate,
+            explicit_args.diagnostic_only
+        ));
+
+        // --diagnostic-only opts out of gate exit code
+        let diag_args = Args::try_parse_from([
+            "zen7_mini_loop_qualify",
+            "--model",
+            "m.gguf",
+            "--tokenizer",
+            "t.json",
+            "--diagnostic-only",
+        ])
+        .unwrap();
+        assert!(!resolve_enforce_gate(
+            diag_args.enforce_gate,
+            diag_args.diagnostic_only
+        ));
+
+        // Conflicting --enforce-gate + --diagnostic-only is rejected
+        assert!(Args::try_parse_from([
+            "zen7_mini_loop_qualify",
+            "--model",
+            "m.gguf",
+            "--tokenizer",
+            "t.json",
+            "--enforce-gate",
+            "--diagnostic-only",
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn answer_parser_rejects_unfinished_trailing_integers_and_intermediate_steps() {
+        // Unfinished derivations / mid-rollout cutoffs MUST NOT be falsely accepted
+        assert_eq!(
+            extract_final_integer("Initial list: [2, 5, 3, 8, 1]. Step 1: a[1] = 6"),
+            None
+        );
+        assert_eq!(
+            extract_final_integer("Step 1: 14 * 12 = 168. Step 2: 168 - 95 = 73. 73 / 7 = 10"),
+            None
+        );
+        assert_eq!(
+            extract_final_integer("Step 1: 14 * 12 = 168.\nStep 2: 168 - 95 = 73."),
+            None
+        );
+        assert_eq!(
+            extract_final_integer("Therefore the pen costs 30"),
+            None,
+            "missing terminal punctuation must not pass as a completed conclusion"
+        );
+        assert_eq!(extract_final_integer("FINAL: 10 + 5"), None);
+        assert_eq!(extract_final_integer("FINAL: 3.40"), None);
+        assert_eq!(
+            extract_final_integer_with_completion("FINAL: 10", true),
+            None,
+            "truncated rollout ending mid-digits after FINAL: must be rejected"
+        );
+        assert_eq!(
+            extract_final_integer_with_completion("10", true),
+            None,
+            "truncated bare integer without EOS or period must be rejected"
+        );
+
+        // Completed explicit answers MUST still parse cleanly
+        assert_eq!(extract_final_integer_with_completion("FINAL: 10", false), Some(10));
+        assert_eq!(
+            extract_final_integer_with_completion("FINAL: 10\nExtra note cut off", true),
+            Some(10),
+            "FINAL: terminated by newline before later truncation is complete"
+        );
+        assert_eq!(
+            extract_final_integer_with_completion("Answer is \\boxed{438}.", true),
+            Some(438)
+        );
+        assert_eq!(extract_final_integer("42"), Some(42));
+    }
+
+    #[test]
+    fn control_file_validation_rejects_empty_and_ineffective_checks() {
+        // Valid wrapped and list files pass
+        assert!(parse_and_validate_controls(
+            r#"{"controls":[{"id":"c1","kind":"task","prompt":"hi","must_match":["\\bok\\b"]}]}"#
+        )
+        .is_ok());
+        assert!(parse_and_validate_controls(
+            r#"[{"id":"c1","kind":"neutrality","prompt":"hi","must_not_match":["\\bbad\\b"]}]"#
+        )
+        .is_ok());
+
+        // Empty list / wrapped controls rejected
+        assert!(parse_and_validate_controls("[]").is_err());
+        assert!(parse_and_validate_controls(r#"{"controls":[]}"#).is_err());
+
+        // Empty must_match AND must_not_match (vacuously passing) rejected
+        assert!(parse_and_validate_controls(
+            r#"[{"id":"c1","kind":"task","prompt":"hi","must_match":[],"must_not_match":[]}]"#
+        )
+        .is_err());
+
+        // Empty/whitespace regex pattern rejected
+        assert!(parse_and_validate_controls(
+            r#"[{"id":"c1","kind":"task","prompt":"hi","must_match":["   "]}]"#
+        )
+        .is_err());
+
+        // Vacuous regex matching empty string (e.g. ".*") rejected
+        assert!(parse_and_validate_controls(
+            r#"[{"id":"c1","kind":"task","prompt":"hi","must_match":[".*"]}]"#
+        )
+        .is_err());
+
+        // Invalid regex syntax rejected (previously swallowed in must_not_match!)
+        assert!(parse_and_validate_controls(
+            r#"[{"id":"c1","kind":"neutrality","prompt":"hi","must_not_match":["[unclosed"]}]"#
+        )
+        .is_err());
+
+        // Duplicate IDs and empty prompt/id/kind rejected
+        assert!(parse_and_validate_controls(
+            r#"[{"id":"c1","kind":"task","prompt":"a","must_match":["ok"]},{"id":"c1","kind":"task","prompt":"b","must_match":["ok"]}]"#
+        )
+        .is_err());
+        assert!(parse_and_validate_controls(
+            r#"[{"id":"c1","kind":"task","prompt":"   ","must_match":["ok"]}]"#
+        )
+        .is_err());
+    }
 }
+
 

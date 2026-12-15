@@ -195,7 +195,44 @@ pub const BUILD_HANZO_ML_DEP_REV: &str = match option_env!("HANZO_ML_DEP_REV") {
     None => "unknown",
 };
 
-/// Immutable executable provenance baked into the compiled binary at build time.
+/// Compute the path and streaming SHA-256 digest of the currently running executable
+/// (`std::env::current_exe()`). Returns `(path, sha256_hex)` where either may be `None` if the
+/// platform cannot resolve or open the binary.
+pub fn current_exe_identity() -> (Option<String>, Option<String>) {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+
+    let Ok(raw_exe) = std::env::current_exe() else {
+        return (None, None);
+    };
+    let exe_path = std::fs::canonicalize(&raw_exe).unwrap_or(raw_exe);
+    let path_str = exe_path.display().to_string();
+
+    let sha256 = std::fs::File::open(&exe_path).ok().and_then(|file| {
+        let mut reader = std::io::BufReader::with_capacity(1024 * 1024, file);
+        let mut hasher = Sha256::new();
+        let mut buf = vec![0u8; 1024 * 1024];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => hasher.update(&buf[..n]),
+                Err(_) => return None,
+            }
+        }
+        let digest = hasher.finalize();
+        let mut hex = String::with_capacity(64);
+        for b in digest {
+            use std::fmt::Write as _;
+            let _ = write!(&mut hex, "{b:02x}");
+        }
+        Some(hex)
+    });
+
+    (Some(path_str), sha256)
+}
+
+/// Immutable executable provenance baked into the compiled binary at build time,
+/// paired with the SHA-256 digest of `std::env::current_exe()`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BuildProvenance {
     pub git_sha: String,
@@ -204,10 +241,15 @@ pub struct BuildProvenance {
     pub build_profile: String,
     pub hanzo_ml_dep_rev: String,
     pub crate_version: String,
+    #[serde(default)]
+    pub executable_path: Option<String>,
+    #[serde(default)]
+    pub executable_sha256: Option<String>,
 }
 
 impl BuildProvenance {
-    /// Read immutable provenance baked into the compiled executable via `option_env!()`.
+    /// Read immutable provenance baked into the compiled executable via `option_env!()` and
+    /// compute the SHA-256 digest of `std::env::current_exe()`.
     /// Never shells out to `git` at runtime.
     pub fn from_compile_env() -> Self {
         let git_dirty = match BUILD_GIT_DIRTY {
@@ -215,6 +257,7 @@ impl BuildProvenance {
             "false" => Some(false),
             _ => None,
         };
+        let (executable_path, executable_sha256) = current_exe_identity();
         Self {
             git_sha: BUILD_GIT_SHA.to_string(),
             git_dirty,
@@ -222,6 +265,8 @@ impl BuildProvenance {
             build_profile: BUILD_PROFILE.to_string(),
             hanzo_ml_dep_rev: BUILD_HANZO_ML_DEP_REV.to_string(),
             crate_version: env!("CARGO_PKG_VERSION").to_string(),
+            executable_path,
+            executable_sha256,
         }
     }
 
@@ -1874,6 +1919,20 @@ SwapFree:         8388608 kB
         assert_ne!(prov.build_profile, "unknown");
         assert_ne!(prov.hanzo_ml_dep_rev, "unknown");
         assert!(prov.git_dirty.is_some());
+
+        // Executable identity (std::env::current_exe() + streaming SHA-256)
+        assert!(
+            prov.executable_path.as_deref().is_some_and(|p| !p.is_empty()),
+            "expected executable_path from current_exe()"
+        );
+        let exe_sha = prov
+            .executable_sha256
+            .as_deref()
+            .expect("expected executable_sha256 from current_exe()");
+        assert_eq!(exe_sha.len(), 64, "expected 64-char SHA-256 hex, got {exe_sha}");
+        assert!(exe_sha.chars().all(|c| c.is_ascii_hexdigit()));
+        let (_, direct_sha) = current_exe_identity();
+        assert_eq!(direct_sha.as_deref(), Some(exe_sha));
 
         // Matching CWD SHA -> no mismatch
         let (mismatch_same, warn_same) = prov.check_runtime_cwd_sha(Some(&prov.git_sha));
