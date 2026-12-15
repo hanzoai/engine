@@ -154,6 +154,19 @@ impl CompressedDeltaModule {
 
         let x_dev = x.device();
         let w_dev = self.low_rank.v.device();
+        // On CUDA, cuBLAS SGEMM selects different tile/split-K kernels as `m` crosses small
+        // thresholds (e.g. m=16), which would introduce ~1e-6 divergence between batch=1,
+        // uniform batch=B, and mixed-SKU batch=B (where only a subset of rows call this module).
+        // Because `r <= 64`, evaluating each batch row `[1, ..., K]` independently is negligible
+        // overhead and guarantees bit-exact batch invariance.
+        if dims.len() >= 3 && dims[0] > 1 && w_dev.is_cuda() {
+            let batch = dims[0];
+            let mut rows = Vec::with_capacity(batch);
+            for b in 0..batch {
+                rows.push(self.apply_residual(&x.narrow(0, b, 1)?, out_dtype)?);
+            }
+            return Tensor::cat(&rows, 0);
+        }
         let x_2d = x.contiguous()?.reshape((m_rows, k_in))?;
         let x_2d = if x_2d.device().same_device(w_dev) {
             x_2d
@@ -1051,6 +1064,26 @@ mod tests {
             .max(0)?
             .to_scalar()?;
         assert!(max_err < 1e-5, "3D residual parity max_err={max_err}");
+
+        // Batch=1 vs batch=2 row parity: each row in a batched call must match a standalone
+        // batch=1 call identically.
+        let r0_b1 = m.apply_residual_into(&x.narrow(0, 0, 1)?, &y_base.narrow(0, 0, 1)?)?;
+        let r1_b1 = m.apply_residual_into(&x.narrow(0, 1, 1)?, &y_base.narrow(0, 1, 1)?)?;
+        let b2 = m.apply_residual_into(&x, &y_base)?;
+        let d0: f32 = (b2.narrow(0, 0, 1)? - r0_b1)?
+            .abs()?
+            .flatten_all()?
+            .max(0)?
+            .to_scalar()?;
+        let d1: f32 = (b2.narrow(0, 1, 1)? - r1_b1)?
+            .abs()?
+            .flatten_all()?
+            .max(0)?
+            .to_scalar()?;
+        assert!(
+            d0 < 1e-6 && d1 < 1e-6,
+            "batch parity drifted: d0={d0} d1={d1}"
+        );
         Ok(())
     }
 }
