@@ -33,6 +33,9 @@ pub enum OverflowPolicy {
 pub enum SupportedOp {
     Int8MatMul,
     QuantizeSymmetricI8,
+    DequantizeSymmetricI8,
+    Int32Relu,
+    Int32Clamp,
 }
 
 /// Errors returned when an operation violates the deterministic profile.
@@ -171,6 +174,56 @@ pub fn quantize_symmetric_i8(
     Ok(out)
 }
 
+/// Dequantizes `i8` values to `i32` using an exact Q16.16 fixed-point
+/// multiplier (`scale_q16 > 0`) and `RoundingMode::RoundHalfToEven`.
+pub fn dequantize_symmetric_i8(
+    input: &[i8],
+    scale_q16: i32,
+    profile: &ExecutionProfile,
+) -> Result<Vec<i32>, ProfileError> {
+    if scale_q16 <= 0 {
+        return Err(ProfileError::InvalidScale(scale_q16));
+    }
+
+    let mut out = Vec::with_capacity(input.len());
+    let scale = i64::from(scale_q16);
+
+    for &val in input {
+        let prod = i64::from(val) * scale;
+        let quot = prod >> 16;
+        let rem = prod & 0xFFFF;
+        let half = 1i64 << 15;
+
+        let rounded = if rem > half || (rem == half && (quot & 1) != 0) {
+            quot + 1
+        } else {
+            quot
+        };
+
+        let clamped = match profile.overflow {
+            OverflowPolicy::Saturating => {
+                rounded.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+            }
+            OverflowPolicy::Checked => {
+                i32::try_from(rounded).map_err(|_| ProfileError::Overflow)?
+            }
+        };
+        out.push(clamped);
+    }
+
+    Ok(out)
+}
+
+/// Deterministic element-wise `max(0, x)` for `i32` tensors.
+pub fn int32_relu(input: &[i32]) -> Vec<i32> {
+    input.iter().map(|&x| x.max(0)).collect()
+}
+
+/// Deterministic element-wise `clamp(min, max)` for `i32` tensors.
+pub fn int32_clamp(input: &[i32], min: i32, max: i32) -> Vec<i32> {
+    input.iter().map(|&x| x.clamp(min, max)).collect()
+}
+
 /// Serializes `i32` outputs into canonical little-endian bytes for
 /// cross-backend output commitments.
 pub fn canonical_serialize_i32(data: &[i32]) -> Vec<u8> {
@@ -179,6 +232,43 @@ pub fn canonical_serialize_i32(data: &[i32]) -> Vec<u8> {
         bytes.extend_from_slice(&v.to_le_bytes());
     }
     bytes
+}
+
+/// Computes a deterministic 32-byte commitment over the profile header and
+/// canonical output bytes (FNV-1a / SipHash-free deterministic 256-bit mixer).
+pub fn commitment_digest(profile: &ExecutionProfile, canonical_bytes: &[u8]) -> [u8; 32] {
+    let mut state: [u64; 4] = [
+        0x6a09e667f3bcc908,
+        0xbb67ae8584caa73b,
+        0x3c6ef372fe94f82b,
+        0xa54ff53a5f1d36f1,
+    ];
+
+    let header = [
+        match profile.version {
+            ProfileVersion::V1 => 1u8,
+        },
+        match profile.rounding {
+            RoundingMode::RoundHalfToEven => 1u8,
+        },
+        match profile.overflow {
+            OverflowPolicy::Saturating => 1u8,
+            OverflowPolicy::Checked => 2u8,
+        },
+    ];
+
+    for &b in header.iter().chain(canonical_bytes.iter()) {
+        for (i, s) in state.iter_mut().enumerate() {
+            *s ^= u64::from(b).wrapping_add((i as u64).wrapping_mul(0x9e3779b97f4a7c15));
+            *s = s.wrapping_mul(0xbf58476d1ce4e5b9).rotate_left(27);
+        }
+    }
+
+    let mut out = [0u8; 32];
+    for (i, s) in state.iter().enumerate() {
+        out[i * 8..(i + 1) * 8].copy_from_slice(&s.to_le_bytes());
+    }
+    out
 }
 
 #[cfg(test)]
@@ -217,6 +307,45 @@ mod tests {
         assert_eq!(
             err,
             ProfileError::UnsupportedFloatOp("f32_softmax".to_string())
+        );
+    }
+
+    #[test]
+    fn test_dequantize_and_relu_and_commitment() {
+        let profile = ExecutionProfile::default();
+        let q = vec![-2i8, 0, 3, 4];
+        let dq = dequantize_symmetric_i8(&q, 2 << 16, &profile).unwrap();
+        assert_eq!(dq, vec![-4, 0, 6, 8]);
+        assert_eq!(int32_relu(&dq), vec![0, 0, 6, 8]);
+        assert_eq!(int32_clamp(&dq, -2, 6), vec![-2, 0, 6, 6]);
+
+        let bytes = canonical_serialize_i32(&dq);
+        let d1 = commitment_digest(&profile, &bytes);
+        let d2 = commitment_digest(&profile, &bytes);
+        assert_eq!(d1, d2);
+
+        let sat_profile = ExecutionProfile {
+            overflow: OverflowPolicy::Saturating,
+            ..profile
+        };
+        assert_ne!(d1, commitment_digest(&sat_profile, &bytes));
+    }
+
+    #[test]
+    fn test_overflow_checked_vs_saturating() {
+        let checked = ExecutionProfile::default();
+        let sat = ExecutionProfile {
+            overflow: OverflowPolicy::Saturating,
+            ..checked
+        };
+        // 128 overflows i8::MAX (127)
+        assert_eq!(
+            quantize_symmetric_i8(&[128], 1 << 16, &checked).unwrap_err(),
+            ProfileError::Overflow
+        );
+        assert_eq!(
+            quantize_symmetric_i8(&[128], 1 << 16, &sat).unwrap(),
+            vec![127]
         );
     }
 }
