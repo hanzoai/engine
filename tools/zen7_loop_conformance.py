@@ -59,7 +59,11 @@ def post(base, body, timeout=3600):
         with urllib.request.urlopen(req, timeout=timeout) as r:
             return r.status, json.load(r)
     except urllib.error.HTTPError as e:
-        return e.code, json.loads(e.read() or b"{}")
+        raw = e.read()
+        try:
+            return e.code, json.loads(raw or b"{}")
+        except ValueError:
+            return e.code, {"raw": raw.decode("utf-8", "replace")}
 
 
 def chat(a, prompt, passes, max_tokens=LOGPROB_TOKENS, logprobs=True, thinking=False, **extra):
@@ -97,7 +101,49 @@ class Report:
         return any(not r["ok"] for r in self.rows)
 
 
+def resolve_server_max(passes, cap=None, engine_max=MAX_PASSES):
+    """Return the server's configured --num-loops maximum, validated against the engine ceiling."""
+    server_max = passes if cap is None else cap
+    if not (1 <= server_max <= engine_max):
+        raise ValueError(f"--cap must be in 1..={engine_max}, got {server_max}")
+    if not (1 <= passes <= server_max):
+        raise ValueError(f"--passes ({passes}) must be in 1..={server_max} (server cap)")
+    return server_max
+
+
+def check_pass_bounds(rep, probe, server_max, engine_max=MAX_PASSES, trained_passes=TRAINED_PASSES):
+    """Verify the server enforces its configured maximum (not merely the global engine ceiling)."""
+    if not (1 <= server_max <= engine_max):
+        raise ValueError(f"server_max must be in 1..={engine_max}, got {server_max}")
+
+    over_server = server_max + 1
+    status = probe(over_server)
+    rep.add(
+        f"passes={over_server} is refused",
+        status == 400,
+        f"HTTP {status} (server cap {server_max}, engine ceiling {engine_max})",
+    )
+    if over_server < engine_max + 1:
+        ceiling_over = engine_max + 1
+        status = probe(ceiling_over)
+        rep.add(
+            f"passes={ceiling_over} is refused",
+            status == 400,
+            f"HTTP {status} (engine ceiling {engine_max})",
+        )
+    if server_max > trained_passes:
+        status = probe(server_max)
+        rep.add(
+            f"passes={server_max} (untrained extrapolation) is accepted",
+            status == 200,
+            f"HTTP {status}; no quality evidence for passes above {trained_passes}",
+        )
+    status = probe("auto")
+    rep.add('passes="auto" is accepted', status == 200, f"HTTP {status} (server cap {server_max})")
+
+
 def check(a):
+    server_max = resolve_server_max(a.passes, a.cap)
     rep = Report()
     dump = {}
     differ = 0
@@ -113,11 +159,7 @@ def check(a):
     rep.add("loop changes the output", differ == len(PROMPTS), f"{differ}/{len(PROMPTS)} prompts differ (tokens or logprobs)")
 
     probe = lambda n: post(a.base, {"model": a.model, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 4, "passes": n})[0]
-    over = min(a.cap + 1, MAX_PASSES + 1)
-    rep.add(f"passes={over} is refused", probe(over) == 400, f"server cap {a.cap}, engine ceiling {MAX_PASSES}")
-    if a.cap > TRAINED_PASSES:
-        rep.add(f"passes={a.cap} (untrained extrapolation) is accepted", probe(a.cap) == 200, "no quality evidence for passes above %d" % TRAINED_PASSES)
-    rep.add('passes="auto" is accepted', probe("auto") == 200, "resolves to the server cap")
+    check_pass_bounds(rep, probe, server_max)
 
     good = 0
     for city in ("Paris", "Tokyo", "Austin"):
@@ -279,9 +321,12 @@ def main():
     cp.add_argument("b")
     cp.add_argument("--tol", type=float, default=0.25)
     a = ap.parse_args()
-    a.cap = a.cap or a.passes
     if a.cmd == "compare":
         return compare(a)
+    try:
+        a.cap = resolve_server_max(a.passes, a.cap)
+    except ValueError as e:
+        ap.error(str(e))
     import os
 
     os.makedirs(a.out, exist_ok=True)
