@@ -1,7 +1,7 @@
 name: Release Hanzo Engine
 
 # Runs on git.hanzo.ai:
-#   * Linux legs run on [linux-amd64] and cross-compile via cargo-zigbuild.
+#   * Linux legs use their own architecture labels and cargo-zigbuild.
 #   * macOS legs run on [metal] (native Apple Silicon runner) with Metal + Accelerate.
 #   * Checksummed `hanzo-engine-<os>-<arch>.tar.gz` + `.sha256` bundles are
 #     uploaded to GitHub Releases (for `hanzo.sh`) and Forge Releases.
@@ -27,7 +27,7 @@ concurrency:
 jobs:
   build-linux:
     name: hanzo-engine-${{ matrix.id }}
-    runs-on: [${{ matrix.runner }}]
+    runs-on: ["${{ matrix.runner }}"]
     timeout-minutes: 120
     strategy:
       fail-fast: false

@@ -15,9 +15,9 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 use clap::Parser;
+use hanzo_engine::load_zen6_gguf_for_compile;
 use hanzo_engine::memory::RequestMemoryScope;
 use hanzo_engine::zen7::{CompressedDeltaSpec, Zen7ModelWeights};
-use hanzo_engine::load_zen6_gguf_for_compile;
 use hanzo_ml::{DType, Device, Tensor};
 use serde::{Deserialize, Serialize};
 use tokenizers::Tokenizer;
@@ -401,7 +401,9 @@ fn main() -> Result<()> {
     let cache_salt_tag = spec.cache_salt_tag();
     model.register_compressed_delta_bundle(spec)?;
     assert_eq!(
-        model.compressed_delta_cache_tag(Some("zen7-nullspace")).as_deref(),
+        model
+            .compressed_delta_cache_tag(Some("zen7-nullspace"))
+            .as_deref(),
         Some(cache_salt_tag.as_str())
     );
     assert_eq!(model.compressed_delta_cache_tag(None), None);
@@ -438,7 +440,8 @@ fn main() -> Result<()> {
         Some("zen7-nullspace"),
         &dev,
     )?;
-    let (r0, r1) = eval_batch2_logits(&model, &p0_ids, &p1_ids, None, Some("zen7-nullspace"), &dev)?;
+    let (r0, r1) =
+        eval_batch2_logits(&model, &p0_ids, &p1_ids, None, Some("zen7-nullspace"), &dev)?;
     let batch2_vs_batch1_base = max_abs_diff(&base_b2_r0, &base_p0);
     let mixed_r0_diff = max_abs_diff(&r0, &base_b2_r0);
     let mixed_r1_diff = max_abs_diff(&r1, &delta_b2_r1);

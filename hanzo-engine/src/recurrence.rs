@@ -181,7 +181,8 @@ impl LapMetrics {
 
     pub fn record_early_halt(&self, laps_saved: u64) {
         self.auto_halted_early.fetch_add(1, Ordering::Relaxed);
-        self.auto_laps_saved.fetch_add(laps_saved, Ordering::Relaxed);
+        self.auto_laps_saved
+            .fetch_add(laps_saved, Ordering::Relaxed);
     }
 
     /// `[laps_executed, auto_requests, auto_halted_early, auto_laps_saved]`.
@@ -556,7 +557,9 @@ pub fn state_convergence(prev: &Tensor, curr: &Tensor) -> Result<(f32, f32)> {
     let slice_last = |t: &Tensor| -> Result<Tensor> {
         let dims = t.dims();
         if dims.len() >= 2 && dims[1] > 1 {
-            t.narrow(1, dims[1] - 1, 1)?.to_dtype(DType::F32)?.flatten_all()
+            t.narrow(1, dims[1] - 1, 1)?
+                .to_dtype(DType::F32)?
+                .flatten_all()
         } else {
             t.to_dtype(DType::F32)?.flatten_all()
         }

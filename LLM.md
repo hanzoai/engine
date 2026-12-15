@@ -132,6 +132,10 @@ half of `required`, and the agentic file-surfacing commits, which live in a `she
 
 ## Releasing the image (2026-10-08)
 
+The native release workflow's matrix expression must be quoted inside a YAML flow sequence:
+`runs-on: ["${{ matrix.runner }}"]`. Unquoted braces prevent Factory from parsing the workflow,
+before runner selection or compilation. Parse `.hanzo/workflows/*.yml` before changing release jobs.
+
 - **One image**: `hanzo.yml` declares `ghcr.io/hanzoai/engine` from `Dockerfile`, linux/amd64, holding
   `hanzo-server` alone (the deployment's command). A release is the version in `Cargo.toml` and the 18
   workspace entries of `Cargo.lock`, a `release: hanzo-engine X` commit and a `vX` tag.

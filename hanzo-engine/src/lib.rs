@@ -1726,8 +1726,7 @@ impl Hanzo {
                 base.clone()
             } else {
                 drop(adapters);
-                self.resolve_alias(&requested)
-                    .map_err(|e| e.to_string())?
+                self.resolve_alias(&requested).map_err(|e| e.to_string())?
             }
         };
         let engines = self

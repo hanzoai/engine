@@ -1051,10 +1051,7 @@ pub(crate) struct FileListCache {
 /// Restricted strictly to single-sequence, single-chunk prompt forwards so:
 /// - mixed fixed-pass + Auto batches never shorten a fixed-pass sequence, and
 /// - multi-chunk prefill never changes pass depth mid-prompt across chunk boundaries.
-pub(crate) fn should_allow_auto_halt_step(
-    single_chunk: bool,
-    seq_flags: &[(bool, bool)],
-) -> bool {
+pub(crate) fn should_allow_auto_halt_step(single_chunk: bool, seq_flags: &[(bool, bool)]) -> bool {
     single_chunk && seq_flags.len() == 1 && seq_flags[0].0 && seq_flags[0].1
 }
 

@@ -1584,9 +1584,7 @@ impl FusedMoe {
                 .get(b)
                 .and_then(|o| o.as_deref())
                 .map(|d| (layer_idx, d));
-            rows.push(self.forward_biased_with_single_adapter(
-                &x_row, bias, single_ad, single_dl,
-            )?);
+            rows.push(self.forward_biased_with_single_adapter(&x_row, bias, single_ad, single_dl)?);
         }
         Tensor::cat(&rows, 0)
     }
@@ -1628,7 +1626,8 @@ impl FusedMoe {
         };
         let mut logits = self.logits(&xs)?;
         if let Some((layer_idx, bundle)) = delta {
-            if let Some(m) = bundle.get_target(layer_idx, hanzo_quant::CompressedDeltaTarget::MoeGate)
+            if let Some(m) =
+                bundle.get_target(layer_idx, hanzo_quant::CompressedDeltaTarget::MoeGate)
             {
                 logits = m.apply_residual_into(&xs, &logits)?;
             }
@@ -2496,7 +2495,13 @@ impl GatedFullAttention {
                 self.attn_o.forward(&y)?.to_dtype(dtype)
             })?
         };
-        apply_batch_compressed_delta(&y, base_out, layer_idx, CompressedDeltaTarget::AttnO, deltas)
+        apply_batch_compressed_delta(
+            &y,
+            base_out,
+            layer_idx,
+            CompressedDeltaTarget::AttnO,
+            deltas,
+        )
     }
 }
 
