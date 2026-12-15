@@ -17,7 +17,7 @@ use crate::{
 };
 
 const Q8_1_BLOCK_SIZE: usize = 32;
-const Q8_1_TYPE_SIZE: usize = 36; // 2 halves (4 bytes) + QK8_1 int8 = 4 + 32 = 36
+const Q8_1_TYPE_SIZE: usize = 40; // half2 ds (4) + float d_f32 (4) + QK8_1 int8 (32) = 40
 const MATRIX_ROW_PADDING: usize = 512;
 
 #[inline]
@@ -1008,6 +1008,121 @@ mod fused_glu_oracle {
         println!(
             "fused_glu oracle: WORST scale-rel err = {worst:.4e} over 30 (dtype x input) cases"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn mmvq_vs_mmq_batch_parity() -> Result<()> {
+        let dev = Device::new_cuda(0)?;
+        let (n, k) = (256usize, 512usize);
+        let w_data: Vec<f32> = (0..n * k)
+            .map(|i| (((i * 2654435761 % 997) as f32) / 997.0 - 0.5) * 0.2)
+            .collect();
+        let w_gpu = Tensor::from_vec(w_data, (n, k), &dev)?;
+        let m_sweep: &[usize] = &[
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 24, 32, 64,
+        ];
+        let x_all_data: Vec<f32> = (0..64 * k)
+            .map(|i| (((i * 1103515245 + 12345) % 997) as f32 / 997.0 - 0.5) * 2.0)
+            .collect();
+        let x_all = Tensor::from_vec(x_all_data, (64, k), &dev)?;
+
+        for &dt in &[
+            GgmlDType::Q4K,
+            GgmlDType::Q5K,
+            GgmlDType::Q6K,
+            GgmlDType::Q8_0,
+        ] {
+            let qt = QTensor::quantize(&w_gpu, dt)?;
+            let w_deq_f32 = qt.dequantize(&dev)?;
+            let y_ref_all = x_all.matmul(&w_deq_f32.t()?)?;
+            let y_mmq_m1 = super::super::fast_mmq::plain(&qt, &x_all.narrow(0, 0, 1)?)?;
+            let y_mmvq_m1 = plain(&qt, &x_all.narrow(0, 0, 1)?)?;
+
+            let mut worst_mmvq_vs_mmq = 0f32;
+            let mut worst_mmq_row0 = 0f32;
+            let mut worst_mmvq_row0 = 0f32;
+            let mut worst_ref_rel = 0f32;
+
+            for &m in m_sweep {
+                let xm = x_all.narrow(0, 0, m)?;
+                let y_ref = y_ref_all.narrow(0, 0, m)?;
+                let ref_scale = y_ref.abs()?.max_all()?.to_scalar::<f32>()?.max(1e-6);
+
+                // Forced MMQ across every M in 1..=64.
+                let y_mmq = super::super::fast_mmq::plain(&qt, &xm)?;
+                let mmq_row0 = (&y_mmq.narrow(0, 0, 1)? - &y_mmq_m1)?
+                    .abs()?
+                    .max_all()?
+                    .to_scalar::<f32>()?;
+                let mmq_ref_rel =
+                    (&y_mmq - &y_ref)?.abs()?.max_all()?.to_scalar::<f32>()? / ref_scale;
+                worst_mmq_row0 = worst_mmq_row0.max(mmq_row0);
+                worst_ref_rel = worst_ref_rel.max(mmq_ref_rel);
+                assert!(
+                    mmq_row0 < 1e-5,
+                    "{dt:?} M={m}: forced MMQ row0 drift vs M=1 = {mmq_row0:.4e}"
+                );
+                assert!(
+                    mmq_ref_rel < 0.02,
+                    "{dt:?} M={m}: forced MMQ rel err vs FP32 dequant ref = {mmq_ref_rel:.4e}"
+                );
+
+                // Forced MMVQ across M=1..=8: compare against forced MMQ(M), MMVQ(1), and FP32 ref.
+                if m <= MMVQ_MAX_BATCH {
+                    let y_mmvq = plain(&qt, &xm)?;
+                    let mmvq_vs_mmq = (&y_mmvq - &y_mmq)?.abs()?.max_all()?.to_scalar::<f32>()?;
+                    let mmvq_row0 = (&y_mmvq.narrow(0, 0, 1)? - &y_mmvq_m1)?
+                        .abs()?
+                        .max_all()?
+                        .to_scalar::<f32>()?;
+                    let mmvq_ref_rel =
+                        (&y_mmvq - &y_ref)?.abs()?.max_all()?.to_scalar::<f32>()? / ref_scale;
+                    worst_mmvq_vs_mmq = worst_mmvq_vs_mmq.max(mmvq_vs_mmq);
+                    worst_mmvq_row0 = worst_mmvq_row0.max(mmvq_row0);
+                    worst_ref_rel = worst_ref_rel.max(mmvq_ref_rel);
+                    assert!(
+                        mmvq_vs_mmq < 1e-5,
+                        "{dt:?} M={m}: forced MMVQ vs MMQ max_diff={mmvq_vs_mmq:.4e} >= 1e-5"
+                    );
+                    assert!(
+                        mmvq_row0 < 1e-5,
+                        "{dt:?} M={m}: forced MMVQ row0 drift vs M=1 = {mmvq_row0:.4e}"
+                    );
+                    assert!(
+                        mmvq_ref_rel < 0.02,
+                        "{dt:?} M={m}: forced MMVQ rel err vs FP32 dequant ref = {mmvq_ref_rel:.4e}"
+                    );
+                }
+            }
+            println!(
+                "{dt:?} M=1..64 sweep: worst mmvq_vs_mmq={worst_mmvq_vs_mmq:.2e} \
+                 mmq_row0={worst_mmq_row0:.2e} mmvq_row0={worst_mmvq_row0:.2e} \
+                 vs_fp32_ref_rel={worst_ref_rel:.4e}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mmvq_and_mmq_zero_block_finite() -> Result<()> {
+        let dev = Device::new_cuda(0)?;
+        let (n, k) = (256usize, 512usize);
+        let w_gpu = Tensor::ones((n, k), DType::F32, &dev)?;
+        let qt = QTensor::quantize(&w_gpu, GgmlDType::Q4K)?;
+        // All-zero activation block exercises the amax == 0 guard in both quantize kernels.
+        let z1 = Tensor::zeros((1, 4, k), DType::BF16, &dev)?;
+        let z2 = Tensor::zeros((2, 9, k), DType::BF16, &dev)?;
+        let y_mmvq = plain(&qt, &z1)?
+            .to_dtype(DType::F32)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        let y_mmq = super::super::fast_mmq::plain(&qt, &z2)?
+            .to_dtype(DType::F32)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        assert!(y_mmvq.iter().all(|v| v.is_finite() && *v == 0.0));
+        assert!(y_mmq.iter().all(|v| v.is_finite() && *v == 0.0));
         Ok(())
     }
 }
