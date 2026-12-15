@@ -518,6 +518,7 @@ struct CudaDecodeGraphState {
 #[cfg(feature = "cuda")]
 struct CudaDecodeGraphEntry {
     key: CudaDecodeGraphKey,
+    loop_work: crate::recurrence::ReplayWork,
     graph: CudaGraphHandle,
     input_ids: Var,
     /// Stable device buffer for single-token Zen6 PLE n-gram rows, refreshed on host
@@ -1792,6 +1793,7 @@ impl GGUFPipeline {
             entry.metadata_buffers.copy_from(metadata, seqlen_offsets)?;
             entry.graph.launch()?;
             self.model.advance_hybrid_seqlen_offset(seqlen_offsets);
+            entry.loop_work.record();
             self.forward_telemetry.record_decode_replay();
             state.replays += 1;
             let logits = entry.logits.clone();
@@ -1907,6 +1909,7 @@ impl GGUFPipeline {
 
         Ok(CudaDecodeGraphEntry {
             key,
+            loop_work: crate::recurrence::ReplayWork::from_step(),
             graph,
             input_ids: input_ids_var,
             ngram_embed: ngram_embed_var,

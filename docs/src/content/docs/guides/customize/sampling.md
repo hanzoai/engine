@@ -67,3 +67,29 @@ For deployment-wide defaults, the [CLI TOML config](/hanzo/reference/cli-toml-co
 ## Seeds
 
 `seed` in the request controls randomness. Identical seeds with identical prompts produce identical output.
+
+## Loop depth and telemetry
+
+For a model loaded with recurrent-loop weights, `passes` selects its compute budget independently of
+sampling. An explicit count overrides the optional `reasoning_effort` mapping. `passes: "auto"` may
+halt during a single-sequence, single-chunk prefill; batched or chunked prefill keeps a fixed depth.
+Accepted depths depend on the loaded model and server limit.
+
+```json
+{
+  "model": "zen7",
+  "messages": [{"role": "user", "content": "Find the error in this function."}],
+  "passes": "auto",
+  "temperature": 0
+}
+```
+
+When available, `timings.loop` separates the original `passes_requested` budget, the sequence's
+`passes_selected` depth, and the last batch's `passes_executed` depth. `halt_delta_rms` is the measured
+state change that triggered an early halt. A batch can execute more laps than one row selected.
+
+Successful CUDA graph replays count toward `steps` and logical work counters. They do not supply
+per-lap timings or convergence samples. Each lap's `duration_ms` sums observed host time only, and
+`convergence_samples` counts the measurements used in its mean. Do not divide that duration by total
+`steps` to estimate replay latency. Older receipts may omit selected depth and sample counts; treat
+these as unknown. State convergence measures runtime behavior, not answer correctness.

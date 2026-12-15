@@ -128,6 +128,7 @@ struct CudaDecodeGraphState {
 #[cfg(feature = "cuda")]
 struct CudaDecodeGraphEntry {
     key: CudaDecodeGraphKey,
+    loop_work: crate::recurrence::ReplayWork,
     graph: CudaGraphHandle,
     input_ids: Var,
     ngram_embed: Option<Var>,
@@ -1526,6 +1527,7 @@ impl NormalPipeline {
                 .launch()
                 .map_err(|err| hanzo_ml::Error::msg(err.to_string()))?;
             self.model.advance_hybrid_seqlen_offset(seqlen_offsets);
+            entry.loop_work.record();
             self.forward_telemetry.record_decode_replay();
             state.replays += 1;
             let logits = entry.logits.clone();
@@ -1642,6 +1644,7 @@ impl NormalPipeline {
 
         Ok(CudaDecodeGraphEntry {
             key,
+            loop_work: crate::recurrence::ReplayWork::from_step(),
             graph,
             input_ids,
             ngram_embed,

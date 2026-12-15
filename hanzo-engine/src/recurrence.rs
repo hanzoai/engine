@@ -76,37 +76,52 @@ pub struct LapStat {
     /// Mean cosine similarity between `s_{p-1}` and `s_p` (`None` for pass 0).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cosine_sim: Option<f32>,
-    /// Cumulative wall-clock duration spent in this pass across all observed steps (ms).
+    /// Measured convergence pairs; absent in older receipts, zero for the first lap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub convergence_samples: Option<usize>,
+    /// Cumulative observed host time (ms); graph replays do not supply per-lap samples.
     pub duration_ms: f32,
 }
 
 /// Request-scoped per-lap loop telemetry attached to `Usage` and surfaced in `timings.loop`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct LoopTelemetry {
-    /// Pass budget requested (or upper bound when `auto == true`).
+    /// The most passes the request may run: the fixed count, or the Auto ceiling.
     pub passes_requested: usize,
-    /// Whether `passes="auto"` convergence halting was requested.
+    /// Whether the request asked for `passes="auto"` (the requested mode).
     pub auto: bool,
-    /// Actual passes executed after any convergence halt.
+    /// Selected depth; older receipts cannot recover it from a mixed batch's executed depth.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passes_selected: Option<usize>,
+    /// Laps the last forward step executed.
     pub passes_executed: usize,
     /// Whether `passes="auto"` halted before reaching `passes_requested`.
     pub halted_early: bool,
     /// Convergence threshold used when `auto == true`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub halt_threshold: Option<f32>,
+    /// The `delta_rms` observed on the lap that triggered an Auto halt.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub halt_delta_rms: Option<f32>,
     /// Number of trained passes in the attached loop checkpoint (e.g. `3`; passes above this are
     /// fixed-point extrapolations).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trained_passes: Option<usize>,
-    /// Number of forward steps (prefill + decode) aggregated into `laps`.
+    /// Number of served forward steps, including graph replays without per-lap observations.
     pub steps: usize,
-    /// Aggregated per-lap metrics (pass 0..passes_executed).
+    /// Per-pass measurements accumulated from observed forwards only.
     pub laps: Vec<LapStat>,
 }
 
 impl LoopTelemetry {
     /// Merge one forward step's lap trace into this request's cumulative telemetry.
-    pub fn merge_step(&mut self, step: &StepLapTrace, requested: usize, auto: bool) {
+    pub fn merge_step(
+        &mut self,
+        step: &StepLapTrace,
+        requested: usize,
+        selected: usize,
+        auto: bool,
+    ) {
         if self.steps == 0 {
             self.passes_requested = requested;
             self.auto = auto;
@@ -115,27 +130,22 @@ impl LoopTelemetry {
         } else if self.trained_passes.is_none() {
             self.trained_passes = step.trained_passes;
         }
+        self.passes_selected = Some(selected);
         self.passes_executed = step.passes_executed;
+        if step.halted_early && self.halt_delta_rms.is_none() {
+            self.halt_delta_rms = step.laps.last().and_then(|l| l.delta_rms);
+        }
         self.halted_early |= step.halted_early;
-        let prev_steps = self.steps as f32;
         self.steps += 1;
-        let new_steps = self.steps as f32;
 
         for lap in &step.laps {
             if let Some(existing) = self.laps.iter_mut().find(|l| l.pass == lap.pass) {
                 existing.duration_ms += lap.duration_ms;
-                if let Some(d) = lap.delta_rms {
-                    existing.delta_rms = Some(match existing.delta_rms {
-                        Some(prev) => (prev * prev_steps + d) / new_steps,
-                        None => d,
-                    });
-                }
-                if let Some(c) = lap.cosine_sim {
-                    existing.cosine_sim = Some(match existing.cosine_sim {
-                        Some(prev) => (prev * prev_steps + c) / new_steps,
-                        None => c,
-                    });
-                }
+                let counts = existing.convergence_samples.zip(lap.convergence_samples);
+                existing.delta_rms = merge_observation(existing.delta_rms, lap.delta_rms, counts);
+                existing.cosine_sim =
+                    merge_observation(existing.cosine_sim, lap.cosine_sim, counts);
+                existing.convergence_samples = counts.map(|(old, new)| old + new);
             } else {
                 self.laps.push(lap.clone());
             }
@@ -144,8 +154,23 @@ impl LoopTelemetry {
     }
 }
 
+#[allow(clippy::cast_precision_loss)] // Counts weight f32 telemetry, not state tensors.
+fn merge_observation(
+    previous: Option<f32>,
+    current: Option<f32>,
+    counts: Option<(usize, usize)>,
+) -> Option<f32> {
+    match (previous, current) {
+        (old, None) => old,
+        (None, new) => new,
+        (Some(old), Some(new)) => counts
+            .filter(|(n, m)| n + m > 0)
+            .map(|(n, m)| (old * n as f32 + new * m as f32) / (n + m) as f32),
+    }
+}
+
 /// Single forward-step lap trace emitted by [`run_observed`] and consumed by `finish_forward_step`.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct StepLapTrace {
     pub passes_requested: usize,
     pub passes_executed: usize,
@@ -172,14 +197,24 @@ pub static LAP_METRICS: LapMetrics = LapMetrics {
 
 impl LapMetrics {
     pub fn record_laps(&self, n: u64) {
+        if !step_recording() {
+            return;
+        }
         self.laps_executed.fetch_add(n, Ordering::Relaxed);
+        STEP_LAPS.with(|laps| laps.set(laps.get() + n));
     }
 
     pub fn record_auto_request(&self) {
+        if !step_recording() {
+            return;
+        }
         self.auto_requests.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn record_early_halt(&self, laps_saved: u64) {
+        if !step_recording() {
+            return;
+        }
         self.auto_halted_early.fetch_add(1, Ordering::Relaxed);
         self.auto_laps_saved
             .fetch_add(laps_saved, Ordering::Relaxed);
@@ -199,31 +234,36 @@ impl LapMetrics {
 thread_local! {
     static STEP_AUTO_HALT: Cell<bool> = const { Cell::new(false) };
     static STEP_OBSERVE: Cell<bool> = const { Cell::new(true) };
+    static STEP_RECORDING: Cell<bool> = const { Cell::new(true) };
     static STEP_LAP_TRACE: RefCell<Option<StepLapTrace>> = const { RefCell::new(None) };
+    static STEP_WORK: Cell<[u64; 4]> = const { Cell::new([0; 4]) };
+    static STEP_LAPS: Cell<u64> = const { Cell::new(0) };
 }
 
-/// RAII guard that disables per-lap host readbacks (`state_convergence`) during CUDA graph
-/// capture so stream capture never fails on DtoH scalar syncs, restoring the prior state on drop.
+/// Capture must not read back state or count its callbacks as served work.
 pub(crate) struct CaptureObserveGuard {
     prev_observe: bool,
     prev_auto_halt: bool,
+    prev_recording: bool,
 }
 
 impl Drop for CaptureObserveGuard {
     fn drop(&mut self) {
         STEP_OBSERVE.with(|c| c.set(self.prev_observe));
         STEP_AUTO_HALT.with(|c| c.set(self.prev_auto_halt));
+        STEP_RECORDING.with(|c| c.set(self.prev_recording));
     }
 }
 
-/// Suppress host-side lap convergence observations and auto-halting for the duration of a CUDA
-/// graph capture call.
+/// Preserve the served warmup's accounting and restore observation policy when capture ends.
 pub(crate) fn suppress_observation_for_capture() -> CaptureObserveGuard {
     let prev_observe = STEP_OBSERVE.with(|c| c.replace(false));
     let prev_auto_halt = STEP_AUTO_HALT.with(|c| c.replace(false));
+    let prev_recording = STEP_RECORDING.with(|c| c.replace(false));
     CaptureObserveGuard {
         prev_observe,
         prev_auto_halt,
+        prev_recording,
     }
 }
 
@@ -233,12 +273,19 @@ pub(crate) fn step_observe() -> bool {
     STEP_OBSERVE.with(|c| c.get())
 }
 
+fn step_recording() -> bool {
+    STEP_RECORDING.with(|c| c.get())
+}
+
 /// Configure whether the current forward step allows `passes="auto"` convergence early exit,
 /// clearing any stale trace from a prior step.
 pub(crate) fn begin_step_observation(allow_auto_halt: bool) {
     STEP_AUTO_HALT.with(|c| c.set(allow_auto_halt));
     STEP_OBSERVE.with(|c| c.set(true));
+    STEP_RECORDING.with(|c| c.set(true));
     STEP_LAP_TRACE.with(|t| *t.borrow_mut() = None);
+    STEP_WORK.with(|w| w.set([0; 4]));
+    STEP_LAPS.with(|l| l.set(0));
 }
 
 /// Whether the current forward step may halt early under `passes="auto"`.
@@ -248,13 +295,53 @@ pub(crate) fn step_auto_halt() -> bool {
 
 /// Store the current forward step's lap trace for `finish_forward_step`.
 pub(crate) fn record_step_trace(trace: StepLapTrace) {
-    STEP_LAP_TRACE.with(|t| *t.borrow_mut() = Some(trace));
+    if step_recording() {
+        STEP_LAP_TRACE.with(|t| *t.borrow_mut() = Some(trace));
+    }
 }
 
 /// Take the current forward step's lap trace (and reset auto-halt flag).
 pub(crate) fn take_step_trace() -> Option<StepLapTrace> {
     STEP_AUTO_HALT.with(|c| c.set(false));
     STEP_LAP_TRACE.with(|t| t.borrow_mut().take())
+}
+
+/// A replay repeats the warmup's logical work, without measuring its per-lap state or duration.
+#[cfg(any(feature = "cuda", test))]
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ReplayWork {
+    work: [u64; 4],
+    laps: u64,
+    trace: Option<StepLapTrace>,
+}
+
+#[cfg(any(feature = "cuda", test))]
+impl ReplayWork {
+    pub(crate) fn from_step() -> Self {
+        let trace = STEP_LAP_TRACE.with(|t| t.borrow().clone()).map(|mut t| {
+            t.laps.clear();
+            t.halted_early = false;
+            t.halt_threshold = None;
+            t
+        });
+        Self {
+            work: STEP_WORK.with(Cell::get),
+            laps: STEP_LAPS.with(Cell::get),
+            trace,
+        }
+    }
+
+    pub(crate) fn record(&self) {
+        if self.work != [0; 4] {
+            WORK.add_counts(self.work);
+        }
+        if self.laps != 0 {
+            LAP_METRICS.record_laps(self.laps);
+        }
+        if let Some(trace) = &self.trace {
+            record_step_trace(trace.clone());
+        }
+    }
 }
 
 static SERVED: AtomicUsize = AtomicUsize::new(0);
@@ -300,7 +387,30 @@ pub static WORK: Work = Work {
 
 impl Work {
     pub fn add(&self, at: Where, kind: Kind, layer_tokens: u64) {
-        self.counts[at as usize + kind as usize].fetch_add(layer_tokens, Ordering::Relaxed);
+        if !step_recording() {
+            return;
+        }
+        let index = at as usize + kind as usize;
+        self.counts[index].fetch_add(layer_tokens, Ordering::Relaxed);
+        STEP_WORK.with(|w| {
+            let mut counts = w.get();
+            counts[index] += layer_tokens;
+            w.set(counts);
+        });
+    }
+
+    #[cfg(any(feature = "cuda", test))]
+    fn add_counts(&self, counts: [u64; 4]) {
+        if !step_recording() {
+            return;
+        }
+        for (counter, value) in self.counts.iter().zip(counts) {
+            counter.fetch_add(value, Ordering::Relaxed);
+        }
+        STEP_WORK.with(|w| {
+            let previous = w.get();
+            w.set(std::array::from_fn(|i| previous[i] + counts[i]));
+        });
     }
 
     /// `[stock recurrent, stock attention, extra-pass recurrent, extra-pass attention]`.
@@ -642,6 +752,7 @@ pub fn run_observed(
             pass,
             delta_rms,
             cosine_sim,
+            convergence_samples: Some(usize::from(delta_rms.is_some())),
             duration_ms,
         });
         states.push(h);
@@ -878,8 +989,8 @@ mod tests {
         assert!(trace_full.laps[2].delta_rms.unwrap() > 0.05);
 
         let mut agg = LoopTelemetry::default();
-        agg.merge_step(&trace_full, 3, false);
-        agg.merge_step(&trace_full, 3, false);
+        agg.merge_step(&trace_full, 3, 3, false);
+        agg.merge_step(&trace_full, 3, 3, false);
         assert_eq!(agg.steps, 2);
         assert_eq!(agg.passes_executed, 3);
         assert_eq!(agg.laps.len(), 3);
@@ -1139,17 +1250,19 @@ mod tests {
                     pass: 0,
                     delta_rms: None,
                     cosine_sim: None,
+                    convergence_samples: Some(0),
                     duration_ms: 10.0,
                 },
                 LapStat {
                     pass: 1,
                     delta_rms: Some(0.05),
                     cosine_sim: Some(0.998),
+                    convergence_samples: Some(1),
                     duration_ms: 12.0,
                 },
             ],
         };
-        tel.merge_step(&step0, 9, true);
+        tel.merge_step(&step0, 9, 2, true);
         let step1 = StepLapTrace {
             passes_requested: 2,
             passes_executed: 2,
@@ -1161,21 +1274,184 @@ mod tests {
                     pass: 0,
                     delta_rms: None,
                     cosine_sim: None,
+                    convergence_samples: Some(0),
                     duration_ms: 8.0,
                 },
                 LapStat {
                     pass: 1,
                     delta_rms: Some(0.04),
                     cosine_sim: Some(0.999),
+                    convergence_samples: Some(1),
                     duration_ms: 9.0,
                 },
             ],
         };
-        tel.merge_step(&step1, 2, true);
+        tel.merge_step(&step1, 2, 2, true);
         assert_eq!(tel.passes_requested, 9);
+        assert_eq!(tel.passes_selected, Some(2));
         assert_eq!(tel.passes_executed, 2);
+        assert_eq!(tel.halt_delta_rms, Some(0.05));
         assert_eq!(tel.trained_passes, Some(3));
         assert!(tel.halted_early);
         assert_eq!(tel.steps, 2);
+    }
+
+    fn measured_span() -> StepLapTrace {
+        begin_step_observation(false);
+        let u = Unroll::new(4, 1, 3, 3).unwrap();
+        let (_, trace) = run_observed(Some(&Add), &u, 3, t(&[1.0], &[1]), None, true, |call, h| {
+            WORK.add(
+                if call.pass == 0 {
+                    Where::Stock
+                } else {
+                    Where::Extra
+                },
+                Kind::Recurrent,
+                1,
+            );
+            h * 2.0
+        })
+        .unwrap();
+        record_step_trace(trace.clone());
+        trace
+    }
+
+    #[test]
+    fn capture_preserves_warmup_trace_and_served_work_on_success_and_error() {
+        let warmup = measured_span();
+        let before = ReplayWork::from_step();
+        let work_probe = Work {
+            counts: std::array::from_fn(|_| AtomicU64::new(0)),
+        };
+        let lap_probe = LapMetrics {
+            laps_executed: AtomicU64::new(0),
+            auto_requests: AtomicU64::new(0),
+            auto_halted_early: AtomicU64::new(0),
+            auto_laps_saved: AtomicU64::new(0),
+        };
+        for fail in [false, true] {
+            let capture = || -> Result<()> {
+                let _guard = suppress_observation_for_capture();
+                work_probe.add(Where::Extra, Kind::Attention, 42);
+                lap_probe.record_laps(3);
+                lap_probe.record_auto_request();
+                lap_probe.record_early_halt(2);
+                {
+                    let _nested = suppress_observation_for_capture();
+                    assert!(!step_recording());
+                }
+                assert!(!step_recording());
+                let u = Unroll::new(4, 1, 3, 3).unwrap();
+                let (_, trace) = run_observed(
+                    Some(&Add),
+                    &u,
+                    3,
+                    t(&[1.0], &[1]),
+                    None,
+                    step_observe(),
+                    |call, h| {
+                        WORK.add(Where::Stock, Kind::Recurrent, 1);
+                        if fail && call.pass == 1 {
+                            hanzo_ml::bail!("capture failed");
+                        }
+                        h * 2.0
+                    },
+                )?;
+                assert!(trace.laps.iter().all(|lap| lap.delta_rms.is_none()));
+                record_step_trace(trace);
+                Ok(())
+            };
+            assert_eq!(capture().is_err(), fail);
+            assert!(step_recording());
+            assert!(step_observe());
+            let after = ReplayWork::from_step();
+            assert_eq!(after.work, before.work);
+            assert_eq!(after.laps, before.laps);
+            assert_eq!(after.trace, before.trace);
+            assert_eq!(work_probe.snapshot(), [0; 4]);
+            assert_eq!(lap_probe.snapshot(), [0; 4]);
+        }
+        assert_eq!(take_step_trace().unwrap(), warmup);
+    }
+
+    #[test]
+    fn replay_accounts_work_without_reusing_warmup_observations() {
+        let warmup = measured_span();
+        let replay = ReplayWork::from_step();
+        assert_eq!(replay.work, [2, 0, 4, 0]);
+        assert_eq!(replay.laps, 3);
+        let mut telemetry = LoopTelemetry::default();
+        telemetry.merge_step(&warmup, 3, 3, false);
+        for expected_steps in 2..=4 {
+            begin_step_observation(false);
+            replay.record();
+            let step = take_step_trace().unwrap();
+            assert_eq!(STEP_WORK.with(Cell::get), [2, 0, 4, 0]);
+            assert_eq!(STEP_LAPS.with(Cell::get), 3);
+            assert_eq!(step.passes_executed, 3);
+            assert!(step.laps.is_empty());
+            assert!(!step.halted_early);
+            telemetry.merge_step(&step, 3, 3, false);
+            assert_eq!(telemetry.steps, expected_steps);
+            assert_eq!(telemetry.laps, warmup.laps);
+            assert_eq!(telemetry.passes_selected, Some(3));
+        }
+    }
+
+    #[test]
+    fn convergence_mean_uses_measured_lap_samples_not_replay_steps() {
+        let observed = |delta, duration| StepLapTrace {
+            passes_requested: 3,
+            passes_executed: 3,
+            laps: vec![LapStat {
+                pass: 1,
+                delta_rms: Some(delta),
+                cosine_sim: Some(0.9),
+                convergence_samples: Some(1),
+                duration_ms: duration,
+            }],
+            ..StepLapTrace::default()
+        };
+        let mut telemetry = LoopTelemetry::default();
+        telemetry.merge_step(&observed(0.2, 3.0), 3, 3, false);
+        for _ in 0..10 {
+            telemetry.merge_step(
+                &StepLapTrace {
+                    passes_requested: 3,
+                    passes_executed: 3,
+                    ..StepLapTrace::default()
+                },
+                3,
+                3,
+                false,
+            );
+        }
+        telemetry.merge_step(&observed(0.6, 5.0), 3, 3, false);
+        assert_eq!(telemetry.steps, 12);
+        assert_eq!(telemetry.laps[0].convergence_samples, Some(2));
+        assert!((telemetry.laps[0].delta_rms.unwrap() - 0.4).abs() < 1e-6);
+        assert_eq!(telemetry.laps[0].duration_ms, 8.0);
+    }
+
+    #[test]
+    fn legacy_loop_receipts_do_not_invent_selected_depth_or_sample_counts() {
+        let legacy = serde_json::json!({
+            "passes_requested": 9, "auto": true, "passes_executed": 9,
+            "halted_early": true, "halt_threshold": 0.125,
+            "trained_passes": 3, "steps": 4,
+            "laps": [{"pass": 1, "delta_rms": 0.03125, "cosine_sim": 0.875, "duration_ms": 4.0}]
+        });
+        let mut telemetry: LoopTelemetry = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(telemetry.passes_selected, None);
+        assert_eq!(telemetry.halt_delta_rms, None);
+        assert_eq!(telemetry.laps[0].convergence_samples, None);
+        assert_eq!(serde_json::to_value(&telemetry).unwrap(), legacy);
+        telemetry.passes_selected = Some(4);
+        let current = serde_json::to_value(&telemetry).unwrap();
+        assert_eq!(current["passes_selected"], 4);
+        assert_eq!(
+            serde_json::from_value::<LoopTelemetry>(current).unwrap(),
+            telemetry
+        );
     }
 }

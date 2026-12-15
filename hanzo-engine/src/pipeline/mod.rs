@@ -1127,6 +1127,19 @@ impl AtomicForwardStepTelemetry {
     }
 }
 
+fn apply_loop_trace(seq: &mut Sequence, trace: &crate::recurrence::StepLapTrace) {
+    let halted = trace.halted_early && seq.auto_passes();
+    let selected = if halted {
+        trace.passes_executed
+    } else {
+        seq.passes()
+    };
+    seq.record_loop_step(trace, selected);
+    if halted {
+        seq.set_passes(selected);
+    }
+}
+
 fn finish_forward_step<P: Pipeline + ?Sized>(
     pipeline: &P,
     input_seqs: &mut [&mut Sequence],
@@ -1142,12 +1155,7 @@ fn finish_forward_step<P: Pipeline + ?Sized>(
             .is_some_and(|cfg| cfg.active_for_seq_len(seq.get_toks().len()));
         seq.record_forward_step_telemetry(telemetry, lsa_active);
         if let Some(ref trace) = loop_trace {
-            // Record step telemetry BEFORE updating `seq.passes` so step 0 preserves the original
-            // requested budget (`passes_requested`) even when `passes="auto"` halts early.
-            seq.record_loop_step(trace);
-            if trace.halted_early && seq.auto_passes() {
-                seq.set_passes(trace.passes_executed);
-            }
+            apply_loop_trace(seq, trace);
         }
     }
 }
@@ -2514,5 +2522,66 @@ mod tests {
         assert!(!super::should_allow_auto_halt_step(true, &[(true, false)]));
         // Fixed-pass single-sequence prompt -> disallowed.
         assert!(!super::should_allow_auto_halt_step(true, &[(false, true)]));
+    }
+
+    #[test]
+    fn loop_trace_preserves_budget_and_distinguishes_selected_from_batched_depth() {
+        use crate::recurrence::{LapStat, StepLapTrace};
+        let mut seq = crate::sequence::test_sequence(vec![1, 2, 3], None);
+        seq.set_passes(9);
+        seq.set_auto_passes(true);
+        let halt = StepLapTrace {
+            passes_requested: 9,
+            passes_executed: 3,
+            halted_early: true,
+            halt_threshold: Some(0.08),
+            trained_passes: Some(3),
+            laps: vec![LapStat {
+                pass: 2,
+                delta_rms: Some(0.01),
+                cosine_sim: Some(0.999),
+                convergence_samples: Some(1),
+                duration_ms: 1.0,
+            }],
+        };
+        super::apply_loop_trace(&mut seq, &halt);
+        assert_eq!(seq.passes(), 3);
+        let batched_decode = StepLapTrace {
+            passes_requested: 9,
+            passes_executed: 9,
+            ..StepLapTrace::default()
+        };
+        super::apply_loop_trace(&mut seq, &batched_decode);
+        let group = seq.get_mut_group();
+        let telemetry = group.loop_telemetry.as_ref().unwrap();
+        assert_eq!(telemetry.passes_requested, 9);
+        assert_eq!(telemetry.passes_selected, Some(3));
+        assert_eq!(telemetry.passes_executed, 9);
+        assert_eq!(telemetry.halt_delta_rms, Some(0.01));
+        assert!(telemetry.auto && telemetry.halted_early);
+    }
+
+    #[test]
+    fn a_fixed_request_is_never_narrowed_by_a_trace() {
+        let mut seq = crate::sequence::test_sequence(vec![1, 2, 3], None);
+        seq.set_passes(9);
+        super::apply_loop_trace(
+            &mut seq,
+            &crate::recurrence::StepLapTrace {
+                passes_requested: 9,
+                passes_executed: 2,
+                halted_early: true,
+                ..crate::recurrence::StepLapTrace::default()
+            },
+        );
+        assert_eq!(seq.passes(), 9);
+        assert_eq!(
+            seq.get_mut_group()
+                .loop_telemetry
+                .as_ref()
+                .unwrap()
+                .passes_selected,
+            Some(9)
+        );
     }
 }

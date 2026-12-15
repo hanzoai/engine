@@ -366,9 +366,11 @@ mod tests {
             loop_telemetry: Some(hanzo_engine::recurrence::LoopTelemetry {
                 passes_requested: 3,
                 auto: true,
+                passes_selected: Some(2),
                 passes_executed: 2,
                 halted_early: true,
                 halt_threshold: Some(0.08),
+                halt_delta_rms: Some(0.042),
                 trained_passes: Some(3),
                 steps: 5,
                 laps: vec![
@@ -376,12 +378,14 @@ mod tests {
                         pass: 0,
                         delta_rms: None,
                         cosine_sim: None,
+                        convergence_samples: Some(0),
                         duration_ms: 12.5,
                     },
                     hanzo_engine::recurrence::LapStat {
                         pass: 1,
                         delta_rms: Some(0.042),
                         cosine_sim: Some(0.999),
+                        convergence_samples: Some(1),
                         duration_ms: 11.8,
                     },
                 ],
@@ -390,6 +394,7 @@ mod tests {
         };
         let t_loop = timings(&looped);
         assert_eq!(t_loop["loop"]["passes_requested"], 3);
+        assert_eq!(t_loop["loop"]["passes_selected"], 2);
         assert_eq!(t_loop["loop"]["passes_executed"], 2);
         assert_eq!(t_loop["loop"]["halted_early"], true);
         assert_eq!(t_loop["loop"]["trained_passes"], 3);

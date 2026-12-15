@@ -1652,3 +1652,15 @@ one source shard on disk at a time). The layout is the ModelOpt one the loader a
   and reads as unverified (its digest cannot be checked against its samples).
 - **Not wired yet**: nothing serves `POST /v1/models/verify` from `emit`; the Engine does not yet hash the
   loaded weights, so a run without that identity must pass `weights: None`.
+
+## Recurrent-loop accounting under CUDA graphs
+
+Capture constructs a future forward; its Rust callbacks must not replace the served eager warmup's
+trace or increment served-work counters. The capture guard suppresses both observations and accounting.
+A decode graph stores the warmup's logical layer-token and lap counts, and records them only after a
+successful replay launch. Replay contributes a forward step and executed depth, with no per-lap time or state
+measurement. Convergence means use each lap's measured sample count, not total forward steps.
+
+`passes_requested` is the original budget, `passes_selected` the sequence's chosen depth, and
+`passes_executed` the batch's actual depth. Older JSON lacks `passes_selected` and convergence sample
+counts; those remain absent when read, since mixed-batch execution cannot reconstruct them.

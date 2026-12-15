@@ -2460,6 +2460,7 @@ impl ModelWeights {
                                 pass: 0,
                                 delta_rms: None,
                                 cosine_sim: None,
+                                convergence_samples: Some(0),
                                 duration_ms: t0.elapsed().as_secs_f32() * 1000.0,
                             }],
                         });
