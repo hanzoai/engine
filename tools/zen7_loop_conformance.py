@@ -9,7 +9,7 @@ Start the server with `--num-loops 3`, then:
   zen7_loop_conformance.py compare DIR_A/logprobs.json DIR_B/logprobs.json --tol 0.25
 
 `check` proves: passes=1 and passes=3 are each deterministic, they differ from each other, a request
-cannot ask for more passes than the server's cap, tool calls parse, and reasoning is split from the
+cannot ask for more passes than the server's cap (10 is always refused), "auto" is accepted, tool calls parse, and reasoning is split from the
 answer. It writes per-prompt logprobs to DIR/logprobs.json for `compare`.
 """
 import argparse
@@ -31,6 +31,8 @@ PROMPTS = [
     "Translate 'the library closes at nine' into French and Spanish.",
 ]
 LOGPROB_TOKENS = 24
+TRAINED_PASSES = 3  # the loop weights are trained for 1..=3; 4..=9 reuse the deepest pass, untrained
+MAX_PASSES = 9
 TOOLS = [
     {
         "type": "function",
@@ -110,8 +112,12 @@ def check(a):
         dump[p] = {str(n): runs[n][0] for n in runs}
     rep.add("loop changes the output", differ == len(PROMPTS), f"{differ}/{len(PROMPTS)} prompts differ (tokens or logprobs)")
 
-    status, d = post(a.base, {"model": a.model, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 4, "passes": a.passes + 1})
-    rep.add("passes above the server cap are refused", status == 400, f"HTTP {status}")
+    probe = lambda n: post(a.base, {"model": a.model, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 4, "passes": n})[0]
+    over = min(a.cap + 1, MAX_PASSES + 1)
+    rep.add(f"passes={over} is refused", probe(over) == 400, f"server cap {a.cap}, engine ceiling {MAX_PASSES}")
+    if a.cap > TRAINED_PASSES:
+        rep.add(f"passes={a.cap} (untrained extrapolation) is accepted", probe(a.cap) == 200, "no quality evidence for passes above %d" % TRAINED_PASSES)
+    rep.add('passes="auto" is accepted', probe("auto") == 200, "resolves to the server cap")
 
     good = 0
     for city in ("Paris", "Tokyo", "Austin"):
@@ -252,7 +258,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--base", default="http://127.0.0.1:8000")
     ap.add_argument("--model", default="zen7")
-    ap.add_argument("--passes", type=int, default=3, help="the server's --num-loops")
+    ap.add_argument("--passes", type=int, default=3, help="the loop-on pass count to test (trained range 1-3)")
+    ap.add_argument("--cap", type=int, default=None, help="the server's --num-loops (default: --passes)")
     sub = ap.add_subparsers(dest="cmd", required=True)
     c = sub.add_parser("check")
     c.add_argument("--out", required=True)
@@ -272,6 +279,7 @@ def main():
     cp.add_argument("b")
     cp.add_argument("--tol", type=float, default=0.25)
     a = ap.parse_args()
+    a.cap = a.cap or a.passes
     if a.cmd == "compare":
         return compare(a)
     import os

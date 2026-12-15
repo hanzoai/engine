@@ -35,7 +35,8 @@ hanzo-engine serve --port 8000 --host 127.0.0.1 --served-model-name zen7 --max-s
 The log must show `zen7 loop: 3 passes held of 3, span 12..28`. Without `--num-loops 3` the server runs one
 pass and a request with `"passes": 3` is refused with HTTP 400.
 
-`--num-loops N` is both the default and the cap. A request chooses with the `passes` field (1 to N):
+`--num-loops N` is both the default and the cap. A request chooses with the `passes` field (1 to N), or `"auto"`
+(resolves to the cap, and may halt early on prefill):
 
 ```bash
 curl -s localhost:8000/v1/chat/completions -H 'content-type: application/json' \
@@ -43,6 +44,11 @@ curl -s localhost:8000/v1/chat/completions -H 'content-type: application/json' \
 ```
 
 `passes: 1` is bit-exact with the stock network.
+
+Passes 1 to 3 are the trained range. Passes 4 to 9 are accepted when `--num-loops` allows them, but they reuse
+the deepest trained pass and have no quality evidence yet; 10 is refused with HTTP 400. A request that sends no
+`passes` takes it from `reasoning_effort` when the server holds more than one pass: `low` 1, `medium` 2, `high` 3
+(clamped to the cap), `xhigh` the cap. Send `passes` explicitly when comparing loop on against loop off.
 
 ## Check it
 
@@ -54,7 +60,7 @@ python3 tools/zen7_loop_conformance.py --base http://127.0.0.1:8000 --model zen7
 ```
 
 `check` asserts: each of `passes=1` and `passes=3` is deterministic at temperature 0, the two differ,
-`passes` above the cap is refused, tool calls parse with the loop on, and reasoning is split from the
+`passes` above the cap is refused (`--cap` names the server's `--num-loops`, default 3), `"auto"` is accepted, tool calls parse with the loop on, and reasoning is split from the
 answer. It writes per-token logprobs to `out/logprobs.json`; `compare A B --tol T` diffs two such files
 (for example the served path against `--paged-attn off` with `ENGINE_ZEN6_CUDA_GRAPHS=0`).
 
