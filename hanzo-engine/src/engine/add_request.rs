@@ -180,9 +180,24 @@ impl Engine {
             return;
         }
 
+        let (req_effort, req_thinking) = match &request.messages {
+            RequestMessage::Chat {
+                reasoning_effort,
+                enable_thinking,
+                ..
+            }
+            | RequestMessage::MultimodalChat {
+                reasoning_effort,
+                enable_thinking,
+                ..
+            } => (*reasoning_effort, *enable_thinking),
+            _ => (None, None),
+        };
         let passes = match resolve_passes(
             get_mut_arcmutex!(self.pipeline).recurrence(),
             request.passes,
+            req_effort,
+            req_thinking,
         ) {
             Ok(n) => n,
             Err(refusal) => {
@@ -1119,11 +1134,13 @@ impl Engine {
 fn resolve_passes(
     limits: Option<crate::recurrence::Limits>,
     request: Option<crate::recurrence::Passes>,
+    reasoning_effort: Option<crate::ReasoningEffort>,
+    enable_thinking: Option<bool>,
 ) -> Result<usize, String> {
     match limits {
-        Some(l) => l.resolve(request),
+        Some(l) => l.resolve_with_effort(request, reasoning_effort, enable_thinking),
         None => crate::recurrence::Limits { default: 1, max: 1 }
-            .resolve(request)
+            .resolve_with_effort(request, reasoning_effort, enable_thinking)
             .map_err(|e| format!("{e}; this model has no loop")),
     }
 }
