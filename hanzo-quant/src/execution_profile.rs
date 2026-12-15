@@ -271,6 +271,33 @@ pub fn commitment_digest(profile: &ExecutionProfile, canonical_bytes: &[u8]) -> 
     out
 }
 
+/// A canonical test-corpus case for verifying bit-identical cross-backend parity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CorpusCase {
+    pub name: &'static str,
+    pub a: Vec<i8>,
+    pub b: Vec<i8>,
+    pub m: usize,
+    pub k: usize,
+    pub n: usize,
+    pub scale_q16: i32,
+    pub expected_commitment: [u8; 32],
+}
+
+/// Runs a canonical `int8_matmul -> int32_relu -> quantize_symmetric_i8 -> dequantize_symmetric_i8`
+/// pipeline and verifies its commitment digest matches `case.expected_commitment`.
+pub fn verify_corpus_case(
+    case: &CorpusCase,
+    profile: &ExecutionProfile,
+) -> Result<bool, ProfileError> {
+    let mat = int8_matmul(&case.a, &case.b, case.m, case.k, case.n, profile)?;
+    let relu = int32_relu(&mat);
+    let quant = quantize_symmetric_i8(&relu, case.scale_q16, profile)?;
+    let dequant = dequantize_symmetric_i8(&quant, case.scale_q16, profile)?;
+    let bytes = canonical_serialize_i32(&dequant);
+    Ok(commitment_digest(profile, &bytes) == case.expected_commitment)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -347,5 +374,29 @@ mod tests {
             quantize_symmetric_i8(&[128], 1 << 16, &sat).unwrap(),
             vec![127]
         );
+    }
+
+    #[test]
+    fn test_verify_corpus_case() {
+        let profile = ExecutionProfile::default();
+        let a = vec![1i8, -2, 3, 4];
+        let b = vec![2i8, 0, -1, 3];
+        let mat = int8_matmul(&a, &b, 2, 2, 2, &profile).unwrap();
+        let relu = int32_relu(&mat);
+        let quant = quantize_symmetric_i8(&relu, 1 << 16, &profile).unwrap();
+        let dequant = dequantize_symmetric_i8(&quant, 1 << 16, &profile).unwrap();
+        let expected_commitment = commitment_digest(&profile, &canonical_serialize_i32(&dequant));
+
+        let case = CorpusCase {
+            name: "2x2_int8_matmul_relu_q16",
+            a,
+            b,
+            m: 2,
+            k: 2,
+            n: 2,
+            scale_q16: 1 << 16,
+            expected_commitment,
+        };
+        assert!(verify_corpus_case(&case, &profile).unwrap());
     }
 }
