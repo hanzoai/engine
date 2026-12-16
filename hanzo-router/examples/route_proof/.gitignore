@@ -1,0 +1,4 @@
+/cairo/target/
+/__pycache__/
+/args.json
+/proof.json

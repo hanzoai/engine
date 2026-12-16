@@ -7,5 +7,6 @@ description: Embed hanzo into a Rust program. Stream chat, wire up tool callback
 
 - [Streaming](/hanzo/guides/rust/streaming/): futures streams from the chat API.
 - [Embed in Axum](/hanzo/guides/rust/embed-in-axum/): mount hanzo as a service inside an existing Rust web app.
+- [Verify a static routing decision](/hanzo/guides/rust/verify-router-decision/) with a public Cairo execution proof.
 
 API surface: [docs.rs/hanzo](https://docs.rs/hanzo).

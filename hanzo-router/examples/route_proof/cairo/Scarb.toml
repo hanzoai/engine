@@ -1,0 +1,13 @@
+[package]
+name = "route_proof"
+version = "0.1.0"
+edition = "2024_07"
+license = "MIT"
+
+[dependencies]
+cairo_execute = "=2.18.0"
+
+[cairo]
+enable-gas = false
+
+[executable]

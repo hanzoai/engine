@@ -773,6 +773,9 @@ fixed low confidence). New vocabulary lives in `registry` (`Modality`, `Level`) 
 A learned policy implements `RoutePolicy` outside this repo; its fitted heads mount with
 `ROUTER_HEADS=<path>` (`Policy::load_heads`).
 
+`hanzo-router/examples/route_proof` checks bounded static `Heads::best` decisions offline.
+The optional Cairo program and replay tools stay out of request handling.
+
 ## Observability: `/health`, `/metrics`, `/cache`, the request ledger
 
 The bodies are built in `hanzo-server-core/src/observe.rs` from plain values, the handlers in
