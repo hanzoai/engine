@@ -3754,6 +3754,44 @@ mod tests {
     use axum::http::HeaderValue;
     use std::sync::Mutex;
 
+    /// Regression: the exact field shape Gen emits (`outcome` only, aliased to `decision`) parses,
+    /// while a receipt carrying BOTH `decision` and its `outcome` alias is rejected outright.
+    #[test]
+    fn eval_receipt_accepts_exactly_one_decision_field() {
+        let base = serde_json::json!({
+            "rev": "rev-0001", "project_id": "p", "org_id": "o", "namespace": "org/o/project/p",
+            "model_id": "zen7", "base_model_sha256": "a".repeat(64),
+            "tokenizer_sha256": "b".repeat(64), "compiler_id": "zen7_semantic_compiler",
+            "hmem_sha256": "", "delta_sha256": "c".repeat(64),
+            "eval_population": "project_independent",
+            "eval_dataset_manifest_sha256": "d".repeat(64),
+            "example_lineage_sha256": "e".repeat(64), "example_overlap_count": 0,
+            "passed": true, "engine_evaluated": true, "host_contention_invalidated": false,
+            "receipt_sha256": "f".repeat(64), "evaluator_hmac_sha256": "0".repeat(64),
+        });
+        let with = |pairs: &[(&str, &str)]| {
+            let mut v = base.clone();
+            for (k, val) in pairs {
+                v[*k] = serde_json::json!(val);
+            }
+            serde_json::to_string(&v).unwrap()
+        };
+        let gen_shape: AuthenticatedEvalReceipt =
+            serde_json::from_str(&with(&[("outcome", "passed")])).expect("Gen outcome-only shape");
+        assert_eq!(gen_shape.decision, "passed");
+        let canonical: AuthenticatedEvalReceipt =
+            serde_json::from_str(&with(&[("decision", "passed")])).expect("decision-only shape");
+        assert_eq!(canonical.decision, "passed");
+        assert!(
+            serde_json::from_str::<AuthenticatedEvalReceipt>(&with(&[
+                ("decision", "passed"),
+                ("outcome", "passed"),
+            ]))
+            .is_err(),
+            "a receipt carrying both decision and outcome must be rejected"
+        );
+        assert!(serde_json::from_str::<AuthenticatedEvalReceipt>(&with(&[])).is_err());
+    }
     fn admin_headers(
         token: &str,
         gw_auth: Option<&str>,
