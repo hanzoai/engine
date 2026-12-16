@@ -1290,7 +1290,11 @@ mod tests {
 
             let (ids, conf) = sample_block_logits(&logits, 0.0, mask).unwrap();
             assert_eq!(ids, vec![best as u32]);
-            assert!((conf[0] - expected).abs() < 1e-5, "{} vs {expected}", conf[0]);
+            assert!(
+                (conf[0] - expected).abs() < 1e-5,
+                "{} vs {expected}",
+                conf[0]
+            );
 
             for _ in 0..64 {
                 let (ids, conf) = sample_block_logits(&logits, 2.0, mask).unwrap();
