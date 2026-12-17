@@ -327,6 +327,8 @@ pub struct DeactivateProjectResponse {
     pub unmounted_hmem: bool,
     pub unmounted_delta: bool,
     pub mvcc_rev: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resident_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3504,6 +3506,7 @@ where
             unmounted_hmem: false,
             unmounted_delta: false,
             mvcc_rev: 0,
+            resident_bytes: None,
         });
     };
 
@@ -3546,6 +3549,7 @@ where
                 unmounted_hmem: unmounted_bank,
                 unmounted_delta,
                 mvcc_rev,
+                resident_bytes: None,
             })
         }
         Err(err_msg) => {
@@ -3626,7 +3630,7 @@ pub async fn deactivate_project_revision(
 
     let state_for_bank = state.clone();
     let state_for_delta = state.clone();
-    let resp = deactivate_namespace_with_hooks(
+    let mut resp = deactivate_namespace_with_hooks(
         project_id,
         target_ns,
         is_eval_probe.is_some(),
@@ -3638,6 +3642,9 @@ pub async fn deactivate_project_revision(
         move |sku| async move { state_for_delta.unmount_compressed_delta_model(&sku).await },
     )
     .await?;
+    resp.resident_bytes = state
+        .compressed_delta_resident_bytes(req.model.as_deref())
+        .await;
     Ok(Json(resp))
 }
 
