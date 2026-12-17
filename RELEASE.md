@@ -42,6 +42,21 @@ To cut a release:
    Docker) and the `build_cpu.yaml` / `build_cuda.yaml` / `build_rocm.yaml` image builds.
 5. For the Homebrew cask, run `brew_release.yml` (`workflow_dispatch`) with the new tag.
 
+## Binary assets (`release.yml`)
+
+Every `v*` tag builds, checksums and uploads `hanzo-engine-<os>-<arch>.tar.gz` (+ `.sha256`) for
+linux-amd64, linux-arm64 (CPU), darwin-arm64/amd64 (Metal) and, from the `[self-hosted, gpu, cuda]`
+runner, `hanzo-engine-linux-arm64-cuda-sm120.tar.gz` and `...-sm121.tar.gz` (`--features cuda`).
+A CUDA build carries machine code for one compute capability only (`CUDA_COMPUTE_CAP`), so each GPU
+generation has its own asset; `hanzo.sh/engine` picks one from `nvidia-smi`. There is no amd64 CUDA
+asset because no amd64 CUDA runner exists. Each CUDA leg fails unless `cuobjdump` finds its `sm_<cap>`
+code in the binary.
+
+The workflow stamps `[workspace.package] version` from the tag before building
+(`scripts/stamp-version.sh`), and the CUDA smoke test fails if `--version` differs from the tag.
+`workflow_dispatch` with `dry_run: 'true'` builds and smoke-tests only the CUDA legs from the dispatched
+ref and uploads nothing.
+
 ## CI gate (`ci.yml`)
 
 Triggers on push and PR to `main` (plus a weekly cron and manual dispatch). Jobs:

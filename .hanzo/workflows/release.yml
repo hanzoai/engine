@@ -3,6 +3,13 @@ name: Release Hanzo Engine
 # Runs on git.hanzo.ai:
 #   * Linux legs run on [linux-amd64] and cross-compile via cargo-zigbuild.
 #   * macOS legs run on [metal] (native Apple Silicon runner) with Metal + Accelerate.
+#   * CUDA legs run on [self-hosted, gpu, cuda] (the arm64 Blackwell runner) inside a CUDA
+#     devel container. A build carries machine code for exactly one compute capability
+#     (build.rs/bindgen_cuda compile for CUDA_COMPUTE_CAP), so there is one asset per GPU
+#     generation: hanzo-engine-linux-arm64-cuda-sm<cap>.tar.gz. No amd64 CUDA runner exists,
+#     so there is no amd64 CUDA asset.
+#   * Every leg stamps the workspace version from the tag (scripts/stamp-version.sh), so a
+#     binary's `--version` is the release it ships in.
 #   * Checksummed `hanzo-engine-<os>-<arch>.tar.gz` + `.sha256` bundles are
 #     uploaded to GitHub Releases (for `hanzo.sh`) and Forge Releases.
 
@@ -15,6 +22,10 @@ on:
       version:
         description: 'Tag to build + release (e.g. v1.7.104)'
         required: false
+      dry_run:
+        description: "'true' builds and smoke-tests only the CUDA legs from the dispatched ref and uploads nothing"
+        required: false
+        default: 'false'
 
 permissions:
   contents: write
@@ -26,6 +37,7 @@ concurrency:
 
 jobs:
   build-linux:
+    if: ${{ inputs.dry_run != 'true' }}
     name: hanzo-engine-${{ matrix.id }}
     runs-on: [${{ matrix.runner }}]
     timeout-minutes: 120
@@ -50,6 +62,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.version || github.ref }}
+
+      - name: Stamp version from tag
+        run: sh scripts/stamp-version.sh "${{ inputs.version || github.ref_name }}"
 
       - name: Toolchain deps
         run: |
@@ -95,31 +110,82 @@ jobs:
           tar -czf "$ASSET" -C "$(dirname "$SRC")" hanzo-engine
           sha256sum "$ASSET" > "$ASSET.sha256"
 
-          api="https://api.github.com/repos/$REPO"
-          uploads="https://uploads.github.com/repos/$REPO"
-          auth=(-H "Authorization: Bearer $TOKEN" -H "Accept: application/vnd.github+json")
-          release_id() {
-            curl -s "${auth[@]}" "$api/releases?per_page=100" \
-              | jq -r --arg t "$TAG" 'first(.[] | select(.tag_name == $t) | .id) // empty'
-          }
-          id="$(release_id)"
-          if [ -z "$id" ]; then
-            id="$(curl -s -X POST "${auth[@]}" \
-              -d "$(jq -nc --arg t "$TAG" '{tag_name:$t,name:$t,draft:true,generate_release_notes:true}')" \
-              "$api/releases" | jq -r '.id // empty')"
-          fi
-          [ -n "$id" ] || id="$(release_id)"
-          [ -n "$id" ] || { echo "could not create or find release $TAG"; exit 1; }
-          for f in "$ASSET" "$ASSET.sha256"; do
-            old="$(curl -s "${auth[@]}" "$api/releases/$id/assets" | jq -r --arg n "$f" '.[] | select(.name==$n) | .id')"
-            [ -n "$old" ] && curl -s -X DELETE "${auth[@]}" "$api/releases/assets/$old" >/dev/null
-            code="$(curl -s -o /tmp/up.json -w '%{http_code}' -X POST "${auth[@]}" \
-              -H "Content-Type: application/octet-stream" \
-              --data-binary @"$f" "$uploads/releases/$id/assets?name=$f")"
-            [ "$code" = "201" ] || { echo "upload $f failed ($code)"; cat /tmp/up.json; exit 1; }
-          done
+          sh scripts/publish-release-asset.sh "$ASSET"
+
+  build-cuda:
+    name: hanzo-engine-linux-arm64-cuda-sm${{ matrix.cap }}
+    runs-on: [self-hosted, gpu, cuda]
+    timeout-minutes: 240
+    container:
+      image: nvidia/cuda:13.0.3-cudnn-devel-ubuntu24.04
+      options: --gpus all
+    strategy:
+      fail-fast: false
+      # The runner also serves production work: one build at a time.
+      max-parallel: 1
+      matrix:
+        cap: ['120', '121']
+    env:
+      CARGO_ENCODED_RUSTFLAGS: ""
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: "0"
+      CARGO_BUILD_JOBS: "6"
+      RAYON_NUM_THREADS: "4"
+      CUDA_COMPUTE_CAP: ${{ matrix.cap }}
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      # No actions/checkout: the CUDA image has no node, which JavaScript actions need.
+      - name: Toolchain deps and checkout
+        env:
+          REF: ${{ inputs.version || github.ref_name }}
+        run: |
+          set -euo pipefail
+          apt-get update
+          apt-get install -y --no-install-recommends build-essential cmake pkg-config curl git jq tar xz-utils ca-certificates libssl-dev python3
+          curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          git config --global --add safe.directory '*'
+          git init -q .
+          git remote add origin "${{ github.server_url }}/${{ github.repository }}.git"
+          git fetch -q --depth=1 origin "$REF"
+          git checkout -q FETCH_HEAD
+          nvcc --version
+          nvidia-smi --query-gpu=name,compute_cap --format=csv
+
+      - name: Stamp version from tag
+        if: ${{ inputs.dry_run != 'true' }}
+        run: sh scripts/stamp-version.sh "${{ inputs.version || github.ref_name }}"
+
+      - name: Build hanzo-engine (cuda, sm_${{ matrix.cap }})
+        run: |
+          set -euo pipefail
+          . "$HOME/.cargo/env"
+          nice -n 10 cargo build --release --package hanzo-cli --bin hanzo-engine --features cuda
+
+      - name: Smoke test
+        run: |
+          set -euo pipefail
+          tag=""
+          [ "${{ inputs.dry_run }}" = true ] || tag="${{ inputs.version || github.ref_name }}"
+          sh scripts/smoke-cuda.sh target/release/hanzo-engine "${{ matrix.cap }}" "$tag"
+
+      - name: Package
+        run: |
+          set -euo pipefail
+          ASSET="hanzo-engine-linux-arm64-cuda-sm${{ matrix.cap }}.tar.gz"
+          tar -czf "$ASSET" -C target/release hanzo-engine
+          sha256sum "$ASSET" > "$ASSET.sha256"
+          cat "$ASSET.sha256"
+
+      - name: Publish to GitHub Releases
+        if: ${{ inputs.dry_run != 'true' }}
+        env:
+          TOKEN: ${{ secrets.GH_PAT }}
+          TAG: ${{ inputs.version || github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: sh scripts/publish-release-asset.sh "hanzo-engine-linux-arm64-cuda-sm${{ matrix.cap }}.tar.gz"
 
   build-darwin:
+    if: ${{ inputs.dry_run != 'true' }}
     name: hanzo-engine-darwin-${{ matrix.arch }}
     runs-on: [metal]
     timeout-minutes: 120
@@ -138,6 +204,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.version || github.ref }}
+      - name: Stamp version from tag
+        run: sh scripts/stamp-version.sh "${{ inputs.version || github.ref_name }}"
+
       - name: Build + package + publish to GitHub Releases
         env:
           TOKEN: ${{ secrets.GH_PAT }}
@@ -155,33 +224,12 @@ jobs:
           COPYFILE_DISABLE=1 tar -czf "$ASSET" -C "$(dirname "$SRC")" hanzo-engine
           shasum -a 256 "$ASSET" > "$ASSET.sha256"
 
-          api="https://api.github.com/repos/$REPO"
-          uploads="https://uploads.github.com/repos/$REPO"
-          auth=(-H "Authorization: Bearer $TOKEN" -H "Accept: application/vnd.github+json")
-          release_id() {
-            curl -s "${auth[@]}" "$api/releases?per_page=100" \
-              | jq -r --arg t "$TAG" 'first(.[] | select(.tag_name == $t) | .id) // empty'
-          }
-          id="$(release_id)"
-          if [ -z "$id" ]; then
-            id="$(curl -s -X POST "${auth[@]}" \
-              -d "$(jq -nc --arg t "$TAG" '{tag_name:$t,name:$t,draft:true,generate_release_notes:true}')" \
-              "$api/releases" | jq -r '.id // empty')"
-          fi
-          [ -n "$id" ] || id="$(release_id)"
-          [ -n "$id" ] || { echo "could not create or find release $TAG"; exit 1; }
-          for f in "$ASSET" "$ASSET.sha256"; do
-            old="$(curl -s "${auth[@]}" "$api/releases/$id/assets" | jq -r --arg n "$f" '.[] | select(.name==$n) | .id')"
-            [ -n "$old" ] && curl -s -X DELETE "${auth[@]}" "$api/releases/assets/$old" >/dev/null
-            code="$(curl -s -o /tmp/up.json -w '%{http_code}' -X POST "${auth[@]}" \
-              -H "Content-Type: application/octet-stream" \
-              --data-binary @"$f" "$uploads/releases/$id/assets?name=$f")"
-            [ "$code" = "201" ] || { echo "upload $f failed ($code)"; cat /tmp/up.json; exit 1; }
-          done
+          sh scripts/publish-release-asset.sh "$ASSET"
 
   release:
     name: release
-    needs: [build-linux, build-darwin]
+    if: ${{ inputs.dry_run != 'true' }}
+    needs: [build-linux, build-darwin, build-cuda]
     runs-on: [linux-amd64]
     steps:
       - name: Publish the draft
