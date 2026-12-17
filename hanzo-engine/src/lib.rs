@@ -918,7 +918,13 @@ impl Hanzo {
         let recurrence_span_layers = pipeline_guard.recurrence_span_layers();
         let masked_diffusion_supported = pipeline_guard.is_masked_diffusion();
         let lsa_min_trigger = attention::LsaConfig::global().map(|c| c.min_trigger());
+        let identity_warm_name = pipeline_guard.name();
         drop(pipeline_guard);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(move || {
+                let _ = resolve_verified_artifact_hashes(&identity_warm_name);
+            });
+        }
         let slots = method.max_seqs();
 
         // cuTile kernels JIT-compile into a thread-local cache, so warmup must run on the engine thread.
@@ -1960,7 +1966,10 @@ impl Hanzo {
         };
         let raw_name = pipeline_name.lock().await.name();
 
-        let (base_model_sha256, tokenizer_sha256) = resolve_verified_artifact_hashes(&raw_name);
+        let (base_model_sha256, tokenizer_sha256) =
+            tokio::task::spawn_blocking(move || resolve_verified_artifact_hashes(&raw_name))
+                .await
+                .map_err(|e| format!("failed to compute verified artifact hashes: {e}"))?;
         let (ple_supported, ple_head_width, ple_hash_fingerprint) = match maybe_handle {
             Some(h) => (true, h.head_width, Some(h.ple_hash_fingerprint)),
             None => (false, 0, None),
