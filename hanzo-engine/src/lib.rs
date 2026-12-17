@@ -518,6 +518,16 @@ pub struct Config {
     pub chat_template: Option<Arc<ChatTemplate>>,
     /// Token ids the tokenizer knows, added tokens included; `None` without a tokenizer.
     pub vocab_size: Option<usize>,
+    /// Recurrent loop limits when compatible loop weights are attached; `None` when unlooped.
+    pub recurrence_limits: Option<recurrence::Limits>,
+    /// Trained pass count of attached loop weights (e.g. `3`); `None` when unlooped.
+    pub recurrence_trained_passes: Option<usize>,
+    /// Number of decoder layers inside the looped core span (`core_end - core_start`).
+    pub recurrence_span_layers: Option<usize>,
+    /// Minimum KV sequence length at which LSA sparse attention triggers (`None` if disabled).
+    pub lsa_min_trigger: Option<usize>,
+    /// `true` when this pipeline natively implements masked-diffusion generation (e.g. LLaDA).
+    pub masked_diffusion_supported: bool,
 }
 
 /// Configuration for recreating a model loader when reloading an unloaded model.
@@ -903,6 +913,11 @@ impl Hanzo {
             .tokenizer()
             .map(|tokenizer| tokenizer.get_vocab_size(true));
         let memory_overlay = pipeline_guard.memory_overlay_handle();
+        let recurrence_limits = pipeline_guard.recurrence();
+        let recurrence_trained_passes = pipeline_guard.recurrence_trained_passes();
+        let recurrence_span_layers = pipeline_guard.recurrence_span_layers();
+        let masked_diffusion_supported = pipeline_guard.is_masked_diffusion();
+        let lsa_min_trigger = attention::LsaConfig::global().map(|c| c.min_trigger());
         drop(pipeline_guard);
         let slots = method.max_seqs();
 
@@ -932,6 +947,11 @@ impl Hanzo {
             indexer_budget,
             chat_template,
             vocab_size,
+            recurrence_limits,
+            recurrence_trained_passes,
+            recurrence_span_layers,
+            lsa_min_trigger,
+            masked_diffusion_supported,
         };
 
         // Shared between engine and EngineInstance so the SDK/HTTP API
