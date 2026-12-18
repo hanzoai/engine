@@ -7,7 +7,7 @@
 #   1. The binary starts and prints its version (and it is the expected one).
 #   2. cuobjdump finds machine code for sm_<cap> and PTX for the same target;
 #      a build without them cannot run on that card, so it fails here.
-#   3. On a runner whose GPU has the same compute capability: `doctor`, and a
+#   3. Only where nvidia-smi works and the GPU has the same compute capability: `doctor`, and a
 #      one-shot generation when a small model is already cached locally.
 #      Nothing is downloaded; a missing model is a logged skip, not a failure.
 set -eu
@@ -35,6 +35,10 @@ printf '%s\n' "$elf" | grep -Eq "sm_${cap}a?\b" \
 printf '%s\n' "$ptx" | grep -Eq "(sm|compute)_${cap}a?\b" \
   || { echo "FAIL: no PTX for ${cap} in $bin" >&2; exit 1; }
 
+if ! nvidia-smi >/dev/null 2>&1; then
+  echo "skip GPU run: no working nvidia-smi on this runner (arch check above passed)"
+  exit 0
+fi
 gpu="$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -1 | tr -d '. \r' || true)"
 if [ "$gpu" != "$cap" ]; then
   echo "skip GPU run: runner GPU is sm_${gpu:-none}, this build targets sm_${cap}"

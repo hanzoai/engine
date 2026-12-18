@@ -3,8 +3,8 @@ name: Release Hanzo Engine
 # Runs on git.hanzo.ai:
 #   * Linux legs run on [linux-amd64] and cross-compile via cargo-zigbuild.
 #   * macOS legs run on [metal] (native Apple Silicon runner) with Metal + Accelerate.
-#   * CUDA legs run on [self-hosted, gpu, cuda] (the arm64 Blackwell runner) inside a CUDA
-#     devel container. A build carries machine code for exactly one compute capability
+#   * CUDA legs run on the ordinary [linux-arm64] runner, installing the CUDA 13 toolkit
+#     (compiling needs nvcc, not a GPU; the GPU smoke runs only where nvidia-smi works). A build carries machine code for exactly one compute capability
 #     (build.rs/bindgen_cuda compile for CUDA_COMPUTE_CAP), so there is one asset per GPU
 #     generation: hanzo-engine-linux-arm64-cuda-sm<cap>.tar.gz. No amd64 CUDA runner exists,
 #     so there is no amd64 CUDA asset.
@@ -114,11 +114,8 @@ jobs:
 
   build-cuda:
     name: hanzo-engine-linux-arm64-cuda-sm${{ matrix.cap }}
-    runs-on: [self-hosted, gpu, cuda]
+    runs-on: ["linux-arm64"]
     timeout-minutes: 240
-    container:
-      image: nvidia/cuda:13.0.3-cudnn-devel-ubuntu24.04
-      options: --gpus all
     strategy:
       fail-fast: false
       # The runner also serves production work: one build at a time.
@@ -134,22 +131,35 @@ jobs:
       CUDA_COMPUTE_CAP: ${{ matrix.cap }}
       DEBIAN_FRONTEND: noninteractive
     steps:
-      # No actions/checkout: the CUDA image has no node, which JavaScript actions need.
+      # nvcc compiles for CUDA_COMPUTE_CAP; compiling needs the toolkit, not a GPU.
+      # Plain git instead of actions/checkout so the leg needs nothing preinstalled.
       - name: Toolchain deps and checkout
         env:
           REF: ${{ inputs.version || github.ref_name }}
         run: |
           set -euo pipefail
-          apt-get update
-          apt-get install -y --no-install-recommends build-essential cmake pkg-config curl git jq tar xz-utils ca-certificates libssl-dev python3
+          sudo=""; [ "$(id -u)" = 0 ] || sudo="sudo"
+          . /etc/os-release
+          [ "$ID" = ubuntu ] || { echo "CUDA toolkit install supports ubuntu runners, got $ID"; exit 1; }
+          distro="ubuntu$(printf '%s' "$VERSION_ID" | tr -d .)"
+          $sudo apt-get update
+          $sudo apt-get install -y --no-install-recommends build-essential cmake pkg-config curl git jq tar xz-utils ca-certificates libssl-dev python3
+          if ! [ -x /usr/local/cuda-13.0/bin/nvcc ]; then
+            curl -fsSLO "https://developer.download.nvidia.com/compute/cuda/repos/$distro/sbsa/cuda-keyring_1.1-1_all.deb"
+            $sudo dpkg -i cuda-keyring_1.1-1_all.deb
+            $sudo apt-get update
+            $sudo apt-get install -y --no-install-recommends cuda-toolkit-13-0
+          fi
+          echo "/usr/local/cuda-13.0/bin" >> "$GITHUB_PATH"
+          echo "CUDA_HOME=/usr/local/cuda-13.0" >> "$GITHUB_ENV"
           curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
           git config --global --add safe.directory '*'
           git init -q .
           git remote add origin "${{ github.server_url }}/${{ github.repository }}.git"
           git fetch -q --depth=1 origin "$REF"
           git checkout -q FETCH_HEAD
-          nvcc --version
-          nvidia-smi --query-gpu=name,compute_cap --format=csv
+          /usr/local/cuda-13.0/bin/nvcc --version
+          nvidia-smi --query-gpu=name,compute_cap --format=csv || echo "no GPU on this runner; compile and cuobjdump checks only"
 
       - name: Stamp version from tag
         if: ${{ inputs.dry_run != 'true' }}
