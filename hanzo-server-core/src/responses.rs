@@ -1669,6 +1669,7 @@ async fn parse_openresponses_request(
         enable_thinking: None,
         truncate_sequence,
         passes: None,
+        loop_mode: None,
         adaptive_recurrence: None,
         execution_mode: None,
         reasoning_effort: None,
@@ -1739,12 +1740,12 @@ pub async fn create_response(
     };
     let model_id = dispatch.effective_model_id.clone();
 
-    let model_name = defaults
-        .served_name
+    let resolved_served_name = defaults.served_name_for_request(&oairequest.model);
+    let model_name = resolved_served_name
         .clone()
         .unwrap_or_else(|| oairequest.model.clone());
     let framing = Framing {
-        model: defaults.served_name.clone(),
+        model: resolved_served_name,
         include_usage: false,
         single_call: oairequest.parallel_tool_calls == Some(false),
         structured: false,

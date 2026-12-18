@@ -42,20 +42,34 @@ To cut a release:
    Docker) and the `build_cpu.yaml` / `build_cuda.yaml` / `build_rocm.yaml` image builds.
 5. For the Homebrew cask, run `brew_release.yml` (`workflow_dispatch`) with the new tag.
 
-## Binary assets (`release.yml`)
+## Factory binary releases
 
-Every `v*` tag builds, checksums and uploads `hanzo-engine-<os>-<arch>.tar.gz` (+ `.sha256`) for
-linux-amd64, linux-arm64 (CPU), darwin-arm64/amd64 (Metal) and, from the `[self-hosted, gpu, cuda]`
-runner, `hanzo-engine-linux-arm64-cuda-sm120.tar.gz` and `...-sm121.tar.gz` (`--features cuda`).
-A CUDA build carries machine code for one compute capability only (`CUDA_COMPUTE_CAP`), so each GPU
-generation has its own asset; `hanzo.sh/engine` picks one from `nvidia-smi`. There is no amd64 CUDA
-asset because no amd64 CUDA runner exists. Each CUDA leg fails unless `cuobjdump` finds its `sm_<cap>`
-code in the binary.
+The active binary workflow is `.hanzo/workflows/release.yml`. Factory runs it on
+version tags and on manual dispatch. It resolves a tag once and builds that
+commit in a separate checkout. The workflow uses the CLI's existing
+`HANZO_ENGINE_VERSION` setting so it can rebuild an older tag without changing
+the source tree or updating Cargo.lock for version stamping.
 
-The workflow stamps `[workspace.package] version` from the tag before building
-(`scripts/stamp-version.sh`), and the CUDA smoke test fails if `--version` differs from the tag.
-`workflow_dispatch` with `dry_run: 'true'` builds and smoke-tests only the CUDA legs from the dispatched
-ref and uploads nothing.
+- The Linux CPU targets are amd64 and arm64. The Vulkan and ROCm targets are
+  amd64. Metal targets both Darwin architectures.
+- The ARM64 CUDA 13 job calls `scripts/build-cuda-release.sh --universal`.
+  Its output is `hanzo-engine-linux-arm64-cuda.tar.gz`. The build checks the
+  cubins and compute_80 PTX. A compatible GPU enables a runtime diagnostic.
+  Generation requires a local model. A compile-only job cannot measure inference.
+- Each tarball includes the binary, LICENSE, LICENSE-APACHE and NOTICE.
+  Each job supplies a checksum and the Git commit it built.
+
+Manual dispatch defaults to a CUDA dry run of the selected ref. Supply
+`version` to test an existing tag, and set `all_platforms=true` to build every
+target. Dry runs do not upload assets. A manual publication requires the
+workflow on main, an existing version tag and `dry_run=false`.
+
+Only the final job receives the GitHub release credential. It checks both Git
+remotes, the commit's `hanzo/ci` status, reported checks and the seven asset
+pairs. It repeats the tag and CI checks before publishing. A retry can reuse
+byte-identical draft assets. A conflicting asset or an existing public release
+stops the job without deleting files. Run `node --test scripts/release-checks.test.cjs`
+to exercise the release checks locally.
 
 ## CI gate (`ci.yml`)
 

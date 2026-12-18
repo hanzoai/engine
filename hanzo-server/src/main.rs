@@ -109,9 +109,13 @@ struct Args {
     #[arg(long = "pa-ctxt-len")]
     paged_ctxt_len: Option<usize>,
 
-    /// PagedAttention KV cache type (auto or f8e4m3).
+    /// PagedAttention KV cache type (`auto`, `fp8`/`f8e4m3`, `int8`, `q4`/`int4`, `q3`/`turboquant`/`polar`).
     /// Defaults to `auto`.
-    #[arg(long = "pa-cache-type", value_parser = parse_cache_type)]
+    #[arg(
+        long = "pa-cache-type",
+        visible_alias = "kv-cache-dtype",
+        value_parser = parse_cache_type
+    )]
     cache_type: Option<PagedCacheType>,
 
     /// Block size (number of tokens per block) for PagedAttention. If this is not set and the device is CUDA, it will default to 32.
@@ -392,7 +396,7 @@ async fn main() -> Result<()> {
             config,
             default_model_id,
         } => {
-            if defaults.served_name.is_some() {
+            if defaults.has_served_names() {
                 anyhow::bail!("--served-model-name names one model; a multi-model config names each with its model_id");
             }
             // Multi-model mode
@@ -451,14 +455,22 @@ async fn main() -> Result<()> {
                 .with_paged_ctxt_len_optional(args.paged_ctxt_len)
                 .with_paged_attn_block_size_optional(args.paged_attn_block_size)
                 .with_mcp_config_optional(mcp_config)
-                .with_model_id_override_optional(defaults.served_name.clone())
+                .with_model_id_override_optional(defaults.primary_served_name().map(str::to_string))
                 .with_paged_attn_cache_type(args.cache_type.unwrap_or_default());
 
             if let Some(model) = args.search_embedding_model {
                 builder = builder.with_search_embedding_model(model);
             }
 
-            builder.build().await?
+            let hanzo = builder.build().await?;
+            if let Some(primary) = defaults.primary_served_name() {
+                for extra in defaults.extra_served_names() {
+                    hanzo
+                        .register_model_alias(extra.clone(), primary)
+                        .map_err(anyhow::Error::msg)?;
+                }
+            }
+            hanzo
         }
     };
 
@@ -504,8 +516,8 @@ async fn main() -> Result<()> {
         let listener = tokio::net::TcpListener::bind(format!("{ip}:{port}")).await?;
 
         let default_zen7_model = defaults
-            .served_name
-            .clone()
+            .primary_served_name()
+            .map(str::to_string)
             .or_else(|| hanzo.get_default_model_id().ok().flatten());
         let kai_cfg = KaiConfig {
             models: args.kai_models,

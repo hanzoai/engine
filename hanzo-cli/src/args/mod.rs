@@ -25,7 +25,7 @@ use std::str::FromStr;
 /// Fast LLM inference engine
 #[derive(Parser)]
 #[command(name = "hanzo")]
-#[command(version = concat!(env!("CARGO_PKG_VERSION"), " (", env!("HANZO_ENGINE_COMMIT"), ")"), about, long_about = None)]
+#[command(version = concat!(env!("HANZO_ENGINE_VERSION"), " (", env!("HANZO_ENGINE_COMMIT"), ")"), about, long_about = None)]
 #[command(propagate_version = true)]
 pub struct Cli {
     #[command(subcommand)]
@@ -173,6 +173,10 @@ pub enum Command {
         /// Emit a TOML config file with the recommended settings
         #[arg(long)]
         emit_config: Option<PathBuf>,
+
+        /// Declarative live serving sweep options (matrix, TOML spec, dry-run, multi-GPU)
+        #[command(flatten)]
+        sweep: crate::commands::TuneSweepArgs,
     },
 
     /// Check a served model against written behaviour cases
@@ -911,6 +915,12 @@ pub struct RuntimeOptions {
     #[serde(default = "default_prefix_cache_n")]
     pub prefix_cache_n: usize,
 
+    /// Maximum prompt tokens executed per yielded paged-attention prefill step
+    /// (default 4096; also reads `HANZO_PREFILL_CHUNK_SIZE` / `ENGINE_PREFILL_CHUNK_SIZE`).
+    #[arg(long)]
+    #[serde(default)]
+    pub prefill_chunk_size: Option<usize>,
+
     /// Custom chat template file (.json or .jinja)
     #[arg(long, short)]
     #[serde(default)]
@@ -1145,6 +1155,11 @@ pub struct BenchRuntimeOptions {
     /// Disable KV cache entirely
     #[arg(long)]
     pub no_kv_cache: bool,
+
+    /// Maximum prompt tokens executed per yielded paged-attention prefill step
+    /// (default 4096; also reads `HANZO_PREFILL_CHUNK_SIZE` / `ENGINE_PREFILL_CHUNK_SIZE`).
+    #[arg(long)]
+    pub prefill_chunk_size: Option<usize>,
 
     /// Path to a MatFormer config (CSV/JSON describing available slices). See model card.
     #[arg(long)]
@@ -1423,6 +1438,7 @@ impl Default for RuntimeOptions {
             max_seqs: 32,
             no_kv_cache: false,
             prefix_cache_n: 16,
+            prefill_chunk_size: None,
             chat_template: None,
             jinja_explicit: None,
             matformer_config_path: None,

@@ -239,26 +239,6 @@ impl GdnLayerCache {
                 return Ok(out);
             }
         }
-        #[cfg(feature = "cuda")]
-        if q.device().is_cuda() && !gdn_force_portable() && seq_len > 0 {
-            let (out, rec_trail) =
-                recurrence_cuda_with_trail(q, k, v, g, beta, &mut self.recurrent_state)?;
-            trail.recurrent = rec_trail;
-            trail.delta_tape = None;
-            return Ok(out);
-        }
-        #[cfg(feature = "metal")]
-        if q.device().is_metal()
-            && !gdn_force_portable()
-            && seq_len > 0
-            && matches!(q.dim(D::Minus1)?, 64 | 128)
-        {
-            let (out, rec_trail) =
-                recurrence_metal_with_trail(q, k, v, g, beta, &mut self.recurrent_state)?;
-            trail.recurrent = rec_trail;
-            trail.delta_tape = None;
-            return Ok(out);
-        }
         // Portable fallback: one position at a time, copying the state after each.
         trail.recurrent = Vec::with_capacity(seq_len);
         trail.delta_tape = None;
@@ -349,12 +329,22 @@ pub fn forward_pooled(
             "Hybrid layer {layer_idx}: a new sequence shares a forward with a continuing one."
         );
     }
-    let (conv_state, recurrent_state) = match &slots {
-        PoolSlots::One { slot, .. } => (
+    let contiguous_range = match &slots {
+        PoolSlots::Many { host, .. } if !pool.conv_state.device().is_cuda() => {
+            contiguous_slot_range(host)
+        }
+        _ => None,
+    };
+    let (conv_state, recurrent_state) = match (&slots, contiguous_range) {
+        (PoolSlots::One { slot, .. }, _) => (
             pool.conv_state.narrow(0, *slot, 1)?,
             pool.recurrent_state.narrow(0, *slot, 1)?,
         ),
-        PoolSlots::Many { device, .. } => (
+        (PoolSlots::Many { .. }, Some((start, len))) => (
+            pool.conv_state.narrow(0, start, len)?,
+            pool.recurrent_state.narrow(0, start, len)?,
+        ),
+        (PoolSlots::Many { device, .. }, None) => (
             pool.gather_conv_state(device)?,
             pool.gather_recurrent_state(device)?,
         ),
@@ -373,8 +363,8 @@ pub fn forward_pooled(
     // a tensor onto its own storage.
     let conv = !shares_storage(&cache.conv_state, &pool.conv_state);
     let recurrent = !shares_storage(&cache.recurrent_state, &pool.recurrent_state);
-    match &slots {
-        PoolSlots::One { slot, .. } => {
+    match (&slots, contiguous_range) {
+        (PoolSlots::One { slot, .. }, _) => {
             if conv {
                 let conv = cache.conv_state.to_dtype(pool.conv_state.dtype())?;
                 pool.conv_state.slice_set(&conv.contiguous()?, 0, *slot)?;
@@ -387,12 +377,25 @@ pub fn forward_pooled(
                     .slice_set(&state.contiguous()?, 0, *slot)?;
             }
         }
-        PoolSlots::Many { host, .. } => {
+        (PoolSlots::Many { .. }, Some((start, _))) => {
             if conv {
-                pool.scatter_conv_state(host, &cache.conv_state)?;
+                let conv = cache.conv_state.to_dtype(pool.conv_state.dtype())?;
+                pool.conv_state.slice_set(&conv.contiguous()?, 0, start)?;
             }
             if recurrent {
-                pool.scatter_recurrent_state(host, &cache.recurrent_state)?;
+                let state = cache
+                    .recurrent_state
+                    .to_dtype(pool.recurrent_state.dtype())?;
+                pool.recurrent_state
+                    .slice_set(&state.contiguous()?, 0, start)?;
+            }
+        }
+        (PoolSlots::Many { device, host }, None) => {
+            if conv {
+                pool.scatter_conv_state_indexed(device, host, &cache.conv_state)?;
+            }
+            if recurrent {
+                pool.scatter_recurrent_state_indexed(device, host, &cache.recurrent_state)?;
             }
         }
     }
@@ -410,6 +413,59 @@ pub fn forward_pooled(
     Ok(out)
 }
 
+/// Direct in-place pool-indexed forward for single-token `PoolSlots::Many` decode (`seq == 1`,
+/// `trail == false`, continuing sequences `offset > 0`).
+///
+/// Hands the full `pool.conv_state` / `pool.recurrent_state` tensors plus GPU `slot_indices`
+/// directly to `forward`, eliminating all gather/scatter VRAM traffic (~1–2 GB/tok at `B=8` across
+/// 30 GDN layers) and keeping the step 100% CUDA-graph-capturable across arbitrary slot permutations.
+#[cfg_attr(not(any(feature = "cuda", feature = "rocm")), allow(dead_code))]
+pub fn forward_pooled_direct(
+    pool: &mut RecurrentStatePool,
+    device_slots: &Tensor,
+    host_slots: &[u32],
+    layer_idx: usize,
+    forward: impl FnOnce(&Tensor, &mut Tensor, &Tensor) -> Result<Tensor>,
+) -> Result<Tensor> {
+    if host_slots.is_empty() {
+        hanzo_ml::bail!("Hybrid recurrent state indices are empty.");
+    }
+    let start_offsets: Vec<usize> = host_slots
+        .iter()
+        .map(|&id| pool.get_seqlen_offset(id as usize))
+        .collect();
+    let first_offset = start_offsets[0];
+    pool.ensure_materialized()?;
+    if first_offset == 0 || start_offsets.iter().any(|&o| o == 0) {
+        hanzo_ml::bail!(
+            "Hybrid layer {layer_idx}: forward_pooled_direct requires continuing sequences (offset > 0)."
+        );
+    }
+    let out = forward(&pool.conv_state, &mut pool.recurrent_state, device_slots)?;
+    for (&id, &offset) in host_slots.iter().zip(&start_offsets) {
+        pool.set_seqlen_offset(id as usize, offset + 1);
+    }
+    pool.set_trail(None);
+    Ok(out)
+}
+
+/// Returns `Some((start, len))` when `slots` is a non-empty contiguous ascending run
+/// `[start, start + 1, ..., start + len - 1]`, allowing a zero-copy `narrow` view on non-CUDA
+/// backends instead of gather/scatter.
+fn contiguous_slot_range(slots: &[u32]) -> Option<(usize, usize)> {
+    let &first = slots.first()?;
+    let start = first as usize;
+    if slots
+        .iter()
+        .enumerate()
+        .all(|(i, &s)| s as usize == start + i)
+    {
+        Some((start, slots.len()))
+    } else {
+        None
+    }
+}
+
 /// Whether two tensors are views of one storage.
 fn shares_storage(a: &Tensor, b: &Tensor) -> bool {
     let (a, _) = a.storage_and_layout();
@@ -422,9 +478,28 @@ fn shares_storage(a: &Tensor, b: &Tensor) -> bool {
 pub fn l2_norm(x: &Tensor, eps: f64) -> Result<Tensor> {
     // x * rsqrt(sum(x^2) + eps), expressed via the fused rms_norm kernel
     // (x * rsqrt(mean(x^2) + e) * w): w = 1/sqrt(n), e = eps/n makes it exact.
+    // Cache the constant `1/sqrt(n)` weight per `(n, dtype, device)` so multi-token
+    // GDN decode / speculative verify doesn't allocate 60 GPU buffers + 60 affine
+    // kernels per forward pass (and stays CUDA-graph safe).
+    static WEIGHT_CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<(usize, DType, hanzo_ml::DeviceLocation), Tensor>>,
+    > = std::sync::OnceLock::new();
     let n = x.dim(D::Minus1)?;
-    let scale = (n as f64).sqrt().recip();
-    let weight = Tensor::ones(n, x.dtype(), x.device())?.affine(scale, 0.0)?;
+    let dtype = x.dtype();
+    let dev = x.device();
+    let key = (n, dtype, dev.location());
+    let weight = {
+        let cache = WEIGHT_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(w) = guard.get(&key) {
+            w.clone()
+        } else {
+            let scale = (n as f64).sqrt().recip();
+            let w = Tensor::ones(n, dtype, dev)?.affine(scale, 0.0)?;
+            guard.insert(key, w.clone());
+            w
+        }
+    };
     hanzo_nn::ops::rms_norm(&x.contiguous()?, &weight, (eps / n as f64) as f32)
 }
 
@@ -497,16 +572,19 @@ pub fn gated_delta_rule_recurrence(
     if state.device().is_rocm() {
         return recurrence_rocm(q, k, v, g, beta, state);
     }
-    // The Vulkan single-step kernel (gdn_step_vulkan) isn't ported to canonical hanzo-ml yet, so
-    // don't intercept the Vulkan decode path -- fall through to recurrence_portable, which is
-    // documented to "serve CPU, Vulkan, and any backend without a fused kernel".
+    #[cfg(feature = "vulkan")]
+    if state.device().is_vulkan()
+        && q.dim(1)? == 1
+        && state.dtype() == DType::F32
+        && q.dim(3)? <= crate::vulkan::gdn::VULKAN_GDN_STEP_MAX_K
+    {
+        return recurrence_vulkan_step(q, k, v, g, beta, state);
+    }
     recurrence_portable(q, k, v, g, beta, state)
 }
 
-/// Native Vulkan single decode step (seq==1). q,k,v,g,beta arrive (1, 1, v_heads, ..); the state
-/// (1, v_heads, k_dim, v_dim) is updated in place in VRAM. Applies the 1/sqrt(k_dim) q-scale that
-/// the portable scan does internally, then returns y (1, 1, v_heads, v_dim).
-#[allow(dead_code)]
+/// Native Vulkan single decode step (seq==1) fallback when canonical DSL does not apply.
+#[cfg(feature = "vulkan")]
 fn recurrence_vulkan_step(
     q: &Tensor,
     k: &Tensor,
@@ -746,51 +824,6 @@ fn recurrence_dsl_with_trail(
         .map(|t| trail_all.narrow(0, t, 1)?.reshape((b, nh, kd, vd)))
         .collect::<Result<Vec<_>>>()?;
     Ok(Some((out, states)))
-}
-
-#[cfg(feature = "cuda")]
-fn recurrence_cuda_with_trail(
-    q: &Tensor,
-    k: &Tensor,
-    v: &Tensor,
-    g: &Tensor,
-    beta: &Tensor,
-    state: &mut Tensor,
-) -> Result<(Tensor, Vec<Tensor>)> {
-    let (b, s_len, nh, kd) = q.dims4()?;
-    let vd = v.dim(D::Minus1)?;
-    let (q_bh, k_bh, v_bh, g_bh, beta_bh, mut s) = recurrence_flatten(q, k, v, g, beta, state)?;
-    let (out_bh, trail_all) = crate::cuda::gdn::gated_delta_rule_recurrence_with_trail_cuda(
-        &q_bh, &k_bh, &v_bh, &g_bh, &beta_bh, &mut s,
-    )?;
-    let out = recurrence_unflatten(&out_bh, &s, q, v, state)?;
-    let states = (0..s_len)
-        .map(|t| trail_all.narrow(0, t, 1)?.reshape((b, nh, kd, vd)))
-        .collect::<Result<Vec<_>>>()?;
-    Ok((out, states))
-}
-
-/// Fused Metal recurrence with per-step state trail recording (mirrors `recurrence_cuda_with_trail`).
-#[cfg(feature = "metal")]
-fn recurrence_metal_with_trail(
-    q: &Tensor,
-    k: &Tensor,
-    v: &Tensor,
-    g: &Tensor,
-    beta: &Tensor,
-    state: &mut Tensor,
-) -> Result<(Tensor, Vec<Tensor>)> {
-    let (b, s_len, nh, kd) = q.dims4()?;
-    let vd = v.dim(D::Minus1)?;
-    let (q_bh, k_bh, v_bh, g_bh, beta_bh, mut s) = recurrence_flatten(q, k, v, g, beta, state)?;
-    let (out_bh, trail_all) = crate::metal::gdn::gated_delta_rule_recurrence_with_trail_metal(
-        &q_bh, &k_bh, &v_bh, &g_bh, &beta_bh, &mut s,
-    )?;
-    let out = recurrence_unflatten(&out_bh, &s, q, v, state)?;
-    let states = (0..s_len)
-        .map(|t| trail_all.narrow(0, t, 1)?.reshape((b, nh, kd, vd)))
-        .collect::<Result<Vec<_>>>()?;
-    Ok((out, states))
 }
 
 /// Fused Metal recurrence (mirrors the CUDA layout-native prefill path).
@@ -1340,8 +1373,14 @@ impl GatedDeltaNet {
             }
         }
 
-        // Native Vulkan single decode step: conv_state stays in VRAM, no per-token readback.
-        if x.device().is_vulkan() && x.dtype() == DType::F32 && x.dim(0)? == 1 && x.dim(1)? == 1 {
+        // Native Vulkan single decode step fallback when canonical DSL does not apply.
+        #[cfg(feature = "vulkan")]
+        if x.device().is_vulkan()
+            && x.dtype() == DType::F32
+            && x.dim(0)? == 1
+            && x.dim(1)? == 1
+            && self.conv_kernel_size <= crate::vulkan::gdn::VULKAN_GDN_CONV_MAX_K
+        {
             let weight = self
                 .conv1d_weight
                 .squeeze(1)?
@@ -1425,7 +1464,15 @@ impl GatedDeltaNet {
     /// Full sequence causal conv1d for prefill.
     fn causal_conv1d_full(&self, x: &Tensor, cache: &mut GdnLayerCache) -> Result<Tensor> {
         let (batch_size, seq_len, conv_dim) = x.dims3()?;
-        if hanzo_ml::quantized::dsl::gdn_impl() == hanzo_ml::quantized::dsl::QkImpl::Dsl {
+        if hanzo_ml::quantized::dsl::select_impl(
+            hanzo_ml::quantized::dsl::QkBackend::from_device(x.device()),
+            hanzo_ml::quantized::dsl::QkOp::Gdn {
+                seq_len,
+                k_dim: 128,
+                v_dim: 128,
+            },
+        ) == hanzo_ml::quantized::dsl::QkImpl::Dsl
+        {
             let x_raw_t = x.transpose(1, 2)?.contiguous()?;
             if let Some((out_t, new_state)) = hanzo_ml::gdn::try_conv1d_stateful(
                 &x_raw_t,
@@ -1587,6 +1634,95 @@ mod tests {
         assert_eq!(conv, vec![1.0; 6]);
         assert_eq!(state, vec![2.0; 2]);
         assert_eq!(pool.get_seqlen_offset(slot), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn contiguous_slot_range_detection_and_pooled_parity() -> Result<()> {
+        assert_eq!(contiguous_slot_range(&[]), None);
+        assert_eq!(contiguous_slot_range(&[2]), Some((2, 1)));
+        assert_eq!(contiguous_slot_range(&[0, 1, 2, 3]), Some((0, 4)));
+        assert_eq!(contiguous_slot_range(&[3, 4, 5]), Some((3, 3)));
+        assert_eq!(contiguous_slot_range(&[0, 2, 1]), None);
+        assert_eq!(contiguous_slot_range(&[1, 1]), None);
+
+        let dev = Device::Cpu;
+        let cfg = RecurrentLayerConfig {
+            conv_dim: 2,
+            conv_width: 3,
+            state_dims: vec![2],
+            conv_dtype: DType::F32,
+            state_dtype: DType::F32,
+        };
+        let mut pool_contig = RecurrentStatePool::new_with_capacity(cfg.clone(), &dev, 6)?;
+        let mut pool_perm = RecurrentStatePool::new_with_capacity(cfg, &dev, 6)?;
+        let c_slots = [1u32, 2, 3];
+        let p_slots = [4u32, 0, 2];
+        let c_dev = Tensor::from_slice(&c_slots, c_slots.len(), &dev)?;
+        let p_dev = Tensor::from_slice(&p_slots, p_slots.len(), &dev)?;
+
+        let step = |cache: &mut GdnLayerCache| -> Result<Tensor> {
+            cache.conv_state = (&cache.conv_state + 1.5f64)?;
+            cache.recurrent_state = (&cache.recurrent_state + 2.25f64)?;
+            cache.seqlen_offset += 1;
+            Ok(cache.recurrent_state.clone())
+        };
+        let y_c = forward_pooled(
+            &mut pool_contig,
+            PoolSlots::Many {
+                device: &c_dev,
+                host: &c_slots,
+            },
+            0,
+            false,
+            step,
+        )?;
+        let y_p = forward_pooled(
+            &mut pool_perm,
+            PoolSlots::Many {
+                device: &p_dev,
+                host: &p_slots,
+            },
+            0,
+            false,
+            step,
+        )?;
+        assert_eq!(
+            y_c.flatten_all()?.to_vec1::<f32>()?,
+            y_p.flatten_all()?.to_vec1::<f32>()?
+        );
+        for (&cs, &ps) in c_slots.iter().zip(&p_slots) {
+            assert_eq!(
+                pool_contig
+                    .conv_state
+                    .i(cs as usize)?
+                    .flatten_all()?
+                    .to_vec1::<f32>()?,
+                pool_perm
+                    .conv_state
+                    .i(ps as usize)?
+                    .flatten_all()?
+                    .to_vec1::<f32>()?,
+            );
+            assert_eq!(
+                pool_contig
+                    .recurrent_state
+                    .i(cs as usize)?
+                    .flatten_all()?
+                    .to_vec1::<f32>()?,
+                pool_perm
+                    .recurrent_state
+                    .i(ps as usize)?
+                    .flatten_all()?
+                    .to_vec1::<f32>()?,
+            );
+            assert_eq!(pool_contig.get_seqlen_offset(cs as usize), 1);
+            assert_eq!(pool_perm.get_seqlen_offset(ps as usize), 1);
+        }
+        assert_eq!(
+            pool_contig.conv_state.i(0)?.flatten_all()?.to_vec1::<f32>()?,
+            vec![0.0; 6]
+        );
         Ok(())
     }
 
@@ -3098,10 +3234,10 @@ mod tests {
         }
         let ref_out = Tensor::cat(&ref_outs, 1)?;
 
-        // 2) Old full-snapshot Metal trail (`S=16` full [BH, K, V] copies).
+        // 2) Full-snapshot DSL trail (`S=16` full [BH, K, V] copies via canonical DSL).
         let mut old_state = s0.copy()?;
-        let (old_out, old_trail) =
-            recurrence_metal_with_trail(&q, &k, &v, &g, &beta, &mut old_state)?;
+        let (old_out, old_trail) = recurrence_dsl_with_trail(&q, &k, &v, &g, &beta, &mut old_state)?
+            .expect("canonical DSL gdn_scan_trail available on Metal");
 
         // 3) New GdnDeltaTape via GdnLayerCache::recurrence.
         let mut cache = GdnLayerCache {
@@ -3174,7 +3310,7 @@ mod tests {
         // Warmup both paths.
         for _ in 0..3 {
             let mut st_old = s0.copy()?;
-            let _ = recurrence_metal_with_trail(&q, &k, &v, &g, &beta, &mut st_old)?;
+            let _ = recurrence_dsl_with_trail(&q, &k, &v, &g, &beta, &mut st_old)?;
             let mut c_new = GdnLayerCache {
                 conv_state: Tensor::zeros((b, 4, 3), DType::F32, &dev)?,
                 recurrent_state: s0.copy()?,
@@ -3193,7 +3329,8 @@ mod tests {
         let t0 = Instant::now();
         for _ in 0..iters {
             for st in &mut old_states {
-                let (_o, _tr) = recurrence_metal_with_trail(&q, &k, &v, &g, &beta, st)?;
+                let (_o, _tr) = recurrence_dsl_with_trail(&q, &k, &v, &g, &beta, st)?
+                    .expect("canonical DSL gdn_scan_trail available on Metal");
             }
         }
         dev.synchronize()?;

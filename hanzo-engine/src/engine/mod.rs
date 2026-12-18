@@ -274,6 +274,7 @@ impl Engine {
             None => None,
         };
 
+        let max_num_seqs = config.max_seqs();
         let scheduler = config.into_scheduler();
 
         // Configure prefix caching on the scheduler based on the global no_prefix_cache flag
@@ -286,6 +287,58 @@ impl Engine {
         });
 
         let has_paged_attention = get_mut_arcmutex!(scheduler).kv_cache_manager().is_some();
+
+        // Bound hybrid recurrent-state pool capacity to available VRAM headroom + `max_num_seqs`
+        // so concurrent bursts queue cleanly in `scheduler.waiting` instead of OOM-failing during
+        // unbounded pool doubling.
+        if !no_kv_cache && has_paged_attention {
+            let env_override = crate::engine_env_var(
+                "ENGINE_RECURRENT_POOL_MAX_SLOTS",
+                "HANZO_RECURRENT_POOL_MAX_SLOTS",
+            )
+            .ok()
+            .and_then(|raw| raw.trim().parse::<usize>().ok())
+            .filter(|&n| n >= 1);
+
+            let bounded_cap = {
+                let pipeline_guard = get_mut_arcmutex!(pipeline);
+                if pipeline_guard.has_hybrid_cache() {
+                    let device = pipeline_guard.device();
+                    let mut hybrid_cache = pipeline_guard.cache().hybrid();
+                    let per_slot = hybrid_cache.per_slot_recurrent_bytes();
+                    let current_slots = hybrid_cache.min_recurrent_capacity();
+                    let available_vram = if device.is_cpu() {
+                        usize::MAX
+                    } else {
+                        crate::MemoryUsage
+                            .query(&device)
+                            .map(|m| m.available())
+                            .unwrap_or(usize::MAX)
+                    };
+                    let cap = crate::kv_cache::compute_safe_recurrent_pool_cap(
+                        available_vram,
+                        per_slot,
+                        current_slots,
+                        max_num_seqs,
+                        env_override,
+                    );
+                    hybrid_cache.set_max_recurrent_slots(Some(cap));
+                    tracing::info!(
+                        max_recurrent_slots = cap,
+                        max_num_seqs,
+                        per_slot_mib = per_slot / (1024 * 1024),
+                        current_slots,
+                        "Configured bounded hybrid recurrent-state pool capacity"
+                    );
+                    Some(cap)
+                } else {
+                    None
+                }
+            };
+            if let Some(cap) = bounded_cap {
+                get_mut_arcmutex!(scheduler).set_max_recurrent_slots(Some(cap));
+            }
+        }
 
         // Build the prefix cacher, optionally attaching a disk-backed KV spill
         // store. Opt in via ENGINE_KV_SPILL_DIR (budget via ENGINE_KV_SPILL_BUDGET_MB,
@@ -670,15 +723,86 @@ impl Engine {
                     }
                 }
                 SchedulerOutput::PagedAttention { mut output } => {
+                    // Release any recurrent slots freed by preemptions during `schedule()`
+                    // immediately so newly admitted prompts can reuse them without growing.
+                    {
+                        let preempted_slots = scheduler.take_preempted_recurrent_indices();
+                        if !preempted_slots.is_empty() {
+                            let pipeline = get_mut_arcmutex!(self.pipeline);
+                            if !pipeline.get_metadata().no_kv_cache && pipeline.has_hybrid_cache() {
+                                let mut hybrid_cache = pipeline.cache().hybrid();
+                                for idx in preempted_slots {
+                                    hybrid_cache.free_seq(idx);
+                                }
+                            }
+                        }
+                    }
+
                     if !output.scheduled.is_empty() {
                         let is_prompt = get_mut_arcmutex!(output.scheduled[0]).is_prompt();
+
+                        // Allocate hybrid recurrent-state slots on admission (never eagerly on
+                        // arrival). If the pool has hit its VRAM/capacity ceiling, cleanly requeue
+                        // overflow prompts back into `scheduler.waiting` instead of OOM-failing.
+                        if is_prompt {
+                            let has_hybrid = {
+                                let pipeline = get_mut_arcmutex!(self.pipeline);
+                                !pipeline.get_metadata().no_kv_cache && pipeline.has_hybrid_cache()
+                            };
+                            if has_hybrid {
+                                let mut admitted = Vec::with_capacity(output.scheduled.len());
+                                let mut deferred_ids = Vec::new();
+                                let mut new_slot_cap = None;
+                                {
+                                    let pipeline = get_mut_arcmutex!(self.pipeline);
+                                    let mut hybrid_cache = pipeline.cache().hybrid();
+                                    for seq in output.scheduled.drain(..) {
+                                        let mut seq_guard = get_mut_arcmutex!(seq);
+                                        if seq_guard.recurrent_state_idx().is_none() {
+                                            if let Some(slot_idx) = hybrid_cache.allocate_seq() {
+                                                seq_guard.set_recurrent_state_idx(Some(slot_idx));
+                                                drop(seq_guard);
+                                                admitted.push(seq);
+                                            } else {
+                                                deferred_ids.push(*seq_guard.id());
+                                                new_slot_cap =
+                                                    Some(hybrid_cache.min_recurrent_capacity().max(1));
+                                                drop(seq_guard);
+                                            }
+                                        } else {
+                                            drop(seq_guard);
+                                            admitted.push(seq);
+                                        }
+                                    }
+                                }
+                                output.scheduled = admitted;
+                                if let Some(cap) = new_slot_cap {
+                                    scheduler.set_max_recurrent_slots(Some(cap));
+                                }
+                                if !deferred_ids.is_empty() {
+                                    tracing::warn!(
+                                        deferred = deferred_ids.len(),
+                                        cap = new_slot_cap.unwrap_or(0),
+                                        "Recurrent state pool at capacity; requeueing excess prompt(s) cleanly to waiting queue"
+                                    );
+                                    scheduler.requeue_prefill_ids(&deferred_ids);
+                                }
+                                if output.scheduled.is_empty() {
+                                    drop(scheduler);
+                                    continue 'lp;
+                                }
+                            }
+                        }
+
                         self.logger.beat(if is_prompt {
                             Phase::Prefill
                         } else {
                             Phase::Decode
                         });
 
-                        // Record prompt timing BEFORE step() so it's available if response is sent inside step()
+                        // Record prompt timing BEFORE step() on the first chunk so it's available
+                        // if a response is sent inside step(), and keep the original start instant
+                        // intact across subsequent yielded prefill chunks.
                         if is_prompt {
                             let now = SystemTime::now()
                                 .duration_since(UNIX_EPOCH)
@@ -686,9 +810,11 @@ impl Engine {
                                 .as_millis();
                             for seq in output.scheduled.iter() {
                                 let mut seq_guard = get_mut_arcmutex!(seq);
-                                seq_guard.prompt_timestamp = Some(now);
-                                // Start the timer using Instant for accurate duration measurement
-                                seq_guard.set_step_start_instant();
+                                if !seq_guard.prefill_started() {
+                                    seq_guard.prompt_timestamp = Some(now);
+                                    // Start the timer using Instant for accurate duration measurement
+                                    seq_guard.set_step_start_instant();
+                                }
                             }
                         }
 
@@ -701,6 +827,7 @@ impl Engine {
                         let mut guards_mut =
                             guards.iter_mut().map(|seq| &mut **seq).collect::<Vec<_>>();
 
+                        let pre_step_offsets: Vec<usize>;
                         let res = {
                             let mut pipeline = get_mut_arcmutex!(self.pipeline);
 
@@ -714,6 +841,11 @@ impl Engine {
                                 let kv_cache_manager = scheduler.kv_cache_manager().unwrap();
 
                                 for seq in guards_mut.iter_mut() {
+                                    // Continuing a yielded multi-chunk prefill: its recurrent slot
+                                    // already holds live state at `seq.prefill_chunk_offset()`.
+                                    if seq.prefill_started() {
+                                        continue;
+                                    }
                                     let cached_prefix_len = seq.prefix_cache_len();
                                     if cached_prefix_len == 0 {
                                         // A preempted hybrid sequence re-entering full prefill
@@ -731,6 +863,7 @@ impl Engine {
                                                 }
                                             }
                                         }
+                                        seq.set_prefill_chunk_offset(0);
                                         continue;
                                     }
 
@@ -880,11 +1013,17 @@ impl Engine {
                                         }
                                         seq.set_prefix_cache_len(0);
                                     }
+                                    seq.set_prefill_chunk_offset(seq.prefix_cache_len());
                                 }
 
                                 // Drop sequences that were canceled due fallback allocation failures.
                                 guards_mut.retain(|seq| !seq.is_finished_paged_attn());
                             }
+
+                            pre_step_offsets = guards_mut
+                                .iter()
+                                .map(|seq| seq.prefill_chunk_offset())
+                                .collect();
 
                             if guards_mut.is_empty() {
                                 Ok(Duration::ZERO)
@@ -901,6 +1040,8 @@ impl Engine {
                                         Some(
                                             crate::paged_attention::PagedCacheType::F8E4M3
                                                 | crate::paged_attention::PagedCacheType::Int8
+                                                | crate::paged_attention::PagedCacheType::Q4
+                                                | crate::paged_attention::PagedCacheType::Q3
                                         )
                                     ) {
                                         crate::paged_attention::AttentionBackendKind::Standard
@@ -939,7 +1080,7 @@ impl Engine {
                             }
                         };
 
-                        handle_pipeline_forward_error!(
+                        let step_exec_time = handle_pipeline_forward_error!(
                             "step",
                             res,
                             &mut guards_mut,
@@ -947,13 +1088,20 @@ impl Engine {
                             'lp,
                             self.prefix_cacher
                         );
+                        scheduler.record_step_duration(step_exec_time);
                         self.logger.beat(Phase::Loop);
 
                         let total_processed_tokens: usize = guards_mut
                             .iter()
-                            .map(|seq| {
-                                if seq.is_prompt() {
-                                    seq.get_toks().len()
+                            .zip(pre_step_offsets.iter())
+                            .map(|(seq, &before)| {
+                                if is_prompt {
+                                    let delta = seq.prefill_chunk_offset().saturating_sub(before);
+                                    if delta > 0 {
+                                        delta
+                                    } else {
+                                        seq.get_toks().len().saturating_sub(seq.prefix_cache_len())
+                                    }
                                 } else {
                                     1
                                 }
@@ -1052,6 +1200,13 @@ impl Engine {
                         if is_prompt {
                             #[allow(clippy::cast_precision_loss)]
                             for mut seq in guards {
+                                // Only finalize prompt timing and transition to decode once the
+                                // final prefill chunk completes; yielded mid-prefill sequences
+                                // stay in `RunningPrompt` with their original `step_start_instant`.
+                                if seq.is_prefill_in_progress() {
+                                    continue;
+                                }
+                                after_prompt_step(&seq);
                                 // Use Instant duration for accurate prompt timing
                                 if let Some(start) = seq.step_start_instant {
                                     let duration = start.elapsed();
@@ -1090,7 +1245,8 @@ impl Engine {
         {
             let pipeline = get_mut_arcmutex!(self.pipeline);
             if !pipeline.get_metadata().no_kv_cache && pipeline.has_hybrid_cache() {
-                let recurrent_indices = scheduler.get_finished_recurrent_indices();
+                let mut recurrent_indices = scheduler.get_finished_recurrent_indices();
+                recurrent_indices.extend(scheduler.take_preempted_recurrent_indices());
                 if !recurrent_indices.is_empty() {
                     let mut hybrid_cache = pipeline.cache().hybrid();
                     for idx in recurrent_indices {

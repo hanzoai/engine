@@ -659,7 +659,7 @@ pub async fn parse_request(
         hanzo_engine::engine_env_var("ENGINE_NANO_ENABLE_TOOLS", "HANZO_NANO_ENABLE_TOOLS").ok();
     let suppress_nano_tools = should_suppress_nano_tools(
         &oairequest.model,
-        defaults.served_name.as_deref(),
+        defaults.primary_served_name(),
         &loaded_models,
         tool_choice.as_ref(),
         nano_tools_env.as_deref(),
@@ -1170,7 +1170,10 @@ pub async fn parse_request(
             truncate_sequence: oairequest.truncate_sequence.unwrap_or(false),
             cache_salt: None,
             memory_namespaces: None,
-            passes: oairequest.passes,
+            passes: oairequest.passes.or_else(|| {
+                (oairequest.loop_mode == Some(hanzo_engine::recurrence::LoopMode::Adaptive))
+                    .then_some(hanzo_engine::recurrence::Passes::Adaptive)
+            }),
         })),
         is_streaming,
     ))
@@ -1224,7 +1227,7 @@ pub async fn chatcompletions(
         _ => None,
     };
     let framing = Framing {
-        model: defaults.served_name.clone(),
+        model: defaults.served_name_for_request(&oairequest.model),
         include_usage: oairequest
             .stream_options
             .as_ref()
@@ -1256,6 +1259,12 @@ pub async fn chatcompletions(
 
     let requested_model_id = if oairequest.model == "default" {
         None
+    } else if !crate::tenant::is_internal_project_delta_sku(&oairequest.model) {
+        Some(
+            state
+                .resolve_model_alias(&oairequest.model)
+                .unwrap_or_else(|| oairequest.model.clone()),
+        )
     } else {
         Some(oairequest.model.clone())
     };
@@ -1275,11 +1284,15 @@ pub async fn chatcompletions(
     // `masked_diffusion`, `sparse_attention`), loop pass requests (`passes`), and selective
     // `adaptive_recurrence` before dispatching any inference work.
     let model_cfg = state.config(model_id.as_deref()).ok();
+    let effective_passes = oairequest.passes.or_else(|| {
+        (oairequest.loop_mode == Some(hanzo_engine::recurrence::LoopMode::Adaptive))
+            .then_some(hanzo_engine::recurrence::Passes::Adaptive)
+    });
     if let Some(ref cfg) = model_cfg {
         if let Err(msg) = crate::adaptive_inference::validate_execution_capabilities(
             model_id.as_deref().unwrap_or("default"),
             cfg,
-            oairequest.passes,
+            effective_passes,
             oairequest.adaptive_recurrence.as_ref(),
             oairequest.execution_mode,
             is_streaming,

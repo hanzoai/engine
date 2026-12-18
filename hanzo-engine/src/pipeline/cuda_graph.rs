@@ -116,8 +116,13 @@ type CudaGraphVarMap = HashMap<DeviceLocation, Var>;
 struct QsaDecodeGraphBuffers {
     cfg: qsa::Config,
     mode: qsa::DecodeGraphMode,
-    step_words: CudaGraphVarMap,
+    batch_size: usize,
+    table_stride: usize,
+    step_words: Option<CudaGraphVarMap>,
     ends: Option<HashMap<DeviceLocation, Tensor>>,
+    batch_prior_tokens: Option<CudaGraphVarMap>,
+    batch_group_start_pos: Option<CudaGraphVarMap>,
+    batch_close_mask: Option<CudaGraphVarMap>,
     flashinfer_table_u32: Option<CudaGraphVarMap>,
     flashinfer_table_len: usize,
 }
@@ -145,6 +150,7 @@ pub(crate) struct CudaDecodeGraphMetadataBuffers {
     full_paged_kv_chunk_size: Option<CudaGraphVarMap>,
     full_paged_kv_block_valid_mask: Option<CudaGraphVarMap>,
     rope_positions: CudaGraphVarMap,
+    recurrent_state_indices: Option<CudaGraphVarMap>,
     qsa: Option<QsaDecodeGraphBuffers>,
     block_table_signature: Option<Vec<u64>>,
     full_block_table_signature: Option<Vec<u64>>,
@@ -307,10 +313,21 @@ impl CudaDecodeGraphKey {
     ) -> Self {
         self.qsa_mode = match (qsa_cfg, seqlen_offsets) {
             (Some(cfg), &[offset]) => {
-                let table_blocks = qsa_table_blocks_from_metadata(metadata);
+                let table_blocks = qsa_table_blocks_per_seq_from_metadata(metadata, 1, false);
                 Some(qsa::DecodeGraphMode::for_step(
                     cfg,
                     offset,
+                    table_blocks,
+                    block_size,
+                ))
+            }
+            (Some(cfg), offsets) if offsets.len() > 1 => {
+                let is_sparse = offsets.iter().any(|&o| o + 1 > cfg.width());
+                let table_blocks =
+                    qsa_table_blocks_per_seq_from_metadata(metadata, offsets.len(), is_sparse);
+                Some(qsa::DecodeGraphMode::for_batched_step(
+                    cfg,
+                    offsets,
                     table_blocks,
                     block_size,
                 ))
@@ -327,23 +344,38 @@ impl CudaDecodeGraphMetadataBuffers {
         seqlen_offsets: &[usize],
         block_size: usize,
     ) -> hanzo_ml::Result<(Self, PagedAttentionInputMetadata)> {
-        Self::new_with_qsa(metadata, seqlen_offsets, block_size, None)
+        Self::new_with_qsa_and_recurrent(metadata, seqlen_offsets, block_size, None, None)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn new_with_qsa(
         metadata: &PagedAttentionInputMetadata,
         seqlen_offsets: &[usize],
         block_size: usize,
         qsa_cfg: Option<qsa::Config>,
     ) -> hanzo_ml::Result<(Self, PagedAttentionInputMetadata)> {
+        Self::new_with_qsa_and_recurrent(metadata, seqlen_offsets, block_size, qsa_cfg, None)
+    }
+
+    pub(crate) fn new_with_qsa_and_recurrent(
+        metadata: &PagedAttentionInputMetadata,
+        seqlen_offsets: &[usize],
+        block_size: usize,
+        qsa_cfg: Option<qsa::Config>,
+        recurrent_state_indices: Option<&Tensor>,
+    ) -> hanzo_ml::Result<(Self, PagedAttentionInputMetadata)> {
         let slot_mappings = var_map_from_tensor_map(&metadata.slot_mappings)?;
         let rope_positions = rope_positions_var_map(&metadata.slot_mappings, seqlen_offsets)?;
+        let recurrent_state_indices = match recurrent_state_indices {
+            Some(idx) => Some(recurrent_indices_var_map(&metadata.slot_mappings, idx)?),
+            None => None,
+        };
         let block_tables = option_var_map_from_tensor_map(metadata.block_tables.as_ref())?;
         let full_block_tables =
             option_var_map_from_tensor_map(metadata.full_block_tables.as_ref())?;
         let qsa = match (qsa_cfg, seqlen_offsets) {
             (Some(cfg), &[offset]) => {
-                let table_blocks = qsa_table_blocks_from_metadata(metadata);
+                let table_blocks = qsa_table_blocks_per_seq_from_metadata(metadata, 1, false);
                 let mode = qsa::DecodeGraphMode::for_step(cfg, offset, table_blocks, block_size);
                 let step_words = qsa_step_words_var_map(&metadata.slot_mappings, cfg, offset)?;
                 let ends = mode
@@ -355,6 +387,7 @@ impl CudaDecodeGraphMetadataBuffers {
                     Some(flashinfer_qsa_table_var_map(
                         &metadata.slot_mappings,
                         metadata,
+                        1,
                         table_blocks,
                     )?)
                 } else {
@@ -363,10 +396,58 @@ impl CudaDecodeGraphMetadataBuffers {
                 Some(QsaDecodeGraphBuffers {
                     cfg,
                     mode,
-                    step_words,
+                    batch_size: 1,
+                    table_stride: table_blocks,
+                    step_words: Some(step_words),
                     ends,
+                    batch_prior_tokens: None,
+                    batch_group_start_pos: None,
+                    batch_close_mask: None,
                     flashinfer_table_u32,
                     flashinfer_table_len: table_blocks,
+                })
+            }
+            (Some(cfg), offsets) if offsets.len() > 1 => {
+                let b_sz = offsets.len();
+                let is_sparse = offsets.iter().any(|&o| o + 1 > cfg.width());
+                let table_stride =
+                    qsa_table_blocks_per_seq_from_metadata(metadata, b_sz, is_sparse);
+                let mode =
+                    qsa::DecodeGraphMode::for_batched_step(cfg, offsets, table_stride, block_size);
+                let (batch_prior_tokens, batch_group_start_pos, batch_close_mask) =
+                    qsa_batched_dense_var_maps(&metadata.slot_mappings, cfg, offsets)?;
+                let step_words = if mode.cap_groups().is_some() {
+                    Some(qsa_batched_sparse_step_words_var_map(
+                        &metadata.slot_mappings,
+                        cfg,
+                        offsets,
+                    )?)
+                } else {
+                    None
+                };
+                let need_fi_table = full_block_tables.is_none() && block_tables.is_none();
+                let flashinfer_table_u32 = if need_fi_table && table_stride > 0 {
+                    Some(flashinfer_qsa_table_var_map(
+                        &metadata.slot_mappings,
+                        metadata,
+                        b_sz,
+                        table_stride,
+                    )?)
+                } else {
+                    None
+                };
+                Some(QsaDecodeGraphBuffers {
+                    cfg,
+                    mode,
+                    batch_size: b_sz,
+                    table_stride,
+                    step_words,
+                    ends: None,
+                    batch_prior_tokens: Some(batch_prior_tokens),
+                    batch_group_start_pos: Some(batch_group_start_pos),
+                    batch_close_mask: Some(batch_close_mask),
+                    flashinfer_table_u32,
+                    flashinfer_table_len: b_sz * table_stride,
                 })
             }
             _ => None,
@@ -420,6 +501,7 @@ impl CudaDecodeGraphMetadataBuffers {
                 metadata.full_paged_kv_block_valid_mask.as_ref(),
             )?,
             rope_positions,
+            recurrent_state_indices,
             qsa,
             block_table_signature: metadata.block_table_signature.clone(),
             full_block_table_signature: metadata.full_block_table_signature.clone(),
@@ -432,6 +514,15 @@ impl CudaDecodeGraphMetadataBuffers {
         &mut self,
         metadata: &PagedAttentionInputMetadata,
         seqlen_offsets: &[usize],
+    ) -> hanzo_ml::Result<()> {
+        self.copy_from_with_recurrent(metadata, seqlen_offsets, None)
+    }
+
+    pub(crate) fn copy_from_with_recurrent(
+        &mut self,
+        metadata: &PagedAttentionInputMetadata,
+        seqlen_offsets: &[usize],
+        recurrent_state_indices: Option<&Tensor>,
     ) -> hanzo_ml::Result<()> {
         let block_tables_changed =
             signature_changed(&self.block_table_signature, &metadata.block_table_signature);
@@ -552,13 +643,42 @@ impl CudaDecodeGraphMetadataBuffers {
             self.full_block_table_signature = metadata.full_block_table_signature.clone();
         }
         copy_rope_positions(&self.rope_positions, seqlen_offsets)?;
-        if let (Some(qsa), &[offset]) = (&self.qsa, seqlen_offsets) {
-            if qsa.mode.closes_group() || qsa.mode.sparse_out_width(qsa.cfg).is_some() {
-                copy_qsa_step_words(&qsa.step_words, qsa.cfg, offset)?;
+        if let Some(dst_rec) = &self.recurrent_state_indices {
+            let src_rec = recurrent_state_indices.ok_or_else(|| {
+                hanzo_ml::Error::msg(
+                    "recurrent_state_indices missing during batched CUDA graph replay",
+                )
+            })?;
+            copy_recurrent_indices(dst_rec, src_rec)?;
+        }
+        if let Some(qsa) = &self.qsa {
+            if qsa.batch_size == 1 {
+                if let (&[offset], Some(step_words)) = (seqlen_offsets, &qsa.step_words) {
+                    if qsa.mode.closes_group() || qsa.mode.sparse_out_width(qsa.cfg).is_some() {
+                        copy_qsa_step_words(step_words, qsa.cfg, offset)?;
+                    }
+                }
+            } else if seqlen_offsets.len() == qsa.batch_size {
+                if let (Some(pt), Some(gp), Some(cm)) = (
+                    &qsa.batch_prior_tokens,
+                    &qsa.batch_group_start_pos,
+                    &qsa.batch_close_mask,
+                ) {
+                    copy_qsa_batched_dense_controls(pt, gp, cm, qsa.cfg, seqlen_offsets)?;
+                }
+                if let Some(step_words) = &qsa.step_words {
+                    copy_qsa_batched_sparse_step_words(step_words, qsa.cfg, seqlen_offsets)?;
+                }
             }
             if let Some(fi_table) = &qsa.flashinfer_table_u32 {
                 if block_tables_changed || full_block_tables_changed {
-                    copy_flashinfer_qsa_table(fi_table, metadata, qsa.flashinfer_table_len)?;
+                    copy_flashinfer_qsa_table(
+                        fi_table,
+                        metadata,
+                        qsa.batch_size,
+                        qsa.table_stride,
+                        qsa.flashinfer_table_len,
+                    )?;
                 }
             }
         }
@@ -586,9 +706,20 @@ impl CudaDecodeGraphMetadataBuffers {
                 Some(QsaDecodeGraphMetadata {
                     closes_group: qsa.mode.closes_group(),
                     sparse_out_width: qsa.mode.sparse_out_width(qsa.cfg),
+                    batch_size: qsa.batch_size,
+                    block_table_stride: qsa.table_stride,
                     block_table,
-                    step_words: tensor_map_from_var_map(&qsa.step_words),
+                    step_words: qsa
+                        .step_words
+                        .as_ref()
+                        .map(tensor_map_from_var_map)
+                        .unwrap_or_default(),
                     ends: qsa.ends.clone(),
+                    batch_prior_tokens: option_tensor_map_from_var_map(&qsa.batch_prior_tokens),
+                    batch_group_start_pos: option_tensor_map_from_var_map(
+                        &qsa.batch_group_start_pos,
+                    ),
+                    batch_close_mask: option_tensor_map_from_var_map(&qsa.batch_close_mask),
                 })
             }
             None => None,
@@ -649,7 +780,11 @@ impl CudaDecodeGraphMetadataBuffers {
             cu_seqlens_kv: metadata.cu_seqlens_kv.clone(),
             block_tables_row0_cpu: metadata.block_tables_row0_cpu.clone(),
             full_block_tables_row0_cpu: metadata.full_block_tables_row0_cpu.clone(),
+            slot_real_lens_cpu: metadata.slot_real_lens_cpu.clone(),
+            block_tables_cpu: metadata.block_tables_cpu.clone(),
+            full_block_tables_cpu: metadata.full_block_tables_cpu.clone(),
             decode_tokens_cpu: metadata.decode_tokens_cpu.clone(),
+            recurrent_state_indices: option_tensor_map_from_var_map(&self.recurrent_state_indices),
             qsa_decode_graph,
         })
     }
@@ -895,16 +1030,166 @@ fn copy_rope_positions(dst: &CudaGraphVarMap, seqlen_offsets: &[usize]) -> hanzo
     Ok(())
 }
 
-fn qsa_table_blocks_from_metadata(metadata: &PagedAttentionInputMetadata) -> usize {
-    metadata
+fn recurrent_indices_var_map(
+    slot_mappings: &HashMap<DeviceLocation, Tensor>,
+    indices: &Tensor,
+) -> hanzo_ml::Result<CudaGraphVarMap> {
+    let indices = if indices.dtype() == DType::U32 {
+        indices.contiguous()?
+    } else {
+        indices.to_dtype(DType::U32)?.contiguous()?
+    };
+    slot_mappings
+        .iter()
+        .map(|(location, tensor)| {
+            let t = if indices.device().same_device(tensor.device()) {
+                indices.clone()
+            } else {
+                indices.to_device(tensor.device())?
+            };
+            Ok((*location, Var::from_tensor(&t)?))
+        })
+        .collect()
+}
+
+fn copy_recurrent_indices(dst: &CudaGraphVarMap, indices: &Tensor) -> hanzo_ml::Result<()> {
+    let indices = if indices.dtype() == DType::U32 {
+        indices.contiguous()?
+    } else {
+        indices.to_dtype(DType::U32)?.contiguous()?
+    };
+    for var in dst.values() {
+        let t = if indices.device().same_device(var.device()) {
+            indices.clone()
+        } else {
+            indices.to_device(var.device())?
+        };
+        var.set(&t)?;
+    }
+    Ok(())
+}
+
+fn qsa_table_blocks_per_seq_from_metadata(
+    metadata: &PagedAttentionInputMetadata,
+    batch_size: usize,
+    is_sparse: bool,
+) -> usize {
+    if let Some(t) = metadata
         .full_block_tables
         .as_ref()
         .or(metadata.block_tables.as_ref())
-        .or(metadata.full_paged_kv_indices.as_ref())
+        .and_then(|map| map.values().next())
+    {
+        return t.dims().last().copied().unwrap_or(0);
+    }
+    let fi_total = metadata
+        .full_paged_kv_indices
+        .as_ref()
         .or(metadata.paged_kv_indices.as_ref())
         .and_then(|map| map.values().next())
         .and_then(|tensor| tensor.dims().last().copied())
-        .unwrap_or(0)
+        .unwrap_or(0);
+    if batch_size <= 1 {
+        return fi_total;
+    }
+    // FlashInfer CSR packs variable-length per-sequence block lists into `fi_total`.
+    // In mixed-length sparse batches (e.g. [128, 2048, 8192, 16384]), the longest sequence
+    // can exceed `fi_total / batch_size`, so bucket by the longest row rounded up to a
+    // power of two (included in `DecodeGraphMode::SparseBatched { cap_groups }` for key safety).
+    // In dense batches (`cap_groups = None`), `fi_total` is already part of `CudaDecodeGraphKey`
+    // and bounds every sequence's block count with zero truncation.
+    if is_sparse {
+        let max_row = metadata
+            .full_block_tables_cpu
+            .as_ref()
+            .or(metadata.block_tables_cpu.as_ref())
+            .and_then(|ts| ts.iter().map(Vec::len).max())
+            .unwrap_or(0);
+        if max_row > 0 {
+            return max_row.next_power_of_two().max(16);
+        }
+    }
+    fi_total
+}
+
+fn qsa_batched_sparse_step_words_var_map(
+    slot_mappings: &HashMap<DeviceLocation, Tensor>,
+    cfg: qsa::Config,
+    offsets: &[usize],
+) -> hanzo_ml::Result<CudaGraphVarMap> {
+    let words = qsa::decode_graph_batched_sparse_step_words(cfg, offsets);
+    let len = words.len();
+    slot_mappings
+        .iter()
+        .map(|(location, tensor)| {
+            let t = Tensor::from_vec(words.clone(), (len,), tensor.device())?;
+            Ok((*location, Var::from_tensor(&t)?))
+        })
+        .collect()
+}
+
+fn copy_qsa_batched_sparse_step_words(
+    dst: &CudaGraphVarMap,
+    cfg: qsa::Config,
+    offsets: &[usize],
+) -> hanzo_ml::Result<()> {
+    let words = qsa::decode_graph_batched_sparse_step_words(cfg, offsets);
+    let len = words.len();
+    for var in dst.values() {
+        let t = Tensor::from_vec(words.clone(), (len,), var.device())?;
+        var.set(&t)?;
+    }
+    Ok(())
+}
+
+fn qsa_batched_dense_var_maps(
+    slot_mappings: &HashMap<DeviceLocation, Tensor>,
+    cfg: qsa::Config,
+    offsets: &[usize],
+) -> hanzo_ml::Result<(CudaGraphVarMap, CudaGraphVarMap, CudaGraphVarMap)> {
+    let b_sz = offsets.len();
+    let num_prior = (cfg.ratio() - 1).max(1);
+    let (prior_tokens, group_start_pos, close_mask) =
+        qsa::decode_graph_batched_dense_controls(cfg, offsets);
+    let mut pt_map = HashMap::with_capacity(slot_mappings.len());
+    let mut gp_map = HashMap::with_capacity(slot_mappings.len());
+    let mut cm_map = HashMap::with_capacity(slot_mappings.len());
+    for (location, tensor) in slot_mappings {
+        let dev = tensor.device();
+        let pt = Tensor::from_vec(prior_tokens.clone(), (b_sz, num_prior), dev)?;
+        let gp = Tensor::from_vec(group_start_pos.clone(), (b_sz,), dev)?;
+        let cm = Tensor::from_vec(close_mask.clone(), (b_sz,), dev)?;
+        pt_map.insert(*location, Var::from_tensor(&pt)?);
+        gp_map.insert(*location, Var::from_tensor(&gp)?);
+        cm_map.insert(*location, Var::from_tensor(&cm)?);
+    }
+    Ok((pt_map, gp_map, cm_map))
+}
+
+fn copy_qsa_batched_dense_controls(
+    pt_dst: &CudaGraphVarMap,
+    gp_dst: &CudaGraphVarMap,
+    cm_dst: &CudaGraphVarMap,
+    cfg: qsa::Config,
+    offsets: &[usize],
+) -> hanzo_ml::Result<()> {
+    let b_sz = offsets.len();
+    let num_prior = (cfg.ratio() - 1).max(1);
+    let (prior_tokens, group_start_pos, close_mask) =
+        qsa::decode_graph_batched_dense_controls(cfg, offsets);
+    for var in pt_dst.values() {
+        let t = Tensor::from_vec(prior_tokens.clone(), (b_sz, num_prior), var.device())?;
+        var.set(&t)?;
+    }
+    for var in gp_dst.values() {
+        let t = Tensor::from_vec(group_start_pos.clone(), (b_sz,), var.device())?;
+        var.set(&t)?;
+    }
+    for var in cm_dst.values() {
+        let t = Tensor::from_vec(close_mask.clone(), (b_sz,), var.device())?;
+        var.set(&t)?;
+    }
+    Ok(())
 }
 
 fn qsa_step_words_tensor(
@@ -963,19 +1248,37 @@ fn qsa_ends_tensor_map(
 
 fn flashinfer_qsa_table_u32_tensor(
     metadata: &PagedAttentionInputMetadata,
-    table_len: usize,
+    batch_size: usize,
+    table_stride: usize,
     device: &Device,
 ) -> hanzo_ml::Result<Tensor> {
-    let mut vals = vec![0u32; table_len];
-    if let Some(row0) = metadata
-        .full_block_tables_row0_cpu
+    let total_len = batch_size * table_stride;
+    let mut vals = vec![0u32; total_len];
+    if let Some(tables) = metadata
+        .full_block_tables_cpu
         .as_ref()
-        .or(metadata.block_tables_row0_cpu.as_ref())
+        .or(metadata.block_tables_cpu.as_ref())
+        .filter(|ts| ts.len() == batch_size)
     {
-        for (dst, &src) in vals.iter_mut().zip(row0.iter()) {
-            *dst = src as u32;
+        for (b, row) in tables.iter().enumerate() {
+            let dst_row = &mut vals[b * table_stride..(b + 1) * table_stride];
+            for (dst, &src) in dst_row.iter_mut().zip(row.iter()) {
+                *dst = src;
+            }
         }
-        return Tensor::from_vec(vals, (table_len,), device);
+        return Tensor::from_vec(vals, (total_len,), device);
+    }
+    if batch_size == 1 {
+        if let Some(row0) = metadata
+            .full_block_tables_row0_cpu
+            .as_ref()
+            .or(metadata.block_tables_row0_cpu.as_ref())
+        {
+            for (dst, &src) in vals.iter_mut().zip(row0.iter()) {
+                *dst = src as u32;
+            }
+            return Tensor::from_vec(vals, (total_len,), device);
+        }
     }
     if let Some(indices) = metadata
         .full_paged_kv_indices
@@ -984,34 +1287,69 @@ fn flashinfer_qsa_table_u32_tensor(
         .and_then(|m| m.get(&device.location()).or_else(|| m.values().next()))
     {
         let cpu = indices.to_device(&Device::Cpu)?;
-        match cpu.dtype() {
-            DType::I32 => {
-                for (dst, src) in vals.iter_mut().zip(cpu.to_vec1::<i32>()?) {
-                    *dst = src as u32;
-                }
-            }
-            DType::U32 => {
-                for (dst, src) in vals.iter_mut().zip(cpu.to_vec1::<u32>()?) {
-                    *dst = src;
-                }
-            }
+        let flat: Vec<u32> = match cpu.dtype() {
+            DType::I32 => cpu
+                .to_vec1::<i32>()?
+                .into_iter()
+                .map(|x| x as u32)
+                .collect(),
+            DType::U32 => cpu.to_vec1::<u32>()?,
             other => {
                 hanzo_ml::bail!("QSA graph table: unexpected paged_kv_indices dtype {other:?}")
             }
+        };
+        if batch_size == 1 {
+            for (dst, src) in vals.iter_mut().zip(flat) {
+                *dst = src;
+            }
+        } else if let Some(indptr) = metadata
+            .full_paged_kv_indptr
+            .as_ref()
+            .or(metadata.paged_kv_indptr.as_ref())
+            .and_then(|m| m.get(&device.location()).or_else(|| m.values().next()))
+        {
+            let indptr_cpu = indptr.to_device(&Device::Cpu)?;
+            let indptr_v: Vec<i32> = match indptr_cpu.dtype() {
+                DType::I32 => indptr_cpu.to_vec1::<i32>()?,
+                DType::U32 => indptr_cpu
+                    .to_vec1::<u32>()?
+                    .into_iter()
+                    .map(|x| x as i32)
+                    .collect(),
+                other => {
+                    hanzo_ml::bail!("QSA graph table: unexpected paged_kv_indptr dtype {other:?}")
+                }
+            };
+            for b in 0..batch_size.min(indptr_v.len().saturating_sub(1)) {
+                let start = indptr_v[b].max(0) as usize;
+                let end = indptr_v[b + 1].max(start as i32) as usize;
+                let dst_row = &mut vals[b * table_stride..(b + 1) * table_stride];
+                if end <= flat.len() {
+                    for (dst, &src) in dst_row.iter_mut().zip(&flat[start..end]) {
+                        *dst = src;
+                    }
+                }
+            }
         }
     }
-    Tensor::from_vec(vals, (table_len,), device)
+    Tensor::from_vec(vals, (total_len,), device)
 }
 
 fn flashinfer_qsa_table_var_map(
     slot_mappings: &HashMap<DeviceLocation, Tensor>,
     metadata: &PagedAttentionInputMetadata,
-    table_len: usize,
+    batch_size: usize,
+    table_stride: usize,
 ) -> hanzo_ml::Result<CudaGraphVarMap> {
     slot_mappings
         .iter()
         .map(|(location, tensor)| {
-            let table = flashinfer_qsa_table_u32_tensor(metadata, table_len, tensor.device())?;
+            let table = flashinfer_qsa_table_u32_tensor(
+                metadata,
+                batch_size,
+                table_stride,
+                tensor.device(),
+            )?;
             Ok((*location, Var::from_tensor(&table)?))
         })
         .collect()
@@ -1020,10 +1358,13 @@ fn flashinfer_qsa_table_var_map(
 fn copy_flashinfer_qsa_table(
     dst: &CudaGraphVarMap,
     metadata: &PagedAttentionInputMetadata,
-    table_len: usize,
+    batch_size: usize,
+    table_stride: usize,
+    _table_len: usize,
 ) -> hanzo_ml::Result<()> {
     for dst in dst.values() {
-        let table = flashinfer_qsa_table_u32_tensor(metadata, table_len, dst.device())?;
+        let table =
+            flashinfer_qsa_table_u32_tensor(metadata, batch_size, table_stride, dst.device())?;
         dst.set(&table)?;
     }
     Ok(())
@@ -1221,6 +1562,120 @@ mod tests {
         assert_eq!(bt_vals[128], 128);
         assert_eq!(bt_vals[129], 129);
         assert_eq!(bt_vals[130], 0);
+        Ok(())
+    }
+
+    #[test]
+    fn qsa_batched_sparse_flashinfer_buffers_preserve_mixed_lengths_and_step_words(
+    ) -> hanzo_ml::Result<()> {
+        use super::{CudaDecodeGraphKey, CudaDecodeGraphMetadataBuffers};
+        use crate::models::qsa;
+        use crate::pipeline::text_models_inputs_processor::PagedAttentionInputMetadata;
+        use std::collections::HashMap;
+        use std::sync::Arc;
+
+        let Ok(dev) = Device::new_cuda_with_stream(0) else {
+            return Ok(());
+        };
+        let loc = dev.location();
+        let cfg = qsa::Config::new(4, 128, 4, 2048)?;
+        let block_size = 16usize;
+        let ids = Tensor::from_vec(vec![1u32, 2, 3, 4], (4, 1), &dev)?;
+
+        // Mixed dense + sparse lengths: [128, 2048, 8192, 16384] -> blocks = [8, 128, 512, 1024].
+        let make_fi_meta = |offsets: &[usize],
+                            sig: u64|
+         -> hanzo_ml::Result<PagedAttentionInputMetadata> {
+            let mut m = PagedAttentionInputMetadata::dummy(&dev)?;
+            m.block_size = Some(block_size);
+            m.slot_mappings = HashMap::from([(
+                loc,
+                Tensor::from_vec(
+                    offsets.iter().map(|&o| o as i64).collect::<Vec<_>>(),
+                    (4, 1),
+                    &dev,
+                )?,
+            )]);
+            m.block_tables = None;
+            let mut bt_cpu: Vec<Vec<u32>> = Vec::with_capacity(4);
+            let mut flat_indices: Vec<i32> = Vec::new();
+            let mut indptr: Vec<i32> = vec![0];
+            let mut next_blk = 10u32;
+            for &o in offsets {
+                let nb = (o + 1).div_ceil(block_size);
+                let row: Vec<u32> = (0..nb)
+                    .map(|_| {
+                        let b = next_blk;
+                        next_blk += 1;
+                        b
+                    })
+                    .collect();
+                flat_indices.extend(row.iter().map(|&b| b as i32));
+                bt_cpu.push(row);
+                indptr.push(flat_indices.len() as i32);
+            }
+            flat_indices.resize(2048, 0);
+            m.paged_kv_indices = Some(HashMap::from([(
+                loc,
+                Tensor::from_vec(flat_indices, 2048, &dev)?,
+            )]));
+            m.paged_kv_indptr = Some(HashMap::from([(
+                loc,
+                Tensor::from_vec(indptr, 5, &dev)?,
+            )]));
+            m.block_tables_cpu = Some(Arc::new(bt_cpu));
+            m.block_table_signature = Some(vec![sig]);
+            Ok(m)
+        };
+
+        let off1 = [127usize, 2047, 8191, 16383];
+        let m1 = make_fi_meta(&off1, 1)?;
+        let key1 = CudaDecodeGraphKey::new(&ids, &m1, block_size)?.with_qsa_mode(
+            Some(cfg),
+            &off1,
+            &m1,
+            block_size,
+        );
+        let (mut bufs, rebound) =
+            CudaDecodeGraphMetadataBuffers::new_with_qsa(&m1, &off1, block_size, Some(cfg))?;
+        let qsa_meta = rebound
+            .qsa_decode_graph
+            .as_ref()
+            .expect("batched sparse qsa metadata");
+        assert_eq!(qsa_meta.batch_size, 4);
+        assert_eq!(qsa_meta.block_table_stride, 1024);
+        assert_eq!(qsa_meta.sparse_out_width, Some(4096));
+        let bt_view = qsa_meta.block_table.get(&loc).expect("u32 block table");
+        assert_eq!(bt_view.dims(), &[4 * 1024]);
+        let sw_view = qsa_meta.step_words.get(&loc).expect("batched step_words");
+        assert_eq!(
+            sw_view.to_vec1::<u32>()?,
+            vec![
+                32, 0, 0, 512, 0, 0, 2048, 0, 0, 4096, 0, 0, 128, 2048, 8192, 16384
+            ]
+        );
+        // Verify seq 3's 1024th block was NOT truncated!
+        let bt_vals = bt_view.to_vec1::<u32>()?;
+        assert!(bt_vals[3 * 1024 + 1023] > 0, "seq 3 last block truncated");
+
+        // Advance every sequence by 1 token (mixed non-closing phases) -> SAME graph key, in-place update!
+        let off2 = [128usize, 2048, 8192, 16382];
+        let m2 = make_fi_meta(&off2, 2)?;
+        let key2 = CudaDecodeGraphKey::new(&ids, &m2, block_size)?.with_qsa_mode(
+            Some(cfg),
+            &off2,
+            &m2,
+            block_size,
+        );
+        assert_eq!(key1, key2);
+        bufs.copy_from(&m2, &off2)?;
+        dev.synchronize()?;
+        assert_eq!(
+            sw_view.to_vec1::<u32>()?,
+            vec![
+                32, 0, 0, 512, 0, 0, 2048, 0, 0, 4095, 0, 0, 129, 2049, 8193, 16383
+            ]
+        );
         Ok(())
     }
 }

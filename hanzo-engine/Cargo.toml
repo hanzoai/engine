@@ -82,7 +82,7 @@ reqwest.workspace = true
 base64.workspace = true
 ed25519-dalek.workspace = true
 bytemuck_derive.workspace = true
-hanzo-paged-attn = { workspace = true, optional = true }
+hanzo-paged-attn.workspace = true
 hanzo-quant.workspace = true
 hanzo-train.workspace = true
 uuid = { workspace = true, features = ["v4"] }
@@ -125,6 +125,7 @@ hanzo-code-exec = { workspace = true, optional = true }
 hanzo-sandbox.workspace = true
 statrs.workspace = true
 openai-harmony = "0.0.8"
+ash = { version = "0.38", optional = true }
 
 [target.'cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))'.dependencies]
 objc = { workspace = true, optional = true }
@@ -149,16 +150,15 @@ cuda = [
     "hanzo-nn/cuda",
     "dep:cudaforge",
     "hanzo-quant/cuda",
-    "dep:hanzo-paged-attn",
     "hanzo-paged-attn/cuda",
 ]
 cudnn = ["hanzo-ml/cudnn"]
 cutile = ["cuda", "hanzo-quant/cutile"]
 vulkan = [
+    "dep:ash",
     "hanzo-ml/vulkan",
     "hanzo-nn/vulkan",
     "hanzo-quant/vulkan",
-    "dep:hanzo-paged-attn",
     "hanzo-paged-attn/vulkan",
 ]
 wgpu = ["hanzo-ml/wgpu", "hanzo-quant/wgpu"]
@@ -166,7 +166,6 @@ rocm = [
     "hanzo-ml/rocm",
     "hanzo-nn/rocm",
     "hanzo-quant/rocm",
-    "dep:hanzo-paged-attn",
     "hanzo-paged-attn/rocm",
 ]
 metal = [
@@ -175,7 +174,6 @@ metal = [
     "hanzo-quant/metal",
     "dep:hanzo-metal-kernels",
     "dep:objc",
-    "dep:hanzo-paged-attn",
     "hanzo-paged-attn/metal",
     "dep:objc2-metal"
 ]

@@ -563,6 +563,13 @@ pub struct Sequence {
     /// Number of tokens at the start of the prompt that are cached (KV already computed).
     /// These tokens should be skipped during prefill.
     prefix_cache_len: usize,
+    /// Number of prompt tokens whose KV/recurrent state has already been computed across
+    /// prefix cache hits and prior yielded prefill chunks (`prefix_cache_len..=prompt_len`).
+    prefill_chunk_offset: usize,
+    /// Whether at least one prefill chunk step has executed for the current admission.
+    /// Keeps one-time admission setup (hybrid recurrent-prefix restore, prompt timer start,
+    /// single-chunk auto-halt eligibility) on chunk 1 only.
+    prefill_started: bool,
     /// Prefix-cache partition of the request; `None` shares with every other unsalted request.
     cache_salt: Option<String>,
     /// Immutable request-pinned Zen7 memory overlay snapshot (captured at admission so concurrent
@@ -572,8 +579,10 @@ pub struct Sequence {
     memory_scope: crate::memory::RequestMemoryScope,
     /// Passes of a looped model's span this request runs.
     passes: usize,
-    /// Whether `passes="auto"` convergence halting was requested.
+    /// Whether `passes="auto"` / adaptive convergence halting was requested.
     auto_passes: bool,
+    /// Active loop mode (`Fixed` or `Adaptive`) for this sequence.
+    loop_mode: crate::recurrence::LoopMode,
     /// Active SwitchLinear MoE LoRA adapter SKU for this request (e.g. `"zen7-coder"`), if any.
     adapter_sku: Option<String>,
     /// Optional block-aligned prefix length where a hybrid model's paged prefill should
@@ -712,11 +721,14 @@ impl Sequence {
             recognizer,
             prefill_prompt_toks: None,
             prefix_cache_len: 0,
+            prefill_chunk_offset: 0,
+            prefill_started: false,
             cache_salt: None,
             memory_snapshot: None,
             memory_scope: crate::memory::RequestMemoryScope::none(),
             passes: 1,
             auto_passes: false,
+            loop_mode: crate::recurrence::LoopMode::Fixed,
             adapter_sku: None,
             recurrent_snapshot_target: None,
             suffix,
@@ -787,6 +799,7 @@ impl Sequence {
         self.set_state(SequenceState::RunningPrefillPrompt);
         self.token_offset = offset;
         self.prefix_cache_len = offset;
+        self.prefill_chunk_offset = offset;
         self
     }
 
@@ -915,6 +928,47 @@ impl Sequence {
         self.prefix_cache_len = len;
     }
 
+    /// Number of prompt tokens whose KV/recurrent state has already been computed
+    /// (prefix cache hits plus any prior yielded prefill chunks).
+    pub fn prefill_chunk_offset(&self) -> usize {
+        self.prefill_chunk_offset
+    }
+
+    /// Advance or initialize the prompt prefill cursor (`<= prompt_len`).
+    pub fn set_prefill_chunk_offset(&mut self, offset: usize) {
+        self.prefill_chunk_offset = offset.min(self.prompt_len);
+    }
+
+    /// Whether at least one prefill step has run for the current admission.
+    pub fn prefill_started(&self) -> bool {
+        self.prefill_started
+    }
+
+    /// Mark whether at least one prefill step has run for the current admission.
+    pub fn set_prefill_started(&mut self, started: bool) {
+        self.prefill_started = started;
+    }
+
+    /// True while a paged-attention prompt has yielded mid-prefill and still has
+    /// remaining prompt tokens to compute before sampling its first token.
+    pub fn is_prefill_in_progress(&self) -> bool {
+        self.is_prompt() && self.prefill_started && self.prefill_chunk_offset < self.prompt_len
+    }
+
+    /// Number of prompt tokens still remaining to be prefilled.
+    pub fn prefill_remaining(&self) -> usize {
+        self.prompt_len.saturating_sub(self.prefill_chunk_offset)
+    }
+
+    /// Clear resumable chunked-prefill progress (e.g. on preemption back to waiting).
+    pub fn reset_prefill_progress(&mut self) {
+        self.prefill_chunk_offset = 0;
+        self.prefill_started = false;
+        self.recurrent_snapshot_target = None;
+        self.prefill_prompt_toks = None;
+        self.step_start_instant = None;
+    }
+
     /// Block-aligned prefix length requested for hybrid recurrent snapshot capture during prefill.
     pub fn recurrent_snapshot_target(&self) -> Option<usize> {
         self.recurrent_snapshot_target
@@ -959,6 +1013,14 @@ impl Sequence {
 
     pub fn auto_passes(&self) -> bool {
         self.auto_passes
+    }
+
+    pub fn set_loop_mode(&mut self, mode: crate::recurrence::LoopMode) {
+        self.loop_mode = mode;
+    }
+
+    pub fn loop_mode(&self) -> crate::recurrence::LoopMode {
+        self.loop_mode
     }
 
     pub fn record_loop_step(&self, step: &crate::recurrence::StepLapTrace, selected: usize) {
@@ -1045,6 +1107,8 @@ impl Sequence {
     ) {
         self.tokens.clone_from(&toks);
         self.prompt_len = self.tokens.len();
+        self.prefill_chunk_offset = 0;
+        self.prefill_started = false;
         self.clear_staged_speculative_tokens();
 
         if let Some(metadata) = paged_attn_metadata {
@@ -1123,6 +1187,11 @@ impl Sequence {
         self.prefill_prompt_toks = None
     }
 
+    /// Take any temporary prefill token slice so callers can restore it losslessly.
+    pub(crate) fn take_prefill_toks(&mut self) -> Option<Vec<u32>> {
+        self.prefill_prompt_toks.take()
+    }
+
     /// Appends a generated token and its text. Returns the stop reason when the text completes a
     /// stop string; the text from the stop string on is then dropped.
     pub fn add_token(
@@ -1179,6 +1248,8 @@ impl Sequence {
         self.cumulative_logprob += tok.logprob;
         self.tokens.push(tok.token);
         self.logprobs.push(tok);
+        self.prefill_chunk_offset = self.prompt_len;
+        self.prefill_started = true;
         self.reset_prefill_toks();
         self.force_close_when_spent();
         stop
@@ -2403,6 +2474,39 @@ mod tests {
             Some("Let me think\n\nTime is up, answering.\n")
         );
         assert_eq!(seq.get_response_content().as_deref(), Some("\n\n42"));
+    }
+
+    #[test]
+    fn eighty_five_percent_think_budget_guard_closes_before_max_tokens_and_emits_answer() {
+        use crate::reasoning_parsers::tag_based::default_thinking_budget;
+
+        let max_tokens = 20usize;
+        let budget = default_thinking_budget(max_tokens, CLOSE.len());
+        assert_eq!(budget, 16);
+        assert!(budget + CLOSE.len() < max_tokens);
+
+        let mut seq = thinking_sequence();
+        seq.set_thinking_budget(budget, CLOSE.to_vec());
+
+        // Simulate a long PhD STEM derivation burning the entire 85% thinking budget.
+        for i in 0..budget {
+            assert_eq!(seq.forced_token(), None);
+            push(&mut seq, 20 + i as u32, "step ");
+        }
+
+        // At budget exhaustion, </think> close tokens are forced gracefully before max_tokens.
+        for (token, text) in CLOSE.iter().zip(CLOSE_TEXT) {
+            assert_eq!(seq.forced_token(), Some(*token));
+            push(&mut seq, *token, text);
+        }
+        assert_eq!(seq.forced_token(), None);
+        assert!(!seq.in_reasoning());
+
+        // Remaining token budget emits the final answer rather than empty content (finish=length).
+        push(&mut seq, 99, "Answer: B");
+        seq.finalize_reasoning();
+        assert_eq!(seq.get_response_content().as_deref(), Some("\n\nAnswer: B"));
+        assert!(seq.get_reasoning_content().unwrap().contains("step "));
     }
 
     #[test]

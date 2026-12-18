@@ -139,9 +139,19 @@ pub trait NormalModel: IsqModel + AnyMoeBaseModelMixin + SpeculativeTargetMixin 
     fn compile_tier2_alphaedit(
         &self,
         _tokenizer: &tokenizers::Tokenizer,
+        _chat_template: Option<&crate::pipeline::chat_template::ChatTemplate>,
         _spec: &crate::models::zen7_tier2::InProcessTier2CompileSpec,
     ) -> anyhow::Result<crate::models::zen7_tier2::Tier2AlphaEditReport> {
         anyhow::bail!("This model does not support in-process Tier 2 AlphaEdit compilation")
+    }
+    /// Evaluates a compiled Tier 2 `CompressedDeltaBundle` directly on the resident model weights.
+    fn evaluate_tier2_delta(
+        &self,
+        _tokenizer: &tokenizers::Tokenizer,
+        _chat_template: Option<&crate::pipeline::chat_template::ChatTemplate>,
+        _spec: &crate::models::zen7_tier2::Tier2DeltaEvalSpec,
+    ) -> anyhow::Result<crate::models::zen7_tier2::Tier2DeltaEvalReport> {
+        anyhow::bail!("This model does not support in-process Tier 2 delta evaluation")
     }
     #[allow(dead_code)]
     fn has_default_compressed_delta_bundle(&self) -> bool {
@@ -161,9 +171,15 @@ pub trait NormalModel: IsqModel + AnyMoeBaseModelMixin + SpeculativeTargetMixin 
     fn cuda_decode_graph_single_seq_only(&self) -> bool {
         false
     }
-    /// Active recurrent/hybrid state slot index folded into the CUDA decode graph key.
+    /// Active recurrent/hybrid state slot index folded into the CUDA decode graph key (`B == 1`).
     #[cfg(feature = "cuda")]
     fn active_recurrent_slot(&self) -> Option<usize> {
+        None
+    }
+    /// Active GPU recurrent/hybrid state slot indices `[B]` (`U32`) staged into a fixed-address
+    /// buffer for batched (`B > 1`) CUDA decode graphs.
+    #[cfg(feature = "cuda")]
+    fn active_recurrent_state_indices(&self) -> Option<Tensor> {
         None
     }
     /// Monotonic generation counter of the recurrent state pool backing storage.
@@ -222,6 +238,13 @@ pub trait NormalModel: IsqModel + AnyMoeBaseModelMixin + SpeculativeTargetMixin 
     /// Expose the thread-safe MVCC memory overlay handle for live `.hmem` mount/swap/rollback.
     fn memory_overlay_handle(&self) -> Option<crate::memory::LiveMemoryOverlayHandle> {
         None
+    }
+    /// Pause or resume speculative hidden-state capture for the current forward pass.
+    fn set_speculative_capture_paused(&self, _paused: bool) {}
+    /// Whether speculative hidden-state capture is currently paused for the active forward.
+    #[allow(dead_code)]
+    fn is_speculative_capture_paused(&self) -> bool {
+        false
     }
 }
 

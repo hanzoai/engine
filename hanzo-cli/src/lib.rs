@@ -15,16 +15,52 @@ mod ui;
 pub use config::{load_cli_config, CliConfig, ServeConfig};
 pub use embed::{serve_from_args, serve_from_config, version, EmbeddedServerHandle};
 
+use std::sync::OnceLock;
+
 use anyhow::Result;
 use clap::{CommandFactory, Parser};
 use clap_complete::generate;
 use tracing_subscriber::{prelude::*, EnvFilter};
 
+static CUDA_DEVICE_ORDER_DEFAULTED: OnceLock<bool> = OnceLock::new();
+
+fn resolve_cuda_device_order_default(existing: Option<&std::ffi::OsStr>) -> Option<&'static str> {
+    if existing.is_some_and(|v| !v.is_empty()) {
+        None
+    } else {
+        Some("PCI_BUS_ID")
+    }
+}
+
+/// Default `CUDA_DEVICE_ORDER=PCI_BUS_ID` if unset in the process environment.
+///
+/// Must be called before CUDA initializes so `CUDA_VISIBLE_DEVICES=N` always matches
+/// `nvidia-smi` GPU index `N` on multi-GPU hosts. Respects any non-empty user value
+/// already present in the environment.
+pub fn ensure_cuda_device_order() -> bool {
+    *CUDA_DEVICE_ORDER_DEFAULTED.get_or_init(|| {
+        let existing = std::env::var_os("CUDA_DEVICE_ORDER");
+        if let Some(default) = resolve_cuda_device_order_default(existing.as_deref()) {
+            std::env::set_var("CUDA_DEVICE_ORDER", default);
+            true
+        } else {
+            false
+        }
+    })
+}
+
+/// Returns `true` if [`ensure_cuda_device_order`] set `CUDA_DEVICE_ORDER=PCI_BUS_ID`
+/// as the CLI default (rather than inheriting an explicit user env var).
+pub(crate) fn cuda_device_order_was_defaulted() -> bool {
+    CUDA_DEVICE_ORDER_DEFAULTED.get().copied().unwrap_or(false)
+}
+
 use args::{resolve_model_type, resolve_quantize_model_type, CacheCommand, Cli, Command};
 use commands::{
     run_bench, run_board, run_cache_delete, run_cache_list, run_calibrate, run_distill_cmd,
     run_doctor, run_eval, run_from_config, run_interactive, run_login, run_quantize, run_server,
-    run_train, run_tune, run_zen, BenchArgs, CalibrateArgs, DistillRunConfig, TrainRunConfig,
+    run_train, run_tune, run_tune_sweep, run_zen, BenchArgs, CalibrateArgs, DistillRunConfig,
+    TrainRunConfig,
 };
 
 const LOG_TARGETS: &[&str] = &[
@@ -44,6 +80,7 @@ const LOG_TARGETS: &[&str] = &[
 
 /// Entrypoint for the standalone `hanzo-engine` CLI binary.
 pub async fn run_main() -> Result<()> {
+    ensure_cuda_device_order();
     let cli = Cli::parse();
     init_tracing(cli.global.verbose);
 
@@ -146,9 +183,19 @@ pub async fn run_main() -> Result<()> {
             profile,
             json,
             emit_config,
+            sweep,
         } => {
-            let model_type = args::resolve_tune_model_type(model_type, default_model)?;
-            run_tune(model_type, cli.global, profile, json, emit_config).await?;
+            if sweep.is_sweep_mode() {
+                let model_type = if model_type.is_some() || default_model.model_id.is_some() {
+                    Some(args::resolve_tune_model_type(model_type, default_model)?)
+                } else {
+                    None
+                };
+                run_tune_sweep(model_type, cli.global, profile, json, emit_config, sweep).await?;
+            } else {
+                let model_type = args::resolve_tune_model_type(model_type, default_model)?;
+                run_tune(model_type, cli.global, profile, json, emit_config).await?;
+            }
         }
 
         Command::Eval {
@@ -303,4 +350,31 @@ fn default_filter(verbose: u8) -> EnvFilter {
                     .expect("valid default log directive"),
             )
         })
+}
+
+#[cfg(test)]
+mod cuda_device_order_tests {
+    use super::resolve_cuda_device_order_default;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn defaults_to_pci_bus_id_when_unset_or_empty() {
+        assert_eq!(resolve_cuda_device_order_default(None), Some("PCI_BUS_ID"));
+        assert_eq!(
+            resolve_cuda_device_order_default(Some(OsStr::new(""))),
+            Some("PCI_BUS_ID")
+        );
+    }
+
+    #[test]
+    fn preserves_explicit_user_cuda_device_order() {
+        assert_eq!(
+            resolve_cuda_device_order_default(Some(OsStr::new("FASTEST_FIRST"))),
+            None
+        );
+        assert_eq!(
+            resolve_cuda_device_order_default(Some(OsStr::new("PCI_BUS_ID"))),
+            None
+        );
+    }
 }

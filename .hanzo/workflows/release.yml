@@ -1,258 +1,254 @@
 name: Release Hanzo Engine
 
-# Runs on git.hanzo.ai:
-#   * Linux legs run on [linux-amd64] and cross-compile via cargo-zigbuild.
-#   * macOS legs run on [metal] (native Apple Silicon runner) with Metal + Accelerate.
-#   * CUDA legs run on the ordinary [linux-arm64] runner, installing the CUDA 13 toolkit
-#     (compiling needs nvcc, not a GPU; the GPU smoke runs only where nvidia-smi works). A build carries machine code for exactly one compute capability
-#     (build.rs/bindgen_cuda compile for CUDA_COMPUTE_CAP), so there is one asset per GPU
-#     generation: hanzo-engine-linux-arm64-cuda-sm<cap>.tar.gz. No amd64 CUDA runner exists,
-#     so there is no amd64 CUDA asset.
-#   * Every leg stamps the workspace version from the tag (scripts/stamp-version.sh), so a
-#     binary's `--version` is the release it ships in.
-#   * Checksummed `hanzo-engine-<os>-<arch>.tar.gz` + `.sha256` bundles are
-#     uploaded to GitHub Releases (for `hanzo.sh`) and Forge Releases.
-
+# Only Factory runs this workflow. Its artifact service requires v3.
 on:
   push:
-    tags:
-      - 'v[0-9]+.[0-9]+.[0-9]+'
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+  pull_request:
+    paths:
+      - '.hanzo/workflows/release.yml'
+      - 'scripts/release-*'
   workflow_dispatch:
     inputs:
       version:
-        description: 'Tag to build + release (e.g. v1.7.104)'
+        description: 'Existing tag to build. Leave blank for a dry run of the current ref.'
         required: false
       dry_run:
-        description: "'true' builds and smoke-tests only the CUDA legs from the dispatched ref and uploads nothing"
+        description: 'Build and smoke-test CUDA only, without uploading or publishing'
+        required: false
+        default: 'true'
+      all_platforms:
+        description: 'Also build CPU, Metal, Vulkan and ROCm in a dry run'
         required: false
         default: 'false'
 
 permissions:
-  contents: write
-  id-token: write
+  contents: read
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ inputs.version || github.ref }}
   cancel-in-progress: false
 
 jobs:
-  build-linux:
-    if: ${{ inputs.dry_run != 'true' }}
-    name: hanzo-engine-${{ matrix.id }}
-    runs-on: ["${{ matrix.runner }}"]
-    timeout-minutes: 120
-    strategy:
-      fail-fast: false
-      max-parallel: 1
-      matrix:
-        include:
-          - id: linux-amd64
-            runner: linux-amd64
-            zigtarget: x86_64-unknown-linux-gnu.2.17
-            dir: x86_64-unknown-linux-gnu
-          - id: linux-arm64
-            runner: linux-arm64
-            zigtarget: aarch64-unknown-linux-gnu.2.17
-            dir: aarch64-unknown-linux-gnu
-    env:
-      CARGO_ENCODED_RUSTFLAGS: ""
-      CARGO_TERM_COLOR: always
-      CARGO_BUILD_JOBS: "2"
+  prepare:
+    runs-on: [linux-amd64]
+    outputs:
+      tag: ${{ steps.pin.outputs.tag }}
+      sha: ${{ steps.pin.outputs.sha }}
+      publish: ${{ steps.pin.outputs.publish }}
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.version || github.ref }}
-
-      - name: Stamp version from tag
-        run: sh scripts/stamp-version.sh "${{ inputs.version || github.ref_name }}"
-
-      - name: Toolchain deps
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Check release helpers
+        run: |
+          bash -n scripts/release-build.sh
+          node --check scripts/release-publish.cjs
+          node --test scripts/release-checks.test.cjs
+      - name: Resolve the Factory tag once
+        id: pin
+        shell: bash
+        env:
+          REQUESTED: ${{ inputs.version }}
+          DRY: ${{ inputs.dry_run }}
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
         run: |
           set -euo pipefail
-          missing=""
-          for t in cc cmake pkg-config curl git jq tar xz python3; do command -v "$t" >/dev/null || missing="$missing $t"; done
-          [ -n "$missing" ] || exit 0
-          apt=apt-get; [ "$(id -u)" = 0 ] || apt="sudo apt-get"
-          $apt update
-          $apt install -y --no-install-recommends build-essential cmake pkg-config curl git jq tar xz-utils python3 python3-pip ca-certificates
+          publish=false
+          tag="$REQUESTED"
+          case "$EVENT" in
+            push)
+              [[ "$REF" = refs/tags/* ]]
+              tag="${REF#refs/tags/}"
+              publish=true ;;
+            workflow_dispatch)
+              if [[ "$DRY" = false ]]; then
+                [[ "$REF" = refs/heads/main && -n "$tag" ]]
+                publish=true
+              fi ;;
+            pull_request) exit 0 ;;
+            *) exit 1 ;;
+          esac
+          sha="$(git rev-parse HEAD)"
+          if [[ -n "$tag" ]]; then
+            [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+            git fetch --no-tags --depth=1 origin "refs/tags/$tag"
+            sha="$(git rev-parse 'FETCH_HEAD^{commit}')"
+            if [[ "$EVENT" = push ]]; then
+              test "$sha" = "$(git rev-parse HEAD)"
+            fi
+          fi
+          printf 'sha=%s\ntag=%s\npublish=%s\n' "$sha" "$tag" "$publish" >> "$GITHUB_OUTPUT"
 
+  build:
+    needs: prepare
+    if: ${{ needs.prepare.outputs.publish == 'true' || (github.event_name == 'workflow_dispatch' && inputs.all_platforms == 'true') }}
+    name: hanzo-engine-${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        include:
+          - { platform: linux-amd64, runner: linux-amd64 }
+          - { platform: linux-arm64, runner: linux-amd64 }
+          - { platform: linux-amd64-vulkan, runner: linux-amd64 }
+          - { platform: darwin-arm64, runner: metal }
+          - { platform: darwin-amd64, runner: metal }
+    runs-on: ["${{ matrix.runner }}"]
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          path: source
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: stable
-          targets: ${{ matrix.dir }}
-
-      - name: Zig + cargo-zigbuild
+      - name: Linux build dependencies
+        if: ${{ matrix.runner == 'linux-amd64' }}
+        shell: bash
         run: |
           set -euo pipefail
-          python3 -m pip install --user --quiet --break-system-packages 'ziglang==0.13.0' || \
-            python3 -m pip install --user --quiet 'ziglang==0.13.0'
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          export PATH="$HOME/.local/bin:$PATH"
-          command -v cargo-zigbuild >/dev/null 2>&1 || cargo install --locked cargo-zigbuild@0.23.0
-
-      - name: Build hanzo-engine (${{ matrix.id }})
+          sudo=()
+          if [[ "$(id -u)" != 0 ]]; then sudo=(sudo); fi
+          "${sudo[@]}" apt-get update
+          "${sudo[@]}" apt-get install -y build-essential cmake pkg-config libssl-dev libvulkan-dev python3-venv protobuf-compiler
+      - name: Zig and cargo-zigbuild
+        if: ${{ matrix.platform == 'linux-amd64' || matrix.platform == 'linux-arm64' }}
+        shell: bash
         run: |
           set -euo pipefail
-          export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
-          cargo zigbuild --release --package hanzo-cli --bin hanzo-engine \
-            --target ${{ matrix.zigtarget }}
-
-      - name: Package + publish to GitHub Releases
+          python3 -m venv "$RUNNER_TEMP/zig"
+          "$RUNNER_TEMP/zig/bin/pip" install 'ziglang==0.13.0'
+          echo "$RUNNER_TEMP/zig/bin" >> "$GITHUB_PATH"
+          command -v cargo-zigbuild >/dev/null || cargo install --locked cargo-zigbuild@0.23.0
+      - name: Build and package
+        working-directory: source
+        shell: bash
         env:
-          TOKEN: ${{ secrets.GH_PAT }}
-          TAG: ${{ inputs.version || github.ref_name }}
-          REPO: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-          SRC="target/${{ matrix.dir }}/release/hanzo-engine"
-          test -f "$SRC"
-          ASSET="hanzo-engine-${{ matrix.id }}.tar.gz"
-          tar -czf "$ASSET" -C "$(dirname "$SRC")" hanzo-engine
-          sha256sum "$ASSET" > "$ASSET.sha256"
-
-          sh scripts/publish-release-asset.sh "$ASSET"
+          SOURCE_SHA: ${{ needs.prepare.outputs.sha }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          PLATFORM: ${{ matrix.platform }}
+        run: bash ../scripts/release-build.sh "$PLATFORM"
+      - uses: actions/upload-artifact@v3
+        if: ${{ needs.prepare.outputs.publish == 'true' }}
+        with:
+          name: ${{ matrix.platform }}
+          path: packages/
+          if-no-files-found: error
 
   build-cuda:
-    name: hanzo-engine-linux-arm64-cuda-sm${{ matrix.cap }}
-    runs-on: ["linux-arm64"]
-    timeout-minutes: 240
-    strategy:
-      fail-fast: false
-      # The runner also serves production work: one build at a time.
-      max-parallel: 1
-      matrix:
-        cap: ['120', '121']
-    env:
-      CARGO_ENCODED_RUSTFLAGS: ""
-      CARGO_TERM_COLOR: always
-      CARGO_INCREMENTAL: "0"
-      CARGO_BUILD_JOBS: "6"
-      RAYON_NUM_THREADS: "4"
-      CUDA_COMPUTE_CAP: ${{ matrix.cap }}
-      DEBIAN_FRONTEND: noninteractive
+    needs: prepare
+    if: ${{ github.event_name != 'pull_request' }}
+    runs-on: [linux-arm64]
+    timeout-minutes: 300
     steps:
-      # nvcc compiles for CUDA_COMPUTE_CAP; compiling needs the toolkit, not a GPU.
-      # Plain git instead of actions/checkout so the leg needs nothing preinstalled.
-      - name: Toolchain deps and checkout
-        env:
-          REF: ${{ inputs.version || github.ref_name }}
+      - name: Install CUDA 13 toolkit on the ARM64 Ubuntu builder
+        shell: bash
         run: |
           set -euo pipefail
-          sudo=""; [ "$(id -u)" = 0 ] || sudo="sudo"
+          test "$(uname -m)" = aarch64
           . /etc/os-release
-          [ "$ID" = ubuntu ] || { echo "CUDA toolkit install supports ubuntu runners, got $ID"; exit 1; }
-          distro="ubuntu$(printf '%s' "$VERSION_ID" | tr -d .)"
-          $sudo apt-get update
-          $sudo apt-get install -y --no-install-recommends build-essential cmake pkg-config curl git jq tar xz-utils ca-certificates libssl-dev python3
-          if ! [ -x /usr/local/cuda-13.0/bin/nvcc ]; then
-            curl -fsSLO "https://developer.download.nvidia.com/compute/cuda/repos/$distro/sbsa/cuda-keyring_1.1-1_all.deb"
-            $sudo dpkg -i cuda-keyring_1.1-1_all.deb
-            $sudo apt-get update
-            $sudo apt-get install -y --no-install-recommends cuda-toolkit-13-0
+          test "$ID" = ubuntu
+          sudo=()
+          if [[ "$(id -u)" != 0 ]]; then sudo=(sudo); fi
+          "${sudo[@]}" apt-get update
+          "${sudo[@]}" apt-get install -y build-essential cmake pkg-config curl git ca-certificates libssl-dev python3 protobuf-compiler nodejs
+          if [[ ! -x /usr/local/cuda-13.0/bin/nvcc ]]; then
+            distro="ubuntu${VERSION_ID//./}"
+            curl -fsSL "https://developer.download.nvidia.com/compute/cuda/repos/$distro/sbsa/cuda-keyring_1.1-1_all.deb" -o "$RUNNER_TEMP/cuda-keyring.deb"
+            "${sudo[@]}" dpkg -i "$RUNNER_TEMP/cuda-keyring.deb"
+            "${sudo[@]}" apt-get update
+            "${sudo[@]}" apt-get install -y cuda-toolkit-13-0
           fi
-          echo "/usr/local/cuda-13.0/bin" >> "$GITHUB_PATH"
-          echo "CUDA_HOME=/usr/local/cuda-13.0" >> "$GITHUB_ENV"
-          curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
-          git config --global --add safe.directory '*'
-          git init -q .
-          git remote add origin "${{ github.server_url }}/${{ github.repository }}.git"
-          git fetch -q --depth=1 origin "$REF"
-          git checkout -q FETCH_HEAD
-          /usr/local/cuda-13.0/bin/nvcc --version
-          nvidia-smi --query-gpu=name,compute_cap --format=csv || echo "no GPU on this runner; compile and cuobjdump checks only"
-
-      - name: Stamp version from tag
-        if: ${{ inputs.dry_run != 'true' }}
-        run: sh scripts/stamp-version.sh "${{ inputs.version || github.ref_name }}"
-
-      - name: Build hanzo-engine (cuda, sm_${{ matrix.cap }})
-        run: |
-          set -euo pipefail
-          . "$HOME/.cargo/env"
-          nice -n 10 cargo build --release --package hanzo-cli --bin hanzo-engine --features cuda
-
-      - name: Smoke test
-        run: |
-          set -euo pipefail
-          tag=""
-          [ "${{ inputs.dry_run }}" = true ] || tag="${{ inputs.version || github.ref_name }}"
-          sh scripts/smoke-cuda.sh target/release/hanzo-engine "${{ matrix.cap }}" "$tag"
-
-      - name: Package
-        run: |
-          set -euo pipefail
-          ASSET="hanzo-engine-linux-arm64-cuda-sm${{ matrix.cap }}.tar.gz"
-          tar -czf "$ASSET" -C target/release hanzo-engine
-          sha256sum "$ASSET" > "$ASSET.sha256"
-          cat "$ASSET.sha256"
-
-      - name: Publish to GitHub Releases
-        if: ${{ inputs.dry_run != 'true' }}
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          path: source
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+      - name: Build and package
+        working-directory: source
+        shell: bash
         env:
-          TOKEN: ${{ secrets.GH_PAT }}
-          TAG: ${{ inputs.version || github.ref_name }}
-          REPO: ${{ github.repository }}
-        run: sh scripts/publish-release-asset.sh "hanzo-engine-linux-arm64-cuda-sm${{ matrix.cap }}.tar.gz"
+          SOURCE_SHA: ${{ needs.prepare.outputs.sha }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          PLATFORM: linux-arm64-cuda
+        run: bash ../scripts/release-build.sh "$PLATFORM"
+      - uses: actions/upload-artifact@v3
+        if: ${{ needs.prepare.outputs.publish == 'true' }}
+        with:
+          name: linux-arm64-cuda
+          path: packages/
+          if-no-files-found: error
 
-  build-darwin:
-    if: ${{ inputs.dry_run != 'true' }}
-    name: hanzo-engine-darwin-${{ matrix.arch }}
-    runs-on: [metal]
-    timeout-minutes: 120
-    strategy:
-      fail-fast: false
-      max-parallel: 1
-      matrix:
-        include:
-          - arch: arm64
-            target: aarch64-apple-darwin
-          - arch: amd64
-            target: x86_64-apple-darwin
-    env:
-      CARGO_ENCODED_RUSTFLAGS: ""
+  build-rocm:
+    needs: prepare
+    if: ${{ needs.prepare.outputs.publish == 'true' || (github.event_name == 'workflow_dispatch' && inputs.all_platforms == 'true') }}
+    runs-on: [linux-amd64]
+    container: rocm/dev-ubuntu-24.04:7.2.4
+    timeout-minutes: 240
+    steps:
+      - name: Install ROCm headers and runner dependencies
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y nodejs git curl ca-certificates build-essential cmake libssl-dev protobuf-compiler pkg-config libclang-dev rocm-libs
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          path: source
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+      - name: Build and package
+        working-directory: source
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ needs.prepare.outputs.sha }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          PLATFORM: linux-amd64-rocm
+        run: bash ../scripts/release-build.sh "$PLATFORM"
+      - uses: actions/upload-artifact@v3
+        if: ${{ needs.prepare.outputs.publish == 'true' }}
+        with:
+          name: linux-amd64-rocm
+          path: packages/
+          if-no-files-found: error
+
+  release:
+    needs: [prepare, build, build-cuda, build-rocm]
+    if: ${{ success() && needs.prepare.outputs.publish == 'true' }}
+    runs-on: [linux-amd64]
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.version || github.ref }}
-      - name: Stamp version from tag
-        run: sh scripts/stamp-version.sh "${{ inputs.version || github.ref_name }}"
-
-      - name: Build + package + publish to GitHub Releases
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/download-artifact@v3
+        with:
+          path: artifacts
+      - name: Verify both tag refs, green CI and all packages before publishing
         env:
-          TOKEN: ${{ secrets.GH_PAT }}
-          TAG: ${{ inputs.version || github.ref_name }}
-          REPO: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-          export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:$PATH"
-          rustup target add ${{ matrix.target }}
-          cargo build --release --package hanzo-cli --bin hanzo-engine \
-            --target ${{ matrix.target }} --features metal,accelerate
-          SRC="target/${{ matrix.target }}/release/hanzo-engine"
-          strip "$SRC" || true
-          ASSET="hanzo-engine-darwin-${{ matrix.arch }}.tar.gz"
-          COPYFILE_DISABLE=1 tar -czf "$ASSET" -C "$(dirname "$SRC")" hanzo-engine
-          shasum -a 256 "$ASSET" > "$ASSET.sha256"
-
-          sh scripts/publish-release-asset.sh "$ASSET"
-
-  release:
-    name: release
-    if: ${{ inputs.dry_run != 'true' }}
-    needs: [build-linux, build-darwin, build-cuda]
-    runs-on: [linux-amd64]
-    steps:
-      - name: Publish the draft
-        env:
-          TOKEN: ${{ secrets.GH_PAT }}
-          TAG: ${{ inputs.version || github.ref_name }}
-          REPO: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-          api="https://api.github.com/repos/$REPO"
-          auth=(-H "Authorization: Bearer $TOKEN" -H "Accept: application/vnd.github+json")
-          id="$(curl -s "${auth[@]}" "$api/releases?per_page=100" \
-            | jq -r --arg t "$TAG" 'first(.[] | select(.tag_name == $t) | .id) // empty')"
-          [ -n "$id" ] || { echo "::error::no release for $TAG"; exit 1; }
-          curl -fsS -X PATCH "${auth[@]}" -d '{"draft":false}' "$api/releases/$id" \
-            | jq -r '"published \(.tag_name): \(.html_url)"'
+          GH_PAT: ${{ secrets.GH_PAT }}
+          SOURCE_SHA: ${{ needs.prepare.outputs.sha }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: node scripts/release-publish.cjs

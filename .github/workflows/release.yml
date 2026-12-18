@@ -1,5 +1,13 @@
 name: Release Binaries
 
+# Universal CUDA fat binary release policy:
+#   One single `hanzo-engine-linux-<arch>-cuda.tar.gz` embeds cubins + PTX for
+#   every NVIDIA generation (sm_80 + compute_80 PTX, sm_89, sm_90a, sm_100a,
+#   sm_103a, sm_110, sm_120a, sm_121a) AND compiles BOTH Blackwell SM12x CUTLASS libs
+#   (`sm_120a` for RTX PRO 6000 / RTX 5090 AND `sm_121a` for DGX Spark GB10)
+#   with distinct C ABI symbols, dispatching once per device by `(major, minor)`.
+#   No per-GPU-card split tarballs are needed.
+
 on:
   push:
     tags:
@@ -9,6 +17,21 @@ on:
       tag:
         description: 'Release tag to build and attach binaries to (e.g. v1.7.110)'
         required: true
+        type: string
+      build_cuda_arm64:
+        description: 'Also build universal linux-arm64-cuda fat binary (sm_80..sm_121a + dual SM12x CUTLASS) on the self-hosted CUDA runner'
+        required: false
+        default: false
+        type: boolean
+      build_rocm_amd64:
+        description: 'Also build linux-amd64-rocm (gfx1151 Strix Halo) on the self-hosted ROCm runner'
+        required: false
+        default: false
+        type: boolean
+      rocm_gfx_arch:
+        description: 'ROCm offload arch list for linux-amd64-rocm (default: gfx1151)'
+        required: false
+        default: 'gfx1151'
         type: string
 
 permissions:
@@ -33,6 +56,9 @@ jobs:
           - asset_id: linux-amd64
             os: ubuntu-latest
             features: ""
+          - asset_id: linux-amd64-vulkan
+            os: ubuntu-latest
+            features: vulkan
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -42,7 +68,15 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Install Vulkan loader headers (linux-amd64-vulkan)
+        if: ${{ matrix.asset_id == 'linux-amd64-vulkan' }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libvulkan-dev
+
       - name: Build hanzo-engine (${{ matrix.asset_id }})
+        env:
+          HANZO_ENGINE_VERSION: ${{ inputs.tag || github.ref_name }}
         run: |
           set -euo pipefail
           if [ -n "${{ matrix.features }}" ]; then
@@ -75,3 +109,51 @@ jobs:
           gh release view "$TAG" >/dev/null 2>&1 || \
             gh release create "$TAG" --title "hanzo-engine $TAG" --generate-notes
           gh release upload "$TAG" "$ASSET" "$ASSET.sha256" --clobber
+
+  build-cuda-arm64:
+    name: hanzo-engine-linux-arm64-cuda
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.build_cuda_arm64 }}
+    runs-on: [cuda]
+    timeout-minutes: 150
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build, verify (cuobjdump), package, and upload universal linux-arm64-cuda
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          UPLOAD_TAG: ${{ inputs.tag || github.ref_name }}
+          HANZO_ENGINE_VERSION: ${{ inputs.tag || github.ref_name }}
+          OUT_DIR: dist
+        run: |
+          set -euo pipefail
+          bash scripts/build-cuda-release.sh --universal
+
+  build-rocm-amd64:
+    name: hanzo-engine-linux-amd64-rocm
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.build_rocm_amd64 }}
+    runs-on: [rocm]
+    timeout-minutes: 120
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build, package, and upload linux-amd64-rocm
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          UPLOAD_TAG: ${{ inputs.tag || github.ref_name }}
+          HANZO_ENGINE_VERSION: ${{ inputs.tag || github.ref_name }}
+          OUT_DIR: dist
+        run: |
+          set -euo pipefail
+          bash scripts/build-rocm-release.sh "${{ inputs.rocm_gfx_arch || 'gfx1151' }}"

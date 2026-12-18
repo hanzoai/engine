@@ -404,40 +404,6 @@ impl BlockConv {
             return Ok(out);
         }
 
-        #[cfg(feature = "cuda")]
-        if hidden.device().is_cuda()
-            && matches!(hidden.dtype(), DType::F16 | DType::BF16 | DType::F32)
-        {
-            return crate::cuda::dflash2::dflash2_block_conv_cuda(
-                crate::cuda::dflash2::DFlash2BlockConvParams {
-                    x: hidden,
-                    dynamic,
-                    base_kernel: &self.base_kernel,
-                    residual,
-                    kernel_size: self.kernel_size,
-                    group_size: self.group_size,
-                    half_idx: half,
-                },
-            );
-        }
-
-        #[cfg(feature = "metal")]
-        if hidden.device().is_metal()
-            && matches!(hidden.dtype(), DType::F16 | DType::BF16 | DType::F32)
-        {
-            return crate::metal::dflash2::dflash2_block_conv_metal(
-                crate::metal::dflash2::DFlash2BlockConvParams {
-                    x: hidden,
-                    dynamic,
-                    base_kernel: &self.base_kernel,
-                    residual,
-                    kernel_size: self.kernel_size,
-                    group_size: self.group_size,
-                    half_idx: half,
-                },
-            );
-        }
-
         let (slots, hidden_size) = hidden.dims2()?;
         let x = hidden.reshape((slots, self.groups, self.group_size))?;
         let base = self.base_kernel.narrow(0, half, 1)?.reshape((
@@ -622,105 +588,13 @@ impl CandidateSelector {
                     cuda_flat_ids = Some(ids.flatten_all()?);
                 }
                 (cands, uns)
-            } else if logits.device().is_metal()
-                && matches!(logits.dtype(), DType::F32 | DType::BF16 | DType::F16)
-                && top_k > 0
-                && top_k <= crate::metal::dflash2::DFLASH2_MAX_TOPK
-            {
-                #[cfg(feature = "metal")]
-                {
-                    let (vals, ids) = crate::metal::dflash2::dflash2_topk_metal(logits, top_k)?;
-                    if temperature < 1e-5
-                        && !need_logits
-                        && self.predecessor_codebook.dim(1)?
-                            <= crate::metal::dflash2::DFLASH2_MAX_WALK_RANK
-                        && matches!(hidden.dtype(), DType::F32 | DType::BF16 | DType::F16)
-                    {
-                        let gate_hidden = self.hidden_projection.forward(hidden)?;
-                        let out_tokens = crate::metal::dflash2::dflash2_greedy_walk_metal(
-                            crate::metal::dflash2::DFlash2GreedyWalkParams {
-                                topk_values: &vals,
-                                topk_indices: &ids,
-                                gate_hidden: &gate_hidden,
-                                pred_codebook: &self.predecessor_codebook,
-                                succ_codebook: &self.successor_codebook,
-                                anchor_token,
-                            },
-                        )?;
-                        let toks = out_tokens.to_vec1::<u32>()?;
-                        if let Some(bad_slot) = toks.iter().position(|&t| t == u32::MAX) {
-                            hanzo_ml::bail!("slot {bad_slot} has no finite logit");
-                        }
-                        return Ok((toks, None));
-                    }
-                    let vals_h = vals.to_vec2::<f32>()?;
-                    let ids_h = ids.to_vec2::<u32>()?;
-                    let mut cands = Vec::with_capacity(slots);
-                    let mut uns = Vec::with_capacity(slots);
-                    let mut all_finite = true;
-                    for s in 0..slots {
-                        let mut sc = Vec::with_capacity(top_k);
-                        let mut su = Vec::with_capacity(top_k);
-                        for (&id, &v) in ids_h[s].iter().zip(vals_h[s].iter()) {
-                            if id != u32::MAX && v.is_finite() {
-                                sc.push(id);
-                                su.push(v);
-                            } else {
-                                all_finite = false;
-                            }
-                        }
-                        cands.push(sc);
-                        uns.push(su);
-                    }
-                    if all_finite {
-                        cuda_flat_ids = Some(ids.flatten_all()?);
-                    }
-                    (cands, uns)
-                }
-                #[cfg(not(feature = "metal"))]
-                {
-                    let rows_h = logits
-                        .contiguous()?
-                        .to_dtype(DType::F32)?
-                        .to_vec2::<f32>()?;
-                    rows_h.iter().map(|row| top_k_of(row, top_k)).unzip()
-                }
             } else if logits.device().is_cuda()
                 && matches!(logits.dtype(), DType::F32 | DType::BF16 | DType::F16)
                 && top_k > 0
             {
-                let (values, indices) = if top_k <= crate::cuda::dflash2::DFLASH2_MAX_TOPK {
-                    let (vals, ids) = crate::cuda::dflash2::dflash2_topk_cuda(logits, top_k)?;
-                    if temperature < 1e-5
-                        && !need_logits
-                        && self.predecessor_codebook.dim(1)?
-                            <= crate::cuda::dflash2::DFLASH2_MAX_WALK_RANK
-                        && matches!(hidden.dtype(), DType::F32 | DType::BF16 | DType::F16)
-                    {
-                        let gate_hidden = self.hidden_projection.forward(hidden)?;
-                        let out_tokens = crate::cuda::dflash2::dflash2_greedy_walk_cuda(
-                            crate::cuda::dflash2::DFlash2GreedyWalkParams {
-                                topk_values: &vals,
-                                topk_indices: &ids,
-                                gate_hidden: &gate_hidden,
-                                pred_codebook: &self.predecessor_codebook,
-                                succ_codebook: &self.successor_codebook,
-                                anchor_token,
-                            },
-                        )?;
-                        let toks = out_tokens.to_vec1::<u32>()?;
-                        if let Some(bad_slot) = toks.iter().position(|&t| t == u32::MAX) {
-                            hanzo_ml::bail!("slot {bad_slot} has no finite logit");
-                        }
-                        return Ok((toks, None));
-                    }
-                    (vals, ids)
-                } else {
-                    let crate::ops::TopKOutput { values, indices } =
-                        crate::ops::TopKLastDimOp::topk(&logits.contiguous()?, top_k)?;
-                    (values.to_dtype(DType::F32)?, indices)
-                };
-                let vals_h = values.to_vec2::<f32>()?;
+                let crate::ops::TopKOutput { values, indices } =
+                    crate::ops::TopKLastDimOp::topk(&logits.contiguous()?, top_k)?;
+                let vals_h = values.to_dtype(DType::F32)?.to_vec2::<f32>()?;
                 let ids_h = indices.to_vec2::<u32>()?;
                 let mut cands = Vec::with_capacity(slots);
                 let mut uns = Vec::with_capacity(slots);
@@ -954,6 +828,7 @@ struct DFlashContextSegment {
 struct DFlashContextCache {
     trunk: Option<DFlashContextSegment>,
     tail: Option<DFlashContextSegment>,
+    stream_id: u64,
     last_row_probe: Vec<f32>,
 }
 
@@ -1521,14 +1396,18 @@ impl Qwen3DFlash2 {
         if let Some(cache) = guard.as_mut() {
             let cached_start = cache.start_pos();
             let cached_end = cache.end_pos();
+            let identity_ok = if target_hiddens.stream_id != 0 {
+                cache.stream_id == target_hiddens.stream_id
+            } else {
+                self.probe_row(target_hiddens, cached_end - 1)
+                    .map(|p| p == cache.last_row_probe)
+                    .unwrap_or(false)
+            };
             let can_extend = cached_start <= ctx_start
                 && ctx_start <= cached_end
                 && cached_end <= ctx_end
                 && cached_end > 0
-                && self
-                    .probe_row(target_hiddens, cached_end - 1)
-                    .map(|p| p == cache.last_row_probe)
-                    .unwrap_or(false);
+                && identity_ok;
             if can_extend {
                 if ctx_start > cached_start {
                     if let Some(ref mut trunk) = cache.trunk {
@@ -1577,7 +1456,9 @@ impl Qwen3DFlash2 {
                             });
                         }
                     }
-                    cache.last_row_probe = self.probe_row(target_hiddens, ctx_end - 1)?;
+                    if target_hiddens.stream_id == 0 {
+                        cache.last_row_probe = self.probe_row(target_hiddens, ctx_end - 1)?;
+                    }
                     if cache
                         .tail
                         .as_ref()
@@ -1602,7 +1483,11 @@ impl Qwen3DFlash2 {
         }
 
         let layer_kv = self.project_context_slice(target_hiddens, ctx_start, ctx_end)?;
-        let last_row_probe = self.probe_row(target_hiddens, ctx_end - 1)?;
+        let last_row_probe = if target_hiddens.stream_id == 0 {
+            self.probe_row(target_hiddens, ctx_end - 1)?
+        } else {
+            Vec::new()
+        };
         *guard = Some(DFlashContextCache {
             trunk: Some(DFlashContextSegment {
                 start_pos: ctx_start,
@@ -1610,6 +1495,7 @@ impl Qwen3DFlash2 {
                 layer_kv,
             }),
             tail: None,
+            stream_id: target_hiddens.stream_id,
             last_row_probe,
         });
         Ok(clone_segments(guard.as_ref().unwrap()))
@@ -1746,7 +1632,10 @@ impl Qwen3DFlash2 {
             let layer_ctx_len = ctx_end.saturating_sub(layer_ctx_start);
             layer_starts.push(layer_ctx_start);
 
-            let mask = if window.is_none() && ctx_end <= anchor_pos {
+            let max_dist = (anchor_pos + bs - 1).saturating_sub(layer_ctx_start);
+            let all_unmasked =
+                ctx_end <= anchor_pos && window.is_none_or(|w| max_dist < w);
+            let mask = if all_unmasked {
                 None
             } else if let Some(earlier) = (0..layer_idx)
                 .find(|&e| self.cfg.layer_window(e) == window && layer_starts[e] == layer_ctx_start)
@@ -1981,13 +1870,11 @@ impl Qwen3DFlash2 {
         layer.o_proj.forward(&out)
     }
 
-    /// Gather + expand the neox RoPE cos/sin rows for the given positions.
+    /// Gather the neox RoPE cos/sin rows `[L, hd/2]` for the given positions.
     fn rope_cos_sin(&self, positions: &Tensor) -> Result<(Tensor, Tensor)> {
         let (cos, sin) = self.rotary.get_cos_sin()?; // [max_pos, hd/2]
         let cos = cos.index_select(positions, 0)?; // [L, hd/2]
         let sin = sin.index_select(positions, 0)?;
-        let cos = Tensor::cat(&[&cos, &cos], D::Minus1)?; // [L, hd]
-        let sin = Tensor::cat(&[&sin, &sin], D::Minus1)?;
         Ok((cos, sin))
     }
 }
@@ -2087,8 +1974,12 @@ fn rotate_half(x: &Tensor) -> Result<Tensor> {
     Tensor::cat(&[&x2.neg()?, &x1], D::Minus1)
 }
 
-/// Apply neox RoPE. `x`: `[heads, L, head_dim]`; `cos`/`sin`: `[L, head_dim]`.
+/// Apply neox RoPE. `x`: `[heads, L, head_dim]`; `cos`/`sin`: `[L, head_dim / 2]` (or `[L, head_dim]`).
 fn apply_rope(x: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<Tensor> {
+    let hd = x.dim(D::Minus1)?;
+    if cos.dim(D::Minus1)? * 2 == hd {
+        return hanzo_nn::rotary_emb::rope(&x.unsqueeze(0)?.contiguous()?, cos, sin)?.squeeze(0);
+    }
     let cos = cos.unsqueeze(0)?; // [1, L, head_dim]
     let sin = sin.unsqueeze(0)?;
     let rot = rotate_half(x)?;
@@ -3749,7 +3640,8 @@ mod tests {
         logits_v[vocab + 12] = f32::NEG_INFINITY;
 
         let logits_cuda = Tensor::from_vec(logits_v.clone(), (rows, vocab), &cuda_dev)?;
-        let (vals_cuda, ids_cuda) = crate::cuda::dflash2::dflash2_topk_cuda(&logits_cuda, k)?;
+        let (vals_cuda, ids_cuda) = hanzo_ml::dflash2_qsa::try_dflash2_topk(&logits_cuda, k)?
+            .expect("canonical DSL dflash2_topk available on CUDA");
         let got_vals = vals_cuda.to_vec2::<f32>()?;
         let got_ids = ids_cuda.to_vec2::<u32>()?;
         for r in 0..rows {

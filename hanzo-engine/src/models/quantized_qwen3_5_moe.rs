@@ -68,6 +68,8 @@ use crate::device_map::{DeviceMappedMask, DeviceMapper};
 use crate::gguf::Content;
 use crate::layers::{CausalMaskConfig, CausalMasker, QRmsNorm, Qwen3VLRotaryEmbedding, Sdpa};
 use crate::layers_masker::PastKvLenCache;
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+use crate::models::gdn::forward_pooled_direct;
 use crate::models::gdn::{
     forward_pooled, l2_norm, sigmoid, GdnLayerCache, PoolSlots, RmsNormGated,
 };
@@ -675,6 +677,8 @@ pub(crate) struct FusedMoe {
     shared_gate: Gemm,
     pub(crate) shared_gate_proj: Arc<dyn QuantMethod>,
     pub(crate) shared_up_proj: Arc<dyn QuantMethod>,
+    /// Optional load-time concatenation `[shared_gate_proj; shared_up_proj]` for dense weights.
+    shared_gate_up_proj: Option<Arc<dyn QuantMethod>>,
     pub(crate) shared_down_proj: Arc<dyn QuantMethod>,
     norm_topk_prob: bool,
     num_experts_per_tok: usize,
@@ -779,6 +783,7 @@ impl FusedMoe {
             }),
             shared_gate_proj,
             shared_up_proj,
+            shared_gate_up_proj: None,
             shared_down_proj,
             norm_topk_prob: true,
             num_experts_per_tok,
@@ -962,12 +967,33 @@ impl FusedMoe {
         } else {
             &None
         };
+        let shared_gate_proj = shared(h, sff, "shared_expert.gate_proj")?;
+        let shared_up_proj = shared(h, sff, "shared_expert.up_proj")?;
+        let shared_gate_up_proj = if !hanzo_quant::projection::training() {
+            match (
+                shared_gate_proj.unquant_weight_bias(),
+                shared_up_proj.unquant_weight_bias(),
+            ) {
+                (Some((gw, None)), Some((uw, None)))
+                    if gw.dtype() == uw.dtype() && gw.device().same_device(uw.device()) =>
+                {
+                    let merged = Tensor::cat(&[&gw, &uw], 0)?.contiguous()?;
+                    Some(Arc::new(hanzo_quant::UnquantLinear::new(
+                        QuantMethodConfig::Unquantized(hanzo_nn::Linear::new(merged, None)),
+                    )?) as Arc<dyn QuantMethod>)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
         Ok(Self {
             gate: Gemm::Quant(lin(h, e, gate_quant, "gate")?),
             banks,
             shared_gate: Gemm::Quant(lin(h, 1, sgate_quant, "shared_expert_gate")?),
-            shared_gate_proj: shared(h, sff, "shared_expert.gate_proj")?,
-            shared_up_proj: shared(h, sff, "shared_expert.up_proj")?,
+            shared_gate_proj,
+            shared_up_proj,
+            shared_gate_up_proj,
             shared_down_proj: shared(sff, h, "shared_expert.down_proj")?,
             norm_topk_prob: true,
             num_experts_per_tok: props.num_experts_per_tok,
@@ -1642,8 +1668,22 @@ impl FusedMoe {
         } else {
             xs
         };
-        let g = self.shared_gate_proj.forward(gate_in)?;
-        let u = self.shared_up_proj.forward(up_in)?;
+        let (g, u) = if let (Some(ref gate_up), true) = (
+            &self.shared_gate_up_proj,
+            self.shexp_gate_had.is_none() && self.shexp_up_had.is_none(),
+        ) {
+            let gu = gate_up.forward(xs)?;
+            let half = gu.dim(D::Minus1)? / 2;
+            (
+                gu.narrow(D::Minus1, 0, half)?.contiguous()?,
+                gu.narrow(D::Minus1, half, half)?.contiguous()?,
+            )
+        } else {
+            (
+                self.shared_gate_proj.forward(gate_in)?,
+                self.shared_up_proj.forward(up_in)?,
+            )
+        };
         let g = Self::apply_2d_batch_compressed_delta(
             xs,
             g,
@@ -1747,8 +1787,22 @@ impl FusedMoe {
         } else {
             &xs_2d
         };
-        let g = self.shared_gate_proj.forward(gate_in)?;
-        let u = self.shared_up_proj.forward(up_in)?;
+        let (g, u) = if let (Some(ref gate_up), true) = (
+            &self.shared_gate_up_proj,
+            self.shexp_gate_had.is_none() && self.shexp_up_had.is_none(),
+        ) {
+            let gu = gate_up.forward(&xs_2d)?;
+            let half = gu.dim(D::Minus1)? / 2;
+            (
+                gu.narrow(D::Minus1, 0, half)?.contiguous()?,
+                gu.narrow(D::Minus1, half, half)?.contiguous()?,
+            )
+        } else {
+            (
+                self.shared_gate_proj.forward(gate_in)?,
+                self.shared_up_proj.forward(up_in)?,
+            )
+        };
         if self.router_dtype == DType::F32 {
             let act_unrot =
                 crate::ops::mul_and_act(&g, &u, crate::layers::Activation::Silu)?.detach();
@@ -3218,15 +3272,60 @@ impl QGatedDeltaNet {
             0,
         )?;
         let a_log = heads(&rows("A_log")?, 0, 0, 1)?;
-        Ok(Self {
-            qkv_gate: QkvGateProj::Split {
+        let qkv_gate = if !hanzo_quant::projection::training() {
+            match (
+                in_proj_qkv.unquant_weight_bias(),
+                in_proj_z.unquant_weight_bias(),
+            ) {
+                (Some((qkv_w, None)), Some((z_w, None)))
+                    if qkv_w.dtype() == z_w.dtype()
+                        && qkv_w.device().same_device(z_w.device()) =>
+                {
+                    let merged = Tensor::cat(&[&qkv_w, &z_w], 0)?.contiguous()?;
+                    QkvGateProj::Merged(Arc::new(hanzo_quant::UnquantLinear::new(
+                        QuantMethodConfig::Unquantized(hanzo_nn::Linear::new(merged, None)),
+                    )?))
+                }
+                _ => QkvGateProj::Split {
+                    qkv: in_proj_qkv,
+                    z: in_proj_z,
+                },
+            }
+        } else {
+            QkvGateProj::Split {
                 qkv: in_proj_qkv,
                 z: in_proj_z,
-            },
-            beta_alpha: BetaAlphaProj::Split {
-                b: f32_lin("in_proj_b")?,
-                a: f32_lin("in_proj_a")?,
-            },
+            }
+        };
+        let in_proj_b = f32_lin("in_proj_b")?;
+        let in_proj_a = f32_lin("in_proj_a")?;
+        let beta_alpha = if !hanzo_quant::projection::training() {
+            match (
+                in_proj_b.unquant_weight_bias(),
+                in_proj_a.unquant_weight_bias(),
+            ) {
+                (Some((b_w, None)), Some((a_w, None)))
+                    if b_w.dtype() == a_w.dtype() && b_w.device().same_device(a_w.device()) =>
+                {
+                    let merged = Tensor::cat(&[&b_w, &a_w], 0)?.contiguous()?;
+                    BetaAlphaProj::Merged(Arc::new(hanzo_quant::UnquantLinear::new(
+                        QuantMethodConfig::Unquantized(hanzo_nn::Linear::new(merged, None)),
+                    )?))
+                }
+                _ => BetaAlphaProj::Split {
+                    b: in_proj_b,
+                    a: in_proj_a,
+                },
+            }
+        } else {
+            BetaAlphaProj::Split {
+                b: in_proj_b,
+                a: in_proj_a,
+            }
+        };
+        Ok(Self {
+            qkv_gate,
+            beta_alpha,
             conv1d_weight: conv.to_device(&dev)?,
             dt_bias: heads(&rows("dt_bias")?, 0, 0, 1)?.to_device(&dev)?,
             a: a_log.exp()?.neg()?.to_device(&dev)?,
@@ -3317,24 +3416,212 @@ impl QGatedDeltaNet {
         self.forward_probed_with_deltas(x, cache, probe, 0, &[])
     }
 
-    fn forward_probed_with_deltas(
+    /// Whether this GDN layer can run direct pool-indexed CUDA decode (`seq_len == 1`, `K = V = 128`,
+    /// `F32` recurrent pool, `F16`/`BF16`/`F32` conv pool) without gather/scatter copies.
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    pub(crate) fn supports_indexed_decode(
+        &self,
+        pool: &crate::kv_cache::RecurrentStatePool,
+    ) -> bool {
+        #[cfg(any(feature = "cuda", feature = "rocm"))]
+        {
+            let supported_dev = {
+                #[cfg(feature = "cuda")]
+                let cuda_ok =
+                    pool.conv_state.device().is_cuda() && pool.recurrent_state.device().is_cuda();
+                #[cfg(not(feature = "cuda"))]
+                let cuda_ok = false;
+                #[cfg(feature = "rocm")]
+                let rocm_ok =
+                    pool.conv_state.device().is_rocm() && pool.recurrent_state.device().is_rocm();
+                #[cfg(not(feature = "rocm"))]
+                let rocm_ok = false;
+                cuda_ok || rocm_ok
+            };
+            self.head_k_dim == 128
+                && self.head_v_dim == 128
+                && pool.is_materialized()
+                && supported_dev
+                && pool.conv_state.is_contiguous()
+                && pool.recurrent_state.is_contiguous()
+                && pool.recurrent_state.dtype() == DType::F32
+                && matches!(
+                    pool.conv_state.dtype(),
+                    DType::F16 | DType::BF16 | DType::F32
+                )
+        }
+        #[cfg(not(any(feature = "cuda", feature = "rocm")))]
+        {
+            let _ = pool;
+            false
+        }
+    }
+
+    /// Zero-gather / zero-scatter in-place pool-indexed CUDA/ROCm decode forward (`seq_len == 1`).
+    ///
+    /// Mutates `conv_state_pool[slot_indices[b], ..]` and `recurrent_state_pool[slot_indices[b], ..]`
+    /// directly in place, eliminating all gather/scatter memory traffic and keeping batched (`B > 1`)
+    /// decode 100% graph-capturable across arbitrary slot permutations.
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_indexed_decode_with_deltas(
         &self,
         x: &Tensor,
-        cache: &mut GdnLayerCache,
-        mut probe: Option<&mut Vec<(&'static str, Tensor)>>,
+        conv_state_pool: &Tensor,
+        recurrent_state_pool: &mut Tensor,
+        slot_indices: &Tensor,
         layer_idx: usize,
         deltas: &[Option<Arc<hanzo_quant::CompressedDeltaBundle>>],
     ) -> Result<Tensor> {
-        let is_probed = probe.is_some();
-        let mut note = |name: &'static str, t: &Tensor| {
-            if let Some(p) = probe.as_mut() {
-                p.push((name, t.clone()));
+        let rd = x.dtype();
+        let (batch_size, seq_len, _hidden) = x.dims3()?;
+        if seq_len != 1 {
+            hanzo_ml::bail!("forward_indexed_decode_with_deltas expects seq_len=1, got {seq_len}");
+        }
+        let (mixed_qkv, z, b, a, prof_gdn_t0) = self.project_inputs(x, true, rd)?;
+
+        let cs_dtype = conv_state_pool.dtype();
+        let x_cs = if mixed_qkv.dtype() == cs_dtype {
+            mixed_qkv
+        } else {
+            mixed_qkv.to_dtype(cs_dtype)?
+        };
+        let weight = if self.conv1d_weight.dtype() == cs_dtype {
+            self.conv1d_weight.contiguous()?
+        } else {
+            self.conv1d_weight.to_dtype(cs_dtype)?.contiguous()?
+        };
+        let mixed_qkv = {
+            #[cfg(feature = "cuda")]
+            if conv_state_pool.device().is_cuda() {
+                crate::cuda::gdn::causal_conv1d_update_indexed_cuda(
+                    &x_cs,
+                    &weight,
+                    conv_state_pool,
+                    slot_indices,
+                    self.conv_kernel_size,
+                )?
+            } else {
+                #[cfg(feature = "rocm")]
+                {
+                    crate::rocm::gdn::causal_conv1d_update_indexed_rocm(
+                        &x_cs,
+                        &weight,
+                        conv_state_pool,
+                        slot_indices,
+                        self.conv_kernel_size,
+                    )?
+                }
+                #[cfg(not(feature = "rocm"))]
+                {
+                    hanzo_ml::bail!("indexed conv1d decode requires CUDA or ROCm device")
+                }
+            }
+            #[cfg(all(not(feature = "cuda"), feature = "rocm"))]
+            {
+                crate::rocm::gdn::causal_conv1d_update_indexed_rocm(
+                    &x_cs,
+                    &weight,
+                    conv_state_pool,
+                    slot_indices,
+                    self.conv_kernel_size,
+                )?
             }
         };
-        let rd = x.dtype();
-        let fast_gpu = !is_probed
-            && !x.track_op()
-            && (x.device().is_cuda() || x.device().is_metal() || x.device().is_rocm());
+        let mixed_qkv = if mixed_qkv.dtype() == DType::F32 {
+            mixed_qkv
+        } else {
+            mixed_qkv.to_dtype(DType::F32)?
+        };
+
+        let dsl_out_dtype = if self.out_had.is_none() {
+            rd
+        } else {
+            DType::F32
+        };
+        let y = {
+            #[cfg(feature = "cuda")]
+            if recurrent_state_pool.device().is_cuda() {
+                crate::cuda::gdn::gdn_decode_mixer_128_indexed_cuda(
+                    &mixed_qkv,
+                    &a,
+                    &b,
+                    &z,
+                    &self.a,
+                    &self.dt_bias,
+                    &self.norm.weight,
+                    recurrent_state_pool,
+                    slot_indices,
+                    self.num_k_heads,
+                    self.num_v_heads,
+                    self.norm.eps() as f32,
+                    self.norm.gates_with_sigmoid(),
+                    dsl_out_dtype,
+                )?
+            } else {
+                #[cfg(feature = "rocm")]
+                {
+                    crate::rocm::gdn::gdn_decode_mixer_128_indexed_rocm(
+                        &mixed_qkv,
+                        &a,
+                        &b,
+                        &z,
+                        &self.a,
+                        &self.dt_bias,
+                        &self.norm.weight,
+                        recurrent_state_pool,
+                        slot_indices,
+                        self.num_k_heads,
+                        self.num_v_heads,
+                        self.norm.eps() as f32,
+                        self.norm.gates_with_sigmoid(),
+                        dsl_out_dtype,
+                    )?
+                }
+                #[cfg(not(feature = "rocm"))]
+                {
+                    hanzo_ml::bail!("indexed GDN mixer decode requires CUDA or ROCm device")
+                }
+            }
+            #[cfg(all(not(feature = "cuda"), feature = "rocm"))]
+            {
+                crate::rocm::gdn::gdn_decode_mixer_128_indexed_rocm(
+                    &mixed_qkv,
+                    &a,
+                    &b,
+                    &z,
+                    &self.a,
+                    &self.dt_bias,
+                    &self.norm.weight,
+                    recurrent_state_pool,
+                    slot_indices,
+                    self.num_k_heads,
+                    self.num_v_heads,
+                    self.norm.eps() as f32,
+                    self.norm.gates_with_sigmoid(),
+                    dsl_out_dtype,
+                )?
+            }
+        };
+
+        self.finish_output(
+            y,
+            batch_size,
+            seq_len,
+            rd,
+            layer_idx,
+            deltas,
+            prof_gdn_t0,
+            x.device(),
+        )
+    }
+
+    fn project_inputs(
+        &self,
+        x: &Tensor,
+        fast_gpu: bool,
+        rd: DType,
+    ) -> Result<(Tensor, Tensor, Tensor, Tensor, Option<std::time::Instant>)> {
         let store = |t: Tensor| -> Result<Tensor> {
             if fast_gpu {
                 if t.dtype() == DType::F32 {
@@ -3346,17 +3633,7 @@ impl QGatedDeltaNet {
                 t.to_dtype(rd)?.to_dtype(DType::F32)
             }
         };
-        let x_f32_buf;
-        let x: &Tensor = if fast_gpu {
-            x
-        } else {
-            x_f32_buf = x.to_dtype(DType::F32)?;
-            &x_f32_buf
-        };
         let (batch_size, seq_len, _hidden) = x.dims3()?;
-        let v_per_group = self.num_v_heads / self.num_k_heads;
-
-        // 1-2. Projections: qkv is merged [q | k | v]; z is the gate; b and a are bf16 GEMMs.
         let conv_dim = 2 * self.key_dim + self.value_dim;
         let proj_out_dt = if fast_gpu { DType::F32 } else { rd };
         let (mixed_qkv, z, b, a) = if let (
@@ -3460,10 +3737,152 @@ impl QGatedDeltaNet {
         } else {
             None
         };
-
         let z = z.reshape((batch_size, seq_len, self.num_v_heads, self.head_v_dim))?;
         let b = b.reshape((batch_size, seq_len, self.num_v_heads))?;
         let a = a.reshape((batch_size, seq_len, self.num_v_heads))?;
+        Ok((mixed_qkv, z, b, a, prof_gdn_t0))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_output(
+        &self,
+        y: Tensor,
+        batch_size: usize,
+        seq_len: usize,
+        rd: DType,
+        layer_idx: usize,
+        deltas: &[Option<Arc<hanzo_quant::CompressedDeltaBundle>>],
+        prof_gdn_t0: Option<std::time::Instant>,
+        device: &Device,
+    ) -> Result<Tensor> {
+        let v_per_group = self.num_v_heads / self.num_k_heads;
+        // When `ssm_out.weight` was Hadamard-folded in HF grouped V-head order (`gdn_v_grouped`),
+        // transpose tiled `[batch, seq, v_per_group, num_k_heads, head_v_dim]` back to grouped
+        // `[batch, seq, num_k_heads, v_per_group, head_v_dim]` before `signs` + `H_B`.
+        let y = if self.out_v_grouped && v_per_group > 1 {
+            y.reshape((
+                batch_size,
+                seq_len,
+                v_per_group,
+                self.num_k_heads,
+                self.head_v_dim,
+            ))?
+            .transpose(2, 3)?
+            .contiguous()?
+            .reshape((batch_size, seq_len, self.value_dim))?
+        } else {
+            y
+        };
+        if let Some(t0) = prof_gdn_t0 {
+            device.synchronize()?;
+            prof::GDN_RECURR_NS.fetch_add(
+                t0.elapsed().as_nanos() as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
+        let base_out = if let Some(ref had) = self.out_had {
+            if self.out_proj.supports_shared_iq_q8()
+                && can_fuse_single_row_iq_q8(&y, had.block_size())
+            {
+                let q8 = had.forward_iq_q8(&y, false)?;
+                prof::timed(device, &prof::QPROJ_GDN_NS, || {
+                    self.out_proj.forward_iq_q8_dtype(&q8, rd)
+                })?
+            } else {
+                let y_rot = had.forward(&y)?;
+                prof::timed(device, &prof::QPROJ_GDN_NS, || {
+                    self.out_proj.forward(&y_rot)?.to_dtype(rd)
+                })?
+            }
+        } else {
+            let y_cast;
+            let y_in = if self.out_proj.quantized_act_type().is_none() && y.dtype() != rd {
+                y_cast = y.to_dtype(rd)?;
+                &y_cast
+            } else {
+                &y
+            };
+            prof::timed(device, &prof::QPROJ_GDN_NS, || {
+                self.out_proj.forward(y_in)?.to_dtype(rd)
+            })?
+        };
+
+        if !crate::models::zen7_adapters::any_compressed_delta_target(
+            deltas,
+            layer_idx,
+            hanzo_quant::CompressedDeltaTarget::LinearAttnOut,
+        ) {
+            return Ok(base_out);
+        }
+
+        // CompressedDeltaBundle `linear_attn.out_proj` columns follow HuggingFace grouped V-head
+        // order `[num_k_heads, v_per_group, head_v_dim]`. When `self.out_v_grouped` is false, `y`
+        // is still in tiled `[v_per_group, num_k_heads, head_v_dim]` order — transpose back so
+        // every column aligns identically across GGUF, Safetensors/NVFP4, and Hadamard checkpoints.
+        let y_delta_in = if !self.out_v_grouped && v_per_group > 1 {
+            y.reshape((
+                batch_size,
+                seq_len,
+                v_per_group,
+                self.num_k_heads,
+                self.head_v_dim,
+            ))?
+            .transpose(2, 3)?
+            .contiguous()?
+            .reshape((batch_size, seq_len, self.value_dim))?
+        } else {
+            y
+        };
+        crate::models::zen7_adapters::apply_batch_compressed_delta(
+            &y_delta_in,
+            base_out,
+            layer_idx,
+            hanzo_quant::CompressedDeltaTarget::LinearAttnOut,
+            deltas,
+        )
+    }
+
+    fn forward_probed_with_deltas(
+        &self,
+        x: &Tensor,
+        cache: &mut GdnLayerCache,
+        mut probe: Option<&mut Vec<(&'static str, Tensor)>>,
+        layer_idx: usize,
+        deltas: &[Option<Arc<hanzo_quant::CompressedDeltaBundle>>],
+    ) -> Result<Tensor> {
+        let is_probed = probe.is_some();
+        let mut note = |name: &'static str, t: &Tensor| {
+            if let Some(p) = probe.as_mut() {
+                p.push((name, t.clone()));
+            }
+        };
+        let rd = x.dtype();
+        let fast_gpu = !is_probed
+            && !x.track_op()
+            && (x.device().is_cuda() || x.device().is_metal() || x.device().is_rocm());
+        let store = |t: Tensor| -> Result<Tensor> {
+            if fast_gpu {
+                if t.dtype() == DType::F32 {
+                    Ok(t)
+                } else {
+                    t.to_dtype(DType::F32)
+                }
+            } else {
+                t.to_dtype(rd)?.to_dtype(DType::F32)
+            }
+        };
+        let x_f32_buf;
+        let x: &Tensor = if fast_gpu {
+            x
+        } else {
+            x_f32_buf = x.to_dtype(DType::F32)?;
+            &x_f32_buf
+        };
+        let (batch_size, seq_len, _hidden) = x.dims3()?;
+        let v_per_group = self.num_v_heads / self.num_k_heads;
+
+        // 1-2. Projections: qkv is merged [q | k | v]; z is the gate; b and a are bf16 GEMMs.
+        let (mixed_qkv, z, b, a, prof_gdn_t0) = self.project_inputs(x, fast_gpu, rd)?;
 
         cache.trail_conv(&mixed_qkv)?;
 
@@ -3653,7 +4072,14 @@ impl QGatedDeltaNet {
             let k = k.reshape((batch_size, seq_len, self.num_k_heads, self.head_k_dim))?;
             let v = v.reshape((batch_size, seq_len, self.num_v_heads, self.head_v_dim))?;
 
-            let (beta, g) = {
+            let dsl_gated = if fast_gpu || b.device().is_vulkan() {
+                hanzo_ml::gdn::try_gating(&b, &a, &self.a_log, &self.dt_bias)?
+            } else {
+                None
+            };
+            let (beta, g) = if let Some(pair) = dsl_gated {
+                pair
+            } else {
                 #[cfg(feature = "metal")]
                 let metal_gated = if fast_gpu && b.device().is_metal() {
                     let b_flat = b.contiguous()?.flatten_all()?;
@@ -3676,35 +4102,26 @@ impl QGatedDeltaNet {
                     pair
                 } else {
                     #[cfg(feature = "cuda")]
-                    {
-                        if fast_gpu && b.device().is_cuda() {
-                            let b_flat = b.contiguous()?.flatten_all()?;
-                            let a_flat = a.contiguous()?.flatten_all()?;
-                            let (beta_flat, g_flat) = crate::cuda::gdn::fused_gdn_gating_cuda(
-                                &b_flat,
-                                &a_flat,
-                                &self.a,
-                                &self.dt_bias,
-                            )?;
-                            let shape = b.shape();
-                            (beta_flat.reshape(shape)?, g_flat.reshape(shape)?)
-                        } else {
-                            let beta = sigmoid(&b)?;
-                            let dt_bias = self.dt_bias.unsqueeze(0)?.unsqueeze(0)?;
-                            let xa = a.broadcast_add(&dt_bias)?;
-                            let sp = {
-                                let pos = (xa.clone() + (xa.neg()?.exp()? + 1.0)?.log()?)?;
-                                let neg = (xa.exp()? + 1.0)?.log()?;
-                                let zero = xa.zeros_like()?;
-                                let sp = xa.gt(&zero)?.where_cond(&pos, &neg)?;
-                                xa.le(20.0)?.where_cond(&sp, &xa)?
-                            };
-                            let g = self.a.unsqueeze(0)?.unsqueeze(0)?.broadcast_mul(&sp)?;
-                            (beta, g)
-                        }
-                    }
+                    let cuda_gated = if fast_gpu && b.device().is_cuda() {
+                        let b_flat = b.contiguous()?.flatten_all()?;
+                        let a_flat = a.contiguous()?.flatten_all()?;
+                        let (beta_flat, g_flat) = crate::cuda::gdn::fused_gdn_gating_cuda(
+                            &b_flat,
+                            &a_flat,
+                            &self.a,
+                            &self.dt_bias,
+                        )?;
+                        let shape = b.shape();
+                        Some((beta_flat.reshape(shape)?, g_flat.reshape(shape)?))
+                    } else {
+                        None
+                    };
                     #[cfg(not(feature = "cuda"))]
-                    {
+                    let cuda_gated: Option<(Tensor, Tensor)> = None;
+
+                    if let Some(pair) = cuda_gated {
+                        pair
+                    } else {
                         let beta = sigmoid(&b)?;
                         let dt_bias = self.dt_bias.unsqueeze(0)?.unsqueeze(0)?;
                         let xa = a.broadcast_add(&dt_bias)?;
@@ -3777,89 +4194,15 @@ impl QGatedDeltaNet {
             y
         };
 
-        // When `ssm_out.weight` was Hadamard-folded in HF grouped V-head order (`gdn_v_grouped`),
-        // transpose tiled `[batch, seq, v_per_group, num_k_heads, head_v_dim]` back to grouped
-        // `[batch, seq, num_k_heads, v_per_group, head_v_dim]` before `signs` + `H_B`.
-        let y = if self.out_v_grouped && v_per_group > 1 {
-            y.reshape((
-                batch_size,
-                seq_len,
-                v_per_group,
-                self.num_k_heads,
-                self.head_v_dim,
-            ))?
-            .transpose(2, 3)?
-            .contiguous()?
-            .reshape((batch_size, seq_len, self.value_dim))?
-        } else {
-            y
-        };
-        if let Some(t0) = prof_gdn_t0 {
-            x.device().synchronize()?;
-            prof::GDN_RECURR_NS.fetch_add(
-                t0.elapsed().as_nanos() as u64,
-                std::sync::atomic::Ordering::Relaxed,
-            );
-        }
-        let base_out = if let Some(ref had) = self.out_had {
-            if self.out_proj.supports_shared_iq_q8()
-                && can_fuse_single_row_iq_q8(&y, had.block_size())
-            {
-                let q8 = had.forward_iq_q8(&y, false)?;
-                prof::timed(x.device(), &prof::QPROJ_GDN_NS, || {
-                    self.out_proj.forward_iq_q8_dtype(&q8, rd)
-                })?
-            } else {
-                let y_rot = had.forward(&y)?;
-                prof::timed(x.device(), &prof::QPROJ_GDN_NS, || {
-                    self.out_proj.forward(&y_rot)?.to_dtype(rd)
-                })?
-            }
-        } else {
-            let y_cast;
-            let y_in = if self.out_proj.quantized_act_type().is_none() && y.dtype() != rd {
-                y_cast = y.to_dtype(rd)?;
-                &y_cast
-            } else {
-                &y
-            };
-            prof::timed(x.device(), &prof::QPROJ_GDN_NS, || {
-                self.out_proj.forward(y_in)?.to_dtype(rd)
-            })?
-        };
-
-        if !crate::models::zen7_adapters::any_compressed_delta_target(
-            deltas,
+        self.finish_output(
+            y,
+            batch_size,
+            seq_len,
+            rd,
             layer_idx,
-            hanzo_quant::CompressedDeltaTarget::LinearAttnOut,
-        ) {
-            return Ok(base_out);
-        }
-
-        // CompressedDeltaBundle `linear_attn.out_proj` columns follow HuggingFace grouped V-head
-        // order `[num_k_heads, v_per_group, head_v_dim]`. When `self.out_v_grouped` is false, `y`
-        // is still in tiled `[v_per_group, num_k_heads, head_v_dim]` order — transpose back so
-        // every column aligns identically across GGUF, Safetensors/NVFP4, and Hadamard checkpoints.
-        let y_delta_in = if !self.out_v_grouped && v_per_group > 1 {
-            y.reshape((
-                batch_size,
-                seq_len,
-                v_per_group,
-                self.num_k_heads,
-                self.head_v_dim,
-            ))?
-            .transpose(2, 3)?
-            .contiguous()?
-            .reshape((batch_size, seq_len, self.value_dim))?
-        } else {
-            y
-        };
-        crate::models::zen7_adapters::apply_batch_compressed_delta(
-            &y_delta_in,
-            base_out,
-            layer_idx,
-            hanzo_quant::CompressedDeltaTarget::LinearAttnOut,
             deltas,
+            prof_gdn_t0,
+            x.device(),
         )
     }
 
@@ -3929,6 +4272,24 @@ impl QGatedDeltaNet {
     fn causal_conv1d_update(&self, x: &Tensor, cache: &mut GdnLayerCache) -> Result<Tensor> {
         let (_batch, seq_len, _conv_dim) = x.dims3()?;
 
+        if seq_len == 1 && self.conv_kernel_size == 4 {
+            let cs_dtype = cache.conv_state.dtype();
+            let x_cs = if x.dtype() == cs_dtype {
+                x.clone()
+            } else {
+                x.to_dtype(cs_dtype)?
+            };
+            if let Some(out) =
+                hanzo_ml::gdn::try_conv1d_step(&x_cs, &self.conv1d_weight, &mut cache.conv_state)?
+            {
+                return if out.dtype() == x.dtype() {
+                    Ok(out)
+                } else {
+                    out.to_dtype(x.dtype())
+                };
+            }
+        }
+
         #[cfg(feature = "cuda")]
         if x.device().is_cuda() && seq_len == 1 {
             let cs_dtype = cache.conv_state.dtype();
@@ -3984,26 +4345,39 @@ impl QGatedDeltaNet {
         out.transpose(1, 2)
     }
 
-    // Single decode step (seq_len==1, batch==1) of the causal conv1d on Vulkan. conv_state is
-    // (1, conv_dim, k) -- it stores k columns; the step drops the oldest and appends x, exactly as
-    // the CPU causal_conv1d_update does. conv_state is updated in place in VRAM (aliases the pool
-    // buffer); x is (1, 1, conv_dim). Returns silu(conv) as (1, 1, conv_dim). The GGUF conv1d_weight
-    // is (conv_dim, k) with no bias.
-    #[allow(dead_code)]
-    fn causal_conv1d_update_vulkan(&self, x: &Tensor, cache: &mut GdnLayerCache) -> Result<Tensor> {
-        let conv_dim = self.conv1d_weight.dim(0)?;
-        let x_flat = x.reshape(conv_dim)?.to_dtype(DType::F32)?.contiguous()?;
-        let weight = self.conv1d_weight.to_dtype(DType::F32)?.contiguous()?;
-        let mut conv_state = cache
-            .conv_state
-            .reshape((conv_dim, self.conv_kernel_size))?;
-        let out = crate::vulkan::gdn::gdn_conv1d_step_vulkan(&mut conv_state, &x_flat, &weight)?;
-        cache.conv_state = conv_state.reshape((1, conv_dim, self.conv_kernel_size))?;
-        out.reshape((1, 1, conv_dim))
-    }
-
     fn causal_conv1d_full(&self, x: &Tensor, cache: &mut GdnLayerCache) -> Result<Tensor> {
         let (batch_size, seq_len, conv_dim) = x.dims3()?;
+        if self.conv_kernel_size == 4
+            && hanzo_ml::quantized::dsl::select_impl(
+                hanzo_ml::quantized::dsl::QkBackend::from_device(x.device()),
+                hanzo_ml::quantized::dsl::QkOp::Gdn {
+                    seq_len,
+                    k_dim: 128,
+                    v_dim: 128,
+                },
+            ) == hanzo_ml::quantized::dsl::QkImpl::Dsl
+        {
+            let cs_dtype = cache.conv_state.dtype();
+            let x_raw_t = if x.dtype() == cs_dtype {
+                x.transpose(1, 2)?.contiguous()?
+            } else {
+                x.to_dtype(cs_dtype)?.transpose(1, 2)?.contiguous()?
+            };
+            if let Some((out_t, new_state)) = hanzo_ml::gdn::try_conv1d_stateful(
+                &x_raw_t,
+                &self.conv1d_weight,
+                &cache.conv_state,
+                cache.seqlen_offset > 0,
+            )? {
+                cache.conv_state = new_state;
+                let out = out_t.transpose(1, 2)?.contiguous()?;
+                return if out.dtype() == x.dtype() {
+                    Ok(out)
+                } else {
+                    out.to_dtype(x.dtype())
+                };
+            }
+        }
         // The full kernel has no conv_state argument and zero-pads its left edge, which is right
         // only at the start of a sequence. A continuation (a later prefill chunk, or a speculative
         // replay) must see the previous tokens, so splice them on and drop their outputs after.
@@ -4860,9 +5234,47 @@ impl ModelWeights {
                     } else {
                         let slots =
                             PoolSlots::many(state_indices.as_ref(), state_indices_host.as_deref())?;
-                        forward_pooled(pool, slots, layer_idx, trail, |cache| {
-                            gdn.forward(&normed, cache)
-                        })?
+                        #[cfg(any(feature = "cuda", feature = "rocm"))]
+                        let use_direct = matches!(
+                            slots,
+                            PoolSlots::Many { host, .. }
+                                if !trail
+                                    && normed.dim(1)? == 1
+                                    && !normed.track_op()
+                                    && gdn.supports_indexed_decode(pool)
+                                    && host.iter().all(|&id| pool.get_seqlen_offset(id as usize) > 0)
+                        );
+                        #[cfg(not(any(feature = "cuda", feature = "rocm")))]
+                        let use_direct = false;
+                        #[cfg(any(feature = "cuda", feature = "rocm"))]
+                        if use_direct {
+                            if let PoolSlots::Many { device, host } = slots {
+                                forward_pooled_direct(
+                                    pool,
+                                    device,
+                                    host,
+                                    layer_idx,
+                                    |conv_pool, rec_pool, slot_ids| {
+                                        gdn.forward_indexed_decode_with_deltas(
+                                            &normed, conv_pool, rec_pool, slot_ids, layer_idx, &[],
+                                        )
+                                    },
+                                )?
+                            } else {
+                                unreachable!()
+                            }
+                        } else {
+                            forward_pooled(pool, slots, layer_idx, trail, |cache| {
+                                gdn.forward(&normed, cache)
+                            })?
+                        }
+                        #[cfg(not(any(feature = "cuda", feature = "rocm")))]
+                        {
+                            let _ = use_direct;
+                            forward_pooled(pool, slots, layer_idx, trail, |cache| {
+                                gdn.forward(&normed, cache)
+                            })?
+                        }
                     }
                 }
             };
@@ -6436,6 +6848,7 @@ mod tests {
                 shared_gate: Gemm::Quant(dummy.clone()),
                 shared_gate_proj: dummy.clone(),
                 shared_up_proj: dummy.clone(),
+                shared_gate_up_proj: None,
                 shared_down_proj: dummy,
                 norm_topk_prob: true,
                 num_experts_per_tok: topk,
@@ -6589,6 +7002,7 @@ mod tests {
             shared_gate: Gemm::Quant(dummy.clone()),
             shared_gate_proj: dummy.clone(),
             shared_up_proj: dummy.clone(),
+            shared_gate_up_proj: None,
             shared_down_proj: dummy,
             norm_topk_prob: true,
             num_experts_per_tok: topk,
@@ -6870,6 +7284,7 @@ mod tests {
             shared_gate: Gemm::Quant(sh_gate.clone()),
             shared_gate_proj: sh_gate_proj.clone(),
             shared_up_proj: sh_up_proj.clone(),
+            shared_gate_up_proj: None,
             shared_down_proj: sh_down_proj.clone(),
             norm_topk_prob: true,
             num_experts_per_tok: topk,

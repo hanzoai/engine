@@ -24,6 +24,7 @@ pub mod projection;
 pub mod cublaslt;
 #[cfg(all(feature = "cuda", feature = "cutile"))]
 pub mod cutile;
+pub mod dispatch;
 pub mod distributed;
 mod dummy;
 #[cfg(all(feature = "cuda", has_nvfp4_cutlass_kernels))]
@@ -48,12 +49,14 @@ mod pending_layer;
 mod pertensor_fp8;
 pub mod quantize;
 pub mod resident_registry;
+pub mod rocm_dispatch;
 pub mod rotary;
 pub mod safetensors;
 mod scalar_fp8;
 mod unquantized;
 mod utils;
 mod vector_fp8;
+pub mod vulkan;
 
 pub use gguf_export::{export_gguf, GgufOutputType};
 use gptq::gptq_linear;
@@ -75,6 +78,10 @@ pub use bitsandbytes::{BnbLinear, BnbQuantParams, BnbQuantType};
 pub use blockwise_fp8::{
     blockwise_fp8_act, blockwise_fp8_moe, fp8_blockwise_dequantize, fp8_blockwise_quantize,
     BlockwiseFP8Linear,
+};
+pub use dispatch::{
+    BlockFp8CutlassTile, CompiledKernelSet, CutlassSm12x, DispatchOverrides, GemmShape, GpuCaps,
+    KernelPlan, Nvfp4CutlassTile, QuantOp, SmArch,
 };
 pub use distributed::{
     layers::{
@@ -123,6 +130,10 @@ pub use nvfp4::{NVFP4Layer, Nvfp4FusedExperts, Nvfp4Layout};
 pub use pending_layer::PendingIsqLayer;
 pub use pertensor_fp8::PerTensorFP8Linear;
 pub use resident_registry::{RegistryStats, ResidentRegistry};
+pub use rocm_dispatch::{
+    select_rocm_plan, select_rocm_plan_current, RocmArch, RocmCompiledKernels, RocmGpuCaps,
+    RocmKernelPlan, RocmQuantOp,
+};
 pub use unquantized::UnquantLinear;
 pub use utils::flash_attn_sinks_metal;
 pub use utils::flash_attn_sinks_varlen_metal;

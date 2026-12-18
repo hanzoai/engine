@@ -334,6 +334,44 @@ pub fn moe_router_topk(
         return crate::cuda::route::topk(logits, config, selection_bias, expert_scale);
     }
 
+    // Canonical cross-backend DSL MoE router (CUDA / Metal / ROCm / Vulkan) for standard
+    // softmax + top-k (+ optional renormalization) routing in a single warp/wavefront launch.
+    if !proof
+        && !logits.track_op()
+        && selection_bias.is_none()
+        && expert_scale.is_none()
+        && config.logit_clip.is_none()
+        && matches!(config.score_function, MoeRouterScoreFunction::Softmax)
+        && matches!(config.selected_weight, MoeRouterSelectedWeight::Score)
+        && config.norm_min == 0.0
+        && config.output_scale == 1.0
+    {
+        let orig_dims = logits.dims();
+        if let Some(&num_experts) = orig_dims.last() {
+            if orig_dims.len() >= 2 && num_experts > 0 && config.top_k <= num_experts {
+                let rows: usize = orig_dims[..orig_dims.len() - 1].iter().product();
+                let flat = if orig_dims.len() == 2 {
+                    logits.clone()
+                } else {
+                    logits.reshape((rows, num_experts))?
+                };
+                if let Some((indices, values)) =
+                    hanzo_ml::zen6::try_moe_route(&flat, config.top_k, config.renormalize)?
+                {
+                    if orig_dims.len() == 2 {
+                        return Ok(TopKOutput { values, indices });
+                    }
+                    let mut out_dims = orig_dims.to_vec();
+                    *out_dims.last_mut().unwrap() = config.top_k;
+                    return Ok(TopKOutput {
+                        values: values.reshape(out_dims.as_slice())?,
+                        indices: indices.reshape(out_dims.as_slice())?,
+                    });
+                }
+            }
+        }
+    }
+
     let logits = logits.to_dtype(DType::F32)?;
     let logits = match config.logit_clip {
         Some((min, max)) => logits.clamp(min as f64, max as f64)?,
@@ -800,6 +838,379 @@ pub fn cuda_top1_logits_f32_cached(
     dev.synchronize()?;
     let packed = dev.clone_dtoh(&workspace.packed)?;
     Ok([packed[0], packed[1]])
+}
+
+#[cfg(feature = "cuda")]
+pub const CUDA_BATCHED_TOPK_CHUNK_SIZE: usize = 2048;
+#[cfg(feature = "cuda")]
+pub const CUDA_BATCHED_TOPK_MAX_STAGE2_CANDIDATES: usize = 46 * 1024;
+
+#[cfg(feature = "cuda")]
+struct CudaBatchedTop1Workspace {
+    block_cap: usize,
+    packed_cap: usize,
+    block_values: hanzo_ml::cuda_backend::cudarc::driver::CudaSlice<f32>,
+    block_indices: hanzo_ml::cuda_backend::cudarc::driver::CudaSlice<u32>,
+    packed: hanzo_ml::cuda_backend::cudarc::driver::CudaSlice<u32>,
+}
+
+/// Batched GPU argmax over a contiguous `[B, vocab]` CUDA tensor (`F32`, `BF16`, or `F16`).
+///
+/// Reuses a per-device workspace across steps and transfers only `8 * B` bytes D2H
+/// (`[B]` exact `u32` token IDs + `[B]` `f32` max logit values), with ties broken
+/// strictly to the lowest token index to match CPU `argmax_f32`.
+#[cfg(feature = "cuda")]
+#[allow(clippy::cast_possible_truncation)]
+pub fn cuda_top1_batched_cached(input: &Tensor) -> Result<Vec<(u32, f32)>> {
+    use hanzo_ml::backend::BackendStorage;
+    use hanzo_ml::cuda_backend::cudarc::driver::{DevicePtr, DevicePtrMut};
+    use hanzo_ml::cuda_backend::CudaStorageSlice;
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    let input = input.contiguous()?;
+    let (nrows, ncols) = input.dims2()?;
+    if nrows == 0 || ncols == 0 {
+        hanzo_ml::bail!("cuda_top1_batched_cached got empty shape [{nrows}, {ncols}]");
+    }
+    let nblocks = ncols.div_ceil(CUDA_BATCHED_TOPK_CHUNK_SIZE);
+    let block_elems = nrows * nblocks;
+    let packed_elems = 2 * nrows;
+
+    let (storage, layout) = input.storage_and_layout();
+    let storage = match &*storage {
+        hanzo_ml::Storage::Cuda(s) => s,
+        _ => hanzo_ml::bail!("cuda_top1_batched_cached requires CUDA tensor"),
+    };
+
+    let dev = storage.device();
+    let ordinal = dev.cuda_stream().context().ordinal();
+    let stream = dev.cuda_stream();
+    let stream_raw = stream.cu_stream() as i64;
+
+    static CACHE: OnceLock<Mutex<HashMap<usize, CudaBatchedTop1Workspace>>> = OnceLock::new();
+    let mut cache = CACHE
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .expect("CUDA batched top-1 workspace cache poisoned");
+
+    let needs_alloc = cache
+        .get(&ordinal)
+        .is_none_or(|ws| ws.block_cap < block_elems || ws.packed_cap < packed_elems);
+    if needs_alloc {
+        let block_cap = cache
+            .get(&ordinal)
+            .map_or(block_elems, |ws| ws.block_cap.max(block_elems));
+        let packed_cap = cache
+            .get(&ordinal)
+            .map_or(packed_elems, |ws| ws.packed_cap.max(packed_elems));
+        cache.insert(
+            ordinal,
+            CudaBatchedTop1Workspace {
+                block_cap,
+                packed_cap,
+                block_values: unsafe { dev.alloc::<f32>(block_cap) }?,
+                block_indices: unsafe { dev.alloc::<u32>(block_cap) }?,
+                packed: unsafe { dev.alloc::<u32>(packed_cap) }?,
+            },
+        );
+    }
+
+    let ws = cache
+        .get_mut(&ordinal)
+        .expect("CUDA batched top-1 workspace just inserted");
+    let (block_values_ptr, block_values_guard) = ws.block_values.device_ptr_mut(&stream);
+    let (block_indices_ptr, block_indices_guard) = ws.block_indices.device_ptr_mut(&stream);
+    let (packed_ptr, packed_guard) = ws.packed.device_ptr_mut(&stream);
+
+    match &storage.slice {
+        CudaStorageSlice::F32(inp) => {
+            let (src_ptr, _src_guard) = inp.device_ptr(inp.stream());
+            let src_ptr = unsafe { (src_ptr as *const f32).add(layout.start_offset()) };
+            unsafe {
+                ffi::top1_batched_f32_packed(
+                    src_ptr,
+                    block_values_ptr as *mut f32,
+                    block_indices_ptr as *mut u32,
+                    packed_ptr as *mut u32,
+                    nrows as i32,
+                    ncols as i32,
+                    CUDA_BATCHED_TOPK_CHUNK_SIZE as i32,
+                    nblocks as i32,
+                    stream_raw,
+                );
+            }
+        }
+        CudaStorageSlice::BF16(inp) => {
+            let (src_ptr, _src_guard) = inp.device_ptr(inp.stream());
+            let src_ptr = unsafe { (src_ptr as *const half::bf16).add(layout.start_offset()) };
+            unsafe {
+                ffi::top1_batched_bf16_packed(
+                    src_ptr as *const std::ffi::c_void,
+                    block_values_ptr as *mut f32,
+                    block_indices_ptr as *mut u32,
+                    packed_ptr as *mut u32,
+                    nrows as i32,
+                    ncols as i32,
+                    CUDA_BATCHED_TOPK_CHUNK_SIZE as i32,
+                    nblocks as i32,
+                    stream_raw,
+                );
+            }
+        }
+        CudaStorageSlice::F16(inp) => {
+            let (src_ptr, _src_guard) = inp.device_ptr(inp.stream());
+            let src_ptr = unsafe { (src_ptr as *const half::f16).add(layout.start_offset()) };
+            unsafe {
+                ffi::top1_batched_f16_packed(
+                    src_ptr as *const std::ffi::c_void,
+                    block_values_ptr as *mut f32,
+                    block_indices_ptr as *mut u32,
+                    packed_ptr as *mut u32,
+                    nrows as i32,
+                    ncols as i32,
+                    CUDA_BATCHED_TOPK_CHUNK_SIZE as i32,
+                    nblocks as i32,
+                    stream_raw,
+                );
+            }
+        }
+        _ => hanzo_ml::bail!("cuda_top1_batched_cached only supports F32, BF16, F16"),
+    }
+
+    drop(block_values_guard);
+    drop(block_indices_guard);
+    drop(packed_guard);
+
+    let packed = stream
+        .clone_dtoh(&ws.packed.slice(0..packed_elems))
+        .map_err(hanzo_ml::Error::wrap)?;
+    let mut out = Vec::with_capacity(nrows);
+    for row in 0..nrows {
+        out.push((packed[row], f32::from_bits(packed[nrows + row])));
+    }
+    Ok(out)
+}
+
+#[cfg(feature = "cuda")]
+struct CudaBatchedTopKWorkspace {
+    cand_cap: usize,
+    stat_cap: usize,
+    inv_temp_cap: usize,
+    packed_cap: usize,
+    block_values: hanzo_ml::cuda_backend::cudarc::driver::CudaSlice<f32>,
+    block_indices: hanzo_ml::cuda_backend::cudarc::driver::CudaSlice<u32>,
+    block_maxes: hanzo_ml::cuda_backend::cudarc::driver::CudaSlice<f32>,
+    block_sums: hanzo_ml::cuda_backend::cudarc::driver::CudaSlice<f32>,
+    inv_temps: hanzo_ml::cuda_backend::cudarc::driver::CudaSlice<f32>,
+    packed: hanzo_ml::cuda_backend::cudarc::driver::CudaSlice<u32>,
+}
+
+/// Batched GPU top-k + softmax normalizer over a contiguous `[B, vocab]` CUDA tensor
+/// (`F32`, `BF16`, or `F16`) with per-row `inv_temperatures`.
+///
+/// Returns a flat `Vec<u32>` of length `B * (2 * k + 2)` where row `r` at offset
+/// `r * (2 * k + 2)` contains:
+/// - `[0..k]`: `f32::to_bits()` of the top-`k` raw logits in descending order
+/// - `[k..2*k]`: exact `u32` token IDs (ties broken to lowest ID)
+/// - `[2*k]`: `f32::to_bits()` of softmax denominator `sum(exp(x * inv_temp - global_max))`
+/// - `[2*k + 1]`: `f32::to_bits()` of `global_max = max(x * inv_temp)`
+#[cfg(feature = "cuda")]
+#[allow(clippy::cast_possible_truncation)]
+pub fn cuda_topk_batched_packed_cached(
+    input: &Tensor,
+    k: usize,
+    inv_temperatures: &[f32],
+) -> Result<(Vec<u32>, usize)> {
+    use hanzo_ml::backend::BackendStorage;
+    use hanzo_ml::cuda_backend::cudarc::driver::{DevicePtr, DevicePtrMut};
+    use hanzo_ml::cuda_backend::CudaStorageSlice;
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    const MAX_K: usize = 128;
+
+    let input = input.contiguous()?;
+    let (nrows, ncols) = input.dims2()?;
+    if nrows == 0 || ncols == 0 {
+        hanzo_ml::bail!("cuda_topk_batched_packed_cached got empty shape [{nrows}, {ncols}]");
+    }
+    if inv_temperatures.len() != nrows {
+        hanzo_ml::bail!(
+            "cuda_topk_batched_packed_cached inv_temperatures len {} != nrows {nrows}",
+            inv_temperatures.len()
+        );
+    }
+    if inv_temperatures
+        .iter()
+        .any(|&t| !t.is_finite() || t <= 0.0)
+    {
+        hanzo_ml::bail!("cuda_topk_batched_packed_cached requires positive finite inv_temperatures");
+    }
+    let k = k.min(ncols);
+    if k == 0 || k > MAX_K {
+        hanzo_ml::bail!(
+            "cuda_topk_batched_packed_cached k={k} must be in [1, {MAX_K}]"
+        );
+    }
+
+    let nblocks = ncols.div_ceil(CUDA_BATCHED_TOPK_CHUNK_SIZE);
+    let stage2_candidates = nblocks * k;
+    if stage2_candidates > CUDA_BATCHED_TOPK_MAX_STAGE2_CANDIDATES {
+        hanzo_ml::bail!(
+            "cuda_topk_batched_packed_cached workspace too large: {stage2_candidates} candidates"
+        );
+    }
+
+    let cand_elems = nrows * stage2_candidates;
+    let stat_elems = nrows * nblocks;
+    let packed_elems = nrows * (2 * k + 2);
+
+    let (storage, layout) = input.storage_and_layout();
+    let storage = match &*storage {
+        hanzo_ml::Storage::Cuda(s) => s,
+        _ => hanzo_ml::bail!("cuda_topk_batched_packed_cached requires CUDA tensor"),
+    };
+
+    let dev = storage.device();
+    let ordinal = dev.cuda_stream().context().ordinal();
+    let stream = dev.cuda_stream();
+    let stream_raw = stream.cu_stream() as i64;
+
+    static CACHE: OnceLock<Mutex<HashMap<usize, CudaBatchedTopKWorkspace>>> = OnceLock::new();
+    let mut cache = CACHE
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .expect("CUDA batched top-k workspace cache poisoned");
+
+    let needs_alloc = cache.get(&ordinal).is_none_or(|ws| {
+        ws.cand_cap < cand_elems
+            || ws.stat_cap < stat_elems
+            || ws.inv_temp_cap < nrows
+            || ws.packed_cap < packed_elems
+    });
+    if needs_alloc {
+        let cand_cap = cache
+            .get(&ordinal)
+            .map_or(cand_elems, |ws| ws.cand_cap.max(cand_elems));
+        let stat_cap = cache
+            .get(&ordinal)
+            .map_or(stat_elems, |ws| ws.stat_cap.max(stat_elems));
+        let inv_temp_cap = cache
+            .get(&ordinal)
+            .map_or(nrows, |ws| ws.inv_temp_cap.max(nrows));
+        let packed_cap = cache
+            .get(&ordinal)
+            .map_or(packed_elems, |ws| ws.packed_cap.max(packed_elems));
+        cache.insert(
+            ordinal,
+            CudaBatchedTopKWorkspace {
+                cand_cap,
+                stat_cap,
+                inv_temp_cap,
+                packed_cap,
+                block_values: unsafe { dev.alloc::<f32>(cand_cap) }?,
+                block_indices: unsafe { dev.alloc::<u32>(cand_cap) }?,
+                block_maxes: unsafe { dev.alloc::<f32>(stat_cap) }?,
+                block_sums: unsafe { dev.alloc::<f32>(stat_cap) }?,
+                inv_temps: unsafe { dev.alloc::<f32>(inv_temp_cap) }?,
+                packed: unsafe { dev.alloc::<u32>(packed_cap) }?,
+            },
+        );
+    }
+
+    let ws = cache
+        .get_mut(&ordinal)
+        .expect("CUDA batched top-k workspace just inserted");
+    stream
+        .memcpy_htod(inv_temperatures, &mut ws.inv_temps.slice_mut(0..nrows))
+        .map_err(hanzo_ml::Error::wrap)?;
+
+    let (inv_temps_ptr, inv_temps_guard) = ws.inv_temps.device_ptr(&stream);
+    let (block_values_ptr, block_values_guard) = ws.block_values.device_ptr_mut(&stream);
+    let (block_indices_ptr, block_indices_guard) = ws.block_indices.device_ptr_mut(&stream);
+    let (block_maxes_ptr, block_maxes_guard) = ws.block_maxes.device_ptr_mut(&stream);
+    let (block_sums_ptr, block_sums_guard) = ws.block_sums.device_ptr_mut(&stream);
+    let (packed_ptr, packed_guard) = ws.packed.device_ptr_mut(&stream);
+
+    match &storage.slice {
+        CudaStorageSlice::F32(inp) => {
+            let (src_ptr, _src_guard) = inp.device_ptr(inp.stream());
+            let src_ptr = unsafe { (src_ptr as *const f32).add(layout.start_offset()) };
+            unsafe {
+                ffi::topk_batched_f32_packed(
+                    src_ptr,
+                    inv_temps_ptr as *const f32,
+                    block_values_ptr as *mut f32,
+                    block_indices_ptr as *mut u32,
+                    block_maxes_ptr as *mut f32,
+                    block_sums_ptr as *mut f32,
+                    packed_ptr as *mut u32,
+                    nrows as i32,
+                    ncols as i32,
+                    k as i32,
+                    CUDA_BATCHED_TOPK_CHUNK_SIZE as i32,
+                    nblocks as i32,
+                    stream_raw,
+                );
+            }
+        }
+        CudaStorageSlice::BF16(inp) => {
+            let (src_ptr, _src_guard) = inp.device_ptr(inp.stream());
+            let src_ptr = unsafe { (src_ptr as *const half::bf16).add(layout.start_offset()) };
+            unsafe {
+                ffi::topk_batched_bf16_packed(
+                    src_ptr as *const std::ffi::c_void,
+                    inv_temps_ptr as *const f32,
+                    block_values_ptr as *mut f32,
+                    block_indices_ptr as *mut u32,
+                    block_maxes_ptr as *mut f32,
+                    block_sums_ptr as *mut f32,
+                    packed_ptr as *mut u32,
+                    nrows as i32,
+                    ncols as i32,
+                    k as i32,
+                    CUDA_BATCHED_TOPK_CHUNK_SIZE as i32,
+                    nblocks as i32,
+                    stream_raw,
+                );
+            }
+        }
+        CudaStorageSlice::F16(inp) => {
+            let (src_ptr, _src_guard) = inp.device_ptr(inp.stream());
+            let src_ptr = unsafe { (src_ptr as *const half::f16).add(layout.start_offset()) };
+            unsafe {
+                ffi::topk_batched_f16_packed(
+                    src_ptr as *const std::ffi::c_void,
+                    inv_temps_ptr as *const f32,
+                    block_values_ptr as *mut f32,
+                    block_indices_ptr as *mut u32,
+                    block_maxes_ptr as *mut f32,
+                    block_sums_ptr as *mut f32,
+                    packed_ptr as *mut u32,
+                    nrows as i32,
+                    ncols as i32,
+                    k as i32,
+                    CUDA_BATCHED_TOPK_CHUNK_SIZE as i32,
+                    nblocks as i32,
+                    stream_raw,
+                );
+            }
+        }
+        _ => hanzo_ml::bail!("cuda_topk_batched_packed_cached only supports F32, BF16, F16"),
+    }
+
+    drop(inv_temps_guard);
+    drop(block_values_guard);
+    drop(block_indices_guard);
+    drop(block_maxes_guard);
+    drop(block_sums_guard);
+    drop(packed_guard);
+
+    let packed = stream
+        .clone_dtoh(&ws.packed.slice(0..packed_elems))
+        .map_err(hanzo_ml::Error::wrap)?;
+    Ok((packed, k))
 }
 
 #[allow(dead_code)]
@@ -3159,28 +3570,33 @@ impl TopKLastDimOp for Tensor {
             return cuda_topk(self, topk);
         }
 
-        // Single-pass streaming top-k on Apple Silicon Metal (avoids full O(N log^2 N) bitonic
-        // sort over 248K-vocab / long-context score tensors).
-        #[cfg(feature = "metal")]
-        if self.device().is_metal()
+        // Single-pass canonical DSL streaming top-k across Metal / ROCm / Vulkan (and non-CUDA
+        // GPU backends), avoiding full O(N log^2 N) bitonic sorts over large vocab/score tensors.
+        if !self.device().is_cpu()
             && topk > 0
-            && topk <= crate::metal::dflash2::DFLASH2_MAX_TOPK
+            && topk <= 128
             && matches!(self.dtype(), DType::F32 | DType::F16 | DType::BF16)
         {
             let orig_dims = self.dims().to_vec();
             if let Some(&last) = orig_dims.last() {
-                if topk <= last && orig_dims.len() >= 2 {
+                if topk <= last && !orig_dims.is_empty() {
                     let rows: usize = orig_dims[..orig_dims.len() - 1].iter().product();
-                    let flat = self.contiguous()?.reshape((rows, last))?;
-                    let (vals_f32, ids_u32) =
-                        crate::metal::dflash2::dflash2_topk_metal(&flat, topk)?;
-                    let mut out_dims = orig_dims;
-                    *out_dims.last_mut().unwrap() = topk;
-                    let values = vals_f32
-                        .to_dtype(self.dtype())?
-                        .reshape(out_dims.as_slice())?;
-                    let indices = ids_u32.reshape(out_dims.as_slice())?;
-                    return Ok(TopKOutput { values, indices });
+                    let flat = if orig_dims.len() == 1 {
+                        self.contiguous()?
+                    } else {
+                        self.contiguous()?.reshape((rows, last))?
+                    };
+                    if let Some((vals_f32, ids_u32)) =
+                        hanzo_ml::dflash2_qsa::try_dflash2_topk(&flat, topk)?
+                    {
+                        let mut out_dims = orig_dims;
+                        *out_dims.last_mut().unwrap() = topk;
+                        let values = vals_f32
+                            .to_dtype(self.dtype())?
+                            .reshape(out_dims.as_slice())?;
+                        let indices = ids_u32.reshape(out_dims.as_slice())?;
+                        return Ok(TopKOutput { values, indices });
+                    }
                 }
             }
         }
@@ -3993,6 +4409,173 @@ mod cuda_offset_tests {
             );
         }
 
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod dsl_oracle_tests {
+    use super::*;
+    use hanzo_ml::{DType, Device, Tensor};
+
+    fn test_device() -> Device {
+        #[cfg(feature = "cuda")]
+        if let Ok(d) = Device::new_cuda(0) {
+            return d;
+        }
+        #[cfg(feature = "metal")]
+        if let Ok(d) = Device::new_metal(0) {
+            return d;
+        }
+        #[cfg(feature = "rocm")]
+        if let Ok(d) = Device::new_rocm(0) {
+            return d;
+        }
+        #[cfg(feature = "vulkan")]
+        if let Ok(d) = Device::new_vulkan(0) {
+            return d;
+        }
+        Device::Cpu
+    }
+
+    #[test]
+    fn moe_router_topk_dsl_matches_cpu_oracle() -> Result<()> {
+        let dev = test_device();
+        for &(rows, experts, top_k, renormalize) in &[
+            (1usize, 64usize, 4usize, true),
+            (4, 128, 8, true),
+            (6, 128, 8, false),
+            (3, 256, 8, true),
+            (2, 96, 6, true),
+        ] {
+            let data: Vec<f32> = (0..(rows * experts))
+                .map(|i| ((i as f32) * 0.371 - 1.7).sin() * 2.5)
+                .collect();
+            let cfg = MoeRouterTopKConfig {
+                top_k,
+                score_function: MoeRouterScoreFunction::Softmax,
+                selected_weight: MoeRouterSelectedWeight::Score,
+                renormalize,
+                norm_min: 0.0,
+                output_scale: 1.0,
+                logit_clip: None,
+            };
+
+            let cpu_t = Tensor::from_vec(data.clone(), (rows, experts), &Device::Cpu)?;
+            let ref_out = moe_router_topk(&cpu_t, cfg, None, None)?;
+            let ref_ids = ref_out.indices.to_vec2::<u32>()?;
+            let ref_vals = ref_out.values.to_vec2::<f32>()?;
+
+            let dev_t = Tensor::from_vec(data.clone(), (rows, experts), &dev)?;
+            let got_out = moe_router_topk(&dev_t, cfg, None, None)?;
+            let got_ids = got_out.indices.to_vec2::<u32>()?;
+            let got_vals = got_out.values.to_vec2::<f32>()?;
+
+            assert_eq!(
+                got_ids, ref_ids,
+                "moe_router_topk ids mismatch ({dev:?} {rows}x{experts} k={top_k} renorm={renormalize})"
+            );
+            let max_diff = got_vals
+                .iter()
+                .flatten()
+                .zip(ref_vals.iter().flatten())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff < 1e-5,
+                "moe_router_topk values max_diff={max_diff:.2e} ({dev:?} {rows}x{experts} k={top_k} renorm={renormalize})"
+            );
+
+            // Also verify 3D [1, rows, experts] preserves rank and matches 2D bit-exact.
+            let dev_3d = dev_t.unsqueeze(0)?;
+            let got_3d = moe_router_topk(&dev_3d, cfg, None, None)?;
+            assert_eq!(got_3d.indices.dims(), &[1, rows, top_k]);
+            assert_eq!(got_3d.values.dims(), &[1, rows, top_k]);
+            assert_eq!(got_3d.indices.squeeze(0)?.to_vec2::<u32>()?, ref_ids);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn topk_last_dim_dsl_matches_cpu_oracle() -> Result<()> {
+        let dev = test_device();
+        for &dt in &[DType::F32, DType::F16, DType::BF16] {
+            for &(rows, cols, k) in &[
+                (1usize, 64usize, 1usize),
+                (3, 257, 8),
+                (2, 1025, 64),
+                (2, 4096, 128),
+            ] {
+                let mut data: Vec<f32> = (0..(rows * cols))
+                    .map(|i| ((i as f32) * 0.213 - 0.9).cos() * 4.0)
+                    .collect();
+                // Deterministic tie-breaking to lower column index.
+                data[3] = 50.0;
+                data[17] = 50.0;
+                let cpu_t = Tensor::from_vec(data, (rows, cols), &Device::Cpu)?.to_dtype(dt)?;
+                let ref_out = cpu_t.topk(k)?;
+                let dev_t = cpu_t.to_device(&dev)?;
+                let got_out = dev_t.topk(k)?;
+
+                assert_eq!(got_out.values.dtype(), dt);
+                assert_eq!(got_out.values.dims(), &[rows, k]);
+                assert_eq!(got_out.indices.dims(), &[rows, k]);
+                assert_eq!(
+                    got_out.indices.to_vec2::<u32>()?,
+                    ref_out.indices.to_vec2::<u32>()?,
+                    "topk indices mismatch ({dev:?} {dt:?} {rows}x{cols} k={k})"
+                );
+                assert_eq!(
+                    got_out.values.to_dtype(DType::F32)?.to_vec2::<f32>()?,
+                    ref_out.values.to_dtype(DType::F32)?.to_vec2::<f32>()?,
+                    "topk values mismatch ({dev:?} {dt:?} {rows}x{cols} k={k})"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mul_sigmoid_dsl_matches_cpu_oracle() -> Result<()> {
+        let dev = test_device();
+        let (b, s, d) = (2usize, 5usize, 128usize);
+        let y_v: Vec<f32> = (0..(b * s * d))
+            .map(|i| ((i as f32) * 0.17).sin() * 2.0)
+            .collect();
+        let g_v: Vec<f32> = (0..(b * s * d))
+            .map(|i| ((i as f32) * 0.31 - 0.5).cos() * 3.0)
+            .collect();
+        for &(dt, tol) in &[(DType::F32, 1e-6f32), (DType::F16, 2e-3), (DType::BF16, 2e-2)] {
+            let y_cpu = Tensor::from_vec(y_v.clone(), (b, s, d), &Device::Cpu)?.to_dtype(dt)?;
+            let g_cpu = Tensor::from_vec(g_v.clone(), (b, s, d), &Device::Cpu)?.to_dtype(dt)?;
+            let ref_out = y_cpu
+                .to_dtype(DType::F32)?
+                .broadcast_mul(&hanzo_nn::ops::sigmoid(&g_cpu.to_dtype(DType::F32)?)?)?
+                .to_dtype(dt)?
+                .to_dtype(DType::F32)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+
+            let y_dev = y_cpu.to_device(&dev)?;
+            let g_dev = g_cpu.to_device(&dev)?;
+            let got = match hanzo_ml::zen6::try_mul_sigmoid(&y_dev, &g_dev)? {
+                Some(out) => out,
+                None => y_dev.broadcast_mul(&hanzo_nn::ops::sigmoid(&g_dev)?)?,
+            };
+            let got_v = got
+                .to_dtype(DType::F32)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            let max_diff = got_v
+                .iter()
+                .zip(ref_out.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff <= tol,
+                "mul_sigmoid mismatch ({dev:?} {dt:?}): max_diff={max_diff:.2e} > {tol:.2e}"
+            );
+        }
         Ok(())
     }
 }

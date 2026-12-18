@@ -12,6 +12,10 @@ use hf_hub::Cache;
 pub use lora::Ordering;
 pub use pipeline::ModelCategory;
 pub use pipeline::Pipeline;
+pub use pipeline::{
+    resolve_paged_prefill_chunk_size, set_paged_prefill_chunk_size,
+    DEFAULT_PAGED_PREFILL_CHUNK_SIZE,
+};
 #[cfg(feature = "pyo3_macros")]
 use pyo3::exceptions::PyValueError;
 use std::collections::{HashMap, HashSet};
@@ -49,7 +53,6 @@ pub mod poi_graph;
 pub mod poi_transcript;
 pub mod recurrence;
 pub mod resident_registry;
-#[cfg(feature = "rocm")]
 pub(crate) mod rocm;
 mod video_input;
 mod vulkan;
@@ -62,18 +65,27 @@ mod embedding_models;
 mod kv_cache;
 mod legacy;
 pub use kv_cache::{
-    active_hybrid_residency_policy, active_kv_phase_policy, evaluate_multiturn_hybrid_prefix_reuse,
-    evaluate_phase_aware_kv_precision, hybrid_prefix_cache_enabled,
-    set_hybrid_initial_pool_capacity_hint, set_hybrid_prefix_cache_override,
-    set_kv_phase_policy_override,
-    verify_hybrid_prefix_provenance_isolation, CacheProvenance, HybridBudgetDims, HybridEvalConfig,
-    HybridMultiturnEvalReport, HybridPrefixCheckpoint, HybridPrefixRadixCache, HybridPrefixStats,
-    HybridReplayStep, HybridRequestBinding, HybridResidencyBudget, HybridResidencyPolicy,
-    HybridStateCheckpoint, HybridStateContract, KvPhaseEvalReport, KvPhasePointMetrics,
-    KvPhasePolicy, PleResidencyController, PleResidencyStats, PleResidencyTier,
-    ProvenanceIsolationReport, RecurrentPrecisionFloor, SummaryStats, TurnReuseMetrics,
-    DEFAULT_MIN_FP8_DECODE_CTX, DEFAULT_PLE_GPU_BUDGET_BYTES, ENV_ENGINE_HYBRID_PREFIX_CACHE,
-    ENV_ENGINE_HYBRID_RESIDENCY_POLICY, ENV_ENGINE_KV_PHASE_POLICY,
+    active_hybrid_residency_policy, active_kv_phase_policy, compute_page_landmark,
+    compute_sparse_page_hashes, estimate_zen7_multitenant_vram,
+    evaluate_multiturn_hybrid_prefix_reuse, evaluate_phase_aware_kv_precision, hash_sparse_page,
+    hybrid_prefix_cache_enabled, qsa_attend_gathered, score_query_against_landmarks,
+    select_top_k_indices_deterministic, set_hybrid_initial_pool_capacity_hint,
+    set_hybrid_prefix_cache_override, set_kv_phase_policy_override,
+    verify_hybrid_prefix_provenance_isolation, CacheProvenance, FlexOutcome, HybridBudgetDims,
+    HybridEvalConfig, HybridMultiturnEvalReport, HybridPrefixCheckpoint, HybridPrefixRadixCache,
+    HybridPrefixStats, HybridReplayStep, HybridRequestBinding, HybridResidencyBudget,
+    HybridResidencyPolicy, HybridStateCheckpoint, HybridStateContract, KvPhaseEvalReport,
+    KvPhasePointMetrics, KvPhasePolicy, MultiUserVramReport, PageId, PageTier,
+    PleResidencyController, PleResidencyStats, PleResidencyTier, ProvenanceIsolationReport,
+    RecurrentPrecisionFloor, RestoreOutcome, SessionResidencyState, SharedPrefixAttachment,
+    SparseKvTierConfig, SparseKvTierStats, SummaryStats, TieredQsaSelection,
+    TieredSparseKvManager, TurnReuseMetrics, Zen7ArchDims, DEFAULT_GPU_HOT_BUDGET_BYTES,
+    DEFAULT_HOST_WARM_BUDGET_BYTES, DEFAULT_IDLE_FLEX_THRESHOLD_MS, DEFAULT_MIN_FP8_DECODE_CTX,
+    DEFAULT_NVME_COLD_BUDGET_BYTES, DEFAULT_PLE_GPU_BUDGET_BYTES,
+    DEFAULT_SPARSE_KV_HOT_PAGES_PER_SESSION, DEFAULT_SPARSE_KV_MIN_OFFLOAD_CONTEXT,
+    DEFAULT_SPARSE_KV_PAGE_SIZE, ENV_ENGINE_HYBRID_PREFIX_CACHE,
+    ENV_ENGINE_HYBRID_RESIDENCY_POLICY, ENV_ENGINE_IDLE_FLEX_MS, ENV_ENGINE_KV_PHASE_POLICY,
+    ENV_ENGINE_SPARSE_KV_HOT_PAGES, ENV_ENGINE_SPARSE_KV_NVME_DIR, ENV_ENGINE_SPARSE_KV_TIER,
 };
 pub use models::compiled_graph::{
     compiled_graph_enabled, detect_hw_profile, dtype_to_quant_format,
@@ -95,7 +107,9 @@ pub use toml_selector::{get_toml_selected_model_device_map_params, get_toml_sele
 
 mod amoe;
 pub mod attention;
-pub use attention::{EarlyBudget, LearnedProjection, LsaConfig, LsaSessionCache, RotaryLayout};
+pub use attention::{
+    EarlyBudget, LearnedProjection, LsaConfig, LsaGpuSessionCache, LsaSessionCache, RotaryLayout,
+};
 pub mod bench_stats;
 pub mod cluster;
 mod diagnostics;
@@ -485,8 +499,20 @@ pub use utils::debug::{
 };
 pub use utils::memory_admission;
 pub use utils::memory_usage::MemoryUsage;
-pub use utils::normal::{ModelDType, TryIntoDType};
+pub use utils::normal::{
+    cuda_device_compute_cap, cuda_device_selection_info, log_selected_cuda_device,
+    CudaDeviceSelectionInfo, ModelDType, TryIntoDType,
+};
+pub use rocm::device_info::{
+    classify_rocm_device, log_selected_rocm_device, parse_kfd_topology, parse_rocm_smi_output,
+    query_rocm_device_info, rocm_device_info, KfdNodeInfo, RocmDeviceInfo, RocmSmiEntry,
+};
 pub use utils::{paged_attn_default, paged_attn_supported, using_flash_attn};
+pub use vulkan::device_info::{
+    classify_intel_arch, log_selected_vulkan_device, vulkan_device_info, IntelGpuArch,
+    VulkanCoopMatCaps, VulkanDeviceInfo, VulkanDeviceType, VulkanVendor, VENDOR_ID_AMD,
+    VENDOR_ID_APPLE, VENDOR_ID_INTEL, VENDOR_ID_NVIDIA,
+};
 
 // re-export llguidance for easier LlguidanceGrammar construction
 pub use llguidance;
@@ -1761,6 +1787,11 @@ impl Hanzo {
         }
     }
 
+    /// Resolve a configured model alias to its canonical loaded model ID, if aliased.
+    pub fn resolve_model_alias(&self, model_id: &str) -> Option<String> {
+        self.model_aliases.read().ok()?.get(model_id).cloned()
+    }
+
     /// Register a lightweight per-expert SwitchLinear MoE LoRA adapter SKU (e.g. `"zen7-coder"`,
     /// `"zen7-cyber"`) onto an already-loaded base model engine (`"zen7"`), sharing ONE copy of
     /// the base weights, PLE table, and KV cache.
@@ -2031,6 +2062,30 @@ impl Hanzo {
         guard
             .compile_tier2_alphaedit(spec)
             .map_err(|e| e.to_string())
+    }
+
+    /// Evaluates a compiled Tier 2 `CompressedDeltaBundle` directly on the resident Zen 7 model
+    /// weights via isolated forward passes (zero serving disruption) for qualification receipts.
+    pub async fn evaluate_tier2_delta(
+        &self,
+        model_id: Option<&str>,
+        spec: &models::zen7_tier2::Tier2DeltaEvalSpec,
+    ) -> Result<models::zen7_tier2::Tier2DeltaEvalReport, String> {
+        let resolved = self
+            .resolve_alias_or_default(model_id)
+            .map_err(|e| e.to_string())?;
+        let pipeline = {
+            let engines = self
+                .engines
+                .read()
+                .map_err(|_| "Failed to acquire read lock on engines")?;
+            let inst = engines
+                .get(&resolved)
+                .ok_or_else(|| format!("Model '{resolved}' not found"))?;
+            inst.reboot_state.pipeline.clone()
+        };
+        let guard = pipeline.lock().await;
+        guard.evaluate_tier2_delta(spec).map_err(|e| e.to_string())
     }
 
     /// Fluent Neural Edit (`engine:neural_edit`) DSL builder for zero-double-load in-process
@@ -3101,6 +3156,8 @@ pub struct NeuralEdit<'a> {
     null_threshold: f64,
     parent_base_sha256: Option<String>,
     edit_layers: Option<usize>,
+    target_opt_steps: Option<usize>,
+    target_margin: Option<f32>,
 }
 
 impl<'a> NeuralEdit<'a> {
@@ -3113,10 +3170,12 @@ impl<'a> NeuralEdit<'a> {
             woodbury_state: None,
             max_rank: 16,
             encoding: hanzo_quant::FactorEncoding::Int8PerRow,
-            ridge_mu: 0.25,
+            ridge_mu: 1e-3,
             null_threshold: 1e-3,
             parent_base_sha256: None,
             edit_layers: None,
+            target_opt_steps: None,
+            target_margin: None,
         }
     }
 
@@ -3195,6 +3254,16 @@ impl<'a> NeuralEdit<'a> {
         self
     }
 
+    pub fn steps(mut self, target_opt_steps: usize) -> Self {
+        self.target_opt_steps = Some(target_opt_steps.max(1));
+        self
+    }
+
+    pub fn target_margin(mut self, margin: f32) -> Self {
+        self.target_margin = Some(margin);
+        self
+    }
+
     pub async fn apply(
         self,
         out_bundle: impl Into<std::path::PathBuf>,
@@ -3211,6 +3280,8 @@ impl<'a> NeuralEdit<'a> {
             parent_base_sha256: self.parent_base_sha256,
             base_model: self.model_id.clone(),
             edit_layers: self.edit_layers,
+            target_opt_steps: self.target_opt_steps,
+            target_margin: self.target_margin,
         };
         self.engine
             .compile_tier2_alphaedit(self.model_id.as_deref(), &spec)

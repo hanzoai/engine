@@ -147,10 +147,28 @@ impl Model {
 
     #[cfg(any(feature = "cuda", feature = "rocm"))]
     fn graph_single_seq_only(&self) -> bool {
-        matches!(
-            self,
-            Model::Qwen35(_) | Model::Zen6(_) | Model::Qwen3MoE(_) | Model::Deepseek2(_)
-        )
+        #[cfg(feature = "cuda")]
+        {
+            matches!(
+                self,
+                Model::Qwen35(_) | Model::Qwen3MoE(_) | Model::Deepseek2(_)
+            )
+        }
+        #[cfg(all(not(feature = "cuda"), feature = "rocm"))]
+        {
+            matches!(
+                self,
+                Model::Qwen35(_) | Model::Qwen3MoE(_) | Model::Deepseek2(_)
+            )
+        }
+    }
+
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
+    fn active_recurrent_state_indices(&self) -> Option<Tensor> {
+        match self {
+            Model::Zen6(model) => model.active_recurrent_state_indices(),
+            _ => None,
+        }
     }
 
     #[cfg(any(feature = "cuda", feature = "rocm"))]
@@ -1757,6 +1775,7 @@ impl GGUFPipeline {
             || context_lens.len() != batch
             || !input_ids.device().is_cuda()
             || (self.model_decode_graph_single_seq_only() && batch != 1)
+            || (passes.len() > 1 && passes.windows(2).any(|w| w[0] != w[1]))
         {
             return Ok(None);
         }
@@ -1770,19 +1789,41 @@ impl GGUFPipeline {
             _ => None,
         };
         if let Some(ref snap) = overlay_snap {
-            if snap.has_contextual_gate || snap.has_value_proj_delta {
+            if snap.has_contextual_gate
+                || snap.has_value_proj_delta
+                || (batch > 1 && snap.is_active())
+            {
                 return Ok(None);
             }
         }
+        let active_state_indices = if batch > 1 {
+            self.model.active_recurrent_state_indices()
+        } else {
+            None
+        };
         let overlay_rev = overlay_snap.as_ref().map_or(0, |s| s.rev);
         let effective_passes = match self.model {
             Model::Zen6(ref model) => model.effective_decode_passes(passes),
             _ => 1,
         };
+        if crate::recurrence::step_auto_halt() && effective_passes > 1 {
+            return Ok(None);
+        }
         let qsa_cfg = match self.model {
             Model::Zen6(ref model) => model.qsa_config(),
             _ => None,
         };
+        if let Some(cfg) = qsa_cfg {
+            let is_packed_u32_kv = cache_config.cache_type.is_packed_u32()
+                || kv_cache
+                    .iter()
+                    .any(|(k, _)| k.dtype() == hanzo_ml::DType::U32);
+            if is_packed_u32_kv
+                && crate::models::qsa::decode_graph_needs_packed_kv_read(cfg, seqlen_offsets)
+            {
+                return Ok(None);
+            }
+        }
         let pool_gen = self.model.recurrent_pool_generation();
         let key = CudaDecodeGraphKey::new(input_ids, metadata, block_size)?
             .with_recurrent_slot(self.model.active_recurrent_slot())
@@ -1838,7 +1879,11 @@ impl GGUFPipeline {
             if let (Some(var), Some(embed)) = (&entry.ngram_embed, &ngram_embed) {
                 var.set(embed)?;
             }
-            entry.metadata_buffers.copy_from(metadata, seqlen_offsets)?;
+            entry.metadata_buffers.copy_from_with_recurrent(
+                metadata,
+                seqlen_offsets,
+                active_state_indices.as_ref(),
+            )?;
             entry.graph.launch()?;
             self.model.advance_hybrid_seqlen_offset(seqlen_offsets);
             self.forward_telemetry.record_decode_replay();
@@ -1854,12 +1899,14 @@ impl GGUFPipeline {
         let Device::Cuda(cuda_device) = input_ids.device() else {
             return Ok(None);
         };
-        let (metadata_buffers, rebound_metadata) = CudaDecodeGraphMetadataBuffers::new_with_qsa(
-            metadata,
-            seqlen_offsets,
-            block_size,
-            qsa_cfg,
-        )?;
+        let (metadata_buffers, rebound_metadata) =
+            CudaDecodeGraphMetadataBuffers::new_with_qsa_and_recurrent(
+                metadata,
+                seqlen_offsets,
+                block_size,
+                qsa_cfg,
+                active_state_indices.as_ref(),
+            )?;
         let _htod_cache_guard = cuda_device.enable_cuda_graph_htod_cache();
 
         let warmup_logits = self.run_decode_forward(
@@ -2299,19 +2346,41 @@ impl GGUFPipeline {
             _ => None,
         };
         if let Some(ref snap) = overlay_snap {
-            if snap.has_contextual_gate || snap.has_value_proj_delta {
+            if snap.has_contextual_gate
+                || snap.has_value_proj_delta
+                || (batch > 1 && snap.is_active())
+            {
                 return Ok(None);
             }
         }
+        let active_state_indices = if batch > 1 {
+            self.model.active_recurrent_state_indices()
+        } else {
+            None
+        };
         let overlay_rev = overlay_snap.as_ref().map_or(0, |s| s.rev);
         let effective_passes = match self.model {
             Model::Zen6(ref model) => model.effective_decode_passes(passes),
             _ => 1,
         };
+        if crate::recurrence::step_auto_halt() && effective_passes > 1 {
+            return Ok(None);
+        }
         let qsa_cfg = match self.model {
             Model::Zen6(ref model) => model.qsa_config(),
             _ => None,
         };
+        if let Some(cfg) = qsa_cfg {
+            let is_packed_u32_kv = cache_config.cache_type.is_packed_u32()
+                || kv_cache
+                    .iter()
+                    .any(|(k, _)| k.dtype() == hanzo_ml::DType::U32);
+            if is_packed_u32_kv
+                && crate::models::qsa::decode_graph_needs_packed_kv_read(cfg, seqlen_offsets)
+            {
+                return Ok(None);
+            }
+        }
         let pool_gen = self.model.recurrent_pool_generation();
         let key = RocmDecodeGraphKey::new(input_ids, metadata, block_size)?
             .with_recurrent_slot(self.model.active_recurrent_slot())
@@ -2352,7 +2421,11 @@ impl GGUFPipeline {
             if let (Some(var), Some(embed)) = (&entry.ngram_embed, &ngram_embed) {
                 var.set(embed)?;
             }
-            entry.metadata_buffers.copy_from(metadata, seqlen_offsets)?;
+            entry.metadata_buffers.copy_from_with_recurrent(
+                metadata,
+                seqlen_offsets,
+                active_state_indices.as_ref(),
+            )?;
             entry.graph.launch()?;
             self.model.advance_hybrid_seqlen_offset(seqlen_offsets);
             self.forward_telemetry.record_decode_replay();
@@ -2383,12 +2456,14 @@ impl GGUFPipeline {
 
         // Cache miss: allocate stable rebound metadata buffers (including QSA control buffers)
         // before warmup so warmup and capture run the exact same kernels.
-        let (metadata_buffers, rebound_metadata) = RocmDecodeGraphMetadataBuffers::new_with_qsa(
-            metadata,
-            seqlen_offsets,
-            block_size,
-            qsa_cfg,
-        )?;
+        let (metadata_buffers, rebound_metadata) =
+            RocmDecodeGraphMetadataBuffers::new_with_qsa_and_recurrent(
+                metadata,
+                seqlen_offsets,
+                block_size,
+                qsa_cfg,
+                active_state_indices.as_ref(),
+            )?;
         let warmup_logits = self.run_decode_forward(
             input_ids,
             ngram_embed.as_ref(),
@@ -3262,11 +3337,36 @@ impl Pipeline for GGUFPipeline {
     ) -> anyhow::Result<crate::models::zen7_tier2::Tier2AlphaEditReport> {
         match self.model {
             Model::Zen6(ref model) => {
-                crate::models::zen7_tier2::compile_tier2_in_process(model, &self.tokenizer, spec)
-                    .map_err(|e| anyhow::anyhow!("GGUF in-process Tier 2 AlphaEdit failed: {e}"))
+                crate::models::zen7_tier2::compile_tier2_in_process_with_template(
+                    model,
+                    &self.tokenizer,
+                    Some(self.chat_template.as_ref()),
+                    spec,
+                )
+                .map_err(|e| anyhow::anyhow!("GGUF in-process Tier 2 AlphaEdit failed: {e}"))
             }
             _ => anyhow::bail!(
                 "GGUF model `{}` does not support in-process Tier 2 AlphaEdit compilation",
+                self.name()
+            ),
+        }
+    }
+    fn evaluate_tier2_delta(
+        &self,
+        spec: &crate::models::zen7_tier2::Tier2DeltaEvalSpec,
+    ) -> anyhow::Result<crate::models::zen7_tier2::Tier2DeltaEvalReport> {
+        match self.model {
+            Model::Zen6(ref model) => {
+                crate::models::zen7_tier2::evaluate_tier2_delta_in_process(
+                    model,
+                    &self.tokenizer,
+                    Some(self.chat_template.as_ref()),
+                    spec,
+                )
+                .map_err(|e| anyhow::anyhow!("GGUF in-process Tier 2 delta evaluation failed: {e}"))
+            }
+            _ => anyhow::bail!(
+                "GGUF model `{}` does not support in-process Tier 2 delta evaluation",
                 self.name()
             ),
         }
