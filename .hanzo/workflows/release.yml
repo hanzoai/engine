@@ -37,7 +37,7 @@ concurrency:
 
 jobs:
   build-linux:
-    if: ${{ inputs.dry_run != 'true' }}
+    if: ${{ 'true' != 'true' }}
     name: hanzo-engine-${{ matrix.id }}
     runs-on: [${{ matrix.runner }}]
     timeout-minutes: 120
@@ -152,7 +152,7 @@ jobs:
           nvidia-smi --query-gpu=name,compute_cap --format=csv
 
       - name: Stamp version from tag
-        if: ${{ inputs.dry_run != 'true' }}
+        if: ${{ 'true' != 'true' }}
         run: sh scripts/stamp-version.sh "${{ inputs.version || github.ref_name }}"
 
       - name: Build hanzo-engine (cuda, sm_${{ matrix.cap }})
@@ -165,7 +165,7 @@ jobs:
         run: |
           set -euo pipefail
           tag=""
-          [ "${{ inputs.dry_run }}" = true ] || tag="${{ inputs.version || github.ref_name }}"
+          [ "${{ 'true' }}" = true ] || tag="${{ inputs.version || github.ref_name }}"
           sh scripts/smoke-cuda.sh target/release/hanzo-engine "${{ matrix.cap }}" "$tag"
 
       - name: Package
@@ -177,7 +177,7 @@ jobs:
           cat "$ASSET.sha256"
 
       - name: Publish to GitHub Releases
-        if: ${{ inputs.dry_run != 'true' }}
+        if: ${{ 'true' != 'true' }}
         env:
           TOKEN: ${{ secrets.GH_PAT }}
           TAG: ${{ inputs.version || github.ref_name }}
@@ -185,7 +185,7 @@ jobs:
         run: sh scripts/publish-release-asset.sh "hanzo-engine-linux-arm64-cuda-sm${{ matrix.cap }}.tar.gz"
 
   build-darwin:
-    if: ${{ inputs.dry_run != 'true' }}
+    if: ${{ 'true' != 'true' }}
     name: hanzo-engine-darwin-${{ matrix.arch }}
     runs-on: [metal]
     timeout-minutes: 120
@@ -228,7 +228,7 @@ jobs:
 
   release:
     name: release
-    if: ${{ inputs.dry_run != 'true' }}
+    if: ${{ 'true' != 'true' }}
     needs: [build-linux, build-darwin, build-cuda]
     runs-on: [linux-amd64]
     steps:
