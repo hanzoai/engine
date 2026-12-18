@@ -479,6 +479,8 @@ pub(crate) struct ModelForwardContext<'a> {
     passes: &'a [usize],
     /// Per-sequence active SwitchLinear MoE LoRA adapter SKUs; empty means base / default.
     adapter_skus: &'a [Option<String>],
+    /// Per-sequence ordered additive stacks of `CompressedDeltaBundle` SKUs.
+    delta_skus: &'a [Vec<String>],
 }
 
 #[allow(dead_code)]
@@ -502,6 +504,7 @@ impl<'a> ModelForwardContext<'a> {
             memory_scopes: &[],
             passes: &[],
             adapter_skus: &[],
+            delta_skus: &[],
         }
     }
 
@@ -524,6 +527,7 @@ impl<'a> ModelForwardContext<'a> {
             memory_scopes: &[],
             passes: &[],
             adapter_skus: &[],
+            delta_skus: &[],
         }
     }
 
@@ -558,12 +562,21 @@ impl<'a> ModelForwardContext<'a> {
         }
     }
 
+    /// The same context carrying each sequence's ordered additive `CompressedDeltaBundle` stack.
+    pub(crate) fn with_delta_skus(self, delta_skus: &'a [Vec<String>]) -> Self {
+        Self { delta_skus, ..self }
+    }
+
     pub(crate) fn passes(&self) -> &[usize] {
         self.passes
     }
 
     pub(crate) fn adapter_skus(&self) -> &[Option<String>] {
         self.adapter_skus
+    }
+
+    pub(crate) fn delta_skus(&self) -> &[Vec<String>] {
+        self.delta_skus
     }
 
     pub(crate) fn prior(&self) -> &[Vec<u32>] {
@@ -1465,6 +1478,13 @@ pub trait Pipeline:
         _spec: crate::models::zen7_adapters::CompressedDeltaSpec,
     ) -> anyhow::Result<()> {
         anyhow::bail!("This pipeline does not support CompressedDeltaBundle dense residuals")
+    }
+    fn register_compressed_delta_stack(
+        &mut self,
+        _sku: &str,
+        _members: &[&str],
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("This pipeline does not support compressed delta stacks")
     }
     fn unmount_compressed_delta_bundle(&mut self, _sku: &str) -> bool {
         false

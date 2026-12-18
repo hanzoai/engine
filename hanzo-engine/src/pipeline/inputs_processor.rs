@@ -2316,6 +2316,8 @@ pub mod text_models_inputs_processor {
         pub passes: Vec<usize>,
         /// Per-sequence active SwitchLinear MoE LoRA adapter SKUs.
         pub adapter_skus: Vec<Option<String>>,
+        /// Per-sequence ordered additive stacks of `CompressedDeltaBundle` SKUs.
+        pub delta_skus: Vec<Vec<String>>,
     }
 
     pub struct TextInputsProcessor;
@@ -2415,6 +2417,10 @@ pub mod text_models_inputs_processor {
                         .iter()
                         .map(|seq| seq.adapter_sku().map(str::to_string))
                         .collect(),
+                    delta_skus: input_seqs
+                        .iter()
+                        .map(|seq| seq.delta_skus().to_vec())
+                        .collect(),
                 });
                 Ok(InputProcessorOutput {
                     inputs,
@@ -2471,6 +2477,10 @@ pub mod text_models_inputs_processor {
                     adapter_skus: input_seqs
                         .iter()
                         .map(|seq| seq.adapter_sku().map(str::to_string))
+                        .collect(),
+                    delta_skus: input_seqs
+                        .iter()
+                        .map(|seq| seq.delta_skus().to_vec())
                         .collect(),
                 });
                 Ok(InputProcessorOutput {
@@ -2529,6 +2539,10 @@ pub mod text_models_inputs_processor {
                         .iter()
                         .map(|seq| seq.adapter_sku().map(str::to_string))
                         .collect(),
+                    delta_skus: input_seqs
+                        .iter()
+                        .map(|seq| seq.delta_skus().to_vec())
+                        .collect(),
                 });
                 Ok(InputProcessorOutput {
                     inputs,
@@ -2586,6 +2600,10 @@ pub mod text_models_inputs_processor {
                     adapter_skus: input_seqs
                         .iter()
                         .map(|seq| seq.adapter_sku().map(str::to_string))
+                        .collect(),
+                    delta_skus: input_seqs
+                        .iter()
+                        .map(|seq| seq.delta_skus().to_vec())
                         .collect(),
                 });
                 Ok(InputProcessorOutput {

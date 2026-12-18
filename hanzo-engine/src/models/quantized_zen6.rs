@@ -149,8 +149,8 @@ struct Step<'a> {
     router_bias: Option<Tensor>,
     /// Per-batch-row pinned SwitchLinear MoE LoRA adapters (empty when no adapter is active).
     adapters: &'a [Option<Arc<crate::models::zen7_adapters::LoadedSwitchLinearAdapter>>],
-    /// Per-batch-row pinned CompressedDeltaBundle dense residuals (empty when inactive).
-    deltas: &'a [Option<Arc<hanzo_quant::CompressedDeltaBundle>>],
+    /// Per-batch-row pinned ordered CompressedDeltaBundle dense residual stacks (empty when inactive).
+    deltas: &'a [crate::models::zen7_adapters::RowDeltaStack],
 }
 
 /// A QSA forward: its sequences, the eager index caches from `eager` on in the hybrid cache, and
@@ -412,7 +412,9 @@ impl Layer {
                             if !trail
                                 && u.dim(1)? == 1
                                 && !u.track_op()
-                                && host.iter().all(|&id| pool.get_seqlen_offset(id as usize) > 0) =>
+                                && host
+                                    .iter()
+                                    .all(|&id| pool.get_seqlen_offset(id as usize) > 0) =>
                         {
                             pool.ensure_materialized()?;
                             if gdn.supports_indexed_decode(pool) {
@@ -546,8 +548,17 @@ pub struct ModelWeights {
     /// Default SwitchLinear adapter SKU activated when a request specifies no explicit adapter SKU
     /// (used for standalone `--lora` / `LoraGGUF` single-model serving).
     default_adapter_sku: Option<String>,
-    /// Default CompressedDeltaBundle SKU activated when a request specifies no explicit SKU.
+    /// Registration identity separates cache entries across SwitchLinear replacements, even
+    /// when the replacement uses the same path, name and dimensions.
+    switch_revisions: std::collections::HashMap<String, uuid::Uuid>,
+    /// Explicitly registered stack aliases only. Empty member lists are tombstones.
+    delta_stacks: std::collections::HashMap<String, Vec<String>>,
+    /// Default CompressedDeltaBundle SKU (or registered ordered stack) activated when a
+    /// request specifies no explicit SKU.
     default_delta_sku: Option<String>,
+    /// Monotonic generation bumped on every adapter/delta mount, unmount, default change, or
+    /// rollback so captured CUDA/ROCm decode graphs holding older pins are evicted immediately.
+    personalization_gen: std::sync::atomic::AtomicU64,
 }
 
 /// The loop of a loaded model: its weights, the cache layout of its passes, and the pass counts a
@@ -989,6 +1000,9 @@ impl ModelWeights {
                 .map(std::path::Path::to_path_buf),
             default_adapter_sku: None,
             default_delta_sku: None,
+            delta_stacks: Default::default(),
+            switch_revisions: Default::default(),
+            personalization_gen: std::sync::atomic::AtomicU64::new(0),
         })
     }
 }
@@ -1185,6 +1199,9 @@ impl ModelConfig::FromGGUF for ModelWeights {
             base_dir: None,
             default_adapter_sku: None,
             default_delta_sku: None,
+            delta_stacks: Default::default(),
+            switch_revisions: Default::default(),
+            personalization_gen: std::sync::atomic::AtomicU64::new(0),
         })
     }
 }
@@ -1397,12 +1414,24 @@ impl ModelWeights {
         }
 
         let pool = self.switch_adapters.as_ref().expect("initialized above");
+        let key = crate::models::zen7_adapters::normalize_adapter_sku(&spec.sku);
         pool.register_verified(spec)?;
+        self.switch_revisions.insert(key, uuid::Uuid::new_v4());
+        self.personalization_gen
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         Ok(())
     }
 
     pub fn set_default_switch_linear_adapter(&mut self, sku: String) {
         self.default_adapter_sku = Some(sku);
+        self.personalization_gen
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+
+    pub fn clear_default_switch_linear_adapter(&mut self) {
+        self.default_adapter_sku = None;
+        self.personalization_gen
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     }
 
     pub fn has_switch_linear_adapter(&self, sku: &str) -> bool {
@@ -1457,7 +1486,14 @@ impl ModelWeights {
         }
 
         let pool = self.compressed_deltas.as_ref().expect("initialized above");
+        let key = crate::models::zen7_adapters::normalize_adapter_sku(&spec.sku);
+        anyhow::ensure!(
+            !self.delta_stacks.contains_key(&key),
+            "Bundle conflicts with stack alias"
+        );
         pool.register_verified(spec)?;
+        self.personalization_gen
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         Ok(())
     }
 
@@ -1473,7 +1509,12 @@ impl ModelWeights {
         let pool = self.compressed_deltas.get_or_insert_with(|| {
             Arc::new(CompressedDeltaPool::new(None, true, 2 * 1024 * 1024 * 1024))
         });
-        pool.mount_in_memory(&sku, bundle, None)
+        self.delta_stacks
+            .remove(&crate::models::zen7_adapters::normalize_adapter_sku(&sku));
+        let digest = pool.mount_in_memory(&sku, bundle, None);
+        self.personalization_gen
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        digest
     }
 
     /// Unmounts a compressed delta bundle for `sku`, restoring exact zero-delta base execution
@@ -1485,33 +1526,215 @@ impl ModelWeights {
         }) {
             self.default_delta_sku = None;
         }
-        self.compressed_deltas
+        let key = crate::models::zen7_adapters::normalize_adapter_sku(sku);
+        let removed_stack = self.delta_stacks.remove(&key).is_some();
+        for members in self.delta_stacks.values_mut() {
+            if members.contains(&key) {
+                // Never quietly run a partial stack or restore a revoked alias on remount.
+                members.clear();
+            }
+        }
+        let removed = self
+            .compressed_deltas
             .as_ref()
-            .is_some_and(|pool| pool.unmount(sku))
+            .is_some_and(|pool| pool.unmount(sku));
+        self.personalization_gen
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        removed_stack || removed
     }
 
     pub fn set_default_compressed_delta_bundle(&mut self, sku: Option<String>) {
         self.default_delta_sku = sku;
+        self.personalization_gen
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+
+    /// A stack is an explicit alias, never a user-supplied concatenation of project names.
+    /// Members are ordered compact residuals on this backbone. Register a SwitchLinear on
+    /// the alias itself if it should also apply to the stack.
+    pub fn register_compressed_delta_stack(
+        &mut self,
+        sku: &str,
+        members: &[&str],
+    ) -> anyhow::Result<()> {
+        use crate::models::zen7_adapters::normalize_adapter_sku;
+        let pool = self
+            .compressed_deltas
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("No resident delta pool"))?;
+        let key = normalize_adapter_sku(sku);
+        anyhow::ensure!(
+            !key.is_empty() && !pool.has_bundle(&key),
+            "Invalid or conflicting stack alias"
+        );
+        anyhow::ensure!(members.len() >= 2, "A stack needs at least two members");
+        let mut ordered = Vec::with_capacity(members.len());
+        for member in members {
+            let name = normalize_adapter_sku(member);
+            anyhow::ensure!(
+                !name.is_empty() && pool.has_bundle(&name) && !ordered.contains(&name),
+                "Each stack member must be a unique registered bundle"
+            );
+            anyhow::ensure!(
+                !self.has_switch_linear_adapter(&name),
+                "Bind SwitchLinear to the stack alias, not to an individual member"
+            );
+            ordered.push(name);
+        }
+        self.delta_stacks.insert(key, ordered);
+        self.personalization_gen
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Ok(())
+    }
+
+    pub fn personalization_generation(&self) -> u64 {
+        self.personalization_gen
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn delta_stack(&self, sku: &str) -> Option<&[String]> {
+        if self.delta_stacks.is_empty() {
+            return None;
+        }
+        self.delta_stacks
+            .get(&crate::models::zen7_adapters::normalize_adapter_sku(sku))
+            .map(Vec::as_slice)
+    }
+
+    /// One resolver for eager, graph warm-up and graph capture. An explicit request
+    /// always replaces both defaults, even if it only has a delta or only an adapter.
+    fn pin_adapter(
+        &self,
+        requested: Option<&str>,
+    ) -> Result<Option<crate::models::zen7_adapters::AdapterPin>> {
+        match (
+            &self.switch_adapters,
+            requested.or(self.default_adapter_sku.as_deref()),
+        ) {
+            (Some(pool), Some(sku)) => pool.acquire(sku, &self.device, self.dtype),
+            _ => Ok(None),
+        }
+    }
+
+    fn pin_deltas(
+        &self,
+        requested: Option<&str>,
+    ) -> Result<Vec<crate::models::zen7_adapters::CompressedDeltaPin>> {
+        let (Some(pool), Some(sku)) = (
+            &self.compressed_deltas,
+            requested.or(self.default_delta_sku.as_deref()),
+        ) else {
+            return Ok(Vec::new());
+        };
+        if let Some(members) = self.delta_stack(sku) {
+            if members.is_empty() {
+                hanzo_ml::bail!("A member of the selected delta stack has been revoked");
+            }
+            return members
+                .iter()
+                .map(|member| {
+                    pool.acquire(member, &self.device)?
+                        .ok_or_else(|| hanzo_ml::Error::msg("Delta stack member unavailable"))
+                })
+                .collect();
+        }
+        Ok(pool.acquire(sku, &self.device)?.into_iter().collect())
+    }
+
+    /// The server resolves authorization before constructing an explicit per-request
+    /// stack. A member may disappear after admission. Never run only part of the stack.
+    fn pin_row_deltas(
+        &self,
+        requested: Option<&str>,
+        explicit: &[String],
+    ) -> Result<Vec<crate::models::zen7_adapters::CompressedDeltaPin>> {
+        if explicit.is_empty() {
+            return self.pin_deltas(requested);
+        }
+        let mut pins = Vec::with_capacity(explicit.len());
+        for name in explicit {
+            let next = self.pin_deltas(Some(name))?;
+            if next.is_empty() {
+                hanzo_ml::bail!("Explicit delta stack member unavailable");
+            }
+            pins.extend(next);
+        }
+        Ok(pins)
+    }
+
+    #[cfg(test)]
+    fn pin_decode_personalization(
+        &self,
+        adapter_skus: &[Option<String>],
+    ) -> Result<crate::models::zen7_adapters::Zen7PersonalizationPin> {
+        self.pin_decode_row(adapter_skus, &[])
+    }
+
+    /// Graph entries retain pins for their complete lifetime, including across LRU eviction.
+    #[cfg(any(feature = "cuda", feature = "rocm", test))]
+    pub(crate) fn pin_decode_row(
+        &self,
+        adapter_skus: &[Option<String>],
+        delta_skus: &[Vec<String>],
+    ) -> Result<crate::models::zen7_adapters::Zen7PersonalizationPin> {
+        if adapter_skus.len() > 1 || delta_skus.len() > 1 {
+            hanzo_ml::bail!("Personalized decode graph requires one sequence");
+        }
+        let req = adapter_skus.first().and_then(Option::as_deref);
+        let explicit = delta_skus.first().map(Vec::as_slice).unwrap_or_default();
+        Ok(
+            crate::models::zen7_adapters::Zen7PersonalizationPin::from_pins(
+                self.pin_adapter(req)?,
+                self.pin_row_deltas(req, explicit)?,
+                self.personalization_generation(),
+            ),
+        )
     }
 
     pub fn has_compressed_delta_bundle(&self, sku: &str) -> bool {
-        self.compressed_deltas
-            .as_ref()
-            .is_some_and(|pool| pool.has_bundle(sku))
+        self.delta_stack(sku).is_some()
+            || self
+                .compressed_deltas
+                .as_ref()
+                .is_some_and(|pool| pool.has_bundle(sku))
     }
 
     pub fn has_default_compressed_delta_bundle(&self) -> bool {
         self.default_delta_sku.is_some()
     }
 
-    /// Returns the domain-separated cryptographic cache-salt tag (`delta_bundle:<sha256>`) for the
-    /// active compressed delta bundle resolved for `sku` (falling back to `default_delta_sku`), or
-    /// `None` when no compressed delta bundle applies.
+    /// Cache identity follows the exact bindings used in the forward pass, including
+    /// the active SwitchLinear revision and the order of all delta members.
     pub fn compressed_delta_cache_tag(&self, sku: Option<&str>) -> Option<String> {
-        let resolved = sku.or(self.default_delta_sku.as_deref())?;
-        self.compressed_deltas
-            .as_ref()
-            .and_then(|pool| pool.cache_salt_tag(resolved))
+        if sku
+            .or(self.default_delta_sku.as_deref())
+            .and_then(|s| self.delta_stack(s))
+            .is_some_and(|names| names.is_empty())
+        {
+            return None;
+        }
+        let delta = sku
+            .or(self.default_delta_sku.as_deref())
+            .and_then(|resolved| {
+                let pool = self.compressed_deltas.as_ref()?;
+                if let Some(members) = self.delta_stack(resolved) {
+                    let tags = members
+                        .iter()
+                        .map(|m| pool.cache_salt_tag(m))
+                        .collect::<Option<Vec<_>>>()?;
+                    return Some(format!("delta_stack:{}", tags.join("+")));
+                }
+                pool.cache_salt_tag(resolved)
+            });
+        if !self.switch_revisions.is_empty() {
+            if let Some(key) = sku.or(self.default_adapter_sku.as_deref()) {
+                let name = crate::models::zen7_adapters::normalize_adapter_sku(key);
+                if let Some(rev) = self.switch_revisions.get(&name) {
+                    return Some(format!("switch_rev:{rev}:{}", delta.unwrap_or_default()));
+                }
+            }
+        }
+        delta
     }
 
     pub fn compressed_delta_resident_bytes(&self) -> usize {
@@ -1759,45 +1982,50 @@ impl ModelWeights {
         Ok(true)
     }
 
-    /// Whether this single-token decode step can safely execute via a captured CUDA/ROCm decode
-    /// graph. Requires:
-    /// - non-empty `seqlen_offsets` with every offset > 0 (so GDN/PLE conv use the continuing
-    ///   branch rather than baking the offset-0 zero-init path),
-    /// - for `batch == 1`: covers 100% of steady-state decode steps when QSA is configured,
-    ///   including group-closing boundaries and long-context sparse QSA (`offset + 1 > width`),
-    /// - for `batch > 1` (CUDA): covers 100% of dense-window decode steps (`all(offset + 1 <= width)`),
-    ///   including arbitrary per-sequence group-closing phases, via fixed-address batched QSA
-    ///   control buffers and pool-indexed in-place GDN/PLE kernels. Batched long-context sparse
-    ///   steps (`any(offset + 1 > width)`) stay eager (with zero-sync `qsa::Batch::new` +
-    ///   in-place GDN) until a batched multi-phase sparse QSA kernel is added.
-    /// - no attached MTP head, default adapter/delta, or contextual/low-rank memory overlay.
+    /// Single-row decode supports dense and sparse QSA, with opt-in pinned weights
+    /// checked by the pipeline. Batched CUDA graphs use fixed-address recurrent
+    /// pool indices and support only base-model dense-window decode. The pipeline
+    /// also checks per-request snapshots, weights and recurrence passes.
     #[allow(dead_code)]
-    pub(crate) fn can_use_decode_graph(&self, seqlen_offsets: &[usize]) -> bool {
-        if self.default_adapter_sku.is_some() || self.default_delta_sku.is_some() {
-            return false;
+    pub(crate) fn decode_graph_ineligible_reason(
+        &self,
+        seqlen_offsets: &[usize],
+    ) -> Option<crate::models::zen7_telemetry::DecodeGraphFallbackReason> {
+        use crate::models::zen7_telemetry::DecodeGraphFallbackReason;
+        if seqlen_offsets.is_empty() {
+            return Some(DecodeGraphFallbackReason::Other);
         }
-        if seqlen_offsets.is_empty() || seqlen_offsets.iter().any(|&o| o == 0) {
-            return false;
+        if seqlen_offsets.contains(&0) {
+            return Some(DecodeGraphFallbackReason::OffsetZero);
+        }
+        if self
+            .transient_delta_override
+            .lock()
+            .map_or(true, |slot| slot.is_some())
+        {
+            return Some(DecodeGraphFallbackReason::AdapterOrDelta);
         }
         if seqlen_offsets.len() > 1 {
-            #[cfg(not(feature = "cuda"))]
-            {
-                return false;
+            if self.default_adapter_sku.is_some() || self.default_delta_sku.is_some() {
+                return Some(DecodeGraphFallbackReason::AdapterOrDelta);
             }
-            #[cfg(feature = "cuda")]
+            if !cfg!(feature = "cuda")
+                || !self.device.is_cuda()
+                || self
+                    .memory_overlay()
+                    .is_some_and(|overlay| overlay.is_active())
+                || self
+                    .qsa
+                    .is_some_and(|cfg| seqlen_offsets.iter().any(|&o| o >= cfg.width()))
+                || !self
+                    .active_recurrent_state_indices()
+                    .is_some_and(|indices| indices.dims() == [seqlen_offsets.len()])
             {
-                if !self.device.is_cuda() {
-                    return false;
-                }
-                if let Some(cfg) = self.qsa {
-                    if seqlen_offsets.iter().any(|&o| o + 1 > cfg.width()) {
-                        return false;
-                    }
-                }
+                return Some(DecodeGraphFallbackReason::BatchGtOne);
             }
         }
         if self.mtp.lock().map_or(true, |slot| slot.is_some()) {
-            return false;
+            return Some(DecodeGraphFallbackReason::MtpAttached);
         }
         // Contextual MoDE gates and per-token low-rank gain uploads perform host-side per-token
         // routing; stay eager for those until full device-side graph-capture kernels are qualified.
@@ -1806,15 +2034,24 @@ impl ModelWeights {
         if let Some(overlay) = self.memory_overlay() {
             if overlay.is_active() {
                 match overlay.snapshot() {
-                    Ok(snap) if snap.has_contextual_gate || snap.has_value_proj_delta => {
-                        return false;
+                    Ok(snap) if snap.has_contextual_gate => {
+                        return Some(DecodeGraphFallbackReason::ContextualMemoryGate);
                     }
-                    Err(_) => return false,
+                    Ok(snap) if snap.has_value_proj_delta => {
+                        return Some(DecodeGraphFallbackReason::ValueProjDelta);
+                    }
+                    Err(_) => return Some(DecodeGraphFallbackReason::Other),
                     _ => {}
                 }
             }
         }
-        true
+        None
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn can_use_decode_graph(&self, seqlen_offsets: &[usize]) -> bool {
+        self.decode_graph_ineligible_reason(seqlen_offsets)
+            .is_none()
     }
 
     /// QSA indexer configuration shared by all attention layers (used to key and stage
@@ -2217,6 +2454,7 @@ impl ModelWeights {
                 &[],
                 &[],
                 &[],
+                &[],
             )
         };
         let e_fwd = ple_rows
@@ -2287,6 +2525,7 @@ impl ModelWeights {
             vec![(0, seq)],
             None,
             false,
+            &[],
             &[],
             &[],
             &[],
@@ -2373,6 +2612,7 @@ impl ModelWeights {
             vec![(0, seq)],
             None,
             false,
+            &[],
             &[],
             &[],
             &[],
@@ -2717,6 +2957,33 @@ impl ModelWeights {
         metadata: Option<(Vec<(Tensor, Tensor)>, &PagedAttentionInputMetadata)>,
         passes: &[usize],
     ) -> Result<Tensor> {
+        self.forward_decode_graph_with_passes_and_adapters(
+            input_ids,
+            ngram_embed,
+            seqlen_offsets,
+            context_lens,
+            metadata,
+            passes,
+            &[],
+            &[],
+        )
+    }
+
+    /// Same as [`Self::forward_decode_graph_with_passes`], forwarding explicit per-sequence
+    /// adapter / `DeltaStack` SKUs so personalized Zen 7 decode executes inside captured graphs.
+    #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code)]
+    pub fn forward_decode_graph_with_passes_and_adapters(
+        &self,
+        input_ids: &Tensor,
+        ngram_embed: &Tensor,
+        seqlen_offsets: &[usize],
+        context_lens: Vec<(usize, usize)>,
+        metadata: Option<(Vec<(Tensor, Tensor)>, &PagedAttentionInputMetadata)>,
+        passes: &[usize],
+        adapter_skus: &[Option<String>],
+        delta_skus: &[Vec<String>],
+    ) -> Result<Tensor> {
         self.forward_inner(
             input_ids,
             &[],
@@ -2728,7 +2995,8 @@ impl ModelWeights {
             &[],
             &[],
             passes,
-            &[],
+            adapter_skus,
+            delta_skus,
         )
     }
 
@@ -2752,6 +3020,7 @@ impl ModelWeights {
             metadata,
             false,
             &all,
+            &[],
             &[],
             &[],
             &[],
@@ -2783,6 +3052,7 @@ impl ModelWeights {
             false,
             &scopes,
             &snaps,
+            &[],
             &[],
             &[],
         )
@@ -2842,6 +3112,39 @@ impl ModelWeights {
             pinned_snapshots,
             passes,
             adapter_skus,
+            &[],
+        )
+    }
+
+    /// Same as [`Self::forward_with_batch_memory_and_adapters`], additionally applying per-sequence
+    /// ordered hierarchical `CompressedDeltaBundle` stacks (`base + domain_expert + project_delta`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_with_batch_memory_adapters_and_deltas(
+        &self,
+        input_ids: &Tensor,
+        prior: &[Vec<u32>],
+        seqlen_offsets: &[usize],
+        context_lens: Vec<(usize, usize)>,
+        metadata: Option<(Vec<(Tensor, Tensor)>, &PagedAttentionInputMetadata)>,
+        scopes: &[crate::memory::RequestMemoryScope],
+        pinned_snapshots: &[Option<Arc<crate::memory::OverlaySnapshot>>],
+        passes: &[usize],
+        adapter_skus: &[Option<String>],
+        delta_skus: &[Vec<String>],
+    ) -> Result<Tensor> {
+        self.forward_inner(
+            input_ids,
+            prior,
+            None,
+            seqlen_offsets,
+            context_lens,
+            metadata,
+            false,
+            scopes,
+            pinned_snapshots,
+            passes,
+            adapter_skus,
+            delta_skus,
         )
     }
 
@@ -2867,6 +3170,7 @@ impl ModelWeights {
             metadata,
             false,
             &all,
+            &[],
             &[],
             &[],
             &[],
@@ -2993,63 +3297,77 @@ impl ModelWeights {
         pinned_snapshots: &[Option<Arc<crate::memory::OverlaySnapshot>>],
         passes: &[usize],
         adapter_skus: &[Option<String>],
+        delta_skus: &[Vec<String>],
     ) -> Result<Tensor> {
         let (b_sz, seq_len) = input_ids.dims2()?;
-        // Pin any SwitchLinear MoE LoRA adapters for the full forward pass (RAII AdapterPin
-        // protects resident adapters from LRU eviction while in-flight).
-        let mut _adapter_pins: Vec<crate::models::zen7_adapters::AdapterPin> = Vec::new();
-        let mut row_adapters: Vec<
-            Option<Arc<crate::models::zen7_adapters::LoadedSwitchLinearAdapter>>,
-        > = Vec::new();
-        if let Some(pool) = self.switch_adapters.as_ref() {
-            row_adapters.reserve(b_sz);
-            for b in 0..b_sz {
-                let sku = adapter_skus
-                    .get(b)
-                    .and_then(|s| s.as_deref())
-                    .or(self.default_adapter_sku.as_deref());
-                match sku {
-                    Some(s) => match pool.acquire(s, &self.device, self.dtype)? {
-                        Some(pin) => {
-                            row_adapters.push(Some(pin.adapter_arc()));
-                            _adapter_pins.push(pin);
-                        }
-                        None => row_adapters.push(None),
-                    },
-                    None => row_adapters.push(None),
-                }
+        if !delta_skus.is_empty() && delta_skus.len() != b_sz {
+            hanzo_ml::bail!("Delta stack length does not match batch size");
+        }
+        if !adapter_skus.is_empty() && adapter_skus.len() != b_sz {
+            hanzo_ml::bail!("Adapter selection length does not match batch size");
+        }
+        if graph_decode && b_sz > 1 {
+            // Direct graph callers must satisfy the same constraints as the pipelines.
+            // Missing staged metadata must never fall back to capture-time slot IDs.
+            if seq_len != 1
+                || seqlen_offsets.len() != b_sz
+                || crate::models::zen7_adapters::decode_graph_rows(
+                    b_sz,
+                    passes,
+                    adapter_skus,
+                    delta_skus,
+                )
+                .is_err()
+                || self
+                    .decode_graph_ineligible_reason(seqlen_offsets)
+                    .is_some()
+            {
+                hanzo_ml::bail!("Batched decode graph requires uniform base-model rows");
+            }
+            if self.qsa.is_some()
+                && !metadata.as_ref().is_some_and(|(_, meta)| {
+                    meta.block_size.is_some()
+                        && meta
+                            .qsa_decode_graph
+                            .as_ref()
+                            .is_some_and(|qsa| qsa.batch_size == b_sz)
+                })
+            {
+                hanzo_ml::bail!("Missing batched decode graph QSA metadata");
             }
         }
-        // Pin any CompressedDeltaBundle dense behavioral / null-space residuals for the full
-        // forward pass using the same per-sequence SKU routing (or default_delta_sku).
-        // When `transient_delta_override` is active (multi-layer MEMIT-AlphaEdit capture), use the
-        // isolated transient bundle exclusively so live serving state is never disturbed.
-        let mut _delta_pins: Vec<crate::models::zen7_adapters::CompressedDeltaPin> = Vec::new();
-        let mut row_deltas: Vec<Option<Arc<hanzo_quant::CompressedDeltaBundle>>> = Vec::new();
+        let requested = |b: usize| adapter_skus.get(b).and_then(Option::as_deref);
+        let mut adapter_pins = Vec::new();
+        let mut row_adapters = Vec::new();
+        if self.switch_adapters.is_some() {
+            row_adapters.reserve(b_sz);
+            for b in 0..b_sz {
+                let pin = self.pin_adapter(requested(b))?;
+                row_adapters.push(pin.as_ref().map(|p| p.adapter_arc()));
+                adapter_pins.extend(pin);
+            }
+        }
+
+        let mut delta_pins = Vec::new();
+        let mut row_deltas: Vec<crate::models::zen7_adapters::RowDeltaStack> = Vec::new();
+        // Transient compiler weights must never enter a persistent graph.
         let transient_override = self
             .transient_delta_override
             .lock()
             .expect("transient_delta_override")
             .clone();
         if let Some(bundle) = transient_override {
-            row_deltas = vec![Some(bundle); b_sz];
-        } else if let Some(pool) = self.compressed_deltas.as_ref() {
+            if graph_decode {
+                hanzo_ml::bail!("Transient weights require eager execution");
+            }
+            row_deltas = vec![vec![(bundle, 1.0f32)]; b_sz];
+        } else if self.compressed_deltas.is_some() || delta_skus.iter().any(|row| !row.is_empty()) {
             row_deltas.reserve(b_sz);
             for b in 0..b_sz {
-                let sku = adapter_skus
-                    .get(b)
-                    .and_then(|s| s.as_deref())
-                    .or(self.default_delta_sku.as_deref());
-                match sku {
-                    Some(s) => match pool.acquire(s, &self.device)? {
-                        Some(pin) => {
-                            row_deltas.push(Some(pin.bundle_arc()));
-                            _delta_pins.push(pin);
-                        }
-                        None => row_deltas.push(None),
-                    },
-                    None => row_deltas.push(None),
-                }
+                let explicit = delta_skus.get(b).map(Vec::as_slice).unwrap_or_default();
+                let pins = self.pin_row_deltas(requested(b), explicit)?;
+                row_deltas.push(pins.iter().map(|pin| (pin.bundle_arc(), 1.0f32)).collect());
+                delta_pins.extend(pins);
             }
         }
         let rows = self.row_passes(passes, b_sz)?;
@@ -3125,8 +3443,12 @@ impl ModelWeights {
                     map.get(&self.device.location())
                         .or_else(|| map.values().next())
                 })
+                .filter(|indices| indices.dims() == [b_sz])
                 .cloned()
-                .or_else(|| hybrid_cache.state_indices().cloned())
+                .ok_or_else(|| {
+                    hanzo_ml::Error::msg("Missing batched decode graph recurrent indices")
+                })
+                .map(Some)?
         } else {
             hybrid_cache.state_indices().cloned()
         };
@@ -3191,14 +3513,11 @@ impl ModelWeights {
                         meta.and_then(|m| m.qsa_decode_graph.as_ref().zip(m.block_size))
                     {
                         if b_sz > 1 && qsa_meta.batch_size == b_sz {
-                            let group_cos_sin = if let Some(gpos) = qsa_meta
-                                .batch_group_start_pos
-                                .as_ref()
-                                .and_then(|map| {
+                            let group_cos_sin = if let Some(gpos) =
+                                qsa_meta.batch_group_start_pos.as_ref().and_then(|map| {
                                     map.get(&self.device.location())
                                         .or_else(|| map.values().next())
-                                })
-                            {
+                                }) {
                                 let p = gpos.reshape((1, 1, b_sz))?;
                                 let planes = Tensor::cat(&[&p, &p, &p], 0)?;
                                 Some(self.rotary.compute_cos_sin(&planes, e.dtype())?)
@@ -3634,7 +3953,7 @@ impl crate::pipeline::NormalModel for ModelWeights {
         ctx: &mut crate::pipeline::ModelForwardContext<'_>,
     ) -> Result<Tensor> {
         let metadata = ctx.paged_metadata();
-        self.forward_with_batch_memory_and_adapters(
+        self.forward_with_batch_memory_adapters_and_deltas(
             input_ids,
             ctx.prior(),
             ctx.seqlen_offsets(),
@@ -3644,6 +3963,7 @@ impl crate::pipeline::NormalModel for ModelWeights {
             ctx.memory_snapshots(),
             ctx.passes(),
             ctx.adapter_skus(),
+            ctx.delta_skus(),
         )
     }
     fn register_switch_linear_adapter(
@@ -3666,6 +3986,13 @@ impl crate::pipeline::NormalModel for ModelWeights {
         spec: crate::models::zen7_adapters::CompressedDeltaSpec,
     ) -> anyhow::Result<()> {
         ModelWeights::register_compressed_delta_bundle(self, spec)
+    }
+    fn register_compressed_delta_stack(
+        &mut self,
+        sku: &str,
+        members: &[&str],
+    ) -> anyhow::Result<()> {
+        ModelWeights::register_compressed_delta_stack(self, sku, members)
     }
     fn unmount_compressed_delta_bundle(&mut self, sku: &str) -> bool {
         ModelWeights::unmount_compressed_delta_bundle(self, sku)
@@ -3791,6 +4118,21 @@ impl crate::pipeline::NormalModel for ModelWeights {
         )?))
     }
     #[cfg(feature = "cuda")]
+    fn decode_graph_ineligible_reason(
+        &self,
+        seqlen_offsets: &[usize],
+    ) -> Option<crate::models::zen7_telemetry::DecodeGraphFallbackReason> {
+        self.decode_graph_ineligible_reason(seqlen_offsets)
+    }
+    #[cfg(feature = "cuda")]
+    fn pin_decode_row(
+        &self,
+        adapter_skus: &[Option<String>],
+        delta_skus: &[Vec<String>],
+    ) -> Result<crate::models::zen7_adapters::Zen7PersonalizationPin> {
+        ModelWeights::pin_decode_row(self, adapter_skus, delta_skus)
+    }
+    #[cfg(feature = "cuda")]
     fn forward_decode_graph(
         &self,
         input_ids: &Tensor,
@@ -3798,16 +4140,18 @@ impl crate::pipeline::NormalModel for ModelWeights {
         ctx: &mut crate::pipeline::ModelForwardContext<'_>,
     ) -> Result<Tensor> {
         if let Some(embed) = ngram_embed {
-            self.forward_decode_graph_with_passes(
+            self.forward_decode_graph_with_passes_and_adapters(
                 input_ids,
                 embed,
                 ctx.seqlen_offsets(),
                 ctx.context_lens_vec(),
                 ctx.paged_metadata(),
                 ctx.passes(),
+                ctx.adapter_skus(),
+                ctx.delta_skus(),
             )
         } else {
-            self.forward_with_batch_memory_and_adapters(
+            self.forward_with_batch_memory_adapters_and_deltas(
                 input_ids,
                 ctx.prior(),
                 ctx.seqlen_offsets(),
@@ -3817,6 +4161,7 @@ impl crate::pipeline::NormalModel for ModelWeights {
                 ctx.memory_snapshots(),
                 ctx.passes(),
                 ctx.adapter_skus(),
+                ctx.delta_skus(),
             )
         }
     }
@@ -7195,6 +7540,7 @@ pub(crate) mod tests {
             Ok((model, vec![main_kv, index_kv]))
         };
 
+        let perf_start = crate::models::zen7_telemetry::snapshot();
         let (eager_model, eager_kv) = load_cuda_model()?;
         let (graph_model, graph_kv) = load_cuda_model()?;
         let loc = dev.location();
@@ -7613,6 +7959,261 @@ pub(crate) mod tests {
             assert!(
                 !graph_m.can_use_decode_graph(&[6]),
                 "low-rank value_proj_delta bank must bypass CUDA decode graph capture"
+            );
+        }
+
+        // Track 1 + Track 3 qualification:
+        // 1. Verify Track 1 fused CUDA GGUF MoE counters (`moe_gate_up_silu` and
+        //    `moe_down_weighted_combine`) actually executed during full Zen 7 decode.
+        // 2. Verify Track 3 graph-safe personalized decode with:
+        //    - Active `CompressedDeltaBundle` (`project-alpha`)
+        //    - Ordered `DeltaStack` (`domain-coder+project-alpha`)
+        //    - Revision update & rollback (automatic `personalization_gen` invalidation + exact restoration)
+        {
+            use hanzo_quant::{
+                CompressedDeltaBundle, CompressedDeltaModule, FactorEncoding, LowRankResidual,
+            };
+            use std::collections::BTreeMap;
+
+            let perf_now = crate::models::zen7_telemetry::snapshot().delta_since(&perf_start);
+            assert!(
+                perf_now.moe_gguf_gate_up_silu_fused > 0,
+                "Track 1: expected moe_gguf_gate_up_silu_fused > 0 during Zen 7 CUDA decode"
+            );
+            assert!(
+                perf_now.moe_gguf_down_weighted_combine_fused > 0,
+                "Track 1: expected moe_gguf_down_weighted_combine_fused > 0 during Zen 7 CUDA decode"
+            );
+
+            let make_bundle = |scale_val: f32| -> Result<Arc<CompressedDeltaBundle>> {
+                let rank = 2usize;
+                let u = Tensor::full(scale_val, (C_HIDDEN, rank), &dev)?;
+                let v = Tensor::full(0.25f32, (C_HEADS * C_HEAD_DIM, rank), &dev)?;
+                let module_name = "model.layers.3.self_attn.o_proj".to_string();
+                let lr = LowRankResidual::new(&u, &v, 1.0, &dev)?;
+                let m = CompressedDeltaModule {
+                    module_name: module_name.clone(),
+                    n_out: C_HIDDEN,
+                    k_in: C_HEADS * C_HEAD_DIM,
+                    rank,
+                    nnz: 0,
+                    factor_encoding: FactorEncoding::Bf16,
+                    low_rank: lr,
+                    sparse: None,
+                };
+                let mut map = BTreeMap::new();
+                map.insert(module_name, m);
+                Ok(Arc::new(CompressedDeltaBundle::from_modules(map, 2048)))
+            };
+
+            let (mut eager_p_m, eager_p_kv) = load_cuda_model()?;
+            let (mut graph_p_m, graph_p_kv) = load_cuda_model()?;
+
+            let proj_v1 = make_bundle(0.35)?;
+            let coder_b = make_bundle(-0.20)?;
+            let proj_v2 = make_bundle(0.70)?;
+
+            let gen0 = graph_p_m.personalization_generation();
+            eager_p_m.mount_compressed_delta_bundle("project-alpha", Arc::clone(&proj_v1));
+            eager_p_m.mount_compressed_delta_bundle("domain-coder", Arc::clone(&coder_b));
+            graph_p_m.mount_compressed_delta_bundle("project-alpha", Arc::clone(&proj_v1));
+            graph_p_m.mount_compressed_delta_bundle("domain-coder", Arc::clone(&coder_b));
+            assert!(graph_p_m.personalization_generation() > gen0);
+
+            // Default project delta MUST remain graph-capture eligible!
+            eager_p_m.set_default_compressed_delta_bundle(Some("project-alpha".into()));
+            graph_p_m.set_default_compressed_delta_bundle(Some("project-alpha".into()));
+            assert!(
+                graph_p_m.can_use_decode_graph(&[5]),
+                "Track 3: active CompressedDeltaBundle must remain CUDA decode-graph eligible"
+            );
+
+            // Prefill 5 tokens on both models.
+            let p_toks: Vec<u32> = vec![1, 5, 11, 3, 7];
+            let p_ids = Tensor::from_vec(p_toks.clone(), (1, p_toks.len()), &dev)?;
+            let p_meta = make_meta(0, p_toks.len())?;
+            let e_pre = eager_p_m.forward(
+                &p_ids,
+                &[vec![]],
+                &[0],
+                vec![(p_toks.len() - 1, 1)],
+                Some((eager_p_kv.clone(), &p_meta)),
+            )?;
+            let g_pre = graph_p_m.forward(
+                &p_ids,
+                &[vec![]],
+                &[0],
+                vec![(p_toks.len() - 1, 1)],
+                Some((graph_p_kv.clone(), &p_meta)),
+            )?;
+            dev.synchronize()?;
+            let mut tok = e_pre.argmax(D::Minus1)?.flatten_all()?.to_vec1::<u32>()?[0];
+            assert_eq!(
+                tok,
+                g_pre.argmax(D::Minus1)?.flatten_all()?.to_vec1::<u32>()?[0]
+            );
+
+            let mut hist = p_toks;
+            struct PersGraphEntry {
+                key: CudaDecodeGraphKey,
+                graph: crate::pipeline::cuda_graph::CudaGraphHandle,
+                input_ids: Var,
+                ngram_embed: Var,
+                meta_buffers: CudaDecodeGraphMetadataBuffers,
+                _meta: PagedAttentionInputMetadata,
+                _pin: crate::models::zen7_adapters::Zen7PersonalizationPin,
+                logits: Tensor,
+            }
+            let mut p_entries: Vec<PersGraphEntry> = Vec::new();
+            let mut p_replays = 0usize;
+            let mut p_captures = 0usize;
+
+            // Run 3 phases on the live sequence:
+            //   steps 0..8:  single project-alpha delta
+            //   steps 8..16: ordered DeltaStack ("domain-coder+project-alpha")
+            //   steps 16..20: revision update (project-alpha v2)
+            //   steps 20..24: rollback to base (unmounted)
+            for step in 0..24usize {
+                if step == 8 {
+                    for model in [&mut eager_p_m, &mut graph_p_m] {
+                        model
+                            .register_compressed_delta_stack(
+                                "stack",
+                                &["domain-coder", "project-alpha"],
+                            )
+                            .map_err(hanzo_ml::Error::msg)?;
+                        model.set_default_compressed_delta_bundle(Some("stack".into()));
+                    }
+                } else if step == 16 {
+                    eager_p_m.mount_compressed_delta_bundle("project-alpha", Arc::clone(&proj_v2));
+                    graph_p_m.mount_compressed_delta_bundle("project-alpha", Arc::clone(&proj_v2));
+                    eager_p_m.set_default_compressed_delta_bundle(Some("project-alpha".into()));
+                    graph_p_m.set_default_compressed_delta_bundle(Some("project-alpha".into()));
+                } else if step == 20 {
+                    eager_p_m.set_default_compressed_delta_bundle(None);
+                    graph_p_m.set_default_compressed_delta_bundle(None);
+                    assert!(eager_p_m.unmount_compressed_delta_bundle("project-alpha"));
+                    assert!(graph_p_m.unmount_compressed_delta_bundle("project-alpha"));
+                }
+
+                let pos = hist.len();
+                let prior = vec![hist[pos.saturating_sub(2)..pos].to_vec()];
+                let ids = Tensor::from_vec(vec![tok], (1, 1), &dev)?;
+                let mut meta = make_meta(pos, 1)?;
+                meta.decode_tokens_cpu = Some(vec![tok]);
+
+                let e_out = eager_p_m.forward(
+                    &ids,
+                    &prior,
+                    &[pos],
+                    vec![(0, 1)],
+                    Some((eager_p_kv.clone(), &meta)),
+                )?;
+                dev.synchronize()?;
+
+                assert!(graph_p_m.can_use_decode_graph(&[pos]));
+                let pers_pin = graph_p_m.pin_decode_personalization(&[])?;
+                let pers_gen = pers_pin.personalization_gen;
+                // Evict stale entries immediately when generation bumps (revision update / rollback).
+                p_entries.retain(|e| e.key.personalization_gen() == pers_gen);
+
+                let qsa_cfg = graph_p_m.qsa_config();
+                let key = CudaDecodeGraphKey::new(&ids, &meta, BLOCK_SIZE)?
+                    .with_recurrent_slot(graph_p_m.active_recurrent_slot())
+                    .with_recurrent_pool_gen(graph_p_m.recurrent_pool_generation())
+                    .with_personalization(pers_pin.personalization_sig, pers_gen)
+                    .with_qsa_mode(qsa_cfg, &[pos], &meta, BLOCK_SIZE);
+                let ng = graph_p_m.compute_decode_ngram_embed(&prior, &ids)?;
+
+                let g_out = if let Some(idx) = p_entries.iter().position(|e| e.key == key) {
+                    let e = &mut p_entries[idx];
+                    e.input_ids.set(&ids)?;
+                    e.ngram_embed.set(&ng)?;
+                    e.meta_buffers.copy_from(&meta, &[pos])?;
+                    e.graph.launch()?;
+                    graph_p_m.advance_hybrid_seqlen_offset(&[pos]);
+                    dev.synchronize()?;
+                    p_replays += 1;
+                    e.logits.clone()
+                } else {
+                    let (meta_buffers, rebound) = CudaDecodeGraphMetadataBuffers::new_with_qsa(
+                        &meta,
+                        &[pos],
+                        BLOCK_SIZE,
+                        qsa_cfg,
+                    )?;
+                    let _g = cuda_dev.enable_cuda_graph_htod_cache();
+                    let warmup = graph_p_m.forward_decode_graph_with_passes_and_adapters(
+                        &ids,
+                        &ng,
+                        &[pos],
+                        vec![(0, 1)],
+                        Some((graph_p_kv.clone(), &rebound)),
+                        &[],
+                        &[],
+                        &[],
+                    )?;
+                    dev.synchronize()?;
+                    let ids_var = Var::from_tensor(&ids)?;
+                    let ng_var = Var::from_tensor(&ng)?;
+                    let g_ids = ids_var.as_detached_tensor();
+                    let g_ng = ng_var.as_detached_tensor();
+                    let (graph, logits) =
+                        crate::pipeline::cuda_graph::capture_cuda_graph_with_output(
+                            &dev,
+                            &warmup,
+                            || {
+                                graph_p_m.forward_decode_graph_with_passes_and_adapters(
+                                    &g_ids,
+                                    &g_ng,
+                                    &[pos],
+                                    vec![(0, 1)],
+                                    Some((graph_p_kv.clone(), &rebound)),
+                                    &[],
+                                    &[],
+                                    &[],
+                                )
+                            },
+                        )?;
+                    p_entries.push(PersGraphEntry {
+                        key,
+                        graph,
+                        input_ids: ids_var,
+                        ngram_embed: ng_var,
+                        meta_buffers,
+                        _meta: rebound,
+                        _pin: pers_pin,
+                        logits,
+                    });
+                    p_captures += 1;
+                    warmup
+                };
+
+                let md = (&e_out.to_dtype(DType::F32)? - &g_out.to_dtype(DType::F32)?)?
+                    .abs()?
+                    .max_all()?
+                    .to_scalar::<f32>()?;
+                let et = e_out.argmax(D::Minus1)?.flatten_all()?.to_vec1::<u32>()?[0];
+                let gt = g_out.argmax(D::Minus1)?.flatten_all()?.to_vec1::<u32>()?[0];
+                assert_eq!(
+                    gt, et,
+                    "Track 3 personalized CUDA graph token mismatch at step {step}: graph={gt} eager={et} max_diff={md}"
+                );
+                assert!(
+                    md < 2e-2,
+                    "Track 3 personalized CUDA graph logit divergence at step {step}: max_diff={md}"
+                );
+                hist.push(tok);
+                tok = et;
+            }
+            assert!(
+                p_replays >= 6,
+                "Track 3: expected >=6 personalized CUDA graph replays across delta/stack/v2/rollback, got replays={p_replays} captures={p_captures}"
+            );
+            eprintln!(
+                "[Track1+Track3 Personalized CUDA Decode Graph] moe_gate_up_silu={} moe_down_combine={} | personalized_captures={p_captures} personalized_replays={p_replays} bailouts=0/24",
+                perf_now.moe_gguf_gate_up_silu_fused,
+                perf_now.moe_gguf_down_weighted_combine_fused,
             );
         }
         Ok(())
@@ -8494,60 +9095,240 @@ pub(crate) mod tests {
             let embed_w = SIZE.len() * ROW;
             let table_rows = (OFFSET[3] + SIZE[3]) as usize;
             let mut specs: Vec<(String, Vec<usize>, GgmlDType, f32)> = vec![
-                ("token_embd.weight".into(), vec![B_VOCAB, B_HIDDEN], GgmlDType::F32, 0.0),
-                ("output.weight".into(), vec![B_VOCAB, B_HIDDEN], GgmlDType::F32, 0.0),
-                ("output_hc_norm.weight".into(), vec![width], GgmlDType::F32, 1.0),
-                ("output_hc_down.weight".into(), vec![B_RANK, width], GgmlDType::F32, 0.0),
-                ("output_hc_up.weight".into(), vec![width, B_RANK], GgmlDType::F32, 0.0),
-                ("per_layer_token_embd.weight".into(), vec![table_rows, ROW], GgmlDType::F32, 0.0),
+                (
+                    "token_embd.weight".into(),
+                    vec![B_VOCAB, B_HIDDEN],
+                    GgmlDType::F32,
+                    0.0,
+                ),
+                (
+                    "output.weight".into(),
+                    vec![B_VOCAB, B_HIDDEN],
+                    GgmlDType::F32,
+                    0.0,
+                ),
+                (
+                    "output_hc_norm.weight".into(),
+                    vec![width],
+                    GgmlDType::F32,
+                    1.0,
+                ),
+                (
+                    "output_hc_down.weight".into(),
+                    vec![B_RANK, width],
+                    GgmlDType::F32,
+                    0.0,
+                ),
+                (
+                    "output_hc_up.weight".into(),
+                    vec![width, B_RANK],
+                    GgmlDType::F32,
+                    0.0,
+                ),
+                (
+                    "per_layer_token_embd.weight".into(),
+                    vec![table_rows, ROW],
+                    GgmlDType::F32,
+                    0.0,
+                ),
             ];
             for i in 0..B_LAYERS {
                 let b = |name: &str| format!("blk.{i}.{name}");
                 for p in ["hc_attn", "hc_ffn"] {
-                    specs.push((b(&format!("{p}_norm.weight")), vec![width], GgmlDType::F32, 1.0));
-                    specs.push((b(&format!("{p}_down.weight")), vec![B_RANK, width], GgmlDType::F32, 0.0));
-                    specs.push((b(&format!("{p}_up.weight")), vec![width, B_RANK], GgmlDType::F32, 0.0));
-                    specs.push((b(&format!("{p}_inject.weight")), vec![B_STREAMS, width], GgmlDType::F32, 0.0));
+                    specs.push((
+                        b(&format!("{p}_norm.weight")),
+                        vec![width],
+                        GgmlDType::F32,
+                        1.0,
+                    ));
+                    specs.push((
+                        b(&format!("{p}_down.weight")),
+                        vec![B_RANK, width],
+                        GgmlDType::F32,
+                        0.0,
+                    ));
+                    specs.push((
+                        b(&format!("{p}_up.weight")),
+                        vec![width, B_RANK],
+                        GgmlDType::F32,
+                        0.0,
+                    ));
+                    specs.push((
+                        b(&format!("{p}_inject.weight")),
+                        vec![B_STREAMS, width],
+                        GgmlDType::F32,
+                        0.0,
+                    ));
                 }
                 if i == 1 {
-                    specs.push((b("ple_key.weight"), vec![width, embed_w], GgmlDType::F32, 0.0));
-                    specs.push((b("ple_value.weight"), vec![B_HIDDEN, embed_w], GgmlDType::F32, 0.0));
+                    specs.push((
+                        b("ple_key.weight"),
+                        vec![width, embed_w],
+                        GgmlDType::F32,
+                        0.0,
+                    ));
+                    specs.push((
+                        b("ple_value.weight"),
+                        vec![B_HIDDEN, embed_w],
+                        GgmlDType::F32,
+                        0.0,
+                    ));
                     specs.push((b("ple_norm_query.weight"), vec![width], GgmlDType::F32, 1.0));
                     specs.push((b("ple_norm_key.weight"), vec![width], GgmlDType::F32, 1.0));
                     specs.push((b("ple_norm_conv.weight"), vec![width], GgmlDType::F32, 1.0));
-                    specs.push((b("ple_conv1d.weight"), vec![width, CONV], GgmlDType::F32, 0.0));
+                    specs.push((
+                        b("ple_conv1d.weight"),
+                        vec![width, CONV],
+                        GgmlDType::F32,
+                        0.0,
+                    ));
                 }
                 if i % 4 == 3 {
-                    specs.push((b("attn_q.weight"), vec![2 * B_HEADS * B_HEAD_DIM, B_HIDDEN], GgmlDType::F32, 0.0));
-                    specs.push((b("attn_k.weight"), vec![B_KV_HEADS * B_HEAD_DIM, B_HIDDEN], GgmlDType::F32, 0.0));
-                    specs.push((b("attn_v.weight"), vec![B_KV_HEADS * B_HEAD_DIM, B_HIDDEN], GgmlDType::F32, 0.0));
-                    specs.push((b("attn_output.weight"), vec![B_HIDDEN, B_HEADS * B_HEAD_DIM], GgmlDType::F32, 0.0));
-                    specs.push((b("attn_q_norm.weight"), vec![B_HEAD_DIM], GgmlDType::F32, 1.0));
-                    specs.push((b("attn_k_norm.weight"), vec![B_HEAD_DIM], GgmlDType::F32, 1.0));
-                    specs.push((b("indexer.q_proj.weight"), vec![B_INDEX_HEADS * B_INDEX_DIM, B_HIDDEN], GgmlDType::F32, 0.0));
-                    specs.push((b("indexer.k_proj.weight"), vec![B_INDEX_DIM, B_HIDDEN], GgmlDType::F32, 0.0));
-                    specs.push((b("indexer.q_norm.weight"), vec![B_INDEX_DIM], GgmlDType::F32, 1.0));
-                    specs.push((b("indexer.k_norm.weight"), vec![B_INDEX_DIM], GgmlDType::F32, 1.0));
+                    specs.push((
+                        b("attn_q.weight"),
+                        vec![2 * B_HEADS * B_HEAD_DIM, B_HIDDEN],
+                        GgmlDType::F32,
+                        0.0,
+                    ));
+                    specs.push((
+                        b("attn_k.weight"),
+                        vec![B_KV_HEADS * B_HEAD_DIM, B_HIDDEN],
+                        GgmlDType::F32,
+                        0.0,
+                    ));
+                    specs.push((
+                        b("attn_v.weight"),
+                        vec![B_KV_HEADS * B_HEAD_DIM, B_HIDDEN],
+                        GgmlDType::F32,
+                        0.0,
+                    ));
+                    specs.push((
+                        b("attn_output.weight"),
+                        vec![B_HIDDEN, B_HEADS * B_HEAD_DIM],
+                        GgmlDType::F32,
+                        0.0,
+                    ));
+                    specs.push((
+                        b("attn_q_norm.weight"),
+                        vec![B_HEAD_DIM],
+                        GgmlDType::F32,
+                        1.0,
+                    ));
+                    specs.push((
+                        b("attn_k_norm.weight"),
+                        vec![B_HEAD_DIM],
+                        GgmlDType::F32,
+                        1.0,
+                    ));
+                    specs.push((
+                        b("indexer.q_proj.weight"),
+                        vec![B_INDEX_HEADS * B_INDEX_DIM, B_HIDDEN],
+                        GgmlDType::F32,
+                        0.0,
+                    ));
+                    specs.push((
+                        b("indexer.k_proj.weight"),
+                        vec![B_INDEX_DIM, B_HIDDEN],
+                        GgmlDType::F32,
+                        0.0,
+                    ));
+                    specs.push((
+                        b("indexer.q_norm.weight"),
+                        vec![B_INDEX_DIM],
+                        GgmlDType::F32,
+                        1.0,
+                    ));
+                    specs.push((
+                        b("indexer.k_norm.weight"),
+                        vec![B_INDEX_DIM],
+                        GgmlDType::F32,
+                        1.0,
+                    ));
                 } else {
                     let qkv = 2 * B_GDN_DIM + B_GDN_V_HEADS * B_GDN_DIM;
-                    specs.push((b("attn_qkv.weight"), vec![qkv, B_HIDDEN], GgmlDType::F32, 0.0));
-                    specs.push((b("attn_gate.weight"), vec![B_GDN_V_HEADS * B_GDN_DIM, B_HIDDEN], GgmlDType::F32, 0.0));
-                    specs.push((b("ssm_beta.weight"), vec![B_GDN_V_HEADS, B_HIDDEN], GgmlDType::F32, 0.0));
-                    specs.push((b("ssm_alpha.weight"), vec![B_GDN_V_HEADS, B_HIDDEN], GgmlDType::F32, 0.0));
+                    specs.push((
+                        b("attn_qkv.weight"),
+                        vec![qkv, B_HIDDEN],
+                        GgmlDType::F32,
+                        0.0,
+                    ));
+                    specs.push((
+                        b("attn_gate.weight"),
+                        vec![B_GDN_V_HEADS * B_GDN_DIM, B_HIDDEN],
+                        GgmlDType::F32,
+                        0.0,
+                    ));
+                    specs.push((
+                        b("ssm_beta.weight"),
+                        vec![B_GDN_V_HEADS, B_HIDDEN],
+                        GgmlDType::F32,
+                        0.0,
+                    ));
+                    specs.push((
+                        b("ssm_alpha.weight"),
+                        vec![B_GDN_V_HEADS, B_HIDDEN],
+                        GgmlDType::F32,
+                        0.0,
+                    ));
                     specs.push((b("ssm_conv1d.weight"), vec![CONV, qkv], GgmlDType::F32, 0.0));
                     specs.push((b("ssm_dt.bias"), vec![B_GDN_V_HEADS], GgmlDType::F32, 0.0));
                     specs.push((b("ssm_a"), vec![B_GDN_V_HEADS], GgmlDType::F32, -0.5));
                     specs.push((b("ssm_norm.weight"), vec![B_GDN_DIM], GgmlDType::F32, 1.0));
-                    specs.push((b("ssm_out.weight"), vec![B_HIDDEN, B_GDN_V_HEADS * B_GDN_DIM], GgmlDType::F32, 0.0));
+                    specs.push((
+                        b("ssm_out.weight"),
+                        vec![B_HIDDEN, B_GDN_V_HEADS * B_GDN_DIM],
+                        GgmlDType::F32,
+                        0.0,
+                    ));
                 }
-                specs.push((b("ffn_gate_inp.weight"), vec![B_EXPERTS, B_HIDDEN], GgmlDType::F32, 0.0));
-                specs.push((b("ffn_gate_exps.weight"), vec![B_EXPERTS, B_FFN, B_HIDDEN], GgmlDType::Q8_0, 0.0));
-                specs.push((b("ffn_up_exps.weight"), vec![B_EXPERTS, B_FFN, B_HIDDEN], GgmlDType::Q8_0, 0.0));
-                specs.push((b("ffn_down_exps.weight"), vec![B_EXPERTS, B_HIDDEN, B_FFN], GgmlDType::Q8_0, 0.0));
-                specs.push((b("ffn_gate_shexp.weight"), vec![B_FFN, B_HIDDEN], GgmlDType::F32, 0.0));
-                specs.push((b("ffn_up_shexp.weight"), vec![B_FFN, B_HIDDEN], GgmlDType::F32, 0.0));
-                specs.push((b("ffn_down_shexp.weight"), vec![B_HIDDEN, B_FFN], GgmlDType::F32, 0.0));
-                specs.push((b("ffn_gate_inp_shexp.weight"), vec![1, B_HIDDEN], GgmlDType::F32, 0.0));
+                specs.push((
+                    b("ffn_gate_inp.weight"),
+                    vec![B_EXPERTS, B_HIDDEN],
+                    GgmlDType::F32,
+                    0.0,
+                ));
+                specs.push((
+                    b("ffn_gate_exps.weight"),
+                    vec![B_EXPERTS, B_FFN, B_HIDDEN],
+                    GgmlDType::Q8_0,
+                    0.0,
+                ));
+                specs.push((
+                    b("ffn_up_exps.weight"),
+                    vec![B_EXPERTS, B_FFN, B_HIDDEN],
+                    GgmlDType::Q8_0,
+                    0.0,
+                ));
+                specs.push((
+                    b("ffn_down_exps.weight"),
+                    vec![B_EXPERTS, B_HIDDEN, B_FFN],
+                    GgmlDType::Q8_0,
+                    0.0,
+                ));
+                specs.push((
+                    b("ffn_gate_shexp.weight"),
+                    vec![B_FFN, B_HIDDEN],
+                    GgmlDType::F32,
+                    0.0,
+                ));
+                specs.push((
+                    b("ffn_up_shexp.weight"),
+                    vec![B_FFN, B_HIDDEN],
+                    GgmlDType::F32,
+                    0.0,
+                ));
+                specs.push((
+                    b("ffn_down_shexp.weight"),
+                    vec![B_HIDDEN, B_FFN],
+                    GgmlDType::F32,
+                    0.0,
+                ));
+                specs.push((
+                    b("ffn_gate_inp_shexp.weight"),
+                    vec![1, B_HIDDEN],
+                    GgmlDType::F32,
+                    0.0,
+                ));
             }
             let quantized: Vec<(String, QTensor)> = specs
                 .into_iter()
@@ -8599,7 +9380,11 @@ pub(crate) mod tests {
                         DType::BF16,
                         &dev,
                     )?,
-                    Tensor::zeros((NUM_BLOCKS, B_KV_HEADS, B_HEAD_DIM, BLOCK_SIZE), DType::BF16, &dev)?,
+                    Tensor::zeros(
+                        (NUM_BLOCKS, B_KV_HEADS, B_HEAD_DIM, BLOCK_SIZE),
+                        DType::BF16,
+                        &dev,
+                    )?,
                 ),
                 (
                     Tensor::zeros(
@@ -8624,7 +9409,11 @@ pub(crate) mod tests {
         let prompt_lens = [5usize, 6, 7, 8];
         let mut histories: Vec<Vec<u32>> = prompt_lens
             .iter()
-            .map(|&len| (0..len).map(|_| rng.random_range(1..B_VOCAB as u32)).collect())
+            .map(|&len| {
+                (0..len)
+                    .map(|_| rng.random_range(1..B_VOCAB as u32))
+                    .collect()
+            })
             .collect();
         // Each sequence `s` owns disjoint physical KV blocks `[s*BLOCKS_PER_SEQ .. (s+1)*BLOCKS_PER_SEQ]`.
         let seq_blocks = |s: usize| -> Vec<u32> {
@@ -8862,8 +9651,14 @@ pub(crate) mod tests {
                 .map(|(a, b)| (a - b).abs())
                 .fold(0.0f32, f32::max);
             max_logit_diff = max_logit_diff.max(md);
-            let e_arg = eager_logits.argmax(D::Minus1)?.flatten_all()?.to_vec1::<u32>()?;
-            let g_arg = graph_logits.argmax(D::Minus1)?.flatten_all()?.to_vec1::<u32>()?;
+            let e_arg = eager_logits
+                .argmax(D::Minus1)?
+                .flatten_all()?
+                .to_vec1::<u32>()?;
+            let g_arg = graph_logits
+                .argmax(D::Minus1)?
+                .flatten_all()?
+                .to_vec1::<u32>()?;
             assert_eq!(
                 g_arg, e_arg,
                 "Batched Zen7 CUDA graph token mismatch at step={step_idx} order={order:?} max_diff={md}"
@@ -8915,7 +9710,8 @@ pub(crate) mod tests {
             for &s in &bench_order {
                 let pos = plan_offsets[s];
                 let blks = seq_blocks(s);
-                slot_vals.push((blks[pos / BLOCK_SIZE] as usize * BLOCK_SIZE + pos % BLOCK_SIZE) as i64);
+                slot_vals
+                    .push((blks[pos / BLOCK_SIZE] as usize * BLOCK_SIZE + pos % BLOCK_SIZE) as i64);
                 bt_flat.extend_from_slice(&blks);
                 bt_cpu.push(blks);
                 ctx_u32.push((pos + 1) as u32);
@@ -8947,7 +9743,8 @@ pub(crate) mod tests {
             for &s in &bench_order {
                 plan_histories[s].push(plan_toks[s]);
                 plan_offsets[s] += 1;
-                plan_toks[s] = ((plan_toks[s] as usize + step_idx + s + 1) % (B_VOCAB - 1) + 1) as u32;
+                plan_toks[s] =
+                    ((plan_toks[s] as usize + step_idx + s + 1) % (B_VOCAB - 1) + 1) as u32;
             }
         }
         {
@@ -9957,6 +10754,64 @@ pub(crate) mod tests {
             max_diff(&row1, &baseline_p1) > 1e-3,
             "mixed batch row 1 must not collapse to base logits"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn personalized_graph_bindings_follow_exact_stack_revision_and_revocation() -> Result<()> {
+        let mut m = model(&gguf(91)?)?;
+        let empty = || {
+            Arc::new(hanzo_quant::CompressedDeltaBundle::from_modules(
+                std::collections::BTreeMap::new(),
+                0,
+            ))
+        };
+        m.mount_compressed_delta_bundle("alpha", empty());
+        m.mount_compressed_delta_bundle("beta", empty());
+        assert!(m
+            .register_compressed_delta_stack("stack", &["alpha", "missing"])
+            .is_err());
+        assert!(m
+            .register_compressed_delta_stack("stack", &["alpha", "org/alpha"])
+            .is_err());
+        assert!(!m.has_compressed_delta_bundle("alpha+beta"));
+        assert!(
+            !m.pin_decode_personalization(&[Some("alpha+beta".into())])?
+                .is_personalized
+        );
+        assert!(m.pin_decode_personalization(&[None, None]).is_err());
+        m.register_compressed_delta_stack("stack", &["alpha", "beta"])
+            .map_err(hanzo_ml::Error::msg)?;
+        m.register_compressed_delta_stack("reverse", &["beta", "alpha"])
+            .map_err(hanzo_ml::Error::msg)?;
+        m.set_default_compressed_delta_bundle(Some("stack".into()));
+        assert_eq!(
+            m.decode_graph_ineligible_reason(&[1, 2]),
+            Some(crate::models::zen7_telemetry::DecodeGraphFallbackReason::AdapterOrDelta),
+        );
+        let original = m.pin_decode_personalization(&[])?;
+        assert!(original.is_personalized);
+        assert!(
+            original.same_bindings(&m.pin_decode_row(&[], &[vec!["alpha".into(), "beta".into()]])?)
+        );
+        assert!(m
+            .pin_decode_row(&[], &[vec!["alpha".into(), "missing".into()]])
+            .is_err());
+        assert!(m.pin_decode_row(&[], &[vec![], vec![]]).is_err());
+        assert!(original.same_bindings(&m.pin_decode_personalization(&[Some("stack".into())])?));
+        assert!(!original.same_bindings(&m.pin_decode_personalization(&[Some("reverse".into())])?));
+        assert!(
+            !m.pin_decode_personalization(&[Some("zen7".into())])?
+                .is_personalized
+        );
+        m.mount_compressed_delta_bundle("beta", empty());
+        assert!(!original.same_bindings(&m.pin_decode_personalization(&[])?));
+        assert!(m.unmount_compressed_delta_bundle("alpha"));
+        assert!(m.pin_decode_personalization(&[]).is_err());
+        m.mount_compressed_delta_bundle("alpha", empty());
+        assert!(m.pin_decode_personalization(&[]).is_err());
+        assert!(m.unmount_compressed_delta_bundle("stack"));
+        assert!(!m.pin_decode_personalization(&[])?.is_personalized);
         Ok(())
     }
 

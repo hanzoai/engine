@@ -161,6 +161,8 @@ pub(crate) struct RocmDecodeGraphKey {
     recurrent_pool_gen: u64,
     overlay_rev: u32,
     passes: usize,
+    personalization_sig: u64,
+    personalization_gen: u64,
     qsa_mode: Option<qsa::DecodeGraphMode>,
     tensors: Vec<RocmGraphTensorKey>,
 }
@@ -250,6 +252,8 @@ impl RocmDecodeGraphKey {
             recurrent_pool_gen: 0,
             overlay_rev: 0,
             passes: 1,
+            personalization_sig: 0,
+            personalization_gen: 0,
             qsa_mode: None,
             tensors,
         })
@@ -277,6 +281,20 @@ impl RocmDecodeGraphKey {
     pub(crate) fn with_passes(mut self, passes: usize) -> Self {
         self.passes = passes;
         self
+    }
+
+    pub(crate) fn with_personalization(
+        mut self,
+        personalization_sig: u64,
+        personalization_gen: u64,
+    ) -> Self {
+        self.personalization_sig = personalization_sig;
+        self.personalization_gen = personalization_gen;
+        self
+    }
+
+    pub(crate) fn personalization_gen(&self) -> u64 {
+        self.personalization_gen
     }
 
     pub(crate) fn with_qsa_mode(
@@ -446,10 +464,7 @@ impl RocmDecodeGraphMetadataBuffers {
                     closes_group: qsa.mode.closes_group(),
                     sparse_out_width: qsa.mode.sparse_out_width(qsa.cfg),
                     batch_size: 1,
-                    block_table_stride: block_table
-                        .values()
-                        .next()
-                        .map_or(0, |t| t.elem_count()),
+                    block_table_stride: block_table.values().next().map_or(0, |t| t.elem_count()),
                     block_table,
                     step_words: tensor_map_from_var_map(&qsa.step_words),
                     ends: qsa.ends.clone(),

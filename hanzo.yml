@@ -36,6 +36,9 @@ test:
     run: |
       export CARGO_NET_GIT_FETCH_WITH_CLI=true GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0
       cargo test -p hanzo-engine --lib zen:: && cargo test -p hanzo-engine --test zen_pull && cargo test -p hanzo-cli --bin hanzo-engine zen
+  # These tests need no checkpoint or GPU. Hardware qualification stays separate.
+  - name: zen7-learning
+    run: bash .hanzo/scripts/zen7-learning.sh
   - name: check
     run: CARGO_NET_GIT_FETCH_WITH_CLI=true GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 cargo check --workspace
 

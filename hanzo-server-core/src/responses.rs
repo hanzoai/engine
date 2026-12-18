@@ -733,6 +733,22 @@ pub struct OpenResponsesCreateRequest {
     /// Web search options (hanzo extension)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub web_search_options: Option<hanzo_engine::WebSearchOptions>,
+
+    /// Recurrent span pass count (`1`, `2`, `3`, or `"auto"`) on looped Zen 7 models.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<Object>)]
+    pub passes: Option<hanzo_engine::recurrence::Passes>,
+
+    /// Conservative selective adaptive recurrence policy (`L=1` default → gated `L=2`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<Object>)]
+    pub adaptive_recurrence: Option<crate::adaptive_inference::AdaptiveRecurrenceRequest>,
+
+    /// Explicit execution mode capability request (`speculative`, `masked_diffusion`,
+    /// `sparse_attention`) verified fail-closed before dispatch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<String>)]
+    pub execution_mode: Option<crate::adaptive_inference::RequestedExecutionMode>,
 }
 
 fn default_model() -> String {
@@ -1508,6 +1524,7 @@ async fn parse_openresponses_request(
     IncludeConfig,
     RequestContext,
 )> {
+    let response_format = requested_response_format(&oairequest);
     // Validate unsupported parameters.
     // parallel_tool_calls is accepted (true/false/None) and echoed back; the engine
     // generates one sequence per turn, so the flag is advisory. Codex-family clients
@@ -1607,26 +1624,6 @@ async fn parse_openresponses_request(
         .truncation
         .map(|t| matches!(t, crate::responses_types::enums::TruncationStrategy::Auto));
 
-    // Convert OpenResponses `text` field to `response_format`, falling back to legacy field
-    let response_format = if let Some(text_config) = oairequest.text {
-        text_config.format.map(|fmt| match fmt {
-            TextFormat::Text => crate::openai::ResponseFormat::Text,
-            TextFormat::JsonSchema {
-                name,
-                schema,
-                strict: _,
-            } => crate::openai::ResponseFormat::JsonSchema {
-                json_schema: crate::openai::JsonSchemaResponseFormat {
-                    name,
-                    schema: schema.unwrap_or(serde_json::Value::Object(Default::default())),
-                },
-            },
-            TextFormat::JsonObject => crate::openai::ResponseFormat::JsonObject,
-        })
-    } else {
-        oairequest.response_format
-    };
-
     // Convert to ChatCompletionRequest
     let chat_request = ChatCompletionRequest {
         cache_salt: None,
@@ -1668,9 +1665,9 @@ async fn parse_openresponses_request(
         dry_sequence_breakers: oairequest.dry_sequence_breakers,
         enable_thinking: None,
         truncate_sequence,
-        passes: None,
-        adaptive_recurrence: None,
-        execution_mode: None,
+        passes: oairequest.passes,
+        adaptive_recurrence: oairequest.adaptive_recurrence.clone(),
+        execution_mode: oairequest.execution_mode,
         reasoning_effort: None,
         preserve_thinking: None,
         max_thinking_tokens: oairequest.max_thinking_tokens,
@@ -1693,6 +1690,49 @@ async fn parse_openresponses_request(
         include_config,
         request_context,
     ))
+}
+
+fn requested_response_format(
+    request: &OpenResponsesCreateRequest,
+) -> Option<crate::openai::ResponseFormat> {
+    // Convert OpenResponses `text` field to `response_format`, falling back to legacy field
+    if let Some(text_config) = request.text.as_ref() {
+        text_config.format.clone().map(|fmt| match fmt {
+            TextFormat::Text => crate::openai::ResponseFormat::Text,
+            TextFormat::JsonSchema {
+                name,
+                schema,
+                strict: _,
+            } => crate::openai::ResponseFormat::JsonSchema {
+                json_schema: crate::openai::JsonSchemaResponseFormat {
+                    name,
+                    schema: schema.unwrap_or(serde_json::Value::Object(Default::default())),
+                },
+            },
+            TextFormat::JsonObject => crate::openai::ResponseFormat::JsonObject,
+        })
+    } else {
+        request.response_format.clone()
+    }
+}
+
+fn validate_adaptive_route(
+    request: &OpenResponsesCreateRequest,
+    has_config: bool,
+) -> Result<(), String> {
+    if !has_config
+        && (request.passes.is_some()
+            || request.adaptive_recurrence.is_some()
+            || request.execution_mode.is_some())
+    {
+        return Err(
+            "Model capabilities are unavailable for the requested execution options".into(),
+        );
+    }
+    if request.adaptive_recurrence.is_some() && request.background.unwrap_or(false) {
+        return Err("adaptive_recurrence requires background=false".into());
+    }
+    Ok(())
 }
 
 /// Create response endpoint - OpenResponses API
@@ -1738,6 +1778,34 @@ pub async fn create_response(
         Err((status, body)) => return (status, body).into_response(),
     };
     let model_id = dispatch.effective_model_id.clone();
+    let is_streaming_req = oairequest.stream.unwrap_or(false);
+
+    // Fail-closed capability admission for `passes`, `adaptive_recurrence`, and `execution_mode`
+    // matching `/v1/chat/completions` semantics before any inference work is scheduled.
+    let model_cfg = state.config(model_id.as_deref()).ok();
+    if let Err(msg) = validate_adaptive_route(&oairequest, model_cfg.is_some()) {
+        return OpenResponsesResponder::ValidationError(Box::new(ApiError::new(
+            axum::http::StatusCode::BAD_REQUEST,
+            msg,
+        )))
+        .into_response();
+    }
+    if let Some(ref cfg) = model_cfg {
+        if let Err(msg) = crate::adaptive_inference::validate_execution_capabilities(
+            model_id.as_deref().unwrap_or("default"),
+            cfg,
+            oairequest.passes,
+            oairequest.adaptive_recurrence.as_ref(),
+            oairequest.execution_mode,
+            is_streaming_req,
+        ) {
+            return OpenResponsesResponder::ValidationError(Box::new(ApiError::new(
+                axum::http::StatusCode::BAD_REQUEST,
+                msg,
+            )))
+            .into_response();
+        }
+    }
 
     let resolved_served_name = defaults.served_name_for_request(&oairequest.model);
     let model_name = resolved_served_name
@@ -1883,6 +1951,134 @@ pub async fn create_response(
         let mut resp = OpenResponsesResponder::Json(response).into_response();
         crate::learning::attach_delta_attribution_headers(resp.headers_mut(), &dispatch);
         return resp;
+    }
+
+    let adaptive_req = oairequest.adaptive_recurrence.clone();
+    if !is_streaming_req {
+        if let (Some(adapt), Some(cfg)) = (adaptive_req.as_ref(), model_cfg.as_ref()) {
+            let mut base_req = oairequest;
+            base_req.adaptive_recurrence = None;
+            let base_req_c = base_req.clone();
+            let req_ctx_slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+            let response_format = requested_response_format(&base_req);
+            let req_ctx_slot_c = req_ctx_slot.clone();
+            let result = crate::adaptive_inference::execute_served_adaptive_recurrence(
+                &request_id,
+                cfg,
+                adapt,
+                response_format.as_ref(),
+                |pass_override| {
+                    let mut pass_req = base_req_c.clone();
+                    pass_req.passes = Some(pass_override);
+                    let state_c = state.clone();
+                    let defaults_c = defaults.clone();
+                    let headers_c = headers.clone();
+                    let dispatch_c = dispatch.clone();
+                    let model_id_c = model_id.clone();
+                    let org_c = org.clone();
+                    let req_ctx_c = req_ctx_slot_c.clone();
+                    async move {
+                        let (tx_pass, mut rx_pass) = create_response_channel(None);
+                        let (mut req, _, history, _, parsed_ctx) = parse_openresponses_request(
+                            pass_req,
+                            state_c.clone(),
+                            &defaults_c,
+                            tx_pass,
+                            org_c,
+                        )
+                        .await
+                        .map_err(|e| {
+                            let resp: OpenResponsesResponder =
+                                handle_request_error(state_c.clone(), e);
+                            resp.into_response()
+                        })?;
+                        if let Ok(mut g) = req_ctx_c.lock() {
+                            *g = Some((parsed_ctx, history));
+                        }
+                        crate::tenant::partition_for_headers(&mut req, &headers_c, None);
+                        crate::learning::apply_project_dispatch_to_request(&mut req, &dispatch_c);
+                        send_request_with_model(&state_c, req, model_id_c.as_deref())
+                            .await
+                            .map_err(|e| handle_error(state_c.clone(), e.into()).into_response())?;
+                        let done = loop {
+                            match rx_pass.recv().await {
+                                Some(Response::AgenticToolCallProgress { .. }) => continue,
+                                Some(Response::File(_)) => continue,
+                                other => break other,
+                            }
+                        };
+                        match done {
+                            Some(Response::Done(chat_resp)) => Ok(chat_resp),
+                            Some(Response::ValidationError(e)) => {
+                                Err(OpenResponsesResponder::ValidationError(e).into_response())
+                            }
+                            Some(Response::InternalError(e)) => {
+                                Err(OpenResponsesResponder::InternalError(e).into_response())
+                            }
+                            _ => Err(OpenResponsesResponder::InternalError(
+                                anyhow::anyhow!("Unexpected response type").into(),
+                            )
+                            .into_response()),
+                        }
+                    }
+                },
+            )
+            .await;
+
+            let mut http_resp = match result {
+                Ok(mut chat_resp) => {
+                    framing.finish(&mut chat_resp);
+                    let Some((req_ctx, conversation_history)) =
+                        req_ctx_slot.lock().ok().and_then(|mut g| g.take())
+                    else {
+                        return OpenResponsesResponder::InternalError(
+                            anyhow::anyhow!("Missing context for adaptive response").into(),
+                        )
+                        .into_response();
+                    };
+                    let response = chat_response_to_response_resource(
+                        &chat_resp,
+                        request_id.clone(),
+                        metadata,
+                        &req_ctx,
+                    );
+                    // Store if requested
+                    if store {
+                        let cache = get_response_cache();
+                        let _ = cache.store_response(
+                            org.as_deref(),
+                            request_id.clone(),
+                            response.clone(),
+                        );
+
+                        if let Some(mut history) = conversation_history {
+                            for choice in &chat_resp.choices {
+                                if let Some(content) = &choice.message.content {
+                                    history.push(Message {
+                                        content: Some(MessageContent::from_text(content.clone())),
+                                        role: choice.message.role.clone(),
+                                        name: None,
+                                        tool_calls: None,
+                                        tool_call_id: None,
+                                        reasoning_content: None,
+                                    });
+                                }
+                            }
+                            let _ = cache.store_conversation_history(
+                                org.as_deref(),
+                                request_id,
+                                history,
+                            );
+                        }
+                    }
+
+                    OpenResponsesResponder::Json(response).into_response()
+                }
+                Err(err_resp) => err_resp,
+            };
+            crate::learning::attach_delta_attribution_headers(http_resp.headers_mut(), &dispatch);
+            return http_resp;
+        }
     }
 
     let (mut request, is_streaming, conversation_history, _include_config, request_context) =
@@ -2310,5 +2506,50 @@ mod tests {
             ]
         });
         assert!(serde_json::from_value::<OpenResponsesCreateRequest>(bad).is_err());
+    }
+
+    #[test]
+    fn responses_request_parses_adaptive_schema_and_rejects_unavailable_execution() {
+        let mut req: OpenResponsesCreateRequest = serde_json::from_value(json!({
+            "model": "zen7", "input": "answer as JSON",
+            "adaptive_recurrence": {"require_json_schema_check": true},
+            "text": {"format": {"type":"json_object"}}
+        }))
+        .unwrap();
+        assert!(matches!(
+            requested_response_format(&req),
+            Some(crate::openai::ResponseFormat::JsonObject)
+        ));
+        assert!(validate_adaptive_route(&req, false).is_err());
+        assert!(validate_adaptive_route(&req, true).is_ok());
+        req.background = Some(true);
+        assert!(validate_adaptive_route(&req, true).is_err());
+        req.adaptive_recurrence = None;
+        assert!(validate_adaptive_route(&req, false).is_ok());
+    }
+
+    #[test]
+    fn responses_request_parses_passes_adaptive_recurrence_and_execution_mode() {
+        let raw = json!({
+            "model": "zen7",
+            "input": "Prove sqrt(2) is irrational.",
+            "passes": "auto",
+            "adaptive_recurrence": {
+                "allow_l2_escalation": true,
+                "low_margin_threshold": 0.4,
+                "require_json_schema_check": true
+            },
+            "execution_mode": "sparse_attention"
+        });
+        let req: OpenResponsesCreateRequest = serde_json::from_value(raw).unwrap();
+        assert_eq!(req.passes, Some(hanzo_engine::recurrence::Passes::Auto));
+        let adapt = req.adaptive_recurrence.as_ref().unwrap();
+        assert!(adapt.allow_l2_escalation);
+        assert_eq!(adapt.low_margin_threshold, Some(0.4));
+        assert!(adapt.require_json_schema_check);
+        assert_eq!(
+            req.execution_mode,
+            Some(crate::adaptive_inference::RequestedExecutionMode::SparseAttention)
+        );
     }
 }

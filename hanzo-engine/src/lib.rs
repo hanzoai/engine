@@ -69,15 +69,14 @@ pub use kv_cache::{
     active_hybrid_residency_policy, active_kv_phase_policy, evaluate_multiturn_hybrid_prefix_reuse,
     evaluate_phase_aware_kv_precision, hybrid_prefix_cache_enabled,
     set_hybrid_initial_pool_capacity_hint, set_hybrid_prefix_cache_override,
-    set_kv_phase_policy_override,
-    verify_hybrid_prefix_provenance_isolation, CacheProvenance, HybridBudgetDims, HybridEvalConfig,
-    HybridMultiturnEvalReport, HybridPrefixCheckpoint, HybridPrefixRadixCache, HybridPrefixStats,
-    HybridReplayStep, HybridRequestBinding, HybridResidencyBudget, HybridResidencyPolicy,
-    HybridStateCheckpoint, HybridStateContract, KvPhaseEvalReport, KvPhasePointMetrics,
-    KvPhasePolicy, PleResidencyController, PleResidencyStats, PleResidencyTier,
-    ProvenanceIsolationReport, RecurrentPrecisionFloor, SummaryStats, TurnReuseMetrics,
-    DEFAULT_MIN_FP8_DECODE_CTX, DEFAULT_PLE_GPU_BUDGET_BYTES, ENV_ENGINE_HYBRID_PREFIX_CACHE,
-    ENV_ENGINE_HYBRID_RESIDENCY_POLICY, ENV_ENGINE_KV_PHASE_POLICY,
+    set_kv_phase_policy_override, verify_hybrid_prefix_provenance_isolation, CacheProvenance,
+    HybridBudgetDims, HybridEvalConfig, HybridMultiturnEvalReport, HybridPrefixCheckpoint,
+    HybridPrefixRadixCache, HybridPrefixStats, HybridReplayStep, HybridRequestBinding,
+    HybridResidencyBudget, HybridResidencyPolicy, HybridStateCheckpoint, HybridStateContract,
+    KvPhaseEvalReport, KvPhasePointMetrics, KvPhasePolicy, PleResidencyController,
+    PleResidencyStats, PleResidencyTier, ProvenanceIsolationReport, RecurrentPrecisionFloor,
+    SummaryStats, TurnReuseMetrics, DEFAULT_MIN_FP8_DECODE_CTX, DEFAULT_PLE_GPU_BUDGET_BYTES,
+    ENV_ENGINE_HYBRID_PREFIX_CACHE, ENV_ENGINE_HYBRID_RESIDENCY_POLICY, ENV_ENGINE_KV_PHASE_POLICY,
 };
 pub use models::compiled_graph::{
     compiled_graph_enabled, detect_hw_profile, dtype_to_quant_format,
@@ -128,7 +127,9 @@ pub use models::zen7_loop::{
     MeasurableEscalationSignal, DEFAULT_ADAPTIVE_PASSES, ENV_ZEN7_ADAPTIVE_L2,
     ENV_ZEN7_ADAPTIVE_L3_EXPERIMENTAL, MAX_ADAPTIVE_EXPERIMENTAL_PASSES,
 };
-pub use models::{zen5, zen7, zen7_lora, zen7_merge, zen7_tier2, zen7_train, zen_family};
+pub use models::{
+    zen5, zen7, zen7_lora, zen7_merge, zen7_telemetry, zen7_tier2, zen7_train, zen_family,
+};
 
 /// Load a Zen 7 GGUF model (optionally split across main + PLE GGUF files) with an
 /// eager single-slot hybrid cache for offline Stage-1/Stage-2 programmable memory compilation.
@@ -169,13 +170,10 @@ pub fn load_zen7_safetensors_for_compile(
 ) -> hanzo_ml::Result<(Zen6ModelWeights, usize)> {
     let cfg_path = model_dir.join("config.json");
     let cfg_raw = std::fs::read_to_string(&cfg_path).map_err(hanzo_ml::Error::msg)?;
-    let cfg_raw = crate::pipeline::QuantizationConfigShim::merge_sibling_hf_quant_config(
-        &cfg_path,
-        cfg_raw,
-    )
-    .map_err(hanzo_ml::Error::msg)?;
-    let cfg: models::zen6::Config =
-        serde_json::from_str(&cfg_raw).map_err(hanzo_ml::Error::msg)?;
+    let cfg_raw =
+        crate::pipeline::QuantizationConfigShim::merge_sibling_hf_quant_config(&cfg_path, cfg_raw)
+            .map_err(hanzo_ml::Error::msg)?;
+    let cfg: models::zen6::Config = serde_json::from_str(&cfg_raw).map_err(hanzo_ml::Error::msg)?;
     let num_experts = cfg.text().num_experts;
     let mut shards: Vec<std::path::PathBuf> = std::fs::read_dir(model_dir)
         .map_err(hanzo_ml::Error::msg)?
@@ -183,14 +181,11 @@ pub fn load_zen7_safetensors_for_compile(
         .filter(|p| {
             p.is_file()
                 && p.extension().and_then(|s| s.to_str()) == Some("safetensors")
-                && !p
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .is_some_and(|n| {
-                        n.contains(".bak")
-                            || n == "adapters.safetensors"
-                            || n == "zen7_loop_weights.safetensors"
-                    })
+                && !p.file_name().and_then(|s| s.to_str()).is_some_and(|n| {
+                    n.contains(".bak")
+                        || n == "adapters.safetensors"
+                        || n == "zen7_loop_weights.safetensors"
+                })
         })
         .collect();
     shards.sort();
@@ -1429,6 +1424,7 @@ impl Hanzo {
                     cache_salt: None,
                     memory_namespaces: None,
                     passes: None,
+                    delta_skus: Vec::new(),
                 }));
                 debug!("Beginning dummy run.");
                 let start = Instant::now();
@@ -1833,8 +1829,7 @@ impl Hanzo {
                 base.clone()
             } else {
                 drop(adapters);
-                self.resolve_alias(&requested)
-                    .map_err(|e| e.to_string())?
+                self.resolve_alias(&requested).map_err(|e| e.to_string())?
             }
         };
         let engines = self
@@ -1967,6 +1962,49 @@ impl Hanzo {
         Ok(())
     }
 
+    /// Register an exact, ordered stack alias on one backbone. Composite names have no
+    /// special meaning until explicitly registered by the owner of this engine.
+    pub async fn register_compressed_delta_stack_model(
+        &self,
+        sku: impl Into<String>,
+        base_model_id: &str,
+        members: &[&str],
+    ) -> Result<(), String> {
+        let sku = sku.into();
+        let base = self
+            .resolve_alias(base_model_id)
+            .map_err(|e| e.to_string())?;
+        let pipeline = {
+            let engines = self.engines.read().map_err(|_| "engines lock poisoned")?;
+            if engines.contains_key(&sku) {
+                return Err(format!("Stack '{sku}' conflicts with a loaded model ID"));
+            }
+            engines
+                .get(&base)
+                .ok_or_else(|| format!("Base '{base}' not found"))?
+                .reboot_state
+                .pipeline
+                .clone()
+        };
+        let mut pipeline = pipeline.lock().await;
+        let mut aliases = self
+            .adapter_models
+            .write()
+            .map_err(|_| "adapter aliases lock poisoned")?;
+        if aliases.get(&sku).is_some_and(|id| id != &base)
+            || members
+                .iter()
+                .any(|member| aliases.get(*member) != Some(&base))
+        {
+            return Err("All stack members must be explicitly registered on the same base".into());
+        }
+        pipeline
+            .register_compressed_delta_stack(&sku, members)
+            .map_err(|e| e.to_string())?;
+        aliases.insert(sku, base);
+        Ok(())
+    }
+
     /// Unmount a previously registered `CompressedDeltaBundle` SKU and detach its virtual alias.
     pub async fn unmount_compressed_delta_model(&self, sku: &str) -> Result<bool, String> {
         let base_id = {
@@ -1990,10 +2028,7 @@ impl Hanzo {
             };
             inst.reboot_state.pipeline.clone()
         };
-        let removed = pipeline
-            .lock()
-            .await
-            .unmount_compressed_delta_bundle(sku);
+        let removed = pipeline.lock().await.unmount_compressed_delta_bundle(sku);
         if sku != resolved_base {
             if let Ok(mut adapters) = self.adapter_models.write() {
                 adapters.remove(sku);
@@ -3108,6 +3143,7 @@ pub struct NeuralEdit<'a> {
     null_threshold: f64,
     parent_base_sha256: Option<String>,
     edit_layers: Option<usize>,
+    augment_paraphrases: Option<bool>,
 }
 
 impl<'a> NeuralEdit<'a> {
@@ -3124,6 +3160,7 @@ impl<'a> NeuralEdit<'a> {
             null_threshold: 1e-3,
             parent_base_sha256: None,
             edit_layers: None,
+            augment_paraphrases: None,
         }
     }
 
@@ -3202,10 +3239,18 @@ impl<'a> NeuralEdit<'a> {
         self
     }
 
+    pub fn augment_paraphrases(mut self, enable: bool) -> Self {
+        self.augment_paraphrases = Some(enable);
+        self
+    }
+
     pub async fn apply(
         self,
         out_bundle: impl Into<std::path::PathBuf>,
     ) -> Result<models::zen7_tier2::Tier2AlphaEditReport, String> {
+        let augment_paraphrases = self
+            .augment_paraphrases
+            .unwrap_or(self.examples.len() <= models::zen7_tier2::DEFAULT_AUGMENT_MAX_EXAMPLES);
         let spec = models::zen7_tier2::InProcessTier2CompileSpec {
             examples: self.examples,
             anchor_prompts: self.anchor_prompts,
@@ -3218,11 +3263,10 @@ impl<'a> NeuralEdit<'a> {
             parent_base_sha256: self.parent_base_sha256,
             base_model: self.model_id.clone(),
             edit_layers: self.edit_layers,
+            augment_paraphrases,
         };
         self.engine
             .compile_tier2_alphaedit(self.model_id.as_deref(), &spec)
             .await
     }
 }
-
-
