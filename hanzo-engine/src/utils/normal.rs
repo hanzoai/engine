@@ -240,7 +240,8 @@ pub fn cuda_device_selection_info(device: &Device) -> Option<CudaDeviceSelection
         return None;
     };
     use hanzo_ml::cuda::cudarc::driver::{result, sys};
-    let ctx = dev.cuda_stream().context();
+    let stream = dev.cuda_stream();
+    let ctx = stream.context();
     let ordinal = ctx.ordinal();
     #[allow(clippy::cast_possible_truncation)]
     let cu_device = result::device::get(ordinal as i32).ok()?;
