@@ -20,12 +20,18 @@ function verifyRefs(tag, sha, listing) {
     'Release tag missing or points to another commit');
 }
 
-function verifyCi(sha, status, checks) {
-  assert(status.sha === sha && status.state === 'success', 'No successful status for this commit');
-  assert(status.statuses.some(s => s.context === 'hanzo/ci' && s.state === 'success'),
-    'Factory CI has not passed');
-  assert(status.total_count <= status.statuses.length && checks.total_count === checks.check_runs.length,
+function verifyCi(sha, status, checks, qualifiedSha) {
+  assert(qualifiedSha === sha && status.sha === sha, 'Missing Factory qualification on this commit');
+  assert(status.total_count === status.statuses.length && checks.total_count === checks.check_runs.length,
     'Incomplete check results');
+  // GitHub returns pending with zero contexts for a tag with no PR.
+  // The mandatory Factory job above runs independently of that callback.
+  if (status.total_count === 0) {
+    assert(status.state === 'pending', 'Unexpected empty commit status');
+  } else {
+    assert(status.state === 'success' && status.statuses.every(s => s.state === 'success'),
+      'Commit status not green');
+  }
   for (const run of checks.check_runs) {
     assert(run.head_sha === sha && run.status === 'completed' &&
       ['success', 'neutral', 'skipped'].includes(run.conclusion), 'Check not green: ' + run.name);

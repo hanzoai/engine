@@ -5,7 +5,7 @@ const { createReadStream, readFileSync, statSync } = require('node:fs');
 const { createHash } = require('node:crypto');
 const { execFileSync } = require('node:child_process');
 const { platforms, verifyRefs, verifyCi, manifest, pending } = require('./release-checks.cjs');
-const { TAG, SOURCE_SHA, GH_PAT } = process.env;
+const { TAG, SOURCE_SHA, QUALIFIED_SHA, GH_PAT } = process.env;
 const repo = 'hanzoai/engine';
 const api = 'https://api.github.com/repos/' + repo;
 const uploads = 'https://uploads.github.com/repos/' + repo;
@@ -37,7 +37,7 @@ async function preflight() {
   }
   const prefix = api + '/commits/' + SOURCE_SHA;
   verifyCi(SOURCE_SHA, await request(prefix + '/status?per_page=100'),
-    await request(prefix + '/check-runs?per_page=100'));
+    await request(prefix + '/check-runs?per_page=100'), QUALIFIED_SHA);
 }
 
 async function collect() {

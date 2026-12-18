@@ -64,10 +64,13 @@ Manual dispatch defaults to a CUDA dry run of the selected ref. Supply
 target. Dry runs do not upload assets. A manual publication requires the
 workflow on main, an existing version tag and `dry_run=false`.
 
-Only the final job receives the GitHub release credential. It checks both Git
-remotes, the commit's `hanzo/ci` status, reported checks and the seven asset
-pairs. It repeats the tag and CI checks before publishing. A retry can reuse
-byte-identical draft assets. A conflicting asset or an existing public release
+Factory first runs all test gates in the pinned commit's `hanzo.yml`. The
+`hanzo/ci` GitHub callback covers PR heads only, so tags need their own
+qualification. Only the final job receives the GitHub release credential.
+It checks both Git remotes, the qualified SHA, all reported statuses and
+checks, and the seven asset pairs. It repeats the tag and CI checks before
+publishing. Retry with the original artifacts to resume a partial draft.
+A retry can reuse byte-identical draft assets. A conflicting asset or an existing public release
 stops the job without deleting files. Run `node --test scripts/release-checks.test.cjs`
 to exercise the release checks locally.
 

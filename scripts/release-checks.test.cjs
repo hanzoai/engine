@@ -24,14 +24,18 @@ test('missing, moved and similarly named tags fail', () => {
   assert.throws(() => verifyRefs('main', sha, sha + '\trefs/tags/main'));
 });
 test('successful checks belong to this revision', () => {
-  verifyCi(sha, status, checks);
-  assert.throws(() => verifyCi(old, status, checks));
-  assert.throws(() => verifyCi(sha, { ...status, state: 'pending' }, checks));
-  assert.throws(() => verifyCi(sha, { ...status, total_count: 0, statuses: [] }, checks));
-  assert.throws(() => verifyCi(sha, status, { ...checks, total_count: 101 }));
+  verifyCi(sha, status, checks, sha);
+  assert.throws(() => verifyCi(old, status, checks, sha));
+  assert.throws(() => verifyCi(sha, { ...status, state: 'pending' }, checks, sha));
+  const bare = { ...status, state: 'pending', total_count: 0, statuses: [] };
+  verifyCi(sha, bare, checks, sha);
+  assert.throws(() => verifyCi(sha, bare, checks));
+  assert.throws(() => verifyCi(sha, status, checks, old));
+  assert.throws(() => verifyCi(sha, { ...status, statuses: [{ state: 'failure' }] }, checks, sha));
+  assert.throws(() => verifyCi(sha, status, { ...checks, total_count: 101 }, sha));
   assert.throws(() => verifyCi(sha, status, { total_count: 1, check_runs: [
     { head_sha: sha, status: 'completed', name: 'lint', conclusion: 'failure' },
-  ] }));
+  ] }, sha));
 });
 test('all seven platforms need matching commit and digest evidence', () => {
   const files = new Map();
