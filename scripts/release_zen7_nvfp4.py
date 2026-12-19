@@ -72,7 +72,7 @@ def release(api, download, open_tensors, add, revision, publish):
                 if set(tensors.keys()) != expected:
                     raise ValueError(f"Strict key check failed: {filename}")
         changes = [shard, INDEX, LOOP_INDEX]
-        print(json.dumps({"parent": head.sha, "changes": changes, "removed": removed,
+        print("HANZO_RESULT:" + json.dumps({"parent": head.sha, "changes": changes, "removed": removed,
                           "base_keys": len(owners), "loop_keys": len(loops)}))
         if not publish:
             return
@@ -81,9 +81,9 @@ def release(api, download, open_tensors, add, revision, publish):
             operations=[add(path_in_repo=f, path_or_fileobj=str(clean / f)) for f in changes],
             commit_message="Remove redundant Zen 7 ngram scale and index native loop weights",
         )
-        print(result.commit_url)
         if api.model_info(REPO).sha != result.oid:
             raise RuntimeError("Published commit is no longer the Hub head. Inspect the revision.")
+        print("HANZO_RESULT:" + json.dumps({"published": result.oid, "url": str(result.commit_url)}))
 
 
 def main():
