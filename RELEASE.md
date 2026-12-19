@@ -42,6 +42,38 @@ To cut a release:
    Docker) and the `build_cpu.yaml` / `build_cuda.yaml` / `build_rocm.yaml` image builds.
 5. For the Homebrew cask, run `brew_release.yml` (`workflow_dispatch`) with the new tag.
 
+## Factory binary releases
+
+The active binary workflow is `.hanzo/workflows/release.yml`. Factory runs it on
+version tags and on manual dispatch. It resolves a tag once and builds that
+commit in a separate checkout. The workflow uses the CLI's existing
+`HANZO_ENGINE_VERSION` setting so it can rebuild an older tag without changing
+the source tree or updating Cargo.lock for version stamping.
+
+- The Linux CPU targets are amd64 and arm64. The Vulkan and ROCm targets are
+  amd64. Metal targets both Darwin architectures.
+- The ARM64 CUDA 13 job calls `scripts/build-cuda-release.sh --universal`.
+  Its output is `hanzo-engine-linux-arm64-cuda.tar.gz`. The build checks the
+  cubins and compute_80 PTX. A compatible GPU enables a runtime diagnostic.
+  Generation requires a local model. A compile-only job cannot measure inference.
+- Each tarball includes the binary, LICENSE, LICENSE-APACHE and NOTICE.
+  Each job supplies a checksum and the Git commit it built.
+
+Manual dispatch defaults to a CUDA dry run of the selected ref. Supply
+`version` to test an existing tag, and set `all_platforms=true` to build every
+target. Dry runs do not upload assets. A manual publication requires the
+workflow on main, an existing version tag and `dry_run=false`.
+
+Factory first runs all test gates in the pinned commit's `hanzo.yml`. The
+`hanzo/ci` GitHub callback covers PR heads only, so tags need their own
+qualification. Only the final job receives the GitHub release credential.
+It checks both Git remotes, the qualified SHA, all reported statuses and
+checks, and the seven asset pairs. It repeats the tag and CI checks before
+publishing. Retry with the original artifacts to resume a partial draft.
+A retry can reuse byte-identical draft assets. A conflicting asset or an existing public release
+stops the job without deleting files. Run `node --test scripts/release-checks.test.cjs`
+to exercise the release checks locally.
+
 ## CI gate (`ci.yml`)
 
 Triggers on push and PR to `main` (plus a weekly cron and manual dispatch). Jobs:
