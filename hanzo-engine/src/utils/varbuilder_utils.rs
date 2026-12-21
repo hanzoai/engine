@@ -37,14 +37,42 @@ impl TensorLoaderBackend for SafetensorBackend {
     }
 }
 
-struct PickleBackend(PthTensors);
+/// Runs `work` on a new thread, in the load this thread has entered.
+fn spawn_in_load<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> JoinHandle<T> {
+    let load = hanzo_quant::pinned::current();
+    thread::spawn(move || {
+        let _scope = load.map(|l| l.enter());
+        work()
+    })
+}
+
+/// A pickle checkpoint read by a library that opens its path on every tensor. The path names the
+/// measured file itself, and the pin that backs it lives as long as the checkpoint.
+struct PickleBackend {
+    tensors: PthTensors,
+    _pin: Option<Arc<hanzo_quant::pinned::Pinned>>,
+}
+
+impl PickleBackend {
+    fn open(path: &std::path::Path) -> Result<Self> {
+        let (named, pin) = hanzo_quant::pinned::reopenable(path)?;
+        Ok(Self {
+            tensors: PthTensors::new(named, None)?,
+            _pin: pin,
+        })
+    }
+}
 
 impl TensorLoaderBackend for PickleBackend {
     fn get_names(&self) -> Vec<String> {
-        self.0.tensor_infos().keys().cloned().collect::<Vec<_>>()
+        self.tensors
+            .tensor_infos()
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>()
     }
     fn load_name(&self, name: &str, device: &Device, _dtype: Option<DType>) -> Result<Tensor> {
-        self.0
+        self.tensors
             .get(name)?
             .ok_or(hanzo_ml::Error::Msg(format!(
                 "Could not load tensor {name}"
@@ -104,7 +132,7 @@ pub(crate) fn from_mmaped_safetensors(
         let get_device_for_tensor = get_device_for_tensor.clone();
         if let Some(regexes) = make_dummy_regexes.clone() {
             let predicate = predicate.clone();
-            handles.push(thread::spawn(Box::new(move || {
+            handles.push(spawn_in_load(move || {
                 let loader = Common::new();
                 loader.load_tensors_from_path(
                     &path,
@@ -116,10 +144,10 @@ pub(crate) fn from_mmaped_safetensors(
                     predicate,
                     |key| regexes.iter().any(|r| r.is_match(key)),
                 )
-            })));
+            }));
         } else {
             let predicate = predicate.clone();
-            handles.push(thread::spawn(Box::new(move || {
+            handles.push(spawn_in_load(move || {
                 let loader = Common::new();
                 loader.load_tensors_from_path(
                     &path,
@@ -131,7 +159,7 @@ pub(crate) fn from_mmaped_safetensors(
                     predicate,
                     |_| false,
                 )
-            })));
+            }));
         }
     }
     for (i, path) in xlora_paths.into_iter().enumerate() {
@@ -140,7 +168,7 @@ pub(crate) fn from_mmaped_safetensors(
         let get_device_for_tensor = get_device_for_tensor.clone();
         if let Some(regexes) = make_dummy_regexes.clone() {
             let predicate = predicate.clone();
-            handles.push(thread::spawn(Box::new(move || {
+            handles.push(spawn_in_load(move || {
                 let loader = XLora::new(i + 1);
                 loader.load_tensors_from_path(
                     &path,
@@ -152,10 +180,10 @@ pub(crate) fn from_mmaped_safetensors(
                     predicate,
                     |key| regexes.iter().any(|r| r.is_match(key)),
                 )
-            })));
+            }));
         } else {
             let predicate = predicate.clone();
-            handles.push(thread::spawn(Box::new(move || {
+            handles.push(spawn_in_load(move || {
                 let loader = XLora::new(i + 1);
                 loader.load_tensors_from_path(
                     &path,
@@ -167,7 +195,7 @@ pub(crate) fn from_mmaped_safetensors(
                     predicate,
                     |_| false,
                 )
-            })));
+            }));
         }
     }
 
@@ -248,9 +276,7 @@ trait LoadTensors {
             "safetensors" => Box::new(SafetensorBackend(unsafe {
                 MmapedSafetensors::new(path)?
             })),
-            "pth" | "pt" | "bin" => Box::new(PickleBackend(
-                hanzo_ml::pickle::PthTensors::new(path, None)?
-            )),
+            "pth" | "pt" | "bin" => Box::new(PickleBackend::open(path)?),
             other => hanzo_ml::bail!("Unexpected extension `{other}`, this should have been handled by `get_model_paths`."),
         };
 
@@ -323,5 +349,52 @@ impl LoadTensors for XLora {
 
                 (name, new_name)
             })
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::spawn_in_load;
+    use hanzo_quant::pinned::{self, Dir, Load, Pinned};
+
+    #[test]
+    fn a_thread_started_in_a_load_reads_what_the_load_measured() {
+        let root = tempfile::tempdir().unwrap();
+        let (a, b, link) = (
+            root.path().join("a"),
+            root.path().join("b"),
+            root.path().join("link"),
+        );
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::write(a.join("w.bin"), b"measured").unwrap();
+        std::fs::write(b.join("w.bin"), b"swapped!").unwrap();
+        let point = |at: &std::path::Path| {
+            let _ = std::fs::remove_file(&link);
+            std::os::unix::fs::symlink(at, &link).unwrap();
+        };
+        let path = link.join("w.bin");
+        let (first, second) = (Load::new(), Load::new());
+        point(&a);
+        let _one = Pinned::open(first, &Dir::of(&path).unwrap(), &path).unwrap();
+        // The path leads elsewhere, and a second load measures what it names now.
+        point(&b);
+        let _two = Pinned::open(second, &Dir::of(&path).unwrap(), &path).unwrap();
+
+        let _in = first.enter();
+        let p = path.clone();
+        let carried = spawn_in_load(move || pinned::read(&p).unwrap())
+            .join()
+            .unwrap();
+        assert_eq!(
+            carried, b"measured",
+            "the thread reads what the load it was started in measured"
+        );
+        let p = path.clone();
+        let bare = std::thread::spawn(move || pinned::read(&p)).join().unwrap();
+        assert!(
+            bare.is_err(),
+            "a thread that carries no load is not answered with either load's file"
+        );
     }
 }
