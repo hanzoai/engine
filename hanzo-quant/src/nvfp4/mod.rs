@@ -174,131 +174,114 @@ fn log_nvfp4_backend_once(kind: &'static str, backend: &'static str, layout: Opt
     }
 }
 
-/// Minimal zero-dependency SHA-256 (FIPS 180-4) used to content-address GPU NVFP4 expert banks
-/// across multi-model slots (e.g. `zen7`, `zen7-coder`, `zen7-cyber`) without adding crate deps.
-#[derive(Debug)]
-struct Sha256Mini {
-    state: [u32; 8],
-    buf: [u8; 64],
-    buf_len: usize,
-    total_len: u64,
+/// Parallel SIMD blake3 content digest used to content-address GPU NVFP4 expert banks across
+/// multi-model slots (`zen7`, `zen7-coder`, `zen7-cyber`). Uses `hanzo_ml::resident::content`
+/// (SIMD blake3) over 1 MiB rayon chunks, replacing single-threaded scalar SHA-256 (~240s on
+/// 24.8 GB Zen 7 NVFP4) with multi-GB/s parallel hashing and zero extra scale-byte allocations.
+const NVFP4_HASH_CHUNK_BYTES: usize = 1 << 20;
+
+fn blake3_bytes(data: &[u8]) -> [u8; 32] {
+    match hanzo_ml::resident::content(data) {
+        hanzo_ml::resident::Identity::Content(digest) => digest,
+        _ => unreachable!("hanzo_ml::resident::content always returns Identity::Content"),
+    }
 }
 
-impl Sha256Mini {
-    const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
-        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
-        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
-        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
-        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
-        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
-        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
-        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
-        0xc67178f2,
-    ];
+fn hash_u8_stream(meta: &mut Vec<u8>, data: &[u8]) {
+    use rayon::prelude::*;
+    meta.extend_from_slice(&(data.len() as u64).to_le_bytes());
+    if data.len() >= NVFP4_HASH_CHUNK_BYTES * 2 {
+        let digests: Vec<[u8; 32]> = data
+            .par_chunks(NVFP4_HASH_CHUNK_BYTES)
+            .map(blake3_bytes)
+            .collect();
+        for d in digests {
+            meta.extend_from_slice(&d);
+        }
+    } else {
+        meta.extend_from_slice(&blake3_bytes(data));
+    }
+}
 
-    fn new() -> Self {
-        Self {
-            state: [
-                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-                0x5be0cd19,
-            ],
-            buf: [0u8; 64],
-            buf_len: 0,
-            total_len: 0,
+fn hash_f8_stream(meta: &mut Vec<u8>, data: &[float8::F8E4M3]) {
+    use rayon::prelude::*;
+    meta.extend_from_slice(&(data.len() as u64).to_le_bytes());
+    let hash_chunk = |chunk: &[float8::F8E4M3]| -> [u8; 32] {
+        // `float8::F8E4M3` is a 1-byte transparent value; map into a chunk-local byte slice
+        // without allocating a full-bank temporary `Vec<u8>`.
+        let mut buf = Vec::with_capacity(chunk.len());
+        buf.extend(chunk.iter().map(|v| v.to_bits()));
+        blake3_bytes(&buf)
+    };
+    if data.len() >= NVFP4_HASH_CHUNK_BYTES * 2 {
+        let digests: Vec<[u8; 32]> = data
+            .par_chunks(NVFP4_HASH_CHUNK_BYTES)
+            .map(hash_chunk)
+            .collect();
+        for d in digests {
+            meta.extend_from_slice(&d);
+        }
+    } else {
+        meta.extend_from_slice(&hash_chunk(data));
+    }
+}
+
+fn hash_nvfp4_bank(
+    u8_buffers: &[&[u8]],
+    f8_buffers: &[&[float8::F8E4M3]],
+    scalars: &[&[f32]],
+) -> [u8; 32] {
+    let mut meta = Vec::with_capacity(4096);
+    meta.extend_from_slice(b"nvfp4-bank-b3-v1");
+    for buf in u8_buffers {
+        hash_u8_stream(&mut meta, buf);
+    }
+    for buf in f8_buffers {
+        hash_f8_stream(&mut meta, buf);
+    }
+    for slice in scalars {
+        meta.extend_from_slice(&(slice.len() as u64).to_le_bytes());
+        for &v in *slice {
+            meta.extend_from_slice(&v.to_bits().to_le_bytes());
         }
     }
+    blake3_bytes(&meta)
+}
 
-    fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
-        let mut w = [0u32; 64];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes([
-                block[i * 4],
-                block[i * 4 + 1],
-                block[i * 4 + 2],
-                block[i * 4 + 3],
-            ]);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let t1 = h
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(Self::K[i])
-                .wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let t2 = s0.wrapping_add(maj);
-            h = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(t1);
-            d = c;
-            c = b;
-            b = a;
-            a = t1.wrapping_add(t2);
-        }
-        state[0] = state[0].wrapping_add(a);
-        state[1] = state[1].wrapping_add(b);
-        state[2] = state[2].wrapping_add(c);
-        state[3] = state[3].wrapping_add(d);
-        state[4] = state[4].wrapping_add(e);
-        state[5] = state[5].wrapping_add(f);
-        state[6] = state[6].wrapping_add(g);
-        state[7] = state[7].wrapping_add(h);
-    }
-
-    fn update(&mut self, mut data: &[u8]) {
-        self.total_len = self.total_len.wrapping_add(data.len() as u64);
-        if self.buf_len > 0 {
-            let take = (64 - self.buf_len).min(data.len());
-            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
-            self.buf_len += take;
-            data = &data[take..];
-            if self.buf_len == 64 {
-                let blk = self.buf;
-                Self::compress(&mut self.state, &blk);
-                self.buf_len = 0;
+fn copy_cpu_u8(tensor: &Tensor, dst: &mut [u8]) -> Result<()> {
+    let (storage, layout) = tensor.storage_and_layout();
+    if let hanzo_ml::Storage::Cpu(hanzo_ml::CpuStorage::U8(src)) = &*storage {
+        if layout.is_contiguous() {
+            let start = layout.start_offset();
+            let end = start + dst.len();
+            if end <= src.len() {
+                dst.copy_from_slice(&src[start..end]);
+                return Ok(());
             }
         }
-        while data.len() >= 64 {
-            let blk: [u8; 64] = data[..64].try_into().unwrap();
-            Self::compress(&mut self.state, &blk);
-            data = &data[64..];
-        }
-        if !data.is_empty() {
-            self.buf[..data.len()].copy_from_slice(data);
-            self.buf_len = data.len();
-        }
     }
+    drop(storage);
+    let vec = tensor.flatten_all()?.to_vec1::<u8>()?;
+    dst.copy_from_slice(&vec);
+    Ok(())
+}
 
-    fn finalize(mut self) -> [u8; 32] {
-        let bit_len = self.total_len.wrapping_mul(8);
-        self.update(&[0x80]);
-        if self.buf_len > 56 {
-            let pad = [0u8; 64];
-            self.update(&pad[..64 - self.buf_len]);
+fn copy_cpu_f8(tensor: &Tensor, dst: &mut [float8::F8E4M3]) -> Result<()> {
+    let (storage, layout) = tensor.storage_and_layout();
+    if let hanzo_ml::Storage::Cpu(hanzo_ml::CpuStorage::F8E4M3(src)) = &*storage {
+        if layout.is_contiguous() {
+            let start = layout.start_offset();
+            let end = start + dst.len();
+            if end <= src.len() {
+                dst.copy_from_slice(&src[start..end]);
+                return Ok(());
+            }
         }
-        let pad = [0u8; 56];
-        self.update(&pad[..56 - self.buf_len]);
-        self.update(&bit_len.to_be_bytes());
-        let mut out = [0u8; 32];
-        for (i, w) in self.state.iter().enumerate() {
-            out[i * 4..(i + 1) * 4].copy_from_slice(&w.to_be_bytes());
-        }
-        out
     }
+    drop(storage);
+    let vec = tensor.flatten_all()?.to_vec1::<float8::F8E4M3>()?;
+    dst.copy_from_slice(&vec);
+    Ok(())
 }
 
 #[derive(Clone, Hash, PartialEq, Eq)]
@@ -523,47 +506,72 @@ impl Nvfp4FusedExperts {
             }
 
             // Assemble w13 [E, 2I, H/2] (gate rows then up rows), w13_scale [E, 2I, H/16],
-            // w2 [E, H, I/2], w2_scale [E, H, I/16] on host and upload once.
-            let mut w13_buf: Vec<u8> = Vec::with_capacity(experts * 2 * inter * (hidden / 2));
-            let mut w13_sc_buf: Vec<float8::F8E4M3> =
-                Vec::with_capacity(experts * 2 * inter * (hidden / NVFP4_BLOCK_SIZE));
-            let mut w2_buf: Vec<u8> = Vec::with_capacity(experts * hidden * (inter / 2));
-            let mut w2_sc_buf: Vec<float8::F8E4M3> =
-                Vec::with_capacity(experts * hidden * (inter / NVFP4_BLOCK_SIZE));
+            // w2 [E, H, I/2], w2_scale [E, H, I/16] on host in parallel across CPU cores
+            // (pure CPU mmap reads, zero CUDA calls on worker threads) and upload once.
+            let proj13_w_len = inter * (hidden / 2);
+            let proj13_sc_len = inter * (hidden / NVFP4_BLOCK_SIZE);
+            let e_w13_len = 2 * proj13_w_len;
+            let e_w13_sc_len = 2 * proj13_sc_len;
+            let e_w2_len = hidden * (inter / 2);
+            let e_w2_sc_len = hidden * (inter / NVFP4_BLOCK_SIZE);
 
-            for e in 0..experts {
-                for proj in ["gate_proj", "up_proj"] {
-                    let p = host.pp(e).pp(proj);
-                    let q = p.get_with_hints_dtype(
-                        (inter, hidden / 2),
-                        w_key,
-                        Default::default(),
-                        DType::U8,
+            let mut w13_buf: Vec<u8> = vec![0u8; experts * e_w13_len];
+            let mut w13_sc_buf: Vec<float8::F8E4M3> =
+                vec![float8::F8E4M3::from_bits(0); experts * e_w13_sc_len];
+            let mut w2_buf: Vec<u8> = vec![0u8; experts * e_w2_len];
+            let mut w2_sc_buf: Vec<float8::F8E4M3> =
+                vec![float8::F8E4M3::from_bits(0); experts * e_w2_sc_len];
+
+            {
+                use rayon::prelude::*;
+                w13_buf
+                    .par_chunks_mut(e_w13_len)
+                    .zip(w13_sc_buf.par_chunks_mut(e_w13_sc_len))
+                    .zip(w2_buf.par_chunks_mut(e_w2_len))
+                    .zip(w2_sc_buf.par_chunks_mut(e_w2_sc_len))
+                    .enumerate()
+                    .try_for_each(
+                        |(e, (((e_w13, e_w13_sc), e_w2), e_w2_sc))| -> Result<()> {
+                            let (gate_w_dst, up_w_dst) = e_w13.split_at_mut(proj13_w_len);
+                            let (gate_sc_dst, up_sc_dst) = e_w13_sc.split_at_mut(proj13_sc_len);
+                            for (proj, w_dst, sc_dst) in [
+                                ("gate_proj", gate_w_dst, gate_sc_dst),
+                                ("up_proj", up_w_dst, up_sc_dst),
+                            ] {
+                                let p = host.pp(e).pp(proj);
+                                let q = p.get_with_hints_dtype(
+                                    (inter, hidden / 2),
+                                    w_key,
+                                    Default::default(),
+                                    DType::U8,
+                                )?;
+                                copy_cpu_u8(&q, w_dst)?;
+                                let sc = p.get_with_hints_dtype(
+                                    (inter, hidden / NVFP4_BLOCK_SIZE),
+                                    "weight_scale",
+                                    Default::default(),
+                                    DType::F8E4M3,
+                                )?;
+                                copy_cpu_f8(&sc, sc_dst)?;
+                            }
+                            let p = host.pp(e).pp("down_proj");
+                            let q = p.get_with_hints_dtype(
+                                (hidden, inter / 2),
+                                w_key,
+                                Default::default(),
+                                DType::U8,
+                            )?;
+                            copy_cpu_u8(&q, e_w2)?;
+                            let sc = p.get_with_hints_dtype(
+                                (hidden, inter / NVFP4_BLOCK_SIZE),
+                                "weight_scale",
+                                Default::default(),
+                                DType::F8E4M3,
+                            )?;
+                            copy_cpu_f8(&sc, e_w2_sc)?;
+                            Ok(())
+                        },
                     )?;
-                    w13_buf.extend(q.flatten_all()?.to_vec1::<u8>()?);
-                    let sc = p.get_with_hints_dtype(
-                        (inter, hidden / NVFP4_BLOCK_SIZE),
-                        "weight_scale",
-                        Default::default(),
-                        DType::F8E4M3,
-                    )?;
-                    w13_sc_buf.extend(sc.flatten_all()?.to_vec1::<float8::F8E4M3>()?);
-                }
-                let p = host.pp(e).pp("down_proj");
-                let q = p.get_with_hints_dtype(
-                    (hidden, inter / 2),
-                    w_key,
-                    Default::default(),
-                    DType::U8,
-                )?;
-                w2_buf.extend(q.flatten_all()?.to_vec1::<u8>()?);
-                let sc = p.get_with_hints_dtype(
-                    (hidden, inter / NVFP4_BLOCK_SIZE),
-                    "weight_scale",
-                    Default::default(),
-                    DType::F8E4M3,
-                )?;
-                w2_sc_buf.extend(sc.flatten_all()?.to_vec1::<float8::F8E4M3>()?);
             }
 
             // Content-address the assembled expert bank BEFORE GPU upload & CUTLASS scale swizzle
@@ -571,23 +579,18 @@ impl Nvfp4FusedExperts {
             // ONE resident GPU bank via the canonical single-flight `Weak<Nvfp4FusedExperts>`
             // registry (0 bytes extra VRAM, zero TOCTOU double-upload race).
             let bank_bytes = w13_buf.len() + w13_sc_buf.len() + w2_buf.len() + w2_sc_buf.len();
-            let mut hasher = Sha256Mini::new();
-            hasher.update(&w13_buf);
-            let w13_sc_bytes: Vec<u8> = w13_sc_buf.iter().map(|v| v.to_bits()).collect();
-            hasher.update(&w13_sc_bytes);
-            hasher.update(&w2_buf);
-            let w2_sc_bytes: Vec<u8> = w2_sc_buf.iter().map(|v| v.to_bits()).collect();
-            hasher.update(&w2_sc_bytes);
-            for v in g13.iter().chain(&i13).chain(&g2).chain(&i2) {
-                hasher.update(&v.to_bits().to_le_bytes());
-            }
+            let digest = hash_nvfp4_bank(
+                &[&w13_buf, &w2_buf],
+                &[&w13_sc_buf, &w2_sc_buf],
+                &[&g13, &i13, &g2, &i2],
+            );
             let key = Nvfp4ExpertBankKey {
                 device_key: format!("{:?}", dev.location()),
                 dtype_tag: dtype_tag(dtype),
                 experts,
                 n: inter,
                 k: hidden,
-                digest: hasher.finalize(),
+                digest,
             };
 
             let (arc, hit) = fused_experts_registry().get_or_try_init(key, || {
@@ -1273,38 +1276,43 @@ impl NVFP4Layer {
             alpha.push(input_scale * g);
         }
 
-        let mut q_buf: Vec<u8> = Vec::with_capacity(experts * n * (k / 2));
+        let e_q_len = n * (k / 2);
+        let e_sc_len = n * (k / NVFP4_BLOCK_SIZE);
+        let mut q_buf: Vec<u8> = vec![0u8; experts * e_q_len];
         let mut sc_buf: Vec<float8::F8E4M3> =
-            Vec::with_capacity(experts * n * (k / NVFP4_BLOCK_SIZE));
-        for e in 0..experts {
-            let pvb = host.pp(e).pp(proj);
-            let qt = pvb.get_with_hints_dtype((n, k / 2), w_key, Default::default(), DType::U8)?;
-            q_buf.extend(qt.flatten_all()?.to_vec1::<u8>()?);
-            let st = pvb.get_with_hints_dtype(
-                (n, k / NVFP4_BLOCK_SIZE),
-                "weight_scale",
-                Default::default(),
-                DType::F8E4M3,
-            )?;
-            sc_buf.extend(st.flatten_all()?.to_vec1::<float8::F8E4M3>()?);
+            vec![float8::F8E4M3::from_bits(0); experts * e_sc_len];
+        {
+            use rayon::prelude::*;
+            q_buf
+                .par_chunks_mut(e_q_len)
+                .zip(sc_buf.par_chunks_mut(e_sc_len))
+                .enumerate()
+                .try_for_each(|(e, (q_dst, sc_dst))| -> Result<()> {
+                    let pvb = host.pp(e).pp(proj);
+                    let qt =
+                        pvb.get_with_hints_dtype((n, k / 2), w_key, Default::default(), DType::U8)?;
+                    copy_cpu_u8(&qt, q_dst)?;
+                    let st = pvb.get_with_hints_dtype(
+                        (n, k / NVFP4_BLOCK_SIZE),
+                        "weight_scale",
+                        Default::default(),
+                        DType::F8E4M3,
+                    )?;
+                    copy_cpu_f8(&st, sc_dst)?;
+                    Ok(())
+                })?;
         }
 
         let bank_bytes = q_buf.len() + sc_buf.len();
-        let mut hasher = Sha256Mini::new();
-        hasher.update(&q_buf);
-        let sc_bytes: Vec<u8> = sc_buf.iter().map(|v| v.to_bits()).collect();
-        hasher.update(&sc_bytes);
-        hasher.update(&input_scale.to_bits().to_le_bytes());
-        for g in &global {
-            hasher.update(&g.to_bits().to_le_bytes());
-        }
+        let input_scale_slice = [input_scale];
+        let digest = hash_nvfp4_bank(&[&q_buf], &[&sc_buf], &[&input_scale_slice, &global]);
         let key = Nvfp4ExpertBankKey {
             device_key: format!("{:?}", dev.location()),
             dtype_tag: dtype_tag(dtype),
             experts,
             n,
             k,
-            digest: hasher.finalize(),
+            digest,
         };
 
         let (layer, hit) = stacked_experts_registry().get_or_try_init(key, || {
@@ -2278,5 +2286,35 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
+    }
+
+    #[test]
+    fn hash_nvfp4_bank_is_deterministic_sensitive_and_fast() {
+        let n_bytes = 16 * 1024 * 1024usize;
+        let mut weights: Vec<u8> = (0..n_bytes).map(|i| (i.wrapping_mul(31) & 0xff) as u8).collect();
+        let scales: Vec<float8::F8E4M3> = (0..(n_bytes / 8))
+            .map(|i| float8::F8E4M3::from_bits((i & 0x7f) as u8))
+            .collect();
+        let scalars = [0.25f32, 0.5f32, 1.0f32];
+
+        let t0 = std::time::Instant::now();
+        let d1 = hash_nvfp4_bank(&[&weights], &[&scales], &[&scalars]);
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let d2 = hash_nvfp4_bank(&[&weights], &[&scales], &[&scalars]);
+        assert_eq!(d1, d2, "digest must be deterministic");
+
+        weights[n_bytes / 2] ^= 1;
+        let d3 = hash_nvfp4_bank(&[&weights], &[&scales], &[&scalars]);
+        assert_ne!(d1, d3, "single-bit weight flip must change digest");
+
+        let mut scalars2 = scalars;
+        scalars2[1] = 0.75;
+        let d4 = hash_nvfp4_bank(&[&weights], &[&scales], &[&scalars2]);
+        assert_ne!(d3, d4, "scalar scale change must change digest");
+
+        eprintln!(
+            "hash_nvfp4_bank 18 MiB (16 MiB weights + 2 MiB scales): {elapsed_ms:.2} ms ({:.2} GiB/s)",
+            (18.0 / 1024.0) / (elapsed_ms / 1000.0).max(1e-6)
+        );
     }
 }

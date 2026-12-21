@@ -286,6 +286,91 @@ pub struct SharedWeightInode {
     pub bytes: usize,
 }
 
+/// Parent job-lease context used to avoid double-counting a pre-reserved `hanzod` job lease
+/// when `hanzo-engine` runs as a child of that job (`HANZO_MEMORY_LEASE` or `JOB_ID` + ancestor
+/// PID match against a `job:<JOB_ID>` lease in the admission ledger).
+#[derive(Debug, Clone, Default)]
+pub struct ParentLeaseContext {
+    pub parent_lease_id: Option<String>,
+    pub job_id: Option<String>,
+    pub ancestor_pids: Vec<u32>,
+}
+
+impl ParentLeaseContext {
+    pub fn from_current_process() -> Self {
+        let parent_lease_id = std::env::var("HANZO_MEMORY_LEASE")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let job_id = std::env::var("JOB_ID")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let ancestor_pids = if job_id.is_some() {
+            current_ancestor_pids()
+        } else {
+            Vec::new()
+        };
+        Self {
+            parent_lease_id,
+            job_id,
+            ancestor_pids,
+        }
+    }
+
+    fn matches(&self, lease: &MemoryLeaseRecord) -> bool {
+        if let Some(ref lid) = self.parent_lease_id {
+            if lease.lease_id == *lid {
+                return true;
+            }
+        }
+        if let Some(ref jid) = self.job_id {
+            let expected_model = format!("job:{jid}");
+            if lease.model_id == expected_model && self.ancestor_pids.contains(&lease.pid) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+fn current_ancestor_pids() -> Vec<u32> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut ancestors = Vec::new();
+        let mut cur = std::process::id();
+        for _ in 0..32 {
+            let Ok(stat) = fs::read_to_string(format!("/proc/{cur}/stat")) else {
+                break;
+            };
+            let Some(rparen) = stat.rfind(')') else {
+                break;
+            };
+            let Some(rest) = stat.get(rparen + 2..) else {
+                break;
+            };
+            // After ") ", field 0 is state, field 1 is ppid.
+            let Some(ppid) = rest
+                .split_whitespace()
+                .nth(1)
+                .and_then(|v| v.parse::<u32>().ok())
+            else {
+                break;
+            };
+            if ppid <= 1 || ppid == cur || ancestors.contains(&ppid) {
+                break;
+            }
+            ancestors.push(ppid);
+            cur = ppid;
+        }
+        ancestors
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Vec::new()
+    }
+}
+
 /// Weight footprint split into private (per-process wired) bytes and `MAP_SHARED` file inodes
 /// whose physical RAM pages are shared by the OS page cache across processes.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -756,7 +841,8 @@ impl AdmissionController {
     ) -> anyhow::Result<MemoryLeaseRecord> {
         let phys = PhysicalMemory::read_host()?;
         let policy = AdmissionPolicy::for_host(phys);
-        self.acquire_with_probes_and_shared(
+        let parent_ctx = ParentLeaseContext::from_current_process();
+        self.acquire_with_probes_shared_and_parent(
             lease_id,
             std::process::id(),
             current_process_start_ticks(std::process::id()),
@@ -767,6 +853,7 @@ impl AdmissionController {
             overhead_bytes,
             phys,
             policy,
+            Some(&parent_ctx),
             is_pid_alive,
             live_pid_rss_bytes,
             live_pid_shared_inodes,
@@ -825,6 +912,50 @@ impl AdmissionController {
         phys: PhysicalMemory,
         policy: AdmissionPolicy,
         alive_fn: FAlive,
+        rss_fn: FRss,
+        peer_shared_inos_fn: FSharedInos,
+    ) -> anyhow::Result<MemoryLeaseRecord>
+    where
+        FAlive: FnMut(u32, Option<u64>) -> bool,
+        FRss: FnMut(u32) -> usize,
+        FSharedInos: FnMut(u32) -> Vec<u64>,
+    {
+        self.acquire_with_probes_shared_and_parent(
+            lease_id,
+            pid,
+            start_ticks,
+            model_id,
+            private_weights_bytes,
+            shared_inodes,
+            kv_bytes,
+            overhead_bytes,
+            phys,
+            policy,
+            None,
+            alive_fn,
+            rss_fn,
+            peer_shared_inos_fn,
+        )
+    }
+
+    /// Testable atomic reservation core with shared-inode (`MAP_SHARED`) deduplication and
+    /// parent `hanzod` job-lease inheritance (avoiding double-counting the parent job's
+    /// pre-reservation while strictly enforcing unrelated peer reservations).
+    #[allow(clippy::too_many_arguments)]
+    pub fn acquire_with_probes_shared_and_parent<FAlive, FRss, FSharedInos>(
+        &self,
+        lease_id: String,
+        pid: u32,
+        start_ticks: Option<u64>,
+        model_id: String,
+        private_weights_bytes: usize,
+        shared_inodes: Vec<SharedWeightInode>,
+        kv_bytes: usize,
+        overhead_bytes: usize,
+        phys: PhysicalMemory,
+        policy: AdmissionPolicy,
+        parent_ctx: Option<&ParentLeaseContext>,
+        alive_fn: FAlive,
         mut rss_fn: FRss,
         mut peer_shared_inos_fn: FSharedInos,
     ) -> anyhow::Result<MemoryLeaseRecord>
@@ -848,6 +979,12 @@ impl AdmissionController {
             .iter()
             .filter(|l| l.lease_id != lease_id)
             .collect();
+
+        let (parent_leases, peer_leases): (Vec<&MemoryLeaseRecord>, Vec<&MemoryLeaseRecord>) =
+            other_leases
+                .iter()
+                .copied()
+                .partition(|l| parent_ctx.is_some_and(|ctx| ctx.matches(l)));
 
         // Collect all `MAP_SHARED` weight inodes already held by live peer leases (either recorded
         // explicitly in the ledger or discovered in `/proc/<peer_pid>/maps` for backward
@@ -895,12 +1032,10 @@ impl AdmissionController {
 
         // Invariant 0: By default, at most `max_concurrent_large_models` (1) distinct peer
         // processes may hold large (>= 8 GiB) inference footprints concurrently on a
-        // unified-memory node. Additional models loaded inside the SAME process (e.g.
-        // `hanzo-engine from-config` multi-model serving sharing base weights / PLE) are governed
-        // by Invariants 1 & 2 (aggregate incremental physical budget and live MemAvailable).
+        // unified-memory node. Inherited parent job leases and same-PID leases do not conflict.
         if weights_bytes >= LARGE_MODEL_THRESHOLD_BYTES {
             let mut peer_large_weights: HashMap<u32, usize> = HashMap::new();
-            for l in &other_leases {
+            for l in &peer_leases {
                 if l.pid != pid {
                     let entry = peer_large_weights.entry(l.pid).or_insert(0);
                     *entry = entry.saturating_add(l.weights_bytes);
@@ -912,7 +1047,7 @@ impl AdmissionController {
                 .map(|(p, _)| p)
                 .collect();
             if active_peer_pids.len() >= policy.max_concurrent_large_models {
-                let active_large: Vec<&MemoryLeaseRecord> = other_leases
+                let active_large: Vec<&MemoryLeaseRecord> = peer_leases
                     .iter()
                     .copied()
                     .filter(|l| active_peer_pids.contains(&l.pid))
@@ -931,17 +1066,24 @@ impl AdmissionController {
             }
         }
 
-        let other_reserved: usize = other_leases
+        let peer_reserved: usize = peer_leases
             .iter()
             .map(|l| l.total_bytes)
             .fold(0usize, usize::saturating_add);
+        let parent_reserved: usize = parent_leases
+            .iter()
+            .map(|l| l.total_bytes)
+            .fold(0usize, usize::saturating_add);
+        // Inherited parent job lease covers up to `parent_reserved` of this child's reservation
+        // (`max(parent_reserved, requested_total)` instead of `parent_reserved + requested_total`).
+        let other_reserved = peer_reserved.saturating_add(parent_reserved.saturating_sub(requested_total));
 
         // Invariant 1: Aggregate active leases MUST fit inside the host unified-memory budget
         // (prevents concurrent TOCTOU races before either process touches GPU memory).
         let projected_total = other_reserved.saturating_add(requested_total);
         if projected_total > policy.host_budget_bytes {
             let shortfall = projected_total - policy.host_budget_bytes;
-            let holders = format_holders(&other_leases);
+            let holders = format_holders(&peer_leases);
             anyhow::bail!(
                 "ERR_UNIFIED_MEMORY_ADMISSION_DENIED: model '{}' requires {:.2} GiB (weights {:.2} + kv {:.2} + overhead {:.2}), \
                  which with active reservations ({:.2} GiB{}) reaches {:.2} GiB and exceeds host physical inference budget {:.2} GiB \
@@ -965,17 +1107,25 @@ impl AdmissionController {
 
         // Invariant 2: Live physical RAM headroom MUST cover incremental unmaterialized bytes plus
         // the strict infrastructure reserve floor (swap is NEVER treated as capacity).
-        // On Linux AMD APUs (e.g. Strix Halo gfx1151), also cap live headroom by DRM GTT+VRAM free
-        // space when kernel TTM GTT limits are tighter than physical RAM so KV admission never
-        // triggers AMDGPU page faults under multi-user (c=10) load.
-        // Aggregate reservations per PID before subtracting live RSS so multiple same-PID leases
-        // never double-subtract the process's RSS.
-        let mut reserved_by_pid: HashMap<u32, usize> = HashMap::new();
-        for l in &other_leases {
-            let entry = reserved_by_pid.entry(l.pid).or_insert(0);
+        // Aggregate peer reservations per PID before subtracting live RSS so multiple same-PID
+        // leases never double-subtract the process's RSS. Inherited parent job leases are credited
+        // up to `incremental_need` so child processes are not double-charged against their parent
+        // `hanzod` job reservation.
+        let mut peer_reserved_by_pid: HashMap<u32, usize> = HashMap::new();
+        for l in &peer_leases {
+            let entry = peer_reserved_by_pid.entry(l.pid).or_insert(0);
             *entry = entry.saturating_add(l.total_bytes);
         }
-        let other_unmaterialized: usize = reserved_by_pid
+        let mut parent_reserved_by_pid: HashMap<u32, usize> = HashMap::new();
+        for l in &parent_leases {
+            let entry = parent_reserved_by_pid.entry(l.pid).or_insert(0);
+            *entry = entry.saturating_add(l.total_bytes);
+        }
+        let peer_unmaterialized: usize = peer_reserved_by_pid
+            .into_iter()
+            .map(|(p, total)| total.saturating_sub(rss_fn(p)))
+            .fold(0usize, usize::saturating_add);
+        let parent_unmaterialized: usize = parent_reserved_by_pid
             .into_iter()
             .map(|(p, total)| total.saturating_sub(rss_fn(p)))
             .fold(0usize, usize::saturating_add);
@@ -984,11 +1134,13 @@ impl AdmissionController {
             Some(prev) => requested_total.saturating_sub(prev.total_bytes),
             None => requested_total,
         };
+        let other_unmaterialized =
+            peer_unmaterialized.saturating_add(parent_unmaterialized.saturating_sub(incremental_need));
         let effective_avail = phys.available_bytes.saturating_sub(other_unmaterialized);
         let required_avail = incremental_need.saturating_add(policy.infra_reserve_bytes);
         if effective_avail < required_avail {
             let shortfall = required_avail - effective_avail;
-            let holders = format_holders(&other_leases);
+            let holders = format_holders(&peer_leases);
             anyhow::bail!(
                 "ERR_UNIFIED_MEMORY_ADMISSION_DENIED: model '{}' needs {:.2} GiB additional physical RAM plus {:.2} GiB infra reserve \
                  ({:.2} GiB total), but only {:.2} GiB effective physical RAM is available \
@@ -1209,6 +1361,21 @@ fn safetensors_header_is_ple(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// Estimates resident GPU weight bytes for an unquantized BF16/F16 shard quantized in-situ
+/// with `isq`. Retains a conservative 10% unquantized portion (embeddings, lm_head, norms,
+/// router gates) while scaling the remaining 90% by `isq.pack_factor(DType::BF16)`.
+pub fn estimate_isq_weight_bytes(raw_bytes: usize, isq: hanzo_quant::IsqType) -> usize {
+    let pack_factor = isq.pack_factor(hanzo_ml::DType::BF16).max(1);
+    if pack_factor <= 1 {
+        return raw_bytes;
+    }
+    let unquant_part = raw_bytes / 10;
+    let quant_part = raw_bytes
+        .saturating_sub(unquant_part)
+        .div_ceil(pack_factor);
+    unquant_part.saturating_add(quant_part)
+}
+
 /// Splits model weight files into private wired bytes vs. inode-deduplicated shared weight files:
 /// - Host-mmapped PLE files (`*-ple-*.gguf`, `ple-*.safetensors`, etc.) are demand-paged from SSD
 ///   and capped at [`PLE_MMAP_RESIDENT_ESTIMATE_BYTES`] on first open (0 on duplicate inodes).
@@ -1216,6 +1383,17 @@ fn safetensors_header_is_ple(path: &Path) -> bool {
 ///   so hardlinked or identical checkpoint shards shared via `ResidentRegistry` / `hanzo_ml::resident`
 ///   are charged once on first load and 0 on subsequent co-resident models.
 pub fn classify_weight_files(paths: &[PathBuf]) -> WeightFootprint {
+    classify_weight_files_with_isq(paths, None)
+}
+
+/// Variant of [`classify_weight_files`] that scales unquantized non-PLE `.safetensors` shards
+/// when in-situ quantization (`--isq q4k` / `--isq q8_0` / etc.) will quantize them during load.
+/// ISQ produces private per-process quantized GPU buffers, so scaled non-PLE shards are recorded
+/// in `private_bytes` while PLE files stay inode-deduplicated in `shared_inodes`.
+pub fn classify_weight_files_with_isq(
+    paths: &[PathBuf],
+    in_situ_quant: Option<hanzo_quant::IsqType>,
+) -> WeightFootprint {
     let mut footprint = WeightFootprint::default();
     let mut seen_shared: std::collections::HashSet<(u64, u64)> = std::collections::HashSet::new();
     for p in paths {
@@ -1224,6 +1402,17 @@ pub fn classify_weight_files(paths: &[PathBuf]) -> WeightFootprint {
         };
         let raw_bytes = meta.len() as usize;
         let is_ple = is_shared_ple_file(p);
+        let is_gguf = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("gguf"));
+        if !is_ple && !is_gguf {
+            if let Some(isq) = in_situ_quant {
+                let charge_bytes = estimate_isq_weight_bytes(raw_bytes, isq);
+                footprint.private_bytes = footprint.private_bytes.saturating_add(charge_bytes);
+                continue;
+            }
+        }
         let charge_bytes = if is_ple {
             raw_bytes.min(PLE_MMAP_RESIDENT_ESTIMATE_BYTES)
         } else {
@@ -1401,7 +1590,19 @@ impl ScopedLoadLease {
         paths: &[PathBuf],
         initial_kv_bytes: usize,
     ) -> anyhow::Result<Self> {
-        let footprint = classify_weight_files(paths);
+        Self::acquire_for_files_with_isq(device, model_id, paths, initial_kv_bytes, None)
+    }
+
+    /// Acquires a unified-memory lease for weight files, scaling unquantized non-PLE shards when
+    /// `in_situ_quant` will quantize them during load and inheriting any active parent job lease.
+    pub fn acquire_for_files_with_isq(
+        device: &Device,
+        model_id: &str,
+        paths: &[PathBuf],
+        initial_kv_bytes: usize,
+        in_situ_quant: Option<hanzo_quant::IsqType>,
+    ) -> anyhow::Result<Self> {
+        let footprint = classify_weight_files_with_isq(paths, in_situ_quant);
         let guard = admit_model_load_with_shared(
             device,
             model_id,
@@ -2169,5 +2370,164 @@ drm-memory-gtt:\t29410208 KiB
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn isq_weight_classification_scales_bf16_shards_and_preserves_ple_cap() {
+        let dir = std::env::temp_dir().join(format!(
+            "hanzo_isq_admission_test_{}_{}",
+            std::process::id(),
+            next_lease_seq()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let shard1 = dir.join("model-00001-of-00002.safetensors");
+        let shard2 = dir.join("model-00002-of-00002.safetensors");
+        let ple = dir.join("model-ple-q8.gguf");
+        fs::File::create(&shard1)
+            .unwrap()
+            .set_len(36 * GIB as u64)
+            .unwrap();
+        fs::File::create(&shard2)
+            .unwrap()
+            .set_len(36 * GIB as u64)
+            .unwrap();
+        fs::File::create(&ple)
+            .unwrap()
+            .set_len(20 * GIB as u64)
+            .unwrap();
+
+        let paths = vec![shard1, shard2, ple];
+        let raw_fp = classify_weight_files_with_isq(&paths, None);
+        assert_eq!(
+            raw_fp.total_bytes(),
+            72 * GIB + PLE_MMAP_RESIDENT_ESTIMATE_BYTES
+        );
+
+        // --isq q8_0 (pack_factor=2 on BF16): 10% unquant + 90%/2 = 55% of 72 GiB = 39.6 GiB + PLE cap.
+        let q8_fp = classify_weight_files_with_isq(&paths, Some(hanzo_quant::IsqType::Q8_0));
+        assert_eq!(q8_fp.shared_inodes.len(), 1, "PLE remains inode-deduped");
+        assert_eq!(
+            q8_fp.shared_inodes[0].bytes,
+            PLE_MMAP_RESIDENT_ESTIMATE_BYTES
+        );
+        assert!(
+            q8_fp.private_bytes < 41 * GIB && q8_fp.private_bytes > 38 * GIB,
+            "Q8_0 ISQ footprint should be ~39.6 GiB, got {:.2} GiB",
+            to_gib(q8_fp.private_bytes)
+        );
+
+        // --isq q4k (pack_factor=4 on BF16): 10% unquant + 90%/4 = 32.5% of 72 GiB = 23.4 GiB + PLE cap.
+        let q4_fp = classify_weight_files_with_isq(&paths, Some(hanzo_quant::IsqType::Q4K));
+        assert!(
+            q4_fp.private_bytes < 25 * GIB && q4_fp.private_bytes > 22 * GIB,
+            "Q4K ISQ footprint should be ~23.4 GiB, got {:.2} GiB",
+            to_gib(q4_fp.private_bytes)
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parent_job_lease_inherited_without_double_counting_while_peers_still_enforced() {
+        let path = temp_ledger("parent-job-lease-inherit");
+        let ctrl = AdmissionController::with_path(path);
+        let policy = AdmissionPolicy {
+            infra_reserve_bytes: 24 * GIB,
+            host_budget_bytes: 96 * GIB,
+            max_concurrent_large_models: 1,
+        };
+
+        // Parent `hanzod` (pid 5000) holds a 4 GiB job lease for `job:ckpt1-qwen4-dgx`.
+        ctrl.acquire_with_probes(
+            "job-ckpt1-qwen4-dgx-5000".into(),
+            5000,
+            Some(10),
+            "job:ckpt1-qwen4-dgx".into(),
+            0,
+            0,
+            4 * GIB,
+            dgx_gb10_phys(68, 0),
+            policy,
+            |_, _| true,
+            |_| 0,
+        )
+        .expect("parent job lease admitted");
+
+        // Child `hanzo-engine` (pid 5100) needs 40 GiB weights + 2 GiB overhead = 42 GiB.
+        // MemAvailable = 67 GiB, infra_reserve = 24 GiB -> headroom = 43 GiB.
+        // WITHOUT parent-lease inheritance, parent's 4 GiB unmaterialized lease would reduce
+        // effective_avail to 63 GiB (< 42 + 24 = 66 GiB) and wrongly DENY admission!
+        let err_without_parent = ctrl
+            .acquire_with_probes_shared_and_parent(
+                "pid-5100-1".into(),
+                5100,
+                Some(20),
+                "qwen4-35b-a3b".into(),
+                40 * GIB,
+                Vec::new(),
+                0,
+                2 * GIB,
+                dgx_gb10_phys(67, 0),
+                policy,
+                None,
+                |_, _| true,
+                |_| 0,
+                |_| Vec::new(),
+            )
+            .expect_err("unrelated 4 GiB peer lease must still block when headroom is tight");
+        assert!(err_without_parent
+            .to_string()
+            .contains("ERR_UNIFIED_MEMORY_ADMISSION_DENIED"));
+
+        // WITH matching `JOB_ID` + ancestor pid 5000, the child inherits the parent job lease
+        // without double-counting and admits cleanly!
+        let parent_ctx = ParentLeaseContext {
+            parent_lease_id: None,
+            job_id: Some("ckpt1-qwen4-dgx".into()),
+            ancestor_pids: vec![5050, 5000],
+        };
+        let rec = ctrl
+            .acquire_with_probes_shared_and_parent(
+                "pid-5100-1".into(),
+                5100,
+                Some(20),
+                "qwen4-35b-a3b".into(),
+                40 * GIB,
+                Vec::new(),
+                0,
+                2 * GIB,
+                dgx_gb10_phys(67, 0),
+                policy,
+                Some(&parent_ctx),
+                |_, _| true,
+                |_| 0,
+                |_| Vec::new(),
+            )
+            .expect("child inheriting parent job lease must not double-count parent 4 GiB");
+        assert_eq!(rec.total_bytes, 42 * GIB);
+
+        // Explicit `HANZO_MEMORY_LEASE` also matches even if job_id is unset.
+        let explicit_ctx = ParentLeaseContext {
+            parent_lease_id: Some("job-ckpt1-qwen4-dgx-5000".into()),
+            job_id: None,
+            ancestor_pids: Vec::new(),
+        };
+        ctrl.acquire_with_probes_shared_and_parent(
+            "pid-5100-1".into(),
+            5100,
+            Some(20),
+            "qwen4-35b-a3b".into(),
+            40 * GIB,
+            Vec::new(),
+            1 * GIB,
+            2 * GIB,
+            dgx_gb10_phys(67, 0),
+            policy,
+            Some(&explicit_ctx),
+            |_, _| true,
+            |_| 0,
+            |_| Vec::new(),
+        )
+        .expect("explicit HANZO_MEMORY_LEASE must inherit cleanly");
     }
 }

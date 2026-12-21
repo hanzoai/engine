@@ -428,9 +428,28 @@ impl RecurrentStatePool {
         self.recurrent_state.index_select(state_indices, 0)
     }
 
+    /// Snapshot a single slot's conv and recurrent tensors into detached 1-row storage using
+    /// direct slice copies (`narrow` + `force_contiguous`), avoiding per-layer H2D index uploads
+    /// and generic `index_select` kernel launches.
+    pub fn snapshot_slot(&self, slot_idx: usize) -> Result<RecurrentStateSnapshot> {
+        let conv = self.conv_state.narrow(0, slot_idx, 1)?.force_contiguous()?;
+        let recurrent = self
+            .recurrent_state
+            .narrow(0, slot_idx, 1)?
+            .force_contiguous()?;
+        Ok(RecurrentStateSnapshot {
+            conv_state: conv,
+            recurrent_state: recurrent,
+            seqlen_offset: self.get_seqlen_offset(slot_idx),
+        })
+    }
+
     /// Scatter conv states back to the pool: row `b` of `values` into slot `slots[b]`.
     pub fn scatter_conv_state(&mut self, slots: &[u32], values: &Tensor) -> Result<()> {
         let dt = self.conv_state.dtype();
+        if slots.len() == 1 && values.dtype() == dt && values.is_contiguous() {
+            return self.conv_state.slice_set(values, 0, slots[0] as usize);
+        }
         for (batch_idx, &slot_idx) in slots.iter().enumerate() {
             let value = values
                 .i(batch_idx)?
@@ -445,6 +464,9 @@ impl RecurrentStatePool {
     /// Scatter recurrent states back to the pool: row `b` of `values` into slot `slots[b]`.
     pub fn scatter_recurrent_state(&mut self, slots: &[u32], values: &Tensor) -> Result<()> {
         let dt = self.recurrent_state.dtype();
+        if slots.len() == 1 && values.dtype() == dt && values.is_contiguous() {
+            return self.recurrent_state.slice_set(values, 0, slots[0] as usize);
+        }
         for (batch_idx, &slot_idx) in slots.iter().enumerate() {
             let value = values
                 .i(batch_idx)?
@@ -1467,14 +1489,7 @@ impl HybridCache {
                         pool.config().state_dtype,
                     )?);
                 } else {
-                    let idx_tensor = Tensor::from_vec(vec![slot_idx as u32], (1,), pool.device())?;
-                    let conv = pool.gather_conv_state(&idx_tensor)?;
-                    let recurrent = pool.gather_recurrent_state(&idx_tensor)?;
-                    snapshots.push(RecurrentStateSnapshot {
-                        conv_state: conv,
-                        recurrent_state: recurrent,
-                        seqlen_offset: pool.get_seqlen_offset(slot_idx),
-                    });
+                    snapshots.push(pool.snapshot_slot(slot_idx)?);
                 }
             }
         }
@@ -2444,6 +2459,38 @@ mod tests {
                 assert_eq!(kv.current_seq_len(), 0);
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_recurrent_state_is_detached_and_matches_slot_values() -> Result<()> {
+        let mut pool = pool()?;
+        let c0 = Tensor::full(1.5f32, (1, CONV.0, CONV.1), &Device::Cpu)?;
+        let s0 = Tensor::full(2.5f32, (1, STATE[0], STATE[1], STATE[2]), &Device::Cpu)?;
+        let c1 = Tensor::full(7.25f32, (1, CONV.0, CONV.1), &Device::Cpu)?;
+        let s1 = Tensor::full(9.75f32, (1, STATE[0], STATE[1], STATE[2]), &Device::Cpu)?;
+        pool.scatter_conv_state(&[0], &c0)?;
+        pool.scatter_recurrent_state(&[0], &s0)?;
+        pool.set_seqlen_offset(0, 32);
+        pool.scatter_conv_state(&[1], &c1)?;
+        pool.scatter_recurrent_state(&[1], &s1)?;
+        pool.set_seqlen_offset(1, 64);
+
+        let snap1 = pool.snapshot_slot(1)?;
+        assert_eq!(snap1.seqlen_offset, 64);
+        assert_eq!(snap1.conv_state.dims(), &[1, CONV.0, CONV.1]);
+        assert_eq!(snap1.recurrent_state.dims(), &[1, STATE[0], STATE[1], STATE[2]]);
+
+        // Mutate slot 1 in-place after taking the snapshot: snapshot must stay detached.
+        pool.reset_slot(1)?;
+        assert_eq!(
+            snap1.conv_state.flatten_all()?.to_vec1::<f32>()?,
+            vec![7.25f32; CONV.0 * CONV.1]
+        );
+        assert_eq!(
+            snap1.recurrent_state.flatten_all()?.to_vec1::<f32>()?,
+            vec![9.75f32; STATE[0] * STATE[1] * STATE[2]]
+        );
         Ok(())
     }
 }

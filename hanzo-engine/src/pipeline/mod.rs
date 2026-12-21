@@ -2244,26 +2244,42 @@ pub trait Pipeline:
                                 {
                                     continue;
                                 }
+                                let num_blocks = seq_len / pa_block_size;
+                                let block_hashes =
+                                    crate::paged_attention::block_hash::compute_block_hashes(
+                                        &orig.tokens,
+                                        pa_block_size,
+                                        seq.mm_features(),
+                                        &seq.prefix_hash_keys(),
+                                    );
+                                if block_hashes.len() < num_blocks {
+                                    continue;
+                                }
+                                let scope = recurrent_prefix_scope(self, seq);
+                                let required_pools =
+                                    self.recurrence_required_recurrent_pools(seq.passes());
+                                if prefix_cacher.touch_paged_recurrent_prefix_if(
+                                    &scope,
+                                    &block_hashes[..num_blocks],
+                                    |snaps| {
+                                        hybrid_cache.recurrent_prefix_snapshots_valid(
+                                            snaps,
+                                            seq_len,
+                                            required_pools,
+                                        )
+                                    },
+                                ) {
+                                    continue;
+                                }
                                 if let Ok(snapshots) =
                                     hybrid_cache.snapshot_recurrent_state(slot_idx)
                                 {
                                     if !snapshots.is_empty() {
-                                        let num_blocks = seq_len / pa_block_size;
-                                        let block_hashes =
-                                            crate::paged_attention::block_hash::compute_block_hashes(
-                                                &orig.tokens,
-                                                pa_block_size,
-                                                seq.mm_features(),
-                                                &seq.prefix_hash_keys(),
-                                            );
-                                        if block_hashes.len() >= num_blocks {
-                                            let scope = recurrent_prefix_scope(self, seq);
-                                            prefix_cacher.add_paged_recurrent_prefix(
-                                                scope,
-                                                block_hashes[..num_blocks].to_vec(),
-                                                snapshots,
-                                            );
-                                        }
+                                        prefix_cacher.add_paged_recurrent_prefix(
+                                            scope,
+                                            block_hashes[..num_blocks].to_vec(),
+                                            snapshots,
+                                        );
                                     }
                                 }
                             }

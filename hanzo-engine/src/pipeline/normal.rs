@@ -482,12 +482,23 @@ impl Loader for NormalLoader {
         } else {
             device.clone()
         };
-        let admission_lease = crate::utils::memory_admission::ScopedLoadLease::acquire_for_files(
-            &device,
-            &self.model_id,
-            paths.get_weight_filenames(),
-            0,
-        )?;
+        let isq_for_admission = if self.from_uqff.read().unwrap().is_none()
+            && QuantizationConfigShim::get_quant_config_pack_factor(&config, hanzo_ml::DType::BF16)
+                .unwrap_or(1)
+                == 1
+        {
+            in_situ_quant
+        } else {
+            None
+        };
+        let admission_lease =
+            crate::utils::memory_admission::ScopedLoadLease::acquire_for_files_with_isq(
+                &device,
+                &self.model_id,
+                paths.get_weight_filenames(),
+                0,
+                isq_for_admission,
+            )?;
 
         crate::utils::cuda_mempool::set_pool_retain_all(&device)?;
 

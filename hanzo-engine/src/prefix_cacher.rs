@@ -648,6 +648,10 @@ impl PrefixCacheManagerV2 {
         let stored = if self.host_tier_recurrent_prefixes {
             let mut host_snaps = Vec::with_capacity(snapshots.len());
             for snap in &snapshots {
+                if snap.conv_state.device().is_cpu() && snap.recurrent_state.device().is_cpu() {
+                    host_snaps.push(snap.clone());
+                    continue;
+                }
                 match snap.to_device(&Device::Cpu) {
                     Ok(cpu_snap) => host_snaps.push(cpu_snap),
                     Err(e) => {
@@ -680,6 +684,35 @@ impl PrefixCacheManagerV2 {
         {
             let _ = self.paged_recurrent_caches.shift_remove_index(0);
         }
+    }
+
+    /// Mark a scoped paged-attention block-hash prefix key as recently used without cloning
+    /// tensors when `predicate` accepts the existing snapshot vector. Returns `true` if a valid
+    /// entry is already cached so callers can skip redundant GPU gathers and host-tier D2H copies.
+    pub fn touch_paged_recurrent_prefix_if(
+        &mut self,
+        scope: &RecurrentPrefixScope,
+        block_hashes: &[BlockHash],
+        predicate: impl FnOnce(&[RecurrentStateSnapshot]) -> bool,
+    ) -> bool {
+        if self.no_prefix_cache || !self.has_paged_attention || block_hashes.is_empty() {
+            return false;
+        }
+        let key = PagedRecurrentKey {
+            scope: scope.clone(),
+            block_hashes: block_hashes.to_vec(),
+        };
+        let is_valid = self
+            .paged_recurrent_caches
+            .get(&key)
+            .is_some_and(|snaps| predicate(snaps));
+        if !is_valid {
+            return false;
+        }
+        if let Some(snapshots) = self.paged_recurrent_caches.shift_remove(&key) {
+            self.paged_recurrent_caches.insert(key, snapshots);
+        }
+        true
     }
 
     /// Zero-copy shared lookup of a recurrent-state snapshot for a scoped paged-attention
@@ -2157,6 +2190,38 @@ mod speculative_encoding_prefix_tests {
         }
         // 10 live user handles + 1 resident in PrefixCacheManagerV2 = 11.
         assert_eq!(Arc::strong_count(&refs[0]), 11);
+        Ok(())
+    }
+
+    #[test]
+    fn touch_paged_recurrent_prefix_if_skips_duplicate_and_respects_predicate() -> Result<()> {
+        use crate::paged_attention::block_hash::compute_block_hashes;
+        use hanzo_ml::Tensor;
+
+        let mut mgr = PrefixCacheManagerV2::new(4, false, true);
+        let scope = RecurrentPrefixScope {
+            model_fingerprint: 0x1234,
+            quantization: None,
+            adapter: None,
+            cache_salt: None,
+        };
+        let toks: Vec<u32> = (1..=64).collect();
+        let hashes = compute_block_hashes(&toks, 32, &[], &[]);
+        assert!(!mgr.touch_paged_recurrent_prefix_if(&scope, &hashes, |_| true));
+
+        let snap = vec![RecurrentStateSnapshot {
+            conv_state: Tensor::full(1.0f32, (1, 4, 4), &Device::Cpu)?,
+            recurrent_state: Tensor::full(2.0f32, (1, 2, 4, 4), &Device::Cpu)?,
+            seqlen_offset: 64,
+        }];
+        mgr.add_paged_recurrent_prefix(scope.clone(), hashes.clone(), snap);
+
+        // Predicate accepts valid cached snapshot -> hit without cloning tensors.
+        assert!(mgr.touch_paged_recurrent_prefix_if(&scope, &hashes, |s| {
+            s.len() == 1 && s[0].seqlen_offset == 64
+        }));
+        // Predicate rejects insufficient pass snapshot -> miss so caller refreshes it.
+        assert!(!mgr.touch_paged_recurrent_prefix_if(&scope, &hashes, |s| s.len() >= 3));
         Ok(())
     }
 }

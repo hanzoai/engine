@@ -1261,8 +1261,9 @@ impl Ngram {
                     .reshape((ids.len(), seq, ()))?
                     .to_device(dev)?
             }
-            // 16 x 160 bytes of E4M3 per token go up; the device dequantizes and rounds once to
-            // bf16, as the served dequant kernel stores f32(fp8) · f32(scale).
+            // `heads x table.width` bytes of E4M3 per token (e.g. 16 x 128 on Zen 7 PLE) go up;
+            // the device dequantizes and rounds once to bf16, as the served dequant kernel stores
+            // f32(fp8) · f32(scale).
             Table::Fp8(table) => {
                 let bytes = table.bytes(&rows)?;
                 let raw = Tensor::from_raw_buffer(

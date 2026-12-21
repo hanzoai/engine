@@ -1344,6 +1344,34 @@ impl Engine {
                                         continue;
                                     }
 
+                                    let num_blocks = seq_len / block_size;
+                                    let block_hashes = compute_block_hashes(
+                                        seq.get_toks(),
+                                        block_size,
+                                        seq.mm_features(),
+                                        &seq.prefix_hash_keys(),
+                                    );
+                                    if block_hashes.len() < num_blocks {
+                                        continue;
+                                    }
+                                    let scope =
+                                        crate::pipeline::recurrent_prefix_scope(&*pipeline, seq);
+                                    let required_pools =
+                                        pipeline.recurrence_required_recurrent_pools(seq.passes());
+                                    if prefix_cacher.touch_paged_recurrent_prefix_if(
+                                        &scope,
+                                        &block_hashes[..num_blocks],
+                                        |snaps| {
+                                            hybrid_cache.recurrent_prefix_snapshots_valid(
+                                                snaps,
+                                                seq_len,
+                                                required_pools,
+                                            )
+                                        },
+                                    ) {
+                                        continue;
+                                    }
+
                                     let snapshots = match hybrid_cache
                                         .snapshot_recurrent_state(slot_idx)
                                     {
@@ -1360,18 +1388,6 @@ impl Engine {
                                         continue;
                                     }
 
-                                    let num_blocks = seq_len / block_size;
-                                    let block_hashes = compute_block_hashes(
-                                        seq.get_toks(),
-                                        block_size,
-                                        seq.mm_features(),
-                                        &seq.prefix_hash_keys(),
-                                    );
-                                    if block_hashes.len() < num_blocks {
-                                        continue;
-                                    }
-                                    let scope =
-                                        crate::pipeline::recurrent_prefix_scope(&*pipeline, seq);
                                     prefix_cacher.add_paged_recurrent_prefix(
                                         scope,
                                         block_hashes[..num_blocks].to_vec(),
