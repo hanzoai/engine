@@ -19,6 +19,7 @@ pub mod lora;
 pub mod loss;
 pub mod merge;
 pub mod model;
+pub mod provenance;
 pub mod run;
 pub mod save;
 pub mod types;
@@ -28,5 +29,9 @@ pub use client::{
 };
 pub use distill::{run_distill, DistillConfig, DistillReport};
 pub use loader::BaseModel;
+pub use provenance::{
+    HardwareFingerprint, MlDsa65Attestation, ProvenanceReceiptInput, TrainingProvenanceReceipt,
+    PROVENANCE_RECEIPT_FILENAME, PROVENANCE_RECEIPT_SCHEMA,
+};
 pub use run::{run_sft, run_sft_with_client, SftConfig, SftReport};
 pub use types::{AdamParams, Datum, ForwardBackwardOutput, LoraConfig, ModelInput, SamplingParams};

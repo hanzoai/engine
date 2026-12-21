@@ -12,6 +12,7 @@ use rand::{rngs::StdRng, seq::SliceRandom, SeedableRng};
 
 use crate::client::{create_lora_training_client, TrainingClient};
 use crate::data::load_jsonl;
+use crate::provenance::{sha256_file_streaming, TrainingProvenanceReceipt};
 use crate::types::{AdamParams, LoraConfig, ModelInput, SamplingParams};
 
 /// Configuration for a supervised fine-tuning run.
@@ -43,6 +44,9 @@ pub struct SftReport {
     pub trainable_params: usize,
     pub steps: usize,
     pub final_loss: f32,
+    pub loss_curve: Vec<f32>,
+    /// Canonical provenance receipt written alongside the adapter (`provenance_receipt.json`).
+    pub receipt: TrainingProvenanceReceipt,
     /// The smoke-check completion, if `sample_prompt` was set.
     pub sample: Option<String>,
 }
@@ -68,6 +72,9 @@ pub fn run_sft_with_client(
     let trainable_params = client.num_trainable_params();
     tracing::info!(trainable_params, "base loaded, adapters injected");
 
+    let dataset_sha256 = sha256_file_streaming(&cfg.data)?;
+    client.set_dataset_sha256(dataset_sha256);
+
     let dataset = load_jsonl(
         &cfg.data,
         client.tokenizer(),
@@ -87,6 +94,7 @@ pub fn run_sft_with_client(
     };
 
     let mut final_loss = f32::NAN;
+    let mut loss_curve = Vec::with_capacity(cfg.steps);
     for step in 1..=cfg.steps {
         // Build the next batch, cycling and reshuffling through the dataset.
         let mut batch = Vec::with_capacity(cfg.batch_size);
@@ -102,11 +110,18 @@ pub fn run_sft_with_client(
         let out = client.forward_backward(&batch)?;
         client.optim_step(adam)?;
         final_loss = out.loss;
+        loss_curve.push(out.loss);
         tracing::info!(step, loss = out.loss, tokens = out.num_tokens, "step");
     }
 
-    let adapter = client.save_weights_and_get_sampling_client(&cfg.out)?;
-    tracing::info!(adapter = %adapter.display(), "saved LoRA adapter");
+    let (adapter, receipt) = client.save_weights_with_receipt(&cfg.out, None, None)?;
+    tracing::info!(
+        adapter = %adapter.display(),
+        base_model_sha256 = %receipt.base_model_sha256,
+        adapter_sha256 = %receipt.adapter_sha256,
+        receipt_sha256 = %receipt.receipt_sha256,
+        "saved LoRA adapter + provenance receipt"
+    );
 
     let sample = match &cfg.sample_prompt {
         None => None,
@@ -130,6 +145,8 @@ pub fn run_sft_with_client(
         trainable_params,
         steps: cfg.steps,
         final_loss,
+        loss_curve,
+        receipt,
         sample,
     })
 }

@@ -56,6 +56,16 @@ pub fn run_train(cfg: TrainRunConfig) -> Result<()> {
 
     println!("adapter: {}", report.adapter.display());
     println!(
+        "receipt: {} (receipt_sha256={} base_model_sha256={} adapter_sha256={})",
+        report
+            .adapter
+            .join(hanzo_train::PROVENANCE_RECEIPT_FILENAME)
+            .display(),
+        report.receipt.receipt_sha256,
+        report.receipt.base_model_sha256,
+        report.receipt.adapter_sha256,
+    );
+    println!(
         "trainable params: {}  steps: {}  final loss: {:.4}",
         report.trainable_params, report.steps, report.final_loss
     );
