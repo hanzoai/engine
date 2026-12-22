@@ -221,10 +221,11 @@ impl NomicBertSelfAttention {
         let scale = (self.head_dim as f64).sqrt();
         let attention_scores = (attention_scores / scale)?;
 
-        let attention_scores = match attention_mask {
-            Some(mask) => attention_scores.broadcast_add(mask)?,
-            None => attention_scores,
-        };
+        // Reassigned, not shadowed, so the unmasked scores are freed before softmax.
+        let mut attention_scores = attention_scores;
+        if let Some(mask) = attention_mask {
+            attention_scores = attention_scores.broadcast_add(mask)?;
+        }
 
         let attention_probs = hanzo_nn::ops::softmax(&attention_scores, D::Minus1)?;
         let context = attention_probs.matmul(&value)?;
@@ -498,6 +499,10 @@ mod tests {
     use hanzo_ml::IndexOp;
     use indicatif::MultiProgress;
     use rand::{rngs::StdRng, Rng, SeedableRng};
+
+    const LOOSE_TOL: f32 = 1e-4;
+    const TIGHT_TOL: f32 = 1e-5;
+    const REPEAT_TOL: f32 = 1e-6;
 
     fn loading_metadata(device: &Device, num_layers: usize) -> Result<NormalLoadingMetadata> {
         let mapper = DeviceMapSetting::dummy().into_mapper(
@@ -773,7 +778,7 @@ mod tests {
             .enumerate()
         {
             assert!(
-                (g - e).abs() < 1e-5,
+                (g - e).abs() < TIGHT_TOL,
                 "rotary mismatch at {i}: got {g}, expected {e}"
             );
         }
@@ -800,7 +805,7 @@ mod tests {
         let expect = [1., 2., 3., 4., 5. * c - 6. * s, 6. * c + 5. * s, 7., 8.];
         for (i, (g, e)) in got.iter().zip(expect.iter()).enumerate() {
             assert!(
-                (g - e).abs() < 1e-5,
+                (g - e).abs() < TIGHT_TOL,
                 "partial rotary mismatch at {i}: got {g}, expected {e}"
             );
         }
@@ -833,7 +838,7 @@ mod tests {
         let cos =
             |a: &Tensor, b: &Tensor| -> Result<f32> { a.mul(b)?.sum_all()?.to_scalar::<f32>() };
         assert!(
-            (cos(&e1, &e1b)? - 1.0).abs() < 1e-5,
+            (cos(&e1, &e1b)? - 1.0).abs() < TIGHT_TOL,
             "identical inputs must cosine to 1"
         );
         assert!(cos(&e1, &e2)? < 0.999, "distinct inputs must differ");
@@ -871,7 +876,7 @@ mod tests {
             .max_all()?
             .to_scalar::<f32>()?;
         assert!(
-            diff < 1e-4,
+            diff < LOOSE_TOL,
             "pad tokens leaked into real-token outputs (max diff {diff})"
         );
 
@@ -879,7 +884,7 @@ mod tests {
         let batch_alt = Tensor::from_vec(vec![1u32, 2, 3, 0, 0, 4, 5, 6, 7, 8], (2, 5), &device)?;
         let h2 = model.forward(&batch_alt, &flash)?;
         let d2 = (hidden - h2)?.abs()?.max_all()?.to_scalar::<f32>()?;
-        assert!(d2 < 1e-6, "forward must be deterministic");
+        assert!(d2 < REPEAT_TOL, "forward must be deterministic");
         Ok(())
     }
 
@@ -923,7 +928,7 @@ mod tests {
             .max_all()?
             .to_scalar::<f32>()?;
         assert!(
-            diff < 1e-4,
+            diff < LOOSE_TOL,
             "pooled padded embedding differs from unpadded (max diff {diff})"
         );
 
@@ -934,7 +939,7 @@ mod tests {
             .sqrt()?
             .to_scalar::<f32>()?;
         assert!(
-            (norm - 1.0).abs() < 1e-4,
+            (norm - 1.0).abs() < LOOSE_TOL,
             "embedding must be unit norm, got {norm}"
         );
         Ok(())
@@ -972,7 +977,7 @@ mod tests {
             .all(|x| x.is_finite()));
         let diff = (h_neox - h_ilv)?.abs()?.max_all()?.to_scalar::<f32>()?;
         assert!(
-            diff > 1e-4,
+            diff > LOOSE_TOL,
             "interleaved RoPE must differ from NeoX on the same weights (diff {diff})"
         );
         Ok(())
@@ -1013,7 +1018,7 @@ mod tests {
             .enumerate()
         {
             assert!(
-                (g - e).abs() < 1e-5,
+                (g - e).abs() < TIGHT_TOL,
                 "interleaved rotary mismatch at {i}: got {g}, expected {e}"
             );
         }
@@ -1053,7 +1058,7 @@ mod tests {
             .all(|x| x.is_finite()));
         let diff = (h_free - h_bias)?.abs()?.max_all()?.to_scalar::<f32>()?;
         assert!(
-            diff > 1e-4,
+            diff > LOOSE_TOL,
             "bias tensors must affect the output (diff {diff})"
         );
         Ok(())
@@ -1294,7 +1299,7 @@ mod tests {
             for d in 0..h {
                 let diff = (got[t][d] - x[t][d]).abs();
                 assert!(
-                    diff < 1e-4,
+                    diff < LOOSE_TOL,
                     "reference parity mismatch at token {t} dim {d}: got {}, expected {} (diff {diff})",
                     got[t][d], x[t][d]
                 );
@@ -1367,7 +1372,7 @@ mod tests {
         );
         let norm: f32 = flat.iter().map(|x| x * x).sum::<f32>().sqrt();
         assert!(
-            (norm - 1.0).abs() < 1e-4,
+            (norm - 1.0).abs() < LOOSE_TOL,
             "embedding must be unit norm, got {norm}"
         );
         Ok(())
