@@ -563,9 +563,13 @@ impl PreTokenizer {
             }
             Self::Metaspace { .. } => {
                 let mut next = Vec::with_capacity(pieces.len());
+                // Byte-level pieces grow, so only the first can be at the start of the text.
+                let mut first = at_start;
                 for (piece, base_end) in pieces.drain(..) {
                     let base_start = base_end.saturating_sub(piece.len());
-                    for part in metaspace_pieces(self, &piece, base_start, at_start) {
+                    let piece_at_start = first;
+                    first &= piece.is_empty();
+                    for part in metaspace_pieces(self, &piece, base_start, piece_at_start) {
                         let end = part.end.min(base_end);
                         next.push((Cow::Owned(part.text), end));
                     }

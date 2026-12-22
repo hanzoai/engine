@@ -1577,3 +1577,31 @@ fn literal_unk_with_byte_fallback_parity() {
         assert_parity(&cfg, &hf, &hz, s);
     }
 }
+
+#[test]
+fn metaspace_first_after_byte_level_expansion_parity() {
+    let pre = json!({"type": "Sequence", "pretokenizers": [
+        {"type": "ByteLevel", "add_prefix_space": false, "use_regex": true, "trim_offsets": true},
+        {"type": "Metaspace", "replacement": "\u{2581}", "prepend_scheme": "first"}
+    ]});
+    let vocab: Vec<(String, f64)> = [
+        "<unk>",
+        "\u{2581}",
+        "a",
+        "\u{120}",
+        "\u{c3}",
+        "\u{a9}",
+        "\u{120}\u{c3}\u{a9}",
+        "\u{2581}\u{120}\u{c3}\u{a9}",
+    ]
+    .iter()
+    .enumerate()
+    .map(|(i, t)| (t.to_string(), -1.0 - i as f64 * 0.01))
+    .collect();
+    let cfg = unigram_config_from_vocab(&vocab, pre, Some(0), false);
+    let hf = tokenizers::Tokenizer::from_bytes(&cfg).unwrap();
+    let hz = Tokenizer::from_bytes(&cfg).unwrap();
+    for s in ["a \u{e9}", "a a", "\u{e9} \u{e9}"] {
+        assert_parity(&cfg, &hf, &hz, s);
+    }
+}
