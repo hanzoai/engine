@@ -668,9 +668,7 @@ mod tests {
             max_batch_size: 2,
         };
         assert_eq!(
-            loader
-                .mapped_max_act_size_elems(&config, &params)
-                .unwrap(),
+            loader.mapped_max_act_size_elems(&config, &params).unwrap(),
             2 * cfg.n_head * 8192 * 8192
         );
     }
