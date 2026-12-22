@@ -1605,3 +1605,17 @@ fn metaspace_first_after_byte_level_expansion_parity() {
         assert_parity(&cfg, &hf, &hz, s);
     }
 }
+
+#[test]
+fn unigram_bare_byte_level_does_not_resume_at_newlines() {
+    let pre = json!({"type": "ByteLevel", "add_prefix_space": false, "use_regex": false, "trim_offsets": true});
+    let vocab = vec![("<unk>".to_string(), 0.0), ("a".to_string(), -1.0)];
+    let cfg = unigram_config_from_vocab(&vocab, pre, Some(0), false);
+    let hz = Tokenizer::from_bytes(&cfg).unwrap();
+    let mut cache = PromptTokenCache::new(8);
+    hz.encode_with_cache("a\n", true, &mut cache).unwrap();
+    assert_eq!(
+        hz.encode_with_cache("a\nb", true, &mut cache).unwrap(),
+        hz.encode("a\nb").unwrap()
+    );
+}

@@ -180,7 +180,9 @@ impl Tokenizer {
         // The byte-level walker keeps no source offsets, so Metaspace takes the general path.
         let fast_byte_level =
             pre_tokenizer.is_pure_byte_level_no_prefix() && !pre_tokenizer.has_metaspace();
+        // Unigram may fuse unknown text across a newline, so only BPE resumes there.
         let supports_checkpoints = fast_byte_level
+            && matches!(model, Model::Bpe(_))
             && normalizer.is_boundary_safe_for_newline()
             && pre_tokenizer.is_boundary_safe_for_newline()
             && added_vocab.is_newline_checkpoint_safe();
