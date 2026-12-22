@@ -35,6 +35,9 @@ fn default_activation_function() -> String {
     "swiglu".to_string()
 }
 
+// Finite so BF16 attention scores do not turn into NaN.
+const MASKED_SCORE: f32 = -10000.0;
+
 /// The `nomic_bert` field names are authoritative over the BERT-style duplicates (e.g. `n_positions`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NomicBertConfig {
@@ -209,6 +212,8 @@ impl NomicBertSelfAttention {
         }
         let (query, key) =
             crate::layers::apply_rotary_selected_qk(&query, &key, &cos, &sin, self.is_neox)?;
+        // The CUDA rotary kernel returns a transposed view.
+        let (query, key) = (query.contiguous()?, key.contiguous()?);
 
         // Scaled dot-product attention (bidirectional).
         let key_t = key.transpose(2, 3)?.contiguous()?;
@@ -431,10 +436,9 @@ impl NomicBertEmbeddingModel {
         // Expand to [batch_size, 1, 1, seq_len] for broadcasting.
         let extended_mask = attention_mask.unsqueeze(1)?.unsqueeze(2)?;
 
-        // -10000.0 rather than NEG_INFINITY to avoid BF16 precision issues.
         let ones = Tensor::ones_like(&extended_mask)?;
         let inverted = ones.sub(&extended_mask)?;
-        let mask_value = Tensor::new(-10000.0f32, input_ids.device())?;
+        let mask_value = Tensor::new(MASKED_SCORE, input_ids.device())?;
         let extended_mask = inverted.broadcast_mul(&mask_value)?;
 
         Ok(Some(extended_mask))
