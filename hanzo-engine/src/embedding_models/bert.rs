@@ -468,9 +468,7 @@ impl BertEmbeddingModel {
 
 impl EmbeddingModel for BertEmbeddingModel {
     fn batch_pad_token(&self) -> Option<u32> {
-        self.cfg
-            .effective_pad_token_id()
-            .and_then(|id| u32::try_from(id).ok())
+        self.cfg.pad_token_id.and_then(|id| u32::try_from(id).ok())
     }
 
     fn forward(&self, input_ids: &Tensor, _flash_params: &FlashParams) -> hanzo_ml::Result<Tensor> {
