@@ -270,7 +270,9 @@ impl UnigramModel {
             let start = offset;
             let end = offset + len;
             offset = end;
-            if Some(id) != self.unk_id {
+            // A literal match of the unk spelling is in vocabulary, so it is not split.
+            if Some(id) != self.unk_id || self.vocab[id as usize].0.as_bytes() == &bytes[start..end]
+            {
                 out.push(id);
                 continue;
             }

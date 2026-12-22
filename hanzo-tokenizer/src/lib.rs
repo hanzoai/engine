@@ -224,14 +224,14 @@ impl Tokenizer {
 
         if !text.is_empty() {
             if !self.inner.added_vocab.has_non_normalized() {
-                self.encode_raw_slice(text, &mut out)?;
+                self.encode_raw_slice(text, true, &mut out)?;
             } else {
                 let stage1 = self.inner.added_vocab.split_non_normalized(text);
                 for seg in stage1 {
                     match seg {
                         AddedSplit::Token(id) => out.push(id),
                         AddedSplit::Raw(start, end) => {
-                            self.encode_raw_slice(&text[start..end], &mut out)?;
+                            self.encode_raw_slice(&text[start..end], start == 0, &mut out)?;
                         }
                     }
                 }
@@ -341,7 +341,13 @@ impl Tokenizer {
         Ok((out, checkpoints))
     }
 
-    fn encode_raw_slice(&self, raw: &str, out: &mut Vec<u32>) -> Result<(), TokenizerError> {
+    // `at_start` is true when `raw` begins at byte 0 of the caller's text.
+    fn encode_raw_slice(
+        &self,
+        raw: &str,
+        at_start: bool,
+        out: &mut Vec<u32>,
+    ) -> Result<(), TokenizerError> {
         if raw.is_empty() {
             return Ok(());
         }
@@ -351,7 +357,7 @@ impl Tokenizer {
         }
 
         if !self.inner.added_vocab.has_normalized() {
-            return self.encode_normalized_segment(&norm, out);
+            return self.encode_normalized_segment(&norm, at_start, out);
         }
 
         let stage2 = self.inner.added_vocab.split_normalized(&norm);
@@ -359,7 +365,7 @@ impl Tokenizer {
             match seg {
                 AddedSplit::Token(id) => out.push(id),
                 AddedSplit::Raw(start, end) => {
-                    self.encode_normalized_segment(&norm[start..end], out)?;
+                    self.encode_normalized_segment(&norm[start..end], at_start && start == 0, out)?;
                 }
             }
         }
@@ -369,6 +375,7 @@ impl Tokenizer {
     fn encode_normalized_segment(
         &self,
         segment: &str,
+        at_start: bool,
         out: &mut Vec<u32>,
     ) -> Result<(), TokenizerError> {
         if segment.is_empty() {
@@ -377,15 +384,14 @@ impl Tokenizer {
 
         if self.inner.fast_byte_level {
             if segment.len() >= PARALLEL_BYTE_THRESHOLD && rayon::current_num_threads() > 1 {
-                let mut slices: Vec<String> = Vec::with_capacity(segment.len() / 4);
+                let mut slices = Vec::with_capacity(segment.len() / 4);
                 self.inner
                     .pre_tokenizer
-                    .split_for_byte_level(segment, |piece, _| slices.push(piece.to_owned()));
+                    .split_for_byte_level(segment, |piece, _| slices.push(piece));
                 if slices.len() >= PARALLEL_MIN_PIECES {
-                    let refs: Vec<&str> = slices.iter().map(String::as_str).collect();
-                    return self.encode_byte_level_slices_parallel(&refs, out);
+                    return self.encode_byte_level_slices_parallel(&slices, out);
                 }
-                for piece in &slices {
+                for piece in slices {
                     self.inner.model.encode_byte_level_piece(piece, out)?;
                 }
                 return Ok(());
@@ -407,7 +413,10 @@ impl Tokenizer {
             return Ok(());
         }
 
-        let pieces = self.inner.pre_tokenizer.pre_tokenize_general(segment);
+        let pieces = self
+            .inner
+            .pre_tokenizer
+            .pre_tokenize_general(segment, at_start);
         if pieces.len() >= PARALLEL_MIN_PIECES && rayon::current_num_threads() > 1 {
             let chunk_results: Vec<Result<Vec<u32>, TokenizerError>> = pieces
                 .par_chunks(PARALLEL_CHUNK_PIECES)
@@ -470,7 +479,7 @@ impl Tokenizer {
         }
         // Newline checkpoints exist only for byte-level pipelines.
         if !self.inner.fast_byte_level {
-            return self.encode_raw_slice(raw_slice, out);
+            return self.encode_raw_slice(raw_slice, base_byte_offset + raw_base == 0, out);
         }
 
         let is_exact_bytes = self.inner.normalizer.is_noop() || raw_slice.is_ascii();

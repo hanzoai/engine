@@ -1018,14 +1018,24 @@ fn synthetic_unigram_vocab(byte_fallback: bool) -> Vec<(String, f64)> {
     vocab
 }
 
-fn synthetic_unigram_config(
+struct UnigramFixture {
     normalizer: serde_json::Value,
     pre_tokenizer: serde_json::Value,
     post_processor: serde_json::Value,
     added_tokens: serde_json::Value,
     unk_id: Option<u32>,
     byte_fallback: bool,
-) -> Vec<u8> {
+}
+
+fn synthetic_unigram_config(fixture: UnigramFixture) -> Vec<u8> {
+    let UnigramFixture {
+        normalizer,
+        pre_tokenizer,
+        post_processor,
+        added_tokens,
+        unk_id,
+        byte_fallback,
+    } = fixture;
     let vocab: Vec<serde_json::Value> = synthetic_unigram_vocab(byte_fallback)
         .into_iter()
         .map(|(tok, score)| json!([tok, score]))
@@ -1108,14 +1118,14 @@ fn synthetic_unigram_metaspace_parity() {
     ];
 
     for (i, pre) in metaspace_variants.into_iter().enumerate() {
-        let cfg = synthetic_unigram_config(
-            json!(null),
-            pre.clone(),
-            xlmr_post.clone(),
-            added.clone(),
-            Some(2),
-            false,
-        );
+        let cfg = synthetic_unigram_config(UnigramFixture {
+            normalizer: json!(null),
+            pre_tokenizer: pre.clone(),
+            post_processor: xlmr_post.clone(),
+            added_tokens: added.clone(),
+            unk_id: Some(2),
+            byte_fallback: false,
+        });
         assert_parity_bytes(&cfg, &samples);
         // `i` only matters for keeping the closure from collapsing duplicates.
         let _ = i;
@@ -1160,7 +1170,14 @@ fn synthetic_unigram_metaspace_precompiled_parity() {
         {"id": 2, "content": "<unk>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
     ]);
 
-    let cfg = synthetic_unigram_config(normalizer, pre, post, added, Some(2), false);
+    let cfg = synthetic_unigram_config(UnigramFixture {
+        normalizer,
+        pre_tokenizer: pre,
+        post_processor: post,
+        added_tokens: added,
+        unk_id: Some(2),
+        byte_fallback: false,
+    });
     assert_parity_bytes(
         &cfg,
         &[
@@ -1523,5 +1540,40 @@ fn metaspace_first_parity_with_leading_delimiter() {
     for text in ["hello world", " hello world", "  hello"] {
         let want = hf.encode(text, false).unwrap().get_ids().to_vec();
         assert_eq!(hz.encode(text).unwrap(), want, "{text:?}");
+    }
+}
+
+#[test]
+fn metaspace_first_after_added_token_parity() {
+    let cfg = synthetic_unigram_config(UnigramFixture {
+        normalizer: json!(null),
+        pre_tokenizer: json!({"type": "Metaspace", "replacement": "\u{2581}", "prepend_scheme": "first"}),
+        post_processor: json!(null),
+        added_tokens: json!([{"id": 0, "content": "<bos>", "special": true, "single_word": false,
+            "lstrip": false, "rstrip": false, "normalized": false}]),
+        unk_id: Some(2),
+        byte_fallback: false,
+    });
+    let hf = tokenizers::Tokenizer::from_bytes(&cfg).unwrap();
+    let hz = Tokenizer::from_bytes(&cfg).unwrap();
+    for s in [
+        "<bos>hello",
+        "hello<bos>world",
+        "hello world",
+        "<bos> hello",
+    ] {
+        assert_parity(&cfg, &hf, &hz, s);
+    }
+}
+
+#[test]
+fn literal_unk_with_byte_fallback_parity() {
+    let mut vocab = vec![("<unk>".to_string(), 0.0)];
+    vocab.extend((0u16..=255).map(|b| (format!("<0x{b:02X}>"), -12.0)));
+    let cfg = unigram_config_from_vocab(&vocab, json!(null), Some(0), true);
+    let hf = tokenizers::Tokenizer::from_bytes(&cfg).unwrap();
+    let hz = Tokenizer::from_bytes(&cfg).unwrap();
+    for s in ["<unk>", "a<unk>b", "xyz"] {
+        assert_parity(&cfg, &hf, &hz, s);
     }
 }
