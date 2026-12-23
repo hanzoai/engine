@@ -1,5 +1,4 @@
-//! CIX Sky1 (ArmChina Zhouyi) executor over the vendor `libnoe` standard API
-//! (`cix_noe_standard_api.h`), loaded at runtime.
+//! CIX Sky1 (ArmChina Zhouyi) executor over the vendor `libnoe` API (`cix_noe_standard_api.h`).
 #![cfg_attr(not(feature = "cix-npu"), allow(dead_code))]
 
 use std::path::PathBuf;
@@ -15,13 +14,17 @@ use libloading::Library;
 use crate::npu::executor::{BucketSpec, GraphBundle, GraphExecutor, ProbeStatus};
 
 #[cfg(feature = "cix-npu")]
-pub const CIX_LIB_ENV: &str = "HANZO_NPU_CIX_LIB";
+pub const CIX_LIB_ENV: &str = "ENGINE_NPU_CIX_LIB";
+#[cfg(feature = "cix-npu")]
+pub const CIX_LIB_ENV_LEGACY: &str = "HANZO_NPU_CIX_LIB";
 #[cfg(feature = "cix-npu")]
 const CIX_JOB_TIMEOUT_MS: i32 = 5_000;
-/// Default soname, resolved by the system dynamic linker search path when
-/// `HANZO_NPU_CIX_LIB` is unset.
+// A bare soname is resolved by the dynamic linker search path.
 #[cfg(feature = "cix-npu")]
 const CIX_DEFAULT_LIB: &str = "libnoe.so";
+
+// Token ids and mask are passed as 32-bit integers.
+const INPUT_ELEMENT_BYTES: usize = 4;
 
 // Values from the vendor header.
 const NOE_STATUS_SUCCESS: u32 = 0;
@@ -37,12 +40,12 @@ const NOE_U32: u32 = 0x6;
 const NOE_S32: u32 = 0x7;
 const NOE_F32: u32 = 0xb;
 
-/// `tensor_desc_t` from the vendor header.
+// Layout of `tensor_desc_t` in the vendor header.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 struct TensorDesc {
     id: u32,
-    /// Size in bytes.
+    // Bytes, not elements.
     size: u32,
     scale: f32,
     zero_point: i32,
@@ -60,9 +63,7 @@ fn element_size(data_type: u32) -> Result<usize> {
     })
 }
 
-/// Convert a raw output tensor to `f32`. The AIPU convention, as in the vendor
-/// runtime wrapper, is `(raw + zero_point) / scale` for integer tensors.
-// 32-bit outputs and zero points are rounded to the f32 the caller receives.
+// AIPU convention: `(raw + zero_point) / scale` for integer tensors; 32-bit values round to f32.
 #[allow(clippy::cast_precision_loss)]
 fn dequantize(raw: &[u8], desc: &TensorDesc) -> Result<Vec<f32>> {
     let width = element_size(desc.data_type)?;
@@ -93,7 +94,6 @@ fn dequantize(raw: &[u8], desc: &TensorDesc) -> Result<Vec<f32>> {
         .collect()
 }
 
-/// Validate the shapes of one executor call and return the token count.
 #[cfg_attr(not(feature = "cix-npu"), allow(dead_code))]
 pub(crate) fn checked_run_dims(
     input_ids_len: usize,
@@ -127,6 +127,12 @@ pub(crate) fn checked_run_dims(
     Ok(tokens)
 }
 
+#[cfg(feature = "cix-npu")]
+fn library_path() -> String {
+    crate::engine_env_var(CIX_LIB_ENV, CIX_LIB_ENV_LEGACY)
+        .unwrap_or_else(|_| CIX_DEFAULT_LIB.to_string())
+}
+
 #[cfg(all(feature = "cix-npu", test))]
 pub(crate) fn env_test_lock() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: Mutex<()> = Mutex::new(());
@@ -141,7 +147,7 @@ pub(crate) struct EnvVarGuard {
 
 #[cfg(all(feature = "cix-npu", test))]
 impl EnvVarGuard {
-    /// Set `key` while holding the process-wide env test lock for the guard's lifetime.
+    // The caller holds `env_test_lock` for the guard lifetime.
     pub(crate) fn set(key: &'static str, value: &str) -> Self {
         let prev = std::env::var_os(key);
         std::env::set_var(key, value);
@@ -159,7 +165,6 @@ impl Drop for EnvVarGuard {
     }
 }
 
-/// Explain a failed runtime call.
 fn status_message(status: u32, what: &str) -> String {
     if status == NOE_STATUS_BUF_ALLOC_FAIL {
         format!(
@@ -172,31 +177,27 @@ fn status_message(status: u32, what: &str) -> String {
     }
 }
 
-/// `job_config_t` from the vendor header; a null member selects the defaults.
+// Layout of `job_config_t`; a null member selects the defaults.
 #[cfg(feature = "cix-npu")]
 #[repr(C)]
 struct JobConfig {
     npu: *const u8,
 }
 
-/// A loaded graph and its tensor descriptors.
 #[cfg(feature = "cix-npu")]
 struct CixGraph {
     id: u64,
-    /// Reused for every run; creating a job per call costs throughput.
+    // Reused across runs; creating a job per call costs throughput.
     job: u64,
-    /// The shape this graph was checked against at load.
     bucket: BucketSpec,
     inputs: [TensorDesc; 2],
     output: TensorDesc,
 }
 
-/// The opaque context pointer is kept as an address so the executor stays
-/// `Send + Sync`; runs are serialized by the executor's `run_lock`.
+// Kept as an address so the executor stays `Send + Sync`; `run_lock` serializes runs.
 #[cfg(feature = "cix-npu")]
 type Ctx = usize;
 
-/// CIX Sky1 Zhouyi NPU executor loaded at runtime via dlopen.
 pub struct CixZhouyiExecutor {
     #[cfg(feature = "cix-npu")]
     lib: Option<Library>,
@@ -205,10 +206,9 @@ pub struct CixZhouyiExecutor {
     model_dir: PathBuf,
     #[cfg(feature = "cix-npu")]
     ctx: Option<Ctx>,
-    /// Graphs loaded once at `load`, keyed by `bucket.file_name`.
     #[cfg(feature = "cix-npu")]
     graphs: std::collections::HashMap<String, CixGraph>,
-    /// Each graph has one job, so runs must not overlap.
+    // Each graph has one job, so runs must not overlap.
     #[cfg(feature = "cix-npu")]
     run_lock: std::sync::Mutex<()>,
 }
@@ -243,13 +243,12 @@ impl CixZhouyiExecutor {
         if self.lib.is_some() {
             return Ok(());
         }
-        let path = std::env::var(CIX_LIB_ENV).unwrap_or_else(|_| CIX_DEFAULT_LIB.to_string());
+        let path = library_path();
         // SAFETY: libloading resolves symbols only when requested.
         self.lib = Some(unsafe { Library::new(path)? });
         Ok(())
     }
 
-    /// Resolve the graph file for `bucket` and reject any path that escapes `model_dir`.
     #[cfg(feature = "cix-npu")]
     fn resolve_graph_path(&self, bucket: &BucketSpec) -> Result<PathBuf> {
         let name = Path::new(&bucket.file_name);
@@ -291,9 +290,8 @@ impl CixZhouyiExecutor {
 
     #[cfg(feature = "cix-npu")]
     fn probe_status(&self) -> ProbeStatus {
-        let path = std::env::var(CIX_LIB_ENV).unwrap_or_else(|_| CIX_DEFAULT_LIB.to_string());
-        // An explicit path must exist on disk; a bare soname (e.g. `libnoe.so`) is
-        // resolved by the system dynamic linker search path, so ask dlopen directly.
+        let path = library_path();
+        // Only an explicit path can be checked on disk; a bare soname is left to dlopen.
         if path.contains(std::path::MAIN_SEPARATOR) && !Path::new(&path).exists() {
             return ProbeStatus::Unavailable(format!(
                 "CIX NPU library not found at `{path}`; set {CIX_LIB_ENV} or install the vendor runtime"
@@ -314,7 +312,6 @@ impl CixZhouyiExecutor {
     }
 }
 
-/// Look up one `libnoe` entry point.
 #[cfg(feature = "cix-npu")]
 macro_rules! noe {
     ($lib:expr, $name:literal, fn($($arg:ty),*)) => {
@@ -331,7 +328,7 @@ fn check(status: u32, what: &str) -> Result<()> {
     Ok(())
 }
 
-/// Release calls cannot be retried; report them and carry on.
+// Release calls cannot be retried, so failures are only logged.
 #[cfg(feature = "cix-npu")]
 fn warn_on_failure(status: u32, what: &str) {
     if status != NOE_STATUS_SUCCESS {
@@ -339,7 +336,6 @@ fn warn_on_failure(status: u32, what: &str) {
     }
 }
 
-/// Release one job or graph id through the named entry point.
 #[cfg(feature = "cix-npu")]
 fn release_id(lib: &Library, ctx: Ctx, id: u64, symbol: &[u8]) {
     let name = String::from_utf8_lossy(symbol);
@@ -371,7 +367,6 @@ impl CixZhouyiExecutor {
         Ok(ctx)
     }
 
-    /// Unload every graph, then the context.
     fn release_handles(&mut self) {
         self.loaded.clear();
         let graphs = std::mem::take(&mut self.graphs);
@@ -406,7 +401,6 @@ impl CixZhouyiExecutor {
         Ok(desc)
     }
 
-    /// Load one graph and check that its tensors fit the bucket.
     fn load_graph(&self, ctx: Ctx, bucket: &BucketSpec) -> Result<CixGraph> {
         let lib = self.library()?;
         let path = self.resolve_graph_path(bucket)?;
@@ -428,7 +422,6 @@ impl CixZhouyiExecutor {
         })
     }
 
-    /// Read the descriptors of a freshly loaded graph and create its job.
     fn prepare_graph(
         &self,
         ctx: Ctx,
@@ -458,7 +451,7 @@ impl CixZhouyiExecutor {
         let tokens = checked_run_dims(usize::MAX, usize::MAX, bucket)?;
         for desc in &inputs {
             if !matches!(desc.data_type, NOE_S32 | NOE_U32)
-                || Some(desc.size as usize) != tokens.checked_mul(4)
+                || Some(desc.size as usize) != tokens.checked_mul(INPUT_ELEMENT_BYTES)
             {
                 anyhow::bail!(
                     "graph `{}` input does not match bucket {}x{}: type {:#x}, {} bytes",
@@ -532,7 +525,7 @@ impl CixZhouyiExecutor {
             || graph
                 .inputs
                 .iter()
-                .any(|d| Some(d.size as usize) != tokens.checked_mul(4))
+                .any(|d| Some(d.size as usize) != tokens.checked_mul(INPUT_ELEMENT_BYTES))
         {
             anyhow::bail!(
                 "CIX graph `{}` does not match bucket {}x{}",
@@ -558,8 +551,7 @@ impl CixZhouyiExecutor {
         let mut raw = vec![0u8; graph.output.size as usize];
 
         let job = graph.job;
-        // SAFETY: both input buffers hold `tokens * 4` bytes and `raw` holds the
-        // output size reported by the graph descriptor, all checked above.
+        // SAFETY: inputs hold `tokens * 4` bytes and `raw` the descriptor output size, checked above.
         let result = unsafe {
             check(
                 load(ctx, job, 0, ids.as_ptr().cast()),
@@ -754,6 +746,17 @@ mod tests {
             ProbeStatus::Unavailable(_) => {}
             ProbeStatus::Available => panic!("expected unavailable"),
         }
+    }
+
+    #[cfg(feature = "cix-npu")]
+    #[test]
+    fn engine_library_override_wins_over_legacy() {
+        let _lock = env_test_lock();
+        let _legacy = EnvVarGuard::set(CIX_LIB_ENV_LEGACY, "/legacy/libnoe.so");
+        let primary = EnvVarGuard::set(CIX_LIB_ENV, "/engine/libnoe.so");
+        assert_eq!(library_path(), "/engine/libnoe.so");
+        drop(primary);
+        assert_eq!(library_path(), "/legacy/libnoe.so");
     }
 
     #[cfg(not(feature = "cix-npu"))]

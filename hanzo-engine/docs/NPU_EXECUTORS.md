@@ -21,7 +21,7 @@ NPU executors run embedding graphs compiled for vendor NPUs behind a common `Gra
 
 `hanzo_engine::npu::build_model_from_dir(model_dir)` reads `<model_dir>/npu-manifest.toml`, resolves the executor named by the manifest (probing it first; if the probe fails, return an error that names the executor and the probe reason), loads the tokenizer from `tokenizer_path`, loads the graph bundle into the executor, and runs the startup self-check when a reference is present.
 
-The `cix-zhouyi` executor requires the `cix-npu` cargo feature (`cargo build --features cix-npu`) and the vendor runtime library specified by `HANZO_NPU_CIX_LIB` or the system loader.
+The `cix-zhouyi` executor requires the `cix-npu` cargo feature (`cargo build --features cix-npu`) and the vendor runtime library named by `ENGINE_NPU_CIX_LIB` (legacy `HANZO_NPU_CIX_LIB`) or found by the system loader.
 
 ## Manifest
 
@@ -90,4 +90,4 @@ Measured on a Sky1 board (Zhouyi X2, three cores) with BGE-M3 W16A16 graphs:
 
 ## Hardware Tests
 
-CIX: `cargo test -p hanzo-engine --features cix-npu -- --ignored cix_hardware` on a Sky1 board with the NPU driver. Build the reference bucket graphs, set `HANZO_NPU_CIX_LIB` to the vendor `libnoe.so`, place `.cix` graph files in the model directory, and run `build_model_from_dir()`.
+CIX: `cargo test -p hanzo-engine --features cix-npu -- --ignored cix_hardware` on a Sky1 board with the NPU driver. Build the reference bucket graphs, set `ENGINE_NPU_CIX_LIB` to the vendor `libnoe.so`, place `.cix` graph files in the model directory, and run `build_model_from_dir()`.

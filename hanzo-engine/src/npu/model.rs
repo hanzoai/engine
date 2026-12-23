@@ -8,13 +8,9 @@ use crate::npu::response::NpuEmbeddingResponse;
 use crate::npu::utils::{cosine_similarity, l2_normalize_batch, masked_mean_pool};
 use anyhow::Result;
 
-/// Canonical manifest file name inside an NPU model directory.
 pub const NPU_MANIFEST_FILE: &str = "npu-manifest.toml";
 
-/// Resolve and instantiate the executor named by a manifest.
-///
-/// If the executor probe fails, return an error that names the executor and the probe reason;
-/// do not fall back to another numerics space.
+// A failed probe is an error: never fall back to another numerics space.
 pub fn create_executor(kind: &str) -> Result<Box<dyn GraphExecutor>> {
     let executor: Box<dyn GraphExecutor> = match executor_ctor(kind)? {
         Some(executor) => executor,
@@ -28,10 +24,6 @@ pub fn create_executor(kind: &str) -> Result<Box<dyn GraphExecutor>> {
     }
 }
 
-/// Instantiate the executor named by `kind`, or `None` for an unknown name.
-///
-/// The known arms return without diverging so the caller's probe check is
-/// reachable and type-checked; only an unknown name yields `Ok(None)`.
 fn executor_ctor(kind: &str) -> Result<Option<Box<dyn GraphExecutor>>> {
     match kind {
         #[cfg(feature = "cix-npu")]
@@ -52,12 +44,7 @@ fn executor_ctor(kind: &str) -> Result<Option<Box<dyn GraphExecutor>>> {
     }
 }
 
-/// Build a probed executor for a manifest executor kind.
-///
-/// Fails clearly when the executor is unknown or its probe reports unavailable,
-/// naming the executor and the probe reason. The probe result is plain data so a
-/// caller outside the crate can ask "is this executor usable" without importing
-/// the `GraphExecutor` trait.
+// Lets callers outside the crate test availability without the `GraphExecutor` trait.
 pub fn executor_probe(executor_kind: &str) -> Result<()> {
     create_executor(executor_kind).map(|_| ())
 }
@@ -103,7 +90,6 @@ mod create_executor_tests {
     }
 }
 
-/// Keep the first `rows` pooled vectors of a graph that returns `bucket_rows`.
 fn take_pooled_rows(
     mut pooled: Vec<f32>,
     rows: usize,
@@ -168,13 +154,6 @@ fn trim_to_longest(encoded: NpuEncodedBatch) -> NpuEncodedBatch {
     }
 }
 
-/// Build an [`NpuEmbeddingModel`] from a model directory manifest.
-///
-/// Flow: parse manifest, create and probe executor (fail clearly on probe failure, never
-/// falling back to another numerics space), load the tokenizer (errors propagated),
-/// construct the model, load the manifest graph buckets into the executor via
-/// [`NpuEmbeddingModel::load_graphs`], then run the manifest startup self-check
-/// via [`NpuEmbeddingModel::startup_self_check`] when a reference is present.
 pub fn build_model_from_dir(model_dir: &std::path::Path) -> Result<NpuEmbeddingModel> {
     let manifest_path = model_dir.join(NPU_MANIFEST_FILE);
     let manifest = Manifest::parse(&manifest_path)?;
@@ -193,11 +172,7 @@ pub fn build_model_from_dir(model_dir: &std::path::Path) -> Result<NpuEmbeddingM
     Ok(model)
 }
 
-/// Reject `tokenizer_path` values that are absolute or escape `model_dir`.
-///
-/// Path shape is validated lexically *before* the filesystem is touched, so a
-/// traversal such as `../escape.json` is reported as an escape even when the
-/// target does not exist.
+// Check the path shape before touching the filesystem, so traversal is reported even if absent.
 fn validate_tokenizer_path(
     model_dir: &std::path::Path,
     tokenizer_path: &str,
@@ -227,12 +202,7 @@ fn validate_tokenizer_path(
     Ok(resolved)
 }
 
-/// Adapter from the engine's fast tokenizer to [`NpuTokenizer`].
-///
-/// Returns raw token ids (no padding) with an all-ones mask for those ids.
-/// `NpuEmbeddingModel::encode()` pads rows to the request max length with zeros
-/// and appends zero mask entries for the padding, so masked mean pooling only
-/// averages real tokens.
+// Ids come unpadded with an all-ones mask; padding is added later with a zero mask.
 pub struct FastTokenizer(pub hanzo_tokenizer::Tokenizer);
 
 impl NpuTokenizer for FastTokenizer {
@@ -246,7 +216,6 @@ impl NpuTokenizer for FastTokenizer {
     }
 }
 
-/// Tokenized input prepared for an NPU embedding run.
 pub struct NpuEncodedBatch {
     pub input_ids: Vec<u32>,
     pub attention_mask: Vec<u8>,
@@ -255,12 +224,10 @@ pub struct NpuEncodedBatch {
     pub truncated: bool,
 }
 
-/// Tokenizer contract used by the NPU embedding path.
 pub trait NpuTokenizer: Send + Sync {
     fn encode(&self, text: &str) -> anyhow::Result<(Vec<u32>, Vec<u8>)>;
 }
 
-/// Embedding model backed by a `GraphExecutor` and manifest-driven bucketing.
 pub struct NpuEmbeddingModel {
     executor: Arc<Mutex<Box<dyn GraphExecutor>>>,
     lock: Mutex<()>,
@@ -288,11 +255,7 @@ impl NpuEmbeddingModel {
             .map_err(|_| anyhow::anyhow!("NPU executor lock poisoned"))
     }
 
-    /// Load the manifest's compiled graph buckets into the executor.
-    ///
-    /// Holds the model lock through graph loading so concurrent requests do not
-    /// race a half-initialized executor. The inner executor mutex provides
-    /// mutable access required by `GraphExecutor::load`.
+    // The model lock is held so requests cannot see a half-loaded executor.
     pub fn load_graphs(&mut self) -> Result<()> {
         let _g = self.lock_executor()?;
         let mut exec = self
@@ -327,7 +290,7 @@ impl NpuEmbeddingModel {
         &self.manifest.model_id
     }
 
-    /// Smallest compiled bucket that fits `(batch, seq)` by total capacity.
+    // Smallest by total capacity, not by sequence length.
     pub fn select_bucket(&self, batch: usize, seq: usize) -> Result<BucketSpec> {
         let shapes = {
             let exec = self
@@ -357,10 +320,6 @@ impl NpuEmbeddingModel {
         best.ok_or_else(|| anyhow::anyhow!("no compiled bucket fits batch={batch} seq={seq}"))
     }
 
-    /// Pad a flat batch row-major into `bucket` shape, honoring the caller-provided mask.
-    ///
-    /// Returns an error when the bucket shape overflows or a row is narrower than
-    /// the bucket (`cols > bucket.seq`), instead of panicking in `copy_from_slice`.
     fn pad_to_bucket(
         &self,
         ids: &[u32],
@@ -387,8 +346,7 @@ impl NpuEmbeddingModel {
         for r in 0..rows.min(bucket.batch) {
             let src_start = r * cols;
             let src_end = src_start + cols;
-            // A row is copied only when it is complete in both flat slices; the
-            // remaining slots stay zero (padding) so pooling ignores them.
+            // Incomplete rows stay zero so pooling ignores them.
             if src_end > ids.len() || src_end > mask.len() {
                 break;
             }
@@ -448,14 +406,8 @@ impl NpuEmbeddingModel {
         })
     }
 
-    /// Run encode -> bucket select -> pad -> executor -> masked mean pool -> L2 normalize.
-    ///
-    /// `pad_to_bucket` fills the bucket with zeros (id 0) for padding slots and leaves the
-    /// corresponding attention-mask slots at 0, so masked mean pooling below only averages
-    /// real tokens.
     pub fn embed_encoded(&self, encoded: &NpuEncodedBatch) -> Result<Vec<f32>> {
-        // Never trust the shape of a caller-built batch: a flat slice shorter than
-        // `batch * seq` would make the padding copy and pooling index out of bounds.
+        // A caller-built batch may be shorter than `batch * seq`.
         let flat = encoded.batch.checked_mul(encoded.seq).ok_or_else(|| {
             anyhow::anyhow!(
                 "encoded batch shape overflow: batch={} seq={}",
@@ -490,8 +442,7 @@ impl NpuEmbeddingModel {
                 .map_err(|_| anyhow::anyhow!("NPU executor lock poisoned"))?;
             exec.run(&padded_ids, &padded_mask, &bucket)?
         };
-        // `pooling = "graph"`: the compiled graph already pooled, so it returns
-        // one vector per bucket row instead of per-token hidden states.
+        // A `pooling = "graph"` model returns one vector per bucket row.
         let mut out = if self.manifest.pooling.as_deref() == Some("graph") {
             take_pooled_rows(
                 hidden,
@@ -575,16 +526,15 @@ impl NpuEmbeddingModel {
     }
 
     pub fn prompt_tokens(&self, encoded: &NpuEncodedBatch) -> usize {
-        encoded.attention_mask.iter().filter(|&&m| m != 0).count()
+        encoded
+            .attention_mask
+            .iter()
+            .take(encoded.batch.saturating_mul(encoded.seq))
+            .filter(|&&m| m != 0)
+            .count()
     }
 
-    /// Align a self-check reference vector with the produced embedding.
-    ///
-    /// The manifest documents `expected` as either a full-length vector or a
-    /// prefix of the embedding. Compare `expected` against the matching leading
-    /// slice of the produced vector, so a short reference does not fail on a
-    /// length mismatch. A reference longer than the produced embedding cannot be
-    /// a prefix and is reported as a configuration error.
+    // `expected` may be a prefix of the embedding, never longer than it.
     fn check_reference<'a>(
         &self,
         got: &'a [f32],
@@ -607,8 +557,7 @@ impl NpuEmbeddingModel {
         let got = self.embed_sentence(&check.sentence)?;
         let (probe, reference) = self.check_reference(&got, &check.expected)?;
         let sim = cosine_similarity(probe, reference)?;
-        // A NaN similarity must fail the gate instead of slipping through; the
-        // explicit `is_nan` check keeps the intent readable for clippy.
+        // A NaN similarity must fail the gate.
         if sim.is_nan() || sim < check.cosine_gate {
             anyhow::bail!(
                 "NPU startup self-check failed: cosine {sim:.4} < gate {:.4}",
@@ -618,7 +567,6 @@ impl NpuEmbeddingModel {
         Ok(())
     }
 
-    /// Construct the canonical NPU embedding response envelope with model id and numerics.
     pub fn embedding_response(
         &self,
         rows: Vec<Vec<f32>>,
@@ -652,7 +600,8 @@ mod tests {
     use std::sync::atomic::Ordering;
     use tempfile::TempDir;
 
-    /// Fresh model directory for build/selection tests; cleaned up when dropped.
+    const NORM_TOLERANCE: f32 = 1e-5;
+
     fn fresh_model_dir() -> (std::path::PathBuf, TempDir) {
         let temp = TempDir::new().unwrap();
         let dir = temp.path().to_path_buf();
@@ -789,7 +738,7 @@ file_name = "graph_2_16.cix"
         )
         .unwrap();
         model.load_graphs().unwrap();
-        // Both buckets fit (1, 128); capacity 128 < 256 so the batch-1 bucket wins.
+        // Both buckets fit (1, 128); the smaller capacity wins.
         let bucket = model.select_bucket(1, 128).unwrap();
         assert_eq!((bucket.batch, bucket.seq), (1, 128));
     }
@@ -816,7 +765,7 @@ file_name = "graph_2_16.cix"
         let out = model.embed_sentence("hello").unwrap();
         assert_eq!(out.len(), 4);
         let norm: f32 = out.iter().map(|x| x * x).sum::<f32>().sqrt();
-        assert!((norm - 1.0).abs() < 1e-5);
+        assert!((norm - 1.0).abs() < NORM_TOLERANCE);
         model.close().unwrap();
     }
 
@@ -825,7 +774,6 @@ file_name = "graph_2_16.cix"
         let mut manifest = manifest_with_normalize();
         manifest.self_check = Some(crate::npu::manifest::SelfCheckReference {
             sentence: "hello".to_string(),
-            // The mock executor's normalized "hello" embedding.
             expected: vec![0.19135326, 0.36952206, 0.5476908, 0.7258596],
             cosine_gate: 0.98,
         });
@@ -860,8 +808,7 @@ file_name = "graph_2_16.cix"
         let mut manifest = manifest_with_normalize();
         manifest.self_check = Some(crate::npu::manifest::SelfCheckReference {
             sentence: "hello".to_string(),
-            // First two components of the normalized "hello" embedding, which is
-            // [0.1914, 0.3695, 0.5477, 0.7259]; the cosine gate compares the prefix.
+            // A prefix of the normalized "hello" embedding [0.1914, 0.3695, 0.5477, 0.7259].
             expected: vec![0.19135326, 0.36952206],
             cosine_gate: 0.98,
         });
@@ -1030,6 +977,24 @@ file_name = "graph_2_16.cix"
         .unwrap();
         let encoded = model.encode(&["abc", "de"], 8).unwrap();
         assert_eq!(model.prompt_tokens(&encoded), 5);
+    }
+
+    #[test]
+    fn prompt_tokens_ignores_entries_past_the_batch_shape() {
+        let model = NpuEmbeddingModel::new(
+            Box::new(MockExecutor::new()),
+            Arc::new(MockTokenizer),
+            manifest_with_normalize(),
+        )
+        .unwrap();
+        let encoded = NpuEncodedBatch {
+            input_ids: vec![1, 2],
+            attention_mask: vec![1, 1],
+            batch: 1,
+            seq: 1,
+            truncated: false,
+        };
+        assert_eq!(model.prompt_tokens(&encoded), 1);
     }
 
     #[test]

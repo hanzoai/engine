@@ -29,8 +29,8 @@ mod hardware_tests {
         use crate::npu::manifest::Manifest;
         use crate::npu::model::{FastTokenizer, NpuEmbeddingModel};
 
-        let Ok(model_dir) = std::env::var("HANZO_NPU_CIX_MODEL_DIR") else {
-            eprintln!("set HANZO_NPU_CIX_MODEL_DIR to a directory containing npu-manifest.toml, .cix graphs, and tokenizer.json");
+        let Ok(model_dir) = std::env::var("ENGINE_NPU_CIX_MODEL_DIR") else {
+            eprintln!("set ENGINE_NPU_CIX_MODEL_DIR to a directory containing npu-manifest.toml, .cix graphs, and tokenizer.json");
             return;
         };
         let manifest_path = std::path::Path::new(&model_dir).join("npu-manifest.toml");
@@ -52,19 +52,16 @@ mod hardware_tests {
         println!("CIX hardware self-check passed");
     }
 
-    /// Embed `HANZO_NPU_BENCH_TEXTS` (JSON lines with a `text` field) in
-    /// batches of `HANZO_NPU_BENCH_BATCH` and write the vectors to
-    /// `HANZO_NPU_BENCH_OUT`.
     #[test]
     #[ignore]
     #[allow(clippy::cast_precision_loss)]
     fn cix_bench() {
         let var = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("set {name}"));
-        let dir = var("HANZO_NPU_CIX_MODEL_DIR");
-        let hidden: usize = var("HANZO_NPU_BENCH_HIDDEN").parse().unwrap();
-        let batch: usize = var("HANZO_NPU_BENCH_BATCH").parse().unwrap();
+        let dir = var("ENGINE_NPU_CIX_MODEL_DIR");
+        let hidden: usize = var("ENGINE_NPU_BENCH_HIDDEN").parse().unwrap();
+        let batch: usize = var("ENGINE_NPU_BENCH_BATCH").parse().unwrap();
         // Rows carry `token_ids`, so the tokenizer is not on the path measured.
-        let rows: Vec<Vec<u32>> = std::fs::read_to_string(var("HANZO_NPU_BENCH_TEXTS"))
+        let rows: Vec<Vec<u32>> = std::fs::read_to_string(var("ENGINE_NPU_BENCH_TEXTS"))
             .unwrap()
             .lines()
             .filter(|l| !l.trim().is_empty())
@@ -105,13 +102,13 @@ mod hardware_tests {
             assert_eq!(
                 flat.len(),
                 chunk.len() * hidden,
-                "wrong HANZO_NPU_BENCH_HIDDEN"
+                "wrong ENGINE_NPU_BENCH_HIDDEN"
             );
             vectors.extend(flat.chunks(hidden).map(<[f32]>::to_vec));
         }
         let secs = start.elapsed().as_secs_f64();
         std::fs::write(
-            var("HANZO_NPU_BENCH_OUT"),
+            var("ENGINE_NPU_BENCH_OUT"),
             serde_json::to_string(&vectors).unwrap(),
         )
         .unwrap();

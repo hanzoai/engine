@@ -1,6 +1,5 @@
 use serde::Serialize;
 
-/// Numerics fingerprint for an NPU embedding response.
 #[derive(Debug, Clone, Serialize)]
 pub struct NpuEmbeddingResponse {
     pub model_id: String,
