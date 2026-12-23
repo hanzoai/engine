@@ -219,15 +219,8 @@ fn canonical_ple_file_ids(
     files
 }
 
-fn ple_mlock_requested() -> bool {
-    std::env::var("HANZO_PLE_MLOCK")
-        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
-        .unwrap_or(false)
-}
-
-/// Advise the OS kernel to keep a host-mapped PLE byte range resident in page cache
-/// (`MADV_RANDOM` + `MADV_WILLNEED`), and optionally attempt a non-fatal `mlock` when
-/// `HANZO_PLE_MLOCK=1` is set so random-row PLE lookups do not thrash NVMe under swap pressure.
+/// Advise the OS kernel for pure demand-paged random access (`MADV_RANDOM`) on a host-mapped PLE
+/// byte range so the multi-GB table never triggers sequential OS read-ahead stalls or eager faults.
 #[cfg(unix)]
 fn advise_ple_mmap_resident(map: &memmap2::Mmap, first: usize, end: usize, label: &str) {
     let hi = end.min(map.len());
@@ -249,41 +242,15 @@ fn advise_ple_mmap_resident(map: &memmap2::Mmap, first: usize, end: usize, label
     }
     let ptr = unsafe { map.as_ptr().add(lo) };
     unsafe {
-        let _ = libc::madvise(ptr as *mut libc::c_void, len, libc::MADV_RANDOM);
-        // iOS Jetsam counts page-faulted file pages against the app's strict memory budget:
-        // faulting the multi-GB PLE n-gram table with MADV_WILLNEED / mlock OOM-kills mobile
-        // builds. Keep MADV_RANDOM only so pages fault on demand and remain evictable.
-        #[cfg(not(target_os = "ios"))]
-        {
-            let rc = libc::madvise(ptr as *mut libc::c_void, len, libc::MADV_WILLNEED);
-            if rc != 0 {
-                tracing::debug!(
-                    label,
-                    bytes_mib = len / (1024 * 1024),
-                    err = %std::io::Error::last_os_error(),
-                    "PLE mmap MADV_WILLNEED advisory returned non-zero (continuing)"
-                );
-            }
-            if ple_mlock_requested() {
-                let lock_rc = libc::mlock(ptr as *const libc::c_void, len);
-                if lock_rc == 0 {
-                    tracing::info!(
-                        label,
-                        bytes_mib = len / (1024 * 1024),
-                        "PLE mmap pinned in RAM via mlock (HANZO_PLE_MLOCK=1)"
-                    );
-                } else {
-                    tracing::warn!(
-                        label,
-                        bytes_mib = len / (1024 * 1024),
-                        err = %std::io::Error::last_os_error(),
-                        "HANZO_PLE_MLOCK=1 mlock failed (falling back to MADV_WILLNEED page-cache residency)"
-                    );
-                }
-            }
+        let rc = libc::madvise(ptr as *mut libc::c_void, len, libc::MADV_RANDOM);
+        if rc != 0 {
+            tracing::debug!(
+                label,
+                bytes_mib = len / (1024 * 1024),
+                err = %std::io::Error::last_os_error(),
+                "PLE mmap MADV_RANDOM advisory returned non-zero (continuing)"
+            );
         }
-        #[cfg(target_os = "ios")]
-        let _ = label;
     }
 }
 
@@ -963,6 +930,9 @@ impl Ngram {
         eps: f64,
         dev: &Device,
     ) -> Result<Self> {
+        if let Some((map, first, end)) = ct.tensor_mmap_range("per_layer_token_embd.weight") {
+            advise_ple_mmap_resident(&map, first, end, "per_layer_token_embd.weight");
+        }
         let table = ct.tensor_shared("per_layer_token_embd.weight", &Device::Cpu)?;
         let (rows, head_width) = table.shape().dims2()?;
         let reach = hash.offset.last().zip(hash.size.last()).map(|(o, s)| o + s);
@@ -2604,16 +2574,50 @@ mod tests {
     }
 
     #[test]
-    fn ple_mmap_willneed_and_optional_mlock_advisory_is_non_fatal() -> Result<()> {
+    fn ple_mmap_demand_paged_random_advisory_is_default_and_non_fatal() -> Result<()> {
+        // Default must be demand-paged MADV_RANDOM only (no eager MADV_WILLNEED prefetch).
         let dir = tempfile::tempdir().map_err(hanzo_ml::Error::wrap)?;
         let path = dir.path().join("ple_test.bin");
         std::fs::write(&path, vec![0x3Cu8; 32 * 1024]).map_err(hanzo_ml::Error::wrap)?;
         let f = std::fs::File::open(&path).map_err(hanzo_ml::Error::wrap)?;
         let map = unsafe { memmap2::Mmap::map(&f).map_err(hanzo_ml::Error::wrap)? };
-        // Unaligned start/end exercises OS page-size alignment + MADV_RANDOM + MADV_WILLNEED.
+        // Unaligned start/end exercises OS page-size alignment + MADV_RANDOM demand paging.
         advise_ple_mmap_resident(&map, 123, 24_576, "test.ple");
         assert_eq!(map[123], 0x3C);
         assert_eq!(map[24_575], 0x3C);
+        Ok(())
+    }
+
+    #[test]
+    fn gguf_ple_table_resolves_mmap_range_for_madv_random() -> Result<()> {
+        use hanzo_ml::quantized::gguf_file::{write as write_gguf, Value};
+        let dir = tempfile::tempdir().map_err(hanzo_ml::Error::wrap)?;
+        let path = dir.path().join("ple_table.gguf");
+        let rows = 8usize;
+        let width = 32usize;
+        let data: Vec<f32> = (0..rows * width).map(|i| i as f32 * 0.25).collect();
+        let qt = QTensor::quantize(
+            &Tensor::from_vec(data, (rows, width), &Device::Cpu)?,
+            hanzo_ml::quantized::GgmlDType::Q8_0,
+        )?;
+        {
+            let mut f = std::fs::File::create(&path).map_err(hanzo_ml::Error::wrap)?;
+            let arch = Value::String("qwen35moe".into());
+            let meta = [("general.architecture", &arch)];
+            let tensors = [("per_layer_token_embd.weight", &qt)];
+            write_gguf(&mut f, &meta, &tensors)?;
+        }
+        let mut f = std::fs::File::open(&path).map_err(hanzo_ml::Error::wrap)?;
+        let map = Arc::new(unsafe { memmap2::Mmap::map(&f).map_err(hanzo_ml::Error::wrap)? });
+        let mut readers: [&mut std::fs::File; 1] = [&mut f];
+        let mut ct = Content::from_readers_with_mmaps(&mut readers, vec![map])?;
+        let (mmap, start, end) = ct
+            .tensor_mmap_range("per_layer_token_embd.weight")
+            .expect("mmap-backed GGUF PLE table must expose its byte extent");
+        assert_eq!(end - start, qt.storage_size_in_bytes());
+        advise_ple_mmap_resident(&mmap, start, end, "per_layer_token_embd.weight");
+        let loaded = ct.tensor_shared("per_layer_token_embd.weight", &Device::Cpu)?;
+        assert_eq!(loaded.shape().dims(), &[rows, width]);
         Ok(())
     }
 
