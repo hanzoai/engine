@@ -2,6 +2,8 @@ pub(crate) mod cix;
 pub mod executor;
 pub mod manifest;
 pub mod model;
+#[cfg(feature = "openvino-npu")]
+pub(crate) mod openvino;
 pub mod response;
 #[cfg(test)]
 pub(crate) mod test_utils;
@@ -14,6 +16,8 @@ pub use model::{
     build_model_from_dir, create_executor, executor_probe, FastTokenizer, NpuEmbeddingModel,
     NpuEncodedBatch, NpuTokenizer, NPU_MANIFEST_FILE,
 };
+#[cfg(feature = "openvino-npu")]
+pub use openvino::OpenVinoExecutor;
 pub use response::NpuEmbeddingResponse;
 #[cfg(test)]
 pub use test_utils::{MockExecutor, MockShared, MockTokenizer};
@@ -57,7 +61,8 @@ mod hardware_tests {
     #[allow(clippy::cast_precision_loss)]
     fn cix_bench() {
         let var = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("set {name}"));
-        let dir = var("ENGINE_NPU_CIX_MODEL_DIR");
+        let dir = std::env::var("ENGINE_NPU_MODEL_DIR")
+            .unwrap_or_else(|_| var("ENGINE_NPU_CIX_MODEL_DIR"));
         let hidden: usize = var("ENGINE_NPU_BENCH_HIDDEN").parse().unwrap();
         let batch: usize = var("ENGINE_NPU_BENCH_BATCH").parse().unwrap();
         // Rows carry `token_ids`, so the tokenizer is not on the path measured.
