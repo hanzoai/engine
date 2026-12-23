@@ -81,7 +81,11 @@ inline uchar fp32_to_fp8(float f) {
 
   // ---------- Normal path -------------------------------------------------
   int e_fp8 = e + BIAS;
-  if (e_fp8 >= 1 && e_fp8 <= EXP_MAX) {
+  if (e_fp8 > EXP_MAX) {
+    // Overflow saturates to ±∞ instead of falling through to the subnormal shift path.
+    return uchar((s << 7) | (((1u << EXP_BITS) - 1u) << MAN_BITS));
+  }
+  if (e_fp8 >= 1) {
     // round-to-nearest-even
     const int shift = 23 - MAN_BITS;
     uint mant = m >> shift;
@@ -103,46 +107,83 @@ inline uchar fp32_to_fp8(float f) {
   if (e_fp8 < 1 - MAN_BITS) // too small -> ±0
     return uchar(s << 7);
 
-  // shift so that exponent becomes 1
+  // shift so that exponent becomes 1 (round-to-nearest-even)
   int rshift = (1 - e_fp8) + (23 - MAN_BITS);
   uint mant = (0x800000u | m); // implicit 1
-  uint rounded = (mant + (1u << (rshift - 1))) >> rshift;
+  uint rounded = mant >> rshift;
+  uint rem_mask = (1u << rshift) - 1u;
+  uint rem = mant & rem_mask;
+  uint half_bit = 1u << (rshift - 1);
+  if (rem > half_bit || (rem == half_bit && (rounded & 1u) != 0u)) {
+    ++rounded;
+  }
   if (rounded == 0)
     return uchar(s << 7); // rounds to zero
+  if (rounded >> MAN_BITS)
+    return uchar((s << 7) | (1u << MAN_BITS)); // carries into smallest normal
 
   return uchar((s << 7) | (rounded & ((1u << MAN_BITS) - 1u)));
 }
 } // namespace detail
 
 inline uchar float_to_fp8_e4m3(float f) {
-  // E4M3 has no infinity - must handle specially
-  // Max value is 448 (exp=15, mantissa=6), mantissa=7 is NaN
-
+  // E4M3FN has no infinity: finite exponents are 1..=15 (exp=15, mant=0..=6; max=448),
+  // and only exp=15, mant=7 (0x7F / 0xFF) is NaN.
   if (isnan(f)) {
     return 0x7F; // positive NaN (exp=15, mantissa=7)
   }
 
   const uint bits = as_bits(f);
   const uint s = bits >> 31;
+  const uint abs = bits & 0x7FFFFFFFu;
 
-  // Clamp infinity and overflow to max value (448)
-  if (isinf(f) || fabs(f) > 448.0f) {
-    // E4M3 max: exp=15, mantissa=6 (value = 1.75 * 2^8 = 448)
-    return uchar((s << 7) | (0xF << 3) | 0x6);
+  // Clamp infinity and overflow to max finite value (448 = exp 15, mant 6)
+  if (isinf(f) || fabs(f) >= 448.0f) {
+    return uchar((s << 7) | (0xFu << 3) | 0x6u);
   }
 
-  // Use the template for normal values, but check result
-  uchar result = detail::fp32_to_fp8<4, 3, 7>(f);
+  int e = int((abs >> 23) & 0xFFu) - 127;
+  uint m = abs & 0x7FFFFFu;
+  int e_fp8 = e + 7;
 
-  // Ensure we don't accidentally create NaN or invalid encoding
-  uint exp_bits = (result >> 3) & 0xF;
-  uint man_bits = result & 0x7;
-  if (exp_bits == 0xF && man_bits == 0x7) {
-    // Would be NaN, clamp to max value instead
-    return uchar((s << 7) | (0xF << 3) | 0x6);
+  // Normal range includes exp=15 (values in [256, 448), mant 0..=6)
+  if (e_fp8 >= 1) {
+    constexpr int shift = 20; // 23 - 3
+    uint mant = m >> shift;
+    const uint lsb = mant & 1u;
+    const uint round = (m >> (shift - 1)) & 1u;
+    const uint sticky = (m & ((1u << (shift - 1)) - 1u)) != 0u;
+    mant += (round & (sticky | lsb));
+    if (mant >> 3) {
+      mant = 0;
+      ++e_fp8;
+    }
+    if (e_fp8 > 15 || (e_fp8 == 15 && mant >= 7u)) {
+      return uchar((s << 7) | (0xFu << 3) | 0x6u);
+    }
+    return uchar((s << 7) | (uint(e_fp8) << 3) | (mant & 0x7u));
   }
 
-  return result;
+  // Sub-normal / under-flow (exp = 0, value = mant * 2^-9)
+  if (e_fp8 < -3) {
+    return uchar(s << 7);
+  }
+  int rshift = (1 - e_fp8) + 20;
+  uint mant = 0x800000u | m;
+  uint rounded = mant >> rshift;
+  uint rem_mask = (1u << rshift) - 1u;
+  uint rem = mant & rem_mask;
+  uint half_bit = 1u << (rshift - 1);
+  if (rem > half_bit || (rem == half_bit && (rounded & 1u) != 0u)) {
+    ++rounded;
+  }
+  if (rounded == 0u) {
+    return uchar(s << 7);
+  }
+  if (rounded >> 3) {
+    return uchar((s << 7) | (1u << 3)); // carries into smallest normal (2^-6)
+  }
+  return uchar((s << 7) | (rounded & 0x7u));
 }
 inline uchar float_to_fp8_e5m2(float f) {
   return detail::fp32_to_fp8<5, 2, 15>(f);
