@@ -481,7 +481,14 @@ impl AutoHardwareProfile {
         } else {
             "cpu"
         };
-        Self::for_backend(backend, None, cfg!(target_os = "ios"))
+        let cuda_sm_cap = if backend == "cuda" {
+            hanzo_ml::Device::cuda_if_available(0)
+                .ok()
+                .and_then(|d| hanzo_engine::cuda_device_compute_cap(&d))
+        } else {
+            None
+        };
+        Self::for_backend(backend, cuda_sm_cap, cfg!(target_os = "ios"))
     }
 
     /// Pure deterministic profile constructor (unit-tested across all 6 hardware classes).

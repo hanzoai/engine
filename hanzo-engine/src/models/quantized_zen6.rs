@@ -4727,7 +4727,7 @@ impl crate::pipeline::NormalModel for ModelWeights {
     fn supports_cuda_decode_graphs(&self) -> bool {
         #[cfg(feature = "cuda")]
         {
-            crate::pipeline::cuda_graph::zen6_cuda_decode_graphs_enabled()
+            crate::pipeline::cuda_graph::cuda_decode_graphs_enabled_for_device(&self.device)
         }
         #[cfg(not(feature = "cuda"))]
         {
