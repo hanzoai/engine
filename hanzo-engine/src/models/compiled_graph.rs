@@ -97,6 +97,25 @@ pub fn cuda_hw_profile_for_sm(sm: Option<u32>) -> (HwProfile, &'static str) {
     }
 }
 
+/// Map a `WgpuDevice::adapter_description()` string (e.g. `"NVIDIA RTX 4090 [Dx12]"`) to a
+/// stable compiled-graph driver capability tag.
+pub fn wgpu_driver_tag_from_desc(desc: &str) -> &'static str {
+    let lower = desc.to_ascii_lowercase();
+    if lower.contains("[dx12]") {
+        "wgpu-dx12"
+    } else if lower.contains("[metal]") {
+        "wgpu-metal"
+    } else if lower.contains("[vulkan]") {
+        "wgpu-vulkan"
+    } else if lower.contains("[browserwebgpu]") || lower.contains("webgpu") {
+        "wgpu-webgpu"
+    } else if lower.contains("[gl]") {
+        "wgpu-gl"
+    } else {
+        "wgpu-wgsl"
+    }
+}
+
 /// Detect the compiler [`HwProfile`] and static driver capability tag for a live runtime [`Device`].
 pub fn detect_hw_profile(device: &Device) -> (HwProfile, &'static str) {
     if device.is_cuda() {
@@ -121,6 +140,15 @@ pub fn detect_hw_profile(device: &Device) -> (HwProfile, &'static str) {
             }
             (HwProfile::VulkanWave32, "vulkan-spirv-w32")
         }
+    } else if device.is_wgpu() {
+        #[cfg(feature = "wgpu")]
+        if let Device::Wgpu(w) = device {
+            return (
+                HwProfile::VulkanWave32,
+                wgpu_driver_tag_from_desc(w.adapter_description()),
+            );
+        }
+        (HwProfile::VulkanWave32, "wgpu-wgsl")
     } else if device.is_cpu() {
         #[cfg(target_arch = "aarch64")]
         {
@@ -852,6 +880,21 @@ mod tests {
                 seen_tags.insert(tag),
                 "duplicate driver tag {tag} for SM {sm:?}"
             );
+        }
+    }
+
+    #[test]
+    fn wgpu_driver_tag_distinguishes_graphics_apis() {
+        let cases = [
+            ("NVIDIA GeForce RTX 4090 [Dx12]", "wgpu-dx12"),
+            ("Apple M4 Max [Metal]", "wgpu-metal"),
+            ("AMD Radeon RX 7900 XTX [Vulkan]", "wgpu-vulkan"),
+            ("WebGPU [BrowserWebGpu]", "wgpu-webgpu"),
+            ("Intel(R) Arc [Gl]", "wgpu-gl"),
+            ("Unknown Adapter", "wgpu-wgsl"),
+        ];
+        for (desc, expected) in cases {
+            assert_eq!(wgpu_driver_tag_from_desc(desc), expected, "desc={desc}");
         }
     }
 }

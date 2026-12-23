@@ -320,6 +320,67 @@ pub(crate) fn repeat_kv(x: Tensor, n_rep: usize) -> Result<Tensor> {
     }
 }
 
+// wgpu (DX12 / Metal / Vulkan / WebGPU) online-softmax fused flash attention: replaces
+// QK^T bmm + causal mask allocation/upload + softmax + *V bmm with a single WGSL compute pass
+// (`flash_attn.wgsl`, head_dim <= 256, F32, no softcap/sliding window).
+#[cfg(feature = "wgpu")]
+pub(crate) fn wgpu_flash_attn(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    causal: bool,
+    sdpa_params: &SdpaParams,
+) -> Result<Option<Tensor>> {
+    use hanzo_ml::{DType, Device, Storage};
+    let (b, h, lq, d) = q.dims4()?;
+    let (bk, hkv, lk, dk) = k.dims4()?;
+    let (bv, hv, lv, dv) = v.dims4()?;
+    if d == 0
+        || d > 256
+        || dk != d
+        || dv != d
+        || bk != b
+        || bv != b
+        || hv != hkv
+        || lv != lk
+        || hkv == 0
+        || h % hkv != 0
+        || (causal && lk < lq)
+        || q.dtype() != DType::F32
+        || k.dtype() != DType::F32
+        || v.dtype() != DType::F32
+        || sdpa_params.softcap.is_some_and(|x| x != 1.0)
+        || sdpa_params.sliding_window.is_some()
+    {
+        return Ok(None);
+    }
+    let Device::Wgpu(wdev) = q.device() else {
+        return Ok(None);
+    };
+    let n_rep = h / hkv;
+    let q_c = q.contiguous()?;
+    let k_c = repeat_kv(k.clone(), n_rep)?.contiguous()?;
+    let v_c = repeat_kv(v.clone(), n_rep)?.contiguous()?;
+    let (qs, _) = q_c.storage_and_layout();
+    let (ks, _) = k_c.storage_and_layout();
+    let (vs, _) = v_c.storage_and_layout();
+    let (Storage::Wgpu(qw), Storage::Wgpu(kw), Storage::Wgpu(vw)) = (&*qs, &*ks, &*vs) else {
+        return Ok(None);
+    };
+    let out = wdev.flash_attn_gpu(
+        qw,
+        kw,
+        vw,
+        b * h,
+        lq,
+        lk,
+        d,
+        sdpa_params.softmax_scale,
+        causal,
+    )?;
+    Ok(Some(Tensor::from((Storage::Wgpu(out), (b, h, lq, d)))))
+}
+
 // Vulkan single-query (decode) attention: one fused on-GPU kernel (online softmax, GQA-aware) in
 // place of repeat_kv + QK^T bmm + softmax + *V bmm + the contiguous glue (~10 dispatches/layer -> 1).
 // Returns None (caller falls back to eager) unless: on Vulkan, q_len==1, head_dim is a power of two
@@ -499,6 +560,17 @@ impl Sdpa {
         #[cfg(feature = "rocm")]
         if matches!(mask, AttentionMask::None | AttentionMask::CausalFlash) {
             if let Some(out) = rocm_decode_attn(q, k, v, sdpa_params)? {
+                return Ok(out);
+            }
+        }
+
+        // wgpu (Windows DX12 / WebGPU / Metal / Vulkan) fused online-softmax WGSL flash attention.
+        #[cfg(feature = "wgpu")]
+        if matches!(mask, AttentionMask::None | AttentionMask::CausalFlash) {
+            let explicitly_noncausal = flash_params.is_some_and(|p| !p.causal);
+            let is_causal = matches!(mask, AttentionMask::CausalFlash)
+                || (!explicitly_noncausal && q.rank() == 4 && q.dim(2)? > 1);
+            if let Some(out) = wgpu_flash_attn(q, k, v, is_causal, sdpa_params)? {
                 return Ok(out);
             }
         }

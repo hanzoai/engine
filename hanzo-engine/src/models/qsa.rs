@@ -177,6 +177,20 @@ fn attend_single_sparse(
         if let Some(y) = hanzo_ml::flash_attn::try_flash_attn_contiguous(&q1, &k1, &v1, cfg)? {
             return y.squeeze(0);
         }
+        #[cfg(feature = "wgpu")]
+        if q.device().is_wgpu() {
+            let sdpa_params = crate::attention::SdpaParams {
+                n_kv_groups: fold,
+                softcap: None,
+                softmax_scale: scale,
+                sliding_window: None,
+                sinks: None,
+            };
+            if let Some(y) = crate::attention::wgpu_flash_attn(&q1, &k1, &v1, false, &sdpa_params)?
+            {
+                return y.squeeze(0);
+            }
+        }
         #[cfg(feature = "cuda")]
         if q.device().is_cuda()
             && crate::using_flash_attn()
@@ -897,6 +911,22 @@ fn try_dense_prefix_gpu(
         {
             crate::models::zen7_telemetry::record_qsa_dense_prefix_gpu(dense_n);
             return Ok(Some(y_dense.squeeze(0)?));
+        }
+        #[cfg(feature = "wgpu")]
+        if q_seq.device().is_wgpu() {
+            let sdpa_params = crate::attention::SdpaParams {
+                n_kv_groups: heads / kv_heads,
+                softcap: None,
+                softmax_scale: scale,
+                sliding_window: None,
+                sinks: None,
+            };
+            if let Some(y_dense) =
+                crate::attention::wgpu_flash_attn(&q_dense, &k_dense, &v_dense, true, &sdpa_params)?
+            {
+                crate::models::zen7_telemetry::record_qsa_dense_prefix_gpu(dense_n);
+                return Ok(Some(y_dense.squeeze(0)?));
+            }
         }
         #[cfg(feature = "cuda")]
         if q_seq.device().is_cuda()
@@ -3472,7 +3502,9 @@ pub(crate) fn forward_sliding_with_deltas(
         }
         let logical_pos =
             crate::kv_cache::bounded_logical_positions(a, sub_n, sliding.zones.capacity)?;
-        let pos_vec: Vec<u32> = (0..b_sz).flat_map(|_| logical_pos.iter().copied()).collect();
+        let pos_vec: Vec<u32> = (0..b_sz)
+            .flat_map(|_| logical_pos.iter().copied())
+            .collect();
         let pos_1d = Tensor::from_vec(pos_vec, (b_sz, sub_n), u.device())?;
         let planes = Tensor::stack(&[&pos_1d, &pos_1d, &pos_1d], 0)?;
         let sub_cos_sin = attn.rotary_cos_sin(&planes, u.dtype())?;
@@ -7645,10 +7677,22 @@ mod tests {
         let qtz = |data: Vec<f32>, shape: &[usize]| -> Result<QTensor> {
             QTensor::quantize(&Tensor::from_vec(data, shape, &dev)?, GgmlDType::F32)
         };
-        tensors.push(("blk.3.attn_q.weight", qtz(q_data, &[2 * heads * hd, hidden])?));
-        tensors.push(("blk.3.attn_k.weight", qtz(k_data, &[kv_heads * hd, hidden])?));
-        tensors.push(("blk.3.attn_v.weight", qtz(v_data, &[kv_heads * hd, hidden])?));
-        tensors.push(("blk.3.attn_output.weight", qtz(o_data, &[hidden, heads * hd])?));
+        tensors.push((
+            "blk.3.attn_q.weight",
+            qtz(q_data, &[2 * heads * hd, hidden])?,
+        ));
+        tensors.push((
+            "blk.3.attn_k.weight",
+            qtz(k_data, &[kv_heads * hd, hidden])?,
+        ));
+        tensors.push((
+            "blk.3.attn_v.weight",
+            qtz(v_data, &[kv_heads * hd, hidden])?,
+        ));
+        tensors.push((
+            "blk.3.attn_output.weight",
+            qtz(o_data, &[hidden, heads * hd])?,
+        ));
         tensors.push(("blk.3.attn_q_norm.weight", qtz(qn_data, &[hd])?));
         tensors.push(("blk.3.attn_k_norm.weight", qtz(kn_data, &[hd])?));
         tensors.push((
@@ -7659,8 +7703,14 @@ mod tests {
             "blk.3.indexer.k_proj.weight",
             qtz(ik_data, &[qsa_cfg.dim, hidden])?,
         ));
-        tensors.push(("blk.3.indexer.q_norm.weight", qtz(iqn_data, &[qsa_cfg.dim])?));
-        tensors.push(("blk.3.indexer.k_norm.weight", qtz(ikn_data, &[qsa_cfg.dim])?));
+        tensors.push((
+            "blk.3.indexer.q_norm.weight",
+            qtz(iqn_data, &[qsa_cfg.dim])?,
+        ));
+        tensors.push((
+            "blk.3.indexer.k_norm.weight",
+            qtz(ikn_data, &[qsa_cfg.dim])?,
+        ));
 
         let u32v = |v: usize| gguf_file::Value::U32(v as u32);
         let ratios = gguf_file::Value::Array(
@@ -7859,7 +7909,10 @@ mod tests {
                     &mut state,
                 )?;
                 let vals = y.flatten_all()?.to_vec1::<f32>()?;
-                assert!(vals.iter().all(|v| v.is_finite()), "NaN/Inf in bulk stream at T={target}");
+                assert!(
+                    vals.iter().all(|v| v.is_finite()),
+                    "NaN/Inf in bulk stream at T={target}"
+                );
             }
             for step in bulk..chunk_total {
                 let y = forward_sliding(
@@ -7871,7 +7924,10 @@ mod tests {
                     &mut state,
                 )?;
                 let vals = y.flatten_all()?.to_vec1::<f32>()?;
-                assert!(vals.iter().all(|v| v.is_finite()), "NaN/Inf in decode step at T={target}");
+                assert!(
+                    vals.iter().all(|v| v.is_finite()),
+                    "NaN/Inf in decode step at T={target}"
+                );
             }
             streamed = target;
 
@@ -7901,7 +7957,9 @@ mod tests {
         // Advance global position counter to 10,000,000 and verify zero NaN/Inf/OOB!
         state.global_tokens_seen = 10_000_000;
         for step in 0..16 {
-            let data: Vec<f32> = (0..HIDDEN).map(|_| rng.random_range(-0.6f32..0.6)).collect();
+            let data: Vec<f32> = (0..HIDDEN)
+                .map(|_| rng.random_range(-0.6f32..0.6))
+                .collect();
             let u1 = Tensor::from_vec(data, (1, 1, HIDDEN), &dev)?;
             let y = forward_sliding(&attn, &indexer, &u1, &mut kv, &mut idx, &mut state)?;
             let vals = y.flatten_all()?.to_vec1::<f32>()?;
@@ -7955,8 +8013,8 @@ mod tests {
         for h in 0..heads {
             let qh = q32.get(h)?; // [hd]
             let kh = k32.get(h / group)?; // [L, hd]
-            let logits = (kh.matmul(&qh.unsqueeze(1)?)?.squeeze(1)? * f64::from(scale))?
-                .to_vec1::<f32>()?;
+            let logits =
+                (kh.matmul(&qh.unsqueeze(1)?)?.squeeze(1)? * f64::from(scale))?.to_vec1::<f32>()?;
             let max_l = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
             let exps: Vec<f32> = logits.iter().map(|&v| (v - max_l).exp()).collect();
             let sum: f32 = exps.iter().sum();
@@ -8032,29 +8090,41 @@ mod tests {
 
         // Locate the promoted needle group (global_start == 80) in Zone 1 landmarks!
         let lm_starts = st_lm.landmark_global_starts().to_vec();
-        let needle_lm_rel = lm_starts
-            .iter()
-            .position(|&g| g == 80)
-            .expect("Needle group at global pos 80 MUST be retained in Zone 1 landmarks at T=2048!");
+        let needle_lm_rel = lm_starts.iter().position(|&g| g == 80).expect(
+            "Needle group at global pos 80 MUST be retained in Zone 1 landmarks at T=2048!",
+        );
         let needle_logical_group = st_lm.zones.sink_groups() + needle_lm_rel;
         let needle_slot_start = needle_logical_group * qsa_cfg.ratio;
 
         // Measure exact attention mass on needle tokens at pos 2,048 BEFORE appending query
         // (or at logical position 108 after eviction): run query and inspect cached attention weights!
-        let _y_lm = forward_sliding(&attn, &indexer, &u_query, &mut kv_lm, &mut idx_lm, &mut st_lm)?;
+        let _y_lm = forward_sliding(
+            &attn,
+            &indexer,
+            &u_query,
+            &mut kv_lm,
+            &mut idx_lm,
+            &mut st_lm,
+        )?;
         let q_logical_pos = kv_lm.current_seq_len() - 1;
         let attn_w_lm = single_query_attn_weights(&attn, &u_query, q_logical_pos, &kv_lm)?;
         // Average attention mass on the needle's 4 tokens across query heads (excluding self-token
         // or including all 109 cached tokens).
         let needle_mass_lm: f32 = attn_w_lm
             .iter()
-            .map(|row| row[needle_slot_start..needle_slot_start + 4].iter().sum::<f32>())
+            .map(|row| {
+                row[needle_slot_start..needle_slot_start + 4]
+                    .iter()
+                    .sum::<f32>()
+            })
             .sum::<f32>()
             / attn_w_lm.len() as f32;
 
         // Also verify QSA's top-k sparse selector (`select`) explicitly selects the needle group!
         let g_count = kv_lm.current_seq_len() / qsa_cfg.ratio;
-        let end_tokens: Vec<u32> = (1..=g_count).map(|j| (j * qsa_cfg.ratio - 1) as u32).collect();
+        let end_tokens: Vec<u32> = (1..=g_count)
+            .map(|j| (j * qsa_cfg.ratio - 1) as u32)
+            .collect();
         let idx_pair = Pair::eager(&idx_lm, 0)?;
         let kc_lm = idx_pair.keys(&idx_pair.at(&end_tokens)?)?.squeeze(0)?;
         let planes = Tensor::from_vec(vec![q_logical_pos as u32; 3], (3, 1, 1), &dev)?;
@@ -8096,7 +8166,10 @@ mod tests {
              naive(L=0): retained={needle_retained_naive} needle_attn_mass={needle_mass_naive:.4}",
             needle_slot_start + 4
         );
-        assert!(qsa_selected_needle, "QSA top-k selector must select the retained needle landmark!");
+        assert!(
+            qsa_selected_needle,
+            "QSA top-k selector must select the retained needle landmark!"
+        );
         assert!(
             needle_mass_lm > 0.50,
             "Expected needle attention mass > 0.50 with QSA landmarks, got {needle_mass_lm:.4}"
@@ -8178,7 +8251,14 @@ mod tests {
             .with_window_tokens(1024);
         let mut st_oracle = QsaSlidingLayerState::new(cfg_oracle, qsa_cfg.ratio)?;
         let (mut kv_oracle, mut idx_oracle) = st_oracle.new_bounded_caches();
-        let _ = forward_sliding(&attn, &indexer, &u_stream, &mut kv_oracle, &mut idx_oracle, &mut st_oracle)?;
+        let _ = forward_sliding(
+            &attn,
+            &indexer,
+            &u_stream,
+            &mut kv_oracle,
+            &mut idx_oracle,
+            &mut st_oracle,
+        )?;
         let (y_oracle, w_oracle) = eval_probe(&kv_oracle)?;
 
         // 1. With Attention Sinks (S = 16, L = 0, W = 64 -> cap = 80).
@@ -8188,7 +8268,14 @@ mod tests {
             .with_window_tokens(64);
         let mut st_sink = QsaSlidingLayerState::new(cfg_sink, qsa_cfg.ratio)?;
         let (mut kv_sink, mut idx_sink) = st_sink.new_bounded_caches();
-        let _ = forward_sliding(&attn, &indexer, &u_stream, &mut kv_sink, &mut idx_sink, &mut st_sink)?;
+        let _ = forward_sliding(
+            &attn,
+            &indexer,
+            &u_stream,
+            &mut kv_sink,
+            &mut idx_sink,
+            &mut st_sink,
+        )?;
         let (y_sink, w_sink) = eval_probe(&kv_sink)?;
 
         // 2. Without Attention Sinks (S = 0, L = 0, W = 80 -> same cap = 80!).
@@ -8198,7 +8285,14 @@ mod tests {
             .with_window_tokens(80);
         let mut st_nosink = QsaSlidingLayerState::new(cfg_nosink, qsa_cfg.ratio)?;
         let (mut kv_nosink, mut idx_nosink) = st_nosink.new_bounded_caches();
-        let _ = forward_sliding(&attn, &indexer, &u_stream, &mut kv_nosink, &mut idx_nosink, &mut st_nosink)?;
+        let _ = forward_sliding(
+            &attn,
+            &indexer,
+            &u_stream,
+            &mut kv_nosink,
+            &mut idx_nosink,
+            &mut st_nosink,
+        )?;
         let (y_nosink, w_nosink) = eval_probe(&kv_nosink)?;
 
         let l2_diff = |av: &[f64], bv: &[f64]| -> f64 {
@@ -8454,16 +8548,40 @@ mod tests {
         let cos = |a: &Tensor, b: &Tensor| -> Result<f32> {
             let av = a.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
             let bv = b.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
-            let dot: f64 = av.iter().zip(&bv).map(|(&x, &y)| (x as f64) * (y as f64)).sum();
-            let na = av.iter().map(|&x| (x as f64).powi(2)).sum::<f64>().sqrt().max(1e-12);
-            let nb = bv.iter().map(|&x| (x as f64).powi(2)).sum::<f64>().sqrt().max(1e-12);
+            let dot: f64 = av
+                .iter()
+                .zip(&bv)
+                .map(|(&x, &y)| (x as f64) * (y as f64))
+                .sum();
+            let na = av
+                .iter()
+                .map(|&x| (x as f64).powi(2))
+                .sum::<f64>()
+                .sqrt()
+                .max(1e-12);
+            let nb = bv
+                .iter()
+                .map(|&x| (x as f64).powi(2))
+                .sum::<f64>()
+                .sqrt()
+                .max(1e-12);
             Ok((dot / (na * nb)) as f32)
         };
         let norm_mse = |a: &Tensor, b: &Tensor| -> Result<f32> {
             let av = a.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
             let bv = b.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
-            let na = av.iter().map(|&x| (x as f64).powi(2)).sum::<f64>().sqrt().max(1e-12);
-            let nb = bv.iter().map(|&x| (x as f64).powi(2)).sum::<f64>().sqrt().max(1e-12);
+            let na = av
+                .iter()
+                .map(|&x| (x as f64).powi(2))
+                .sum::<f64>()
+                .sqrt()
+                .max(1e-12);
+            let nb = bv
+                .iter()
+                .map(|&x| (x as f64).powi(2))
+                .sum::<f64>()
+                .sqrt()
+                .max(1e-12);
             let mse = av
                 .iter()
                 .zip(&bv)

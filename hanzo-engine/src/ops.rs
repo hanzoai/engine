@@ -3868,12 +3868,42 @@ pub enum GatedActivationOrder {
     UpGate,
 }
 
+#[cfg(feature = "wgpu")]
+fn wgpu_silu_mul(a: &Tensor, b: &Tensor) -> Result<Option<Tensor>> {
+    if !a.device().is_wgpu()
+        || !b.device().same_device(a.device())
+        || a.dtype() != DType::F32
+        || b.dtype() != DType::F32
+        || a.shape() != b.shape()
+    {
+        return Ok(None);
+    }
+    let (sa, la) = a.storage_and_layout();
+    let (sb, lb) = b.storage_and_layout();
+    let (hanzo_ml::Storage::Wgpu(wa), hanzo_ml::Storage::Wgpu(wb)) = (&*sa, &*sb) else {
+        return Ok(None);
+    };
+    let out = wa.silu_mul(la, wb, lb)?;
+    Ok(Some(Tensor::from((
+        hanzo_ml::Storage::Wgpu(out),
+        a.shape().clone(),
+    ))))
+}
+
 pub fn mul_and_act(a: &Tensor, b: &Tensor, act: Activation) -> Result<Tensor> {
     // Vulkan has a fused silu_mul kernel but no general fused_glu; route Silu (the common SwiGLU
     // case) to it so the FFN gate does one dispatch instead of silu + mul (a dispatch + barrier each).
     #[cfg(feature = "vulkan")]
     if a.device().is_vulkan() && a.dtype() == b.dtype() && matches!(act, Activation::Silu) {
         return hanzo_nn::ops::silu_mul(a, b);
+    }
+    // wgpu (DX12 / Metal / Vulkan / WebGPU) has a native WGSL silu_mul kernel: dispatch in one
+    // compute pass instead of separate silu + mul.
+    #[cfg(feature = "wgpu")]
+    if matches!(act, Activation::Silu) {
+        if let Some(out) = wgpu_silu_mul(a, b)? {
+            return Ok(out);
+        }
     }
     // Check if we can use the fused kernel (works on CUDA, Metal, and CPU)
     if matches!(a.dtype(), DType::F16 | DType::BF16 | DType::F32)
@@ -3905,6 +3935,17 @@ pub fn swiglu_clamp(gate: &Tensor, up: &Tensor, limit: Option<f32>) -> Result<(T
 }
 
 pub fn mul_and_nn_act(a: &Tensor, b: &Tensor, act: hanzo_nn::Activation) -> Result<Tensor> {
+    #[cfg(feature = "vulkan")]
+    if a.device().is_vulkan() && a.dtype() == b.dtype() && matches!(act, hanzo_nn::Activation::Silu)
+    {
+        return hanzo_nn::ops::silu_mul(a, b);
+    }
+    #[cfg(feature = "wgpu")]
+    if matches!(act, hanzo_nn::Activation::Silu) {
+        if let Some(out) = wgpu_silu_mul(a, b)? {
+            return Ok(out);
+        }
+    }
     // Check if we can use the fused kernel (works on CUDA, Metal, and CPU)
     if matches!(a.dtype(), DType::F16 | DType::BF16 | DType::F32)
         && a.dtype() == b.dtype()

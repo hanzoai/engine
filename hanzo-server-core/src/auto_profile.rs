@@ -126,6 +126,55 @@ impl RocmHardwareSummary {
     }
 }
 
+/// WebGPU / DirectX 12 / portable `wgpu` adapter summary attached to [`AutoHardwareProfile`] on
+/// `wgpu` devices.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WgpuHardwareSummary {
+    pub adapter_description: String,
+    pub graphics_api: String,
+    /// Storage float dtype used by `hanzo-ml` wgpu buffers (`"F32"`).
+    pub storage_dtype: String,
+    pub fused_flash_attn: bool,
+    pub fused_silu_mul: bool,
+}
+
+impl WgpuHardwareSummary {
+    pub fn from_adapter_description(desc: &str) -> Self {
+        let lower = desc.to_ascii_lowercase();
+        let graphics_api = if lower.contains("[dx12]") {
+            "dx12"
+        } else if lower.contains("[metal]") {
+            "metal"
+        } else if lower.contains("[vulkan]") {
+            "vulkan"
+        } else if lower.contains("[browserwebgpu]") || lower.contains("webgpu") {
+            "webgpu"
+        } else if lower.contains("[gl]") {
+            "gl"
+        } else {
+            "unknown"
+        };
+        Self {
+            adapter_description: desc.to_string(),
+            graphics_api: graphics_api.to_string(),
+            storage_dtype: "F32".to_string(),
+            fused_flash_attn: true,
+            fused_silu_mul: true,
+        }
+    }
+
+    pub fn recommended_profile_name(&self) -> &'static str {
+        match self.graphics_api.as_str() {
+            "dx12" => "windows-dx12-wgpu",
+            "metal" => "macos-metal-wgpu",
+            "vulkan" => "linux-vulkan-wgpu",
+            "webgpu" => "web-webgpu",
+            "gl" => "gl-wgpu",
+            _ => "wgpu-dx12-webgpu",
+        }
+    }
+}
+
 /// Active Latent Sparse Attention (Paged-LSA) summary for `/health` and startup logs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LsaProfile {
@@ -167,6 +216,8 @@ pub struct AutoHardwareProfile {
     pub vulkan: Option<VulkanHardwareSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rocm: Option<RocmHardwareSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wgpu: Option<WgpuHardwareSummary>,
 }
 
 /// Default long-context LSA activation threshold (tokens) when auto-enabled.
@@ -410,9 +461,25 @@ impl AutoHardwareProfile {
                 return Self::for_vulkan_device(&info);
             }
         }
+        #[cfg(feature = "wgpu")]
+        if let Device::Wgpu(w) = device {
+            return Self::for_wgpu_adapter(w.adapter_description());
+        }
         let backend = Self::backend_name(device);
         let sm_cap = hanzo_engine::cuda_device_compute_cap(device);
         Self::for_backend(backend, sm_cap, cfg!(target_os = "ios"))
+    }
+
+    /// Build a tuned `wgpu` hardware profile from a probed adapter description
+    /// (e.g. `"NVIDIA GeForce RTX 4090 [Dx12]"`, `"Apple M4 Max [Metal]"`,
+    /// `"AMD Radeon RX 7900 XTX [Vulkan]"`, `"WebGPU [BrowserWebGpu]"`).
+    pub fn for_wgpu_adapter(adapter_desc: &str) -> Self {
+        let summary = WgpuHardwareSummary::from_adapter_description(adapter_desc);
+        let profile_name = summary.recommended_profile_name().to_string();
+        let mut profile = Self::for_backend("wgpu", None, cfg!(target_os = "ios"));
+        profile.profile_name = profile_name;
+        profile.wgpu = Some(summary);
+        profile
     }
 
     /// Build a tuned Vulkan hardware profile from probed adapter identity and `VK_KHR_cooperative_matrix`
@@ -439,6 +506,7 @@ impl AutoHardwareProfile {
             effort_loops,
             vulkan: Some(VulkanHardwareSummary::from_device_info(info)),
             rocm: None,
+            wgpu: None,
         }
     }
 
@@ -467,6 +535,7 @@ impl AutoHardwareProfile {
             effort_loops,
             vulkan: None,
             rocm: Some(RocmHardwareSummary::from_device_info(info)),
+            wgpu: None,
         }
     }
 
@@ -527,6 +596,7 @@ impl AutoHardwareProfile {
                     effort_loops,
                     vulkan: None,
                     rocm: None,
+                    wgpu: None,
                 }
             }
             "metal" if is_ios => Self {
@@ -544,6 +614,7 @@ impl AutoHardwareProfile {
                 effort_loops,
                 vulkan: None,
                 rocm: None,
+                wgpu: None,
             },
             "metal" => Self {
                 profile_name: "apple-silicon-metal".to_string(),
@@ -560,6 +631,7 @@ impl AutoHardwareProfile {
                 effort_loops,
                 vulkan: None,
                 rocm: None,
+                wgpu: None,
             },
             "rocm" => Self {
                 profile_name: "amd-strix-halo-rocm".to_string(),
@@ -576,6 +648,7 @@ impl AutoHardwareProfile {
                 effort_loops,
                 vulkan: None,
                 rocm: None,
+                wgpu: None,
             },
             "vulkan" => Self {
                 // Without a probed Vulkan adapter (e.g. fallback or compile-time host check),
@@ -595,6 +668,7 @@ impl AutoHardwareProfile {
                 effort_loops,
                 vulkan: None,
                 rocm: None,
+                wgpu: None,
             },
             "wgpu" => Self {
                 profile_name: "wgpu-dx12-webgpu".to_string(),
@@ -611,6 +685,7 @@ impl AutoHardwareProfile {
                 effort_loops,
                 vulkan: None,
                 rocm: None,
+                wgpu: None,
             },
             _ => Self {
                 profile_name: "cpu-portable".to_string(),
@@ -627,6 +702,7 @@ impl AutoHardwareProfile {
                 effort_loops,
                 vulkan: None,
                 rocm: None,
+                wgpu: None,
             },
         }
     }
@@ -725,6 +801,34 @@ impl AutoHardwareProfile {
                 vk.unified_memory,
                 vk.subgroup_size,
                 vk.matrix_core_dtype,
+                self.kv_cache_dtype,
+                self.paged_attn_default,
+                self.recommended_max_seqs,
+                self.lsa.enabled,
+                self.lsa.min_seq_len,
+                self.lsa.top_k,
+                self.lsa.top_p,
+                self.dflash_auto_discover,
+                self.decode_graphs,
+                self.chunked_wy_gdn,
+                self.qsa_sparse_prefill,
+                self.effort_loops,
+            );
+            return;
+        }
+        if let Some(w) = &self.wgpu {
+            info!(
+                "AutoHardwareProfile [{}] backend={} api={} adapter=\"{}\" storage={} \
+                 fused_flash_attn={} fused_silu_mul={} kv_cache={} paged_attn_default={} \
+                 max_seqs={} lsa={}(min_seq={},k={},p={}) dflash_auto={} graphs={} \
+                 chunked_wy={} qsa_sparse={} effort_loops={}",
+                self.profile_name,
+                self.backend,
+                w.graphics_api,
+                w.adapter_description,
+                w.storage_dtype,
+                w.fused_flash_attn,
+                w.fused_silu_mul,
                 self.kv_cache_dtype,
                 self.paged_attn_default,
                 self.recommended_max_seqs,
@@ -1548,6 +1652,33 @@ mod tests {
             assert_eq!(host.backend, "wgpu");
             assert!(!host.paged_attn_default);
             assert!(!host.decode_graphs);
+        }
+
+        // Probed wgpu adapters map cleanly to OS/graphics-API specific profile slugs.
+        for (desc, expected_profile, expected_api) in [
+            (
+                "NVIDIA GeForce RTX 4090 [Dx12]",
+                "windows-dx12-wgpu",
+                "dx12",
+            ),
+            ("Apple M4 Max [Metal]", "macos-metal-wgpu", "metal"),
+            (
+                "AMD Radeon RX 7900 XTX [Vulkan]",
+                "linux-vulkan-wgpu",
+                "vulkan",
+            ),
+            ("WebGPU Adapter [BrowserWebGpu]", "web-webgpu", "webgpu"),
+            ("Mesa Intel(R) Arc [Gl]", "gl-wgpu", "gl"),
+            ("Custom Adapter [Empty]", "wgpu-dx12-webgpu", "unknown"),
+        ] {
+            let p = AutoHardwareProfile::for_wgpu_adapter(desc);
+            assert_eq!(p.profile_name, expected_profile, "desc={desc}");
+            assert_eq!(p.backend, "wgpu");
+            let summary = p.wgpu.as_ref().expect("wgpu summary");
+            assert_eq!(summary.graphics_api, expected_api, "desc={desc}");
+            assert_eq!(summary.storage_dtype, "F32");
+            assert!(summary.fused_flash_attn);
+            assert!(summary.fused_silu_mul);
         }
     }
 }

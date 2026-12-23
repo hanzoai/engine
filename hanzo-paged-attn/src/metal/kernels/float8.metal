@@ -104,7 +104,7 @@ inline uchar fp32_to_fp8(float f) {
   }
 
   // ---------- Sub-normal / under-flow ------------------------------------
-  if (e_fp8 < 1 - MAN_BITS) // too small -> ±0
+  if (e_fp8 < -MAN_BITS) // strictly below half of min subnormal -> ±0
     return uchar(s << 7);
 
   // shift so that exponent becomes 1 (round-to-nearest-even)
