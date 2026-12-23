@@ -25,6 +25,7 @@ const CIX_DEFAULT_LIB: &str = "libnoe.so";
 
 // Values from the vendor header.
 const NOE_STATUS_SUCCESS: u32 = 0;
+const NOE_STATUS_BUF_ALLOC_FAIL: u32 = 0x16;
 const NOE_DEVICE_AIPU: u32 = 0;
 const NOE_TENSOR_INPUT: u32 = 0;
 const NOE_TENSOR_OUTPUT: u32 = 1;
@@ -155,6 +156,19 @@ impl Drop for EnvVarGuard {
             Some(v) => std::env::set_var(self.key, v),
             None => std::env::remove_var(self.key),
         }
+    }
+}
+
+/// Explain a failed runtime call.
+fn status_message(status: u32, what: &str) -> String {
+    if status == NOE_STATUS_BUF_ALLOC_FAIL {
+        format!(
+            "{what} failed with NPU status {status:#x}: no NPU address space left; \
+             the graphs loaded by all processes on this NPU must fit together \
+             (about 3 GB; one BGE-M3 graph is 1.6 to 1.8 GB)"
+        )
+    } else {
+        format!("{what} failed with NPU status {status:#x}")
     }
 }
 
@@ -312,7 +326,7 @@ macro_rules! noe {
 #[cfg(feature = "cix-npu")]
 fn check(status: u32, what: &str) -> Result<()> {
     if status != NOE_STATUS_SUCCESS {
-        anyhow::bail!("{what} failed with NPU status {status:#x}");
+        anyhow::bail!(status_message(status, what));
     }
     Ok(())
 }
@@ -683,6 +697,15 @@ mod tests {
     #[test]
     fn tensor_desc_matches_vendor_abi() {
         assert_eq!(std::mem::size_of::<TensorDesc>(), 28);
+    }
+
+    #[test]
+    fn buffer_allocation_failure_is_explained() {
+        assert!(
+            status_message(NOE_STATUS_BUF_ALLOC_FAIL, "noe_load_graph").contains("address space")
+        );
+        let other = status_message(0x1f, "noe_load_graph");
+        assert!(other.contains("0x1f") && !other.contains("address space"));
     }
 
     #[test]

@@ -215,7 +215,7 @@ model_id = "test-npu-model"
 tokenizer_path = "tokenizer.json"
 normalize = true
 executor = "cix-zhouyi"
-numerics = "cix-zhouyi-v3-w8a8"
+numerics = "cix-zhouyi-v3-w16a16"
 max_seq_len = 512
 hidden_dim = 768
 

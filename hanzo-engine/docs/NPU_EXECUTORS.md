@@ -32,7 +32,7 @@ model_id = "example-npu-model"
 tokenizer_path = "tokenizer.json"
 normalize = true
 executor = "cix-zhouyi"
-numerics = "cix-zhouyi-v3-w8a8"
+numerics = "cix-zhouyi-v3-w16a16"
 hidden_dim = 768
 max_seq_len = 512
 
@@ -77,7 +77,16 @@ Future targets: Intel OpenVINO, AMD XDNA, Qualcomm Hexagon, Apple ANE.
 
 ## Numerics Fingerprint Rule
 
-Vectors from different numerics classes must never be mixed. The manifest `numerics` field records the class (for example `cix-zhouyi-v3-w8a8`); when the server serves NPU models it must report this class and refuse to mix classes in one response. CIX w8a8 is about 0.992 cosine against FP32; FP32/FP16 paths are 0.9999+.
+Vectors from different numerics classes must never be mixed. The manifest `numerics` field records the class (for example `cix-zhouyi-v3-w16a16`). The server does not serve NPU models yet; when it does, it must report this class and refuse to mix classes in one response. Name the class after the quantization the graph was built with. The BGE-M3 graphs measured so far are 16-bit weights and activations (W16A16): mean cosine against FP32 is 0.998 at seq 128 and 0.990 at seq 512 (minimum 0.996 and 0.943), and top-10 retrieval overlap with FP32 is 0.94 and 0.87 (100 queries; 423 and 559 documents). This is agreement with FP32, not a retrieval quality score. An 8-bit build of the same model is not usable (cosine 0.18).
+
+## CIX limits
+
+Measured on a Sky1 board (Zhouyi X2, three cores) with BGE-M3 W16A16 graphs:
+
+- Known limit: one large graph in one process. A second load, in the same process or another one, fails with status `0x16` because the loaded graphs share the NPU address space (about 3 GB; one BGE-M3 graph is 1.6 to 1.8 GB). Put one large graph in a model directory and let one process own the NPU.
+- Tensor load and read-back take about 0.2 ms or less per job; the rest is NPU time. A fixed cost of about 50 ms per job plus about 0.6 ms per token makes `batch 8, seq 128` the best shape per text (11.6 texts/s against 7.6 for `batch 1, seq 128`). `batch 4, seq 512` is slower per text than `batch 1, seq 512`.
+- Jobs run one at a time on the NPU, so more jobs add no throughput. The executor keeps one job per graph.
+- Graph load is single-threaded in the vendor runtime: 12 to 18 s per BGE-M3 graph.
 
 ## Hardware Tests
 
