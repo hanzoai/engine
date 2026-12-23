@@ -126,7 +126,7 @@ fn linear_matches_layer_forward_for_batches() -> Result<()> {
 
     let device = Device::new_cuda(0)?;
     let cublaslt = CublasLt::new(&device)?;
-    for dtype in [DType::F32, DType::BF16] {
+    for dtype in [DType::F32, DType::BF16, DType::F16] {
         let weight = Tensor::randn(0f32, 0.1, (48, 64), &device)?.to_dtype(dtype)?;
         let bias = Tensor::randn(0f32, 0.1, 48, &device)?.to_dtype(dtype)?;
         let layer = hanzo_nn::Linear::new(weight, Some(bias));
