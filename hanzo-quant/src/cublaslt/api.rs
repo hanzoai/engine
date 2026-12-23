@@ -33,12 +33,24 @@ impl CublasLt {
     pub fn linear(&self, layer: &hanzo_nn::Linear, x: &Tensor) -> Result<Tensor> {
         use hanzo_ml::Module;
 
+        match self.try_linear(layer, x)? {
+            Some(y) => Ok(y),
+            None => layer.forward(x),
+        }
+    }
+
+    /// The cuBLASLt projection, or `None` when this layer and input cannot take it.
+    pub(crate) fn try_linear(
+        &self,
+        layer: &hanzo_nn::Linear,
+        x: &Tensor,
+    ) -> Result<Option<Tensor>> {
         let Some(bias) = layer.bias() else {
-            return layer.forward(x);
+            return Ok(None);
         };
         let weight = layer.weight();
         let [batch, len, width] = *x.dims() else {
-            return layer.forward(x);
+            return Ok(None);
         };
         if !x.device().is_cuda()
             || !Arc::ptr_eq(self.0.stream(), &x.device().as_cuda_device()?.cuda_stream())
@@ -47,7 +59,7 @@ impl CublasLt {
                 .iter()
                 .any(|t| !t.is_contiguous() || t.track_op())
         {
-            return layer.forward(x);
+            return Ok(None);
         }
 
         let op = CublasLTBatchMatmul {
@@ -61,14 +73,14 @@ impl CublasLt {
         // A linear layer acts on each row alone, so batch and length fold into one row axis.
         let rows = x.reshape((1, batch * len, width))?;
         match weight.unsqueeze(0)?.apply_op3(&rows, bias, op) {
-            Ok(y) => y.reshape((batch, len, ())),
+            Ok(y) => y.reshape((batch, len, ())).map(Some),
             Err(hanzo_ml::Error::Cuda(err))
                 if matches!(
                     err.downcast_ref::<CublasError>(),
                     Some(CublasError(cublasStatus_t::CUBLAS_STATUS_NOT_SUPPORTED))
                 ) =>
             {
-                layer.forward(x)
+                Ok(None)
             }
             Err(err) => Err(err),
         }

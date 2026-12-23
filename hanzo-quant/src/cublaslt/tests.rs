@@ -131,7 +131,10 @@ fn linear_matches_layer_forward_for_batches() -> Result<()> {
         let bias = Tensor::randn(0f32, 0.1, 48, &device)?.to_dtype(dtype)?;
         let layer = hanzo_nn::Linear::new(weight, Some(bias));
         let x = Tensor::randn(0f32, 1., (3, 40, 64), &device)?.to_dtype(dtype)?;
-        let got = cublaslt.linear(&layer, &x)?;
+        // `linear` falls back to the layer, so only `try_linear` shows the fused path ran.
+        let got = cublaslt
+            .try_linear(&layer, &x)?
+            .expect("fused path declined");
         assert_eq!(got.dims(), [3, 40, 48]);
         let diff = (got.to_dtype(DType::F32)? - layer.forward(&x)?.to_dtype(DType::F32)?)?
             .abs()?
