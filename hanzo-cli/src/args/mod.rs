@@ -1015,7 +1015,7 @@ pub struct RuntimeOptions {
     #[serde(default)]
     pub dflash_block_size: usize,
 
-    /// Disable automatic Zen 7 DFlash 2 drafter discovery (`ENGINE_DFLASH=0`).
+    /// Disable automatic Zen 7 DFlash 2 drafter discovery.
     #[arg(long = "no-dflash", default_value_t = false)]
     #[serde(default)]
     pub no_dflash: bool,
@@ -1308,7 +1308,7 @@ pub struct BenchRuntimeOptions {
     #[arg(long, default_value_t = 0)]
     pub dflash_block_size: usize,
 
-    /// Disable automatic Zen 7 DFlash 2 drafter discovery (`ENGINE_DFLASH=0`).
+    /// Disable automatic Zen 7 DFlash 2 drafter discovery.
     #[arg(long = "no-dflash", default_value_t = false)]
     pub no_dflash: bool,
 

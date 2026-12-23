@@ -186,15 +186,6 @@ pub const DEFAULT_AUTO_Q4_TOTAL_TOKENS: usize = 262_144;
 /// auto-selection promotes KV cache precision to 3-bit Polar/TurboQuant `Q3` (`~3.59 GiB` / 1M).
 pub const DEFAULT_AUTO_Q3_TOTAL_TOKENS: usize = 1_048_576;
 
-/// Parse an explicit `ENGINE_KV_CACHE_DTYPE` / `HANZO_KV_CACHE_DTYPE` override
-/// (`"q4" | "int4" | "q3" | "turboquant" | "polar" | "fp8" | "f8e4m3" | "int8" | "auto"`).
-pub fn kv_cache_dtype_env_override() -> Option<PagedCacheType> {
-    let raw = std::env::var("ENGINE_KV_CACHE_DTYPE")
-        .ok()
-        .or_else(|| std::env::var("HANZO_KV_CACHE_DTYPE").ok())?;
-    raw.parse::<PagedCacheType>().ok()
-}
-
 /// Format a [`PagedCacheType`] concisely for startup logs and `/health` hardware profiles.
 pub fn kv_cache_type_label(ct: PagedCacheType) -> &'static str {
     match ct {
@@ -204,59 +195,6 @@ pub fn kv_cache_type_label(ct: PagedCacheType) -> &'static str {
         PagedCacheType::Q4 => "Q4",
         PagedCacheType::Q3 => "Q3",
     }
-}
-
-/// Returns `true` when `ENGINE_DFLASH` or `HANZO_DFLASH` explicitly disables DFlash auto-discovery.
-pub fn dflash_env_disabled() -> bool {
-    env_is_explicitly_disabled("ENGINE_DFLASH", "HANZO_DFLASH")
-}
-
-/// Returns `true` when `ENGINE_LSA` or `HANZO_LSA` explicitly disables LSA.
-pub fn lsa_env_disabled() -> bool {
-    env_is_explicitly_disabled("ENGINE_LSA", "HANZO_LSA")
-}
-
-/// Returns `true` when `ENGINE_ZEN6_CUDA_GRAPHS` or `HANZO_ZEN6_CUDA_GRAPHS` explicitly disables CUDA graphs.
-pub fn cuda_graphs_env_disabled() -> bool {
-    env_is_explicitly_disabled("ENGINE_ZEN6_CUDA_GRAPHS", "HANZO_ZEN6_CUDA_GRAPHS")
-}
-
-/// Returns `true` when `ENGINE_SPARSE_KV_TIER` explicitly disables sparse KV cold-page tiering.
-pub fn sparse_kv_tier_env_disabled() -> bool {
-    SparseKvTierConfig::env_disabled()
-}
-
-/// Returns `true` when `ENGINE_VK_GRAPHS` / `VK_GRAPHS` / `HANZO_VK_GRAPHS` (or generic `GRAPHS`)
-/// explicitly disables Vulkan decode command graphs.
-pub fn vulkan_graphs_env_disabled() -> bool {
-    for key in [
-        "ENGINE_VK_GRAPHS",
-        "VK_GRAPHS",
-        "HANZO_VK_GRAPHS",
-        "ENGINE_GRAPHS",
-        "GRAPHS",
-        "HANZO_GRAPHS",
-    ] {
-        if let Ok(val) = std::env::var(key) {
-            return matches!(
-                val.trim().to_ascii_lowercase().as_str(),
-                "0" | "false" | "no" | "off"
-            );
-        }
-    }
-    false
-}
-
-fn env_is_explicitly_disabled(primary: &str, legacy: &str) -> bool {
-    let val = std::env::var(primary)
-        .ok()
-        .or_else(|| std::env::var(legacy).ok());
-    matches!(
-        val.as_deref()
-            .map(|s| s.trim().to_ascii_lowercase())
-            .as_deref(),
-        Some("0" | "false" | "no" | "off")
-    )
 }
 
 /// Returns `true` when a model identifier or checkpoint path refers to a Zen 7 model family.
@@ -294,7 +232,7 @@ pub fn dflash_candidate_dirs(model_id: &str, home_dir: Option<&Path>) -> Vec<Pat
 }
 
 /// Resolve the DFlash 2 drafter `(path, block_size)` for `model_id`:
-/// - If `disabled` (`--no-dflash`) or `ENGINE_DFLASH=0`, returns `None`.
+/// - If `disabled` (`--no-dflash`), returns `None`.
 /// - If `explicit` is `Some(...)`, honors the caller's path & block size.
 /// - Otherwise, for Zen 7 models, auto-discovers a local `zen7-dflash2` directory containing
 ///   both `config.json` and `model.safetensors`.
@@ -304,13 +242,7 @@ pub fn auto_discover_dflash_for_model(
     disabled: bool,
 ) -> Option<(String, usize)> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    auto_discover_dflash_with_roots(
-        model_id,
-        explicit,
-        disabled || dflash_env_disabled(),
-        home.as_deref(),
-        &[],
-    )
+    auto_discover_dflash_with_roots(model_id, explicit, disabled, home.as_deref(), &[])
 }
 
 /// Testable core of [`auto_discover_dflash_for_model`] allowing custom candidate roots.
@@ -337,7 +269,7 @@ pub fn auto_discover_dflash_with_roots(
             let resolved = dir.to_string_lossy().to_string();
             info!(
                 "Auto-discovered Zen 7 DFlash 2 drafter at `{resolved}` for model `{model_id}` \
-                 (pass --no-dflash or ENGINE_DFLASH=0 to opt out)."
+                 (pass --no-dflash to opt out)."
             );
             return Some((resolved, 0));
         }
@@ -477,11 +409,7 @@ impl AutoHardwareProfile {
             }
         }
         let backend = Self::backend_name(device);
-        let sm_cap = hanzo_engine::cuda_device_compute_cap(device).or_else(|| {
-            std::env::var("CUDA_COMPUTE_CAP")
-                .ok()
-                .and_then(|v| v.trim().parse::<u32>().ok())
-        });
+        let sm_cap = hanzo_engine::cuda_device_compute_cap(device);
         Self::for_backend(backend, sm_cap, cfg!(target_os = "ios"))
     }
 
@@ -490,7 +418,6 @@ impl AutoHardwareProfile {
     /// Xe2/Xe3 unified-memory iGPUs, AMD RDNA APUs/dGPUs, NVIDIA, and Apple/MoltenVK).
     pub fn for_vulkan_device(info: &VulkanDeviceInfo) -> Self {
         let lsa = active_lsa_profile();
-        let dflash_auto_discover = !dflash_env_disabled();
         let effort_loops = hanzo_engine::recurrence::effort_loops_enabled();
         let sparse_cfg = SparseKvTierConfig::for_backend("vulkan", None, false);
         let sparse_kv_tier = SparseKvTierProfile::from_config(&sparse_cfg);
@@ -503,8 +430,8 @@ impl AutoHardwareProfile {
             recommended_max_seqs: info.recommended_max_seqs(),
             lsa,
             sparse_kv_tier,
-            dflash_auto_discover,
-            decode_graphs: !vulkan_graphs_env_disabled(),
+            dflash_auto_discover: true,
+            decode_graphs: true,
             chunked_wy_gdn: true,
             qsa_sparse_prefill: true,
             effort_loops,
@@ -519,7 +446,6 @@ impl AutoHardwareProfile {
     /// Strix Halo RDNA3.5 `gfx115x`, and RDNA3 `gfx110x`).
     pub fn for_rocm_device(info: &RocmDeviceInfo) -> Self {
         let lsa = active_lsa_profile();
-        let dflash_auto_discover = !dflash_env_disabled();
         let effort_loops = hanzo_engine::recurrence::effort_loops_enabled();
         let sparse_cfg = SparseKvTierConfig::for_backend("rocm", None, false);
         let sparse_kv_tier = SparseKvTierProfile::from_config(&sparse_cfg);
@@ -532,7 +458,7 @@ impl AutoHardwareProfile {
             recommended_max_seqs: info.recommended_max_seqs(),
             lsa,
             sparse_kv_tier,
-            dflash_auto_discover,
+            dflash_auto_discover: true,
             decode_graphs: true,
             chunked_wy_gdn: true,
             qsa_sparse_prefill: true,
@@ -555,16 +481,12 @@ impl AutoHardwareProfile {
         } else {
             "cpu"
         };
-        let sm_cap = std::env::var("CUDA_COMPUTE_CAP")
-            .ok()
-            .and_then(|v| v.trim().parse::<u32>().ok());
-        Self::for_backend(backend, sm_cap, cfg!(target_os = "ios"))
+        Self::for_backend(backend, None, cfg!(target_os = "ios"))
     }
 
     /// Pure deterministic profile constructor (unit-tested across all 6 hardware classes).
     pub fn for_backend(backend: &str, cuda_sm_cap: Option<u32>, is_ios: bool) -> Self {
         let lsa = active_lsa_profile();
-        let dflash_auto_discover = !dflash_env_disabled();
         let effort_loops = hanzo_engine::recurrence::effort_loops_enabled();
         let sparse_cfg = SparseKvTierConfig::for_backend(backend, cuda_sm_cap, is_ios);
         let sparse_kv_tier = SparseKvTierProfile::from_config(&sparse_cfg);
@@ -587,8 +509,8 @@ impl AutoHardwareProfile {
                     recommended_max_seqs,
                     lsa,
                     sparse_kv_tier,
-                    dflash_auto_discover,
-                    decode_graphs: !cuda_graphs_env_disabled(),
+                    dflash_auto_discover: true,
+                    decode_graphs: hanzo_engine::cuda_decode_graphs_enabled_for_sm(cuda_sm_cap),
                     chunked_wy_gdn: true,
                     qsa_sparse_prefill: true,
                     effort_loops,
@@ -604,7 +526,7 @@ impl AutoHardwareProfile {
                 recommended_max_seqs: 2,
                 lsa,
                 sparse_kv_tier,
-                dflash_auto_discover,
+                dflash_auto_discover: true,
                 decode_graphs: false,
                 chunked_wy_gdn: true,
                 qsa_sparse_prefill: true,
@@ -620,7 +542,7 @@ impl AutoHardwareProfile {
                 recommended_max_seqs: 8,
                 lsa,
                 sparse_kv_tier,
-                dflash_auto_discover,
+                dflash_auto_discover: true,
                 decode_graphs: false,
                 chunked_wy_gdn: true,
                 qsa_sparse_prefill: true,
@@ -636,7 +558,7 @@ impl AutoHardwareProfile {
                 recommended_max_seqs: 16,
                 lsa,
                 sparse_kv_tier,
-                dflash_auto_discover,
+                dflash_auto_discover: true,
                 decode_graphs: true,
                 chunked_wy_gdn: true,
                 qsa_sparse_prefill: true,
@@ -655,8 +577,8 @@ impl AutoHardwareProfile {
                 recommended_max_seqs: 8,
                 lsa,
                 sparse_kv_tier,
-                dflash_auto_discover,
-                decode_graphs: !vulkan_graphs_env_disabled(),
+                dflash_auto_discover: true,
+                decode_graphs: true,
                 chunked_wy_gdn: true,
                 qsa_sparse_prefill: true,
                 effort_loops,
@@ -671,7 +593,7 @@ impl AutoHardwareProfile {
                 recommended_max_seqs: 4,
                 lsa,
                 sparse_kv_tier,
-                dflash_auto_discover,
+                dflash_auto_discover: true,
                 decode_graphs: false,
                 chunked_wy_gdn: false,
                 qsa_sparse_prefill: false,
@@ -684,8 +606,7 @@ impl AutoHardwareProfile {
 
     /// Resolve the effective [`PagedCacheType`] for this hardware profile and workload:
     /// 1. Explicit non-`Auto` CLI/API `requested` (`--pa-cache-type q4|q3|fp8|int8`) always wins.
-    /// 2. Explicit `ENGINE_KV_CACHE_DTYPE` / `HANZO_KV_CACHE_DTYPE` env override wins next.
-    /// 3. Zero-config auto-selection for high-concurrency / long-context workloads:
+    /// 2. Zero-config auto-selection for high-concurrency / long-context workloads:
     ///    - `total_tokens >= 1M` (e.g. multi-session 512K+ or 1M+ aggregate) -> `Q3` (3-bit Polar/TurboQuant)
     ///    - `context_len >= 128K` or `total_tokens >= 256K` -> `Q4` (4-bit RHT + group-64 LM4)
     ///    - Otherwise preserves `Auto` (full precision / backend default).
@@ -695,36 +616,8 @@ impl AutoHardwareProfile {
         target_context_len: Option<usize>,
         max_seqs: usize,
     ) -> PagedCacheType {
-        self.resolve_kv_cache_type_with_env(
-            requested,
-            kv_cache_dtype_env_override(),
-            target_context_len,
-            max_seqs,
-        )
-    }
-
-    /// Record the KV cache type the engine will actually use, so the startup banner
-    /// and `/observe` report it instead of the hardware recommendation. Below the
-    /// Q4/Q3 tiers `resolve_kv_cache_type` returns `Auto` (full precision), while
-    /// `kv_cache_dtype` may still hold the profile's recommendation (`F8E4M3` on
-    /// sm >= 89).
-    pub fn set_effective_kv_cache_type(&mut self, effective: PagedCacheType) {
-        self.kv_cache_dtype = kv_cache_type_label(effective).to_string();
-    }
-
-    /// Deterministic testable core of [`Self::resolve_kv_cache_type`].
-    pub fn resolve_kv_cache_type_with_env(
-        &self,
-        requested: PagedCacheType,
-        env_override: Option<PagedCacheType>,
-        target_context_len: Option<usize>,
-        max_seqs: usize,
-    ) -> PagedCacheType {
         if requested != PagedCacheType::Auto {
             return requested;
-        }
-        if let Some(ov) = env_override {
-            return ov;
         }
         let ctx = target_context_len.unwrap_or(0);
         let seqs = max_seqs.max(1);
@@ -739,15 +632,19 @@ impl AutoHardwareProfile {
         PagedCacheType::Auto
     }
 
+    /// Record the KV cache type the engine will actually use, so the startup banner
+    /// and `/observe` report it instead of the hardware recommendation. Below the
+    /// Q4/Q3 tiers `resolve_kv_cache_type` returns `Auto` (full precision), while
+    /// `kv_cache_dtype` may still hold the profile's recommendation (`F8E4M3` on
+    /// sm >= 89).
+    pub fn set_effective_kv_cache_type(&mut self, effective: PagedCacheType) {
+        self.kv_cache_dtype = kv_cache_type_label(effective).to_string();
+    }
+
     /// Install the zero-config [`SparseKvTierConfig`] resolved for this hardware profile into
-    /// the engine-wide active config slot (unless explicitly opted out via
-    /// `ENGINE_SPARSE_KV_TIER=0`).
+    /// the engine-wide active config slot.
     pub fn apply_runtime_defaults(&self, device: &Device) {
-        let sm_cap = hanzo_engine::cuda_device_compute_cap(device).or_else(|| {
-            std::env::var("CUDA_COMPUTE_CAP")
-                .ok()
-                .and_then(|v| v.trim().parse::<u32>().ok())
-        });
+        let sm_cap = hanzo_engine::cuda_device_compute_cap(device);
         let cfg = SparseKvTierConfig::for_backend(&self.backend, sm_cap, cfg!(target_os = "ios"));
         SparseKvTierConfig::set_global(cfg);
         ACTIVE_PROFILES
@@ -849,17 +746,33 @@ mod tests {
 
     #[test]
     fn auto_profile_covers_all_hardware_classes() {
-        let blackwell = AutoHardwareProfile::for_backend("cuda", Some(121), false);
-        assert_eq!(blackwell.profile_name, "nvidia-blackwell-cuda");
-        assert_eq!(blackwell.kv_cache_dtype, "F8E4M3");
-        assert!(blackwell.paged_attn_default);
-        assert!(blackwell.decode_graphs);
-        assert!(blackwell.chunked_wy_gdn);
-        assert!(blackwell.qsa_sparse_prefill);
+        let blackwell_gb10 = AutoHardwareProfile::for_backend("cuda", Some(121), false);
+        assert_eq!(blackwell_gb10.profile_name, "nvidia-blackwell-cuda");
+        assert_eq!(blackwell_gb10.kv_cache_dtype, "F8E4M3");
+        assert!(blackwell_gb10.paged_attn_default);
+        assert!(!blackwell_gb10.decode_graphs);
+        assert!(blackwell_gb10.dflash_auto_discover);
+        assert!(blackwell_gb10.chunked_wy_gdn);
+        assert!(blackwell_gb10.qsa_sparse_prefill);
+
+        for sm in [100, 120] {
+            let blackwell_dc = AutoHardwareProfile::for_backend("cuda", Some(sm), false);
+            assert_eq!(blackwell_dc.profile_name, "nvidia-blackwell-cuda");
+            assert_eq!(blackwell_dc.kv_cache_dtype, "F8E4M3");
+            assert!(blackwell_dc.decode_graphs);
+        }
+
+        for sm in [89, 90] {
+            let ada_hopper = AutoHardwareProfile::for_backend("cuda", Some(sm), false);
+            assert_eq!(ada_hopper.profile_name, "nvidia-ada-hopper-cuda");
+            assert_eq!(ada_hopper.kv_cache_dtype, "F8E4M3");
+            assert!(ada_hopper.decode_graphs);
+        }
 
         let ampere = AutoHardwareProfile::for_backend("cuda", Some(80), false);
         assert_eq!(ampere.profile_name, "nvidia-ampere-cuda");
         assert_eq!(ampere.kv_cache_dtype, "Auto");
+        assert!(ampere.decode_graphs);
 
         let metal = AutoHardwareProfile::for_backend("metal", None, false);
         assert_eq!(metal.profile_name, "apple-silicon-metal");
@@ -877,11 +790,13 @@ mod tests {
         let vulkan = AutoHardwareProfile::for_backend("vulkan", None, false);
         assert_eq!(vulkan.profile_name, "vulkan-generic");
         assert!(vulkan.vulkan.is_none());
+        assert!(vulkan.decode_graphs);
         assert!(vulkan.qsa_sparse_prefill);
 
         let cpu = AutoHardwareProfile::for_backend("cpu", None, false);
         assert_eq!(cpu.profile_name, "cpu-portable");
         assert!(!cpu.paged_attn_default);
+        assert!(!cpu.decode_graphs);
     }
 
     #[test]
@@ -898,7 +813,7 @@ mod tests {
         let found = auto_discover_dflash_with_roots(&model_str, None, false, None, &[]);
         assert_eq!(found, Some((dflash_dir.to_string_lossy().to_string(), 0)));
 
-        // Disabled via --no-dflash / ENGINE_DFLASH=0 -> None
+        // Disabled via --no-dflash -> None
         assert_eq!(
             auto_discover_dflash_with_roots(&model_str, None, true, None, &[]),
             None
@@ -985,16 +900,14 @@ mod tests {
         // resolves to Auto (full precision); the profile must then report Auto.
         let mut blackwell = AutoHardwareProfile::for_backend("cuda", Some(121), false);
         assert_eq!(blackwell.kv_cache_dtype, "F8E4M3");
-        let effective =
-            blackwell.resolve_kv_cache_type_with_env(PagedCacheType::Auto, None, Some(40_960), 4);
+        let effective = blackwell.resolve_kv_cache_type(PagedCacheType::Auto, Some(40_960), 4);
         assert_eq!(effective, PagedCacheType::Auto);
         blackwell.set_effective_kv_cache_type(effective);
         assert_eq!(blackwell.kv_cache_dtype, "Auto");
 
         // Long context resolves to Q4 and is reported as such.
         let mut long_ctx = AutoHardwareProfile::for_backend("cuda", Some(121), false);
-        let effective =
-            long_ctx.resolve_kv_cache_type_with_env(PagedCacheType::Auto, None, Some(131_072), 1);
+        let effective = long_ctx.resolve_kv_cache_type(PagedCacheType::Auto, Some(131_072), 1);
         long_ctx.set_effective_kv_cache_type(effective);
         assert_eq!(long_ctx.kv_cache_dtype, "Q4");
     }
@@ -1009,70 +922,35 @@ mod tests {
         for profile in [&metal, &blackwell, &rocm, &vulkan] {
             // Short context / default -> Auto
             assert_eq!(
-                profile.resolve_kv_cache_type_with_env(PagedCacheType::Auto, None, Some(32_768), 4),
+                profile.resolve_kv_cache_type(PagedCacheType::Auto, Some(32_768), 4),
                 PagedCacheType::Auto
             );
             // High-concurrency / >=128K context -> Q4
             assert_eq!(
-                profile.resolve_kv_cache_type_with_env(
-                    PagedCacheType::Auto,
-                    None,
-                    Some(131_072),
-                    1
-                ),
+                profile.resolve_kv_cache_type(PagedCacheType::Auto, Some(131_072), 1),
                 PagedCacheType::Q4
             );
             assert_eq!(
-                profile.resolve_kv_cache_type_with_env(PagedCacheType::Auto, None, Some(65_536), 4),
+                profile.resolve_kv_cache_type(PagedCacheType::Auto, Some(65_536), 4),
                 PagedCacheType::Q4
             );
             // Ultra-long / 1M+ aggregate token demand -> Q3 Polar/TurboQuant
             assert_eq!(
-                profile.resolve_kv_cache_type_with_env(
-                    PagedCacheType::Auto,
-                    None,
-                    Some(1_048_576),
-                    1
-                ),
+                profile.resolve_kv_cache_type(PagedCacheType::Auto, Some(1_048_576), 1),
                 PagedCacheType::Q3
             );
             assert_eq!(
-                profile.resolve_kv_cache_type_with_env(
-                    PagedCacheType::Auto,
-                    None,
-                    Some(524_288),
-                    2
-                ),
+                profile.resolve_kv_cache_type(PagedCacheType::Auto, Some(524_288), 2),
                 PagedCacheType::Q3
             );
-            // Explicit CLI override always wins over env and auto heuristics
+            // Explicit CLI override always wins over auto heuristics
             assert_eq!(
-                profile.resolve_kv_cache_type_with_env(
-                    PagedCacheType::F8E4M3,
-                    Some(PagedCacheType::Q3),
-                    Some(1_048_576),
-                    4
-                ),
+                profile.resolve_kv_cache_type(PagedCacheType::F8E4M3, Some(1_048_576), 4),
                 PagedCacheType::F8E4M3
             );
-            // Env override wins when CLI is Auto
             assert_eq!(
-                profile.resolve_kv_cache_type_with_env(
-                    PagedCacheType::Auto,
-                    Some(PagedCacheType::Q4),
-                    Some(4_096),
-                    1
-                ),
+                profile.resolve_kv_cache_type(PagedCacheType::Q4, Some(4_096), 1),
                 PagedCacheType::Q4
-            );
-            assert_eq!(
-                profile.resolve_kv_cache_type_with_env(
-                    PagedCacheType::Auto,
-                    Some(PagedCacheType::Auto),
-                    Some(1_048_576),
-                    4
-                ),
-                PagedCacheType::Auto
             );
         }
     }

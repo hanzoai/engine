@@ -23,9 +23,9 @@ use crate::paged_attention::{
 use crate::pipeline::chat_template::{calculate_eos_tokens, BeginEndUnkPadTok, GenerationConfig};
 #[cfg(feature = "cuda")]
 use crate::pipeline::cuda_graph::{
-    capture_cuda_graph_with_output, cuda_decode_graphs_enabled, cuda_prefill_graphs_enabled,
-    zen6_cuda_decode_graphs_enabled, CudaDecodeGraphKey, CudaDecodeGraphMetadataBuffers,
-    CudaGraphHandle, CUDA_DECODE_GRAPH_CACHE_CAPACITY,
+    capture_cuda_graph_with_output, cuda_decode_graphs_enabled_for_device,
+    cuda_prefill_graphs_enabled, zen6_cuda_decode_graphs_enabled, CudaDecodeGraphKey,
+    CudaDecodeGraphMetadataBuffers, CudaGraphHandle, CUDA_DECODE_GRAPH_CACHE_CAPACITY,
 };
 use crate::pipeline::loaders::DeviceMappedModelLoader;
 #[cfg(feature = "rocm")]
@@ -257,7 +257,7 @@ impl Model {
 /// post-budget sparse steps eagerly). Deepseek2's paged materialized-MLA path is
 /// stable. Deepseek4 stays excluded because graph capture currently regresses its
 /// kernel-bound decode. Llama has a separate runtime-specific support test.
-/// `Model::Zen6` is default-on for CUDA decode graphs (`ENGINE_ZEN6_CUDA_GRAPHS=0` opts out)
+/// `Model::Zen6` is default-on for hardware-autotuned CUDA/ROCm decode graphs
 /// with staged PLE n-gram `Var`, QSA boundary guard, recurrent-slot and recurrence-pass keying,
 /// and FP8 KV warmup deferral.
 #[allow(dead_code)]
@@ -1336,7 +1336,7 @@ impl Loader for GGUFLoader {
             model.variant_name(),
             pipeline_mapper.get_unique_devices().len() <= 1
                 && model.variant_supports_decode_graph_static(),
-            cuda_decode_graphs_enabled(),
+            cuda_decode_graphs_enabled_for_device(device),
             model.graph_single_seq_only(),
         );
         #[cfg(feature = "rocm")]
@@ -1557,7 +1557,7 @@ impl MetadataMixin for GGUFPipeline {
         #[cfg(feature = "cuda")]
         {
             // The engine calls cleanup while its CUDA worker is still alive.
-            // Report the observed path, not just the CUDA_GRAPHS env toggle.
+            // Report the observed path alongside hardware-autotuned eligibility.
             let mut state = self
                 .cuda_decode_graph
                 .lock()
@@ -1566,7 +1566,7 @@ impl MetadataMixin for GGUFPipeline {
                 "cuda_decode_graph summary: model={} eligible={} enabled={} single_seq_only={} captures={} replays={} evictions={} eager_steps={} disabled={}",
                 self.model.variant_name(),
                 self.model_supports_decode_graph(),
-                cuda_decode_graphs_enabled(),
+                cuda_decode_graphs_enabled_for_device(&self.device()),
                 self.model.graph_single_seq_only(),
                 state.captures,
                 state.replays,
@@ -1773,7 +1773,7 @@ impl GGUFPipeline {
             zen7_telemetry::record_decode_graph_fallback(FallbackReason::PrefillOrCachedTokens);
             return Ok(None);
         }
-        if !cuda_decode_graphs_enabled()
+        if !cuda_decode_graphs_enabled_for_device(input_ids.device())
             || !self.model_supports_decode_graph()
             || metadata.disable_cuda_graphs
             || !input_ids.device().is_cuda()

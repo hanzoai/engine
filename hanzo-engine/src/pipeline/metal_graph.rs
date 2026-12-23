@@ -39,7 +39,7 @@
 //!
 //! * [`MetalDecodeGraphKey`]   ~ `CudaDecodeGraphKey`
 //! * [`MetalDecodeGraphMetadataBuffers`] ~ `CudaDecodeGraphMetadataBuffers`
-//! * [`metal_decode_graphs_enabled`] (gated on `METAL_GRAPHS`)
+//! * [`metal_decode_graphs_enabled`] (hardware-autotuned default on)
 //!
 //! The pipeline gate in `normal.rs` mirrors the CUDA gate one-for-one behind
 //! `#[cfg(feature = "metal")]`: `metal_decode_graphs_enabled()` +
@@ -520,8 +520,8 @@ impl MetalDecodeGraphMetadataBuffers {
     }
 }
 
-/// Whether Metal decode graphs are enabled. Gated on `METAL_GRAPHS`
-/// (default on), mirroring `cuda_decode_graphs_enabled`.
+/// Whether Metal decode graphs are enabled (hardware-autotuned default on),
+/// mirroring `cuda_decode_graphs_enabled`.
 pub(crate) fn metal_decode_graphs_enabled() -> bool {
     crate::perf_flags::metal_graphs_enabled()
 }

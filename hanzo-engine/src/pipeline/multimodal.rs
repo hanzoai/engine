@@ -21,7 +21,7 @@ use crate::pipeline::chat_template::{
 };
 #[cfg(feature = "cuda")]
 use crate::pipeline::cuda_graph::{
-    capture_cuda_graph_with_output, cuda_decode_graphs_enabled, CudaDecodeGraphKey,
+    capture_cuda_graph_with_output, cuda_decode_graphs_enabled_for_device, CudaDecodeGraphKey,
     CudaDecodeGraphMetadataBuffers, CudaGraphHandle, CUDA_DECODE_GRAPH_CACHE_CAPACITY,
 };
 use crate::pipeline::llg::build_llg_factory;
@@ -1233,7 +1233,9 @@ impl MultimodalPipeline {
         paged_attn_meta: Option<(Vec<(Tensor, Tensor)>, &PagedAttentionInputMetadata)>,
         flash_meta: &FlashParams,
     ) -> hanzo_ml::Result<Option<Tensor>> {
-        if !cuda_decode_graphs_enabled() || !self.model.supports_cuda_decode_graphs() {
+        if !cuda_decode_graphs_enabled_for_device(input_ids.device())
+            || !self.model.supports_cuda_decode_graphs()
+        {
             return Ok(None);
         }
         if self.model.has_speculative_proposer() {

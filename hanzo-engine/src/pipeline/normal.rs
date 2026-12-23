@@ -28,7 +28,7 @@ use crate::paged_attention::{calculate_cache_config, AttentionImplementation, Ca
 use crate::pipeline::chat_template::{calculate_eos_tokens, GenerationConfig};
 #[cfg(feature = "cuda")]
 use crate::pipeline::cuda_graph::{
-    capture_cuda_graph_with_output, cuda_decode_graphs_enabled, CudaDecodeGraphKey,
+    capture_cuda_graph_with_output, cuda_decode_graphs_enabled_for_device, CudaDecodeGraphKey,
     CudaDecodeGraphMetadataBuffers, CudaGraphHandle, CUDA_DECODE_GRAPH_CACHE_CAPACITY,
 };
 use crate::pipeline::isq::{UqffFullSer, WeightLoadingMode, WeightLoadingState};
@@ -1193,7 +1193,7 @@ impl Loader for NormalLoader {
             "cuda_decode_graph eligibility: model={} eligible={} enabled={} single_seq_only={}",
             self.model_id,
             model.supports_cuda_decode_graphs(),
-            cuda_decode_graphs_enabled(),
+            cuda_decode_graphs_enabled_for_device(model.device()),
             model.cuda_decode_graph_single_seq_only(),
         );
         admission_lease.commit();
@@ -1376,7 +1376,7 @@ impl MetadataMixin for NormalPipeline {
                 "cuda_decode_graph summary: model={} eligible={} enabled={} single_seq_only={} captures={} replays={} evictions={} eager_steps={} disabled={}",
                 self.model_id,
                 self.model.supports_cuda_decode_graphs(),
-                cuda_decode_graphs_enabled(),
+                cuda_decode_graphs_enabled_for_device(self.model.device()),
                 self.model.cuda_decode_graph_single_seq_only(),
                 state.captures,
                 state.replays,
@@ -1510,7 +1510,7 @@ impl NormalPipeline {
             zen7_telemetry::record_decode_graph_fallback(FallbackReason::PrefillOrCachedTokens);
             return Ok(None);
         }
-        if !cuda_decode_graphs_enabled()
+        if !cuda_decode_graphs_enabled_for_device(input_ids.device())
             || !self.model.supports_cuda_decode_graphs()
             || metadata.disable_cuda_graphs
             || !input_ids.device().is_cuda()

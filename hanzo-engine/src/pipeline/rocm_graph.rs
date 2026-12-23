@@ -633,16 +633,7 @@ pub(crate) fn rocm_decode_graphs_enabled() -> bool {
 }
 
 pub(crate) fn zen6_rocm_decode_graphs_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        match crate::engine_env_var("ENGINE_ZEN6_ROCM_GRAPHS", "HANZO_ZEN6_ROCM_GRAPHS") {
-            Ok(v) => !matches!(
-                v.trim(),
-                "0" | "false" | "FALSE" | "no" | "NO" | "off" | "OFF"
-            ),
-            Err(_) => true,
-        }
-    })
+    rocm_decode_graphs_enabled()
 }
 
 /// If the stream is mid-capture, end (and discard) the capture so a failed

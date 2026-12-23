@@ -498,6 +498,7 @@ pub use files::{
     RequestedFile, MODEL_INLINE_BYTES, WIRE_EMBED_LIMIT_BYTES,
 };
 pub use paged_attention::{MemoryGpuConfig, PagedAttentionConfig, PagedCacheType};
+pub use perf_flags::{cuda_decode_graphs_enabled_for_device, cuda_decode_graphs_enabled_for_sm};
 pub use pipeline::hf::{
     force_hf_hub_offline, hf_home_dir, hf_hub_cache_dir, hf_token_path, is_hf_hub_offline,
     probe_hf_repo_files, HF_HUB_OFFLINE_ENV,

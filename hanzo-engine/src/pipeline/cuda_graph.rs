@@ -816,20 +816,18 @@ pub(crate) fn cuda_decode_graphs_enabled() -> bool {
     crate::perf_flags::cuda_graphs_enabled()
 }
 
+pub(crate) fn cuda_decode_graphs_enabled_for_device(device: &Device) -> bool {
+    #[cfg(feature = "cuda")]
+    if hanzo_ml::quantized::cuda::cuda_profile_enabled() {
+        return false;
+    }
+    crate::perf_flags::cuda_decode_graphs_enabled_for_device(device)
+}
+
 /// Gate for `Zen6` / Zen 7 CUDA decode graphs (both NVFP4 safetensors and GGUF).
-/// Default-on after SM121a hardware qualification; set `ENGINE_ZEN6_CUDA_GRAPHS=0`
-/// (or `HANZO_ZEN6_CUDA_GRAPHS=0` / `ENGINE_CUDA_GRAPHS=0`) to force eager decode.
+/// Routes directly through hardware-autotuned CUDA decode graph policy (no env vars).
 pub(crate) fn zen6_cuda_decode_graphs_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        match crate::engine_env_var("ENGINE_ZEN6_CUDA_GRAPHS", "HANZO_ZEN6_CUDA_GRAPHS") {
-            Ok(v) => !matches!(
-                v.trim(),
-                "0" | "false" | "FALSE" | "no" | "NO" | "off" | "OFF"
-            ),
-            Err(_) => true,
-        }
-    })
+    cuda_decode_graphs_enabled()
 }
 
 pub(crate) fn cuda_prefill_graphs_enabled() -> bool {
