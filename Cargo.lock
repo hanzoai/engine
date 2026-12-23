@@ -617,6 +617,7 @@ dependencies = [
  "cfg-if",
  "constant_time_eq",
  "cpufeatures 0.3.2",
+ "rayon-core",
 ]
 
 [[package]]
@@ -2595,6 +2596,7 @@ version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2d1f04709a8ac06e8e8042875a3c466cc4832d3c1a18dbcb9dba3c6e83046bc"
 dependencies = [
+ "bytemuck",
  "half",
  "num-traits",
  "rand 0.9.5",
@@ -3725,6 +3727,8 @@ name = "hanzo-quant"
 version = "1.7.121"
 dependencies = [
  "anyhow",
+ "blake3",
+ "bytemuck",
  "byteorder",
  "clap",
  "cuda-async",

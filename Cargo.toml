@@ -89,6 +89,7 @@ reqwest = { version = "0.13.1", default-features = false, features = [
     "http2",
 ] }
 base64 = "0.22.1"
+blake3 = { version = "1.8.9", features = ["rayon"] }
 sha2 = "0.10.9"
 ed25519-dalek = { version = "2.1.1", default-features = false, features = ["rand_core"] }
 ml-dsa = "0.1"

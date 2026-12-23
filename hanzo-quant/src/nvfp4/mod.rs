@@ -174,131 +174,86 @@ fn log_nvfp4_backend_once(kind: &'static str, backend: &'static str, layout: Opt
     }
 }
 
-/// Minimal zero-dependency SHA-256 (FIPS 180-4) used to content-address GPU NVFP4 expert banks
-/// across multi-model slots (e.g. `zen7`, `zen7-coder`, `zen7-cyber`) without adding crate deps.
-#[derive(Debug)]
-struct Sha256Mini {
-    state: [u32; 8],
-    buf: [u8; 64],
-    buf_len: usize,
-    total_len: u64,
+/// Hash a contiguous byte slice in parallel with SIMD-accelerated BLAKE3 (`rayon` Merkle tree).
+/// Produces the canonical 256-bit BLAKE3 digest deterministically regardless of thread count.
+fn blake3_hash_slice(bytes: &[u8]) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update_rayon(bytes);
+    *hasher.finalize().as_bytes()
 }
 
-impl Sha256Mini {
-    const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
-        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
-        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
-        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
-        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
-        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
-        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
-        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
-        0xc67178f2,
-    ];
+/// Content-address an assembled NVFP4 fused-expert bank (`w13`, `w13_sc`, `w2`, `w2_sc` and
+/// per-expert global/input scales) into a deterministic 256-bit BLAKE3 digest.
+///
+/// Each large weight/scale buffer is hashed at chunk offset 0 via `blake3::Hasher::update_rayon`
+/// (SIMD NEON/AVX2/AVX-512 + multi-core Rayon Merkle tree) with zero-copy `F8E4M3` byte
+/// reinterpretation (`bytemuck::cast_slice`), then combined with explicit domain separation and
+/// length prefixes into the final 32-byte digest.
+#[cfg_attr(
+    not(all(feature = "cuda", has_nvfp4_cutlass_kernels)),
+    allow(dead_code)
+)]
+#[allow(clippy::too_many_arguments)]
+fn nvfp4_fused_bank_digest(
+    w13: &[u8],
+    w13_sc: &[float8::F8E4M3],
+    w2: &[u8],
+    w2_sc: &[float8::F8E4M3],
+    g13: &[f32],
+    i13: &[f32],
+    g2: &[f32],
+    i2: &[f32],
+) -> [u8; 32] {
+    let w13_h = blake3_hash_slice(w13);
+    let w13_sc_bytes: &[u8] = bytemuck::cast_slice(w13_sc);
+    let w13_sc_h = blake3_hash_slice(w13_sc_bytes);
+    let w2_h = blake3_hash_slice(w2);
+    let w2_sc_bytes: &[u8] = bytemuck::cast_slice(w2_sc);
+    let w2_sc_h = blake3_hash_slice(w2_sc_bytes);
 
-    fn new() -> Self {
-        Self {
-            state: [
-                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-                0x5be0cd19,
-            ],
-            buf: [0u8; 64],
-            buf_len: 0,
-            total_len: 0,
+    let mut root = blake3::Hasher::new();
+    root.update(b"hanzo-nvfp4-fused-bank-v1");
+    root.update(&(w13.len() as u64).to_le_bytes());
+    root.update(&w13_h);
+    root.update(&(w13_sc_bytes.len() as u64).to_le_bytes());
+    root.update(&w13_sc_h);
+    root.update(&(w2.len() as u64).to_le_bytes());
+    root.update(&w2_h);
+    root.update(&(w2_sc_bytes.len() as u64).to_le_bytes());
+    root.update(&w2_sc_h);
+    for slice in [g13, i13, g2, i2] {
+        root.update(&(slice.len() as u64).to_le_bytes());
+        for v in slice {
+            root.update(&v.to_bits().to_le_bytes());
         }
     }
+    *root.finalize().as_bytes()
+}
 
-    fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
-        let mut w = [0u32; 64];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes([
-                block[i * 4],
-                block[i * 4 + 1],
-                block[i * 4 + 2],
-                block[i * 4 + 3],
-            ]);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let t1 = h
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(Self::K[i])
-                .wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let t2 = s0.wrapping_add(maj);
-            h = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(t1);
-            d = c;
-            c = b;
-            b = a;
-            a = t1.wrapping_add(t2);
-        }
-        state[0] = state[0].wrapping_add(a);
-        state[1] = state[1].wrapping_add(b);
-        state[2] = state[2].wrapping_add(c);
-        state[3] = state[3].wrapping_add(d);
-        state[4] = state[4].wrapping_add(e);
-        state[5] = state[5].wrapping_add(f);
-        state[6] = state[6].wrapping_add(g);
-        state[7] = state[7].wrapping_add(h);
-    }
+/// Content-address an assembled NVFP4 stacked-expert bank (`q`, `sc`, `input_scale`, `global`)
+/// into a deterministic 256-bit BLAKE3 digest with zero-copy `F8E4M3` byte reinterpretation.
+fn nvfp4_stacked_bank_digest(
+    q: &[u8],
+    sc: &[float8::F8E4M3],
+    input_scale: f32,
+    global: &[f32],
+) -> [u8; 32] {
+    let q_h = blake3_hash_slice(q);
+    let sc_bytes: &[u8] = bytemuck::cast_slice(sc);
+    let sc_h = blake3_hash_slice(sc_bytes);
 
-    fn update(&mut self, mut data: &[u8]) {
-        self.total_len = self.total_len.wrapping_add(data.len() as u64);
-        if self.buf_len > 0 {
-            let take = (64 - self.buf_len).min(data.len());
-            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
-            self.buf_len += take;
-            data = &data[take..];
-            if self.buf_len == 64 {
-                let blk = self.buf;
-                Self::compress(&mut self.state, &blk);
-                self.buf_len = 0;
-            }
-        }
-        while data.len() >= 64 {
-            let blk: [u8; 64] = data[..64].try_into().unwrap();
-            Self::compress(&mut self.state, &blk);
-            data = &data[64..];
-        }
-        if !data.is_empty() {
-            self.buf[..data.len()].copy_from_slice(data);
-            self.buf_len = data.len();
-        }
+    let mut root = blake3::Hasher::new();
+    root.update(b"hanzo-nvfp4-stacked-bank-v1");
+    root.update(&(q.len() as u64).to_le_bytes());
+    root.update(&q_h);
+    root.update(&(sc_bytes.len() as u64).to_le_bytes());
+    root.update(&sc_h);
+    root.update(&input_scale.to_bits().to_le_bytes());
+    root.update(&(global.len() as u64).to_le_bytes());
+    for g in global {
+        root.update(&g.to_bits().to_le_bytes());
     }
-
-    fn finalize(mut self) -> [u8; 32] {
-        let bit_len = self.total_len.wrapping_mul(8);
-        self.update(&[0x80]);
-        if self.buf_len > 56 {
-            let pad = [0u8; 64];
-            self.update(&pad[..64 - self.buf_len]);
-        }
-        let pad = [0u8; 56];
-        self.update(&pad[..56 - self.buf_len]);
-        self.update(&bit_len.to_be_bytes());
-        let mut out = [0u8; 32];
-        for (i, w) in self.state.iter().enumerate() {
-            out[i * 4..(i + 1) * 4].copy_from_slice(&w.to_be_bytes());
-        }
-        out
-    }
+    *root.finalize().as_bytes()
 }
 
 #[derive(Clone, Hash, PartialEq, Eq)]
@@ -571,23 +526,23 @@ impl Nvfp4FusedExperts {
             // ONE resident GPU bank via the canonical single-flight `Weak<Nvfp4FusedExperts>`
             // registry (0 bytes extra VRAM, zero TOCTOU double-upload race).
             let bank_bytes = w13_buf.len() + w13_sc_buf.len() + w2_buf.len() + w2_sc_buf.len();
-            let mut hasher = Sha256Mini::new();
-            hasher.update(&w13_buf);
-            let w13_sc_bytes: Vec<u8> = w13_sc_buf.iter().map(|v| v.to_bits()).collect();
-            hasher.update(&w13_sc_bytes);
-            hasher.update(&w2_buf);
-            let w2_sc_bytes: Vec<u8> = w2_sc_buf.iter().map(|v| v.to_bits()).collect();
-            hasher.update(&w2_sc_bytes);
-            for v in g13.iter().chain(&i13).chain(&g2).chain(&i2) {
-                hasher.update(&v.to_bits().to_le_bytes());
-            }
+            let digest = nvfp4_fused_bank_digest(
+                &w13_buf,
+                &w13_sc_buf,
+                &w2_buf,
+                &w2_sc_buf,
+                &g13,
+                &i13,
+                &g2,
+                &i2,
+            );
             let key = Nvfp4ExpertBankKey {
                 device_key: format!("{:?}", dev.location()),
                 dtype_tag: dtype_tag(dtype),
                 experts,
                 n: inter,
                 k: hidden,
-                digest: hasher.finalize(),
+                digest,
             };
 
             let (arc, hit) = fused_experts_registry().get_or_try_init(key, || {
@@ -1290,21 +1245,14 @@ impl NVFP4Layer {
         }
 
         let bank_bytes = q_buf.len() + sc_buf.len();
-        let mut hasher = Sha256Mini::new();
-        hasher.update(&q_buf);
-        let sc_bytes: Vec<u8> = sc_buf.iter().map(|v| v.to_bits()).collect();
-        hasher.update(&sc_bytes);
-        hasher.update(&input_scale.to_bits().to_le_bytes());
-        for g in &global {
-            hasher.update(&g.to_bits().to_le_bytes());
-        }
+        let digest = nvfp4_stacked_bank_digest(&q_buf, &sc_buf, input_scale, &global);
         let key = Nvfp4ExpertBankKey {
             device_key: format!("{:?}", dev.location()),
             dtype_tag: dtype_tag(dtype),
             experts,
             n,
             k,
-            digest: hasher.finalize(),
+            digest,
         };
 
         let (layer, hit) = stacked_experts_registry().get_or_try_init(key, || {
@@ -2278,5 +2226,173 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
+    }
+
+    #[test]
+    fn nvfp4_bank_digest_determinism_avalanche_and_zero_copy_scales() {
+        // Verify zero-copy bytemuck::cast_slice over F8E4M3 matches to_bits() for all 256 byte values.
+        let all_f8: Vec<float8::F8E4M3> = (0u8..=255).map(float8::F8E4M3::from_bits).collect();
+        let raw_bytes: &[u8] = bytemuck::cast_slice(&all_f8);
+        let bit_bytes: Vec<u8> = all_f8.iter().map(|v| v.to_bits()).collect();
+        assert_eq!(raw_bytes, bit_bytes.as_slice());
+
+        // Construct non-trivial multi-chunk buffers (> 128 KiB so Rayon Merkle splitting runs).
+        let w13: Vec<u8> = (0..512 * 1024)
+            .map(|i| ((i * 31 + 7) % 256) as u8)
+            .collect();
+        let w13_sc: Vec<float8::F8E4M3> = (0..64 * 1024)
+            .map(|i| float8::F8E4M3::from_bits(((i * 17 + 3) % 256) as u8))
+            .collect();
+        let w2: Vec<u8> = (0..256 * 1024)
+            .map(|i| ((i * 53 + 11) % 256) as u8)
+            .collect();
+        let w2_sc: Vec<float8::F8E4M3> = (0..32 * 1024)
+            .map(|i| float8::F8E4M3::from_bits(((i * 29 + 5) % 256) as u8))
+            .collect();
+        let g13 = vec![0.25f32, 0.5, 0.125, 0.75];
+        let i13 = vec![0.1f32, 0.2, 0.3, 0.4];
+        let g2 = vec![0.35f32, 0.65];
+        let i2 = vec![0.15f32, 0.85];
+
+        let base = nvfp4_fused_bank_digest(&w13, &w13_sc, &w2, &w2_sc, &g13, &i13, &g2, &i2);
+        let repeat = nvfp4_fused_bank_digest(&w13, &w13_sc, &w2, &w2_sc, &g13, &i13, &g2, &i2);
+        assert_eq!(base, repeat, "fused bank digest must be deterministic");
+        assert_ne!(base, [0u8; 32]);
+
+        // 1-bit flip in w13
+        let mut w13_flip = w13.clone();
+        let w13_mid = w13_flip.len() / 2;
+        w13_flip[w13_mid] ^= 1;
+        assert_ne!(
+            base,
+            nvfp4_fused_bank_digest(&w13_flip, &w13_sc, &w2, &w2_sc, &g13, &i13, &g2, &i2),
+            "1-bit flip in w13 must change digest"
+        );
+
+        // 1-bit flip in w13_sc
+        let mut w13_sc_flip = w13_sc.clone();
+        let mid = w13_sc_flip.len() / 2;
+        w13_sc_flip[mid] = float8::F8E4M3::from_bits(w13_sc_flip[mid].to_bits() ^ 1);
+        assert_ne!(
+            base,
+            nvfp4_fused_bank_digest(&w13, &w13_sc_flip, &w2, &w2_sc, &g13, &i13, &g2, &i2),
+            "1-bit flip in w13_sc must change digest"
+        );
+
+        // 1-bit flip in w2
+        let mut w2_flip = w2.clone();
+        let w2_last = w2_flip.len() - 1;
+        w2_flip[w2_last] ^= 0x80;
+        assert_ne!(
+            base,
+            nvfp4_fused_bank_digest(&w13, &w13_sc, &w2_flip, &w2_sc, &g13, &i13, &g2, &i2),
+            "1-bit flip in w2 must change digest"
+        );
+
+        // 1-bit flip in w2_sc
+        let mut w2_sc_flip = w2_sc.clone();
+        w2_sc_flip[0] = float8::F8E4M3::from_bits(w2_sc_flip[0].to_bits() ^ 1);
+        assert_ne!(
+            base,
+            nvfp4_fused_bank_digest(&w13, &w13_sc, &w2, &w2_sc_flip, &g13, &i13, &g2, &i2),
+            "1-bit flip in w2_sc must change digest"
+        );
+
+        // 1-bit flip in each scalar scale vector (g13, i13, g2, i2)
+        let mut g13_flip = g13.clone();
+        g13_flip[0] = f32::from_bits(g13_flip[0].to_bits() ^ 1);
+        assert_ne!(
+            base,
+            nvfp4_fused_bank_digest(&w13, &w13_sc, &w2, &w2_sc, &g13_flip, &i13, &g2, &i2)
+        );
+        let mut i13_flip = i13.clone();
+        i13_flip[1] = f32::from_bits(i13_flip[1].to_bits() ^ 1);
+        assert_ne!(
+            base,
+            nvfp4_fused_bank_digest(&w13, &w13_sc, &w2, &w2_sc, &g13, &i13_flip, &g2, &i2)
+        );
+        let mut g2_flip = g2.clone();
+        g2_flip[0] = f32::from_bits(g2_flip[0].to_bits() ^ 1);
+        assert_ne!(
+            base,
+            nvfp4_fused_bank_digest(&w13, &w13_sc, &w2, &w2_sc, &g13, &i13, &g2_flip, &i2)
+        );
+        let mut i2_flip = i2.clone();
+        i2_flip[1] = f32::from_bits(i2_flip[1].to_bits() ^ 1);
+        assert_ne!(
+            base,
+            nvfp4_fused_bank_digest(&w13, &w13_sc, &w2, &w2_sc, &g13, &i13, &g2, &i2_flip)
+        );
+
+        // Stacked bank determinism + 1-bit avalanche on q, sc, input_scale, global.
+        let s_base = nvfp4_stacked_bank_digest(&w13, &w13_sc, 0.5, &g2);
+        assert_eq!(s_base, nvfp4_stacked_bank_digest(&w13, &w13_sc, 0.5, &g2));
+        assert_ne!(
+            s_base,
+            nvfp4_stacked_bank_digest(&w13_flip, &w13_sc, 0.5, &g2)
+        );
+        assert_ne!(
+            s_base,
+            nvfp4_stacked_bank_digest(&w13, &w13_sc_flip, 0.5, &g2)
+        );
+        assert_ne!(
+            s_base,
+            nvfp4_stacked_bank_digest(&w13, &w13_sc, f32::from_bits(0.5f32.to_bits() ^ 1), &g2)
+        );
+        assert_ne!(
+            s_base,
+            nvfp4_stacked_bank_digest(&w13, &w13_sc, 0.5, &g2_flip)
+        );
+
+        // Domain separation: moving 1 byte across segment boundaries must change digest.
+        let d_a = nvfp4_stacked_bank_digest(&[1, 2], &[float8::F8E4M3::from_bits(3)], 1.0, &[]);
+        let d_b = nvfp4_stacked_bank_digest(
+            &[1],
+            &[float8::F8E4M3::from_bits(2), float8::F8E4M3::from_bits(3)],
+            1.0,
+            &[],
+        );
+        assert_ne!(
+            d_a, d_b,
+            "length-prefixed segments must be domain-separated"
+        );
+    }
+
+    #[test]
+    fn nvfp4_bank_digest_throughput_benchmark() {
+        // 64 MiB realistic NVFP4 fused expert bank slice (w13:w2 = 2:1, weights:scales = 8:1).
+        let w13 = vec![0x5Au8; 40 * 1024 * 1024];
+        let w13_sc = vec![float8::F8E4M3::from_bits(0x3C); 5 * 1024 * 1024];
+        let w2 = vec![0xA5u8; 17 * 1024 * 1024];
+        let w2_sc = vec![float8::F8E4M3::from_bits(0x40); 2 * 1024 * 1024];
+        let g13 = vec![0.25f32; 512];
+        let i13 = vec![0.5f32; 512];
+        let g2 = vec![0.25f32; 256];
+        let i2 = vec![0.5f32; 256];
+        let total_bytes = w13.len() + w13_sc.len() + w2.len() + w2_sc.len();
+
+        // Warm up Rayon threadpool once.
+        let d0 = nvfp4_fused_bank_digest(&w13, &w13_sc, &w2, &w2_sc, &g13, &i13, &g2, &i2);
+
+        let iters = 4usize;
+        let t0 = std::time::Instant::now();
+        for _ in 0..iters {
+            let d = nvfp4_fused_bank_digest(&w13, &w13_sc, &w2, &w2_sc, &g13, &i13, &g2, &i2);
+            assert_eq!(d, d0);
+        }
+        let elapsed = t0.elapsed();
+        let total_mb = (total_bytes * iters) as f64 / (1024.0 * 1024.0);
+        let mb_per_sec = total_mb / elapsed.as_secs_f64();
+        let proj_20gb_secs = (20.0 * 1024.0) / mb_per_sec;
+        eprintln!(
+            "nvfp4_fused_bank_digest: {total_mb:.1} MiB in {:.3}s => {mb_per_sec:.1} MiB/s (projected 20 GiB load hash: {proj_20gb_secs:.2}s)",
+            elapsed.as_secs_f64()
+        );
+        // Workspace dev profile uses opt-level=3; BLAKE3+NEON/AVX2+Rayon should easily exceed 500 MiB/s
+        // (vs ~40-50 MiB/s for scalar single-threaded SHA-256).
+        assert!(
+            mb_per_sec > 500.0,
+            "expected > 500 MiB/s from parallel BLAKE3, got {mb_per_sec:.1} MiB/s"
+        );
     }
 }
