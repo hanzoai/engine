@@ -31,7 +31,8 @@ const HOST_WORD_TABLE_BYTES: usize = 256 << 20;
 #[cfg(feature = "cuda")]
 const MIN_FUSED_ROWS: usize = 64;
 
-// Large vocabularies cost hundreds of MiB on discrete GPUs. Transfer only the gathered rows.
+// Large vocabularies cost hundreds of MiB on discrete GPUs, so their tables stay on the host.
+// Each lookup then copies the token ids to the host and the gathered rows back.
 pub(crate) fn word_embedding_table(
     vocab_size: usize,
     hidden_size: usize,

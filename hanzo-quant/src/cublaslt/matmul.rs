@@ -548,7 +548,8 @@ pub trait Matmul<T: CublasLTDType>: MatmulShared {
             c_layout.set_batch(batch_size, stride_c)?;
         }
 
-        // Matmul description
+        // Matmul description. Only the `_FAST_` compute types may down-convert FP32 inputs,
+        // so `CUBLAS_COMPUTE_32F` keeps TF32 off.
         let compute = if cfg.allow_tf32 {
             Self::compute_type()
         } else {
