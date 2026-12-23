@@ -1,13 +1,15 @@
 //! Canonical single-flight `Weak<T>` resident registry for `hanzo-engine`.
 //!
-//! Consolidates the shared resident NVFP4 and PLE caches across `hanzo-quant` and `hanzo-engine`
-//! behind one unified primitive (`hanzo_quant::ResidentRegistry`):
+//! Consolidates the shared resident NVFP4, AFQ, GGUF expert-bank, and PLE caches across
+//! `hanzo-quant` and `hanzo-engine` behind one unified primitive (`hanzo_quant::ResidentRegistry`):
 //! - NVFP4 fused Blackwell expert banks (`Weak<Nvfp4FusedExperts>`) in `hanzo-quant`
 //! - NVFP4 stacked expert banks (`Weak<NVFP4Layer>`) in `hanzo-quant`
+//! - MLX/AFQ packed expert banks (`Weak<AfqLayer>`) in `hanzo-quant`
+//! - GGUF quantized MoE routed-expert banks (`Weak<SharedGgufExpertBank>`) in `hanzo-quant`
 //! - FP8 PLE host-mmap n-gram tables (`Weak<Fp8Table>`)
 //! - AFQ PLE host-mmap n-gram tables (`Weak<AfqTable>`)
 //!
-//! GGUF tensors are shared through `hanzo_ml::resident`, not here.
+//! General non-MoE GGUF tensors are shared through `hanzo_ml::resident`.
 //!
 //! Every registry enforces:
 //! 1. **Weak ownership (`Weak<T>`):** dropping the last model `Arc<T>` frees VRAM/mmaps
@@ -19,6 +21,7 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 
 pub use hanzo_quant::resident_registry::{RegistryStats, ResidentRegistry};
+pub use hanzo_quant::{afq_expert_bank_registry_stats, gguf_expert_bank_registry_stats};
 
 use crate::models::ngram::{AfqTable, Fp8Table};
 
@@ -44,6 +47,8 @@ pub(crate) struct AfqTableKey {
 pub struct CanonicalResidentStats {
     pub nvfp4_fused: RegistryStats,
     pub nvfp4_stacked: RegistryStats,
+    pub afq_packed: RegistryStats,
+    pub gguf_experts: RegistryStats,
     pub fp8_ple: RegistryStats,
     pub afq_ple: RegistryStats,
 }
@@ -72,6 +77,8 @@ pub fn canonical_stats() -> CanonicalResidentStats {
     CanonicalResidentStats {
         nvfp4_fused: hanzo_quant::nvfp4::fused_experts_registry_stats(),
         nvfp4_stacked: hanzo_quant::nvfp4::stacked_experts_registry_stats(),
+        afq_packed: hanzo_quant::afq_expert_bank_registry_stats(),
+        gguf_experts: hanzo_quant::gguf_expert_bank_registry_stats(),
         fp8_ple: fp8_ple_tables().stats(),
         afq_ple: afq_ple_tables().stats(),
     }

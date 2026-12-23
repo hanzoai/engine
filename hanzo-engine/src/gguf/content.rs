@@ -391,6 +391,124 @@ impl<'a, R: std::io::Seek + std::io::Read> Content<'a, R> {
         Ok(Arc::new(self.tensor(name, device)?))
     }
 
+    /// Load a GGUF routed-expert bank (`ffn_{gate,up,down}_exps.weight`) through the canonical
+    /// `hanzo_quant::ResidentRegistry` using parallel SIMD BLAKE3 content addressing.
+    ///
+    /// - When disk expert streaming (`STREAM_EXPERTS`) is active on a routed expert bank with a
+    ///   known shard path, preserves the `QStorage::Stream` path unchanged (not resident in VRAM).
+    /// - When an `mmap` is available (the standard production path on AMD ROCm, Intel/AMD Vulkan,
+    ///   CUDA, Metal, and CPU), hashes the zero-copy mmap byte slice directly with parallel SIMD
+    ///   BLAKE3 **before** allocating or uploading a single byte to the device. On a hit, returns
+    ///   the identical `Arc<SharedGgufExpertBank>` with zero GPU allocation or H2D transfer.
+    /// - When reading from a non-mmap `Read + Seek` stream, reads the raw quantized bytes, hashes
+    ///   them with parallel SIMD BLAKE3, and reuses the resident `Arc<SharedGgufExpertBank>` on a
+    ///   hit without constructing a duplicate `QTensor` or `QMatMul`.
+    pub fn shared_expert_bank(
+        &mut self,
+        name: &str,
+        device: &Device,
+    ) -> Result<std::sync::Arc<hanzo_quant::SharedGgufExpertBank>> {
+        for i in 0..self.contents.len() {
+            if !self.contents[i].tensor_infos.contains_key(name) {
+                continue;
+            }
+            let offset = self.contents[i].tensor_data_offset;
+            let tensor_info = self.contents[i].tensor_infos.get(name).unwrap();
+            let is_expert_bank = is_routed_expert_bank(name, tensor_info.shape.dims().len());
+            if is_expert_bank && hanzo_ml::quantized::expert_stream::enabled() {
+                if let Some((path, _)) = self.shards.get(i) {
+                    let path = path.clone();
+                    let streamed = self.contents[i].tensor_stream(&path, name)?;
+                    return Ok(std::sync::Arc::new(
+                        hanzo_quant::SharedGgufExpertBank::from_qtensor(streamed)?,
+                    ));
+                }
+            }
+
+            let tensor_elems = tensor_info.shape.elem_count();
+            let block_size = tensor_info.ggml_dtype.block_size();
+            if !tensor_elems.is_multiple_of(block_size) {
+                hanzo_ml::bail!(
+                    "the number of elements {tensor_elems} is not divisible by the block size {block_size}"
+                );
+            }
+            let size_in_bytes = tensor_elems / block_size * tensor_info.ggml_dtype.type_size();
+            let start_u64 = offset
+                .checked_add(tensor_info.offset)
+                .ok_or_else(|| hanzo_ml::Error::Msg("gguf: tensor offset overflows u64".into()))?;
+            let end_u64 = start_u64
+                .checked_add(size_in_bytes as u64)
+                .ok_or_else(|| hanzo_ml::Error::Msg("gguf: tensor extent overflows u64".into()))?;
+
+            if let Some(mmap) = self.mmaps.get(i).cloned() {
+                if end_u64 > mmap.len() as u64 {
+                    hanzo_ml::bail!(
+                        "gguf mmap: tensor data [{start_u64}, {end_u64}) is out of bounds of the {}-byte mapping",
+                        mmap.len()
+                    );
+                }
+                let start = usize::try_from(start_u64).map_err(|_| {
+                    hanzo_ml::Error::Msg("gguf mmap: tensor start offset overflows usize".into())
+                })?;
+                let end = usize::try_from(end_u64).map_err(|_| {
+                    hanzo_ml::Error::Msg("gguf mmap: tensor end offset overflows usize".into())
+                })?;
+                let raw_bytes = &mmap[start..end];
+                let key = hanzo_quant::GgufExpertBankKey::from_raw_bytes(
+                    device,
+                    tensor_info.ggml_dtype,
+                    tensor_info.shape.dims().to_vec(),
+                    raw_bytes,
+                );
+                let (bank, hit) = hanzo_quant::get_or_load_gguf_expert_bank(key, || {
+                    tensor_info.read_mmap(&mmap, offset, device)
+                })?;
+                if hit {
+                    debug!(
+                        tensor = name,
+                        dtype = ?tensor_info.ggml_dtype,
+                        dims = ?tensor_info.shape.dims(),
+                        "GGUF routed expert bank dedup hit: reusing resident weights"
+                    );
+                }
+                return Ok(bank);
+            }
+
+            let reader = &mut *self.readers[i];
+            let file_size = reader.seek(std::io::SeekFrom::End(0))?;
+            if end_u64 > file_size {
+                hanzo_ml::bail!(
+                    "tensor {name} needs {size_in_bytes} bytes at offset {start_u64}, only {} remaining in file",
+                    file_size.saturating_sub(start_u64)
+                );
+            }
+            let mut raw_data = vec![0u8; size_in_bytes];
+            reader.seek(std::io::SeekFrom::Start(start_u64))?;
+            reader.read_exact(&mut raw_data)?;
+
+            let dtype = tensor_info.ggml_dtype;
+            let dims = tensor_info.shape.dims().to_vec();
+            let key = hanzo_quant::GgufExpertBankKey::from_raw_bytes(
+                device,
+                dtype,
+                dims.clone(),
+                &raw_data,
+            );
+            let (bank, hit) = hanzo_quant::get_or_load_gguf_expert_bank(key, || {
+                hanzo_ml::quantized::ggml_file::qtensor_from_ggml(dtype, &raw_data, dims, device)
+            })?;
+            if hit {
+                debug!(
+                    tensor = name,
+                    dtype = ?dtype,
+                    "GGUF routed expert bank dedup hit (reader): reusing resident weights"
+                );
+            }
+            return Ok(bank);
+        }
+        hanzo_ml::bail!("Cannot find tensor info for {name}")
+    }
+
     /// Check for a tensor, searching through each content.
     pub fn has_tensor(&self, name: &str) -> bool {
         for ct in self.contents.iter() {

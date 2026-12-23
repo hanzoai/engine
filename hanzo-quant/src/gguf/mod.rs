@@ -11,7 +11,7 @@ mod ffi;
 use std::{
     borrow::Cow,
     io::{Cursor, Read},
-    sync::{atomic::AtomicUsize, Arc},
+    sync::{atomic::AtomicUsize, Arc, OnceLock},
 };
 
 use byteorder::{LittleEndian, ReadBytesExt};
@@ -27,13 +27,147 @@ use crate::{
     IsqType, QuantMethod, QuantMethodConfig, QuantizeOntoGuard, QuantizedSerde, QuantizedSerdeType,
 };
 
+/// Content-addressed key for a resident GGUF routed-expert bank (`ffn_{gate,up,down}_exps.weight`).
+///
+/// Keyed by `(digest, dims, dtype, device_key)` so identical quantized expert banks across
+/// distinct specialist GGUF checkpoints (e.g. Zen 7 Base + Coder + Cyber on AMD ROCm, Intel
+/// Arc/Core Ultra Vulkan, PS5/BC-250 RDNA2 Vulkan, CUDA, Metal, or CPU) share a single resident
+/// `Arc<SharedGgufExpertBank>` with 0 duplicate expert VRAM/RAM, while any 1-byte weight
+/// difference, shape change, dtype change, or distinct device produces a registry miss.
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+pub struct GgufExpertBankKey {
+    pub device_key: String,
+    pub dtype: GgmlDType,
+    pub dims: Vec<usize>,
+    pub digest: [u8; 32],
+}
+
+impl GgufExpertBankKey {
+    /// Build a content-addressed key from raw quantized GGUF tensor bytes using parallel SIMD
+    /// BLAKE3 (`blake3::Hasher::update_rayon`).
+    pub fn from_raw_bytes(
+        device: &Device,
+        dtype: GgmlDType,
+        dims: impl Into<Vec<usize>>,
+        raw_bytes: &[u8],
+    ) -> Self {
+        Self {
+            device_key: format!("{:?}", device.location()),
+            dtype,
+            dims: dims.into(),
+            digest: blake3_gguf_expert_bank_digest(raw_bytes),
+        }
+    }
+}
+
+/// Hash raw quantized GGUF expert tensor bytes using parallel SIMD BLAKE3 (`update_rayon`)
+/// with explicit domain separation and byte-length framing.
+pub fn blake3_gguf_expert_bank_digest(raw_bytes: &[u8]) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update_rayon(raw_bytes);
+    let data_hash = *h.finalize().as_bytes();
+
+    let mut root = blake3::Hasher::new();
+    root.update(b"hanzo-gguf-expert-bank-v1");
+    root.update(&(raw_bytes.len() as u64).to_le_bytes());
+    root.update(&data_hash);
+    *root.finalize().as_bytes()
+}
+
+/// Shared resident GGUF routed-expert weight bank owned via `Arc` by co-loaded models and tracked
+/// weakly (`Weak<SharedGgufExpertBank>`) in the canonical [`crate::ResidentRegistry`].
+///
+/// Holding both `qtensor` and its pre-built `qmatmul` guarantees:
+/// - ROCm/Vulkan/CUDA/Metal native quantized 3D MoE banks keep their resident `QTensor` +
+///   `QMatMul` shared with zero duplicate VRAM allocation,
+/// - Any dequantized float/fallback `QMatMul` (`Tensor` / `TensorF16`) is also built once and
+///   shared across models,
+/// - Dropping the last model holding the `Arc<SharedGgufExpertBank>` releases VRAM/RAM
+///   immediately and allows automatic dead-`Weak` pruning.
+#[derive(Debug)]
+pub struct SharedGgufExpertBank {
+    qtensor: Arc<QTensor>,
+    qmatmul: QMatMul,
+}
+
+impl SharedGgufExpertBank {
+    /// Wrap a loaded `QTensor` and construct its `QMatMul` once.
+    pub fn from_qtensor(qtensor: QTensor) -> Result<Self> {
+        let qtensor = Arc::new(qtensor);
+        let qmatmul = QMatMul::from_arc(Arc::clone(&qtensor))?;
+        Ok(Self { qtensor, qmatmul })
+    }
+
+    #[inline]
+    pub fn qtensor(&self) -> &Arc<QTensor> {
+        &self.qtensor
+    }
+
+    #[inline]
+    pub fn qmatmul(&self) -> &QMatMul {
+        &self.qmatmul
+    }
+
+    #[inline]
+    pub fn dtype(&self) -> GgmlDType {
+        self.qtensor.dtype()
+    }
+
+    #[inline]
+    pub fn shape(&self) -> &hanzo_ml::Shape {
+        self.qtensor.shape()
+    }
+}
+
+fn gguf_expert_bank_registry(
+) -> &'static crate::resident_registry::ResidentRegistry<GgufExpertBankKey, SharedGgufExpertBank> {
+    static REGISTRY: OnceLock<
+        crate::resident_registry::ResidentRegistry<GgufExpertBankKey, SharedGgufExpertBank>,
+    > = OnceLock::new();
+    REGISTRY.get_or_init(crate::resident_registry::ResidentRegistry::new)
+}
+
+/// Snapshot runtime statistics for the canonical GGUF routed-expert bank resident registry.
+pub fn gguf_expert_bank_registry_stats() -> crate::resident_registry::RegistryStats {
+    gguf_expert_bank_registry().stats()
+}
+
+/// Single-flight lookup-or-load of a content-addressed [`SharedGgufExpertBank`] in the canonical
+/// [`crate::ResidentRegistry`].
+///
+/// On a hit (or concurrent single-flight wait), `loader` is never invoked so zero duplicate device
+/// buffers are allocated or uploaded. Returns `(bank, was_shared_hit)`.
+pub fn get_or_load_gguf_expert_bank<F>(
+    key: GgufExpertBankKey,
+    loader: F,
+) -> Result<(Arc<SharedGgufExpertBank>, bool)>
+where
+    F: FnOnce() -> Result<QTensor>,
+{
+    gguf_expert_bank_registry().get_or_try_init(key, || {
+        let qt = loader()?;
+        SharedGgufExpertBank::from_qtensor(qt)
+    })
+}
+
 #[derive(Debug)]
 pub struct GgufMatMul {
     pub(crate) w: QMatMul,
     pub(crate) b: Option<Tensor>,
+    _shared_bank: Option<Arc<SharedGgufExpertBank>>,
 }
 
 impl GgufMatMul {
+    /// Wrap a resident [`SharedGgufExpertBank`] as a `GgufMatMul` while retaining the strong `Arc`
+    /// so the canonical `ResidentRegistry` entry stays live for the lifetime of this layer.
+    pub fn from_shared_bank(bank: Arc<SharedGgufExpertBank>) -> Self {
+        let w = bank.qmatmul().clone();
+        Self {
+            w,
+            b: None,
+            _shared_bank: Some(bank),
+        }
+    }
     fn add_bias(&self, x: Tensor) -> Result<Tensor> {
         if let Some(ref b) = self.b {
             // GGUF biases dequantize to F32; the single-dtype (bf16/f16) residual feeds a matching
@@ -171,6 +305,7 @@ impl QuantMethod for GgufMatMul {
             QuantMethodConfig::Gguf { q_weight, b } => Ok(Self {
                 w: QMatMul::from_arc(q_weight)?,
                 b,
+                _shared_bank: None,
             }),
             QuantMethodConfig::GptqAwq { .. }
             | QuantMethodConfig::Unquantized(_)
@@ -342,50 +477,69 @@ impl QuantMethod for GgufMatMul {
             Self {
                 w: QMatMul::Tensor(w),
                 b,
+                ..
             } => Ok(Arc::new(Self {
                 w: QMatMul::Tensor((w + delta)?),
                 b: b.clone(),
+                _shared_bank: None,
             })),
             Self {
                 w: QMatMul::TensorF16(w),
                 b,
+                ..
             } => Ok(Arc::new(Self {
                 w: QMatMul::TensorF16((w + delta)?),
                 b: b.clone(),
+                _shared_bank: None,
             })),
             Self {
                 w: QMatMul::QTensor(w),
                 b,
+                ..
             } => {
                 let (w, dtype) = (w.dequantize(&w.device())?, w.dtype());
                 let w = QMatMul::QTensor(std::sync::Arc::new(
                     hanzo_ml::quantized::QTensor::quantize(&(w + delta)?, dtype)?,
                 ));
-                Ok(Arc::new(Self { w, b: b.clone() }))
+                Ok(Arc::new(Self {
+                    w,
+                    b: b.clone(),
+                    _shared_bank: None,
+                }))
             }
             #[cfg(feature = "rocm")]
             Self {
                 w: QMatMul::RocmQuant { qtensor, .. },
                 b,
+                ..
             } => {
                 let (wd, dtype) = (qtensor.dequantize(&qtensor.device())?, qtensor.dtype());
                 let w = QMatMul::from_qtensor(hanzo_ml::quantized::QTensor::quantize(
                     &(wd + delta)?,
                     dtype,
                 )?)?;
-                Ok(Arc::new(Self { w, b: b.clone() }))
+                Ok(Arc::new(Self {
+                    w,
+                    b: b.clone(),
+                    _shared_bank: None,
+                }))
             }
             #[cfg(feature = "vulkan")]
             Self {
                 w: QMatMul::VulkanQuant { qtensor, .. },
                 b,
+                ..
             } => {
                 let (wd, dtype) = (qtensor.dequantize(&qtensor.device())?, qtensor.dtype());
                 let w = QMatMul::from_qtensor(hanzo_ml::quantized::QTensor::quantize(
                     &(wd + delta)?,
                     dtype,
                 )?)?;
-                Ok(Arc::new(Self { w, b: b.clone() }))
+                Ok(Arc::new(Self {
+                    w,
+                    b: b.clone(),
+                    _shared_bank: None,
+                }))
             }
         }
     }
@@ -470,7 +624,11 @@ impl QuantMethod for GgufMatMul {
             } else {
                 None
             };
-            Ok(Arc::new(GgufMatMul { w, b }))
+            Ok(Arc::new(GgufMatMul {
+                w,
+                b,
+                _shared_bank: None,
+            }))
         }
     }
 }
@@ -625,6 +783,7 @@ impl QuantizedSerde for GgufMatMul {
         Ok(Arc::new(Self {
             w: QMatMul::from_arc(w.into())?,
             b,
+            _shared_bank: None,
         }))
     }
     fn deserialize_ext_bias(
@@ -677,6 +836,7 @@ impl QuantizedSerde for GgufMatMul {
             Arc::new(Self {
                 w: QMatMul::from_arc(w.into())?,
                 b: None,
+                _shared_bank: None,
             }),
             b,
         ))
@@ -708,5 +868,112 @@ impl GgufMatMul {
         let dtype = GgmlDType::from_u32(dtype)?;
 
         IsqType::try_from(dtype)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn gguf_expert_bank_deduplicates_identical_weights_and_misses_on_1_byte_mutation() -> Result<()>
+    {
+        let dev = Device::Cpu;
+        let dims = vec![4usize, 16, 64];
+        let elems: usize = dims.iter().product();
+        let vals: Vec<f32> = (0..elems)
+            .map(|i| (((i * 73 + 19) % 251) as f32 - 125.0) * 0.017)
+            .collect();
+        let dense = Tensor::from_vec(vals, dims.as_slice(), &dev)?;
+        let q = QTensor::quantize(&dense, GgmlDType::Q8_0)?;
+        let raw_a = q.data()?.to_vec();
+        let raw_b = raw_a.clone();
+        let mut raw_mut = raw_a.clone();
+        let flip_idx = raw_mut.len() / 2;
+        raw_mut[flip_idx] ^= 0x01;
+
+        let key_a = GgufExpertBankKey::from_raw_bytes(&dev, GgmlDType::Q8_0, dims.clone(), &raw_a);
+        let key_b = GgufExpertBankKey::from_raw_bytes(&dev, GgmlDType::Q8_0, dims.clone(), &raw_b);
+        let key_mut =
+            GgufExpertBankKey::from_raw_bytes(&dev, GgmlDType::Q8_0, dims.clone(), &raw_mut);
+        let key_diff_dims =
+            GgufExpertBankKey::from_raw_bytes(&dev, GgmlDType::Q8_0, vec![4, 32, 32], &raw_a);
+        assert_eq!(key_a, key_b);
+        assert_ne!(
+            key_a.digest, key_mut.digest,
+            "1-byte mutation must change parallel SIMD BLAKE3 digest"
+        );
+        assert_ne!(key_a, key_diff_dims);
+
+        let loader_calls = Arc::new(AtomicUsize::new(0));
+        let before = gguf_expert_bank_registry_stats();
+
+        let calls_a = Arc::clone(&loader_calls);
+        let (bank_a, hit_a) = get_or_load_gguf_expert_bank(key_a.clone(), || {
+            calls_a.fetch_add(1, Ordering::SeqCst);
+            qtensor_from_ggml(GgmlDType::Q8_0, &raw_a, dims.clone(), &dev)
+        })?;
+        assert!(!hit_a, "first checkpoint load must populate registry");
+        assert_eq!(loader_calls.load(Ordering::SeqCst), 1);
+        let mid = gguf_expert_bank_registry_stats();
+        assert!(mid.misses >= before.misses + 1);
+
+        let calls_b = Arc::clone(&loader_calls);
+        let (bank_b, hit_b) = get_or_load_gguf_expert_bank(key_b, || {
+            calls_b.fetch_add(1, Ordering::SeqCst);
+            qtensor_from_ggml(GgmlDType::Q8_0, &raw_b, dims.clone(), &dev)
+        })?;
+        assert!(hit_b, "identical specialist checkpoint must hit registry");
+        assert_eq!(
+            loader_calls.load(Ordering::SeqCst),
+            1,
+            "registry hit must execute zero duplicate allocations"
+        );
+        assert!(
+            Arc::ptr_eq(&bank_a, &bank_b),
+            "both checkpoints must share the exact same Arc<SharedGgufExpertBank>"
+        );
+        assert!(
+            Arc::ptr_eq(bank_a.qtensor(), bank_b.qtensor()),
+            "both checkpoints must share the exact same Arc<QTensor>"
+        );
+        let after_hit = gguf_expert_bank_registry_stats();
+        assert!(after_hit.hits >= mid.hits + 1);
+
+        let calls_mut = Arc::clone(&loader_calls);
+        let (bank_mut, hit_mut) = get_or_load_gguf_expert_bank(key_mut, || {
+            calls_mut.fetch_add(1, Ordering::SeqCst);
+            qtensor_from_ggml(GgmlDType::Q8_0, &raw_mut, dims.clone(), &dev)
+        })?;
+        assert!(!hit_mut, "1-byte mutated expert weight must miss registry");
+        assert_eq!(loader_calls.load(Ordering::SeqCst), 2);
+        assert!(
+            !Arc::ptr_eq(&bank_a, &bank_mut),
+            "mutated expert weight must not alias original Arc"
+        );
+        let after_mut = gguf_expert_bank_registry_stats();
+        assert!(after_mut.misses >= after_hit.misses + 1);
+
+        // Shape mismatch with identical raw bytes must also miss (zero false aliasing).
+        let (bank_dims, hit_dims) = get_or_load_gguf_expert_bank(key_diff_dims, || {
+            qtensor_from_ggml(GgmlDType::Q8_0, &raw_a, vec![4, 32, 32], &dev)
+        })?;
+        assert!(!hit_dims);
+        assert!(!Arc::ptr_eq(&bank_a, &bank_dims));
+
+        // Dropping every Arc holding key_a must release the Weak entry cleanly.
+        drop(bank_a);
+        drop(bank_b);
+        drop(bank_mut);
+        drop(bank_dims);
+        let (_reloaded, hit_after_drop) = get_or_load_gguf_expert_bank(key_a, || {
+            qtensor_from_ggml(GgmlDType::Q8_0, &raw_a, dims.clone(), &dev)
+        })?;
+        assert!(
+            !hit_after_drop,
+            "dropping all model Arcs must release Weak<SharedGgufExpertBank> immediately"
+        );
+        Ok(())
     }
 }

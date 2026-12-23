@@ -114,7 +114,10 @@ pub use gguf::fast_mmq::{
     grouped as grouped_moe_mmq, grouped_from_glu_pair as grouped_moe_mmq_from_glu_pair,
     grouped_pair as grouped_moe_mmq_pair, supports as supports_mmq,
 };
-pub use gguf::GgufMatMul;
+pub use gguf::{
+    blake3_gguf_expert_bank_digest, get_or_load_gguf_expert_bank, gguf_expert_bank_registry_stats,
+    GgufExpertBankKey, GgufMatMul, SharedGgufExpertBank,
+};
 pub use gptq::GptqLayer;
 pub use hqq::{HqqAxis, HqqBits, HqqConfig, HqqLayer};
 pub use imatrix::{CollectedImatrixData, ImatrixLayerStats};

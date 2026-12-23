@@ -663,8 +663,9 @@ impl Gemm {
 
 /// The routed experts' gate, up and down banks.
 pub(crate) enum Banks {
-    /// GGUF stacked banks for the indexed matmul.
-    Gguf([QMatMul; 3]),
+    /// GGUF stacked banks for the indexed matmul, shared across co-loaded models via the
+    /// canonical `hanzo_quant::ResidentRegistry` (parallel SIMD BLAKE3 dedup).
+    Gguf([Arc<hanzo_quant::SharedGgufExpertBank>; 3]),
     /// Quantized stacked banks (NVFP4/AFQ experts), run through `gather_forward`.
     Quant([Arc<dyn QuantMethod>; 3]),
     /// Native Blackwell SM120/SM121 CUTLASS block-scaled NVFP4 fused MoE (`kernels/moe/nvfp4.cu`).
@@ -714,9 +715,9 @@ impl FusedMoe {
         num_experts_per_tok: usize,
     ) -> Result<Self> {
         let gate = ct.tensor(&format!("{prefix}.ffn_gate_inp.weight"), dev)?;
-        let gate_experts = ct.tensor(&format!("{prefix}.ffn_gate_exps.weight"), dev)?;
-        let up_experts = ct.tensor(&format!("{prefix}.ffn_up_exps.weight"), dev)?;
-        let down_experts = ct.tensor(&format!("{prefix}.ffn_down_exps.weight"), dev)?;
+        let gate_experts = ct.shared_expert_bank(&format!("{prefix}.ffn_gate_exps.weight"), dev)?;
+        let up_experts = ct.shared_expert_bank(&format!("{prefix}.ffn_up_exps.weight"), dev)?;
+        let down_experts = ct.shared_expert_bank(&format!("{prefix}.ffn_down_exps.weight"), dev)?;
         let shared_gate = ct.tensor(&format!("{prefix}.ffn_gate_inp_shexp.weight"), dev)?;
         let sh_gate_t = ct.tensor(&format!("{prefix}.ffn_gate_shexp.weight"), dev)?;
         let sh_up_t = ct.tensor(&format!("{prefix}.ffn_up_shexp.weight"), dev)?;
@@ -745,13 +746,15 @@ impl FusedMoe {
         let shared_up_proj = wrap_2d("mlp.shared_expert.up_proj", sh_up_t)?;
         let shared_down_proj = wrap_2d("mlp.shared_expert.down_proj", sh_down_t)?;
         let (gate_gemm, banks) = if training {
-            let wrap_3d = |proj: &str, q: QTensor| -> Result<Arc<dyn QuantMethod>> {
-                let (_, out_dim, in_dim) = q.shape().dims3()?;
+            let wrap_3d = |proj: &str,
+                           bank: Arc<hanzo_quant::SharedGgufExpertBank>|
+             -> Result<Arc<dyn QuantMethod>> {
+                let (_, out_dim, in_dim) = bank.shape().dims3()?;
                 Ok(hanzo_quant::projection::wrap(
                     &format!("layers.{layer}.mlp.switch_mlp.{proj}"),
                     in_dim,
                     out_dim,
-                    gguf_qmm(q)?,
+                    Arc::new(GgufMatMul::from_shared_bank(bank)),
                 ))
             };
             (
@@ -765,11 +768,7 @@ impl FusedMoe {
         } else {
             (
                 Gemm::Gguf(QMatMul::from_qtensor(gate)?),
-                Banks::Gguf([
-                    QMatMul::from_qtensor(gate_experts)?,
-                    QMatMul::from_qtensor(up_experts)?,
-                    QMatMul::from_qtensor(down_experts)?,
-                ]),
+                Banks::Gguf([gate_experts, up_experts, down_experts]),
             )
         };
         Ok(Self {
@@ -1108,7 +1107,9 @@ impl FusedMoe {
                     out.to_dtype(xs.dtype())
                 };
             }
-            Banks::Gguf([gate, up, down]) => {
+            Banks::Gguf([gate_bank, up_bank, down_bank]) => {
+                let (gate, up, down) =
+                    (gate_bank.qmatmul(), up_bank.qmatmul(), down_bank.qmatmul());
                 if !xs.device().is_cpu() && crate::models::compiled_graph::compiled_graph_enabled()
                 {
                     let rt = crate::models::compiled_graph::global_compiled_graph_runtime();
@@ -7434,6 +7435,197 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn fused_moe_from_gguf_deduplicates_routed_experts_and_misses_on_1_byte_mutation() -> Result<()>
+    {
+        let dev = Device::Cpu;
+        let dir = std::env::temp_dir().join(format!(
+            "hanzo_gguf_moe_shared_expert_dedup_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+
+        let (experts, hidden, inter, topk) = (4usize, 64usize, 32usize, 2usize);
+        let mk_q =
+            |shape: &[usize], seed: f32, dt: hanzo_ml::quantized::GgmlDType| -> Result<QTensor> {
+                let n: usize = shape.iter().product();
+                let vals: Vec<f32> = (0..n)
+                    .map(|i| (((i * 97 + 31) % 257) as f32 - 128.0) * 0.005 + seed)
+                    .collect();
+                QTensor::quantize(&Tensor::from_vec(vals, shape, &dev)?, dt)
+            };
+
+        // Shared routed expert banks (identical across Base & Coder specialist checkpoints).
+        let q_gate_exps = mk_q(
+            &[experts, inter, hidden],
+            0.011,
+            hanzo_ml::quantized::GgmlDType::Q4_0,
+        )?;
+        let q_up_exps = mk_q(
+            &[experts, inter, hidden],
+            -0.013,
+            hanzo_ml::quantized::GgmlDType::Q4_0,
+        )?;
+        let q_down_exps = mk_q(
+            &[experts, hidden, inter],
+            0.017,
+            hanzo_ml::quantized::GgmlDType::Q8_0,
+        )?;
+
+        // Mutated gate_exps: flip exactly 1 raw quantized byte in-place.
+        let mut mutated_gate_bytes = q_gate_exps.data()?.to_vec();
+        let flip_idx = mutated_gate_bytes.len() / 3;
+        mutated_gate_bytes[flip_idx] ^= 0x01;
+        let q_gate_exps_mut = hanzo_ml::quantized::ggml_file::qtensor_from_ggml(
+            hanzo_ml::quantized::GgmlDType::Q4_0,
+            &mutated_gate_bytes,
+            vec![experts, inter, hidden],
+            &dev,
+        )?;
+
+        let write_specialist =
+            |path: &std::path::Path, router_seed: f32, gate_exps: &QTensor| -> Result<()> {
+                let q_gate = mk_q(
+                    &[experts, hidden],
+                    router_seed,
+                    hanzo_ml::quantized::GgmlDType::F32,
+                )?;
+                let q_sgate = mk_q(
+                    &[hidden],
+                    router_seed * 0.5,
+                    hanzo_ml::quantized::GgmlDType::F32,
+                )?;
+                let q_sh_gate = mk_q(
+                    &[inter, hidden],
+                    router_seed * 0.25,
+                    hanzo_ml::quantized::GgmlDType::Q8_0,
+                )?;
+                let q_sh_up = mk_q(
+                    &[inter, hidden],
+                    router_seed * 0.75,
+                    hanzo_ml::quantized::GgmlDType::Q8_0,
+                )?;
+                let q_sh_down = mk_q(
+                    &[hidden, inter],
+                    router_seed * 0.35,
+                    hanzo_ml::quantized::GgmlDType::Q8_0,
+                )?;
+                let arch = gguf_file::Value::String("qwen35moe".to_string());
+                let mut f = std::fs::File::create(path)?;
+                gguf_file::write(
+                    &mut f,
+                    &[("general.architecture", &arch)],
+                    &[
+                        ("blk.0.ffn_gate_inp.weight", &q_gate),
+                        ("blk.0.ffn_gate_exps.weight", gate_exps),
+                        ("blk.0.ffn_up_exps.weight", &q_up_exps),
+                        ("blk.0.ffn_down_exps.weight", &q_down_exps),
+                        ("blk.0.ffn_gate_inp_shexp.weight", &q_sgate),
+                        ("blk.0.ffn_gate_shexp.weight", &q_sh_gate),
+                        ("blk.0.ffn_up_shexp.weight", &q_sh_up),
+                        ("blk.0.ffn_down_shexp.weight", &q_sh_down),
+                    ],
+                )?;
+                f.sync_all()?;
+                Ok(())
+            };
+
+        let path_base = dir.join("zen7_base.gguf");
+        let path_coder = dir.join("zen7_coder.gguf");
+        let path_cyber_mut = dir.join("zen7_cyber_mut.gguf");
+        write_specialist(&path_base, 0.05, &q_gate_exps)?;
+        write_specialist(&path_coder, -0.07, &q_gate_exps)?;
+        write_specialist(&path_cyber_mut, 0.09, &q_gate_exps_mut)?;
+
+        let load_moe_mmap = |path: &std::path::Path| -> Result<FusedMoe> {
+            let mut f = std::fs::File::open(path)?;
+            let mm = Arc::new(unsafe { memmap2::Mmap::map(&f)? });
+            let mut readers = [&mut f];
+            let mut ct = Content::from_readers_with_mmaps(&mut readers, vec![mm])?;
+            FusedMoe::from_gguf(&mut ct, "blk.0", &dev, topk)
+        };
+        let load_moe_reader = |path: &std::path::Path| -> Result<FusedMoe> {
+            let mut f = std::fs::File::open(path)?;
+            let mut readers = [&mut f];
+            let mut ct = Content::from_readers(&mut readers)?;
+            FusedMoe::from_gguf(&mut ct, "blk.0", &dev, topk)
+        };
+
+        let before = hanzo_quant::gguf_expert_bank_registry_stats();
+        let moe_base = load_moe_mmap(&path_base)?;
+        let after_base = hanzo_quant::gguf_expert_bank_registry_stats();
+        assert!(after_base.misses >= before.misses + 3);
+
+        // Second distinct specialist GGUF checkpoint sharing identical routed experts: MUST HIT.
+        let moe_coder = load_moe_mmap(&path_coder)?;
+        let after_coder = hanzo_quant::gguf_expert_bank_registry_stats();
+        assert!(
+            after_coder.hits >= after_base.hits + 3,
+            "second GGUF specialist must hit canonical registry for gate/up/down routed experts"
+        );
+
+        // Reader-only (non-mmap) load must also hit the exact same resident Arc banks.
+        let moe_reader = load_moe_reader(&path_coder)?;
+        let after_reader = hanzo_quant::gguf_expert_bank_registry_stats();
+        assert!(after_reader.hits >= after_coder.hits + 3);
+
+        // Third checkpoint with 1 mutated byte in gate_exps: gate MUST MISS, up/down MUST HIT.
+        let moe_cyber = load_moe_mmap(&path_cyber_mut)?;
+        let after_cyber = hanzo_quant::gguf_expert_bank_registry_stats();
+        assert!(
+            after_cyber.misses >= after_reader.misses + 1,
+            "1-byte mutation in gate_exps must trigger a registry miss"
+        );
+        assert!(
+            after_cyber.hits >= after_reader.hits + 2,
+            "untouched up_exps and down_exps must still hit the registry"
+        );
+
+        fn extract_banks(moe: &FusedMoe) -> &[Arc<hanzo_quant::SharedGgufExpertBank>; 3] {
+            match &moe.banks {
+                Banks::Gguf(b) => b,
+                _ => panic!("expected Banks::Gguf"),
+            }
+        }
+        let [g_base, u_base, d_base] = extract_banks(&moe_base);
+        let [g_coder, u_coder, d_coder] = extract_banks(&moe_coder);
+        let [g_reader, u_reader, d_reader] = extract_banks(&moe_reader);
+        let [g_cyber, u_cyber, d_cyber] = extract_banks(&moe_cyber);
+
+        assert!(Arc::ptr_eq(g_base, g_coder));
+        assert!(Arc::ptr_eq(u_base, u_coder));
+        assert!(Arc::ptr_eq(d_base, d_coder));
+        assert!(Arc::ptr_eq(g_base, g_reader));
+        assert!(Arc::ptr_eq(u_base, u_reader));
+        assert!(Arc::ptr_eq(d_base, d_reader));
+
+        assert!(
+            !Arc::ptr_eq(g_base, g_cyber),
+            "1-byte mutated gate_exps must allocate a distinct Arc (zero false aliasing)"
+        );
+        assert!(Arc::ptr_eq(u_base, u_cyber));
+        assert!(Arc::ptr_eq(d_base, d_cyber));
+
+        // Verify routed-expert forward execution on shared banks produces identical finite outputs.
+        let x_vals: Vec<f32> = (0..(2 * hidden))
+            .map(|i| ((i as f32) * 0.03 - 0.5).sin() * 0.25)
+            .collect();
+        let xs = Tensor::from_vec(x_vals, (2, hidden), &dev)?;
+        let ids = Tensor::from_vec(vec![0u32, 2, 1, 3], (2, topk), &dev)?;
+        let weights = Tensor::from_vec(vec![0.6f32, 0.4, 0.3, 0.7], (2, topk), &dev)?;
+        let y_base = moe_base.experts(&xs, &ids, &weights)?;
+        let y_coder = moe_coder.experts(&xs, &ids, &weights)?;
+        let diff = (&y_base - &y_coder)?.abs()?.max_all()?.to_scalar::<f32>()?;
+        assert_eq!(
+            diff, 0.0,
+            "shared routed expert banks must produce bit-identical outputs"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
 }
