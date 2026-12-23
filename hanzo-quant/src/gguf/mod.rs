@@ -699,16 +699,15 @@ impl QuantizedSerde for GgufMatMul {
         self.serialize_with_bias(self.b.clone())
     }
     fn serialize_with_bias(&self, bias: Option<Tensor>) -> Result<Cow<'_, [u8]>> {
-        // VulkanQuant carries the same quantized QTensor; serialize it identically.
-        #[cfg(feature = "vulkan")]
+        // VulkanQuant, WgpuQuant, and RocmQuant carry the same quantized QTensor; serialize identically.
         let qw_opt = match &self.w {
             QMatMul::QTensor(qw) => Some(qw),
+            #[cfg(feature = "vulkan")]
             QMatMul::VulkanQuant { qtensor, .. } => Some(qtensor),
-            _ => None,
-        };
-        #[cfg(not(feature = "vulkan"))]
-        let qw_opt = match &self.w {
-            QMatMul::QTensor(qw) => Some(qw),
+            #[cfg(feature = "wgpu")]
+            QMatMul::WgpuQuant { qtensor, .. } => Some(qtensor),
+            #[cfg(feature = "rocm")]
+            QMatMul::RocmQuant { qtensor, .. } => Some(qtensor),
             _ => None,
         };
         let mut buffer = if let Some(qw) = qw_opt {
