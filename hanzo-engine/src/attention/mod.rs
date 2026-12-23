@@ -432,6 +432,8 @@ pub struct SdpaParams {
 
 pub struct Sdpa;
 
+// Short-lived stack value; boxing would add an allocation per attention call.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum SparsePlan<'a> {
     UnlimitedQsa(crate::kv_cache::UnlimitedQsaConfig),
     Lsa(std::borrow::Cow<'a, LsaConfig>),
