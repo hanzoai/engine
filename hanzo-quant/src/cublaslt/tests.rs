@@ -119,3 +119,25 @@ fn test_fused_batch_matmul_f8e4m3_out_bf16() -> Result<()> {
         .all(|x| x.iter().all(|y| y.iter().all(|x| *x <= range))));
     Ok(())
 }
+
+#[test]
+fn linear_matches_layer_forward_for_batches() -> Result<()> {
+    use hanzo_ml::Module;
+
+    let device = Device::new_cuda(0)?;
+    let cublaslt = CublasLt::new(&device)?;
+    for dtype in [DType::F32, DType::BF16] {
+        let weight = Tensor::randn(0f32, 0.1, (48, 64), &device)?.to_dtype(dtype)?;
+        let bias = Tensor::randn(0f32, 0.1, 48, &device)?.to_dtype(dtype)?;
+        let layer = hanzo_nn::Linear::new(weight, Some(bias));
+        let x = Tensor::randn(0f32, 1., (3, 40, 64), &device)?.to_dtype(dtype)?;
+        let got = cublaslt.linear(&layer, &x)?;
+        assert_eq!(got.dims(), [3, 40, 48]);
+        let diff = (got.to_dtype(DType::F32)? - layer.forward(&x)?.to_dtype(DType::F32)?)?
+            .abs()?
+            .max_all()?
+            .to_scalar::<f32>()?;
+        assert!(diff < 2e-2, "{dtype:?}: {diff}");
+    }
+    Ok(())
+}

@@ -58,6 +58,7 @@ impl CublasLt {
             beta: None,
             allow_tf32: false,
         };
+        // A linear layer acts on each row alone, so batch and length fold into one row axis.
         let rows = x.reshape((1, batch * len, width))?;
         match weight.unsqueeze(0)?.apply_op3(&rows, bias, op) {
             Ok(y) => y.reshape((batch, len, ())),
