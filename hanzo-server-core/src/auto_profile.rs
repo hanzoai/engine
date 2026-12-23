@@ -750,7 +750,7 @@ mod tests {
         assert_eq!(blackwell_gb10.profile_name, "nvidia-blackwell-cuda");
         assert_eq!(blackwell_gb10.kv_cache_dtype, "F8E4M3");
         assert!(blackwell_gb10.paged_attn_default);
-        assert!(!blackwell_gb10.decode_graphs);
+        assert!(blackwell_gb10.decode_graphs);
         assert!(blackwell_gb10.dflash_auto_discover);
         assert!(blackwell_gb10.chunked_wy_gdn);
         assert!(blackwell_gb10.qsa_sparse_prefill);
