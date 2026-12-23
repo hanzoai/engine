@@ -334,13 +334,28 @@ pub(super) fn format_token_major_output_for_mask(
     }
 }
 
+fn mask_matches_dims(mask: &Tensor, batch_size: usize, seq_len: usize, max_kv: usize) -> bool {
+    let dims = mask.dims();
+    match dims.len() {
+        2 => dims[0] == seq_len && dims[1] == max_kv,
+        3 => (dims[0] == 1 || dims[0] == batch_size) && dims[1] == seq_len && dims[2] == max_kv,
+        4 => {
+            (dims[0] == 1 || dims[0] == batch_size)
+                && dims[1] == 1
+                && dims[2] == seq_len
+                && dims[3] == max_kv
+        }
+        _ => false,
+    }
+}
+
 /// Build the exact attention mask for non-packed gathered-KV SDPA (`[B, H, seq_len, max_kv]`).
 ///
 /// When a multi-sequence batch has heterogeneous `kv_lens` or `query_lens`, a shared 2D mask
 /// cannot mask each row's distinct causal boundary and right-padded zero KV slots, so this emits
 /// an exact 4D per-row mask `[B, 1, seq_len, max_kv]`. For uniform single- or multi-sequence
-/// batches it preserves an existing custom mask or synthesizes a 2D causal/SWA mask when the
-/// caller passed `AttentionMask::None` on a continuing chunk (`seq_len > 1`).
+/// batches it preserves a dimension-matching custom mask or synthesizes a 2D causal/SWA mask when
+/// `AttentionMask::None` or a mismatched mask was passed.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_gathered_causal_mask(
     existing_mask: AttentionMask,
@@ -383,7 +398,20 @@ pub(super) fn build_gathered_causal_mask(
             .to_dtype(dtype)?;
         return Ok(AttentionMask::Custom(mask));
     }
-    if matches!(existing_mask, AttentionMask::None) && seq_len > 1 && causal {
+    if seq_len == 1 && sliding_window.is_none_or(|sw| max_kv <= sw) {
+        if let AttentionMask::Custom(ref t) = existing_mask {
+            if mask_matches_dims(t, batch_size, seq_len, max_kv) {
+                return Ok(existing_mask);
+            }
+        }
+        return Ok(AttentionMask::None);
+    }
+    if let AttentionMask::Custom(ref t) = existing_mask {
+        if mask_matches_dims(t, batch_size, seq_len, max_kv) {
+            return Ok(existing_mask);
+        }
+    }
+    if seq_len > 1 && causal {
         let past_len = max_kv.saturating_sub(seq_len);
         return crate::layers_masker::CausalMasker.make_causal_mask(
             &Tensor::zeros((batch_size, seq_len), DType::U32, device)?,

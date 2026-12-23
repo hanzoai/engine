@@ -192,6 +192,20 @@ where
         }
     }
 
+    /// Fast non-blocking lookup of an already-resident `Arc<V>` for `key` (increments `hits` on
+    /// match). Allows callers with zero-copy mmap access to skip host staging allocations entirely
+    /// on multi-SKU dedup hits.
+    pub fn get_live(&self, key: &K) -> Option<Arc<V>> {
+        let mut inner = self.inner.lock().expect("resident registry poisoned");
+        if let Some(Slot::Ready(w)) = inner.slots.get(key) {
+            if let Some(existing) = w.upgrade() {
+                inner.hits += 1;
+                return Some(existing);
+            }
+        }
+        None
+    }
+
     /// Return an existing resident `Arc<V>` for `key`, wait single-flight if another thread is
     /// already loading `key`, or execute `loader` once and publish the result under `Weak<V>`.
     ///
