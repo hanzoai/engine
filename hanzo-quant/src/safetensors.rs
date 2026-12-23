@@ -9,6 +9,12 @@ use std::path::Path;
 use std::sync::Arc;
 
 const UQFF_DUMMY_TENSOR_MARKER: &str = "__hanzo_uqff_dummy_tensor__";
+const RAW_MMAP_ACCESS_MARKER: &str = "__hanzo_raw_mmap_access__";
+
+thread_local! {
+    static MMAP_PROBE_SLOT: std::cell::RefCell<Option<Arc<MmapedSafetensors>>> =
+        const { std::cell::RefCell::new(None) };
+}
 
 fn marked_uqff_dummy_tensor(name: &str) -> Option<&str> {
     name.strip_prefix(UQFF_DUMMY_TENSOR_MARKER)
@@ -46,12 +52,18 @@ fn convert_slice<T: WithDType>(data: &[u8], shape: &[usize], device: &Device) ->
     }
 }
 
-fn convert_slice_with_cast<T: Sized + Copy, U: WithDType, F: Fn(T) -> Result<U>>(
+fn convert_slice_with_cast<
+    T: Sized + Copy + Sync,
+    U: WithDType + Send,
+    F: Fn(T) -> Result<U> + Sync,
+>(
     data: &[u8],
     shape: &[usize],
     device: &Device,
     conv: F,
 ) -> Result<Tensor> {
+    use rayon::prelude::*;
+    const PAR_CAST_THRESHOLD: usize = 65_536;
     let size_in_bytes = std::mem::size_of::<T>();
     let elem_count = data.len() / size_in_bytes;
     if (data.as_ptr() as usize).is_multiple_of(size_in_bytes) {
@@ -59,7 +71,13 @@ fn convert_slice_with_cast<T: Sized + Copy, U: WithDType, F: Fn(T) -> Result<U>>
         // was correctly aligned.
         let data: &[T] =
             unsafe { std::slice::from_raw_parts(data.as_ptr() as *const T, elem_count) };
-        let data = data.iter().map(|t| conv(*t)).collect::<Result<Vec<_>>>()?;
+        let data = if elem_count >= PAR_CAST_THRESHOLD {
+            data.par_iter()
+                .map(|t| conv(*t))
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            data.iter().map(|t| conv(*t)).collect::<Result<Vec<_>>>()?
+        };
         Tensor::from_vec(data, shape, device)
     } else {
         // XXX: We need to specify `T` here, otherwise the compiler will infer u8 because of the following cast
@@ -73,12 +91,16 @@ fn convert_slice_with_cast<T: Sized + Copy, U: WithDType, F: Fn(T) -> Result<U>>
             std::ptr::copy_nonoverlapping(data.as_ptr(), c.as_mut_ptr() as *mut u8, data.len());
             c.set_len(elem_count)
         }
-        let c = c.into_iter().map(conv).collect::<Result<Vec<_>>>()?;
+        let c = if elem_count >= PAR_CAST_THRESHOLD {
+            c.par_iter().map(|t| conv(*t)).collect::<Result<Vec<_>>>()?
+        } else {
+            c.into_iter().map(conv).collect::<Result<Vec<_>>>()?
+        };
         Tensor::from_vec(c, shape, device)
     }
 }
 
-fn convert_with_cast_<T: Sized + Copy, U: WithDType, F: Fn(T) -> Result<U>>(
+fn convert_with_cast_<T: Sized + Copy + Sync, U: WithDType + Send, F: Fn(T) -> Result<U> + Sync>(
     view: &st::TensorView<'_>,
     device: &Device,
     conv: F,
@@ -271,10 +293,11 @@ fn mmap_prefetch_disabled() -> bool {
     })
 }
 
-/// Kick off bounded, cancellation-safe background OS page-in (`MADV_WILLNEED`) so NVMe DMA
-/// overlaps with header parsing, embeddings, and parallel layer construction.
+/// Kick off bounded, parallel, cancellation-safe background OS page-in (`MADV_WILLNEED`) across
+/// up to 4 concurrent shard workers so NVMe DMA queues saturate immediately during cold boot and
+/// overlap with header parsing, embeddings, and layer construction.
 ///
-/// Uses `Weak` handles so the thread exits immediately once `MmapedSafetensors` is dropped.
+/// Uses `Weak` handles so every worker exits immediately once `MmapedSafetensors` is dropped.
 #[cfg(unix)]
 fn spawn_mmap_prefetch(shards: &[SharedSafeTensorsShard]) {
     if mmap_prefetch_disabled() {
@@ -287,31 +310,41 @@ fn spawn_mmap_prefetch(shards: &[SharedSafeTensorsShard]) {
     if total_bytes < MIN_PREFETCH_BYTES {
         return;
     }
-    let weak_shards: Vec<std::sync::Weak<yoke::Yoke<SafeTensors_<'static>, memmap2::Mmap>>> =
-        shards.iter().map(Arc::downgrade).collect();
-    let _ = std::thread::Builder::new()
-        .name("safetensors-prefetch".into())
-        .spawn(move || {
-            for weak in weak_shards {
-                let len = match weak.upgrade() {
-                    Some(shard) => shard.backing_cart().len(),
-                    None => return,
-                };
-                let mut offset = 0usize;
-                while offset < len {
-                    let Some(shard) = weak.upgrade() else {
-                        return;
+    let workers = shards.len().clamp(1, 4);
+    let mut buckets: Vec<Vec<std::sync::Weak<yoke::Yoke<SafeTensors_<'static>, memmap2::Mmap>>>> =
+        vec![Vec::new(); workers];
+    for (idx, shard) in shards.iter().enumerate() {
+        buckets[idx % workers].push(Arc::downgrade(shard));
+    }
+    for (w_idx, weak_shards) in buckets.into_iter().enumerate() {
+        if weak_shards.is_empty() {
+            continue;
+        }
+        let _ = std::thread::Builder::new()
+            .name(format!("safetensors-prefetch-{w_idx}"))
+            .spawn(move || {
+                for weak in weak_shards {
+                    let len = match weak.upgrade() {
+                        Some(shard) => shard.backing_cart().len(),
+                        None => return,
                     };
-                    let chunk = (len - offset).min(PREFETCH_CHUNK_BYTES);
-                    let _ =
-                        shard
-                            .backing_cart()
-                            .advise_range(memmap2::Advice::WillNeed, offset, chunk);
-                    drop(shard);
-                    offset += chunk;
+                    let mut offset = 0usize;
+                    while offset < len {
+                        let Some(shard) = weak.upgrade() else {
+                            return;
+                        };
+                        let chunk = (len - offset).min(PREFETCH_CHUNK_BYTES);
+                        let _ = shard.backing_cart().advise_range(
+                            memmap2::Advice::WillNeed,
+                            offset,
+                            chunk,
+                        );
+                        drop(shard);
+                        offset += chunk;
+                    }
                 }
-            }
-        });
+            });
+    }
 }
 
 #[cfg(not(unix))]
@@ -539,6 +572,25 @@ impl MmapedSafetensors {
         };
         Ok(self.safetensors[index].get().0.tensor(name)?)
     }
+
+    /// Zero-copy raw byte slice `(data, dtype, shape)` directly from the mapped shard after
+    /// checking that any measured-file pin has not been modified.
+    pub fn raw_bytes(&self, name: &str) -> Result<(&[u8], st::Dtype, Vec<usize>)> {
+        let index = match &self.routing {
+            None => 0,
+            Some(routing) => *routing.get(name).ok_or_else(|| {
+                Error::CannotFindTensor {
+                    path: name.to_string(),
+                }
+                .bt()
+            })?,
+        };
+        if let Some(pin) = self.pins[index].as_deref() {
+            pin.unmodified().map_err(Error::from)?;
+        }
+        let view = self.safetensors[index].get().0.tensor(name)?;
+        Ok((view.data(), view.dtype(), view.shape().to_vec()))
+    }
 }
 
 impl SimpleBackend for MmapedSafetensors {
@@ -573,7 +625,7 @@ impl SimpleBackend for MmapedSafetensors {
 
 pub enum ShardedSafeTensors {
     Sharded {
-        b: MmapedSafetensors,
+        b: Arc<MmapedSafetensors>,
         make_dummy_regexes: Option<Arc<Vec<Regex>>>,
         predicate: Arc<dyn Fn(String) -> bool + Send + Sync + 'static>,
     },
@@ -584,6 +636,15 @@ pub enum ShardedSafeTensors {
 }
 
 pub type ShardedVarBuilder = VarBuilderArgs<'static, ShardedSafeTensors>;
+
+/// Extract the underlying `Arc<MmapedSafetensors>` backing `vb` when it was created via
+/// [`ShardedSafeTensors::sharded`]. Enables zero-copy mmap slicing and parallel BLAKE3 content
+/// hashing without changing upstream `hanzo_nn::VarBuilderArgs`.
+pub fn mmap_backend(vb: &ShardedVarBuilder) -> Option<Arc<MmapedSafetensors>> {
+    MMAP_PROBE_SLOT.with(|slot| *slot.borrow_mut() = None);
+    let _ = vb.root().contains_tensor(RAW_MMAP_ACCESS_MARKER);
+    MMAP_PROBE_SLOT.with(|slot| slot.borrow_mut().take())
+}
 
 pub fn full_tensor_name(vb: &ShardedVarBuilder, name: &str) -> String {
     let prefix = vb.prefix();
@@ -617,7 +678,7 @@ impl ShardedSafeTensors {
         make_dummy_regexes: Option<Arc<Vec<Regex>>>,
         predicate: Arc<dyn Fn(String) -> bool + Send + Sync + 'static>,
     ) -> Result<ShardedVarBuilder> {
-        let tensors = MmapedSafetensors::multi(paths)?;
+        let tensors = Arc::new(MmapedSafetensors::multi(paths)?);
         let backend = ShardedSafeTensors::Sharded {
             b: tensors,
             make_dummy_regexes,
@@ -650,6 +711,30 @@ impl ShardedSafeTensors {
             dtype,
             &dev,
         )
+    }
+
+    /// Zero-copy raw mmap bytes `(data, st::Dtype, shape)` for `name` when backed by
+    /// `MmapedSafetensors`. Returns `Ok(None)` for in-memory `SimpleBackend` wrappers or when
+    /// `name` is filtered out by dummy regexes/predicates.
+    pub fn raw_tensor_bytes(&self, name: &str) -> Result<Option<(&[u8], st::Dtype, Vec<usize>)>> {
+        match self {
+            Self::Sharded {
+                b,
+                make_dummy_regexes,
+                predicate,
+            } => {
+                if let Some(regexes) = make_dummy_regexes {
+                    if regexes.iter().any(|r| r.is_match(name)) {
+                        return Ok(None);
+                    }
+                }
+                if !predicate(name.to_string()) {
+                    return Ok(None);
+                }
+                Ok(Some(b.raw_bytes(name)?))
+            }
+            Self::SimpleBackend { .. } => Ok(None),
+        }
     }
 }
 
@@ -773,7 +858,7 @@ impl Backend for ShardedSafeTensors {
                     }
 
                     return SimpleBackend::get(
-                        b,
+                        b.as_ref(),
                         target_shape,
                         path,
                         Default::default(),
@@ -967,7 +1052,7 @@ impl Backend for ShardedSafeTensors {
                         path: name.to_string(),
                     });
                 }
-                <MmapedSafetensors as SimpleBackend>::get_unchecked(b, name, dtype, dev)
+                <MmapedSafetensors as SimpleBackend>::get_unchecked(b.as_ref(), name, dtype, dev)
             }
             Self::SimpleBackend { b, .. } => b.as_ref().get_unchecked(name, dtype, dev),
         }
@@ -980,6 +1065,10 @@ impl Backend for ShardedSafeTensors {
                 make_dummy_regexes,
                 predicate,
             } => {
+                if name == RAW_MMAP_ACCESS_MARKER {
+                    MMAP_PROBE_SLOT.with(|slot| *slot.borrow_mut() = Some(Arc::clone(b)));
+                    return false;
+                }
                 if let Some(path) = marked_uqff_dummy_tensor(name) {
                     return matches_dummy_regex(make_dummy_regexes, path);
                 }

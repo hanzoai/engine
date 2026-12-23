@@ -750,7 +750,7 @@ mod tests {
         assert_eq!(blackwell_gb10.profile_name, "nvidia-blackwell-cuda");
         assert_eq!(blackwell_gb10.kv_cache_dtype, "F8E4M3");
         assert!(blackwell_gb10.paged_attn_default);
-        assert!(blackwell_gb10.decode_graphs);
+        assert!(!blackwell_gb10.decode_graphs);
         assert!(blackwell_gb10.dflash_auto_discover);
         assert!(blackwell_gb10.chunked_wy_gdn);
         assert!(blackwell_gb10.qsa_sparse_prefill);
@@ -1134,6 +1134,37 @@ mod tests {
         assert_eq!(r780m_vk.vendor, "amd");
         assert_eq!(r780m_vk.architecture, "amd-rdna-w64");
         assert!(r780m_vk.unified_memory);
+
+        // PS5 / AMD BC-250 (RDNA2 Cyan Skillfish, 16 GiB unified GDDR6, Vulkan)
+        let bc250 = AutoHardwareProfile::for_vulkan_device(&mk_info(
+            "AMD Radeon Graphics (RADV CYAN_SKILLFISH)",
+            VENDOR_ID_AMD,
+            0x13fe,
+            VulkanDeviceType::IntegratedGpu,
+            16,
+            64,
+            64,
+            None,
+            VulkanCoopMatCaps {
+                shader_float16: true,
+                int_dot8: true,
+                ..Default::default()
+            },
+        ));
+        assert_eq!(bc250.profile_name, "amd-rdna2-bc250-vulkan");
+        assert_eq!(bc250.backend, "vulkan");
+        assert!(!bc250.paged_attn_default);
+        assert_eq!(bc250.recommended_max_seqs, 4);
+        assert!(bc250.decode_graphs);
+        assert!(bc250.dflash_auto_discover);
+        assert!(bc250.chunked_wy_gdn);
+        assert!(bc250.qsa_sparse_prefill);
+        assert_eq!(bc250.sparse_kv_tier.gpu_hot_budget_mib, 2048);
+        let bc250_vk = bc250.vulkan.as_ref().expect("bc250 summary");
+        assert_eq!(bc250_vk.vendor, "amd");
+        assert_eq!(bc250_vk.architecture, "amd-rdna2-w64");
+        assert!(bc250_vk.unified_memory);
+        assert!(bc250_vk.int_dot8);
 
         // ARM Mali-G720 (0x13B5), Qualcomm Adreno (0x5143), Apple (0x106B), NVIDIA (0x10DE),
         // and unknown vendor fallback (0xFFFF) must NEVER fall through to intel-arc-xe2-vulkan.

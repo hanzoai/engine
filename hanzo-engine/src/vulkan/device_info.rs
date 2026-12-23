@@ -299,10 +299,48 @@ pub fn classify_intel_arch(
     Some(IntelGpuArch::OtherIntel)
 }
 
+/// Returns `true` when an AMD Vulkan adapter is a PS5 / AMD BC-250 (`Cyan Skillfish` / Oberon
+/// `gfx1013`) 16 GiB unified GDDR6 console/mining APU.
+fn is_amd_bc250_or_ps5_apu(device_id: u32, lower_name: &str) -> bool {
+    matches!(device_id, 0x13f9..=0x13fe)
+        || lower_name.contains("cyan_skillfish")
+        || lower_name.contains("cyan skillfish")
+        || lower_name.contains("bc-250")
+        || lower_name.contains("bc250")
+        || lower_name.contains("oberon")
+        || lower_name.contains("gfx1013")
+}
+
+/// Returns `true` when an AMD Vulkan adapter name / PCI ID identifies an RDNA2 (`gfx103x` /
+/// `gfx1013` Navi2x / BC-250 / Steam Deck Van Gogh / Rembrandt) GPU.
+fn is_amd_rdna2_adapter(device_id: u32, lower_name: &str) -> bool {
+    is_amd_bc250_or_ps5_apu(device_id, lower_name)
+        || lower_name.contains("gfx103")
+        || lower_name.contains("rdna2")
+        || lower_name.contains("navi2")
+        || lower_name.contains("sienna_cichlid")
+        || lower_name.contains("navy_flounder")
+        || lower_name.contains("dimgrey_cavefish")
+        || lower_name.contains("beige_goby")
+        || lower_name.contains("vangogh")
+        || lower_name.contains("rembrandt")
+}
+
 impl VulkanDeviceInfo {
+    /// Returns `true` when this adapter is a PS5 / AMD BC-250 unified GDDR6 RDNA2 APU.
+    pub fn is_amd_bc250(&self) -> bool {
+        self.vendor == VulkanVendor::Amd
+            && is_amd_bc250_or_ps5_apu(self.device_id, &self.name.to_ascii_lowercase())
+    }
+
     /// Returns `true` when this Vulkan adapter shares host physical RAM (integrated GPU / APU).
     /// Discrete cards (e.g. Intel Arc B580 / Arc Pro B50 / Arc Pro B60, discrete AMD/NVIDIA) return `false`.
-    pub const fn is_unified_memory(&self) -> bool {
+    /// PS5 / AMD BC-250 (`Cyan Skillfish` / `gfx1013`) always returns `true` because its 16 GiB
+    /// GDDR6 pool is unified with the host OS even when RADV reports `DISCRETE_GPU`.
+    pub fn is_unified_memory(&self) -> bool {
+        if self.is_amd_bc250() {
+            return true;
+        }
         match self.device_type {
             VulkanDeviceType::IntegratedGpu => true,
             VulkanDeviceType::DiscreteGpu => false,
@@ -362,7 +400,9 @@ impl VulkanDeviceInfo {
                 }
             },
             VulkanVendor::Amd => {
-                if self.is_unified_memory() {
+                if self.is_amd_bc250() {
+                    "amd-rdna2-bc250-vulkan"
+                } else if self.is_unified_memory() {
                     "amd-radeon-apu-vulkan"
                 } else {
                     "amd-radeon-vulkan"
@@ -395,7 +435,15 @@ impl VulkanDeviceInfo {
         }
         match self.vendor {
             VulkanVendor::Amd => {
-                if self.subgroup_size == 64 {
+                let is_rdna2 =
+                    is_amd_rdna2_adapter(self.device_id, &self.name.to_ascii_lowercase());
+                if is_rdna2 {
+                    if self.subgroup_size == 64 {
+                        "amd-rdna2-w64"
+                    } else {
+                        "amd-rdna2-w32"
+                    }
+                } else if self.subgroup_size == 64 {
                     "amd-rdna-w64"
                 } else {
                     "amd-rdna-w32"
@@ -451,7 +499,7 @@ impl VulkanDeviceInfo {
     }
 
     /// Recommended concurrent sequence cap tuned to dedicated VRAM vs unified-memory pool size.
-    pub const fn recommended_max_seqs(&self) -> usize {
+    pub fn recommended_max_seqs(&self) -> usize {
         if self.is_unified_memory() {
             // Core Ultra Xe2/Xe3 iGPUs & APUs share host RAM with OS/CPU.
             if self.device_local_bytes >= 32 * GIB {
@@ -481,7 +529,7 @@ impl VulkanDeviceInfo {
     /// fragmentation. Unified-memory APUs / iGPUs (Core Ultra Xe2/Xe3, AMD Radeon 8060S) keep
     /// contiguous KV cache by default (avoiding the v1 scalar paged-attn decode regression on APUs)
     /// unless DFlash 2 or `--paged-attn on` enables it.
-    pub const fn paged_attn_default(&self) -> bool {
+    pub fn paged_attn_default(&self) -> bool {
         !self.is_unified_memory() && self.device_local_bytes >= 10 * GIB
     }
 
@@ -1072,6 +1120,30 @@ mod tests {
         );
         assert_eq!(radeon_780m.architecture_tag(), "amd-rdna-w64");
         assert!(!radeon_780m.paged_attn_default());
+
+        // AMD BC-250 / PS5 Cyan Skillfish (RDNA2 16 GiB unified GDDR6 APU — even when RADV reports DiscreteGpu)
+        let bc250 = sample_device(
+            "AMD Radeon Graphics (RADV CYAN_SKILLFISH)",
+            VENDOR_ID_AMD,
+            0x13fe,
+            VulkanDeviceType::DiscreteGpu,
+            16,
+            64,
+            64,
+            None,
+            VulkanCoopMatCaps {
+                shader_float16: true,
+                int_dot8: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(bc250.vendor, VulkanVendor::Amd);
+        assert!(bc250.is_amd_bc250());
+        assert!(bc250.is_unified_memory());
+        assert_eq!(bc250.recommended_profile_name(), "amd-rdna2-bc250-vulkan");
+        assert_eq!(bc250.architecture_tag(), "amd-rdna2-w64");
+        assert_eq!(bc250.recommended_max_seqs(), 4);
+        assert!(!bc250.paged_attn_default());
 
         // Apple Silicon over MoltenVK (vendor 0x106B)
         let apple = sample_device(

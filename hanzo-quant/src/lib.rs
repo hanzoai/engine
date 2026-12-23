@@ -74,7 +74,7 @@ pub use afq::ops::{
     metal_hc_stream_norm, metal_moe_softmax_topk_renorm, metal_moe_weighted_reduce_add_shared,
     metal_moe_weighted_reduce_flat,
 };
-pub use afq::{AfqBits, AfqGroupSize, AfqInner, AfqLayer};
+pub use afq::{afq_expert_bank_registry_stats, AfqBits, AfqGroupSize, AfqInner, AfqLayer};
 pub use bitsandbytes::{BnbLinear, BnbQuantParams, BnbQuantType};
 pub use blockwise_fp8::{
     blockwise_fp8_act, blockwise_fp8_moe, fp8_blockwise_dequantize, fp8_blockwise_quantize,

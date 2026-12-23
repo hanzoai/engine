@@ -182,6 +182,133 @@ fn blake3_hash_slice(bytes: &[u8]) -> [u8; 32] {
     *hasher.finalize().as_bytes()
 }
 
+/// Stream-hash a sequence of byte slices with SIMD-accelerated BLAKE3. By BLAKE3's specification,
+/// this produces the **bit-for-bit identical** 256-bit digest as `blake3_hash_slice(&concat)`
+/// without allocating or copying a staging buffer (used for zero-alloc multi-SKU dedup hits).
+fn blake3_hash_slices(slices: &[&[u8]]) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    for s in slices {
+        hasher.update(s);
+    }
+    *hasher.finalize().as_bytes()
+}
+
+/// Copy a CPU tensor's elements directly into `dst` without allocating an intermediate `Vec<T>`
+/// whenever the tensor is contiguous on CPU.
+fn copy_cpu_tensor_into<T: bytemuck::Pod + hanzo_ml::WithDType>(
+    tensor: &Tensor,
+    dst: &mut [T],
+) -> Result<()> {
+    let expected = dst.len();
+    if tensor.elem_count() != expected {
+        hanzo_ml::bail!(
+            "NVFP4 expert tensor element count mismatch: expected {expected}, got {}",
+            tensor.elem_count()
+        );
+    }
+    let contig = if tensor.is_contiguous() {
+        tensor.clone()
+    } else {
+        tensor.contiguous()?
+    };
+    let (storage, layout) = contig.storage_and_layout();
+    if let hanzo_ml::Storage::Cpu(cpu) = &*storage {
+        let start = layout.start_offset();
+        match cpu {
+            hanzo_ml::CpuStorage::U8(v) if std::mem::size_of::<T>() == 1 => {
+                let src = &v[start..start + expected];
+                bytemuck::cast_slice_mut::<T, u8>(dst).copy_from_slice(src);
+                return Ok(());
+            }
+            hanzo_ml::CpuStorage::F8E4M3(v) if std::mem::size_of::<T>() == 1 => {
+                let src = bytemuck::cast_slice::<float8::F8E4M3, u8>(&v[start..start + expected]);
+                bytemuck::cast_slice_mut::<T, u8>(dst).copy_from_slice(src);
+                return Ok(());
+            }
+            _ => {}
+        }
+    }
+    drop(storage);
+    let vec = contig.flatten_all()?.to_vec1::<T>()?;
+    dst.copy_from_slice(&vec);
+    Ok(())
+}
+
+/// Resolve zero-copy mmap slices for a list of `(expert, proj, tensor_name)` descriptors from
+/// `mmap`. Returns `Ok(None)` if any entry is missing or has an unexpected dtype/shape (caller
+/// falls back to `ShardedVarBuilder::get_with_hints_dtype`).
+fn resolve_mmap_expert_slices<'a>(
+    mmap: Option<&'a crate::safetensors::MmapedSafetensors>,
+    base_prefix: &str,
+    specs: &[(usize, &str, &str)],
+    expected_shape: [usize; 2],
+    expected_st_dtype: safetensors::tensor::Dtype,
+) -> Result<Option<Vec<&'a [u8]>>> {
+    let Some(mmap) = mmap else {
+        return Ok(None);
+    };
+    let expected_bytes = expected_shape[0] * expected_shape[1] * (expected_st_dtype.bitsize() / 8);
+    let mut slices = Vec::with_capacity(specs.len());
+    for &(e, proj, name) in specs {
+        let full = if base_prefix.is_empty() {
+            format!("{e}.{proj}.{name}")
+        } else {
+            format!("{base_prefix}.{e}.{proj}.{name}")
+        };
+        let Ok((bytes, st_dt, shape)) = mmap.raw_bytes(&full) else {
+            return Ok(None);
+        };
+        if st_dt != expected_st_dtype
+            || shape.as_slice() != expected_shape
+            || bytes.len() != expected_bytes
+        {
+            return Ok(None);
+        }
+        slices.push(bytes);
+    }
+    Ok(Some(slices))
+}
+
+/// Assemble a flat `[specs.len(), n, cols]` buffer in parallel across CPU cores directly from
+/// zero-copy mmap slices (1 single parallel copy, 0 temp `Tensor` / `to_vec1` allocations), or
+/// in parallel via `host` CPU tensors for non-mmap backends.
+fn assemble_expert_bank_parallel<T: bytemuck::Pod + hanzo_ml::WithDType + Send + Sync>(
+    host: &ShardedVarBuilder,
+    specs: &[(usize, &str, &str)],
+    shape: (usize, usize),
+    dt: DType,
+    mmap_slices: Option<&[&[u8]]>,
+) -> Result<Vec<T>> {
+    use rayon::prelude::*;
+    let (n, cols) = shape;
+    let elems_per = n * cols;
+    let total_elems = specs.len() * elems_per;
+    let mut buf: Vec<T> = vec![T::zero(); total_elems];
+
+    if let Some(slices) = mmap_slices {
+        let bytes_per = elems_per * std::mem::size_of::<T>();
+        let dst_bytes: &mut [u8] = bytemuck::cast_slice_mut(&mut buf);
+        dst_bytes
+            .par_chunks_mut(bytes_per)
+            .zip(slices.par_iter())
+            .for_each(|(dst, src)| dst.copy_from_slice(src));
+        return Ok(buf);
+    }
+
+    buf.par_chunks_mut(elems_per)
+        .zip(specs.par_iter())
+        .try_for_each(|(dst, &(e, proj, name))| -> Result<()> {
+            let t = host.pp(e).pp(proj).get_with_hints_dtype(
+                (n, cols),
+                name,
+                Default::default(),
+                dt,
+            )?;
+            copy_cpu_tensor_into(&t, dst)
+        })?;
+    Ok(buf)
+}
+
 /// Content-address an assembled NVFP4 fused-expert bank (`w13`, `w13_sc`, `w2`, `w2_sc` and
 /// per-expert global/input scales) into a deterministic 256-bit BLAKE3 digest.
 ///
@@ -478,54 +605,149 @@ impl Nvfp4FusedExperts {
             }
 
             // Assemble w13 [E, 2I, H/2] (gate rows then up rows), w13_scale [E, 2I, H/16],
-            // w2 [E, H, I/2], w2_scale [E, H, I/16] on host and upload once.
-            let mut w13_buf: Vec<u8> = Vec::with_capacity(experts * 2 * inter * (hidden / 2));
-            let mut w13_sc_buf: Vec<float8::F8E4M3> =
-                Vec::with_capacity(experts * 2 * inter * (hidden / NVFP4_BLOCK_SIZE));
-            let mut w2_buf: Vec<u8> = Vec::with_capacity(experts * hidden * (inter / 2));
-            let mut w2_sc_buf: Vec<float8::F8E4M3> =
-                Vec::with_capacity(experts * hidden * (inter / NVFP4_BLOCK_SIZE));
-
+            // w2 [E, H, I/2], w2_scale [E, H, I/16] directly from zero-copy mmap slices in
+            // parallel across all CPU cores (eliminating per-expert temp Tensors and `to_vec1`).
+            let mut w13_specs = Vec::with_capacity(experts * 2);
+            let mut w13_sc_specs = Vec::with_capacity(experts * 2);
+            let mut w2_specs = Vec::with_capacity(experts);
+            let mut w2_sc_specs = Vec::with_capacity(experts);
             for e in 0..experts {
-                for proj in ["gate_proj", "up_proj"] {
-                    let p = host.pp(e).pp(proj);
-                    let q = p.get_with_hints_dtype(
-                        (inter, hidden / 2),
-                        w_key,
-                        Default::default(),
-                        DType::U8,
-                    )?;
-                    w13_buf.extend(q.flatten_all()?.to_vec1::<u8>()?);
-                    let sc = p.get_with_hints_dtype(
-                        (inter, hidden / NVFP4_BLOCK_SIZE),
-                        "weight_scale",
-                        Default::default(),
-                        DType::F8E4M3,
-                    )?;
-                    w13_sc_buf.extend(sc.flatten_all()?.to_vec1::<float8::F8E4M3>()?);
-                }
-                let p = host.pp(e).pp("down_proj");
-                let q = p.get_with_hints_dtype(
-                    (hidden, inter / 2),
-                    w_key,
-                    Default::default(),
-                    DType::U8,
-                )?;
-                w2_buf.extend(q.flatten_all()?.to_vec1::<u8>()?);
-                let sc = p.get_with_hints_dtype(
-                    (hidden, inter / NVFP4_BLOCK_SIZE),
-                    "weight_scale",
-                    Default::default(),
-                    DType::F8E4M3,
-                )?;
-                w2_sc_buf.extend(sc.flatten_all()?.to_vec1::<float8::F8E4M3>()?);
+                w13_specs.push((e, "gate_proj", w_key));
+                w13_specs.push((e, "up_proj", w_key));
+                w13_sc_specs.push((e, "gate_proj", "weight_scale"));
+                w13_sc_specs.push((e, "up_proj", "weight_scale"));
+                w2_specs.push((e, "down_proj", w_key));
+                w2_sc_specs.push((e, "down_proj", "weight_scale"));
             }
+
+            let mmap = crate::safetensors::mmap_backend(&host);
+            let base_prefix = host.prefix();
+            let w13_mmap = resolve_mmap_expert_slices(
+                mmap.as_deref(),
+                &base_prefix,
+                &w13_specs,
+                [inter, hidden / 2],
+                safetensors::tensor::Dtype::U8,
+            )?;
+            let w13_sc_mmap = resolve_mmap_expert_slices(
+                mmap.as_deref(),
+                &base_prefix,
+                &w13_sc_specs,
+                [inter, hidden / NVFP4_BLOCK_SIZE],
+                safetensors::tensor::Dtype::F8_E4M3,
+            )?;
+            let w2_mmap = resolve_mmap_expert_slices(
+                mmap.as_deref(),
+                &base_prefix,
+                &w2_specs,
+                [hidden, inter / 2],
+                safetensors::tensor::Dtype::U8,
+            )?;
+            let w2_sc_mmap = resolve_mmap_expert_slices(
+                mmap.as_deref(),
+                &base_prefix,
+                &w2_sc_specs,
+                [hidden, inter / NVFP4_BLOCK_SIZE],
+                safetensors::tensor::Dtype::F8_E4M3,
+            )?;
+
+            let bank_bytes = experts * 2 * inter * (hidden / 2)
+                + experts * 2 * inter * (hidden / NVFP4_BLOCK_SIZE)
+                + experts * hidden * (inter / 2)
+                + experts * hidden * (inter / NVFP4_BLOCK_SIZE);
+
+            // Fast zero-alloc multi-SKU dedup hit check: when the registry already holds live
+            // expert banks (e.g. Base resident, now loading Coder/Cyber), stream-hash the
+            // zero-copy mmap slices in parallel across the 4 buffers BEFORE allocating a single
+            // byte of staging RAM or GPU VRAM.
+            if fused_experts_registry().stats().live_entries > 0 {
+                if let (Some(w13_s), Some(w13_sc_s), Some(w2_s), Some(w2_sc_s)) = (
+                    w13_mmap.as_deref(),
+                    w13_sc_mmap.as_deref(),
+                    w2_mmap.as_deref(),
+                    w2_sc_mmap.as_deref(),
+                ) {
+                    let ((w13_h, w13_sc_h), (w2_h, w2_sc_h)) = rayon::join(
+                        || {
+                            rayon::join(
+                                || blake3_hash_slices(w13_s),
+                                || blake3_hash_slices(w13_sc_s),
+                            )
+                        },
+                        || rayon::join(|| blake3_hash_slices(w2_s), || blake3_hash_slices(w2_sc_s)),
+                    );
+                    let mut root = blake3::Hasher::new();
+                    root.update(b"hanzo-nvfp4-fused-bank-v1");
+                    root.update(&((experts * 2 * inter * (hidden / 2)) as u64).to_le_bytes());
+                    root.update(&w13_h);
+                    root.update(
+                        &((experts * 2 * inter * (hidden / NVFP4_BLOCK_SIZE)) as u64).to_le_bytes(),
+                    );
+                    root.update(&w13_sc_h);
+                    root.update(&((experts * hidden * (inter / 2)) as u64).to_le_bytes());
+                    root.update(&w2_h);
+                    root.update(
+                        &((experts * hidden * (inter / NVFP4_BLOCK_SIZE)) as u64).to_le_bytes(),
+                    );
+                    root.update(&w2_sc_h);
+                    for slice in [&g13, &i13, &g2, &i2] {
+                        root.update(&(slice.len() as u64).to_le_bytes());
+                        for v in slice {
+                            root.update(&v.to_bits().to_le_bytes());
+                        }
+                    }
+                    let pre_key = Nvfp4ExpertBankKey {
+                        device_key: format!("{:?}", dev.location()),
+                        dtype_tag: dtype_tag(dtype),
+                        experts,
+                        n: inter,
+                        k: hidden,
+                        digest: *root.finalize().as_bytes(),
+                    };
+                    if let Some(arc) = fused_experts_registry().get_live(&pre_key) {
+                        tracing::debug!(
+                            prefix = vb.prefix(),
+                            saved_mib = bank_bytes / (1024 * 1024),
+                            "NVFP4 fused expert bank zero-copy dedup hit: reusing GPU weights"
+                        );
+                        return Ok(Some((arc, bank_bytes)));
+                    }
+                }
+            }
+
+            let w13_buf = assemble_expert_bank_parallel::<u8>(
+                &host,
+                &w13_specs,
+                (inter, hidden / 2),
+                DType::U8,
+                w13_mmap.as_deref(),
+            )?;
+            let w13_sc_buf = assemble_expert_bank_parallel::<float8::F8E4M3>(
+                &host,
+                &w13_sc_specs,
+                (inter, hidden / NVFP4_BLOCK_SIZE),
+                DType::F8E4M3,
+                w13_sc_mmap.as_deref(),
+            )?;
+            let w2_buf = assemble_expert_bank_parallel::<u8>(
+                &host,
+                &w2_specs,
+                (hidden, inter / 2),
+                DType::U8,
+                w2_mmap.as_deref(),
+            )?;
+            let w2_sc_buf = assemble_expert_bank_parallel::<float8::F8E4M3>(
+                &host,
+                &w2_sc_specs,
+                (hidden, inter / NVFP4_BLOCK_SIZE),
+                DType::F8E4M3,
+                w2_sc_mmap.as_deref(),
+            )?;
 
             // Content-address the assembled expert bank BEFORE GPU upload & CUTLASS scale swizzle
             // so identical routed-expert layers across `zen7`, `zen7-coder`, `zen7-cyber` share
             // ONE resident GPU bank via the canonical single-flight `Weak<Nvfp4FusedExperts>`
             // registry (0 bytes extra VRAM, zero TOCTOU double-upload race).
-            let bank_bytes = w13_buf.len() + w13_sc_buf.len() + w2_buf.len() + w2_sc_buf.len();
             let digest = nvfp4_fused_bank_digest(
                 &w13_buf,
                 &w13_sc_buf,
@@ -1132,36 +1354,44 @@ impl NVFP4Layer {
             global.push(g);
             alpha.push(input_scale * g);
         }
-        // One host buffer per tensor, filled expert by expert, uploaded once and dropped.
-        fn bank<T: hanzo_ml::WithDType>(
-            host: &ShardedVarBuilder,
-            dev: &Device,
-            proj: &str,
-            name: &str,
-            (experts, n, cols): (usize, usize, usize),
-            dt: DType,
-        ) -> Result<Tensor> {
-            let mut buf: Vec<T> = Vec::with_capacity(experts * n * cols);
-            for e in 0..experts {
-                let t = host.pp(e).pp(proj).get_with_hints_dtype(
-                    (n, cols),
-                    name,
-                    Default::default(),
-                    dt,
-                )?;
-                buf.extend(t.flatten_all()?.to_vec1::<T>()?);
-            }
-            Tensor::from_vec(buf, (experts, n, cols), &Device::Cpu)?.to_device(dev)
-        }
-        let q = bank::<u8>(&host, &dev, proj, w_key, (experts, n, k / 2), DType::U8)?;
-        let scale = bank::<float8::F8E4M3>(
-            &host,
-            &dev,
-            proj,
-            "weight_scale",
-            (experts, n, k / NVFP4_BLOCK_SIZE),
-            DType::F8E4M3,
+        // One host buffer per tensor, assembled in parallel directly from mmap slices (zero
+        // per-expert temporary Tensors / `to_vec1` copies), uploaded once and dropped.
+        let q_specs: Vec<(usize, &str, &str)> = (0..experts).map(|e| (e, proj, w_key)).collect();
+        let sc_specs: Vec<(usize, &str, &str)> =
+            (0..experts).map(|e| (e, proj, "weight_scale")).collect();
+        let mmap = crate::safetensors::mmap_backend(&host);
+        let base_prefix = host.prefix();
+        let q_mmap = resolve_mmap_expert_slices(
+            mmap.as_deref(),
+            &base_prefix,
+            &q_specs,
+            [n, k / 2],
+            safetensors::tensor::Dtype::U8,
         )?;
+        let sc_mmap = resolve_mmap_expert_slices(
+            mmap.as_deref(),
+            &base_prefix,
+            &sc_specs,
+            [n, k / NVFP4_BLOCK_SIZE],
+            safetensors::tensor::Dtype::F8_E4M3,
+        )?;
+        let q_buf = assemble_expert_bank_parallel::<u8>(
+            &host,
+            &q_specs,
+            (n, k / 2),
+            DType::U8,
+            q_mmap.as_deref(),
+        )?;
+        let sc_buf = assemble_expert_bank_parallel::<float8::F8E4M3>(
+            &host,
+            &sc_specs,
+            (n, k / NVFP4_BLOCK_SIZE),
+            DType::F8E4M3,
+            sc_mmap.as_deref(),
+        )?;
+        let q = Tensor::from_vec(q_buf, (experts, n, k / 2), &Device::Cpu)?.to_device(&dev)?;
+        let scale = Tensor::from_vec(sc_buf, (experts, n, k / NVFP4_BLOCK_SIZE), &Device::Cpu)?
+            .to_device(&dev)?;
         let layer = Self {
             weight: Weight::Stacked {
                 q,
@@ -1228,23 +1458,73 @@ impl NVFP4Layer {
             alpha.push(input_scale * g);
         }
 
-        let mut q_buf: Vec<u8> = Vec::with_capacity(experts * n * (k / 2));
-        let mut sc_buf: Vec<float8::F8E4M3> =
-            Vec::with_capacity(experts * n * (k / NVFP4_BLOCK_SIZE));
-        for e in 0..experts {
-            let pvb = host.pp(e).pp(proj);
-            let qt = pvb.get_with_hints_dtype((n, k / 2), w_key, Default::default(), DType::U8)?;
-            q_buf.extend(qt.flatten_all()?.to_vec1::<u8>()?);
-            let st = pvb.get_with_hints_dtype(
-                (n, k / NVFP4_BLOCK_SIZE),
-                "weight_scale",
-                Default::default(),
-                DType::F8E4M3,
-            )?;
-            sc_buf.extend(st.flatten_all()?.to_vec1::<float8::F8E4M3>()?);
+        let q_specs: Vec<(usize, &str, &str)> = (0..experts).map(|e| (e, proj, w_key)).collect();
+        let sc_specs: Vec<(usize, &str, &str)> =
+            (0..experts).map(|e| (e, proj, "weight_scale")).collect();
+        let mmap = crate::safetensors::mmap_backend(&host);
+        let base_prefix = host.prefix();
+        let q_mmap = resolve_mmap_expert_slices(
+            mmap.as_deref(),
+            &base_prefix,
+            &q_specs,
+            [n, k / 2],
+            safetensors::tensor::Dtype::U8,
+        )?;
+        let sc_mmap = resolve_mmap_expert_slices(
+            mmap.as_deref(),
+            &base_prefix,
+            &sc_specs,
+            [n, k / NVFP4_BLOCK_SIZE],
+            safetensors::tensor::Dtype::F8_E4M3,
+        )?;
+        let bank_bytes = experts * n * (k / 2) + experts * n * (k / NVFP4_BLOCK_SIZE);
+
+        // Zero-alloc multi-SKU dedup fast hit: stream-hash zero-copy mmap slices before allocating
+        // any staging buffer or touching GPU memory when the registry already has live banks.
+        if stacked_experts_registry().stats().live_entries > 0 {
+            if let (Some(q_s), Some(sc_s)) = (q_mmap.as_deref(), sc_mmap.as_deref()) {
+                let (q_h, sc_h) =
+                    rayon::join(|| blake3_hash_slices(q_s), || blake3_hash_slices(sc_s));
+                let mut root = blake3::Hasher::new();
+                root.update(b"hanzo-nvfp4-stacked-bank-v1");
+                root.update(&((experts * n * (k / 2)) as u64).to_le_bytes());
+                root.update(&q_h);
+                root.update(&((experts * n * (k / NVFP4_BLOCK_SIZE)) as u64).to_le_bytes());
+                root.update(&sc_h);
+                root.update(&input_scale.to_bits().to_le_bytes());
+                root.update(&(global.len() as u64).to_le_bytes());
+                for g in &global {
+                    root.update(&g.to_bits().to_le_bytes());
+                }
+                let pre_key = Nvfp4ExpertBankKey {
+                    device_key: format!("{:?}", dev.location()),
+                    dtype_tag: dtype_tag(dtype),
+                    experts,
+                    n,
+                    k,
+                    digest: *root.finalize().as_bytes(),
+                };
+                if let Some(layer) = stacked_experts_registry().get_live(&pre_key) {
+                    return Ok((layer, bank_bytes));
+                }
+            }
         }
 
-        let bank_bytes = q_buf.len() + sc_buf.len();
+        let q_buf = assemble_expert_bank_parallel::<u8>(
+            &host,
+            &q_specs,
+            (n, k / 2),
+            DType::U8,
+            q_mmap.as_deref(),
+        )?;
+        let sc_buf = assemble_expert_bank_parallel::<float8::F8E4M3>(
+            &host,
+            &sc_specs,
+            (n, k / NVFP4_BLOCK_SIZE),
+            DType::F8E4M3,
+            sc_mmap.as_deref(),
+        )?;
+
         let digest = nvfp4_stacked_bank_digest(&q_buf, &sc_buf, input_scale, &global);
         let key = Nvfp4ExpertBankKey {
             device_key: format!("{:?}", dev.location()),
@@ -2394,5 +2674,130 @@ mod tests {
             mb_per_sec > 500.0,
             "expected > 500 MiB/s from parallel BLAKE3, got {mb_per_sec:.1} MiB/s"
         );
+    }
+
+    #[test]
+    fn blake3_stream_slices_matches_contiguous_rayon_and_mmap_multi_sku_dedup() -> Result<()> {
+        // 1. Streaming per-expert mmap slices MUST match contiguous `blake3_hash_slice` bit-for-bit.
+        let flat: Vec<u8> = (0..(512 * 1024))
+            .map(|i| ((i * 31 + 7) & 0xff) as u8)
+            .collect();
+        let parts: Vec<&[u8]> = flat.chunks(4096).collect();
+        assert_eq!(
+            blake3_hash_slices(&parts),
+            blake3_hash_slice(&flat),
+            "streaming mmap slice digest must match contiguous update_rayon digest bit-for-bit"
+        );
+
+        // 2. Two distinct safetensors files (simulating Zen 7 Base vs Coder directories) with
+        //    identical NVFP4 routed expert banks must deduplicate via zero-copy mmap pre-check.
+        let dir = std::env::temp_dir().join(format!(
+            "hanzo_nvfp4_mmap_dedup_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let path_a = dir.join("base_experts.safetensors");
+        let path_b = dir.join("coder_experts.safetensors");
+
+        let (experts, n, k) = (4usize, 16usize, 32usize);
+        let mut owned: Vec<(String, Vec<u8>, safetensors::tensor::Dtype, Vec<usize>)> = Vec::new();
+        for e in 0..experts {
+            let w: Vec<u8> = (0..(n * (k / 2)))
+                .map(|i| ((e * 17 + i * 3) & 0xff) as u8)
+                .collect();
+            let sc: Vec<u8> = (0..(n * (k / NVFP4_BLOCK_SIZE)))
+                .map(|i| 0x38 + ((e + i) & 0x07) as u8)
+                .collect();
+            let wg = 0.25f32.to_le_bytes().to_vec();
+            let ig = 0.5f32.to_le_bytes().to_vec();
+            owned.push((
+                format!("experts.{e}.gate_proj.weight"),
+                w,
+                safetensors::tensor::Dtype::U8,
+                vec![n, k / 2],
+            ));
+            owned.push((
+                format!("experts.{e}.gate_proj.weight_scale"),
+                sc,
+                safetensors::tensor::Dtype::F8_E4M3,
+                vec![n, k / NVFP4_BLOCK_SIZE],
+            ));
+            owned.push((
+                format!("experts.{e}.gate_proj.weight_scale_2"),
+                wg,
+                safetensors::tensor::Dtype::F32,
+                vec![1],
+            ));
+            owned.push((
+                format!("experts.{e}.gate_proj.input_scale"),
+                ig,
+                safetensors::tensor::Dtype::F32,
+                vec![1],
+            ));
+        }
+        let views: Vec<(&str, safetensors::tensor::TensorView<'_>)> = owned
+            .iter()
+            .map(|(name, bytes, dt, shape)| {
+                (
+                    name.as_str(),
+                    safetensors::tensor::TensorView::new(*dt, shape.clone(), bytes).unwrap(),
+                )
+            })
+            .collect();
+        let serialized = safetensors::serialize(views, None).unwrap();
+        std::fs::write(&path_a, &serialized).unwrap();
+        std::fs::write(&path_b, &serialized).unwrap();
+
+        let vb_a = unsafe {
+            crate::ShardedSafeTensors::sharded(
+                &[&path_a],
+                DType::F32,
+                &Device::Cpu,
+                None,
+                Arc::new(|_| true),
+            )?
+        };
+        let vb_b = unsafe {
+            crate::ShardedSafeTensors::sharded(
+                &[&path_b],
+                DType::F32,
+                &Device::Cpu,
+                None,
+                Arc::new(|_| true),
+            )?
+        };
+
+        let (layer_a, saved_a) = NVFP4Layer::experts_shared(
+            vb_a.pp("experts"),
+            "gate_proj",
+            &[],
+            experts,
+            n,
+            k,
+            DType::F32,
+        )?;
+        assert_eq!(saved_a, 0);
+
+        let (layer_b, saved_b) = NVFP4Layer::experts_shared(
+            vb_b.pp("experts"),
+            "gate_proj",
+            &[],
+            experts,
+            n,
+            k,
+            DType::F32,
+        )?;
+        assert_eq!(
+            saved_b,
+            experts * n * (k / 2) + experts * n * (k / NVFP4_BLOCK_SIZE),
+            "second SKU must hit zero-copy mmap dedup and save full bank bytes"
+        );
+        assert!(
+            Arc::ptr_eq(&layer_a, &layer_b),
+            "both SKUs must share the identical resident Arc<NVFP4Layer>"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 }

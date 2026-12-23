@@ -278,6 +278,144 @@ fn adjust_kv_mask(mask: &Tensor, kv_seq_len: usize) -> Result<Tensor> {
     }
 }
 
+fn mask_matches_dims(mask: &Tensor, batch_size: usize, seq_len: usize, max_kv: usize) -> bool {
+    let dims = mask.dims();
+    match dims.len() {
+        2 => dims[0] == seq_len && dims[1] == max_kv,
+        3 => (dims[0] == 1 || dims[0] == batch_size) && dims[1] == seq_len && dims[2] == max_kv,
+        4 => {
+            (dims[0] == 1 || dims[0] == batch_size)
+                && dims[1] == 1
+                && dims[2] == seq_len
+                && dims[3] == max_kv
+        }
+        _ => false,
+    }
+}
+
+/// Build the exact attention mask for non-packed gathered SDPA (`k_batched`/`v_batched` unpacked
+/// to `[batch_size, n_kv_heads, max_kv, head_size]` with right-hand zero-padding per sequence).
+///
+/// Handles three cases cleanly:
+/// 1. Uniform single/multi-sequence batches with a matching mask or `seq_len == 1`: zero overhead,
+///    preserving exact `batch == 1` fast-path behavior.
+/// 2. Missing or dimension-mismatched masks (e.g. a `[2, 2]` 2D causal mask produced when
+///    `seqlen_offsets` differ across a batched decode/prefill while `max_kv == 354`, which
+///    otherwise crashes `broadcast_add` with `lhs: [2, 16, 2, 354], rhs: [2, 2]`).
+/// 3. Uneven per-sequence `kv_lens` or `query_lens`: constructs a `[batch_size, 1, seq_len, max_kv]`
+///    causal + right-padding (+ optional sliding-window) mask so shorter sequences never attend
+///    to zero-padded tail keys or future tokens, and padded query rows stay finite (no NaN).
+#[allow(clippy::too_many_arguments)]
+fn build_gathered_batched_mask(
+    adjusted_mask: AttentionMask,
+    batch_size: usize,
+    seq_len: usize,
+    kv_lens: &[usize],
+    query_lens: &[usize],
+    max_kv: usize,
+    is_causal: bool,
+    sliding_window: Option<usize>,
+    dtype: DType,
+    device: &Device,
+) -> Result<AttentionMask> {
+    let uniform_kv = kv_lens.len() == batch_size && kv_lens.iter().all(|&l| l == max_kv);
+    let uniform_q = query_lens.len() == batch_size && query_lens.iter().all(|&l| l == seq_len);
+
+    if uniform_kv && uniform_q {
+        if seq_len == 1 && sliding_window.is_none_or(|sw| max_kv <= sw) {
+            return Ok(AttentionMask::None);
+        }
+        if let AttentionMask::Custom(ref t) = adjusted_mask {
+            if mask_matches_dims(t, batch_size, seq_len, max_kv) {
+                return Ok(adjusted_mask);
+            }
+        }
+        if is_causal && seq_len > 1 {
+            let past_len = max_kv.saturating_sub(seq_len);
+            return crate::layers_masker::CausalMasker.make_causal_mask(
+                &Tensor::zeros((batch_size, seq_len), DType::U32, device)?,
+                &[past_len].as_slice(),
+                dtype,
+                &crate::layers_masker::CausalMaskConfig {
+                    sliding_window,
+                    force_custom: true,
+                },
+            );
+        }
+        return Ok(adjusted_mask);
+    }
+
+    if max_kv == 0 || seq_len == 0 || batch_size == 0 {
+        return Ok(AttentionMask::None);
+    }
+
+    let mut values = vec![f32::NEG_INFINITY; batch_size * seq_len * max_kv];
+    for b in 0..batch_size {
+        let kv_b = kv_lens.get(b).copied().unwrap_or(max_kv).min(max_kv);
+        let q_b = query_lens.get(b).copied().unwrap_or(seq_len).min(seq_len);
+        let past_b = kv_b.saturating_sub(q_b);
+        for i in 0..seq_len {
+            let row_off = (b * seq_len + i) * max_kv;
+            if i >= q_b || kv_b == 0 {
+                // Padded query row (discarded via `_PAD_SLOT_ID`): keep col 0 finite so softmax
+                // never produces `0/0 = NaN` in padded slots.
+                values[row_off] = 0.0;
+                continue;
+            }
+            let q_pos = past_b + i;
+            let mut any_visible = false;
+            for j in 0..kv_b {
+                let visible = if is_causal {
+                    let future = j > q_pos;
+                    let too_old = sliding_window.is_some_and(|w| q_pos >= w && j <= q_pos - w);
+                    !future && !too_old
+                } else {
+                    true
+                };
+                if visible {
+                    values[row_off + j] = 0.0;
+                    any_visible = true;
+                }
+            }
+            if !any_visible {
+                values[row_off] = 0.0;
+            }
+        }
+    }
+    let mask =
+        Tensor::from_vec(values, (batch_size, 1, seq_len, max_kv), device)?.to_dtype(dtype)?;
+    Ok(AttentionMask::Custom(mask))
+}
+
+/// Match `PagedAttention::forward`'s caller layout contract:
+/// - When `attention_mask` is `Custom` or `CausalFlash`, callers apply `.transpose(1, 2)?.reshape(...)`
+///   and expect `[batch_size, attention_heads, seq_len, head_size]`.
+/// - When `attention_mask` is `AttentionMask::None` (e.g. continuing prefill chunks or prefix-cache
+///   hits where `!is_first_prompt_chunk`), callers omit `.transpose(1, 2)` and call
+///   `.reshape((b_sz, seq_len, ()))` directly (matching paged decode & `try_paged_lsa`), so SDPA's
+///   `[B, H, S, D]` output MUST be transposed to `[B*S, H, D]` when `seq_len > 1` — otherwise
+///   heads and sequence positions are scrambled and multi-turn generation collapses.
+fn format_gathered_attention_output(
+    out: Tensor,
+    attention_mask: &AttentionMask,
+    batch_size: usize,
+    seq_len: usize,
+    attention_heads: usize,
+    head_size: usize,
+) -> Result<Tensor> {
+    if !matches!(attention_mask, AttentionMask::None) {
+        Ok(out)
+    } else if seq_len > 1 {
+        out.transpose(1, 2)?.contiguous()?.reshape((
+            batch_size * seq_len,
+            attention_heads,
+            head_size,
+        ))
+    } else {
+        out.reshape((batch_size, attention_heads, head_size))
+    }
+}
+
 fn supports_packed_varlen_sdpa(query: &Tensor) -> bool {
     crate::attention::fused_varlen(query.device(), query.dtype())
 }
@@ -714,12 +852,6 @@ impl PagedAttention {
                 &cu_kv,
                 query.dtype(),
             )?;
-            let max_kv = kv_lens.iter().copied().max().unwrap_or(0);
-            let adjusted_mask = match attention_mask {
-                AttentionMask::Custom(t) => AttentionMask::Custom(adjust_kv_mask(t, max_kv)?),
-                other => other.clone(),
-            };
-
             // Fix corner chunking case for paged-attn SWA prefill (#2183): the
             // packed-varlen path also needs the KV-length-adjusted mask, not the
             // raw attention mask. Compute it once, up front, for both branches.
@@ -766,13 +898,21 @@ impl PagedAttention {
                         && flash_params.map_or(true, |fp| fp.causal),
                 };
 
-                return Sdpa.run_attention(
+                let out = Sdpa.run_attention(
                     query,
                     &k_4d,
                     &v_4d,
                     &adjusted_mask,
                     Some(&prefix_flash_params),
                     sdpa_params,
+                )?;
+                return format_gathered_attention_output(
+                    out,
+                    attention_mask,
+                    batch_size,
+                    seq_len,
+                    attention_heads,
+                    head_size,
                 );
             }
 
@@ -780,35 +920,42 @@ impl PagedAttention {
                 unpack_gathered_kv(&k_gathered, &kv_lens, key_value_heads, head_size, device)?;
             let v_batched =
                 unpack_gathered_kv(&v_gathered, &kv_lens, key_value_heads, head_size, device)?;
-            // Non-packed SDPA (Metal/Vulkan/CPU) has no flash_params causal flag; if a model
-            // omitted its explicit mask on a continuing prefill chunk (`!is_first_prompt_chunk`),
-            // synthesize the exact causal mask over `(seq_len, max_kv)` so chunked prefill stays
-            // mathematically identical across all models and backends.
-            let adjusted_mask = if matches!(adjusted_mask, AttentionMask::None)
-                && seq_len > 1
-                && flash_params.map_or(true, |fp| fp.causal)
-            {
-                let past_len = max_kv.saturating_sub(seq_len);
-                crate::layers_masker::CausalMasker.make_causal_mask(
-                    &Tensor::zeros((batch_size, seq_len), DType::U32, device)?,
-                    &[past_len].as_slice(),
-                    query.dtype(),
-                    &crate::layers_masker::CausalMaskConfig {
-                        sliding_window: sdpa_params.sliding_window,
-                        force_custom: true,
-                    },
-                )?
+            // Non-packed SDPA (Metal/Vulkan/CPU) has no flash_params causal flag; build an exact
+            // causal + right-padding mask whenever sequences differ in kv_len/query_len or the
+            // incoming mask is missing/shape-mismatched (e.g. `[2, 2]` vs `max_kv=354`).
+            let effective_sw = if use_full {
+                None
             } else {
-                adjusted_mask
+                sdpa_params.sliding_window
             };
+            let adjusted_mask = build_gathered_batched_mask(
+                adjusted_mask,
+                batch_size,
+                seq_len,
+                &kv_lens,
+                &query_lens,
+                max_kv,
+                flash_params.map_or(true, |fp| fp.causal),
+                effective_sw,
+                query.dtype(),
+                device,
+            )?;
 
-            return Sdpa.run_attention(
+            let out = Sdpa.run_attention(
                 query,
                 &k_batched,
                 &v_batched,
                 &adjusted_mask,
                 None,
                 sdpa_params,
+            )?;
+            return format_gathered_attention_output(
+                out,
+                attention_mask,
+                batch_size,
+                seq_len,
+                attention_heads,
+                head_size,
             );
         }
 
@@ -920,7 +1067,7 @@ impl PagedAttention {
                         sdpa_params.sliding_window,
                         sdpa_params.softcap,
                     )?;
-                    return if attention_mask.is_custom() {
+                    return if !matches!(attention_mask, AttentionMask::None) {
                         Ok(out
                             .reshape((batch_size, seq_len, attention_heads, head_size))?
                             .transpose(1, 2)?
@@ -1431,6 +1578,276 @@ mod tests {
             None,
         )?;
         assert!(out.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn gathered_batched_decode_fixes_broadcast_add_shape_mismatch_and_matches_per_seq_oracle(
+    ) -> Result<()> {
+        // Exact crash reproduction from Zen7-Coder-35B-A3B on Metal with `--max-seqs 4`:
+        // `lhs: [batch=2, num_heads=16, seq_len=2, kv_len=354], rhs: [2, 2]`.
+        let dev = Device::Cpu;
+        let (b, hq, hkv, q_len, max_kv, head_dim) =
+            (2usize, 16usize, 2usize, 2usize, 354usize, 16usize);
+        let kv_lens = [354usize, 202usize];
+        let query_lens = [2usize, 2usize];
+
+        let make_det = |n: usize, seed: u64| -> Vec<f32> {
+            let mut s = seed;
+            (0..n)
+                .map(|_| {
+                    s = s
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    (((s >> 40) as f32) / ((1u32 << 24) as f32)) - 0.5
+                })
+                .collect()
+        };
+
+        let q = Tensor::from_vec(
+            make_det(b * hq * q_len * head_dim, 1),
+            (b, hq, q_len, head_dim),
+            &dev,
+        )?;
+        let k0 = Tensor::from_vec(
+            make_det(hkv * kv_lens[0] * head_dim, 2),
+            (1, hkv, kv_lens[0], head_dim),
+            &dev,
+        )?;
+        let v0 = Tensor::from_vec(
+            make_det(hkv * kv_lens[0] * head_dim, 3),
+            (1, hkv, kv_lens[0], head_dim),
+            &dev,
+        )?;
+        let k1_real = Tensor::from_vec(
+            make_det(hkv * kv_lens[1] * head_dim, 4),
+            (1, hkv, kv_lens[1], head_dim),
+            &dev,
+        )?;
+        let v1_real = Tensor::from_vec(
+            make_det(hkv * kv_lens[1] * head_dim, 5),
+            (1, hkv, kv_lens[1], head_dim),
+            &dev,
+        )?;
+
+        // Simulate `unpack_gathered_kv`: seq 1 is zero-padded from 202..354.
+        let k1_pad = Tensor::zeros((1, hkv, max_kv - kv_lens[1], head_dim), DType::F32, &dev)?;
+        let v1_pad = Tensor::zeros((1, hkv, max_kv - kv_lens[1], head_dim), DType::F32, &dev)?;
+        let k_batched = Tensor::cat(&[&k0, &Tensor::cat(&[&k1_real, &k1_pad], 2)?], 0)?;
+        let v_batched = Tensor::cat(&[&v0, &Tensor::cat(&[&v1_real, &v1_pad], 2)?], 0)?;
+
+        // Stale `[2, 2]` mask emitted by `CausalMasker` when `seqlen_offsets` differ (`[352, 200]`).
+        let stale_mask = crate::layers_masker::CausalMasker.make_causal_mask(
+            &Tensor::zeros((b, q_len), DType::U32, &dev)?,
+            &[352usize, 200usize].as_slice(),
+            DType::F32,
+            &crate::layers_masker::CausalMaskConfig::gguf(),
+        )?;
+        assert_eq!(
+            stale_mask.as_option_tensor().unwrap().dims(),
+            &[2, 2],
+            "repro precondition: differing seqlen_offsets produce a [2, 2] mask"
+        );
+
+        let sdpa_params = SdpaParams {
+            n_kv_groups: hq / hkv,
+            softcap: None,
+            softmax_scale: 1.0 / (head_dim as f32).sqrt(),
+            sliding_window: None,
+            sinks: None,
+        };
+
+        let fixed_mask = build_gathered_batched_mask(
+            stale_mask,
+            b,
+            q_len,
+            &kv_lens,
+            &query_lens,
+            max_kv,
+            true,
+            None,
+            DType::F32,
+            &dev,
+        )?;
+        assert_eq!(
+            fixed_mask.as_option_tensor().unwrap().dims(),
+            &[2, 1, 2, 354]
+        );
+
+        let batched_out =
+            Sdpa.run_attention(&q, &k_batched, &v_batched, &fixed_mask, None, &sdpa_params)?;
+        assert_eq!(batched_out.dims(), &[2, 16, 2, 16]);
+
+        // Independent single-sequence references (zero padding, exact per-seq kv_len).
+        let q0 = q.narrow(0, 0, 1)?;
+        let q1 = q.narrow(0, 1, 1)?;
+        let m0 = build_gathered_batched_mask(
+            AttentionMask::None,
+            1,
+            q_len,
+            &[kv_lens[0]],
+            &[query_lens[0]],
+            kv_lens[0],
+            true,
+            None,
+            DType::F32,
+            &dev,
+        )?;
+        let m1 = build_gathered_batched_mask(
+            AttentionMask::None,
+            1,
+            q_len,
+            &[kv_lens[1]],
+            &[query_lens[1]],
+            kv_lens[1],
+            true,
+            None,
+            DType::F32,
+            &dev,
+        )?;
+        let ref0 = Sdpa.run_attention(&q0, &k0, &v0, &m0, None, &sdpa_params)?;
+        let ref1 = Sdpa.run_attention(&q1, &k1_real, &v1_real, &m1, None, &sdpa_params)?;
+
+        let diff0 = (&batched_out.narrow(0, 0, 1)? - &ref0)?
+            .abs()?
+            .max_all()?
+            .to_scalar::<f32>()?;
+        let diff1 = (&batched_out.narrow(0, 1, 1)? - &ref1)?
+            .abs()?
+            .max_all()?
+            .to_scalar::<f32>()?;
+        assert!(diff0 < 1e-4, "seq 0 mismatch vs oracle: {diff0}");
+        assert!(
+            diff1 < 1e-4,
+            "seq 1 mismatch vs oracle (padding leak!): {diff1}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn gathered_batched_mask_handles_uneven_query_lens_and_seqlen1_without_nans() -> Result<()> {
+        let dev = Device::Cpu;
+        // Uneven query_lens [2, 1] with uneven kv_lens [10, 6]: padded query row (b=1, i=1) must stay finite.
+        let mask = build_gathered_batched_mask(
+            AttentionMask::None,
+            2,
+            2,
+            &[10, 6],
+            &[2, 1],
+            10,
+            true,
+            None,
+            DType::F32,
+            &dev,
+        )?;
+        let m = mask.as_option_tensor().unwrap();
+        assert_eq!(m.dims(), &[2, 1, 2, 10]);
+        let vals = m.flatten_all()?.to_vec1::<f32>()?;
+        // b=0, i=0 -> pos 8 visible [0..=8], j=9 masked
+        assert_eq!(vals[8], 0.0);
+        assert!(vals[9].is_infinite() && vals[9].is_sign_negative());
+        // b=0, i=1 -> pos 9 visible [0..=9]
+        assert!(vals[10..20].iter().all(|&v| v == 0.0));
+        // b=1, i=0 -> pos 5 visible [0..=5], j=6..10 masked (right-padding)
+        assert!(vals[20..26].iter().all(|&v| v == 0.0));
+        assert!(vals[26..30]
+            .iter()
+            .all(|&v| v.is_infinite() && v.is_sign_negative()));
+        // b=1, i=1 -> padded query row keeps col 0 finite to avoid 0/0 NaN in softmax
+        assert_eq!(vals[30], 0.0);
+        assert!(vals[31..40]
+            .iter()
+            .all(|&v| v.is_infinite() && v.is_sign_negative()));
+
+        // Single-token gather with uneven kv_lens [354, 200] must mask 200..354 on seq 1.
+        let mask1 = build_gathered_batched_mask(
+            AttentionMask::None,
+            2,
+            1,
+            &[354, 200],
+            &[1, 1],
+            354,
+            true,
+            None,
+            DType::F32,
+            &dev,
+        )?;
+        let m1 = mask1.as_option_tensor().unwrap();
+        assert_eq!(m1.dims(), &[2, 1, 1, 354]);
+        let v1 = m1.flatten_all()?.to_vec1::<f32>()?;
+        assert!(v1[0..354].iter().all(|&v| v == 0.0));
+        assert!(v1[354..554].iter().all(|&v| v == 0.0));
+        assert!(v1[554..708]
+            .iter()
+            .all(|&v| v.is_infinite() && v.is_sign_negative()));
+
+        // Uniform batch=1 seq_len=1 fast path returns AttentionMask::None (zero allocation).
+        let fast = build_gathered_batched_mask(
+            AttentionMask::None,
+            1,
+            1,
+            &[354],
+            &[1],
+            354,
+            true,
+            None,
+            DType::F32,
+            &dev,
+        )?;
+        assert!(matches!(fast, AttentionMask::None));
+        Ok(())
+    }
+
+    #[test]
+    fn format_gathered_attention_output_prevents_prefix_cache_head_sequence_scramble() -> Result<()>
+    {
+        // Regression for the 100%-reproducible `!!!!!!!!` multi-turn prefix-cache & mid-prompt
+        // split corruption on Qwen3.5 MoE / Zen 7 (`!is_first_prompt_chunk` passes
+        // `AttentionMask::None` and then calls `y.reshape((b_sz, seq_len, ()))` without transpose).
+        let dev = Device::Cpu;
+        let (b, h, s, d) = (1usize, 16usize, 315usize, 4usize);
+        // Encode unique value per (head, tok, dim) so any missing transpose fails immediately.
+        let mut data = Vec::with_capacity(b * h * s * d);
+        for head in 0..h {
+            for tok in 0..s {
+                for dim in 0..d {
+                    data.push((head * 10_000 + tok * 10 + dim) as f32);
+                }
+            }
+        }
+        let sdpa_out = Tensor::from_vec(data, (b, h, s, d), &dev)?;
+
+        // Expected caller result after `y.transpose(1, 2)?.reshape((b, s, h*d))`:
+        let expected = sdpa_out
+            .transpose(1, 2)?
+            .contiguous()?
+            .reshape((b, s, h * d))?;
+
+        // 1. AttentionMask::None (prefix-cache hit / chunk 2): caller calls `y.reshape((b, s, ()))`
+        //    directly WITHOUT `.transpose(1, 2)`.
+        let formatted_none =
+            format_gathered_attention_output(sdpa_out.clone(), &AttentionMask::None, b, s, h, d)?;
+        assert_eq!(formatted_none.dims(), &[b * s, h, d]);
+        let caller_none = formatted_none.reshape((b, s, ()))?;
+        let diff_none = (&caller_none - &expected)?
+            .abs()?
+            .max_all()?
+            .to_scalar::<f32>()?;
+        assert_eq!(
+            diff_none, 0.0,
+            "AttentionMask::None output must match transposed layout"
+        );
+
+        // 2. AttentionMask::Custom (first chunk): caller calls `y.transpose(1, 2)?.reshape(...)`.
+        let dummy_mask = AttentionMask::Custom(Tensor::zeros((s, s), DType::F32, &dev)?);
+        let formatted_custom = format_gathered_attention_output(sdpa_out, &dummy_mask, b, s, h, d)?;
+        assert_eq!(formatted_custom.dims(), &[b, h, s, d]);
+        let caller_custom = formatted_custom.transpose(1, 2)?.reshape((b, s, ()))?;
+        let diff_custom = (&caller_custom - &expected)?
+            .abs()?
+            .max_all()?
+            .to_scalar::<f32>()?;
+        assert_eq!(diff_custom, 0.0);
         Ok(())
     }
 }

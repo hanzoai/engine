@@ -933,7 +933,7 @@ impl Loader for GGUFLoader {
             .iter()
             .map(|f| {
                 let mm = unsafe { memmap2::Mmap::map(f) }?;
-                #[cfg(target_os = "linux")]
+                #[cfg(unix)]
                 let _ = mm.advise(memmap2::Advice::Sequential);
                 Ok(std::sync::Arc::new(mm))
             })

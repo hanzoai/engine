@@ -169,8 +169,6 @@ pub(crate) fn from_mmaped_safetensors(
     }
 
     let mut ws = HashMap::new();
-    // Wait until all spawned threads have finished loading tensors:
-    while !handles.iter().all(|h| h.is_finished()) {}
     for h in handles {
         ws.extend(h.join().unwrap()?);
     }

@@ -2170,4 +2170,34 @@ drm-memory-gtt:\t29410208 KiB
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn ps5_bc250_rdna2_16gib_unified_memory_budget_targets_11_to_12_gib() {
+        // PS5 / AMD BC-250 (16 GiB unified GDDR6; Linux typically exposes ~15.2-16 GiB physical RAM
+        // after firmware carveout). Zero env vars must keep resident VRAM comfortably around 11-12 GiB.
+        let bc250_carved = PhysicalMemory {
+            total_bytes: 15 * GIB + 300 * MIB,
+            available_bytes: 14 * GIB,
+            swap_used_bytes: 0,
+        };
+        let policy_carved = AdmissionPolicy::for_host(bc250_carved);
+        assert!(
+            policy_carved.host_budget_bytes >= 11 * GIB
+                && policy_carved.host_budget_bytes <= 12 * GIB,
+            "expected 11-12 GiB budget on 15.3 GiB carved BC-250, got {:.2} GiB",
+            policy_carved.host_budget_bytes as f64 / GIB as f64
+        );
+
+        let bc250_full = PhysicalMemory {
+            total_bytes: 16 * GIB,
+            available_bytes: 15 * GIB,
+            swap_used_bytes: 0,
+        };
+        let policy_full = AdmissionPolicy::for_host(bc250_full);
+        assert!(
+            policy_full.host_budget_bytes >= 11 * GIB && policy_full.host_budget_bytes <= 12 * GIB,
+            "expected 11-12 GiB budget on 16 GiB unified host, got {:.2} GiB",
+            policy_full.host_budget_bytes as f64 / GIB as f64
+        );
+    }
 }

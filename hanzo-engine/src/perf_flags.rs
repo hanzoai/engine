@@ -8,10 +8,11 @@
 /// (`major * 10 + minor`, e.g. `80` for Ampere A100, `89` for Ada, `90` for Hopper,
 /// `100` for Blackwell B200, `120` for Blackwell RTX 5090/Pro 6000, `121` for Blackwell GB10).
 ///
-/// Automatically enabled across all CUDA architectures (including Blackwell GB10 `sm_121`,
-/// with fail-closed fallback to eager decode on any capture/replay error).
-pub const fn cuda_decode_graphs_enabled_for_sm(_sm_cap: Option<u32>) -> bool {
-    true
+/// Automatically disables CUDA decode graph capture on Blackwell GB10 (`sm_121`) unified-memory
+/// devices where 35B NVFP4 graph capture/instantiation can hang, while keeping CUDA decode
+/// graphs ON across Ampere, Ada, Hopper, and discrete Blackwell (`sm_100`/`sm_120`).
+pub const fn cuda_decode_graphs_enabled_for_sm(sm_cap: Option<u32>) -> bool {
+    !matches!(sm_cap, Some(121))
 }
 
 /// Hardware-autotuned CUDA decode graph policy for a concrete runtime [`hanzo_ml::Device`].
@@ -81,8 +82,8 @@ mod tests {
 
     #[test]
     fn cuda_decode_graphs_autotune_by_sm_capability() {
-        // Ampere, Ada, Hopper, and Blackwell (including GB10 sm_121) enable CUDA decode graphs.
-        for sm in [80, 86, 89, 90, 100, 120, 121] {
+        // Ampere, Ada, Hopper, and discrete Blackwell keep CUDA decode graphs enabled.
+        for sm in [80, 86, 89, 90, 100, 120] {
             assert!(
                 cuda_decode_graphs_enabled_for_sm(Some(sm)),
                 "expected CUDA decode graphs enabled on sm_{sm}"
@@ -90,6 +91,10 @@ mod tests {
         }
         // Unprobed CUDA defaults to enabled.
         assert!(cuda_decode_graphs_enabled_for_sm(None));
+
+        // Blackwell GB10 (sm_121) unified memory auto-tunes decode graphs off to avoid
+        // NVFP4 graph capture/instantiation hangs.
+        assert!(!cuda_decode_graphs_enabled_for_sm(Some(121)));
 
         // Non-CUDA devices report false for device-level CUDA decode graph enablement.
         assert!(!cuda_decode_graphs_enabled_for_device(

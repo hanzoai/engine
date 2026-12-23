@@ -556,10 +556,17 @@ pub fn causal_conv1d_metal(
     kernel_size: usize,
 ) -> Result<(Tensor, Tensor)> {
     let x = x.contiguous()?;
-    let weight = weight.contiguous()?;
-    let conv_state = conv_state.contiguous()?;
-
     let dtype = x.dtype();
+    let weight = if weight.dtype() == dtype {
+        weight.contiguous()?
+    } else {
+        weight.to_dtype(dtype)?.contiguous()?
+    };
+    let conv_state = if conv_state.dtype() == dtype {
+        conv_state.contiguous()?
+    } else {
+        conv_state.to_dtype(dtype)?.contiguous()?
+    };
     let type_suffix = match dtype {
         DType::F16 => "half",
         DType::BF16 => "bfloat16_t",
