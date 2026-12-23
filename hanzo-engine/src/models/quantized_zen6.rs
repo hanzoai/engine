@@ -3513,7 +3513,8 @@ impl ModelWeights {
         let first = (u.start..u.end).find(|&l| is_attention(l));
         let in_span = (u.start..u.end).filter(|&l| is_attention(l)).count();
         let resume = step.kv_layer;
-        let tokens = (anchor.dim(0)? * anchor.dim(1)?) as u64;
+        let anchor_seq_len = anchor.dim(1)?;
+        let tokens = (anchor.dim(0)? * anchor_seq_len) as u64;
         let top = rows.iter().copied().max().unwrap_or(1);
         let step_mode = recurrence::step_loop_mode();
         let policy_early_halt = if recurrence::step_observe() {
@@ -3578,7 +3579,15 @@ impl ModelWeights {
                     step.router_bias = None;
                     step.active_rows = None;
                     let (h_out, pend) = out?;
-                    crate::models::hyper::flush_pending(h_out, pend)?
+                    let h_out = crate::models::hyper::flush_pending(h_out, pend)?;
+                    // Match the stock layer loop (`forward_single_chunk`): Metal recycles pooled
+                    // buffers without a completion check, so looped prefill chunks (`seq_len >= 64`,
+                    // running up to 16 * 9 = 144 layers inside `run_span`) must drain per layer to
+                    // prevent in-flight buffer overwrite -> NaN logits (`!!!!!!!!`).
+                    if anchor_seq_len >= 64 && h_out.device().is_metal() {
+                        h_out.device().synchronize()?;
+                    }
+                    h_out
                 };
                 Ok(h)
             },
