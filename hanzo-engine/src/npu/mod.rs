@@ -1,11 +1,15 @@
 pub(crate) mod cix;
 pub mod executor;
+#[cfg(feature = "xdna-npu")]
+pub(crate) mod hybrid_encoder;
 pub mod manifest;
 pub mod model;
 pub mod response;
 #[cfg(test)]
 pub(crate) mod test_utils;
 pub mod utils;
+#[cfg(feature = "xdna-npu")]
+pub(crate) mod xdna;
 
 pub use cix::CixZhouyiExecutor;
 pub use executor::{BucketSpec, GraphBundle, GraphExecutor, ProbeStatus};
@@ -17,6 +21,8 @@ pub use model::{
 pub use response::NpuEmbeddingResponse;
 #[cfg(test)]
 pub use test_utils::{MockExecutor, MockShared, MockTokenizer};
+#[cfg(feature = "xdna-npu")]
+pub use xdna::{xdna_check_kernels, xdna_device, XdnaExecutor, XdnaShapeCheck};
 
 #[cfg(test)]
 mod hardware_tests {
