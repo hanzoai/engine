@@ -284,6 +284,15 @@ pub struct SharedWeightInode {
     pub dev: u64,
     pub ino: u64,
     pub bytes: usize,
+    /// Exact byte sum of routed MoE expert tensors inside this shard (`switch_mlp`, `mlp.experts`,
+    /// `ffn_*_exps`) deduplicated in-process by `ResidentRegistry` across same-PID SKUs sharing
+    /// `canonical_base_sha256`.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub routed_expert_bytes: usize,
+}
+
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
 }
 
 /// Weight footprint split into private (per-process wired) bytes and `MAP_SHARED` file inodes
@@ -292,6 +301,10 @@ pub struct SharedWeightInode {
 pub struct WeightFootprint {
     pub private_bytes: usize,
     pub shared_inodes: Vec<SharedWeightInode>,
+    /// Canonical base lineage SHA-256 (`parent_base_sha256` if specialist, else
+    /// `canonical_base_sha256`) from sibling `zen_release_manifest.json`, enabling exact
+    /// same-PID in-process routed-expert deduplication credit.
+    pub canonical_base_sha256: Option<String>,
 }
 
 impl WeightFootprint {
@@ -320,6 +333,9 @@ pub struct MemoryLeaseRecord {
     /// `MAP_SHARED` weight inodes opened by this lease (e.g. shared PLE GGUF tables).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shared_inodes: Vec<SharedWeightInode>,
+    /// Canonical base lineage SHA-256 for in-process `ResidentRegistry` shared-expert credit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canonical_base_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -624,7 +640,34 @@ fn live_pid_rss_bytes(pid: u32) -> usize {
         rss.saturating_add(drm_bytes)
             .saturating_add(shared_gguf_bytes)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        // Query XNU's exact `ri_phys_footprint` (physical RAM + wired Metal GPU allocations) via
+        // `proc_pid_rusage` so already-materialized weights in this or peer processes are never
+        // double-subtracted from `vm_stat` available pages.
+        let mut ri: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            libc::proc_pid_rusage(
+                pid as libc::c_int,
+                libc::RUSAGE_INFO_V4,
+                (&mut ri as *mut libc::rusage_info_v4).cast::<libc::rusage_info_t>(),
+            )
+        };
+        if rc == 0 {
+            let bytes = ri.ri_phys_footprint.max(ri.ri_resident_size);
+            return usize::try_from(bytes).unwrap_or(0);
+        }
+        // Fallback for cross-UID processes where `proc_pid_rusage` returns EPERM.
+        std::process::Command::new("ps")
+            .args(["-o", "rss=", "-p", &pid.to_string()])
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .and_then(|kb| usize::try_from(kb.saturating_mul(1024)).ok())
+            .unwrap_or(0)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = pid;
         0
@@ -754,15 +797,40 @@ impl AdmissionController {
         kv_bytes: usize,
         overhead_bytes: usize,
     ) -> anyhow::Result<MemoryLeaseRecord> {
+        self.acquire_with_shared_inodes_and_lineage(
+            lease_id,
+            model_id,
+            private_weights_bytes,
+            shared_inodes,
+            None,
+            kv_bytes,
+            overhead_bytes,
+        )
+    }
+
+    /// Variant of [`Self::acquire_with_shared_inodes`] carrying optional `canonical_base_sha256`
+    /// lineage for exact same-PID in-process `ResidentRegistry` routed-expert deduplication.
+    #[allow(clippy::too_many_arguments)]
+    pub fn acquire_with_shared_inodes_and_lineage(
+        &self,
+        lease_id: String,
+        model_id: String,
+        private_weights_bytes: usize,
+        shared_inodes: Vec<SharedWeightInode>,
+        canonical_base_sha256: Option<String>,
+        kv_bytes: usize,
+        overhead_bytes: usize,
+    ) -> anyhow::Result<MemoryLeaseRecord> {
         let phys = PhysicalMemory::read_host()?;
         let policy = AdmissionPolicy::for_host(phys);
-        self.acquire_with_probes_and_shared(
+        self.acquire_with_probes_and_lineage(
             lease_id,
             std::process::id(),
             current_process_start_ticks(std::process::id()),
             model_id,
             private_weights_bytes,
             shared_inodes,
+            canonical_base_sha256,
             kv_bytes,
             overhead_bytes,
             phys,
@@ -825,6 +893,49 @@ impl AdmissionController {
         phys: PhysicalMemory,
         policy: AdmissionPolicy,
         alive_fn: FAlive,
+        rss_fn: FRss,
+        peer_shared_inos_fn: FSharedInos,
+    ) -> anyhow::Result<MemoryLeaseRecord>
+    where
+        FAlive: FnMut(u32, Option<u64>) -> bool,
+        FRss: FnMut(u32) -> usize,
+        FSharedInos: FnMut(u32) -> Vec<u64>,
+    {
+        self.acquire_with_probes_and_lineage(
+            lease_id,
+            pid,
+            start_ticks,
+            model_id,
+            private_weights_bytes,
+            shared_inodes,
+            None,
+            kv_bytes,
+            overhead_bytes,
+            phys,
+            policy,
+            alive_fn,
+            rss_fn,
+            peer_shared_inos_fn,
+        )
+    }
+
+    /// Testable atomic reservation core with shared-inode (`MAP_SHARED`) page-cache deduplication
+    /// AND same-PID in-process `ResidentRegistry` routed-expert lineage credit.
+    #[allow(clippy::too_many_arguments)]
+    pub fn acquire_with_probes_and_lineage<FAlive, FRss, FSharedInos>(
+        &self,
+        lease_id: String,
+        pid: u32,
+        start_ticks: Option<u64>,
+        model_id: String,
+        private_weights_bytes: usize,
+        shared_inodes: Vec<SharedWeightInode>,
+        canonical_base_sha256: Option<String>,
+        kv_bytes: usize,
+        overhead_bytes: usize,
+        phys: PhysicalMemory,
+        policy: AdmissionPolicy,
+        alive_fn: FAlive,
         mut rss_fn: FRss,
         mut peer_shared_inos_fn: FSharedInos,
     ) -> anyhow::Result<MemoryLeaseRecord>
@@ -865,10 +976,28 @@ impl AdmissionController {
             }
         }
 
+        // Check whether another lease in the SAME process (`l.pid == pid`) already holds the same
+        // canonical base lineage (`canonical_base_sha256`). When true, `ResidentRegistry`
+        // (`AfqLayer` / `Nvfp4FusedExperts` / `FusedMoe`) deduplicates identical routed MoE expert
+        // tensors in-process with zero duplicate GPU memory even when dense specialist edits gave
+        // the shard files distinct inodes. Cross-process leases NEVER receive in-process tensor
+        // dedup credit.
+        let effective_lineage = canonical_base_sha256.or_else(|| {
+            prior_self
+                .as_ref()
+                .and_then(|p| p.canonical_base_sha256.clone())
+        });
+        let same_pid_lineage_resident = effective_lineage.as_deref().is_some_and(|lineage| {
+            other_leases.iter().any(|peer| {
+                peer.pid == pid && peer.canonical_base_sha256.as_deref() == Some(lineage)
+            })
+        });
+
         // Only charge physical RAM for `MAP_SHARED` inodes that are NOT already resident in a
-        // live peer lease. When e.g. `zen7-mini` opens the exact same `Zen7-35B-A3B-PLE-Q8_0.gguf`
-        // inode as `zen7`, Linux page cache stores only one physical copy (0 duplicate PLE RAM).
+        // live peer lease, and credit in-process deduplicated routed experts on same-PID lineage
+        // matches.
         let mut deduped_shared_bytes = 0usize;
+        let mut deduped_inproc_expert_bytes = 0usize;
         let mut newly_charged_shared_bytes = 0usize;
         for s in &shared_inodes {
             let already_resident =
@@ -876,7 +1005,15 @@ impl AdmissionController {
             if already_resident {
                 deduped_shared_bytes = deduped_shared_bytes.saturating_add(s.bytes);
             } else {
-                newly_charged_shared_bytes = newly_charged_shared_bytes.saturating_add(s.bytes);
+                let expert_credit = if same_pid_lineage_resident {
+                    s.routed_expert_bytes.min(s.bytes)
+                } else {
+                    0
+                };
+                deduped_inproc_expert_bytes =
+                    deduped_inproc_expert_bytes.saturating_add(expert_credit);
+                newly_charged_shared_bytes = newly_charged_shared_bytes
+                    .saturating_add(s.bytes.saturating_sub(expert_credit));
             }
         }
 
@@ -885,6 +1022,14 @@ impl AdmissionController {
             info!(
                 "Unified-memory admission deduplicated {:.2} GiB of MAP_SHARED weight inode(s) already resident in peer lease(s) for model '{}'",
                 to_gib(deduped_shared_bytes),
+                model_id,
+            );
+        }
+        if deduped_inproc_expert_bytes > 0 {
+            info!(
+                "Unified-memory admission deduplicated {:.2} GiB of in-process shared routed expert tensors (lineage={}) for model '{}'",
+                to_gib(deduped_inproc_expert_bytes),
+                effective_lineage.as_deref().unwrap_or("unknown"),
                 model_id,
             );
         }
@@ -1027,6 +1172,7 @@ impl AdmissionController {
             total_bytes: requested_total,
             updated_at_unix: now_unix(),
             shared_inodes: preserved_shared,
+            canonical_base_sha256: effective_lineage,
         };
 
         ledger.version = 1;
@@ -1184,50 +1330,119 @@ pub(crate) fn is_shared_ple_file(path: &Path) -> bool {
     }
 }
 
-/// Inspects a `.safetensors` file's JSON header (8-byte LE length prefix) for
-/// `"ngram_embedding"` (the FP8 PLE table in `model-00001-of-00011.safetensors`).
-fn safetensors_header_is_ple(path: &Path) -> bool {
+/// Inspects a `.safetensors` file's JSON header and returns `(is_ple, routed_expert_bytes)`.
+fn inspect_safetensors_header(path: &Path) -> (bool, usize) {
     use std::io::Read;
     let Ok(mut f) = fs::File::open(path) else {
-        return false;
+        return (false, 0);
     };
     let mut len_buf = [0u8; 8];
     if f.read_exact(&mut len_buf).is_err() {
-        return false;
+        return (false, 0);
     }
     let header_len = u64::from_le_bytes(len_buf);
-    if header_len == 0 || header_len > 16 * 1024 * 1024 {
-        return false;
+    if header_len == 0 || header_len > 32 * 1024 * 1024 {
+        return (false, 0);
     }
-    let to_read = (header_len as usize).min(512 * 1024);
-    let mut buf = vec![0u8; to_read];
+    let mut buf = vec![0u8; header_len as usize];
     if f.read_exact(&mut buf).is_err() {
-        return false;
+        return (false, 0);
     }
-    std::str::from_utf8(&buf)
-        .map(|s| s.contains("ngram_embedding"))
-        .unwrap_or(false)
+    let Ok(text) = std::str::from_utf8(&buf) else {
+        return (false, 0);
+    };
+    let is_ple = text.contains("ngram_embedding");
+    let mut routed_expert_bytes = 0usize;
+    if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(text) {
+        for (name, val) in map {
+            if name == "__metadata__" {
+                continue;
+            }
+            let is_routed_expert = (name.contains("switch_mlp.")
+                || name.contains(".mlp.experts.")
+                || name.contains(".experts.")
+                || name.contains("ffn_gate_exps")
+                || name.contains("ffn_up_exps")
+                || name.contains("ffn_down_exps"))
+                && !name.contains("shared_expert");
+            if !is_routed_expert {
+                continue;
+            }
+            if let Some(offsets) = val.get("data_offsets").and_then(|v| v.as_array()) {
+                if offsets.len() == 2 {
+                    if let (Some(start), Some(end)) = (offsets[0].as_u64(), offsets[1].as_u64()) {
+                        let span = end.saturating_sub(start) as usize;
+                        routed_expert_bytes = routed_expert_bytes.saturating_add(span);
+                    }
+                }
+            }
+        }
+    }
+    (is_ple, routed_expert_bytes)
+}
+
+/// Reads canonical base lineage (`parent_base_sha256` if non-empty, else `canonical_base_sha256`)
+/// from a sibling `zen_release_manifest.json` next to `paths`.
+fn read_checkpoint_base_lineage(paths: &[PathBuf]) -> Option<String> {
+    let dir = paths.first()?.parent()?;
+    let manifest_path = dir.join("zen_release_manifest.json");
+    let content = fs::read_to_string(&manifest_path).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&content).ok()?;
+    let sha = val
+        .get("parent_base_sha256")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            val.get("canonical_base_sha256")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+        })?;
+    Some(sha.to_string())
+}
+
+/// Inspects a `.safetensors` file's JSON header (8-byte LE length prefix) for
+/// `"ngram_embedding"` (the FP8 PLE table in `model-00001-of-00011.safetensors`).
+fn safetensors_header_is_ple(path: &Path) -> bool {
+    inspect_safetensors_header(path).0
 }
 
 /// Splits model weight files into private wired bytes vs. inode-deduplicated shared weight files:
 /// - Host-mmapped PLE files (`*-ple-*.gguf`, `ple-*.safetensors`, etc.) are demand-paged from SSD
 ///   and capped at [`PLE_MMAP_RESIDENT_ESTIMATE_BYTES`] on first open (0 on duplicate inodes).
-/// - Regular `.safetensors` / `.gguf` shards record their `(dev, ino, bytes)` in `shared_inodes`
-///   so hardlinked or identical checkpoint shards shared via `ResidentRegistry` / `hanzo_ml::resident`
-///   are charged once on first load and 0 on subsequent co-resident models.
+/// - Regular `.safetensors` / `.gguf` shards record their `(dev, ino, bytes)` and routed-expert
+///   byte counts in `shared_inodes` so hardlinked shards AND same-PID `ResidentRegistry`-shared
+///   routed experts (`switch_mlp` / `mlp.experts` / `ffn_*_exps`) are charged once on first load
+///   and credited accurately on co-resident specialist models.
 pub fn classify_weight_files(paths: &[PathBuf]) -> WeightFootprint {
-    let mut footprint = WeightFootprint::default();
+    let mut footprint = WeightFootprint {
+        canonical_base_sha256: read_checkpoint_base_lineage(paths),
+        ..Default::default()
+    };
     let mut seen_shared: std::collections::HashSet<(u64, u64)> = std::collections::HashSet::new();
     for p in paths {
         let Ok(meta) = fs::metadata(p) else {
             continue;
         };
         let raw_bytes = meta.len() as usize;
-        let is_ple = is_shared_ple_file(p);
+        let is_st = p
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("safetensors"));
+        let (st_ple, routed_expert_bytes) = if is_st {
+            inspect_safetensors_header(p)
+        } else {
+            (false, 0)
+        };
+        let is_ple = st_ple || is_shared_ple_file(p);
         let charge_bytes = if is_ple {
             raw_bytes.min(PLE_MMAP_RESIDENT_ESTIMATE_BYTES)
         } else {
             raw_bytes
+        };
+        let routed_expert_bytes = if is_ple {
+            0
+        } else {
+            routed_expert_bytes.min(charge_bytes)
         };
         #[cfg(unix)]
         {
@@ -1238,6 +1453,7 @@ pub fn classify_weight_files(paths: &[PathBuf]) -> WeightFootprint {
                     dev: key.0,
                     ino: key.1,
                     bytes: charge_bytes,
+                    routed_expert_bytes,
                 });
             }
             continue;
@@ -1283,6 +1499,26 @@ pub fn admit_model_load_with_shared(
     shared_inodes: Vec<SharedWeightInode>,
     initial_kv_bytes: usize,
 ) -> anyhow::Result<Option<Arc<AdmissionGuard>>> {
+    admit_model_load_with_shared_and_lineage(
+        device,
+        model_id,
+        private_weights_bytes,
+        shared_inodes,
+        None,
+        initial_kv_bytes,
+    )
+}
+
+/// Variant of [`admit_model_load_with_shared`] carrying optional `canonical_base_sha256` lineage
+/// for exact same-PID in-process `ResidentRegistry` routed-expert deduplication credit.
+pub fn admit_model_load_with_shared_and_lineage(
+    device: &Device,
+    model_id: &str,
+    private_weights_bytes: usize,
+    shared_inodes: Vec<SharedWeightInode>,
+    canonical_base_sha256: Option<String>,
+    initial_kv_bytes: usize,
+) -> anyhow::Result<Option<Arc<AdmissionGuard>>> {
     if !is_unified_memory_device(device) {
         return Ok(None);
     }
@@ -1293,11 +1529,12 @@ pub fn admit_model_load_with_shared(
         now_unix(),
         next_lease_seq()
     );
-    let rec = controller.acquire_with_shared_inodes(
+    let rec = controller.acquire_with_shared_inodes_and_lineage(
         lease_id.clone(),
         model_id.to_string(),
         private_weights_bytes,
         shared_inodes,
+        canonical_base_sha256,
         initial_kv_bytes,
         DEFAULT_RUNTIME_OVERHEAD_BYTES,
     )?;
@@ -1394,7 +1631,8 @@ impl ScopedLoadLease {
     }
 
     /// Acquires a unified-memory lease for a set of weight files, deduplicating `MAP_SHARED`
-    /// host-resident PLE GGUF inodes already opened by live peer leases on the same host.
+    /// host-resident PLE GGUF inodes already opened by live peer leases on the same host and
+    /// crediting same-PID in-process `ResidentRegistry` routed-expert tensors on matching lineage.
     pub fn acquire_for_files(
         device: &Device,
         model_id: &str,
@@ -1402,11 +1640,12 @@ impl ScopedLoadLease {
         initial_kv_bytes: usize,
     ) -> anyhow::Result<Self> {
         let footprint = classify_weight_files(paths);
-        let guard = admit_model_load_with_shared(
+        let guard = admit_model_load_with_shared_and_lineage(
             device,
             model_id,
             footprint.private_bytes,
             footprint.shared_inodes,
+            footprint.canonical_base_sha256,
             initial_kv_bytes,
         )?;
         Ok(Self {
@@ -1794,6 +2033,7 @@ SwapFree:        72351744 kB
             dev: 103,
             ino: 43778830,
             bytes: 21 * GIB,
+            routed_expert_bytes: 0,
         };
 
         // Process 1: zen7 (21 GiB Q4_K_M + 21 GiB shared PLE + 3 GiB KV + 2 GiB overhead = 47 GiB).
@@ -1902,6 +2142,7 @@ drm-memory-gtt:\t29410208 KiB
             dev: 103,
             ino: 77001,
             bytes: PLE_MMAP_RESIDENT_ESTIMATE_BYTES,
+            routed_expert_bytes: 0,
         };
 
         let zen7 = ctrl
@@ -2199,5 +2440,165 @@ drm-memory-gtt:\t29410208 KiB
             "expected 11-12 GiB budget on 16 GiB unified host, got {:.2} GiB",
             policy_full.host_budget_bytes as f64 / GIB as f64
         );
+    }
+
+    #[test]
+    fn live_pid_rss_bytes_reports_nonzero_for_current_process() {
+        let rss = live_pid_rss_bytes(std::process::id());
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        assert!(
+            rss > 0,
+            "live_pid_rss_bytes(self) must be > 0 so already-materialized same-PID leases are never double-subtracted"
+        );
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        let _ = rss;
+    }
+
+    #[test]
+    fn same_pid_shared_lineage_credits_routed_experts_but_cross_pid_does_not() {
+        use std::io::Write;
+        let root = std::env::temp_dir().join(format!(
+            "hanzo_lineage_dedup_test_{}_{}",
+            std::process::id(),
+            next_lease_seq()
+        ));
+        let base_dir = root.join("base");
+        let coder_dir = root.join("coder");
+        fs::create_dir_all(&base_dir).unwrap();
+        fs::create_dir_all(&coder_dir).unwrap();
+
+        let base_sha = "e594ee4781be3ead3600c210678ae9ae3658f47902efddc1f51bb8da05d32c1c";
+        fs::write(
+            base_dir.join("zen_release_manifest.json"),
+            format!(r#"{{"canonical_base_sha256":"{base_sha}","parent_base_sha256":null}}"#),
+        )
+        .unwrap();
+        fs::write(
+            coder_dir.join("zen_release_manifest.json"),
+            format!(r#"{{"canonical_base_sha256":"093a82182b53422c","parent_base_sha256":"{base_sha}"}}"#),
+        )
+        .unwrap();
+
+        // Each shard: 4 GiB total file, with 3 GiB routed `switch_mlp` experts + 1 GiB dense weights.
+        let hdr = format!(
+            r#"{{"model.layers.0.mlp.switch_mlp.gate_proj.weight":{{"dtype":"U32","shape":[1],"data_offsets":[0,{}]}},"model.layers.0.mlp.shared_expert.down_proj.weight":{{"dtype":"BF16","shape":[1],"data_offsets":[{},{}]}}}}"#,
+            3 * GIB,
+            3 * GIB,
+            4 * GIB
+        );
+        for d in [&base_dir, &coder_dir] {
+            let shard = d.join("model-00002-of-00007.safetensors");
+            let mut f = fs::File::create(&shard).unwrap();
+            f.write_all(&(hdr.len() as u64).to_le_bytes()).unwrap();
+            f.write_all(hdr.as_bytes()).unwrap();
+            f.set_len(4 * GIB as u64).unwrap();
+        }
+
+        let fp_base = classify_weight_files(&[base_dir.join("model-00002-of-00007.safetensors")]);
+        let fp_coder = classify_weight_files(&[coder_dir.join("model-00002-of-00007.safetensors")]);
+        assert_eq!(fp_base.canonical_base_sha256.as_deref(), Some(base_sha));
+        assert_eq!(fp_coder.canonical_base_sha256.as_deref(), Some(base_sha));
+        assert_eq!(fp_coder.shared_inodes[0].routed_expert_bytes, 3 * GIB);
+
+        let ledger = temp_ledger("same-pid-lineage-experts");
+        let ctrl = AdmissionController::with_path(ledger);
+        let phys = dgx_gb10_phys(60, 0);
+        let policy = AdmissionPolicy::for_host(phys);
+
+        let rec_base = ctrl
+            .acquire_with_probes_and_lineage(
+                "lease-base".into(),
+                8001,
+                Some(1),
+                "zen7-base".into(),
+                fp_base.private_bytes,
+                fp_base.shared_inodes,
+                fp_base.canonical_base_sha256,
+                0,
+                DEFAULT_RUNTIME_OVERHEAD_BYTES,
+                phys,
+                policy,
+                |_, _| true,
+                |_| 0,
+                |_| Vec::new(),
+            )
+            .unwrap();
+        assert_eq!(rec_base.weights_bytes, 4 * GIB);
+
+        // Same PID (8001) + same base lineage: 3 GiB routed experts credited -> only 1 GiB charged!
+        let rec_coder_same_pid = ctrl
+            .acquire_with_probes_and_lineage(
+                "lease-coder-same".into(),
+                8001,
+                Some(1),
+                "zen7-coder".into(),
+                fp_coder.private_bytes,
+                fp_coder.shared_inodes.clone(),
+                fp_coder.canonical_base_sha256.clone(),
+                0,
+                DEFAULT_RUNTIME_OVERHEAD_BYTES,
+                phys,
+                policy,
+                |_, _| true,
+                |_| rec_base.total_bytes,
+                |_| Vec::new(),
+            )
+            .unwrap();
+        assert_eq!(
+            rec_coder_same_pid.weights_bytes,
+            GIB,
+            "same-PID specialist sharing canonical_base_sha256 must credit 3 GiB switch_mlp experts"
+        );
+
+        // Different PID (8002) with a distinct shard inode MUST NOT get in-process tensor dedup
+        // credit (charges full 4 GiB).
+        let other_dir = root.join("other_pid_coder");
+        fs::create_dir_all(&other_dir).unwrap();
+        fs::write(
+            other_dir.join("zen_release_manifest.json"),
+            format!(
+                r#"{{"canonical_base_sha256":"093a82182b53422c","parent_base_sha256":"{base_sha}"}}"#
+            ),
+        )
+        .unwrap();
+        let other_shard = other_dir.join("model-00002-of-00007.safetensors");
+        {
+            let mut f = fs::File::create(&other_shard).unwrap();
+            f.write_all(&(hdr.len() as u64).to_le_bytes()).unwrap();
+            f.write_all(hdr.as_bytes()).unwrap();
+            f.set_len(4 * GIB as u64).unwrap();
+        }
+        let fp_other = classify_weight_files(&[other_shard]);
+        let rec_coder_other_pid = ctrl
+            .acquire_with_probes_and_lineage(
+                "lease-coder-other".into(),
+                8002,
+                Some(2),
+                "zen7-coder-other".into(),
+                fp_other.private_bytes,
+                fp_other.shared_inodes,
+                fp_other.canonical_base_sha256,
+                0,
+                DEFAULT_RUNTIME_OVERHEAD_BYTES,
+                phys,
+                policy,
+                |_, _| true,
+                |p| {
+                    if p == 8001 {
+                        rec_base.total_bytes + rec_coder_same_pid.total_bytes
+                    } else {
+                        0
+                    }
+                },
+                |_| Vec::new(),
+            )
+            .unwrap();
+        assert_eq!(
+            rec_coder_other_pid.weights_bytes,
+            4 * GIB,
+            "cross-PID model must NOT receive in-process ResidentRegistry tensor credit"
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

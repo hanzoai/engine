@@ -1026,11 +1026,7 @@ impl ModelWeights {
             dtype,
             &device,
         )?;
-        let zen8_ttt_overlay = load_zen8_ttt_overlay_if_active(
-            &layers,
-            text.hidden_size,
-            &device,
-        )?;
+        let zen8_ttt_overlay = load_zen8_ttt_overlay_if_active(&layers, text.hidden_size, &device)?;
         Ok(Self {
             tok_embeddings: Embedding::new(tok_embeddings, text.hidden_size),
             streams,
@@ -1256,11 +1252,8 @@ impl ModelConfig::FromGGUF for ModelWeights {
             total_ms,
         );
 
-        let zen8_ttt_overlay = load_zen8_ttt_overlay_if_active(
-            &layers,
-            props.embedding_length,
-            device,
-        )?;
+        let zen8_ttt_overlay =
+            load_zen8_ttt_overlay_if_active(&layers, props.embedding_length, device)?;
         Ok(Self {
             tok_embeddings: Embedding::new(tok_embeddings, props.embedding_length),
             streams,
@@ -3414,7 +3407,8 @@ impl ModelWeights {
         let first = (u.start..u.end).find(|&l| is_attention(l));
         let in_span = (u.start..u.end).filter(|&l| is_attention(l)).count();
         let resume = step.kv_layer;
-        let tokens = (anchor.dim(0)? * anchor.dim(1)?) as u64;
+        let anchor_seq_len = anchor.dim(1)?;
+        let tokens = (anchor.dim(0)? * anchor_seq_len) as u64;
         let top = rows.iter().copied().max().unwrap_or(1);
         let step_mode = recurrence::step_loop_mode();
         let policy_early_halt = if recurrence::step_observe() {
@@ -3479,7 +3473,15 @@ impl ModelWeights {
                     step.router_bias = None;
                     step.active_rows = None;
                     let (h_out, pend) = out?;
-                    crate::models::hyper::flush_pending(h_out, pend)?
+                    let h_out = crate::models::hyper::flush_pending(h_out, pend)?;
+                    // Match the stock layer loop (`forward_single_chunk`): Metal recycles pooled
+                    // buffers without a completion check, so looped prefill chunks (`seq_len >= 64`,
+                    // running up to 16 * 9 = 144 layers inside `run_span`) must drain per layer to
+                    // prevent in-flight buffer overwrite -> NaN logits (`!!!!!!!!`).
+                    if anchor_seq_len >= 64 && h_out.device().is_metal() {
+                        h_out.device().synchronize()?;
+                    }
+                    h_out
                 };
                 Ok(h)
             },
@@ -3956,7 +3958,14 @@ impl ModelWeights {
         let cos_sin = if eager_qsa_sliding_active && all_attn_indexed {
             // Each QSA layer computes exact bounded logical RoPE inside `forward_sliding_with_deltas`;
             // avoid evaluating OOD positions when `seqlen_offsets` exceeds `max_position_embeddings`.
-            text_mrope(&self.rotary, &self.device, &zero_offsets, 1, e.dtype(), None)?
+            text_mrope(
+                &self.rotary,
+                &self.device,
+                &zero_offsets,
+                1,
+                e.dtype(),
+                None,
+            )?
         } else {
             text_mrope(
                 &self.rotary,
@@ -4047,9 +4056,9 @@ impl ModelWeights {
         // When QSA handles attention in sparse mode (`batch.is_sparse()`) or via Unlimited QSA
         // Sliding Window, attention builds its own bounded mask and never reads `mask`, so skip
         // materializing the O(seq * kv_len) causal mask.
-        let skip_causal_mask =
-            (batch.as_ref().is_some_and(qsa::Batch::is_sparse) || eager_qsa_sliding_active)
-                && all_attn_indexed;
+        let skip_causal_mask = (batch.as_ref().is_some_and(qsa::Batch::is_sparse)
+            || eager_qsa_sliding_active)
+            && all_attn_indexed;
         let mask = if skip_causal_mask {
             crate::attention::AttentionMask::None
         } else {
@@ -4111,9 +4120,7 @@ impl ModelWeights {
             adapters: &row_adapters,
             deltas: &row_deltas,
             active_rows: None,
-            zen8_ttt: zen8_ttt_active
-                .as_ref()
-                .map(|(cfg, ov)| (cfg, ov.as_ref())),
+            zen8_ttt: zen8_ttt_active.as_ref().map(|(cfg, ov)| (cfg, ov.as_ref())),
         };
         // Hidden-state capture for DFlash/DSpark drafts is single-pass only; looped forwards
         // (`passes > 1`) bypass speculative drafting (`add_request` marks the sequence serial)
@@ -13958,7 +13965,11 @@ pub(crate) mod tests {
         let logits2 = model
             .forward(&ids2, &[Vec::new()], &[0], vec![(15, 1)], None)?
             .to_dtype(DType::F32)?;
-        assert!(logits2.flatten_all()?.to_vec1::<f32>()?.iter().all(|v| v.is_finite()));
+        assert!(logits2
+            .flatten_all()?
+            .to_vec1::<f32>()?
+            .iter()
+            .all(|v| v.is_finite()));
         {
             let cache = model.cache.hybrid();
             let sliding = cache.qsa_sliding[0].as_ref().unwrap();
@@ -14256,7 +14267,8 @@ pub(crate) mod tests {
             .with_num_heads(2)
             .with_mem_head_dim(8)
             .with_mem_ff_dim(32);
-        let overlay = Zen8TttOverlay::new_orthogonal_for_layers(&[3], hidden, &ttt_cfg_build, &dev)?;
+        let overlay =
+            Zen8TttOverlay::new_orthogonal_for_layers(&[3], hidden, &ttt_cfg_build, &dev)?;
         let overlay_path = dir.path().join("zen8_overlay.safetensors");
         overlay.save_safetensors(&overlay_path, false)?;
 
@@ -14320,7 +14332,10 @@ pub(crate) mod tests {
                 let ttt = cache.zen8_ttt[0]
                     .as_ref()
                     .expect("zen8_ttt layer 0 state must be populated on QSA sliding forward");
-                assert!(ttt.evictions_seen > 0, "must have processed eviction boundaries");
+                assert!(
+                    ttt.evictions_seen > 0,
+                    "must have processed eviction boundaries"
+                );
                 cache.reset();
                 let ttt_after_reset = cache.zen8_ttt[0].as_ref().unwrap();
                 assert_eq!(ttt_after_reset.evictions_seen, 0);
