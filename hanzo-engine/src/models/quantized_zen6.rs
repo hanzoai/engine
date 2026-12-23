@@ -3462,6 +3462,7 @@ impl ModelWeights {
                     h = mapper.map(h, call.layer)?;
                 }
                 let h = {
+                    trace("loop-in", call.pass * 100 + call.layer, &h)?;
                     let layer = &self.layers[call.layer];
                     step.router_bias = call.bias.map(|b| b.to_device(h.device())).transpose()?;
                     step.active_rows = if call.pass > 0 && rows.iter().any(|&p| p <= call.pass) {
@@ -3481,6 +3482,7 @@ impl ModelWeights {
                     if anchor_seq_len >= 64 && h_out.device().is_metal() {
                         h_out.device().synchronize()?;
                     }
+                    trace("loop-out", call.pass * 100 + call.layer, &h_out)?;
                     h_out
                 };
                 Ok(h)

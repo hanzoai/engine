@@ -1169,8 +1169,14 @@ impl Mixer for Zen7Loop {
             delta = rms_match(&delta, &af)?;
         }
         let gate = (s_hat - &af)?.broadcast_mul(&e.gs[idx])?;
-        let out = ((&af + gate)? + delta.broadcast_mul(&e.gm[idx])?)?;
-        out.to_dtype(anchor.dtype())
+        let out = ((&af + gate)? + delta.broadcast_mul(&e.gm[idx])?)?.to_dtype(anchor.dtype())?;
+        // Metal recycles pooled buffers without a completion check; `enter` allocates multiple
+        // large F32 workspace tensors (`af`, `sf`, `na`, `ns`, `cat`, `delta`, `gate`) that are
+        // dropped immediately on return before the first looped layer allocates from the same pool.
+        if s >= 64 && out.device().is_metal() {
+            out.device().synchronize()?;
+        }
+        Ok(out)
     }
 
     fn carry(
@@ -1191,8 +1197,15 @@ impl Mixer for Zen7Loop {
         if self.cfg.delta_rms_match {
             delta = rms_match(&delta, &xf)?;
         }
-        let out = (xf.broadcast_mul(&m.kappa[idx])? + delta.broadcast_mul(&m.gamma[idx])?)?;
-        Ok(Some(out.to_dtype(h.dtype())?))
+        let out = (xf.broadcast_mul(&m.kappa[idx])? + delta.broadcast_mul(&m.gamma[idx])?)?
+            .to_dtype(h.dtype())?;
+        // Drain `carry` temporaries on Metal prefill before the immediately-following QSA attention
+        // layer allocates its own buffers from the shared Metal pool (fixes `prompt > 2051` +
+        // `passes >= 2` buffer-reuse `NaN` / `!!!!!`).
+        if s >= 64 && out.device().is_metal() {
+            out.device().synchronize()?;
+        }
+        Ok(Some(out))
     }
 
     fn router_bias(&self, layer: usize, pass: usize) -> Option<&Tensor> {

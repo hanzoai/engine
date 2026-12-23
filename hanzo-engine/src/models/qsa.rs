@@ -3265,6 +3265,11 @@ pub(crate) fn forward_with_deltas(
                 match dense_prefix_out {
                     Some((dense_n, y_dense)) if dense_n == n => y_dense,
                     Some((dense_n, y_dense)) => {
+                        if n >= 64 && y_dense.device().is_metal() {
+                            // Drain dense-prefix Metal temporaries before sparse prefill allocates
+                            // from the shared Metal buffer pool.
+                            y_dense.device().synchronize()?;
+                        }
                         let sparse_n = n - dense_n;
                         let q_sparse = q_seq.narrow(1, dense_n, sparse_n)?;
                         let iq_sparse = iq.get(b)?.narrow(0, dense_n, sparse_n)?;
@@ -3652,6 +3657,11 @@ pub(crate) fn forward_sliding_with_deltas(
         if let Some((ttt_w, ttt_st)) = zen8_ttt.as_ref() {
             let (delta_ttt, _mean_gate) = ttt_st.readout(ttt_w, &u_sub)?;
             y_out = y_out.add(&delta_ttt)?;
+        }
+        if sub_n >= 64 && y_out.device().is_metal() {
+            // Drain Zen 8 sliding-window sub-chunk temporaries before the next sub-chunk or MoE
+            // allocates from the shared Metal buffer pool.
+            y_out.device().synchronize()?;
         }
         chunk_outputs.push(y_out);
         sliding.global_tokens_seen = sliding.global_tokens_seen.saturating_add(sub_n as u64);
