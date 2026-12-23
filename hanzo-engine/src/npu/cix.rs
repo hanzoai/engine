@@ -755,8 +755,9 @@ mod tests {
         let _legacy = EnvVarGuard::set(CIX_LIB_ENV_LEGACY, "/legacy/libnoe.so");
         let primary = EnvVarGuard::set(CIX_LIB_ENV, "/engine/libnoe.so");
         assert_eq!(library_path(), "/engine/libnoe.so");
-        drop(primary);
+        std::env::remove_var(CIX_LIB_ENV);
         assert_eq!(library_path(), "/legacy/libnoe.so");
+        drop(primary);
     }
 
     #[cfg(not(feature = "cix-npu"))]
