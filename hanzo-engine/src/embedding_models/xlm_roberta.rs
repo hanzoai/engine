@@ -18,7 +18,9 @@ use hanzo_nn::Embedding;
 use hanzo_quant::{QuantMethod, ShardedVarBuilder};
 use serde::{Deserialize, Serialize};
 
-use super::bert::{make_attention_mask, BertConfig, BertEncoder, F32LayerNorm};
+use super::bert::{
+    lookup_words, make_attention_mask, word_embedding_table, BertConfig, BertEncoder, F32LayerNorm,
+};
 use crate::{
     amoe::AnyMoeBaseModelMixin,
     device_map::DeviceMapper,
@@ -145,12 +147,8 @@ struct XLMRobertaEmbeddings {
 
 impl XLMRobertaEmbeddings {
     fn new(cfg: &XLMRobertaConfig, vb: ShardedVarBuilder) -> Result<Self> {
-        let word_embeddings = embedding(
-            cfg.vocab_size,
-            cfg.hidden_size,
-            vb.pp("word_embeddings"),
-            &None,
-        )?;
+        let word_embeddings =
+            word_embedding_table(cfg.vocab_size, cfg.hidden_size, vb.pp("word_embeddings"))?;
         let position_embeddings = embedding(
             cfg.max_position_embeddings,
             cfg.hidden_size,
@@ -179,7 +177,7 @@ impl XLMRobertaEmbeddings {
         let (batch_size, seq_len) = input_ids.dims2()?;
         let device = input_ids.device();
 
-        let word_embeds = self.word_embeddings.forward(input_ids)?;
+        let word_embeds = lookup_words(&self.word_embeddings, input_ids)?;
         let orig_dtype = word_embeds.dtype();
         let position_ids = create_position_ids_from_input_ids(input_ids, self.pad_token_id)?;
         let position_embeds = self.position_embeddings.forward(&position_ids)?;
