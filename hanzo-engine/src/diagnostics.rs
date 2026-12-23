@@ -9,14 +9,16 @@ use sysinfo::{Disks, System};
     feature = "cuda",
     feature = "metal",
     feature = "rocm",
-    feature = "vulkan"
+    feature = "vulkan",
+    feature = "wgpu"
 ))]
 use crate::MemoryUsage;
 #[cfg(any(
     feature = "cuda",
     feature = "metal",
     feature = "rocm",
-    feature = "vulkan"
+    feature = "vulkan",
+    feature = "wgpu"
 ))]
 use hanzo_ml::Device;
 
@@ -271,6 +273,32 @@ fn collect_devices(sys: &System) -> Vec<DeviceInfo> {
                 flash_attn_compatible: coopmat_ok,
                 flash_attn_v3_compatible: None,
                 unified_memory: Some(unified),
+            });
+            ord += 1;
+        }
+    }
+
+    #[cfg(feature = "wgpu")]
+    {
+        let mut ord = 0;
+        while let Ok(dev) = Device::new_wgpu(ord) {
+            let mem = MemoryUsage.query(&dev).ok();
+            let total = mem.map(|m| m.total() as u64);
+            let avail = mem.map(|m| m.available() as u64);
+            let name = dev
+                .as_wgpu_device()
+                .ok()
+                .map(|w| w.adapter_description().to_string());
+            devices.push(DeviceInfo {
+                kind: "wgpu".to_string(),
+                ordinal: Some(ord),
+                name,
+                total_memory_bytes: total,
+                available_memory_bytes: avail,
+                compute_capability: None,
+                flash_attn_compatible: Some(true),
+                flash_attn_v3_compatible: None,
+                unified_memory: None,
             });
             ord += 1;
         }

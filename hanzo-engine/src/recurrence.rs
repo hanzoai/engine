@@ -272,6 +272,8 @@ pub fn device_backend_name(dev: &Device) -> &'static str {
         "rocm"
     } else if dev.is_vulkan() {
         "vulkan"
+    } else if dev.is_wgpu() {
+        "wgpu"
     } else if dev.is_cpu() {
         "cpu"
     } else {

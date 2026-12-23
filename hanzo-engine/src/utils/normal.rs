@@ -175,9 +175,9 @@ fn determine_auto_dtype_all(devices: &[&Device]) -> hanzo_ml::Result<DType> {
 impl TryIntoDType for ModelDType {
     fn try_into_dtype(&self, devices: &[&Device]) -> Result<DType> {
         let dtype = match self {
-            // Vulkan stores all floats as f32; auto bf16/f16 would force a CPU roundtrip on every
-            // to_dtype cast-back. Explicit --dtype still honored (only Auto is steered here).
-            Self::Auto if devices.iter().any(|d| d.is_vulkan()) => DType::F32,
+            // Vulkan and wgpu store all floats as f32; auto bf16/f16 would force a CPU roundtrip on
+            // every to_dtype cast-back. Explicit --dtype still honored (only Auto is steered here).
+            Self::Auto if devices.iter().any(|d| d.is_vulkan() || d.is_wgpu()) => DType::F32,
             // x86 CPUs have no native f16 arithmetic (every op upconverts) and the CPU kernels expect a
             // uniform float dtype -- a mixed f16 activation against the f32 rope/mask caches fails. F32
             // is the CPU-native compute type, so steer CPU-only Auto to it (this is what makes a huge

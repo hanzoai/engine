@@ -541,6 +541,23 @@ impl QuantMethod for GgufMatMul {
                     _shared_bank: None,
                 }))
             }
+            #[cfg(feature = "wgpu")]
+            Self {
+                w: QMatMul::WgpuQuant { qtensor, .. },
+                b,
+                ..
+            } => {
+                let (wd, dtype) = (qtensor.dequantize(&qtensor.device())?, qtensor.dtype());
+                let w = QMatMul::from_qtensor(hanzo_ml::quantized::QTensor::quantize(
+                    &(wd + delta)?,
+                    dtype,
+                )?)?;
+                Ok(Arc::new(Self {
+                    w,
+                    b: b.clone(),
+                    _shared_bank: None,
+                }))
+            }
         }
     }
 
@@ -551,6 +568,8 @@ impl QuantMethod for GgufMatMul {
             QMatMul::RocmQuant { qtensor, .. } => (DType::F32, qtensor.device()),
             #[cfg(feature = "vulkan")]
             QMatMul::VulkanQuant { qtensor, .. } => (DType::F32, qtensor.device()),
+            #[cfg(feature = "wgpu")]
+            QMatMul::WgpuQuant { qtensor, .. } => (DType::F32, qtensor.device()),
             QMatMul::Tensor(t) | QMatMul::TensorF16(t) => (t.dtype(), t.device().clone()),
         }
     }
@@ -574,6 +593,10 @@ impl QuantMethod for GgufMatMul {
                     QMatMul::VulkanQuant { qtensor, .. } => {
                         qtensor.dequantize(&qtensor.device())?
                     }
+                    #[cfg(feature = "wgpu")]
+                    QMatMul::WgpuQuant { qtensor, .. } => {
+                        qtensor.dequantize(&qtensor.device())?
+                    }
                     QMatMul::TensorF16(t) | QMatMul::Tensor(t) => t.clone(),
                 };
                 let t = t.to_device(&device)?;
@@ -589,6 +612,8 @@ impl QuantMethod for GgufMatMul {
                 QMatMul::RocmQuant { qtensor, .. } => qtensor.dequantize(&qtensor.device())?,
                 #[cfg(feature = "vulkan")]
                 QMatMul::VulkanQuant { qtensor, .. } => qtensor.dequantize(&qtensor.device())?,
+                #[cfg(feature = "wgpu")]
+                QMatMul::WgpuQuant { qtensor, .. } => qtensor.dequantize(&qtensor.device())?,
                 QMatMul::TensorF16(t) | QMatMul::Tensor(t) => t.clone(),
             };
             let dtype = dtype.try_into()?;
@@ -614,6 +639,10 @@ impl QuantMethod for GgufMatMul {
                     )?,
                     #[cfg(feature = "vulkan")]
                     QMatMul::VulkanQuant { qtensor, .. } => QMatMul::from_qtensor(
+                        QTensor::quantize(&qtensor.dequantize(&device)?, qtensor.dtype())?,
+                    )?,
+                    #[cfg(feature = "wgpu")]
+                    QMatMul::WgpuQuant { qtensor, .. } => QMatMul::from_qtensor(
                         QTensor::quantize(&qtensor.dequantize(&device)?, qtensor.dtype())?,
                     )?,
                     QMatMul::Tensor(t) => QMatMul::Tensor(t.to_device(&device)?),

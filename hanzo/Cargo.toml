@@ -261,6 +261,8 @@ no-default-features = true
 cuda = ["hanzo-engine/cuda"]
 # Vulkan GPU support (AMD APU via hanzo-ml vulkan backend)
 vulkan = ["hanzo-engine/vulkan"]
+# WebGPU / Windows DirectX 12 GPU support (via hanzo-ml wgpu backend)
+wgpu = ["hanzo-engine/wgpu"]
 rocm = ["hanzo-engine/rocm"]
 # cuDNN acceleration (requires cuda)
 cudnn = ["hanzo-engine/cudnn"]

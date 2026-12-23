@@ -391,6 +391,8 @@ impl AutoHardwareProfile {
             "rocm"
         } else if device.is_vulkan() {
             "vulkan"
+        } else if device.is_wgpu() {
+            "wgpu"
         } else {
             "cpu"
         }
@@ -478,6 +480,8 @@ impl AutoHardwareProfile {
             "rocm"
         } else if cfg!(feature = "vulkan") {
             "vulkan"
+        } else if cfg!(feature = "wgpu") {
+            "wgpu"
         } else {
             "cpu"
         };
@@ -491,7 +495,7 @@ impl AutoHardwareProfile {
         Self::for_backend(backend, cuda_sm_cap, cfg!(target_os = "ios"))
     }
 
-    /// Pure deterministic profile constructor (unit-tested across all 6 hardware classes).
+    /// Pure deterministic profile constructor (unit-tested across all 7 hardware classes).
     pub fn for_backend(backend: &str, cuda_sm_cap: Option<u32>, is_ios: bool) -> Self {
         let lsa = active_lsa_profile();
         let effort_loops = hanzo_engine::recurrence::effort_loops_enabled();
@@ -586,6 +590,22 @@ impl AutoHardwareProfile {
                 sparse_kv_tier,
                 dflash_auto_discover: true,
                 decode_graphs: true,
+                chunked_wy_gdn: true,
+                qsa_sparse_prefill: true,
+                effort_loops,
+                vulkan: None,
+                rocm: None,
+            },
+            "wgpu" => Self {
+                profile_name: "wgpu-dx12-webgpu".to_string(),
+                backend: "wgpu".to_string(),
+                kv_cache_dtype: "Auto".to_string(),
+                paged_attn_default: false,
+                recommended_max_seqs: 4,
+                lsa,
+                sparse_kv_tier,
+                dflash_auto_discover: true,
+                decode_graphs: false,
                 chunked_wy_gdn: true,
                 qsa_sparse_prefill: true,
                 effort_loops,
@@ -800,6 +820,18 @@ mod tests {
         assert!(vulkan.decode_graphs);
         assert!(vulkan.qsa_sparse_prefill);
 
+        let wgpu = AutoHardwareProfile::for_backend("wgpu", None, false);
+        assert_eq!(wgpu.profile_name, "wgpu-dx12-webgpu");
+        assert_eq!(wgpu.backend, "wgpu");
+        assert_eq!(wgpu.kv_cache_dtype, "Auto");
+        assert!(!wgpu.paged_attn_default);
+        assert!(!wgpu.decode_graphs);
+        assert!(wgpu.dflash_auto_discover);
+        assert!(wgpu.chunked_wy_gdn);
+        assert!(wgpu.qsa_sparse_prefill);
+        assert!(wgpu.vulkan.is_none());
+        assert!(wgpu.rocm.is_none());
+
         let cpu = AutoHardwareProfile::for_backend("cpu", None, false);
         assert_eq!(cpu.profile_name, "cpu-portable");
         assert!(!cpu.paged_attn_default);
@@ -883,6 +915,7 @@ mod tests {
             ("metal", None, true, 32),
             ("rocm", None, false, 128),
             ("vulkan", None, false, 96),
+            ("wgpu", None, false, 64),
             ("cpu", None, false, 64),
         ] {
             let profile = AutoHardwareProfile::for_backend(backend, sm, is_ios);
@@ -925,8 +958,9 @@ mod tests {
         let blackwell = AutoHardwareProfile::for_backend("cuda", Some(121), false);
         let rocm = AutoHardwareProfile::for_backend("rocm", None, false);
         let vulkan = AutoHardwareProfile::for_backend("vulkan", None, false);
+        let wgpu = AutoHardwareProfile::for_backend("wgpu", None, false);
 
-        for profile in [&metal, &blackwell, &rocm, &vulkan] {
+        for profile in [&metal, &blackwell, &rocm, &vulkan, &wgpu] {
             // Short context / default -> Auto
             assert_eq!(
                 profile.resolve_kv_cache_type(PagedCacheType::Auto, Some(32_768), 4),
@@ -1468,5 +1502,52 @@ mod tests {
         assert_eq!(rdna3.profile_name, "amd-radeon-rdna3-rocm");
         assert!(!rdna3.rocm.as_ref().unwrap().unified_memory);
         assert_eq!(rdna3.rocm.as_ref().unwrap().wavefront_size, 32);
+    }
+
+    #[test]
+    fn wgpu_auto_profile_defaults_and_host_detection() {
+        let wgpu = AutoHardwareProfile::for_backend("wgpu", None, false);
+        assert_eq!(wgpu.profile_name, "wgpu-dx12-webgpu");
+        assert_eq!(wgpu.backend, "wgpu");
+        assert_eq!(wgpu.kv_cache_dtype, "Auto");
+        assert!(!wgpu.paged_attn_default);
+        assert_eq!(wgpu.recommended_max_seqs, 4);
+        assert!(wgpu.dflash_auto_discover);
+        assert!(!wgpu.decode_graphs);
+        assert!(wgpu.chunked_wy_gdn);
+        assert!(wgpu.qsa_sparse_prefill);
+        assert!(wgpu.vulkan.is_none());
+        assert!(wgpu.rocm.is_none());
+        assert!(wgpu.sparse_kv_tier.enabled);
+        assert_eq!(wgpu.sparse_kv_tier.hot_pages_per_session, 64);
+
+        let prefix = PrefixStats {
+            mode: PrefixMode::Sequence,
+            hits: 3,
+            misses: 1,
+            tokens_saved: 0,
+            entries: 0,
+            stores: 0,
+            evicted: 0,
+        };
+        let enc = speculative_encoding_summary(&prefix, &wgpu);
+        assert!(enc.qsa_sparse_prefill);
+        assert!(enc.chunked_wy_gdn);
+        assert_eq!(enc.prefix_cache_hit_rate, Some(0.75));
+
+        #[cfg(all(
+            feature = "wgpu",
+            not(feature = "cuda"),
+            not(feature = "metal"),
+            not(feature = "rocm"),
+            not(feature = "vulkan")
+        ))]
+        {
+            let host = AutoHardwareProfile::detect_host();
+            assert_eq!(host.profile_name, "wgpu-dx12-webgpu");
+            assert_eq!(host.backend, "wgpu");
+            assert!(!host.paged_attn_default);
+            assert!(!host.decode_graphs);
+        }
     }
 }

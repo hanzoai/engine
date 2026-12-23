@@ -186,6 +186,12 @@ impl SparseKvTierConfig {
                 idle_flex_threshold_ms: 5_000,
                 ..Self::default()
             },
+            "wgpu" => Self {
+                gpu_hot_budget_bytes: 2 * 1024 * 1024 * 1024,
+                hot_pages_per_session: 64,
+                idle_flex_threshold_ms: 5_000,
+                ..Self::default()
+            },
             _ => Self {
                 gpu_hot_budget_bytes: 2 * 1024 * 1024 * 1024,
                 hot_pages_per_session: 64,

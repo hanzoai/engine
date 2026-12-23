@@ -34,7 +34,13 @@ impl DeviceMemory {
 
 /// `(total, available)` system RAM in bytes via a memory-only `sysinfo` refresh.
 /// `System::new_all()` also scans every process/CPU (~110ms on GB10); we only need memory.
-#[cfg(any(feature = "cuda", feature = "rocm", feature = "vulkan", test))]
+#[cfg(any(
+    feature = "cuda",
+    feature = "rocm",
+    feature = "vulkan",
+    feature = "wgpu",
+    test
+))]
 fn system_memory_bytes() -> Result<(usize, usize)> {
     use sysinfo::{MemoryRefreshKind, RefreshKind};
     let sys = System::new_with_specifics(
@@ -47,7 +53,7 @@ fn system_memory_bytes() -> Result<(usize, usize)> {
 }
 
 /// Linux DRM/AMDGPU sysfs memory counters (`mem_info_{vram,gtt}_{total,used}`).
-#[cfg(any(feature = "rocm", feature = "vulkan", test))]
+#[cfg(any(feature = "rocm", feature = "vulkan", feature = "wgpu", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct DrmGpuMemory {
     pub vram_total: usize,
@@ -56,7 +62,7 @@ pub(crate) struct DrmGpuMemory {
     pub gtt_used: usize,
 }
 
-#[cfg(any(feature = "rocm", feature = "vulkan", test))]
+#[cfg(any(feature = "rocm", feature = "vulkan", feature = "wgpu", test))]
 impl DrmGpuMemory {
     pub(crate) fn total_pool(&self) -> usize {
         self.vram_total.saturating_add(self.gtt_total)
@@ -76,7 +82,10 @@ impl DrmGpuMemory {
 /// Reads Linux `/sys/class/drm/card*/device/mem_info_{vram,gtt}_{total,used}` for the first DRM
 /// render card exposing AMDGPU/TTM memory counters (e.g. Strix Halo `gfx1151` where BIOS carves
 /// 1 GiB VRAM and exposes ~122 GiB GTT).
-#[cfg(all(target_os = "linux", any(feature = "rocm", feature = "vulkan")))]
+#[cfg(all(
+    target_os = "linux",
+    any(feature = "rocm", feature = "vulkan", feature = "wgpu")
+))]
 pub(crate) fn read_linux_drm_gpu_memory() -> Option<DrmGpuMemory> {
     let mut cards: Vec<_> = std::fs::read_dir("/sys/class/drm")
         .ok()?
@@ -127,7 +136,7 @@ pub(crate) fn read_linux_drm_gpu_memory() -> Option<DrmGpuMemory> {
 /// 2. Kernel TTM GTT+VRAM ceiling when DRM sysfs counters are available (e.g. stock kernels where
 ///    `amdttm.pages_limit` caps GTT at 50% of RAM, or when live GTT usage is high), preventing
 ///    AMDGPU VM faults / `hipErrorOutOfMemory`.
-#[cfg(any(feature = "rocm", feature = "vulkan", test))]
+#[cfg(any(feature = "rocm", feature = "vulkan", feature = "wgpu", test))]
 #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
 pub(crate) fn unified_apu_device_memory(
     drm: Option<DrmGpuMemory>,
@@ -262,6 +271,23 @@ impl MemoryUsage {
                     fraction,
                 ))
             }
+            #[cfg(feature = "wgpu")]
+            Device::Wgpu(_) => {
+                // wgpu does not expose a cross-API VRAM budget query; use the conservative
+                // unified host-RAM budget fraction (bounded by Linux DRM counters when present).
+                let (total_bytes, avail_bytes) = system_memory_bytes()?;
+                let fraction = igpu_memory_fraction();
+                #[cfg(target_os = "linux")]
+                let drm = read_linux_drm_gpu_memory();
+                #[cfg(not(target_os = "linux"))]
+                let drm = None;
+                Ok(unified_apu_device_memory(
+                    drm,
+                    total_bytes,
+                    avail_bytes,
+                    fraction,
+                ))
+            }
             #[cfg(feature = "rocm")]
             Device::Rocm(dev) => {
                 // Distinguish discrete Instinct HBM cards (MI210/MI250X/MI300X/MI325X/MI350X/MI355X)
@@ -379,7 +405,13 @@ impl MemoryUsage {
     }
 }
 
-#[cfg(any(feature = "cuda", feature = "rocm", feature = "vulkan", test))]
+#[cfg(any(
+    feature = "cuda",
+    feature = "rocm",
+    feature = "vulkan",
+    feature = "wgpu",
+    test
+))]
 fn igpu_memory_fraction() -> f64 {
     // Fraction of the unified pool the GPU may use on an integrated/UMA device
     // (NVIDIA GB10/DGX Spark, Apple Silicon, Strix Halo). On true unified memory
