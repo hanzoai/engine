@@ -53,6 +53,8 @@ static METAL_GRAPHS_ENABLED: OnceLock<bool> = OnceLock::new();
 #[cfg(feature = "rocm")]
 static ROCM_GRAPHS_ENABLED: OnceLock<bool> = OnceLock::new();
 static FLASHINFER_DECODE_ENABLED: OnceLock<bool> = OnceLock::new();
+#[allow(dead_code)]
+static FLASHINFER_FP8_KV_ENABLED: OnceLock<bool> = OnceLock::new();
 #[cfg(all(feature = "cuda", target_family = "unix"))]
 static FLASHINFER_PREFILL_ENABLED: OnceLock<bool> = OnceLock::new();
 static MLA_ABSORB_ENABLED: OnceLock<bool> = OnceLock::new();
@@ -135,6 +137,19 @@ pub(crate) fn flashinfer_decode_enabled() -> bool {
     // No cross-backend sibling: FlashInfer is one decode-kernel selector, so only its own name and the
     // PERF master gate it.
     *FLASHINFER_DECODE_ENABLED.get_or_init(|| resolve("FLASHINFER_DECODE", None, true))
+}
+
+/// Enable native FP8 (`F8E4M3`) KV cache routing through FlashInfer on supported CUDA
+/// architectures (`sm_89+`: Ada, Hopper, Blackwell `sm_121a`). Default on; set
+/// `FLASHINFER_FP8_KV=0` (or `ENGINE_FLASHINFER_FP8_KV=0` / `PERF=0`) to fall back to the
+/// Standard paged-attention FP8 kernel.
+#[allow(dead_code)]
+pub(crate) fn flashinfer_fp8_kv_enabled() -> bool {
+    *FLASHINFER_FP8_KV_ENABLED.get_or_init(resolve_flashinfer_fp8_kv_env)
+}
+
+pub(crate) fn resolve_flashinfer_fp8_kv_env() -> bool {
+    resolve("FLASHINFER_FP8_KV", None, true)
 }
 
 // FlashInfer paged prefill (BatchPrefillWithPagedKVCache, MaskMode::kCausal). Replaces the eager
