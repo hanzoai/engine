@@ -58,6 +58,16 @@ pub(crate) fn clear_staged_speculative_tokens(seqs: &mut [&mut Sequence]) {
     }
 }
 
+/// Single-pass hidden-capture proposers (`DFlash`, `DSpark`) only capture and draft on
+/// single-sequence forwards (`batch == 1`). Standing down before `bootstrap_staged_batch`
+/// on multi-sequence batches keeps concurrent decoding on the standard batched sampling path.
+fn should_stand_down_for_batch(
+    batch_len: usize,
+    drafter: Option<&super::SpeculativeAttachInfo>,
+) -> bool {
+    batch_len > 1 && drafter.is_some_and(|d| d.requires_hidden_capture())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn try_sample_speculative_causal_gen<P, C>(
     target: &mut P,
@@ -87,6 +97,17 @@ where
     }
 
     let staged_state = staged_batch_state(seqs);
+    if should_stand_down_for_batch(seqs.len(), target.drafter().as_ref()) {
+        match staged_state {
+            StagedBatchState::None => return Ok(false),
+            StagedBatchState::Mixed => {
+                trim_mixed_staged_allocations(seqs, cache)?;
+                clear_staged_speculative_tokens(seqs);
+                return Ok(false);
+            }
+            StagedBatchState::Homogeneous(_) => {}
+        }
+    }
     match staged_state {
         StagedBatchState::Homogeneous(staged_len) => {
             verify_staged_batch(
@@ -202,6 +223,11 @@ where
         }
     }
 
+    if should_stand_down_for_batch(seqs.len(), target.drafter().as_ref()) {
+        clear_active_staged(seqs, &active_indices);
+        return Ok(());
+    }
+
     propose_and_stage_batch(
         target,
         seqs,
@@ -301,6 +327,11 @@ where
         sampled_tokens.push(continuation_token);
         base_lens.push(outcome.keep_len);
         hidden_rows.push((idx, outcome.accepted_drafts));
+    }
+
+    if should_stand_down_for_batch(seqs.len(), target.drafter().as_ref()) {
+        clear_active_staged(seqs, &active_indices);
+        return Ok(());
     }
 
     propose_and_stage_batch(
@@ -445,8 +476,9 @@ fn clear_active_staged(seqs: &mut [&mut Sequence], active_indices: &[usize]) {
 
 #[cfg(test)]
 mod tests {
-    use super::speculating;
+    use super::{should_stand_down_for_batch, speculating};
     use crate::sequence::{test_sequence, SequenceState, StopReason};
+    use crate::speculative::SpeculativeAttachInfo;
 
     #[test]
     fn only_a_running_speculative_sequence_gets_drafts() {
@@ -457,5 +489,25 @@ mod tests {
         let done = test_sequence(vec![1], None);
         done.set_state(SequenceState::Done(StopReason::Eos));
         assert!(!speculating(&done));
+    }
+
+    #[test]
+    fn single_pass_hidden_capture_drafters_stand_down_for_multi_seq_batches() {
+        let dflash = SpeculativeAttachInfo::dflash(16);
+        let dspark = SpeculativeAttachInfo::dspark(8, 0.5);
+        let draft = SpeculativeAttachInfo::draft_model(4);
+        let lookup = SpeculativeAttachInfo::prompt_lookup(2, 5, 4);
+
+        assert!(!should_stand_down_for_batch(1, Some(&dflash)));
+        assert!(should_stand_down_for_batch(2, Some(&dflash)));
+        assert!(should_stand_down_for_batch(8, Some(&dflash)));
+
+        assert!(!should_stand_down_for_batch(1, Some(&dspark)));
+        assert!(should_stand_down_for_batch(4, Some(&dspark)));
+
+        // Batched-capable drafters keep running for batch > 1.
+        assert!(!should_stand_down_for_batch(8, Some(&draft)));
+        assert!(!should_stand_down_for_batch(8, Some(&lookup)));
+        assert!(!should_stand_down_for_batch(8, None));
     }
 }

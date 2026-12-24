@@ -149,13 +149,18 @@ impl HiddenPrefixCapture {
         }
     }
 
-    /// Names the sequences the next forward runs.
+    /// Names the sequences the next forward runs. Any multi-sequence forward invalidates the
+    /// single-sequence capture immediately so stale rows cannot outlive paused batches or
+    /// captured decode-graph replays that skip `layers_for`.
     pub fn note_forward(&self, seq_ids: &[usize]) {
         if let Ok(mut state) = self.state.lock() {
-            state.forward = match seq_ids {
-                [id] => Some(*id),
-                _ => None,
-            };
+            match seq_ids {
+                [id] => state.forward = Some(*id),
+                _ => {
+                    state.drop_rows();
+                    state.forward = None;
+                }
+            }
         }
     }
 
@@ -175,20 +180,22 @@ impl HiddenPrefixCapture {
     /// describes no sequence's confirmed prefix, so it is dropped and the proposer stands down
     /// for the survivors rather than drafting from rows that stopped tracking them.
     pub fn layers_for(&self, num_seqs: usize) -> Vec<usize> {
-        if !self.enabled.load(Ordering::Relaxed) || self.forward_paused.load(Ordering::Relaxed) {
+        if !self.enabled.load(Ordering::Relaxed) {
             return Vec::new();
         }
-        if num_seqs == 1 {
-            return self
-                .plan
-                .lock()
-                .map(|plan| plan.layers.clone())
-                .unwrap_or_default();
+        if num_seqs != 1 {
+            if let Ok(mut state) = self.state.lock() {
+                state.drop_rows();
+            }
+            return Vec::new();
         }
-        if let Ok(mut state) = self.state.lock() {
-            state.drop_rows();
+        if self.forward_paused.load(Ordering::Relaxed) {
+            return Vec::new();
         }
-        Vec::new()
+        self.plan
+            .lock()
+            .map(|plan| plan.layers.clone())
+            .unwrap_or_default()
     }
 
     /// Fold one forward's captured rows into the buffer. `start_pos` is the KV position of the
@@ -524,6 +531,32 @@ mod tests {
         assert_eq!(window.rows(12, 15)?[0].dim(0)?, 3);
         assert!(window.rows(9, 12).is_err());
         assert!(window.rows(12, 16).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn paused_and_graph_replayed_multi_seq_forwards_drop_buffer() -> Result<()> {
+        // Multi-sequence note_forward drops rows immediately even when a CUDA decode graph
+        // replay never invokes `layers_for`.
+        let capture = capturing(None, 1);
+        capture.fold(0, vec![rows(1.0, 0, 8)?])?;
+        assert!(capture.hiddens().is_some());
+        capture.note_forward(&[1, 2, 3, 4, 5, 6]);
+        assert!(
+            capture.hiddens().is_none(),
+            "note_forward with >1 seqs must drop captured hiddens before graph replay"
+        );
+
+        // Even when `forward_paused` is set before `layers_for(num_seqs > 1)` (batches above
+        // LATENCY_BATCH_MAX), `layers_for` still drops any stale captured rows.
+        let capture = capturing(None, 1);
+        capture.fold(0, vec![rows(1.0, 0, 8)?])?;
+        capture.set_forward_paused(true);
+        assert!(capture.layers_for(6).is_empty());
+        assert!(
+            capture.hiddens().is_none(),
+            "paused multi-sequence forward must not preserve stale single-sequence hiddens"
+        );
         Ok(())
     }
 }

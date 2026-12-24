@@ -588,6 +588,43 @@ no_lsa = true",
         assert!(runtime.no_dflash);
         assert!(runtime.no_lsa);
         assert!(runtime.lsa_config().is_none());
+
+        // Even if TOML specifies both `dflash` and `no_dflash = true` (or `HANZO_NO_DFLASH=1`),
+        // `from-config` wiring plus `auto_profile` resolution cleanly disables DFlash.
+        let both =
+            runtime_of("dflash = \"/data/models/zen7-dflash2\"\nno_dflash = true\nmax_seqs = 8");
+        assert!(both.no_dflash);
+        assert_eq!(both.max_seqs, Some(8));
+        let explicit = both.dflash.clone().map(|p| (p, both.dflash_block_size));
+        assert_eq!(
+            hanzo_server_core::auto_profile::resolve_dflash_with_roots_and_headroom(
+                "/data/models/zen7-35b-a3b-v2g-hardortho-a085-nvfp4-clean",
+                explicit.as_ref(),
+                both.no_dflash,
+                None,
+                None,
+                &[],
+            )
+            .unwrap(),
+            None
+        );
+
+        // `HANZO_NO_DFLASH=1` disables DFlash even when TOML omits `no_dflash`.
+        let env_disabled =
+            hanzo_server_core::auto_profile::dflash_env_disabled_from(None, None, None, Some("1"));
+        assert!(env_disabled);
+        assert_eq!(
+            hanzo_server_core::auto_profile::resolve_dflash_with_roots_and_headroom(
+                "/data/models/zen7-35b-a3b-v2g-hardortho-a085-nvfp4-clean",
+                explicit.as_ref(),
+                env_disabled,
+                None,
+                None,
+                &[],
+            )
+            .unwrap(),
+            None
+        );
     }
 
     #[test]
