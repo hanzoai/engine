@@ -9,6 +9,8 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::qat::QatConfig;
+
 /// A tokenized model input. Mirrors Tinker's `ModelInput` (the token half of a `Datum`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -100,6 +102,9 @@ pub struct LoraConfig {
     pub alpha: f64,
     /// Projection module leaf names to adapt, e.g. `q_proj`, `gate_proj`.
     pub target_modules: Vec<String>,
+    /// Optional STE quantization-aware training + Frobenius PGD trust-region settings.
+    #[serde(default)]
+    pub qat: QatConfig,
 }
 
 impl LoraConfig {
@@ -139,6 +144,7 @@ impl Default for LoraConfig {
             rank: 16,
             alpha: 32.0,
             target_modules: Self::default_target_modules(),
+            qat: QatConfig::default(),
         }
     }
 }

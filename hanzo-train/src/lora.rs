@@ -6,8 +6,10 @@
 //! (`hanzo_quant::lora::merge_lora_weights`): `A` is `(rank, in)`, `B` is `(out, rank)`,
 //! and the delta is `scale * (x·Aᵀ)·Bᵀ` with `scale = alpha / rank`.
 
-use hanzo_ml::{Module, Result, Tensor};
+use hanzo_ml::{DType, Module, Result, Tensor};
 use hanzo_nn::Linear;
+
+use crate::qat::{ste_fake_quantize, QatConfig};
 
 /// The trainable low-rank factors attached to a projection.
 #[derive(Clone)]
@@ -20,6 +22,8 @@ pub struct LoraDelta {
     /// `B`: `(out_dim, rank)`, tracked.
     pub b: Tensor,
     pub scale: f64,
+    /// Frobenius norm `||W_base||_F` cached when Frobenius trust-region PGD is active (`0.0` if unused).
+    pub base_frob: f64,
 }
 
 impl LoraDelta {
@@ -43,24 +47,61 @@ impl LoraDelta {
             Ok(scaled)
         }
     }
+
+    /// Dense weight delta `scale * (B @ A)` in `F32`, differentiating through both `A` and `B`.
+    fn dense_delta_f32(&self) -> Result<Tensor> {
+        let a = if self.a.dtype() != DType::F32 {
+            self.a.to_dtype(DType::F32)?
+        } else {
+            self.a.clone()
+        };
+        let b = if self.b.dtype() != DType::F32 {
+            self.b.to_dtype(DType::F32)?
+        } else {
+            self.b.clone()
+        };
+        b.matmul(&a)? * self.scale
+    }
 }
 
-/// A linear projection with a frozen base weight and an optional trainable LoRA delta.
+/// A linear projection with a frozen base weight, optional trainable LoRA delta, and optional STE QAT.
 #[derive(Clone)]
 pub struct LoraLinear {
     base: Linear,
     delta: Option<LoraDelta>,
+    qat: QatConfig,
 }
 
 impl LoraLinear {
     pub fn frozen(base: Linear) -> Self {
-        Self { base, delta: None }
+        Self {
+            base,
+            delta: None,
+            qat: QatConfig::default(),
+        }
+    }
+
+    pub fn frozen_qat(base: Linear, qat: QatConfig) -> Self {
+        Self {
+            base,
+            delta: None,
+            qat,
+        }
     }
 
     pub fn with_delta(base: Linear, delta: LoraDelta) -> Self {
         Self {
             base,
             delta: Some(delta),
+            qat: QatConfig::default(),
+        }
+    }
+
+    pub fn with_delta_qat(base: Linear, delta: LoraDelta, qat: QatConfig) -> Self {
+        Self {
+            base,
+            delta: Some(delta),
+            qat,
         }
     }
 
@@ -68,15 +109,40 @@ impl LoraLinear {
     pub fn delta(&self) -> Option<&LoraDelta> {
         self.delta.as_ref()
     }
+
+    /// Forward through ONLY the untouched frozen base weight (LoRA OFF, QAT OFF).
+    /// Used as a zero-extra-VRAM self-teacher for BF16-teacher QAT recovery and KL anchoring.
+    pub fn forward_base(&self, x: &Tensor) -> Result<Tensor> {
+        self.base.forward(x)
+    }
 }
 
 impl Module for LoraLinear {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        let out = self.base.forward(x)?;
-        match &self.delta {
-            None => Ok(out),
-            Some(delta) => out + delta.forward(x)?,
+        if !self.qat.mode.is_enabled() {
+            let out = self.base.forward(x)?;
+            return match &self.delta {
+                None => Ok(out),
+                Some(delta) => out + delta.forward(x)?,
+            };
         }
+
+        // STE QAT path: materialize effective weight `W_base + s * (B @ A)` in F32,
+        // apply straight-through fake quantization (`PTQ1_0`, `AFQ2`, or `Int4`),
+        // and run Linear so exact STE gradients flow to `A` and `B`.
+        let x_dtype = x.dtype();
+        let base_w = self.base.weight().detach().to_dtype(DType::F32)?;
+        let eff_w = match &self.delta {
+            None => base_w,
+            Some(delta) => (base_w + delta.dense_delta_f32()?)?,
+        };
+        let q_w = ste_fake_quantize(&eff_w, self.qat.mode, self.qat.effective_group_size())?;
+        let q_w = if q_w.dtype() != x_dtype {
+            q_w.to_dtype(x_dtype)?
+        } else {
+            q_w
+        };
+        Linear::new(q_w, self.base.bias().cloned()).forward(x)
     }
 }
 
@@ -119,6 +185,7 @@ mod tests {
             a,
             b,
             scale: 4.0,
+            base_frob: 0.0,
         };
         let x = Tensor::randn(0f32, 1f32, (3, 8), &dev).unwrap();
         let out = delta.forward(&x).unwrap();

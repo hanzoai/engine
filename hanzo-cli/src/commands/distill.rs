@@ -1,17 +1,26 @@
-//! `hanzo distill` — sequence-level distillation: a teacher samples
-//! completions for a prompt set, the student LoRA-fine-tunes on them
-//! (`hanzo-train`'s run_distill: generate → distill.jsonl → run_sft).
+//! `hanzo distill` — pure-Rust distillation: sequence-level (`sample -> SFT`) or
+//! token-level logit KL (`KL(p_teacher || p_student)` + optional STE QAT + PGD trust region).
 
 use std::path::PathBuf;
 
 use anyhow::Result;
-use hanzo_train::{run_distill, DistillConfig, LoraConfig};
+use hanzo_train::{
+    run_distill, DistillConfig, DistillMode, LoraConfig, QatConfig, QatMode, TrainDType,
+    TrainDevice,
+};
 
 /// Arguments for `hanzo distill`, as parsed by the CLI.
 pub struct DistillRunConfig {
     pub teacher: String,
     pub student: String,
     pub prompts: PathBuf,
+    pub mode: DistillMode,
+    pub qat: QatMode,
+    pub qat_group_size: usize,
+    pub kl_beta: f64,
+    pub ce_weight: f64,
+    pub kl_temperature: f64,
+    pub max_rel_frob: Option<f64>,
     pub max_tokens: usize,
     pub temperature: f64,
     pub lora_rank: usize,
@@ -20,8 +29,11 @@ pub struct DistillRunConfig {
     pub steps: usize,
     pub batch_size: usize,
     pub out: PathBuf,
+    pub export_delta: Option<PathBuf>,
     pub seed: u64,
     pub sample_prompt: Option<String>,
+    pub device: TrainDevice,
+    pub dtype: TrainDType,
 }
 
 pub fn run_distill_cmd(cfg: DistillRunConfig) -> Result<()> {
@@ -29,31 +41,50 @@ pub fn run_distill_cmd(cfg: DistillRunConfig) -> Result<()> {
         rank: cfg.lora_rank,
         alpha: cfg.lora_alpha.unwrap_or(2.0 * cfg.lora_rank as f64),
         target_modules: LoraConfig::default_target_modules(),
+        qat: QatConfig {
+            mode: cfg.qat,
+            group_size: cfg.qat_group_size,
+            max_rel_frob: cfg.max_rel_frob,
+        },
     };
     let report = run_distill(&DistillConfig {
         teacher: cfg.teacher,
         student: cfg.student,
         prompts: cfg.prompts,
+        mode: cfg.mode,
         max_tokens: cfg.max_tokens,
         temperature: cfg.temperature,
+        kl_beta: cfg.kl_beta,
+        ce_weight: cfg.ce_weight,
+        kl_temperature: cfg.kl_temperature,
         lora,
         lr: cfg.lr,
         steps: cfg.steps,
         batch_size: cfg.batch_size,
         out: cfg.out,
+        export_delta: cfg.export_delta,
         seed: cfg.seed,
         sample_prompt: cfg.sample_prompt,
+        device: cfg.device,
+        dtype: cfg.dtype,
     })?;
 
     println!(
-        "dataset: {} ({} examples)",
+        "mode: {}  qat: {}  dataset: {} ({} examples)",
+        cfg.mode,
+        cfg.qat,
         report.dataset.display(),
         report.examples
     );
     println!("adapter: {}", report.sft.adapter.display());
     println!(
-        "trainable params: {}  steps: {}  final loss: {:.4}",
-        report.sft.trainable_params, report.sft.steps, report.sft.final_loss
+        "device: {}  dtype: {}  trainable params: {}  steps: {}  loss: {:.4} -> {:.4}",
+        report.sft.device,
+        report.sft.dtype,
+        report.sft.trainable_params,
+        report.sft.steps,
+        report.sft.initial_loss.unwrap_or(report.sft.final_loss),
+        report.sft.final_loss
     );
     if let Some(sample) = report.sft.sample {
         println!("sample: {sample}");
