@@ -34,6 +34,10 @@ pub use xdna::{xdna_check_kernels, xdna_device, XdnaExecutor, XdnaShapeCheck};
 mod hardware_tests {
     use std::sync::Arc;
 
+    fn npu_var(name: &str) -> Option<String> {
+        crate::engine_env_var(&format!("ENGINE_NPU_{name}"), &format!("HANZO_NPU_{name}")).ok()
+    }
+
     #[test]
     #[ignore]
     fn cix_hardware() {
@@ -41,7 +45,7 @@ mod hardware_tests {
         use crate::npu::manifest::Manifest;
         use crate::npu::model::{FastTokenizer, NpuEmbeddingModel};
 
-        let Ok(model_dir) = std::env::var("ENGINE_NPU_CIX_MODEL_DIR") else {
+        let Some(model_dir) = npu_var("CIX_MODEL_DIR") else {
             eprintln!("set ENGINE_NPU_CIX_MODEL_DIR to a directory containing npu-manifest.toml, .cix graphs, and tokenizer.json");
             return;
         };
@@ -68,13 +72,12 @@ mod hardware_tests {
     #[ignore]
     #[allow(clippy::cast_precision_loss)]
     fn cix_bench() {
-        let var = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("set {name}"));
-        let dir = std::env::var("ENGINE_NPU_MODEL_DIR")
-            .unwrap_or_else(|_| var("ENGINE_NPU_CIX_MODEL_DIR"));
-        let hidden: usize = var("ENGINE_NPU_BENCH_HIDDEN").parse().unwrap();
-        let batch: usize = var("ENGINE_NPU_BENCH_BATCH").parse().unwrap();
+        let var = |name: &str| npu_var(name).unwrap_or_else(|| panic!("set ENGINE_NPU_{name}"));
+        let dir = npu_var("MODEL_DIR").unwrap_or_else(|| var("CIX_MODEL_DIR"));
+        let hidden: usize = var("BENCH_HIDDEN").parse().unwrap();
+        let batch: usize = var("BENCH_BATCH").parse().unwrap();
         // Rows carry `token_ids`, so the tokenizer is not on the path measured.
-        let rows: Vec<Vec<u32>> = std::fs::read_to_string(var("ENGINE_NPU_BENCH_TEXTS"))
+        let rows: Vec<Vec<u32>> = std::fs::read_to_string(var("BENCH_TEXTS"))
             .unwrap()
             .lines()
             .filter(|l| !l.trim().is_empty())
@@ -120,11 +123,7 @@ mod hardware_tests {
             vectors.extend(flat.chunks(hidden).map(<[f32]>::to_vec));
         }
         let secs = start.elapsed().as_secs_f64();
-        std::fs::write(
-            var("ENGINE_NPU_BENCH_OUT"),
-            serde_json::to_string(&vectors).unwrap(),
-        )
-        .unwrap();
+        std::fs::write(var("BENCH_OUT"), serde_json::to_string(&vectors).unwrap()).unwrap();
         println!(
             "BENCH texts={} load_s={load:.1} emb_s={:.2}",
             vectors.len(),
