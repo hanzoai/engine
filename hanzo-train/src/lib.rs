@@ -21,6 +21,7 @@ pub mod loss;
 pub mod merge;
 pub mod model;
 pub mod qat;
+pub mod qwen3_5;
 pub mod run;
 pub mod save;
 pub mod types;

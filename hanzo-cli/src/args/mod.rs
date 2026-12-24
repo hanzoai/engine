@@ -335,6 +335,14 @@ pub enum Command {
         #[arg(long)]
         max_rel_frob: Option<f64>,
 
+        /// Apply STE fake-quantization ONLY to LoRA-adapted modules (e.g. FFN-only PTQ1_0 with Q8_0 attention/GDN).
+        #[arg(long, default_value_t = false)]
+        qat_adapted_only: bool,
+
+        /// Comma-separated projection leaf names to adapt (default: q_proj,k_proj,v_proj,o_proj,gate_proj,up_proj,down_proj).
+        #[arg(long, value_delimiter = ',')]
+        target_modules: Option<Vec<String>>,
+
         /// Teacher generation length per prompt.
         #[arg(long, default_value_t = 128)]
         max_tokens: usize,

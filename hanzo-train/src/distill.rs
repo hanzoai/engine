@@ -534,6 +534,7 @@ mod tests {
         let dev = Device::Cpu;
         let dtype = DType::F32;
         let cfg = ModelConfig {
+            model_type: None,
             vocab_size: 32,
             hidden_size: 32,
             intermediate_size: 64,
@@ -545,6 +546,16 @@ mod tests {
             rope_theta: 10000.0,
             max_position_embeddings: 32,
             tie_word_embeddings: true,
+            layer_types: Vec::new(),
+            full_attention_interval: None,
+            attn_output_gate: false,
+            partial_rotary_factor: None,
+            rope_parameters: None,
+            linear_conv_kernel_dim: None,
+            linear_key_head_dim: None,
+            linear_num_key_heads: None,
+            linear_num_value_heads: None,
+            linear_value_head_dim: None,
         };
         let mut m: HashMap<String, Tensor> = HashMap::new();
         m.insert(
@@ -607,6 +618,7 @@ mod tests {
                 mode: QatMode::TernaryPtq1,
                 group_size: 32,
                 max_rel_frob: Some(0.25),
+                adapted_only: false,
             },
         };
         let student =
