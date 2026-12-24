@@ -262,11 +262,13 @@ impl GraphExecutor for OpenVinoExecutor {
         loaded.request.set_tensor("attention_mask", &mask)?;
         loaded.request.infer_async().context("OpenVINO inference")?;
         if let Err(e) = loaded.request.wait(JOB_TIMEOUT_MS) {
-            if let Err(cancel) = loaded.request.cancel() {
-                tracing::warn!("cancelling the OpenVINO job failed: {cancel}");
+            match loaded.request.cancel() {
+                // Cancelling is asynchronous; if the job outlasts this wait, runs fail until it settles.
+                Ok(()) => drop(loaded.request.wait(JOB_TIMEOUT_MS)),
+                Err(cancel) => tracing::warn!("cancelling the OpenVINO job failed: {cancel}"),
             }
             return Err(anyhow!(
-                "OpenVINO inference did not finish within {JOB_TIMEOUT_MS} ms: {e}"
+                "OpenVINO inference failed or took longer than {JOB_TIMEOUT_MS} ms: {e}"
             ));
         }
         let output = loaded.request.get_output_tensor_by_index(0)?;
