@@ -11,12 +11,18 @@ use anyhow::Result;
 #[cfg(feature = "cix-npu")]
 use libloading::Library;
 
+#[cfg(feature = "cix-npu")]
+use crate::npu::cix_cache;
 use crate::npu::executor::{BucketSpec, GraphBundle, GraphExecutor, ProbeStatus};
 
 #[cfg(feature = "cix-npu")]
 pub const CIX_LIB_ENV: &str = "ENGINE_NPU_CIX_LIB";
 #[cfg(feature = "cix-npu")]
 pub const CIX_LIB_ENV_LEGACY: &str = "HANZO_NPU_CIX_LIB";
+#[cfg(feature = "cix-npu")]
+pub const CIX_OUTPUT_SYNC_ENV: &str = "ENGINE_NPU_CIX_OUTPUT_SYNC";
+#[cfg(feature = "cix-npu")]
+pub const CIX_OUTPUT_SYNC_ENV_LEGACY: &str = "HANZO_NPU_CIX_OUTPUT_SYNC";
 #[cfg(feature = "cix-npu")]
 const CIX_JOB_TIMEOUT_MS: i32 = 5_000;
 // A bare soname is resolved by the dynamic linker search path.
@@ -192,6 +198,8 @@ struct CixGraph {
     bucket: BucketSpec,
     inputs: [TensorDesc; 2],
     output: TensorDesc,
+    // Address range found at load; `None` when it could not be told apart.
+    output_spot: Option<(usize, usize)>,
 }
 
 // Kept as an address so the executor stays `Send + Sync`; `run_lock` serializes runs.
@@ -211,6 +219,8 @@ pub struct CixZhouyiExecutor {
     // Each graph has one job, so runs must not overlap.
     #[cfg(feature = "cix-npu")]
     run_lock: std::sync::Mutex<()>,
+    #[cfg(feature = "cix-npu")]
+    output_sync: bool,
 }
 
 impl CixZhouyiExecutor {
@@ -227,6 +237,8 @@ impl CixZhouyiExecutor {
             graphs: std::collections::HashMap::new(),
             #[cfg(feature = "cix-npu")]
             run_lock: Default::default(),
+            #[cfg(feature = "cix-npu")]
+            output_sync: true,
         }
     }
 
@@ -356,6 +368,8 @@ impl CixZhouyiExecutor {
 
     fn init_context(&self) -> Result<Ctx> {
         let init = noe!(self.library()?, b"noe_init_context", fn(*mut Ctx, u32));
+        // The runtime may map buffers here, which an output search must not see appear.
+        let _buffers = cix_cache::lock_npu_buffers();
         let mut ctx: Ctx = 0;
         check(
             unsafe { init(&mut ctx, NOE_DEVICE_AIPU) },
@@ -368,6 +382,8 @@ impl CixZhouyiExecutor {
     }
 
     fn release_handles(&mut self) {
+        // The runtime unmaps buffers here.
+        let _buffers = cix_cache::lock_npu_buffers();
         self.loaded.clear();
         let graphs = std::mem::take(&mut self.graphs);
         let ctx = self.ctx.take();
@@ -402,6 +418,9 @@ impl CixZhouyiExecutor {
     }
 
     fn load_graph(&self, ctx: Ctx, bucket: &BucketSpec) -> Result<CixGraph> {
+        let _buffers = cix_cache::lock_npu_buffers();
+        // Buffers mapped earlier may belong to a running executor, so the output search skips them.
+        let before = cix_cache::current_ranges(usize::MAX).ok();
         let lib = self.library()?;
         let path = self.resolve_graph_path(bucket)?;
         let cpath = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())?;
@@ -417,9 +436,10 @@ impl CixZhouyiExecutor {
         )
         .map_err(|e| anyhow::anyhow!("{e}: `{}`", path.display()))?;
 
-        self.prepare_graph(ctx, id, bucket, &path).inspect_err(|_| {
-            release_id(lib, ctx, id, b"noe_unload_graph");
-        })
+        self.prepare_graph(ctx, id, bucket, &path, before.as_deref())
+            .inspect_err(|_| {
+                release_id(lib, ctx, id, b"noe_unload_graph");
+            })
     }
 
     fn prepare_graph(
@@ -428,6 +448,7 @@ impl CixZhouyiExecutor {
         id: u64,
         bucket: &BucketSpec,
         path: &std::path::Path,
+        before: Option<&[(usize, usize)]>,
     ) -> Result<CixGraph> {
         let lib = self.library()?;
         let count = noe!(lib, b"noe_get_tensor_count", fn(Ctx, u64, u32, *mut u32));
@@ -495,13 +516,123 @@ impl CixZhouyiExecutor {
             unsafe { create(ctx, id, &mut job, &config) },
             "noe_create_job",
         )?;
-        Ok(CixGraph {
+        let mut graph = CixGraph {
             id,
             job,
             bucket: bucket.clone(),
             inputs,
             output,
-        })
+            output_spot: None,
+        };
+        if self.output_sync {
+            graph.output_spot = self.locate_output(ctx, &graph, path, before);
+        }
+        Ok(graph)
+    }
+
+    // The caller holds the NPU buffer lock; `before` lists the mappings older than this graph.
+    fn locate_output(
+        &self,
+        ctx: Ctx,
+        graph: &CixGraph,
+        path: &std::path::Path,
+        before: Option<&[(usize, usize)]>,
+    ) -> Option<(usize, usize)> {
+        let found = before
+            .ok_or_else(|| anyhow::anyhow!("NPU buffer mappings could not be listed before load"))
+            .and_then(|before| self.probe_output(ctx, graph, before));
+        let reason = match found {
+            Ok(Some(spot)) => return Some(spot),
+            Ok(None) => "no unique match".to_string(),
+            Err(e) => e.to_string(),
+        };
+        let all = cix_cache::current_ranges(usize::MAX).unwrap_or_default();
+        tracing::warn!(
+            "graph `{}`: output buffer not identified ({reason}); each read sweeps every NPU \
+             mapping, which is slow (sizes: {:?})",
+            path.display(),
+            cix_cache::sizes(&all)
+        );
+        None
+    }
+
+    fn probe_output(
+        &self,
+        ctx: Ctx,
+        graph: &CixGraph,
+        before: &[(usize, usize)],
+    ) -> Result<Option<(usize, usize)>> {
+        let lib = self.library()?;
+        let load = noe!(lib, b"noe_load_tensor", fn(Ctx, u64, u32, *const u8));
+        let infer = noe!(lib, b"noe_job_infer_sync", fn(Ctx, u64, i32));
+        let get = noe!(lib, b"noe_get_tensor", fn(Ctx, u64, u32, u32, *mut u8));
+
+        let tokens = graph.inputs[0].size as usize / INPUT_ELEMENT_BYTES;
+        let mut ids = vec![1u32; tokens];
+        let mut mask = vec![0i32; tokens];
+        // Any short row works; its output only has to be distinctive.
+        for (slot, id) in [0u32, 6, 7, 8, 2].into_iter().enumerate().take(tokens) {
+            ids[slot] = id;
+            mask[slot] = 1;
+        }
+        let bytes = graph.output.size as usize;
+        let mut raw = vec![0u8; bytes];
+        // SAFETY: both inputs hold the descriptor size, checked by the caller.
+        unsafe {
+            check(
+                load(ctx, graph.job, 0, ids.as_ptr().cast()),
+                "noe_load_tensor(ids)",
+            )?;
+            check(
+                load(ctx, graph.job, 1, mask.as_ptr().cast()),
+                "noe_load_tensor(mask)",
+            )?;
+            check(
+                infer(ctx, graph.job, CIX_JOB_TIMEOUT_MS),
+                "noe_job_infer_sync",
+            )?;
+        }
+        let now = cix_cache::current_ranges(cix_cache::search_limit(bytes))
+            .map_err(|e| anyhow::anyhow!("cannot list NPU buffer mappings: {e}"))?;
+        let ranges = cix_cache::added(before, &now);
+        // SAFETY: the lock keeps the ranges mapped, and `raw` holds the output size.
+        unsafe {
+            cix_cache::drop_cached_lines(&ranges);
+            check(
+                get(ctx, graph.job, NOE_TENSOR_OUTPUT, 0, raw.as_mut_ptr()),
+                "noe_get_tensor",
+            )?;
+        }
+        // SAFETY: only this graph's finished job uses these ranges, so nothing writes them.
+        Ok(unsafe { cix_cache::locate(&ranges, &raw) })
+    }
+
+    // The caller holds the NPU buffer lock until the output has been read.
+    fn drop_cached_output(&self, graph: &CixGraph) -> Result<()> {
+        let all = cix_cache::current_ranges(usize::MAX)
+            .map_err(|e| anyhow::anyhow!("cannot list NPU buffer mappings: {e}"))?;
+        let ranges = match graph.output_spot {
+            Some(spot) if cix_cache::covered(&all, spot) => {
+                let limit = cix_cache::mapping_limit(graph.output.size as usize);
+                let mut ranges = all;
+                ranges.retain(|&(start, end)| end - start <= limit);
+                ranges.push(spot);
+                ranges
+            }
+            Some(_) => anyhow::bail!(
+                "the output buffer of CIX graph `{}` is no longer mapped where it was at load",
+                graph.bucket.file_name
+            ),
+            None if all.is_empty() => anyhow::bail!(
+                "no NPU buffer mapping to synchronize for CIX graph `{}`",
+                graph.bucket.file_name
+            ),
+            None => all,
+        };
+        // Clean and invalidate loses no data, so buffers of other executors may be included.
+        // SAFETY: every range was just listed, and the lock keeps the runtime from unmapping it.
+        unsafe { cix_cache::drop_cached_lines(&ranges) };
+        Ok(())
     }
 
     fn run_cix(
@@ -565,6 +696,11 @@ impl CixZhouyiExecutor {
             })
             .and_then(|()| check(infer(ctx, job, CIX_JOB_TIMEOUT_MS), "noe_job_infer_sync"))
             .and_then(|()| {
+                // Another executor must not release buffers between the listing and the read.
+                let _buffers = cix_cache::lock_npu_buffers();
+                if self.output_sync {
+                    self.drop_cached_output(graph)?;
+                }
                 check(
                     get(ctx, job, NOE_TENSOR_OUTPUT, 0, raw.as_mut_ptr()),
                     "noe_get_tensor",
@@ -611,6 +747,8 @@ impl GraphExecutor for CixZhouyiExecutor {
         {
             self.open_library()?;
             self.release_handles();
+            self.output_sync =
+                crate::engine_env_bool(CIX_OUTPUT_SYNC_ENV, CIX_OUTPUT_SYNC_ENV_LEGACY, true);
             self.ctx = Some(self.init_context()?);
             for bucket in &bundle.graphs {
                 if self.graphs.contains_key(&bucket.file_name) {

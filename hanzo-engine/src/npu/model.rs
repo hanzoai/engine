@@ -8,6 +8,8 @@ use crate::npu::manifest::Manifest;
 use crate::npu::openvino::OpenVinoExecutor;
 use crate::npu::response::NpuEmbeddingResponse;
 use crate::npu::utils::{cosine_similarity, l2_normalize_batch, masked_mean_pool};
+#[cfg(feature = "xdna-npu")]
+use crate::npu::xdna::XdnaExecutor;
 use anyhow::Result;
 
 pub const NPU_MANIFEST_FILE: &str = "npu-manifest.toml";
@@ -39,6 +41,14 @@ fn executor_ctor(kind: &str) -> Result<Option<Box<dyn GraphExecutor>>> {
         #[cfg(not(feature = "openvino-npu"))]
         "openvino" => Err(anyhow::anyhow!(
             "executor `openvino` requires the `openvino-npu` cargo feature; rebuild hanzo-engine with --features openvino-npu"
+        )),
+        #[cfg(feature = "xdna-npu")]
+        "xdna" => Ok(Some(Box::new(XdnaExecutor::new()))),
+        #[cfg(feature = "xdna-npu")]
+        "xdna-cpu-reference" => Ok(Some(Box::new(XdnaExecutor::reference()))),
+        #[cfg(not(feature = "xdna-npu"))]
+        "xdna" | "xdna-cpu-reference" => Err(anyhow::anyhow!(
+            "executor `{kind}` requires the `xdna-npu` cargo feature; rebuild hanzo-engine with --features xdna-npu"
         )),
         #[cfg(test)]
         "mock" => Ok(Some(Box::new(
