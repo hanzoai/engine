@@ -54,6 +54,11 @@ pub struct Datum {
     pub model_input: ModelInput,
     pub target_tokens: Vec<u32>,
     pub weights: Vec<f32>,
+    /// When `true`, this datum is a KL-preservation anchor row (receives only forward KL loss
+    /// in mixed `ce_weight > 0 && kl_beta > 0` logit-KL runs, while `kl_lock == false` rows
+    /// receive CE without conflicting teacher-prior KL).
+    #[serde(default)]
+    pub kl_lock: bool,
 }
 
 impl Datum {
