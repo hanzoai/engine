@@ -4030,6 +4030,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "hanzo-wgpu"
+version = "1.7.118"
+dependencies = [
+ "bytemuck",
+ "hex",
+ "naga",
+ "pollster",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.18",
+ "wgpu",
+]
+
+[[package]]
 name = "hanzo-worlds"
 version = "0.1.0"
 dependencies = [

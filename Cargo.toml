@@ -24,6 +24,7 @@ members = [
     "hanzo-tokenizer",
     "hanzo-kv-fabric",
     "hanzo-receipt",
+    "hanzo-wgpu",
 ]
 resolver = "2"
 

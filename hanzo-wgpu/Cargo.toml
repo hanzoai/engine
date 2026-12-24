@@ -1,0 +1,28 @@
+[package]
+name = "hanzo-wgpu"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+description = "Portable WGSL compute kernels, wgpu runtime, and WebGPU worker protocol for Hanzo Engine."
+homepage.workspace = true
+repository.workspace = true
+keywords = ["webgpu", "wgpu", "wgsl", "llm", "lora"]
+categories.workspace = true
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+bytemuck = { workspace = true, features = ["derive"] }
+hex.workspace = true
+naga = { version = "22.1.0", features = ["wgsl-in"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+wgpu = { version = "22.1.0", optional = true }
+pollster = { version = "0.3.0", optional = true }
+
+[features]
+default = ["native-wgpu"]
+native-wgpu = ["dep:wgpu", "dep:pollster"]
