@@ -452,6 +452,7 @@ fn to_data(client: &TrainingClient, wire: &[WireDatum]) -> anyhow::Result<Vec<Da
                 &Example {
                     prompt: prompt.clone(),
                     completion: completion.clone(),
+                    kl_lock: false,
                 },
                 client.bos_token_id(),
                 client.eos_token_id(),
