@@ -97,15 +97,37 @@ fn version() -> String {
     pkg_ver
 }
 
-/// The commit this binary is built from: `HANZO_ENGINE_COMMIT` when the build has no git
-/// checkout (images, source archives), else `git rev-parse`.
+fn format_commit(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.len() > 12 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(trimmed[..12].to_string())
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// The commit this binary is built from: `HANZO_ENGINE_COMMIT` when explicitly set,
+/// else `git rev-parse`, else CI commit fallbacks (`GITHUB_SHA`, `CI_COMMIT_SHA`).
 fn commit() -> String {
-    if let Ok(sha) = std::env::var("HANZO_ENGINE_COMMIT") {
-        if !sha.trim().is_empty() {
-            return sha.trim().to_string();
+    if let Some(sha) = std::env::var("HANZO_ENGINE_COMMIT")
+        .ok()
+        .as_deref()
+        .and_then(format_commit)
+    {
+        return sha;
+    }
+    if let Some(sha) = git(&["rev-parse", "--short=12", "HEAD"]) {
+        return sha;
+    }
+    for key in ["GITHUB_SHA", "CI_COMMIT_SHA"] {
+        if let Some(sha) = std::env::var(key).ok().as_deref().and_then(format_commit) {
+            return sha;
         }
     }
-    git(&["rev-parse", "--short=12", "HEAD"]).unwrap_or_else(|| "unknown".to_string())
+    "unknown".to_string()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -345,6 +367,8 @@ fn main() {
     println!("cargo:rerun-if-env-changed=HANZO_ENGINE_VERSION");
     println!("cargo:rustc-env=HANZO_ENGINE_VERSION={}", version());
     println!("cargo:rerun-if-env-changed=HANZO_ENGINE_COMMIT");
+    println!("cargo:rerun-if-env-changed=GITHUB_SHA");
+    println!("cargo:rerun-if-env-changed=CI_COMMIT_SHA");
     println!("cargo:rustc-env=HANZO_ENGINE_COMMIT={}", commit());
     println!(
         "cargo:rustc-env=HANZO_BUILD_TARGET={}",

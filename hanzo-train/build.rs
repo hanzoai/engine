@@ -6,6 +6,8 @@ use std::process::Command;
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=HANZO_ENGINE_COMMIT");
+    println!("cargo:rerun-if-env-changed=GITHUB_SHA");
+    println!("cargo:rerun-if-env-changed=CI_COMMIT_SHA");
 
     let manifest_dir = std::env::var("CARGO_MANIFEST_DIR")
         .map(PathBuf::from)
@@ -30,10 +32,14 @@ fn main() {
 
     let commit = run_git(&["rev-parse", "HEAD"])
         .or_else(|| {
-            std::env::var("HANZO_ENGINE_COMMIT")
-                .ok()
-                .map(|v| v.trim().to_string())
-                .filter(|v| !v.is_empty())
+            ["HANZO_ENGINE_COMMIT", "GITHUB_SHA", "CI_COMMIT_SHA"]
+                .into_iter()
+                .find_map(|key| {
+                    std::env::var(key)
+                        .ok()
+                        .map(|v| v.trim().to_string())
+                        .filter(|v| !v.is_empty())
+                })
         })
         .unwrap_or_else(|| "unknown".to_string());
 
