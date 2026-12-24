@@ -48,6 +48,7 @@ use hanzo_train::LoraConfig;
 /// training config's default, so `head_dim` stays `None`.
 pub(crate) fn training_config(cfg: &Config) -> ModelConfig {
     ModelConfig {
+        model_type: None,
         vocab_size: cfg.vocab_size,
         hidden_size: cfg.hidden_size,
         intermediate_size: cfg.intermediate_size,

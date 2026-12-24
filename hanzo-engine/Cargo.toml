@@ -16,6 +16,10 @@ homepage.workspace = true
 name = "hanzo_engine"
 path = "src/lib.rs"
 
+[[bin]]
+name = "zen7-qat"
+path = "src/bin/zen7_qat.rs"
+
 [dependencies]
 anyhow.workspace = true
 memmap2 = "0.9"
