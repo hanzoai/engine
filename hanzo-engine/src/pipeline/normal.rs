@@ -2020,6 +2020,10 @@ impl Pipeline for NormalPipeline {
         self.model.unmount_compressed_delta_bundle(sku)
     }
 
+    fn set_default_compressed_delta_bundle(&mut self, sku: Option<String>) {
+        self.model.set_default_compressed_delta_bundle(sku);
+    }
+
     fn has_compressed_delta_bundle(&self, sku: &str) -> bool {
         self.model.has_compressed_delta_bundle(sku)
     }

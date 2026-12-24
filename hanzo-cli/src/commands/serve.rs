@@ -162,6 +162,8 @@ pub(crate) async fn start_server(
         .with_no_lsa(runtime.no_lsa)
         .with_qsa_sliding_window_optional(runtime.qsa_sliding_window_config())
         .with_zen8_ttt_optional(runtime.zen8_ttt_config())
+        .with_ple_bank_optional(runtime.ple_bank_config())
+        .with_bitdelta_optional(runtime.bitdelta.clone())
         .with_paged_attn_cache_type(paged_cache_type);
 
     let sandbox_profile = default_sandbox_profile(&runtime);

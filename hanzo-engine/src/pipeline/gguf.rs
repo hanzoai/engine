@@ -3420,6 +3420,11 @@ impl Pipeline for GGUFPipeline {
             _ => false,
         }
     }
+    fn set_default_compressed_delta_bundle(&mut self, sku: Option<String>) {
+        if let Model::Zen6(ref mut model) = self.model {
+            model.set_default_compressed_delta_bundle(sku);
+        }
+    }
     fn has_compressed_delta_bundle(&self, sku: &str) -> bool {
         match self.model {
             Model::Zen6(ref model) => model.has_compressed_delta_bundle(sku),

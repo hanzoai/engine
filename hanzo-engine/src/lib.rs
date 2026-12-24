@@ -57,6 +57,16 @@ pub use metal::moe::{
 mod model_loader;
 mod moe;
 mod ops;
+pub mod adapter_runtime;
+pub use adapter_runtime::{
+    validate_zero_routed_experts_safetensors, AdapterLoadRequest, AdapterRuntime,
+    AdapterRuntimeStatus,
+};
+pub mod ple_bank;
+pub use ple_bank::{
+    PleBankHeader, PleBankMountConfig, PleBankReader, PleBankRuntime, PleBankStatus,
+    PleEmbedDtype, PleFactHit, PleFactInput, PleFactRecord, PleQueryResult, PleSignatureTrailer,
+};
 pub mod poi;
 pub mod poi_forward;
 pub mod poi_graph;
@@ -792,6 +802,10 @@ pub struct Hanzo {
     /// The files each registered adapter SKU (or compressed delta) was measured from, so its
     /// identity differs from the base it shares.
     adapter_files: RwLock<HashMap<String, Vec<pipeline::measured::Opened>>>,
+    /// Optional hot-mountable zero-copy NVMe-`mmap` Sparse PLE Factual Memory Bank (`*.plebank`).
+    ple_bank: Arc<ple_bank::PleBankRuntime>,
+    /// Live hot-mountable 1-bit `BitDelta` / `CompressedDeltaBundle` runtime manager.
+    adapter_runtime: Arc<adapter_runtime::AdapterRuntime>,
     log: Option<String>,
     id: String,
     creation_time: u64,
@@ -1585,6 +1599,8 @@ impl Hanzo {
             model_aliases: RwLock::new(alias_map),
             adapter_models: RwLock::new(HashMap::new()),
             adapter_files: RwLock::new(HashMap::new()),
+            ple_bank: Arc::new(ple_bank::PleBankRuntime::new()),
+            adapter_runtime: Arc::new(adapter_runtime::AdapterRuntime::new()),
             log,
             id,
             creation_time: SystemTime::now()
@@ -2210,6 +2226,180 @@ impl Hanzo {
         };
         let bytes = pipeline.lock().await.compressed_delta_resident_bytes();
         Some(bytes as u64)
+    }
+
+    /// Returns the shared hot-mountable zero-copy NVMe-`mmap` Sparse PLE Factual Bank runtime.
+    pub fn ple_bank(&self) -> &Arc<ple_bank::PleBankRuntime> {
+        &self.ple_bank
+    }
+
+    /// Inspects the active `*.plebank` factual memory bank mount state.
+    pub fn ple_bank_status(&self) -> ple_bank::PleBankStatus {
+        self.ple_bank.status()
+    }
+
+    /// Hot-mounts or atomically swaps a `*.plebank` factual memory bank with fail-closed
+    /// BLAKE3 + optional ML-DSA-65 verification.
+    pub fn load_ple_bank(
+        &self,
+        cfg: ple_bank::PleBankMountConfig,
+    ) -> Result<ple_bank::PleBankStatus, String> {
+        self.ple_bank.load(cfg)
+    }
+
+    /// Atomically unmounts any active `*.plebank` factual memory bank.
+    pub fn unload_ple_bank(&self) -> ple_bank::PleBankStatus {
+        self.ple_bank.unload()
+    }
+
+    /// Queries the currently mounted `*.plebank` factual memory bank.
+    pub fn query_ple_bank(
+        &self,
+        query: &str,
+        top_k: Option<usize>,
+        min_score: Option<f32>,
+    ) -> Result<ple_bank::PleQueryResult, String> {
+        self.ple_bank.query(query, top_k, min_score)
+    }
+
+    /// Returns the shared hot-mountable 1-bit `BitDelta` / `CompressedDeltaBundle` runtime.
+    pub fn adapter_runtime(&self) -> &Arc<adapter_runtime::AdapterRuntime> {
+        &self.adapter_runtime
+    }
+
+    /// Inspects the active 1-bit `BitDelta` / `CompressedDeltaBundle` overlay state.
+    pub fn adapter_status(&self) -> adapter_runtime::AdapterRuntimeStatus {
+        self.adapter_runtime.status()
+    }
+
+    /// Hot-mounts a 1-bit `BitDelta` / `CompressedDeltaBundle` `.safetensors` overlay with zero
+    /// reload of the shared MoE routed-expert bank.
+    ///
+    /// Validates 0 routed experts touched, parses tensors via `hanzo_quant::CompressedDeltaBundle`,
+    /// mounts onto any registered `LowBitResidualLinear` layers, and attaches onto the live
+    /// pipeline when supported (reporting cleanly if the loaded pipeline has no residual-wrapped
+    /// layers yet).
+    pub async fn load_bitdelta_adapter(
+        &self,
+        req: adapter_runtime::AdapterLoadRequest,
+    ) -> Result<adapter_runtime::AdapterRuntimeStatus, String> {
+        // Resolve target model device (defaulting to CPU if no engine or lookup fails).
+        let target_model = self
+            .resolve_alias_or_default(req.model_id.as_deref())
+            .ok();
+        let (target_device, target_pipeline) = match target_model.as_deref() {
+            Some(model_id) => {
+                let engines = self
+                    .engines
+                    .read()
+                    .map_err(|_| "Failed to acquire read lock on engines")?;
+                if let Some(inst) = engines.get(model_id) {
+                    (
+                        inst.config.device.clone(),
+                        Some((model_id.to_string(), inst.reboot_state.pipeline.clone())),
+                    )
+                } else {
+                    (Device::Cpu, None)
+                }
+            }
+            None => (Device::Cpu, None),
+        };
+
+        // 1. Validate 0 routed experts touched + parse bundle + mount onto registered LowBitResidualLinear layers.
+        let prev_sku = self.adapter_runtime.active_sku();
+        let mut status = self.adapter_runtime.load_validated(
+            &req.path,
+            req.sku.clone(),
+            &target_device,
+            false,
+            None,
+        )?;
+        let sku = status
+            .sku
+            .clone()
+            .unwrap_or_else(|| "bitdelta-active".to_string());
+        let resolved_path = status
+            .path
+            .clone()
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| req.path.clone());
+
+        // 2. Attempt zero-reload live pipeline attachment (Zen6 / Zen7 CompressedDeltaPool).
+        if let Some((base_model_id, pipeline)) = target_pipeline {
+            if let Some(old_sku) = prev_sku.as_deref() {
+                if old_sku != sku {
+                    let mut p = pipeline.lock().await;
+                    let _ = p.unmount_compressed_delta_bundle(old_sku);
+                }
+            }
+            match crate::models::zen7_adapters::CompressedDeltaSpec::from_path(
+                sku.clone(),
+                &resolved_path,
+            ) {
+                Ok(spec) => {
+                    let mut p = pipeline.lock().await;
+                    match p.register_compressed_delta_bundle(spec) {
+                        Ok(()) => {
+                            if req.set_default {
+                                p.set_default_compressed_delta_bundle(Some(sku.clone()));
+                            }
+                            status = self.adapter_runtime.set_pipeline_attachment(
+                                true,
+                                Some(format!(
+                                    "attached live onto shared base '{base_model_id}' (0 routed experts touched, 0 base reload)"
+                                )),
+                            );
+                        }
+                        Err(err) => {
+                            status = self.adapter_runtime.set_pipeline_attachment(
+                                false,
+                                Some(format!(
+                                    "validated & tracked in AdapterRuntime; pipeline '{base_model_id}' does not expose CompressedDeltaBundle hooks yet ({err})"
+                                )),
+                            );
+                        }
+                    }
+                }
+                Err(err) => {
+                    status = self.adapter_runtime.set_pipeline_attachment(
+                        false,
+                        Some(format!(
+                            "validated & tracked in AdapterRuntime; pipeline spec skipped ({err})"
+                        )),
+                    );
+                }
+            }
+        }
+        Ok(status)
+    }
+
+    /// Atomically unmounts any active 1-bit `BitDelta` / `CompressedDeltaBundle` overlay from both
+    /// registered `LowBitResidualLinear` layers and the live pipeline, restoring exact `0.0` base
+    /// execution.
+    pub async fn unload_bitdelta_adapter(
+        &self,
+        model_id: Option<&str>,
+    ) -> Result<adapter_runtime::AdapterRuntimeStatus, String> {
+        let active_sku = self.adapter_runtime.active_sku();
+        if let Some(sku) = active_sku {
+            if let Ok(resolved) = self.resolve_alias_or_default(model_id) {
+                let pipeline = {
+                    let engines = self
+                        .engines
+                        .read()
+                        .map_err(|_| "Failed to acquire read lock on engines")?;
+                    engines
+                        .get(&resolved)
+                        .map(|inst| inst.reboot_state.pipeline.clone())
+                };
+                if let Some(pipeline) = pipeline {
+                    let mut p = pipeline.lock().await;
+                    let _ = p.unmount_compressed_delta_bundle(&sku);
+                    p.set_default_compressed_delta_bundle(None);
+                }
+            }
+        }
+        self.adapter_runtime.unload()
     }
 
     /// Advertises native request-scoped latent-editing capabilities for `model_id` (or the default

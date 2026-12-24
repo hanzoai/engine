@@ -1128,6 +1128,31 @@ pub struct RuntimeOptions {
     #[serde(default)]
     pub memory_banks: Vec<PathBuf>,
 
+    /// Optional zero-copy NVMe-`mmap` Sparse PLE Factual Memory Bank (`*.plebank`, magic `HPLE`) to mount at startup.
+    #[arg(long = "ple-bank", value_name = "PATH")]
+    #[serde(default)]
+    pub ple_bank: Option<PathBuf>,
+
+    /// Enable fail-closed factual grounding context injection from the mounted `--ple-bank` on chat requests (default: off).
+    #[arg(long = "ple-bank-inject-context")]
+    #[serde(default)]
+    pub ple_bank_inject_context: bool,
+
+    /// Top-K factual hits retrieved per query from the mounted `--ple-bank` (default: 5).
+    #[arg(long = "ple-bank-top-k")]
+    #[serde(default)]
+    pub ple_bank_top_k: Option<usize>,
+
+    /// Minimum calibrated confidence score in `[0.0, 1.0]` for `--ple-bank` hits (default: 0.35).
+    #[arg(long = "ple-bank-min-score")]
+    #[serde(default)]
+    pub ple_bank_min_score: Option<f32>,
+
+    /// Optional 1-bit `BitDelta` / `CompressedDeltaBundle` `.safetensors` overlay to hot-mount at startup (0 routed experts touched).
+    #[arg(long = "bitdelta", value_name = "PATH")]
+    #[serde(default)]
+    pub bitdelta: Option<PathBuf>,
+
     /// Path to an MCP client configuration JSON. Also reads `MCP_CONFIG_PATH` if unset.
     #[arg(long)]
     #[serde(default)]
@@ -1564,6 +1589,19 @@ impl RuntimeOptions {
             self.zen8_max_gate,
         )
     }
+
+    pub fn ple_bank_config(&self) -> Option<hanzo_engine::PleBankMountConfig> {
+        self.ple_bank.as_ref().map(|path| hanzo_engine::PleBankMountConfig {
+            path: path.clone(),
+            inject_context: self.ple_bank_inject_context,
+            top_k: self
+                .ple_bank_top_k
+                .unwrap_or(hanzo_engine::ple_bank::DEFAULT_TOP_K),
+            min_score: self
+                .ple_bank_min_score
+                .unwrap_or(hanzo_engine::ple_bank::DEFAULT_MIN_SCORE),
+        })
+    }
 }
 
 fn build_zen8_ttt_config(
@@ -1768,6 +1806,11 @@ impl Default for RuntimeOptions {
             zen8_inner_lr: None,
             zen8_max_gate: None,
             memory_banks: Vec::new(),
+            ple_bank: None,
+            ple_bank_inject_context: false,
+            ple_bank_top_k: None,
+            ple_bank_min_score: None,
+            bitdelta: None,
             mcp_config: None,
             agent: false,
             enable_search: false,

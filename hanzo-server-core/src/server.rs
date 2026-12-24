@@ -321,6 +321,12 @@ pub struct ServerBuilder {
     /// Optional Zen 8 Kai-Gated Eviction-to-TTT-MLP config (opt-in; default OFF).
     zen8_ttt: Option<hanzo_engine::Zen8TttConfig>,
 
+    /// Optional zero-copy NVMe-`mmap` Sparse PLE Factual Memory Bank (`*.plebank`) to mount at startup.
+    ple_bank: Option<hanzo_engine::PleBankMountConfig>,
+
+    /// Optional 1-bit `BitDelta` / `CompressedDeltaBundle` `.safetensors` overlay to mount at startup.
+    bitdelta: Option<std::path::PathBuf>,
+
     /// Draft tokens proposed per target verification step.
     gamma: usize,
 
@@ -373,6 +379,8 @@ impl Default for ServerBuilder {
             no_lsa: false,
             qsa_sliding_window: None,
             zen8_ttt: None,
+            ple_bank: None,
+            bitdelta: None,
             gamma: defaults::GAMMA,
             disable_eos_stop: false,
             code_exec_config: None,
@@ -795,6 +803,21 @@ impl ServerBuilder {
         self
     }
 
+    /// Optionally mount a zero-copy NVMe-`mmap` Sparse PLE Factual Memory Bank (`*.plebank`) at startup.
+    pub fn with_ple_bank_optional(
+        mut self,
+        ple_bank: Option<hanzo_engine::PleBankMountConfig>,
+    ) -> Self {
+        self.ple_bank = ple_bank;
+        self
+    }
+
+    /// Optionally mount a 1-bit `BitDelta` / `CompressedDeltaBundle` `.safetensors` overlay at startup.
+    pub fn with_bitdelta_optional(mut self, bitdelta: Option<std::path::PathBuf>) -> Self {
+        self.bitdelta = bitdelta;
+        self
+    }
+
     /// Disable EOS token stopping (generate until max_len regardless of EOS).
     pub fn with_disable_eos_stop(mut self, disable: bool) -> Self {
         self.disable_eos_stop = disable;
@@ -1121,6 +1144,7 @@ impl ServerBuilder {
         }
 
         let hanzo = builder.build().await;
+        Self::mount_startup_overlays(&hanzo, self.ple_bank, self.bitdelta).await?;
 
         Ok(hanzo)
     }
@@ -1623,7 +1647,53 @@ impl ServerBuilder {
                 loaded_model_ids[0], self.models[0].model_id
             );
         }
+        Self::mount_startup_overlays(&hanzo, self.ple_bank, self.bitdelta).await?;
         Ok(hanzo)
+    }
+
+    async fn mount_startup_overlays(
+        hanzo: &SharedState,
+        ple_bank: Option<hanzo_engine::PleBankMountConfig>,
+        bitdelta: Option<std::path::PathBuf>,
+    ) -> Result<()> {
+        if let Some(cfg) = ple_bank {
+            let status = hanzo
+                .load_ple_bank(cfg)
+                .map_err(|e| anyhow::anyhow!("Failed to mount startup --ple-bank: {e}"))?;
+            info!(
+                "Mounted PLE factual memory bank '{}' (buckets={}, dim={}, records={}, blake3_verified={}, sig_verified={:?}, inject_context={}, open_ms={:.3})",
+                status.path.as_deref().unwrap_or("<unknown>"),
+                status.bucket_count.unwrap_or(0),
+                status.dim.unwrap_or(0),
+                status.record_count.unwrap_or(0),
+                status.blake3_verified,
+                status.signature_verified,
+                status.inject_context,
+                status.open_ms.unwrap_or(0.0),
+            );
+        }
+        if let Some(path) = bitdelta {
+            let status = hanzo
+                .load_bitdelta_adapter(hanzo_engine::AdapterLoadRequest {
+                    path,
+                    sku: None,
+                    model_id: None,
+                    set_default: true,
+                })
+                .await
+                .map_err(|e| anyhow::anyhow!("Failed to mount startup --bitdelta: {e}"))?;
+            info!(
+                "Mounted BitDelta/CompressedDeltaBundle '{}' (sku={}, modules={}, bitdelta={}, routed_experts_touched={}, pipeline_attached={}, load_ms={:.3})",
+                status.path.as_deref().unwrap_or("<unknown>"),
+                status.sku.as_deref().unwrap_or("<unknown>"),
+                status.module_count,
+                status.bitdelta_module_count,
+                status.routed_experts_touched,
+                status.pipeline_attached,
+                status.load_ms.unwrap_or(0.0),
+            );
+        }
+        Ok(())
     }
 }
 

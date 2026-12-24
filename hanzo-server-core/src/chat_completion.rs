@@ -1045,6 +1045,8 @@ pub async fn parse_request(
                     }
                 }
             }
+            crate::ple_adapters::maybe_inject_ple_factual_context(state.ple_bank(), &mut messages)
+                .map_err(anyhow::Error::msg)?;
             if !image_urls.is_empty() || !audio_urls.is_empty() || !video_urls.is_empty() {
                 // Parse images
                 let mut images = Vec::new();
@@ -1098,6 +1100,8 @@ pub async fn parse_request(
             message_map.insert("role".to_string(), Either::Left("user".to_string()));
             message_map.insert("content".to_string(), Either::Left(prompt));
             messages.push(message_map);
+            crate::ple_adapters::maybe_inject_ple_factual_context(state.ple_bank(), &mut messages)
+                .map_err(anyhow::Error::msg)?;
             RequestMessage::Chat {
                 messages,
                 enable_thinking: template.enable_thinking,

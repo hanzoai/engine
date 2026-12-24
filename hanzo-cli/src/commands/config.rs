@@ -108,6 +108,8 @@ pub(crate) async fn start_serve_config(
         .with_no_lsa(runtime.no_lsa)
         .with_qsa_sliding_window_optional(runtime.qsa_sliding_window_config())
         .with_zen8_ttt_optional(runtime.zen8_ttt_config())
+        .with_ple_bank_optional(runtime.ple_bank_config())
+        .with_bitdelta_optional(runtime.bitdelta.clone())
         .with_paged_attn_cache_type(paged_cache_type);
 
     for config in model_configs {
@@ -285,6 +287,8 @@ async fn run_run_config(cfg: crate::config::RunConfig) -> Result<()> {
         .with_no_lsa(runtime.no_lsa)
         .with_qsa_sliding_window_optional(runtime.qsa_sliding_window_config())
         .with_zen8_ttt_optional(runtime.zen8_ttt_config())
+        .with_ple_bank_optional(runtime.ple_bank_config())
+        .with_bitdelta_optional(runtime.bitdelta.clone())
         .with_paged_attn_cache_type(paged_cache_type);
 
     for config in model_configs {
@@ -535,6 +539,33 @@ mod tests {
         let _builder = ServerBuilder::new()
             .with_dflash_optional(runtime.dflash.clone(), runtime.dflash_block_size)
             .with_lsa_optional(runtime.lsa_config());
+    }
+
+    #[test]
+    fn ple_bank_and_bitdelta_options_parse_and_wire_from_config() {
+        let default_rt = runtime_of("");
+        assert!(default_rt.ple_bank_config().is_none());
+        assert!(default_rt.bitdelta.is_none());
+        assert!(!default_rt.ple_bank_inject_context);
+
+        let rt = runtime_of(
+            "ple_bank = \"/data/banks/facts.plebank\"\nple_bank_inject_context = true\nple_bank_top_k = 3\nple_bank_min_score = 0.5\nbitdelta = \"/data/adapters/delta.safetensors\"",
+        );
+        let ple_cfg = rt
+            .ple_bank_config()
+            .expect("ple_bank in TOML must produce PleBankMountConfig");
+        assert_eq!(ple_cfg.path, std::path::PathBuf::from("/data/banks/facts.plebank"));
+        assert!(ple_cfg.inject_context);
+        assert_eq!(ple_cfg.top_k, 3);
+        assert!((ple_cfg.min_score - 0.5).abs() < 1e-6);
+        assert_eq!(
+            rt.bitdelta.as_deref(),
+            Some(std::path::Path::new("/data/adapters/delta.safetensors"))
+        );
+
+        let _builder = ServerBuilder::new()
+            .with_ple_bank_optional(rt.ple_bank_config())
+            .with_bitdelta_optional(rt.bitdelta.clone());
     }
 
     #[test]
