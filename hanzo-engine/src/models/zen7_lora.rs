@@ -531,7 +531,8 @@ pub fn fake_quantize_factor(t: &Tensor, encoding: hanzo_quant::FactorEncoding) -
             }
             Tensor::from_vec(dq, (rows, cols), &dev)
         }
-        hanzo_quant::FactorEncoding::Fp8E4M3PerRow => {
+        hanzo_quant::FactorEncoding::Fp8E4M3PerRow
+        | hanzo_quant::FactorEncoding::BitDelta1Bit => {
             det.to_dtype(DType::BF16)?.to_dtype(DType::F32)
         }
     }
@@ -590,7 +591,10 @@ pub fn export_lora_to_compressed_delta_bundle(
     use half::bf16;
     use sha2::{Digest, Sha256};
 
-    if matches!(opts.encoding, hanzo_quant::FactorEncoding::Fp8E4M3PerRow) {
+    if matches!(
+        opts.encoding,
+        hanzo_quant::FactorEncoding::Fp8E4M3PerRow | hanzo_quant::FactorEncoding::BitDelta1Bit
+    ) {
         hanzo_ml::bail!(
             "export_lora_to_compressed_delta_bundle supports Bf16 and Int8PerRow encodings"
         );
@@ -703,7 +707,8 @@ pub fn export_lora_to_compressed_delta_bundle(
                     to_f16_bytes(&v_sc),
                 ));
             }
-            hanzo_quant::FactorEncoding::Fp8E4M3PerRow => unreachable!(),
+            hanzo_quant::FactorEncoding::Fp8E4M3PerRow
+            | hanzo_quant::FactorEncoding::BitDelta1Bit => unreachable!(),
         }
         exported += 1;
     }
@@ -723,6 +728,7 @@ pub fn export_lora_to_compressed_delta_bundle(
             hanzo_quant::FactorEncoding::Bf16 => "bf16".into(),
             hanzo_quant::FactorEncoding::Int8PerRow => "int8_per_row".into(),
             hanzo_quant::FactorEncoding::Fp8E4M3PerRow => "fp8_e4m3_per_row".into(),
+            hanzo_quant::FactorEncoding::BitDelta1Bit => "bitdelta_1bit".into(),
         },
     );
     metadata.insert("rank".into(), adapter.spec.rank.to_string());

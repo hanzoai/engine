@@ -10,14 +10,17 @@
 //!   `<module>.v.q` (`I8 [r, K]`) + `<module>.v.scale` (`F16 [r]`)
 //! - **FP8 E4M3FN per-row**: `<module>.u.q` (`U8 [N, r]`) + `<module>.u.scale` (`F16 [N]`),
 //!   `<module>.v.q` (`U8 [r, K]`) + `<module>.v.scale` (`F16 [r]`)
+//! - **BitDelta 1-bit signed**: `<module>.bd.bits` (`U8 [N, ceil(K/8)]`, LSB-first bit=1 -> `+1`,
+//!   bit=0 -> `-1`) + `<module>.bd.scale` (`F16 [N]`)
 //!
 //! Supported sparse residual encoding (optional per module):
 //! - **Delta-encoded CSR**: `<module>.s.row_ptr` (`I32 [N+1]`), `<module>.s.col_delta` (`U16 [nnz]`),
 //!   `<module>.s.vals` (`BF16 [nnz]`)
 //!
-//! All modules mount directly onto [`LowBitResidualLinear`] (`set_low_rank` / `set_sparse`) and
-//! execute `y = Q(W)x + U_r(V_r^T x) + S x` without ever materializing a dense `[N, K]` delta
-//! tensor. Unmounting (`unmount_from`) restores exact zero-delta base execution.
+//! All modules mount directly onto [`LowBitResidualLinear`] (`set_low_rank` / `set_sparse` /
+//! `set_bitdelta`) and execute `y = Q(W)x + U_r(V_r^T x) + S x + (diag(α)·sign(ΔW)) x` without
+//! ever materializing a dense `[N, K]` delta tensor. Unmounting (`unmount_from`) restores exact
+//! zero-delta base execution.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
@@ -29,14 +32,17 @@ use ::safetensors::{Dtype as StDtype, SafeTensors};
 use half::{bf16, f16};
 use hanzo_ml::{bail, DType, Device, Result, Tensor};
 
-use crate::lowbit_residual::{LowBitResidualLinear, LowRankResidual, SparseCsrResidual};
+use crate::lowbit_residual::{
+    BitDeltaResidual, LowBitResidualLinear, LowRankResidual, SparseCsrResidual,
+};
 
-/// Encoding format detected for a module's low-rank factors `(U, V)`.
+/// Encoding format detected for a module's residual factors.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FactorEncoding {
     Bf16,
     Int8PerRow,
     Fp8E4M3PerRow,
+    BitDelta1Bit,
 }
 
 /// Canonical dense projection slot inside a Zen 7 / Qwen3.5 decoder layer targeted by a
@@ -107,26 +113,35 @@ pub struct CompressedDeltaModule {
     pub rank: usize,
     pub nnz: usize,
     pub factor_encoding: FactorEncoding,
-    pub low_rank: LowRankResidual,
+    pub low_rank: Option<LowRankResidual>,
     pub sparse: Option<SparseCsrResidual>,
+    pub bitdelta: Option<BitDeltaResidual>,
 }
 
 impl CompressedDeltaModule {
-    /// Exact device-resident byte footprint of this module's low-rank `(U^T, V)` and optional
-    /// CSR sparse buffers (never materializing dense `[N, K]`).
+    /// Exact device-resident byte footprint of this module's low-rank `(U^T, V)`, 1-bit BitDelta
+    /// `(packed_bits, row_scales)`, and optional CSR sparse buffers (never materializing dense `[N, K]`).
     pub fn resident_bytes(&self) -> usize {
-        let lr = self.low_rank.param_count().saturating_mul(4); // F32 U^T + V
+        let lr = self
+            .low_rank
+            .as_ref()
+            .map_or(0, |r| r.param_count().saturating_mul(4)); // F32 U^T + V
         let sp = self.sparse.as_ref().map_or(0, |s| {
             // row_ptr (u32 [N+1]) + col_idx (u32 [nnz]) + values (f32 [nnz]) + row_idx (u32 [nnz])
             (s.n_out + 1)
                 .saturating_mul(4)
                 .saturating_add(s.nnz().saturating_mul(12))
         });
-        lr.saturating_add(sp)
+        let bd = self
+            .bitdelta
+            .as_ref()
+            .map_or(0, BitDeltaResidual::resident_bytes);
+        lr.saturating_add(sp).saturating_add(bd)
     }
 
-    /// Evaluates `(x @ V) @ U^T + x @ S^T` in F32 without materializing dense `[N, K]`, returning
-    /// a tensor matching `x`'s leading shape `[..., n_out]` in `out_dtype` on `x.device()`.
+    /// Evaluates `(x @ V) @ U^T + x @ S^T + x @ (diag(α)·sign(ΔW))^T` in F32 without materializing
+    /// dense `[N, K]`, returning a tensor matching `x`'s leading shape `[..., n_out]` in `out_dtype`
+    /// on `x.device()`.
     pub fn apply_residual(&self, x: &Tensor, out_dtype: DType) -> Result<Tensor> {
         let dims = x.dims();
         if dims.len() < 2 {
@@ -153,7 +168,12 @@ impl CompressedDeltaModule {
         }
 
         let x_dev = x.device();
-        let w_dev = self.low_rank.v.device();
+        let w_dev = self
+            .low_rank
+            .as_ref()
+            .map(|lr| lr.v.device())
+            .or_else(|| self.bitdelta.as_ref().map(|bd| bd.packed_bits.device()))
+            .unwrap_or(x_dev);
         // On CUDA, cuBLAS SGEMM selects different tile/split-K kernels as `m` crosses small
         // thresholds (e.g. m=16), which would introduce ~1e-6 divergence between batch=1,
         // uniform batch=B, and mixed-SKU batch=B (where only a subset of rows call this module).
@@ -174,7 +194,18 @@ impl CompressedDeltaModule {
             x_2d.to_device(w_dev)?
         };
 
-        let mut delta = self.low_rank.forward_2d(&x_2d, DType::F32)?;
+        let mut delta = if let Some(lr) = &self.low_rank {
+            let d = lr.forward_2d(&x_2d, DType::F32)?;
+            if let Some(bd) = &self.bitdelta {
+                bd.add_to_output_2d(&x_2d, &d)?
+            } else {
+                d
+            }
+        } else if let Some(bd) = &self.bitdelta {
+            bd.forward_2d(&x_2d, DType::F32)?
+        } else {
+            Tensor::zeros((m_rows, self.n_out), DType::F32, w_dev)?
+        };
         if let Some(sp) = &self.sparse {
             delta = sp.add_to_output_2d(&x_2d, &delta)?;
         }
@@ -262,43 +293,79 @@ impl CompressedDeltaBundle {
 
     /// Parse a compact correction bundle from raw `.safetensors` bytes.
     pub fn from_safetensors_bytes(bytes: &[u8], dev: &Device) -> Result<Self> {
+        let (_, meta) = SafeTensors::read_metadata(bytes).map_err(|e| {
+            hanzo_ml::Error::msg(format!("invalid compressed delta safetensors metadata: {e}"))
+        })?;
+        let header_meta = meta.metadata();
         let st = SafeTensors::deserialize(bytes).map_err(|e| {
             hanzo_ml::Error::msg(format!("invalid compressed delta safetensors: {e}"))
         })?;
 
-        let mut module_names: BTreeSet<String> = BTreeSet::new();
+        let mut lr_module_names: BTreeSet<String> = BTreeSet::new();
+        let mut bd_module_names: BTreeSet<String> = BTreeSet::new();
         for name in st.names() {
             if let Some(prefix) = name
                 .strip_suffix(".u.data")
                 .or_else(|| name.strip_suffix(".u.q"))
             {
-                module_names.insert(prefix.to_string());
+                lr_module_names.insert(prefix.to_string());
+            } else if let Some(prefix) = name.strip_suffix(".bd.bits") {
+                bd_module_names.insert(prefix.to_string());
             }
         }
-        if module_names.is_empty() {
+        if lr_module_names.is_empty() && bd_module_names.is_empty() {
             bail!(
-                "compressed delta bundle contains no `<module>.u.data` or `<module>.u.q` tensors"
+                "compressed delta bundle contains no `<module>.u.data`, `<module>.u.q`, or `<module>.bd.bits` tensors"
             );
         }
 
+        let all_names: BTreeSet<String> = lr_module_names
+            .iter()
+            .chain(bd_module_names.iter())
+            .cloned()
+            .collect();
+
         let mut modules = BTreeMap::new();
-        for mname in module_names {
-            let (u_f32, n_out, r_u, enc_u) = decode_factor(&st, &format!("{mname}.u"))?;
-            let (v_rk_f32, r_v, k_in, enc_v) = decode_factor(&st, &format!("{mname}.v"))?;
-            if r_u != r_v || r_u == 0 {
-                bail!(
-                    "compressed delta module {mname}: rank mismatch U=({n_out},{r_u}), V=({r_v},{k_in})"
-                );
-            }
-            if enc_u != enc_v {
-                bail!(
-                    "compressed delta module {mname}: mismatched factor encodings U={enc_u:?}, V={enc_v:?}"
-                );
-            }
-            // Python stores V as [rank, k_in]; LowRankResidual expects V as [k_in, rank].
-            let v_kr_f32 = transpose_2d(&v_rk_f32, r_v, k_in);
-            let low_rank =
-                LowRankResidual::from_slices(&u_f32, &v_kr_f32, n_out, k_in, r_u, 1.0, dev)?;
+        for mname in all_names {
+            let has_lr = lr_module_names.contains(&mname);
+            let has_bd = bd_module_names.contains(&mname);
+
+            let (n_out, k_in, rank, factor_encoding, low_rank, bitdelta) = if has_bd && !has_lr {
+                let bd = decode_bitdelta(&st, &mname, header_meta.as_ref(), dev)?;
+                let (n_out, k_in) = (bd.n_out, bd.k_in);
+                (n_out, k_in, 0usize, FactorEncoding::BitDelta1Bit, None, Some(bd))
+            } else {
+                let (u_f32, n_out, r_u, enc_u) = decode_factor(&st, &format!("{mname}.u"))?;
+                let (v_rk_f32, r_v, k_in, enc_v) = decode_factor(&st, &format!("{mname}.v"))?;
+                if r_u != r_v || r_u == 0 {
+                    bail!(
+                        "compressed delta module {mname}: rank mismatch U=({n_out},{r_u}), V=({r_v},{k_in})"
+                    );
+                }
+                if enc_u != enc_v {
+                    bail!(
+                        "compressed delta module {mname}: mismatched factor encodings U={enc_u:?}, V={enc_v:?}"
+                    );
+                }
+                // Python stores V as [rank, k_in]; LowRankResidual expects V as [k_in, rank].
+                let v_kr_f32 = transpose_2d(&v_rk_f32, r_v, k_in);
+                let lr =
+                    LowRankResidual::from_slices(&u_f32, &v_kr_f32, n_out, k_in, r_u, 1.0, dev)?;
+                let bd = if has_bd {
+                    let b = decode_bitdelta(&st, &mname, header_meta.as_ref(), dev)?;
+                    if b.n_out != n_out || b.k_in != k_in {
+                        bail!(
+                            "compressed delta module {mname}: bitdelta dims ({},{}) != low_rank ({n_out},{k_in})",
+                            b.n_out,
+                            b.k_in
+                        );
+                    }
+                    Some(b)
+                } else {
+                    None
+                };
+                (n_out, k_in, r_u, enc_u, Some(lr), bd)
+            };
 
             let sparse = if st.tensor(&format!("{mname}.s.row_ptr")).is_ok() {
                 decode_delta_csr(&st, &mname, n_out, k_in, dev)?
@@ -313,11 +380,12 @@ impl CompressedDeltaBundle {
                     module_name: mname,
                     n_out,
                     k_in,
-                    rank: r_u,
+                    rank,
                     nnz,
-                    factor_encoding: enc_u,
+                    factor_encoding,
                     low_rank,
                     sparse,
+                    bitdelta,
                 },
             );
         }
@@ -373,15 +441,16 @@ impl CompressedDeltaBundle {
         self.modules.get(name)
     }
 
-    /// Mount this bundle's low-rank and sparse residuals for `module_name` onto `linear`
-    /// without modifying the quantized base weight or materializing dense `[N, K]` tensors.
-    /// Returns `Ok(true)` if the module was present and mounted, `Ok(false)` if not in bundle.
+    /// Mount this bundle's low-rank, sparse, and/or 1-bit BitDelta residuals for `module_name`
+    /// onto `linear` without modifying the quantized base weight or materializing dense `[N, K]`
+    /// tensors. Returns `Ok(true)` if the module was present and mounted, `Ok(false)` if not in bundle.
     pub fn mount_into(&self, module_name: &str, linear: &LowBitResidualLinear) -> Result<bool> {
         let Some(m) = self.modules.get(module_name) else {
             return Ok(false);
         };
-        linear.set_low_rank(Some(m.low_rank.clone()))?;
+        linear.set_low_rank(m.low_rank.clone())?;
         linear.set_sparse(m.sparse.clone())?;
+        linear.set_bitdelta(m.bitdelta.clone())?;
         Ok(true)
     }
 
@@ -392,7 +461,8 @@ impl CompressedDeltaBundle {
 }
 
 /// Fast header-only check returning `true` when `path` is a `.safetensors` compressed delta bundle
-/// carrying `<module>.u.{data,q}` and `<module>.v.{data,q}` factors (zero tensor payload reads).
+/// carrying `<module>.u.{data,q}` + `<module>.v.{data,q}` factors or `<module>.bd.bits` + `<module>.bd.scale`
+/// BitDelta tensors (zero tensor payload reads).
 pub fn is_compressed_delta_safetensors(path: &Path) -> bool {
     if !path.is_file()
         || !path
@@ -423,17 +493,82 @@ pub fn is_compressed_delta_safetensors(path: &Path) -> bool {
     };
     let mut has_u = false;
     let mut has_v = false;
+    let mut has_bd_bits = false;
+    let mut has_bd_scale = false;
     for k in root.keys() {
         if k.ends_with(".u.data") || k.ends_with(".u.q") {
             has_u = true;
         } else if k.ends_with(".v.data") || k.ends_with(".v.q") {
             has_v = true;
+        } else if k.ends_with(".bd.bits") {
+            has_bd_bits = true;
+        } else if k.ends_with(".bd.scale") {
+            has_bd_scale = true;
         }
-        if has_u && has_v {
+        if (has_u && has_v) || (has_bd_bits && has_bd_scale) {
             return true;
         }
     }
     false
+}
+
+/// Decode a 1-bit BitDelta residual (`<module>.bd.bits` `U8 [N, ceil(K/8)]`, `<module>.bd.scale` `F16 [N]`).
+fn decode_bitdelta(
+    st: &SafeTensors<'_>,
+    mname: &str,
+    header_meta: Option<&HashMap<String, String>>,
+    dev: &Device,
+) -> Result<BitDeltaResidual> {
+    let bits_name = format!("{mname}.bd.bits");
+    let scale_name = format!("{mname}.bd.scale");
+    let bits_tv = st
+        .tensor(&bits_name)
+        .map_err(|_| hanzo_ml::Error::msg(format!("missing BitDelta tensor {bits_name}")))?;
+    let scale_tv = st
+        .tensor(&scale_name)
+        .map_err(|_| hanzo_ml::Error::msg(format!("missing BitDelta scale tensor {scale_name}")))?;
+
+    let (n_out, packed_cols) = dims2(&bits_tv, &bits_name)?;
+    if bits_tv.dtype() != StDtype::U8 {
+        bail!(
+            "{bits_name}: expected U8 bit-packed tensor, got {:?}",
+            bits_tv.dtype()
+        );
+    }
+    let k_in = if let Some(raw_k) = header_meta.and_then(|m| m.get(&format!("bd_k_in.{mname}"))) {
+        let parsed = raw_k.parse::<usize>().map_err(|_| {
+            hanzo_ml::Error::msg(format!("invalid bd_k_in.{mname} metadata value '{raw_k}'"))
+        })?;
+        if parsed == 0 || parsed.div_ceil(8) != packed_cols {
+            bail!(
+                "{bits_name}: metadata bd_k_in={parsed} incompatible with packed_cols={packed_cols}"
+            );
+        }
+        parsed
+    } else {
+        packed_cols
+            .checked_mul(8)
+            .ok_or_else(|| hanzo_ml::Error::msg(format!("{bits_name}: packed_cols overflow")))?
+    };
+
+    let scale_sh = scale_tv.shape();
+    if scale_sh.len() != 1 || scale_sh[0] != n_out {
+        bail!("{scale_name}: expected 1D shape [{n_out}], got {scale_sh:?}");
+    }
+    let scales_f16: Vec<f16> = match scale_tv.dtype() {
+        StDtype::F16 => scale_tv
+            .data()
+            .chunks_exact(2)
+            .map(|c| f16::from_le_bytes([c[0], c[1]]))
+            .collect(),
+        StDtype::BF16 | StDtype::F32 => view_to_f32_scale(&scale_tv, &scale_name)?
+            .into_iter()
+            .map(f16::from_f32)
+            .collect(),
+        other => bail!("{scale_name}: expected F16/BF16/F32 scale tensor, got {other:?}"),
+    };
+
+    BitDeltaResidual::from_packed(bits_tv.data().to_vec(), scales_f16, n_out, k_in, 1.0, dev)
 }
 
 /// Decode a 2D factor matrix (`BF16`, `INT8` per-row, or `FP8 E4M3FN` per-row) into row-major `Vec<f32>`.
@@ -1016,8 +1151,9 @@ mod tests {
             rank,
             nnz: sparse.nnz(),
             factor_encoding: FactorEncoding::Bf16,
-            low_rank,
+            low_rank: Some(low_rank),
             sparse: Some(sparse),
+            bitdelta: None,
         };
         let mut map = BTreeMap::new();
         map.insert(module.module_name.clone(), module);
@@ -1084,6 +1220,166 @@ mod tests {
             d0 < 1e-6 && d1 < 1e-6,
             "batch parity drifted: d0={d0} d1={d1}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn bitdelta_roundtrip_safetensors_load_mount_accuracy_unmount_and_compression_ratio()
+    -> Result<()> {
+        let dev = Device::Cpu;
+        let n_out = 256usize;
+        let k_in = 512usize;
+        let packed_cols = k_in.div_ceil(8);
+
+        // Deterministic synthetic FP32 delta matrix ΔW [256, 512]
+        let mut state: u64 = 0x517C_C1B7_2722_0A95;
+        let mut next_u = || -> f32 {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((state >> 40) as f32) / ((1u64 << 24) as f32)
+        };
+        let delta_f32: Vec<f32> = (0..n_out * k_in)
+            .map(|_| {
+                let mut g = -3.0f32;
+                for _ in 0..6 {
+                    g += next_u();
+                }
+                g * 0.02
+            })
+            .collect();
+
+        // Encode BitDelta: optimal per-row L1 scale α_i = mean(|ΔW_{i,:}|) + packed sign bits
+        let encoded = BitDeltaResidual::encode_from_f32(&delta_f32, n_out, k_in, 1.0, &dev)?;
+        let bits_bytes = encoded.packed_bits_host().to_vec();
+        let scale_bytes = make_f16_bytes(
+            &encoded
+                .row_scales_f16_host()
+                .iter()
+                .map(|s| s.to_f32())
+                .collect::<Vec<_>>(),
+        );
+
+        let mname = "model.layers.24.self_attn.q_proj.delta";
+        let tensors: Vec<(String, TensorView<'_>)> = vec![
+            (
+                format!("{mname}.bd.bits"),
+                TensorView::new(StDtype::U8, vec![n_out, packed_cols], &bits_bytes).unwrap(),
+            ),
+            (
+                format!("{mname}.bd.scale"),
+                TensorView::new(StDtype::F16, vec![n_out], &scale_bytes).unwrap(),
+            ),
+        ];
+        let mut metadata = HashMap::new();
+        metadata.insert("format".into(), "hanzo-compressed-delta-v1".into());
+        metadata.insert("encoding".into(), "bitdelta_1bit".into());
+
+        let st_bytes = serialize(tensors, Some(metadata))
+            .map_err(|e| hanzo_ml::Error::msg(format!("bitdelta serialize failed: {e}")))?;
+
+        // Write to temp safetensors file to verify is_compressed_delta_safetensors + ::load
+        let tmp_path = std::env::temp_dir().join(format!(
+            "hanzo_quant_bitdelta_test_{}.safetensors",
+            std::process::id()
+        ));
+        std::fs::write(&tmp_path, &st_bytes)
+            .map_err(|e| hanzo_ml::Error::msg(format!("write tmp bitdelta: {e}")))?;
+        assert!(
+            is_compressed_delta_safetensors(&tmp_path),
+            "header-only detector must recognize BitDelta .safetensors bundle"
+        );
+        let bundle = CompressedDeltaBundle::load(&tmp_path, &dev)?;
+        let _ = std::fs::remove_file(&tmp_path);
+
+        assert_eq!(bundle.len(), 1);
+        assert!(bundle.has_layer(24));
+        let m = bundle
+            .get_target(24, CompressedDeltaTarget::AttnQ)
+            .expect("BitDelta module must be indexed by target");
+        assert_eq!(m.factor_encoding, FactorEncoding::BitDelta1Bit);
+        assert_eq!(m.n_out, n_out);
+        assert_eq!(m.k_in, k_in);
+        assert_eq!(m.rank, 0);
+        assert_eq!(m.nnz, 0);
+        assert!(m.low_rank.is_none());
+        assert!(m.bitdelta.is_some());
+
+        // Verify 31x byte compression ratio: (N*K/8 + 2*N) vs 4*N*K
+        let dense_fp32_bytes = 4 * n_out * k_in;
+        let expected_bd_bytes = (n_out * k_in / 8) + 2 * n_out;
+        assert_eq!(bundle.resident_bytes(), expected_bd_bytes);
+        let compression_ratio = (dense_fp32_bytes as f64) / (bundle.resident_bytes() as f64);
+        assert!(
+            compression_ratio > 31.0,
+            "expected >31x BitDelta byte compression ratio, got {compression_ratio:.2}x ({dense_fp32_bytes} vs {expected_bd_bytes})"
+        );
+
+        // Mount onto LowBitResidualLinear and verify forward accuracy vs exact diag(α) * sign(ΔW)
+        let base_w_vec: Vec<f32> = (0..n_out * k_in)
+            .map(|i| (((i * 11 + 5) % 43) as f32 - 21.0) * 0.015)
+            .collect();
+        let base_w = Tensor::from_vec(base_w_vec, (n_out, k_in), &dev)?;
+        let qt = QTensor::quantize(&base_w, GgmlDType::Q8_0)?;
+        let linear = LowBitResidualLinear::new(qt, None, None, None, None)?;
+
+        let x_vec: Vec<f32> = (0..4 * k_in)
+            .map(|i| (((i * 23 + 3) % 53) as f32 - 26.0) * 0.04)
+            .collect();
+        let x = Tensor::from_vec(x_vec, (4, k_in), &dev)?;
+        let y_base = linear.forward(&x)?;
+
+        assert!(bundle.mount_into(mname, &linear)?);
+        let y_mounted = linear.forward(&x)?;
+
+        // Exact reference W_bd = diag(f16(α)) * sign(ΔW)
+        let mut w_bd_dense = vec![0.0f32; n_out * k_in];
+        for r in 0..n_out {
+            let row = &delta_f32[r * k_in..(r + 1) * k_in];
+            let mean_abs =
+                (row.iter().map(|v| f64::from(v.abs())).sum::<f64>() / (k_in as f64)) as f32;
+            let alpha = f16::from_f32(mean_abs).to_f32();
+            for c in 0..k_in {
+                w_bd_dense[r * k_in + c] = if row[c] >= 0.0 { alpha } else { -alpha };
+            }
+        }
+        let w_bd_t = Tensor::from_vec(w_bd_dense, (n_out, k_in), &dev)?;
+        let y_expected = y_base.add(&x.matmul(&w_bd_t.t()?)?)?;
+
+        let max_err: f32 = y_mounted
+            .sub(&y_expected)?
+            .abs()?
+            .flatten_all()?
+            .max(0)?
+            .to_scalar()?;
+        assert!(
+            max_err < 1e-3,
+            "BitDelta mounted forward max abs err {max_err} >= 1e-3"
+        );
+
+        // Also verify apply_residual_into on 3D batch [2, 2, K]
+        let x_3d = x.reshape((2, 2, k_in))?;
+        let y_base_3d = y_base.reshape((2, 2, n_out))?;
+        let y_3d = m.apply_residual_into(&x_3d, &y_base_3d)?;
+        let err_3d: f32 = y_3d
+            .sub(&y_expected.reshape((2, 2, n_out))?)?
+            .abs()?
+            .flatten_all()?
+            .max(0)?
+            .to_scalar()?;
+        assert!(err_3d < 1e-3, "BitDelta 3D apply_residual_into err {err_3d}");
+
+        // Verify unmount restores exact zero-delta base (0.0 diff)
+        CompressedDeltaBundle::unmount_from(&linear)?;
+        let y_unmounted = linear.forward(&x)?;
+        let unmount_diff: f32 = y_unmounted
+            .sub(&y_base)?
+            .abs()?
+            .flatten_all()?
+            .max(0)?
+            .to_scalar()?;
+        assert_eq!(unmount_diff, 0.0, "unmount must restore exact base (0.0)");
+
         Ok(())
     }
 }

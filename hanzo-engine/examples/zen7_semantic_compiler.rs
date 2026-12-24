@@ -2228,6 +2228,7 @@ fn run_gen_compile_pack() -> Result<()> {
         FactorEncoding::Int8PerRow => "int8_per_row",
         FactorEncoding::Bf16 => "bf16",
         FactorEncoding::Fp8E4M3PerRow => "fp8_e4m3_per_row",
+        FactorEncoding::BitDelta1Bit => "bitdelta_1bit",
     };
 
     let receipt = GenCompilerReceipt {
