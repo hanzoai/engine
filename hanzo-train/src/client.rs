@@ -228,13 +228,22 @@ impl TrainingClient {
             );
         }
 
-        let mut loss_sums: Vec<Tensor> = Vec::with_capacity(data.len());
         let mut total_weight = 0f32;
+        for datum in data {
+            datum.validate()?;
+            total_weight += datum.trained_tokens();
+        }
+        if total_weight <= 0.0 {
+            anyhow::bail!("batch has no supervised tokens (all loss weights are zero)");
+        }
+        let inv_w = 1.0 / total_weight as f64;
+
+        let mut total_loss_val = 0f32;
         let mut total_ce = 0f32;
         let mut total_kl = 0f32;
 
+        // Accumulate gradients one example at a time so only one autograd graph is live on GPU.
         for (datum, t_logits_raw) in data.iter().zip(teacher_logits.iter()) {
-            datum.validate()?;
             let n = datum.model_input.len();
             let input = Tensor::from_slice(datum.model_input.to_ints(), (1, n), &self.device)?;
             let targets = Tensor::from_slice(datum.target_tokens.as_slice(), (n,), &self.device)?;
@@ -254,38 +263,27 @@ impl TrainingClient {
                 kl_weight,
                 temperature,
             )?;
-            loss_sums.push(item_loss);
+            let scaled_loss = (item_loss * inv_w)?;
+            total_loss_val += scaled_loss.to_dtype(DType::F32)?.to_scalar::<f32>()?;
             total_ce += ce_sum;
             total_kl += kl_sum;
-            total_weight += datum.trained_tokens();
-        }
 
-        if total_weight <= 0.0 {
-            anyhow::bail!("batch has no supervised tokens (all loss weights are zero)");
-        }
-
-        let mut total_loss = loss_sums[0].clone();
-        for t in &loss_sums[1..] {
-            total_loss = (total_loss + t)?;
-        }
-        let loss = (total_loss * (1.0 / total_weight as f64))?;
-        let loss_val = loss.to_dtype(DType::F32)?.to_scalar::<f32>()?;
-
-        let grads = loss.backward()?;
-        match self.grads.take() {
-            None => self.grads = Some(grads),
-            Some(mut acc) => {
-                acc.extend(grads)?;
-                self.grads = Some(acc);
+            let grads = scaled_loss.backward()?;
+            match self.grads.take() {
+                None => self.grads = Some(grads),
+                Some(mut acc) => {
+                    acc.extend(grads)?;
+                    self.grads = Some(acc);
+                }
             }
         }
 
         let mut out = ForwardBackwardOutput {
-            loss: loss_val,
+            loss: total_loss_val,
             num_tokens: total_weight as usize,
             ..Default::default()
         };
-        out.metrics.insert("loss".into(), loss_val);
+        out.metrics.insert("loss".into(), total_loss_val);
         out.metrics.insert("ce".into(), total_ce / total_weight);
         out.metrics.insert("kl".into(), total_kl / total_weight);
         Ok(out)

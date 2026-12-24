@@ -41,15 +41,17 @@ impl Weights {
     }
 
     pub(crate) fn get(&self, name: &str) -> Result<Tensor> {
-        self.map
+        Ok(self
+            .map
             .get(name)
             .ok_or_else(|| hanzo_ml::Error::Msg(format!("missing base tensor `{name}`")))?
-            .to_dtype(self.dtype)
+            .to_dtype(self.dtype)?
+            .detach())
     }
 
     pub(crate) fn get_opt(&self, name: &str) -> Result<Option<Tensor>> {
         match self.map.get(name) {
-            Some(t) => Ok(Some(t.to_dtype(self.dtype)?)),
+            Some(t) => Ok(Some(t.to_dtype(self.dtype)?.detach())),
             None => Ok(None),
         }
     }
@@ -225,10 +227,11 @@ fn repeat_kv(x: Tensor, n_rep: usize) -> Result<Tensor> {
 
 fn rope_tables(cfg: &ModelConfig, dtype: DType, device: &Device) -> Result<(Tensor, Tensor)> {
     let dim = cfg.head_dim();
-    let max_seq = cfg.max_position_embeddings;
+    let max_seq = cfg.max_position_embeddings.min(8192);
+    let theta = cfg.effective_rope_theta();
     let inv_freq: Vec<f32> = (0..dim)
         .step_by(2)
-        .map(|i| 1f32 / (cfg.rope_theta.powf(i as f64 / dim as f64)) as f32)
+        .map(|i| 1f32 / (theta.powf(i as f64 / dim as f64)) as f32)
         .collect();
     let inv_len = inv_freq.len();
     let inv_freq = Tensor::from_vec(inv_freq, (1, inv_len), device)?;
@@ -236,7 +239,10 @@ fn rope_tables(cfg: &ModelConfig, dtype: DType, device: &Device) -> Result<(Tens
         .to_dtype(DType::F32)?
         .reshape((max_seq, 1))?;
     let freqs = t.matmul(&inv_freq)?;
-    Ok((freqs.cos()?.to_dtype(dtype)?, freqs.sin()?.to_dtype(dtype)?))
+    Ok((
+        freqs.cos()?.to_dtype(dtype)?.detach(),
+        freqs.sin()?.to_dtype(dtype)?.detach(),
+    ))
 }
 
 impl LoraModel {
@@ -468,7 +474,8 @@ impl StandardLoraModel {
         }
         let mask = Tensor::from_vec(m, (l, l), &self.device)?
             .reshape((1, 1, l, l))?
-            .to_dtype(self.dtype)?;
+            .to_dtype(self.dtype)?
+            .detach();
         Ok(Some(mask))
     }
 

@@ -47,9 +47,11 @@ fn l2_norm_last_dim(x: &Tensor) -> Result<Tensor> {
     f.broadcast_div(&denom)
 }
 
-/// Differentiable centered RMSNorm: uses `(1.0 + weight)` in `F32` -> `model_dtype`.
+/// Differentiable centered RMSNorm: uses detached `(1.0 + weight)` in `F32` -> `model_dtype`.
 fn centered_rmsnorm(w: Tensor, eps: f64, dtype: DType) -> Result<RmsNorm> {
-    let shifted = (w.to_dtype(DType::F32)? + 1.0)?.to_dtype(dtype)?;
+    let shifted = (w.detach().to_dtype(DType::F32)? + 1.0)?
+        .to_dtype(dtype)?
+        .detach();
     Ok(RmsNorm::new(shifted, eps))
 }
 
@@ -444,7 +446,10 @@ fn rope_tables_partial(
         .to_dtype(DType::F32)?
         .reshape((max_seq, 1))?;
     let freqs = t.matmul(&inv_freq)?;
-    Ok((freqs.cos()?.to_dtype(dtype)?, freqs.sin()?.to_dtype(dtype)?))
+    Ok((
+        freqs.cos()?.to_dtype(dtype)?.detach(),
+        freqs.sin()?.to_dtype(dtype)?.detach(),
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -550,15 +555,20 @@ impl Qwen35LoraModel {
             let mixer = if cfg.is_linear_attention_layer(i) {
                 let la = format!("{p}.linear_attn");
                 let a_log = weights.get(&format!("{la}.A_log"))?.to_dtype(DType::F32)?;
-                let neg_exp_a_log = a_log.exp()?.neg()?;
-                let dt_bias = weights.get(&format!("{la}.dt_bias"))?.to_dtype(DType::F32)?;
+                let neg_exp_a_log = a_log.exp()?.neg()?.detach();
+                let dt_bias = weights
+                    .get(&format!("{la}.dt_bias"))?
+                    .to_dtype(DType::F32)?
+                    .detach();
                 let conv1d_weight = weights
                     .get(&format!("{la}.conv1d.weight"))?
-                    .to_dtype(DType::F32)?;
+                    .to_dtype(DType::F32)?
+                    .detach();
                 // linear_attn.norm is unshifted (no +1.0) in Qwen3.5!
                 let norm_w = weights
                     .get(&format!("{la}.norm.weight"))?
-                    .to_dtype(DType::F32)?;
+                    .to_dtype(DType::F32)?
+                    .detach();
                 let gdn = Qwen35GatedDeltaNet {
                     in_proj_qkv: make_linear_q35(
                         weights,
@@ -792,7 +802,8 @@ impl Qwen35LoraModel {
         }
         let mask = Tensor::from_vec(m, (l, l), &self.device)?
             .reshape((1, 1, l, l))?
-            .to_dtype(self.dtype)?;
+            .to_dtype(self.dtype)?
+            .detach();
         Ok(Some(mask))
     }
 

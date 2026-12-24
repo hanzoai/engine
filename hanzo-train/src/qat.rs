@@ -231,6 +231,8 @@ pub fn pack_ternary_afq2(
 
 /// Project LoRA factors `(a, b)` onto the relative Frobenius ball
 /// `||scale * B @ A||_F <= max_rel_frob * base_frob` by rescaling `B` in-place.
+/// Uses the exact rank-`r` identity `||B @ A||_F^2 = tr((B^T B)(A A^T))` so no
+/// full `(out, in)` dense matrix is materialized.
 /// Returns `Ok(true)` if projection triggered, `Ok(false)` if already within the ball.
 pub fn project_frob_ball(
     a: &Var,
@@ -244,8 +246,11 @@ pub fn project_frob_ball(
     }
     let a_f32 = a.as_tensor().detach().to_dtype(DType::F32)?;
     let b_f32 = b.as_tensor().detach().to_dtype(DType::F32)?;
-    let delta = b_f32.matmul(&a_f32)?;
-    let delta_frob = (delta.sqr()?.sum_all()?.to_scalar::<f32>()? as f64).sqrt() * scale.abs();
+    // ||B @ A||_F^2 = sum((B^T B) * (A A^T)) where both Gram matrices are tiny (rank x rank).
+    let btb = b_f32.t()?.matmul(&b_f32)?;
+    let aat = a_f32.matmul(&a_f32.t()?)?;
+    let frob_sq = (btb * aat)?.sum_all()?.to_scalar::<f32>()?.max(0.0) as f64;
+    let delta_frob = frob_sq.sqrt() * scale.abs();
     let cap = max_rel_frob * base_frob;
     if delta_frob > cap && delta_frob > 1e-12 {
         let shrink = cap / delta_frob;
