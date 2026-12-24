@@ -4262,7 +4262,13 @@ impl ModelWeights {
                 let (y_raw, y_pend) =
                     self.layers[i].forward(i, xin.as_tensor().clone(), None, &mut step)?;
                 let y = crate::models::hyper::flush_pending(y_raw, y_pend)?;
-                let loss = (y.to_dtype(DType::F64)? * g.to_dtype(DType::F64)?)?.sum_all()?;
+                let acc_dtype = if y.device().is_metal() {
+                    DType::F32
+                } else {
+                    DType::F64
+                };
+                let loss =
+                    (y.to_dtype(acc_dtype)? * g.to_dtype(acc_dtype)?)?.sum_all()?;
                 let grads = loss.backward()?;
                 for (slot, var) in sink.iter_mut().zip(vars.iter()) {
                     if let Some(gr) = grads.get(var.as_tensor()) {
@@ -4277,6 +4283,9 @@ impl ModelWeights {
                     .get(xin.as_tensor())
                     .ok_or_else(|| hanzo_ml::Error::msg("a layer has no gradient to its input"))?
                     .clone();
+                if self.device.is_metal() && i % 4 == 0 {
+                    self.device.synchronize()?;
+                }
             }
             *self.ckpt.lock().expect("ckpt") = ckpt;
             return Ok(ChunkLogitOutput::Full(Tensor::zeros(
