@@ -1652,24 +1652,31 @@ fn compute_in_memory_bundle_digest(bundle: &hanzo_quant::CompressedDeltaBundle) 
             h.update((m.k_in as u64).to_le_bytes());
             h.update((m.rank as u64).to_le_bytes());
             h.update((m.nnz as u64).to_le_bytes());
-            if let Ok(u_vals) = m
-                .low_rank
-                .u_t
-                .to_device(&Device::Cpu)
-                .and_then(|t| t.flatten_all()?.to_vec1::<f32>())
-            {
-                for v in u_vals {
-                    h.update(v.to_le_bytes());
+            if let Some(lr) = &m.low_rank {
+                if let Ok(u_vals) = lr
+                    .u_t
+                    .to_device(&Device::Cpu)
+                    .and_then(|t| t.flatten_all()?.to_vec1::<f32>())
+                {
+                    for v in u_vals {
+                        h.update(v.to_le_bytes());
+                    }
+                }
+                if let Ok(v_vals) = lr
+                    .v
+                    .to_device(&Device::Cpu)
+                    .and_then(|t| t.flatten_all()?.to_vec1::<f32>())
+                {
+                    for v in v_vals {
+                        h.update(v.to_le_bytes());
+                    }
                 }
             }
-            if let Ok(v_vals) = m
-                .low_rank
-                .v
-                .to_device(&Device::Cpu)
-                .and_then(|t| t.flatten_all()?.to_vec1::<f32>())
-            {
-                for v in v_vals {
-                    h.update(v.to_le_bytes());
+            if let Some(bd) = &m.bitdelta {
+                h.update(b"bd\0");
+                h.update(bd.packed_bits_host());
+                for sc in bd.row_scales_f16_host() {
+                    h.update(sc.to_le_bytes());
                 }
             }
             if let Some(sp) = &m.sparse {

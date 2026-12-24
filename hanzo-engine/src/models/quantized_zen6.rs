@@ -8886,8 +8886,9 @@ pub(crate) mod tests {
                     rank,
                     nnz: 0,
                     factor_encoding: FactorEncoding::Bf16,
-                    low_rank: lr,
+                    low_rank: Some(lr),
                     sparse: None,
+                    bitdelta: None,
                 };
                 let mut map = BTreeMap::new();
                 map.insert(module_name, m);

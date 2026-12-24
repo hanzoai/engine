@@ -126,8 +126,8 @@ pub use lora::{
     LoraAdapter, LoraConfig, StaticLoraConfig, MULTI_LORA_DELIMITER,
 };
 pub use lowbit_residual::{
-    HadamardRotation, LowBitCompressionReport, LowBitResidualLinear, LowRankResidual,
-    SparseCsrResidual,
+    BitDeltaResidual, HadamardRotation, LowBitCompressionReport, LowBitResidualLinear,
+    LowRankResidual, SparseCsrResidual,
 };
 pub use mxfp4::MXFP4Layer;
 pub use nvfp4::{NVFP4Layer, Nvfp4FusedExperts, Nvfp4Layout};
