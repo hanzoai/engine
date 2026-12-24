@@ -655,6 +655,15 @@ impl crate::speculative::SpeculativeTargetMixin for Model {
         self.spec_capture.note_forward(seq_ids);
     }
 
+    fn note_speculative_forward_with_offsets(&self, seq_ids: &[usize], start_positions: &[usize]) {
+        self.spec_capture
+            .note_forward_with_offsets(seq_ids, start_positions);
+    }
+
+    fn retain_speculative_capture_seqs(&self, live: &[usize]) {
+        self.spec_capture.retain_seqs(live);
+    }
+
     fn speculative_shared_heads(&self) -> Option<crate::speculative::SpeculativeSharedHeads> {
         let embed_tokens = self.embed_tokens.clone();
         let lm_head = Arc::clone(&self.lm_head);
@@ -672,6 +681,13 @@ impl crate::speculative::SpeculativeTargetMixin for Model {
             return Ok(None);
         }
         Ok(self.spec_capture.hiddens())
+    }
+
+    fn speculative_target_hidden_layers_batch(
+        &self,
+        seq_ids: &[usize],
+    ) -> Result<Vec<Option<crate::speculative::HiddenWindow>>> {
+        Ok(self.spec_capture.hiddens_batch(seq_ids))
     }
 }
 

@@ -139,6 +139,18 @@ pub trait SpeculativeProposer {
         target_embedder: Option<&TargetTokenEmbedder<'_>>,
     ) -> Result<SpeculativeProposalBatch>;
 
+    /// Batched variant of [`Self::propose`] for multi-sequence parallel-block drafters (DFlash 2)
+    /// that receive one isolated [`super::HiddenWindow`] per sequence in `hidden_layers_batch`
+    /// (aligned 1:1 with `ctx.seq_ids`). Default implementation delegates to [`Self::propose`].
+    fn propose_with_hidden_batch(
+        &mut self,
+        ctx: SpeculativeProposeBatchCtx<'_>,
+        _hidden_layers_batch: &[Option<super::HiddenWindow>],
+        target_embedder: Option<&TargetTokenEmbedder<'_>>,
+    ) -> Result<SpeculativeProposalBatch> {
+        self.propose(ctx, target_embedder)
+    }
+
     /// Whether this proposer currently requires the target model's next forward pass to stash
     /// hidden states (for example MTP/DFlash draft conditioning).
     ///

@@ -22,8 +22,8 @@ pub trait SpeculativePipelineExt: Pipeline {
 
     fn speculative_target_hiddens(&self, rows: &[(usize, usize)]) -> Result<Option<Tensor>>;
 
-    /// Multi-layer target hidden prefix for DSpark parallel-block proposers. Default `None`:
-    /// only pipelines with a DSpark proposer + a capture-enabled target override this.
+    /// Multi-layer target hidden prefix for parallel-block proposers. Default `None`:
+    /// only pipelines with a DSpark/DFlash proposer + a capture-enabled target override this.
     fn speculative_target_hidden_layers(
         &self,
         _rows: &[(usize, usize)],
@@ -31,10 +31,33 @@ pub trait SpeculativePipelineExt: Pipeline {
         Ok(None)
     }
 
+    /// Per-sequence multi-layer target hidden prefixes for batched DFlash 2 proposers, aligned
+    /// 1:1 with `seq_ids`. Defaults to single-sequence delegation for `seq_ids.len() == 1`.
+    fn speculative_target_hidden_layers_batch(
+        &self,
+        seq_ids: &[usize],
+        rows: &[(usize, usize)],
+    ) -> Result<Vec<Option<super::HiddenWindow>>> {
+        if seq_ids.len() == 1 {
+            return Ok(vec![self.speculative_target_hidden_layers(rows)?]);
+        }
+        Ok(vec![None; seq_ids.len()])
+    }
+
     fn speculative_propose(
         &mut self,
         ctx: SpeculativeProposeBatchCtx<'_>,
     ) -> Result<Option<SpeculativeProposalBatch>>;
+
+    /// Batched variant of [`Self::speculative_propose`] passing per-sequence isolated hidden
+    /// windows aligned 1:1 with `ctx.seq_ids`. Defaults to [`Self::speculative_propose`].
+    fn speculative_propose_with_hidden_batch(
+        &mut self,
+        ctx: SpeculativeProposeBatchCtx<'_>,
+        _hidden_layers_batch: &[Option<super::HiddenWindow>],
+    ) -> Result<Option<SpeculativeProposalBatch>> {
+        self.speculative_propose(ctx)
+    }
 
     /// Inputs for a verify forward over `input_meta`; `prior` holds up to
     /// [`PRIOR`](crate::pipeline::text_models_inputs_processor::PRIOR) tokens before each
@@ -58,14 +81,57 @@ pub(crate) fn clear_staged_speculative_tokens(seqs: &mut [&mut Sequence]) {
     }
 }
 
-/// Single-pass hidden-capture proposers (`DFlash`, `DSpark`) only capture and draft on
-/// single-sequence forwards (`batch == 1`). Standing down before `bootstrap_staged_batch`
-/// on multi-sequence batches keeps concurrent decoding on the standard batched sampling path.
+/// Whether hidden-capture speculative decoding must stand down for this batch and fall through
+/// to plain batched sampling (`sample_causal_gen` / `try_sample_batch_on_cuda`):
+/// - `DSpark` only drafts single-sequence (`batch_len == 1`).
+/// - `DFlash` supports batched multi-sequence drafting up to `LATENCY_BATCH_MAX` via per-`seq_id`
+///   `HiddenPrefixCapture` + per-`seq_id` context KV caches, and stands down cleanly above
+///   `LATENCY_BATCH_MAX` where target hidden capture pauses for batched CUDA decode graphs.
 fn should_stand_down_for_batch(
     batch_len: usize,
     drafter: Option<&super::SpeculativeAttachInfo>,
 ) -> bool {
-    batch_len > 1 && drafter.is_some_and(|d| d.requires_hidden_capture())
+    if batch_len <= 1 {
+        return false;
+    }
+    match drafter.map(|d| &d.kind) {
+        Some(super::SpeculativeAttachKind::Dspark { .. }) => true,
+        Some(super::SpeculativeAttachKind::Dflash { .. }) => {
+            batch_len > super::guard::LATENCY_BATCH_MAX
+        }
+        _ => false,
+    }
+}
+
+/// Validates that a batch proposal is homogeneous and bounded by `1..=max_len` before staging.
+/// Returning `None` triggers a fail-closed clear so heterogeneous/unaligned multi-sequence drafts
+/// never enter verification.
+fn validated_batch_proposal_width(
+    proposals: &[super::SpeculativeProposal],
+    max_len: usize,
+) -> Option<usize> {
+    let first = proposals.first()?.tokens.len();
+    if !(1..=max_len).contains(&first) {
+        return None;
+    }
+    proposals
+        .iter()
+        .all(|p| p.tokens.len() == first)
+        .then_some(first)
+}
+
+/// Returns true iff every sequence in a multi-sequence DFlash batch currently has an isolated
+/// captured hidden window ready for batched drafting. When false (e.g. ragged prefill, paused
+/// capture, CUDA decode-graph replay, or a pipeline not yet supplying per-row offsets), the driver
+/// stands down before sampling so the engine stays on its fast native batched sampler.
+fn batch_dflash_hiddens_ready<P: SpeculativePipelineExt>(
+    target: &P,
+    seqs: &[&mut Sequence],
+) -> Result<bool> {
+    let seq_ids: Vec<usize> = seqs.iter().map(|s| *s.id()).collect();
+    let rows: Vec<(usize, usize)> = (0..seqs.len()).map(|b| (b, 0)).collect();
+    let windows = target.speculative_target_hidden_layers_batch(&seq_ids, &rows)?;
+    Ok(windows.len() == seq_ids.len() && windows.iter().all(Option::is_some))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -97,7 +163,14 @@ where
     }
 
     let staged_state = staged_batch_state(seqs);
-    if should_stand_down_for_batch(seqs.len(), target.drafter().as_ref()) {
+    let stand_down = should_stand_down_for_batch(seqs.len(), target.drafter().as_ref())
+        || (seqs.len() > 1
+            && matches!(
+                target.drafter().as_ref().map(|d| &d.kind),
+                Some(super::SpeculativeAttachKind::Dflash { .. })
+            )
+            && !batch_dflash_hiddens_ready(target, seqs)?);
+    if stand_down {
         match staged_state {
             StagedBatchState::None => return Ok(false),
             StagedBatchState::Mixed => {
@@ -403,30 +476,38 @@ where
     // model), not a failure: pass it through and let the proposer decide. MTP returns `Some` when
     // active and its `propose` errors if hiddens are missing.
     let target_hiddens = target.speculative_target_hiddens(hidden_rows)?;
-    // DSpark parallel-block proposers read the multi-layer prefix hiddens instead of the
-    // single per-row hidden. `Ok(None)` for every other proposer (default trait impl).
-    let target_hidden_layers = target.speculative_target_hidden_layers(hidden_rows)?;
-
     let seq_ids = active_indices
         .iter()
         .map(|idx| *seqs[*idx].id())
         .collect::<Vec<_>>();
+    // Per-sequence multi-layer target hidden windows for DFlash/DSpark proposers.
+    let target_hidden_layers_batch =
+        target.speculative_target_hidden_layers_batch(&seq_ids, hidden_rows)?;
+    let target_hidden_layers = if target_hidden_layers_batch.len() == 1 {
+        target_hidden_layers_batch[0].clone()
+    } else {
+        None
+    };
+
     let proposal_batch = {
         let sequences = active_indices
             .iter()
             .map(|idx| &*seqs[*idx] as &Sequence)
             .collect::<Vec<_>>();
-        target.speculative_propose(SpeculativeProposeBatchCtx {
-            sampled_tokens,
-            sampled_tokens_emitted: true,
-            seq_ids: &seq_ids,
-            base_lens,
-            sequences: &sequences,
-            cache: cache.proposer_cache(&sequences)?,
-            target_hiddens,
-            target_hidden_layers,
-            rng: rng.clone(),
-        })?
+        target.speculative_propose_with_hidden_batch(
+            SpeculativeProposeBatchCtx {
+                sampled_tokens,
+                sampled_tokens_emitted: true,
+                seq_ids: &seq_ids,
+                base_lens,
+                sequences: &sequences,
+                cache: cache.proposer_cache(&sequences)?,
+                target_hiddens,
+                target_hidden_layers,
+                rng: rng.clone(),
+            },
+            &target_hidden_layers_batch,
+        )?
     };
 
     let Some(proposal_batch) = proposal_batch else {
@@ -439,6 +520,15 @@ where
             proposal_batch.proposals.len(),
             active_indices.len()
         );
+    }
+
+    // Fail closed on heterogeneous or empty multi-sequence proposals: rectangular verify forwards
+    // require a uniform draft width across every participating sequence in the batch.
+    if active_indices.len() > 1
+        && validated_batch_proposal_width(&proposal_batch.proposals, proposal_len).is_none()
+    {
+        clear_active_staged(seqs, active_indices);
+        return Ok(());
     }
 
     // `proposal_len` is the MAXIMUM draft depth. A proposer may return a shorter
@@ -476,9 +566,17 @@ fn clear_active_staged(seqs: &mut [&mut Sequence], active_indices: &[usize]) {
 
 #[cfg(test)]
 mod tests {
-    use super::{should_stand_down_for_batch, speculating};
+    use super::{should_stand_down_for_batch, speculating, validated_batch_proposal_width};
+    use crate::kv_cache::{
+        GdnDeltaTape, HybridCache, HybridCacheConfig, HybridLayerCache, HybridLayerType,
+        RecurrentLayerConfig, RecurrentTrail,
+    };
+    use crate::models::gdn::gated_delta_rule_recurrence;
     use crate::sequence::{test_sequence, SequenceState, StopReason};
-    use crate::speculative::SpeculativeAttachInfo;
+    use crate::speculative::{
+        CaptureRequest, HiddenPrefixCapture, SpeculativeAttachInfo, SpeculativeProposal,
+    };
+    use hanzo_ml::{DType, Device, Result, Tensor};
 
     #[test]
     fn only_a_running_speculative_sequence_gets_drafts() {
@@ -492,22 +590,268 @@ mod tests {
     }
 
     #[test]
-    fn single_pass_hidden_capture_drafters_stand_down_for_multi_seq_batches() {
+    fn batch_stand_down_allows_batched_dflash_up_to_latency_limit_and_stands_down_above() {
         let dflash = SpeculativeAttachInfo::dflash(16);
         let dspark = SpeculativeAttachInfo::dspark(8, 0.5);
         let draft = SpeculativeAttachInfo::draft_model(4);
         let lookup = SpeculativeAttachInfo::prompt_lookup(2, 5, 4);
 
+        // DFlash runs batched up to LATENCY_BATCH_MAX (4), stands down cleanly above it.
         assert!(!should_stand_down_for_batch(1, Some(&dflash)));
-        assert!(should_stand_down_for_batch(2, Some(&dflash)));
+        assert!(!should_stand_down_for_batch(2, Some(&dflash)));
+        assert!(!should_stand_down_for_batch(4, Some(&dflash)));
+        assert!(should_stand_down_for_batch(5, Some(&dflash)));
         assert!(should_stand_down_for_batch(8, Some(&dflash)));
 
+        // DSpark remains single-sequence only.
         assert!(!should_stand_down_for_batch(1, Some(&dspark)));
-        assert!(should_stand_down_for_batch(4, Some(&dspark)));
+        assert!(should_stand_down_for_batch(2, Some(&dspark)));
 
-        // Batched-capable drafters keep running for batch > 1.
+        // Classic draft / prompt lookup stay active across batch sizes.
         assert!(!should_stand_down_for_batch(8, Some(&draft)));
         assert!(!should_stand_down_for_batch(8, Some(&lookup)));
         assert!(!should_stand_down_for_batch(8, None));
+    }
+
+    #[test]
+    fn validated_batch_proposal_width_fails_closed_on_heterogeneous_or_empty_drafts() {
+        let uniform = vec![
+            SpeculativeProposal::new(vec![10, 11, 12]),
+            SpeculativeProposal::new(vec![20, 21, 22]),
+        ];
+        assert_eq!(validated_batch_proposal_width(&uniform, 7), Some(3));
+        assert_eq!(validated_batch_proposal_width(&uniform, 2), None);
+
+        let mixed = vec![
+            SpeculativeProposal::new(vec![10, 11, 12]),
+            SpeculativeProposal::new(vec![20, 21]),
+        ];
+        assert_eq!(validated_batch_proposal_width(&mixed, 7), None);
+
+        let partial_stand_down = vec![
+            SpeculativeProposal::new(vec![10, 11]),
+            SpeculativeProposal::new(Vec::new()),
+        ];
+        assert_eq!(validated_batch_proposal_width(&partial_stand_down, 7), None);
+    }
+
+    /// End-to-end batched (`B = 4`) DFlash verify + rollback test proving that per-`seq_id`
+    /// `HiddenPrefixCapture` and per-slot `HybridCache` (`RecurrentStatePool` + `GdnDeltaTape`)
+    /// advance and roll back each sequence independently with zero cross-sequence corruption.
+    #[test]
+    fn batched_dflash_verify_and_hybrid_gdn_rollback_are_isolated_per_seq() -> Result<()> {
+        let dev = Device::Cpu;
+        const BATCH: usize = 4;
+        const PREFILL_LEN: usize = 3;
+        const VERIFY_LEN: usize = 5; // 1 anchor + 4 drafts
+        let seq_ids = [10usize, 20, 30, 40];
+        let accepted = [3usize, 0, 4, 1]; // distinct accept counts per sequence!
+
+        let cfg = HybridCacheConfig {
+            layer_types: vec![HybridLayerType::Recurrent],
+            max_seq_len: 64,
+            pools: vec![RecurrentLayerConfig {
+                conv_dim: 4,
+                conv_width: 3,
+                state_dims: vec![2, 2, 2],
+                conv_dtype: DType::F32,
+                state_dtype: DType::F32,
+            }],
+            side_kv: 0,
+            lazy_recurrent_from: None,
+        };
+        let mut hybrid = HybridCache::new(cfg, &dev)?;
+        let slots: Vec<usize> = (0..BATCH)
+            .map(|_| hybrid.allocate_seq().expect("slot"))
+            .collect();
+        let slots_u32: Vec<u32> = slots.iter().map(|&s| s as u32).collect();
+
+        // Seed distinct prefill states & hidden rows per sequence.
+        let capture = HiddenPrefixCapture::default();
+        capture.request(CaptureRequest {
+            layers: vec![0],
+            retain: Some(32),
+            dtype: None,
+        });
+        capture.note_forward_with_offsets(&seq_ids, &[0; BATCH]);
+        let prefill_h: Vec<Tensor> = (0..BATCH)
+            .map(|b| {
+                let data: Vec<f32> = (0..PREFILL_LEN)
+                    .flat_map(|t| [(b as f32 + 1.0) * 100.0, t as f32])
+                    .collect();
+                Tensor::from_vec(data, (1, PREFILL_LEN, 2), &dev)
+            })
+            .collect::<Result<_>>()?;
+        let prefill_h_refs: Vec<&Tensor> = prefill_h.iter().collect();
+        capture.fold(0, vec![Tensor::cat(&prefill_h_refs, 0)?])?;
+
+        // Build deterministic per-sequence GDN inputs (k, v, g, beta) for VERIFY_LEN steps.
+        let base_state = Tensor::from_vec(
+            (0..BATCH * 8)
+                .map(|i| ((i % 7) as f32 - 3.0) * 0.05)
+                .collect::<Vec<_>>(),
+            (BATCH, 2, 2, 2),
+            &dev,
+        )?;
+        let k = Tensor::from_vec(
+            (0..BATCH * VERIFY_LEN * 4)
+                .map(|i| ((i * 3 % 11) as f32 - 5.0) * 0.1)
+                .collect::<Vec<_>>(),
+            (BATCH, VERIFY_LEN, 2, 2),
+            &dev,
+        )?;
+        let v = Tensor::from_vec(
+            (0..BATCH * VERIFY_LEN * 4)
+                .map(|i| ((i * 5 % 13) as f32 - 6.0) * 0.1)
+                .collect::<Vec<_>>(),
+            (BATCH, VERIFY_LEN, 2, 2),
+            &dev,
+        )?;
+        let g = Tensor::from_vec(
+            (0..BATCH * VERIFY_LEN * 2)
+                .map(|i| -0.05 * ((i % 5) as f32 + 1.0))
+                .collect::<Vec<_>>(),
+            (BATCH, VERIFY_LEN, 2),
+            &dev,
+        )?;
+        let beta = Tensor::from_vec(
+            (0..BATCH * VERIFY_LEN * 2)
+                .map(|i| 0.2 + 0.1 * ((i % 4) as f32))
+                .collect::<Vec<_>>(),
+            (BATCH, VERIFY_LEN, 2),
+            &dev,
+        )?;
+
+        // Run batched verify forward on pool + capture.
+        let mut final_state = base_state.copy()?;
+        let _ = gated_delta_rule_recurrence(&k, &k, &v, &g, &beta, &mut final_state)?;
+        let conv_trail: Vec<Tensor> = (0..VERIFY_LEN)
+            .map(|t| {
+                let data: Vec<f32> = (0..BATCH)
+                    .flat_map(|b| vec![(b as f32 + 1.0) * 10.0 + t as f32; 12])
+                    .collect();
+                Tensor::from_vec(data, (BATCH, 4, 3), &dev)
+            })
+            .collect::<Result<_>>()?;
+        {
+            let HybridLayerCache::Recurrent(pool) = hybrid.get_mut(0).unwrap() else {
+                unreachable!();
+            };
+            pool.scatter_conv_state(&slots_u32, &conv_trail[VERIFY_LEN - 1])?;
+            pool.scatter_recurrent_state(&slots_u32, &final_state)?;
+            for &s in &slots {
+                pool.set_seqlen_offset(s, PREFILL_LEN + VERIFY_LEN);
+            }
+            pool.set_trail(Some(RecurrentTrail {
+                slots: slots_u32.clone(),
+                start_offsets: vec![PREFILL_LEN; BATCH],
+                conv: conv_trail.clone(),
+                recurrent: Vec::new(),
+                delta_tape: Some(GdnDeltaTape {
+                    base_state: base_state.clone(),
+                    k: k.clone(),
+                    v: v.clone(),
+                    g: g.clone(),
+                    beta: beta.clone(),
+                    seq_len: VERIFY_LEN,
+                }),
+            }));
+        }
+
+        capture.note_forward_with_offsets(&seq_ids, &[PREFILL_LEN; BATCH]);
+        let verify_h: Vec<Tensor> = (0..BATCH)
+            .map(|b| {
+                let data: Vec<f32> = (0..VERIFY_LEN)
+                    .flat_map(|t| [(b as f32 + 1.0) * 100.0 + 1.0, (PREFILL_LEN + t) as f32])
+                    .collect();
+                Tensor::from_vec(data, (1, VERIFY_LEN, 2), &dev)
+            })
+            .collect::<Result<_>>()?;
+        let verify_h_refs: Vec<&Tensor> = verify_h.iter().collect();
+        capture.fold(PREFILL_LEN, vec![Tensor::cat(&verify_h_refs, 0)?])?;
+
+        // Rewind each sequence independently by its own rejected count.
+        let mut kept_offsets = Vec::with_capacity(BATCH);
+        for b in 0..BATCH {
+            let keep = 1 + accepted[b];
+            let rejected = VERIFY_LEN - keep;
+            hybrid.rewind_recurrent(slots[b], rejected)?;
+            assert_eq!(hybrid.recurrent_offset(slots[b]), Some(PREFILL_LEN + keep));
+            kept_offsets.push(PREFILL_LEN + keep);
+
+            // Verify bit-exact parity against independent single-sequence GDN replay.
+            let mut ref_state = base_state.narrow(0, b, 1)?.copy()?;
+            let _ = gated_delta_rule_recurrence(
+                &k.narrow(0, b, 1)?.narrow(1, 0, keep)?.contiguous()?,
+                &k.narrow(0, b, 1)?.narrow(1, 0, keep)?.contiguous()?,
+                &v.narrow(0, b, 1)?.narrow(1, 0, keep)?.contiguous()?,
+                &g.narrow(0, b, 1)?.narrow(1, 0, keep)?.contiguous()?,
+                &beta.narrow(0, b, 1)?.narrow(1, 0, keep)?.contiguous()?,
+                &mut ref_state,
+            )?;
+            let HybridLayerCache::Recurrent(pool) = hybrid.get(0).unwrap() else {
+                unreachable!();
+            };
+            let got_rec = pool
+                .recurrent_state
+                .narrow(0, slots[b], 1)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            let exp_rec = ref_state.flatten_all()?.to_vec1::<f32>()?;
+            for (g_v, e_v) in got_rec.iter().zip(exp_rec.iter()) {
+                assert!(
+                    (g_v - e_v).abs() < 1e-6,
+                    "seq {} recurrent state diverged: got {g_v}, expected {e_v}",
+                    seq_ids[b]
+                );
+            }
+            let got_conv = pool
+                .conv_state
+                .narrow(0, slots[b], 1)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            let exp_conv = conv_trail[keep - 1]
+                .narrow(0, b, 1)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            assert_eq!(got_conv, exp_conv, "seq {} conv state diverged", seq_ids[b]);
+        }
+
+        // Next batched forward starts each sequence at its own post-rollback offset and confirms
+        // `HiddenPrefixCapture` truncates rejected rows per sequence with zero bleed.
+        capture.note_forward_with_offsets(&seq_ids, &kept_offsets);
+        let next_h: Vec<Tensor> = (0..BATCH)
+            .map(|b| {
+                let data = vec![(b as f32 + 1.0) * 100.0 + 2.0, kept_offsets[b] as f32];
+                Tensor::from_vec(data, (1, 1, 2), &dev)
+            })
+            .collect::<Result<_>>()?;
+        let next_h_refs: Vec<&Tensor> = next_h.iter().collect();
+        capture.fold(kept_offsets[0], vec![Tensor::cat(&next_h_refs, 0)?])?;
+
+        let windows = capture.hiddens_batch(&seq_ids);
+        for b in 0..BATCH {
+            let win = windows[b].as_ref().expect("window");
+            assert_eq!(win.start, 0);
+            assert_eq!(win.end()?, kept_offsets[b] + 1);
+            let rows = win.layers[0].to_vec2::<f32>()?;
+            let base_tag = (b as f32 + 1.0) * 100.0;
+            for (pos, row) in rows.iter().enumerate() {
+                assert_eq!(row[1] as usize, pos);
+                let expected_tag = if pos < PREFILL_LEN {
+                    base_tag
+                } else if pos < kept_offsets[b] {
+                    base_tag + 1.0
+                } else {
+                    base_tag + 2.0
+                };
+                assert_eq!(
+                    row[0], expected_tag,
+                    "cross-seq bleed on seq {}",
+                    seq_ids[b]
+                );
+            }
+        }
+        Ok(())
     }
 }
