@@ -3359,6 +3359,7 @@ dependencies = [
  "ash",
  "async-trait",
  "base64 0.22.1",
+ "blake3",
  "bm25",
  "bytemuck",
  "bytemuck_derive",

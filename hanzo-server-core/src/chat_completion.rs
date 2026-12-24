@@ -1240,6 +1240,7 @@ pub async fn chatcompletions(
     State(state): ExtractedState,
     Extension(agentic_defaults): Extension<AgenticDefaults>,
     kai: Option<Extension<crate::decisions::KaiExtension>>,
+    ple_bank: Option<Extension<crate::ple_bank::PleBankExtension>>,
     Extension(defaults): Extension<Defaults>,
     headers: http::HeaderMap,
     body: Result<Json<ChatCompletionRequest>, JsonRejection>,
@@ -1455,6 +1456,13 @@ pub async fn chatcompletions(
                 &headers,
                 msgs,
             );
+        }
+
+        // If a verified NVMe-mmap `HPLE` factual bank is mounted on the server, inject verified
+        // facts ONLY when calibrated confidence >= min_confidence (strict zero-overhead no-op
+        // when unmounted, and clean abstention deferral when below threshold).
+        if let Some(ref ple_rt) = ple_bank.as_ref().and_then(|ext| ext.0 .0.as_ref()) {
+            let _ = crate::ple_bank::attach_ple_bank_grounding(ple_rt, &mut oairequest.messages);
         }
     }
 

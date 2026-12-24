@@ -7,6 +7,7 @@
 
 pub mod deltaproduct;
 pub mod gdn_hook;
+pub mod ple_bank;
 pub mod ttt_e2e;
 
 use std::sync::{OnceLock, RwLock};
@@ -21,6 +22,16 @@ pub use deltaproduct::{
     DeltaProductWrite,
 };
 pub use gdn_hook::{Zen8GdnForwardHook, Zen8GdnHookSnapshot, Zen8GdnLayerReport};
+pub use ple_bank::{
+    blake3_bucket_hash, blake3_ngram_bucket, derive_key_id as ple_bank_derive_key_id,
+    fast_tokenize as ple_bank_fast_tokenize, format_verified_grounding, text_to_dense_ple_vec,
+    PleBank, PleBankConfig, PleBankError, PleBankHeader, PleBankVerifyStatus, PleEmbedDtype,
+    PleFactRecord, PleGateDecision, PlePublicKeyFile, PleQueryHit, PleQueryResult,
+    PleSignatureTrailer, DEFAULT_PLE_BANK_MIN_CONFIDENCE, DEFAULT_PLE_BANK_TOP_K,
+    FLAG_EMBED_F32, FLAG_HAS_RECORDS, FLAG_SIGNED_ML_DSA_65, MAX_PLE_BANK_TOP_K, MLDSA65_PK_LEN,
+    MLDSA65_SIG_LEN, PLEBANK_HEADER_SIZE, PLEBANK_MAGIC, PLEBANK_SIG_CONTEXT, PLEBANK_SIG_MAGIC,
+    PLEBANK_SIG_TRAILER_SIZE, PLEBANK_VERSION,
+};
 pub use ttt_e2e::{
     KaiEntropyGateDecision, TttE2eAdaptReport, TttE2eConfig, TttE2eFastWeights, TttE2eGradients,
     TttE2eSnapshot,

@@ -42,6 +42,9 @@ pub struct ServeConfig {
     /// Optional in-process Kai decisions runtime (`[kai]`).
     #[serde(default)]
     pub kai: hanzo_server_core::decisions::KaiConfig,
+    /// Optional verified zero-copy NVMe-mmap `HPLE` factual bank (`[ple_bank]`).
+    #[serde(default)]
+    pub ple_bank: hanzo_engine::PleBankConfig,
 }
 
 #[derive(Deserialize, Default)]
@@ -187,6 +190,16 @@ fn validate_config(config: &CliConfig) -> Result<()> {
                 _ => {}
             }
         }
+    }
+
+    if let CliConfig::Serve(cfg) = config {
+        cfg.ple_bank
+            .validate()
+            .context("invalid [ple_bank] configuration")?;
+        cfg.server
+            .to_ple_bank_config()
+            .validate()
+            .context("invalid [server] ple_bank configuration")?;
     }
 
     Ok(())
@@ -347,6 +360,45 @@ format = { format = "gguf", quantized_file = "Zen7-Mini-35B-A3B-PQ2_0.gguf;Zen7-
         );
         assert!(cfg.models[1].adapter.xlora_order.is_none());
         assert!(!cfg.kai.is_enabled());
+        assert!(!cfg.ple_bank.is_enabled());
+        assert!(!cfg.server.to_ple_bank_config().is_enabled());
+    }
+
+    #[test]
+    fn serve_toml_parses_ple_bank_section_and_server_fields() {
+        let toml_text = r#"
+command = "serve"
+
+[server]
+host = "127.0.0.1"
+port = 1234
+
+[ple_bank]
+ple_bank_path = "/tmp/zen8_knowledge_calib_1k.plebank"
+ple_bank_pubkey = "/tmp/zen8_ple_signer.pub.json"
+ple_bank_min_confidence = 0.60
+ple_bank_top_k = 5
+
+[[models]]
+kind = "text"
+model_id = "/data/models/zen7"
+"#;
+        let parsed: CliConfig = toml::from_str(toml_text).expect("TOML must parse");
+        validate_config(&parsed).expect("ple_bank TOML must validate");
+        let CliConfig::Serve(cfg) = parsed else {
+            panic!("expected serve config");
+        };
+        assert!(cfg.ple_bank.is_enabled());
+        assert_eq!(
+            cfg.ple_bank.ple_bank_path.as_deref(),
+            Some(Path::new("/tmp/zen8_knowledge_calib_1k.plebank"))
+        );
+        assert_eq!(
+            cfg.ple_bank.ple_bank_pubkey.as_deref(),
+            Some(Path::new("/tmp/zen8_ple_signer.pub.json"))
+        );
+        assert!((cfg.ple_bank.ple_bank_min_confidence - 0.60).abs() < 1e-6);
+        assert_eq!(cfg.ple_bank.ple_bank_top_k, 5);
     }
 
     #[test]

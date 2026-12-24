@@ -60,6 +60,8 @@ pub const MEMORY_BANKS_UNMOUNT_ROUTE: RouteInfo =
     RouteInfo::new("/v1/memory/banks/unmount", "POST", RouteKind::Hanzo);
 pub const MEMORY_BANKS_ROLLBACK_ROUTE: RouteInfo =
     RouteInfo::new("/v1/memory/banks/rollback", "POST", RouteKind::Hanzo);
+pub const PLE_BANK_STATUS_ROUTE: RouteInfo =
+    RouteInfo::new("/v1/ple-bank/status", "GET", RouteKind::Hanzo);
 pub const LEARNING_IDENTITY_ROUTE: RouteInfo =
     RouteInfo::new("/v1/learning/identity", "GET", RouteKind::Hanzo);
 pub const LEARNING_COMPILE_ROUTE: RouteInfo =
@@ -215,6 +217,7 @@ pub const API_ROUTES: &[RouteInfo] = &[
     MEMORY_BANKS_MOUNT_ROUTE,
     MEMORY_BANKS_UNMOUNT_ROUTE,
     MEMORY_BANKS_ROLLBACK_ROUTE,
+    PLE_BANK_STATUS_ROUTE,
     LEARNING_IDENTITY_ROUTE,
     LEARNING_COMPILE_ROUTE,
     NEURAL_EDIT_ROUTE,

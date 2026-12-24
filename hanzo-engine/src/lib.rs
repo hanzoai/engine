@@ -192,12 +192,16 @@ pub use models::{
     zen_family,
 };
 pub use zen8::{
-    active_zen8_runtime_config, set_zen8_runtime_config_override, DeltaProductConfig,
-    DeltaProductSnapshot, DeltaProductState, DeltaProductStepReport, DeltaProductWrite,
-    KaiEntropyGateDecision, TttE2eAdaptReport, TttE2eConfig, TttE2eFastWeights, TttE2eGradients,
-    TttE2eSnapshot, Zen8GdnForwardHook, Zen8GdnHookSnapshot, Zen8GdnLayerReport, Zen8RuntimeConfig,
-    Zen8SessionRuntime, Zen8SessionSnapshot, ENV_HANZO_ZEN8_DELTAPRODUCT_RANK,
-    ENV_HANZO_ZEN8_ENABLED, ENV_HANZO_ZEN8_KAI_ENTROPY_THRESHOLD, ENV_HANZO_ZEN8_TTT_E2E_STEPS,
+    active_zen8_runtime_config, format_verified_grounding, set_zen8_runtime_config_override,
+    DeltaProductConfig, DeltaProductSnapshot, DeltaProductState, DeltaProductStepReport,
+    DeltaProductWrite, KaiEntropyGateDecision, PleBank, PleBankConfig, PleBankError,
+    PleBankHeader, PleBankVerifyStatus, PleEmbedDtype, PleFactRecord, PleGateDecision,
+    PlePublicKeyFile, PleQueryHit, PleQueryResult, PleSignatureTrailer, TttE2eAdaptReport,
+    TttE2eConfig, TttE2eFastWeights, TttE2eGradients, TttE2eSnapshot, Zen8GdnForwardHook,
+    Zen8GdnHookSnapshot, Zen8GdnLayerReport, Zen8RuntimeConfig, Zen8SessionRuntime,
+    Zen8SessionSnapshot, DEFAULT_PLE_BANK_MIN_CONFIDENCE, DEFAULT_PLE_BANK_TOP_K,
+    ENV_HANZO_ZEN8_DELTAPRODUCT_RANK, ENV_HANZO_ZEN8_ENABLED,
+    ENV_HANZO_ZEN8_KAI_ENTROPY_THRESHOLD, ENV_HANZO_ZEN8_TTT_E2E_STEPS, MAX_PLE_BANK_TOP_K,
 };
 
 /// Load a Zen 7 GGUF model (optionally split across main + PLE GGUF files) with an
@@ -805,6 +809,9 @@ pub struct Hanzo {
     id: String,
     creation_time: u64,
     next_request_id: Mutex<RefCell<usize>>,
+    /// Optional mounted zero-copy NVMe-`mmap` `HPLE` factual bank for Zen 8 PLE gather & grounding.
+    /// Strictly `None` (zero overhead) unless configured via [`PleBankConfig`].
+    ple_bank: RwLock<Option<Arc<PleBank>>>,
 }
 
 #[derive(Clone)]
@@ -1051,6 +1058,19 @@ impl Hanzo {
                 let _ = engine.sender.try_send(Request::TerminateAllSeqsNextStep);
             }
         }
+    }
+
+    /// Mounts a verified zero-copy NVMe-`mmap` [`PleBank`] on this [`Hanzo`] engine instance so
+    /// Zen 8 Layer-1/2 PLE gather paths and server routes share one immutable mmap handle.
+    pub fn set_ple_bank(&self, bank: Option<Arc<PleBank>>) {
+        if let Ok(mut slot) = self.ple_bank.write() {
+            *slot = bank;
+        }
+    }
+
+    /// Returns the mounted [`PleBank`], if any (`None` = zero overhead).
+    pub fn ple_bank(&self) -> Option<Arc<PleBank>> {
+        self.ple_bank.read().ok().and_then(|g| g.clone())
     }
 }
 
@@ -1601,6 +1621,7 @@ impl Hanzo {
                 .expect("Time travel has occurred!")
                 .as_secs(),
             next_request_id: Mutex::new(RefCell::new(1)),
+            ple_bank: RwLock::new(None),
         })
     }
 

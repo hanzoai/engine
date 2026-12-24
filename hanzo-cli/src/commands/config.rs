@@ -1,11 +1,13 @@
 //! Run hanzo-cli from a full TOML configuration.
 
 use anyhow::Result;
+use std::sync::Arc;
 use tracing::info;
 
 use hanzo_engine::initialize_logging;
 use hanzo_server_core::{
     decisions::KaiRuntime,
+    ple_bank::PleBankRuntime,
     router::RouterBuilder,
     server::{ModelConfig, ServerBuilder},
 };
@@ -46,6 +48,7 @@ pub(crate) async fn start_serve_config(
         models,
         default_model_id,
         kai,
+        ple_bank,
     } = cfg;
 
     let global = global.to_global_options()?;
@@ -170,12 +173,28 @@ pub(crate) async fn start_serve_config(
         .map(|rt| rt.models().iter().map(|m| m.id.clone()).collect())
         .unwrap_or_default();
 
+    let ple_bank_cfg = if ple_bank.is_enabled() {
+        ple_bank
+    } else {
+        server.to_ple_bank_config()
+    };
+    ple_bank_cfg.validate()?;
+    let ple_bank_runtime = if ple_bank_cfg.is_enabled() {
+        let rt = tokio::task::spawn_blocking(move || PleBankRuntime::mount(ple_bank_cfg)).await??;
+        let rt = Arc::new(rt);
+        hanzo.set_ple_bank(Some(rt.bank()));
+        Some(rt)
+    } else {
+        None
+    };
+
     let mut app = RouterBuilder::new()
         .with_hanzo(hanzo)
         .with_max_tool_rounds_optional(server.max_tool_rounds)
         .with_tool_dispatch_url_optional(server.tool_dispatch_url.clone())
         .with_defaults(defaults)
         .with_kai_optional(kai_runtime)
+        .with_ple_bank_optional(ple_bank_runtime)
         .build()
         .await?;
 

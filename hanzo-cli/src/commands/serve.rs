@@ -12,6 +12,7 @@ use hanzo_engine::{
 use hanzo_server_core::{
     approvals::ApprovalBroker,
     decisions::KaiRuntime,
+    ple_bank::PleBankRuntime,
     route_registry::{RouteInfo, RouteKind, API_ROUTES},
     router::RouterBuilder,
     server::ServerBuilder,
@@ -224,6 +225,19 @@ pub(crate) async fn start_server(
         .map(|rt| rt.models().iter().map(|m| m.id.clone()).collect())
         .unwrap_or_default();
 
+    let ple_bank_cfg = server.to_ple_bank_config();
+    ple_bank_cfg
+        .validate()
+        .context("Invalid PLE factual bank configuration")?;
+    let ple_bank_runtime = if ple_bank_cfg.is_enabled() {
+        let rt = tokio::task::spawn_blocking(move || PleBankRuntime::mount(ple_bank_cfg)).await??;
+        let rt = Arc::new(rt);
+        hanzo.set_ple_bank(Some(rt.bank()));
+        Some(rt)
+    } else {
+        None
+    };
+
     // Build and run the server
     let mut app = RouterBuilder::new()
         .with_hanzo(hanzo)
@@ -233,6 +247,7 @@ pub(crate) async fn start_server(
         .with_approval_broker(approval_broker.clone())
         .with_defaults(defaults)
         .with_kai_optional(kai_runtime)
+        .with_ple_bank_optional(ple_bank_runtime)
         .build()
         .await?;
 
