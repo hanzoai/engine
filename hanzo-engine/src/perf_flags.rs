@@ -56,6 +56,7 @@ static FLASHINFER_DECODE_ENABLED: OnceLock<bool> = OnceLock::new();
 #[cfg(all(feature = "cuda", target_family = "unix"))]
 static FLASHINFER_PREFILL_ENABLED: OnceLock<bool> = OnceLock::new();
 static MLA_ABSORB_ENABLED: OnceLock<bool> = OnceLock::new();
+static OVERLAP_SCHED_ENABLED: OnceLock<bool> = OnceLock::new();
 #[cfg(feature = "vulkan")]
 static VULKAN_FUSED_ATTN_ENABLED: OnceLock<bool> = OnceLock::new();
 #[cfg(feature = "vulkan")]
@@ -165,6 +166,16 @@ pub(crate) fn mla_absorb_enabled() -> bool {
     *MLA_ABSORB_ENABLED.get_or_init(|| resolve("MLA_ABSORB", None, false))
 }
 
+// Zero-overhead CPU/GPU overlap scheduler + async detokenize/stream dispatch worker.
+// When enabled (default), step t+1 lookahead scheduling overlaps with step t execution and
+// per-token detokenization / SSE response channel sends run off the main GPU decode thread
+// through a bounded per-sequence-ordered worker channel.
+// Set OVERLAP_SCHED=0 (or ENGINE_OVERLAP_SCHED=0 / PERF=0) to force the legacy synchronous
+// schedule + inline dispatch path for A/B benchmarking.
+pub(crate) fn overlap_sched_enabled() -> bool {
+    *OVERLAP_SCHED_ENABLED.get_or_init(|| resolve("OVERLAP_SCHED", None, true))
+}
+
 /// Sentinel stored in [`VOCAB_PRUNE_EPS_BITS`] when frequency-bucketed vocabulary head pruning
 /// (`--vocab-prune-eps`) is disabled (`None`).
 const VOCAB_PRUNE_DISABLED_BITS: u32 = u32::MAX;
@@ -257,6 +268,41 @@ mod tests {
         assert!(resolve("TEST_GRAPHS", Some("TEST_CONCEPT"), false));
         std::env::set_var("ENGINE_TEST_CONCEPT", "0");
         assert!(!resolve("TEST_GRAPHS", Some("TEST_CONCEPT"), true));
+
+        for k in keys {
+            std::env::remove_var(k);
+        }
+    }
+
+    #[test]
+    fn overlap_sched_flag_defaults_on_and_respects_overrides() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let keys = [
+            "ENGINE_OVERLAP_SCHED",
+            "OVERLAP_SCHED",
+            "HANZO_OVERLAP_SCHED",
+            "ENGINE_PERF",
+            "PERF",
+            "HANZO_PERF",
+        ];
+        for k in keys {
+            std::env::remove_var(k);
+        }
+
+        // Autotuned default is enabled.
+        assert!(resolve("OVERLAP_SCHED", None, true));
+
+        // Master PERF=0 disables overlap.
+        std::env::set_var("PERF", "0");
+        assert!(!resolve("OVERLAP_SCHED", None, true));
+
+        // Bare OVERLAP_SCHED=1 overrides PERF=0.
+        std::env::set_var("OVERLAP_SCHED", "1");
+        assert!(resolve("OVERLAP_SCHED", None, true));
+
+        // ENGINE_OVERLAP_SCHED=0 takes top precedence for A/B benchmarking.
+        std::env::set_var("ENGINE_OVERLAP_SCHED", "0");
+        assert!(!resolve("OVERLAP_SCHED", None, true));
 
         for k in keys {
             std::env::remove_var(k);
