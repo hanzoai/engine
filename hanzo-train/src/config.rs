@@ -21,7 +21,7 @@ pub struct RopeParameters {
     pub partial_rotary_factor: Option<f64>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 pub struct ModelConfig {
     #[serde(default)]
     pub model_type: Option<String>,
