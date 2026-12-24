@@ -301,14 +301,29 @@ pub fn run_logit_kl_with_clients(
         student.optim_step(adam)?;
         loss_history.push(out.loss);
         tokens_processed += out.num_tokens;
+        let ce_v = out.metrics.get("ce").copied().unwrap_or(0.0);
+        let kl_v = out.metrics.get("kl").copied().unwrap_or(0.0);
         tracing::info!(
             step,
             loss = out.loss,
-            ce = out.metrics.get("ce").copied().unwrap_or(0.0),
-            kl = out.metrics.get("kl").copied().unwrap_or(0.0),
+            ce = ce_v,
+            kl = kl_v,
             tokens = out.num_tokens,
             "logit-kl step"
         );
+        if step == 1 || step % 10 == 0 || step == cfg.steps {
+            let elapsed = loop_start.elapsed().as_secs_f64();
+            eprintln!(
+                "[hanzo-train logit-kl] step {step}/{} | loss={:.4} ce={:.4} kl={:.4} | tokens={} | {:.1}s ({:.2}s/step)",
+                cfg.steps,
+                out.loss,
+                ce_v,
+                kl_v,
+                out.num_tokens,
+                elapsed,
+                elapsed / step as f64
+            );
+        }
     }
     student.device().synchronize()?;
     let elapsed_secs = loop_start.elapsed().as_secs_f64();

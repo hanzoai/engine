@@ -290,23 +290,50 @@ impl TrainingClient {
     }
 
     /// Project every adapted LoRA module onto the relative Frobenius trust-region ball
-    /// `||scale * B @ A||_F <= max_rel_frob * ||W_base||_F`. Returns the number of
-    /// modules whose `B` factor was rescaled.
+    /// `||scale * B @ A||_F <= max_rel_frob * ||W_base||_F`.
+    /// Batches all rank-`r` Gram norms into a single GPU->CPU sync per step (196x fewer syncs
+    /// than per-module `.to_scalar()`). Returns the number of modules whose `B` factor was rescaled.
     pub fn project_trust_region(&self, max_rel_frob: f64) -> anyhow::Result<usize> {
+        if max_rel_frob <= 0.0 || !max_rel_frob.is_finite() {
+            return Ok(0);
+        }
         let data = self
             .varmap
             .data()
             .lock()
             .map_err(|_| anyhow::anyhow!("varmap lock poisoned"))?;
-        let mut projected = 0usize;
+        let mut entries: Vec<(&crate::lora::LoraDelta, &hanzo_ml::Var)> = Vec::new();
+        let mut frob_sq_tensors: Vec<Tensor> = Vec::new();
         for delta in self.model.adapters() {
+            if delta.base_frob <= 0.0 {
+                continue;
+            }
             let ka = format!("{}.lora_A.weight", delta.name);
             let kb = format!("{}.lora_B.weight", delta.name);
             if let (Some(va), Some(vb)) = (data.get(&ka), data.get(&kb)) {
-                if crate::qat::project_frob_ball(va, vb, delta.scale, delta.base_frob, max_rel_frob)?
-                {
-                    projected += 1;
-                }
+                let a_f32 = va.as_tensor().detach().to_dtype(DType::F32)?;
+                let b_f32 = vb.as_tensor().detach().to_dtype(DType::F32)?;
+                let btb = b_f32.t()?.matmul(&b_f32)?;
+                let aat = a_f32.matmul(&a_f32.t()?)?;
+                let frob_sq = (btb * aat)?.sum_all()?;
+                entries.push((delta, vb));
+                frob_sq_tensors.push(frob_sq);
+            }
+        }
+        if frob_sq_tensors.is_empty() {
+            return Ok(0);
+        }
+        // Single GPU->CPU synchronization for all adapted modules.
+        let norms_sq = Tensor::stack(&frob_sq_tensors, 0)?.to_vec1::<f32>()?;
+        let mut projected = 0usize;
+        for ((delta, vb), &fsq) in entries.iter().zip(norms_sq.iter()) {
+            let delta_frob = (fsq.max(0.0) as f64).sqrt() * delta.scale.abs();
+            let cap = max_rel_frob * delta.base_frob;
+            if delta_frob > cap && delta_frob > 1e-12 {
+                let shrink = cap / delta_frob;
+                let b_new = (vb.as_tensor().detach() * shrink)?;
+                vb.set(&b_new)?;
+                projected += 1;
             }
         }
         Ok(projected)
