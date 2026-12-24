@@ -59,6 +59,7 @@ pub(crate) fn training_config(cfg: &Config) -> ModelConfig {
         rope_theta: f64::from(cfg.rope_theta),
         max_position_embeddings: cfg.max_position_embeddings,
         tie_word_embeddings: cfg.tie_word_embeddings,
+        ..ModelConfig::default()
     }
 }
 
