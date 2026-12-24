@@ -112,20 +112,29 @@ impl SingleCache {
 
         // Expand kv cache
         if self.current_seq_len + seq_len > self.capacity_seq_len {
-            let diff = self.current_seq_len + seq_len - self.capacity_seq_len;
-            let n_blocks_needed = diff.div_ceil(NormalCache::CACHE_GROW_SIZE);
-            self.capacity_seq_len += n_blocks_needed * NormalCache::CACHE_GROW_SIZE;
-            if self.capacity_seq_len > self.max_seq_len {
+            let required = self.current_seq_len + seq_len;
+            if required > self.max_seq_len {
                 hanzo_ml::bail!(
-                    "kv-cache: requested capacity ({}) above max seq len ({})",
-                    self.capacity_seq_len,
+                    "kv-cache: requested length ({}) above max seq len ({})",
+                    required,
                     self.max_seq_len
                 )
             }
+            let diff = required - self.capacity_seq_len;
+            let n_blocks_needed = diff.div_ceil(NormalCache::CACHE_GROW_SIZE);
+            self.capacity_seq_len = (self.capacity_seq_len
+                + n_blocks_needed * NormalCache::CACHE_GROW_SIZE)
+                .min(self.max_seq_len);
             let mut shape = src.dims().to_vec();
             shape[self.dim] = self.capacity_seq_len;
             let ad = Tensor::zeros(shape, src.dtype(), src.device())?;
             ad.slice_set(self.all_data.as_ref().unwrap(), self.dim, 0)?;
+            if src.device().is_metal() {
+                // Metal's pooled allocator recycles buffers on Arc::strong_count == 1 without
+                // checking GPU completion. Drain the copy2d read of the previous KV buffer
+                // before dropping it so subsequent allocations cannot overwrite it in flight.
+                src.device().synchronize()?;
+            }
             self.all_data = Some(ad);
         }
 

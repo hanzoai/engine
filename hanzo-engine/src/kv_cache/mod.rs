@@ -561,14 +561,15 @@ pub fn hybrid_kv_zero_copy_enabled() -> bool {
 }
 
 /// Checks whether a single-sequence [`KvCache`] satisfies all layout invariants for zero-copy
-/// handoff (`dim(0) == 1`, contiguous backing tensor, `capacity_seq_len` matching backing tensor
-/// extent, and `current_seq_len <= capacity_seq_len`).
-fn single_seq_zero_copy_eligible(kv: &KvCache) -> bool {
+/// handoff (`dim(0) == 1`, contiguous backing tensor with `start_offset == 0`,
+/// `capacity_seq_len` matching backing tensor extent, and `current_seq_len <= capacity_seq_len`).
+pub(crate) fn single_seq_zero_copy_eligible(kv: &KvCache) -> bool {
     match kv {
         KvCache::Normal { k, v } => {
             let ok = |c: &SingleCache| {
                 c.all_data.as_ref().is_some_and(|t| {
                     t.is_contiguous()
+                        && t.layout().start_offset() == 0
                         && t.dims().first() == Some(&1)
                         && t.dim(c.dim).ok() == Some(c.capacity_seq_len)
                         && c.current_seq_len <= c.capacity_seq_len
@@ -580,6 +581,7 @@ fn single_seq_zero_copy_eligible(kv: &KvCache) -> bool {
             let ok = |c: &RotatingCache| {
                 c.all_data.as_ref().is_some_and(|t| {
                     t.is_contiguous()
+                        && t.layout().start_offset() == 0
                         && t.dims().first() == Some(&1)
                         && t.dim(c.dim).ok() == Some(c.capacity_seq_len)
                 })
@@ -587,6 +589,33 @@ fn single_seq_zero_copy_eligible(kv: &KvCache) -> bool {
             ok(k) && ok(v) && k.current_seq_len == v.current_seq_len
         }
         KvCache::Shared { .. } => true,
+    }
+}
+
+/// Allocates a fresh, unaliased contiguous tensor with `start_offset == 0` containing the exact
+/// data of `t`. Unlike [`Tensor::contiguous`] (a no-op on already-contiguous views such as
+/// `chunk(B, 0)` slices of `H_kv == 1` QSA index caches or full-capacity KV buffers) and unlike
+/// [`Tensor::copy`] (which preserves `start_offset`), [`Tensor::force_contiguous`] guarantees
+/// complete storage isolation and zero offset for per-sequence KV caches.
+fn detach_seq_tensor(t: &Tensor) -> Result<Tensor> {
+    t.force_contiguous()
+}
+
+/// Synchronizes every distinct Metal device present among `devices` so in-flight GPU reads
+/// referencing old KV buffers complete before those buffers are dropped back into Metal's
+/// pooled allocator (`Arc::strong_count == 1`, `HazardTrackingModeUntracked`).
+fn sync_metal_devices<'a>(devices: impl IntoIterator<Item = &'a Device>) {
+    let mut synced: Vec<hanzo_ml::DeviceLocation> = Vec::new();
+    for dev in devices {
+        if dev.is_metal() {
+            let loc = dev.location();
+            if !synced.contains(&loc) {
+                if let Err(e) = dev.synchronize() {
+                    tracing::warn!("Metal KV cache barrier synchronize failed: {e}");
+                }
+                synced.push(loc);
+            }
+        }
     }
 }
 
@@ -661,19 +690,67 @@ impl<T: CacheManagerMixin + MetadataMixin + ?Sized> CacheManager<T> for NormalCa
                 && hybrid_kv_zero_copy_enabled()
                 && first_k.is_contiguous()
                 && first_v.is_contiguous()
+                && first_k.layout().start_offset() == 0
+                && first_v.layout().start_offset() == 0
             {
                 new_k_cache.push(Some(first_k));
                 new_v_cache.push(Some(first_v));
                 continue;
             }
-            // Build dims for batched cache
+            // Build dims for batched cache using the maximum capacity across sequences so
+            // sequences that previously grew to different capacities never fail `slice_set`.
+            let cache_dim = {
+                let src_cache = if modify_draft_cache {
+                    seqs[0].normal_draft_cache()
+                } else {
+                    seqs[0].normal_cache()
+                };
+                match src_cache.get(layer).unwrap().as_ref().unwrap() {
+                    KvCache::Normal { k, .. } => k.dim,
+                    KvCache::Rotating { k, .. } => k.dim,
+                    KvCache::Shared { .. } => unreachable!(),
+                }
+            };
+            let mut max_cap_k = first_k.dim(cache_dim).unwrap();
+            let mut max_cap_v = first_v.dim(cache_dim).unwrap();
+            for seq in seqs.iter_mut() {
+                let src_cache = if modify_draft_cache {
+                    seq.normal_draft_cache()
+                } else {
+                    seq.normal_cache()
+                };
+                if let Some(cache) = src_cache.get(layer).unwrap().as_ref() {
+                    match cache {
+                        KvCache::Normal { k, v } => {
+                            if let Some(kd) = k.all_data.as_ref() {
+                                max_cap_k = max_cap_k.max(kd.dim(cache_dim).unwrap());
+                            }
+                            if let Some(vd) = v.all_data.as_ref() {
+                                max_cap_v = max_cap_v.max(vd.dim(cache_dim).unwrap());
+                            }
+                        }
+                        KvCache::Rotating { k, v } => {
+                            if let Some(kd) = k.all_data.as_ref() {
+                                max_cap_k = max_cap_k.max(kd.dim(cache_dim).unwrap());
+                            }
+                            if let Some(vd) = v.all_data.as_ref() {
+                                max_cap_v = max_cap_v.max(vd.dim(cache_dim).unwrap());
+                            }
+                        }
+                        KvCache::Shared { .. } => {}
+                    }
+                }
+            }
             let mut dims_k = first_k.dims().to_vec();
             let mut dims_v = first_v.dims().to_vec();
-            dims_k[0] *= batch_len;
-            dims_v[0] *= batch_len;
-            let batch_k = Tensor::zeros(dims_k.clone(), first_k.dtype(), first_k.device()).unwrap();
-            let batch_v = Tensor::zeros(dims_v.clone(), first_v.dtype(), first_v.device()).unwrap();
-            // Fill each sequence's cache slice
+            let per_seq_b = first_k.dims()[0];
+            dims_k[0] = per_seq_b * batch_len;
+            dims_v[0] = per_seq_b * batch_len;
+            dims_k[cache_dim] = max_cap_k;
+            dims_v[cache_dim] = max_cap_v;
+            let batch_k = Tensor::zeros(dims_k, first_k.dtype(), first_k.device()).unwrap();
+            let batch_v = Tensor::zeros(dims_v, first_v.dtype(), first_v.device()).unwrap();
+            // Fill each sequence's cache slice independently at its own batch offset.
             for (i, seq) in seqs.iter_mut().enumerate() {
                 let src_cache = if modify_draft_cache {
                     seq.normal_draft_cache()
@@ -692,9 +769,17 @@ impl<T: CacheManagerMixin + MetadataMixin + ?Sized> CacheManager<T> for NormalCa
                     }
                     KvCache::Shared { .. } => continue,
                 };
-                let offset = i * first_k.dims()[0];
-                batch_k.slice_set(&src_k, 0, offset).unwrap();
-                batch_v.slice_set(&src_v, 0, offset).unwrap();
+                let offset = i * per_seq_b;
+                batch_k
+                    .narrow(0, offset, per_seq_b)
+                    .unwrap()
+                    .slice_set(&src_k.contiguous().unwrap(), cache_dim, 0)
+                    .unwrap();
+                batch_v
+                    .narrow(0, offset, per_seq_b)
+                    .unwrap()
+                    .slice_set(&src_v.contiguous().unwrap(), cache_dim, 0)
+                    .unwrap();
             }
             new_k_cache.push(Some(batch_k));
             new_v_cache.push(Some(batch_v));
@@ -721,22 +806,29 @@ impl<T: CacheManagerMixin + MetadataMixin + ?Sized> CacheManager<T> for NormalCa
                     let template_cache_dim = old_k.dim;
                     let template_cache_csl = old_k.current_seq_len;
                     let template_cache_msl = old_k.max_seq_len;
-                    let template_cache_capsl = old_k.capacity_seq_len;
+                    let k_data = k_cache.map(|x| x.contiguous().unwrap());
+                    let v_data = v_cache.map(|x| x.contiguous().unwrap());
+                    let cap_k = k_data
+                        .as_ref()
+                        .map_or(old_k.capacity_seq_len, |t| t.dim(template_cache_dim).unwrap());
+                    let cap_v = v_data
+                        .as_ref()
+                        .map_or(old_k.capacity_seq_len, |t| t.dim(template_cache_dim).unwrap());
 
                     caches.push(KvCache::Normal {
                         k: SingleCache {
-                            all_data: k_cache.map(|x| x.contiguous().unwrap()),
+                            all_data: k_data,
                             dim: template_cache_dim,
                             current_seq_len: template_cache_csl,
                             max_seq_len: template_cache_msl,
-                            capacity_seq_len: template_cache_capsl,
+                            capacity_seq_len: cap_k,
                         },
                         v: SingleCache {
-                            all_data: v_cache.map(|x| x.contiguous().unwrap()),
+                            all_data: v_data,
                             dim: template_cache_dim,
                             current_seq_len: template_cache_csl,
                             max_seq_len: template_cache_msl,
-                            capacity_seq_len: template_cache_capsl,
+                            capacity_seq_len: cap_v,
                         },
                     });
                 }
@@ -744,23 +836,30 @@ impl<T: CacheManagerMixin + MetadataMixin + ?Sized> CacheManager<T> for NormalCa
                     let template_cache_dim = old_k.dim;
                     let template_cache_csl = old_k.current_seq_len;
                     let template_cache_msl = old_k.max_seq_len;
-                    let template_cache_capsl = old_k.capacity_seq_len;
+                    let k_data = k_cache.map(|x| x.contiguous().unwrap());
+                    let v_data = v_cache.map(|x| x.contiguous().unwrap());
+                    let cap_k = k_data
+                        .as_ref()
+                        .map_or(old_k.capacity_seq_len, |t| t.dim(template_cache_dim).unwrap());
+                    let cap_v = v_data
+                        .as_ref()
+                        .map_or(old_k.capacity_seq_len, |t| t.dim(template_cache_dim).unwrap());
 
                     caches.push(KvCache::Rotating {
                         k: RotatingCache {
-                            all_data: k_cache.map(|x| x.contiguous().unwrap()),
+                            all_data: k_data,
                             dim: template_cache_dim,
                             current_seq_len: template_cache_csl,
                             max_seq_len: template_cache_msl,
-                            capacity_seq_len: template_cache_capsl,
+                            capacity_seq_len: cap_k,
                             last_append_result: None,
                         },
                         v: RotatingCache {
-                            all_data: v_cache.map(|x| x.contiguous().unwrap()),
+                            all_data: v_data,
                             dim: template_cache_dim,
                             current_seq_len: template_cache_csl,
                             max_seq_len: template_cache_msl,
-                            capacity_seq_len: template_cache_capsl,
+                            capacity_seq_len: cap_v,
                             last_append_result: None,
                         },
                     });
@@ -774,6 +873,18 @@ impl<T: CacheManagerMixin + MetadataMixin + ?Sized> CacheManager<T> for NormalCa
     }
     fn clone_out_cache(&self, pipeline: &T, seqs: &mut [&mut Sequence], modify_draft_cache: bool) {
         let all_cache = pipeline.cache().normal();
+        let num_seqs = seqs.len();
+        if num_seqs > 1 {
+            // Drain any in-flight Metal reads from `clone_in_cache` / `forward_inputs` before
+            // overwriting and dropping each sequence's previous KV buffers back into Metal's
+            // pooled allocator.
+            sync_metal_devices(all_cache.0.iter().filter_map(|c| match c {
+                KvCache::Normal { k, .. } => k.all_data.as_ref().map(Tensor::device),
+                KvCache::Rotating { k, .. } => k.all_data.as_ref().map(Tensor::device),
+                KvCache::Shared { .. } => None,
+            }));
+        }
+        let zero_copy = hybrid_kv_zero_copy_enabled();
         for layer in 0..pipeline.get_metadata().num_hidden_layers {
             let cache = all_cache.0.get(layer).unwrap();
             if let KvCache::Shared { owner } = cache {
@@ -802,10 +913,22 @@ impl<T: CacheManagerMixin + MetadataMixin + ?Sized> CacheManager<T> for NormalCa
                 KvCache::Shared { .. } => unreachable!(),
             };
 
-            let k_caches = k_cache.chunk(seqs.len(), 0).unwrap();
-            debug_assert_eq!(k_caches.len(), seqs.len());
-            let v_caches = v_cache.chunk(seqs.len(), 0).unwrap();
-            debug_assert_eq!(v_caches.len(), seqs.len());
+            let single_zero_copy = num_seqs == 1
+                && zero_copy
+                && k_cache.is_contiguous()
+                && v_cache.is_contiguous()
+                && k_cache.layout().start_offset() == 0
+                && v_cache.layout().start_offset() == 0;
+
+            let (k_caches, v_caches) = if single_zero_copy {
+                (vec![k_cache], vec![v_cache])
+            } else {
+                let kc = k_cache.chunk(num_seqs, 0).unwrap();
+                debug_assert_eq!(kc.len(), num_seqs);
+                let vc = v_cache.chunk(num_seqs, 0).unwrap();
+                debug_assert_eq!(vc.len(), num_seqs);
+                (kc, vc)
+            };
 
             for (seq_i, seq) in seqs.iter_mut().enumerate() {
                 let output_cache = if modify_draft_cache {
@@ -814,8 +937,21 @@ impl<T: CacheManagerMixin + MetadataMixin + ?Sized> CacheManager<T> for NormalCa
                     seq.normal_cache()
                 };
                 let seq_cache = &mut output_cache[layer];
-                let k = k_caches.get(seq_i).unwrap().clone();
-                let v = v_caches.get(seq_i).unwrap().clone();
+                // When splitting a multi-sequence batch (or when not zero-copy eligible), detach
+                // each sequence into its own unaliased buffer with `start_offset == 0`. Leaving
+                // raw `chunk()` views would alias all sequences onto one buffer with `start_offset
+                // > 0` for `seq_i > 0`.
+                let (k, v) = if single_zero_copy {
+                    (
+                        k_caches.get(seq_i).unwrap().clone(),
+                        v_caches.get(seq_i).unwrap().clone(),
+                    )
+                } else {
+                    (
+                        detach_seq_tensor(k_caches.get(seq_i).unwrap()).unwrap(),
+                        detach_seq_tensor(v_caches.get(seq_i).unwrap()).unwrap(),
+                    )
+                };
 
                 match cache {
                     KvCache::Normal {
@@ -1439,10 +1575,19 @@ impl<T: CacheManagerMixin + MetadataMixin + ?Sized> CacheManager<T> for HybridCa
                     }
                 }
 
-                // Multi-sequence batching: concatenate active KV slices across sequences.
-                let mut k_tensors = Vec::new();
-                let mut v_tensors = Vec::new();
-                let mut template_cache: Option<KvCache> = None;
+                // Multi-sequence (or non-zero-copy) batching: allocate a fresh batched buffer
+                // with `CACHE_GROW_SIZE` headroom and scatter each sequence's active KV slice into
+                // its own batch row. Preallocating headroom here avoids per-token reallocation
+                // inside `SingleCache::append` (which previously dropped `batched_k`/`batched_v`
+                // mid-step while Metal commands were still in flight) and keeps every sequence's
+                // row isolated even if lengths or presence differ.
+                let mut per_seq_kvs: Vec<Option<(Tensor, Tensor, usize)>> =
+                    Vec::with_capacity(seqs.len());
+                let mut any_populated = false;
+                let mut max_active_len = 0usize;
+                let mut max_total_seq_len = 0usize;
+                let mut sample_kv_shape: Option<(Vec<usize>, Vec<usize>, hanzo_ml::DType, Device)> =
+                    None;
 
                 for seq in seqs.iter_mut() {
                     let seq_cache = if modify_draft_cache {
@@ -1451,52 +1596,120 @@ impl<T: CacheManagerMixin + MetadataMixin + ?Sized> CacheManager<T> for HybridCa
                         seq.normal_cache()
                     };
                     if let Some(Some(ref kv)) = seq_cache.get(layer_idx) {
-                        if template_cache.is_none() {
-                            template_cache = Some(kv.clone());
-                        }
-                        if let (Ok(Some(k)), Ok(Some(v))) = (kv.k(), kv.v()) {
-                            k_tensors.push(k);
-                            v_tensors.push(v);
+                        if let (Ok(Some(sk)), Ok(Some(sv))) = (kv.k(), kv.v()) {
+                            let seq_dim = match kv {
+                                KvCache::Normal { k, .. } => k.dim,
+                                KvCache::Rotating { k, .. } => k.dim,
+                                KvCache::Shared { .. } => 2,
+                            };
+                            let active_len = sk.dim(seq_dim).unwrap();
+                            max_active_len = max_active_len.max(active_len);
+                            max_total_seq_len = max_total_seq_len.max(kv.current_seq_len());
+                            if sample_kv_shape.is_none() {
+                                sample_kv_shape = Some((
+                                    sk.dims().to_vec(),
+                                    sv.dims().to_vec(),
+                                    sk.dtype(),
+                                    sk.device().clone(),
+                                ));
+                            }
+                            any_populated = true;
+                            per_seq_kvs.push(Some((sk, sv, active_len)));
+                            continue;
                         }
                     }
+                    per_seq_kvs.push(None);
                 }
 
-                if !k_tensors.is_empty() {
-                    // cat/clone of narrow'd views may be non-contiguous;
-                    // all_data must be contiguous for slice_set in SingleCache::append.
-                    let batched_k = if k_tensors.len() > 1 {
-                        Tensor::cat(&k_tensors, 0).unwrap()
-                    } else {
-                        k_tensors[0].contiguous().unwrap()
-                    };
-                    let batched_v = if v_tensors.len() > 1 {
-                        Tensor::cat(&v_tensors, 0).unwrap()
-                    } else {
-                        v_tensors[0].contiguous().unwrap()
-                    };
-
-                    if let Some(ref template) = template_cache {
-                        match (template, kv_cache) {
-                            (KvCache::Normal { k: tk, .. }, KvCache::Normal { k, v }) => {
-                                k.all_data = Some(batched_k);
-                                k.current_seq_len = tk.current_seq_len;
-                                k.capacity_seq_len = tk.current_seq_len;
-                                v.all_data = Some(batched_v);
-                                v.current_seq_len = tk.current_seq_len;
-                                v.capacity_seq_len = tk.current_seq_len;
+                if any_populated {
+                    let (mut k_dims, mut v_dims, dtype, device) = sample_kv_shape.unwrap();
+                    let batch_len = seqs.len();
+                    match kv_cache {
+                        KvCache::Normal { k, v } => {
+                            let dim = k.dim;
+                            let cap = max_active_len
+                                .saturating_add(NormalCache::CACHE_GROW_SIZE)
+                                .min(k.max_seq_len)
+                                .max(max_active_len);
+                            k_dims[0] = batch_len;
+                            v_dims[0] = batch_len;
+                            k_dims[dim] = cap;
+                            v_dims[dim] = cap;
+                            let batched_k = Tensor::zeros(k_dims, dtype, &device).unwrap();
+                            let batched_v = Tensor::zeros(v_dims, dtype, &device).unwrap();
+                            for (seq_idx, entry) in per_seq_kvs.into_iter().enumerate() {
+                                if let Some((sk, sv, active_len)) = entry {
+                                    if active_len > 0 {
+                                        batched_k
+                                            .narrow(0, seq_idx, 1)
+                                            .unwrap()
+                                            .slice_set(&sk.contiguous().unwrap(), dim, 0)
+                                            .unwrap();
+                                        batched_v
+                                            .narrow(0, seq_idx, 1)
+                                            .unwrap()
+                                            .slice_set(&sv.contiguous().unwrap(), dim, 0)
+                                            .unwrap();
+                                    }
+                                }
                             }
-                            (KvCache::Rotating { k: tk, .. }, KvCache::Rotating { k, v }) => {
-                                k.all_data = Some(batched_k);
-                                k.current_seq_len = tk.current_seq_len;
-                                k.capacity_seq_len = tk.current_seq_len;
-                                k.last_append_result = None;
-                                v.all_data = Some(batched_v);
-                                v.current_seq_len = tk.current_seq_len;
-                                v.capacity_seq_len = tk.current_seq_len;
-                                v.last_append_result = None;
-                            }
-                            _ => {}
+                            k.all_data = Some(batched_k);
+                            k.current_seq_len = max_active_len;
+                            k.capacity_seq_len = cap;
+                            v.all_data = Some(batched_v);
+                            v.current_seq_len = max_active_len;
+                            v.capacity_seq_len = cap;
                         }
+                        KvCache::Rotating { k, v } => {
+                            let dim = k.dim;
+                            let retained = max_active_len.min(k.max_seq_len);
+                            let cap = retained
+                                .saturating_add(NormalCache::CACHE_GROW_SIZE)
+                                .min(k.max_seq_len)
+                                .max(retained);
+                            k_dims[0] = batch_len;
+                            v_dims[0] = batch_len;
+                            k_dims[dim] = cap;
+                            v_dims[dim] = cap;
+                            let batched_k = Tensor::zeros(k_dims, dtype, &device).unwrap();
+                            let batched_v = Tensor::zeros(v_dims, dtype, &device).unwrap();
+                            for (seq_idx, entry) in per_seq_kvs.into_iter().enumerate() {
+                                if let Some((sk, sv, active_len)) = entry {
+                                    let keep = active_len.min(cap);
+                                    if keep > 0 {
+                                        let sk_src = if keep < active_len {
+                                            sk.narrow(dim, active_len - keep, keep).unwrap()
+                                        } else {
+                                            sk
+                                        };
+                                        let sv_src = if keep < active_len {
+                                            sv.narrow(dim, active_len - keep, keep).unwrap()
+                                        } else {
+                                            sv
+                                        };
+                                        batched_k
+                                            .narrow(0, seq_idx, 1)
+                                            .unwrap()
+                                            .slice_set(&sk_src.contiguous().unwrap(), dim, 0)
+                                            .unwrap();
+                                        batched_v
+                                            .narrow(0, seq_idx, 1)
+                                            .unwrap()
+                                            .slice_set(&sv_src.contiguous().unwrap(), dim, 0)
+                                            .unwrap();
+                                    }
+                                }
+                            }
+                            k.all_data = Some(batched_k);
+                            k.current_seq_len = max_total_seq_len;
+                            k.capacity_seq_len = cap;
+                            k.last_append_result = None;
+                            v.all_data = Some(batched_v);
+                            v.current_seq_len = max_total_seq_len;
+                            v.capacity_seq_len = cap;
+                            v.last_append_result = None;
+                        }
+                        KvCache::Shared { .. } => {}
                     }
                 } else {
                     kv_cache.reset();
@@ -1506,10 +1719,12 @@ impl<T: CacheManagerMixin + MetadataMixin + ?Sized> CacheManager<T> for HybridCa
             // The pool is accessed directly via state_indices during forward.
         }
 
-        // Restore per-sequence Unlimited QSA Sliding Window & Zen 8 TTT fast-weight state (if any)
-        // so sequential or interleaved requests never inherit stale eviction/fast-weight state.
+        // Restore per-sequence Unlimited QSA Sliding Window & Zen 8 TTT fast-weight state only
+        // for single-sequence steps; for multi-sequence batches reset to prevent cross-sequence
+        // state clobbering.
         if !modify_draft_cache {
-            if let Some(first) = seqs.first() {
+            if seqs.len() == 1 {
+                let first = &seqs[0];
                 let saved = first.qsa_sliding();
                 if saved.is_empty() {
                     hybrid_cache.reset_qsa_sliding();
@@ -1522,6 +1737,9 @@ impl<T: CacheManagerMixin + MetadataMixin + ?Sized> CacheManager<T> for HybridCa
                 } else {
                     hybrid_cache.zen8_ttt = saved_ttt.to_vec();
                 }
+            } else {
+                hybrid_cache.reset_qsa_sliding();
+                hybrid_cache.reset_zen8_ttt();
             }
         }
     }
@@ -1530,6 +1748,21 @@ impl<T: CacheManagerMixin + MetadataMixin + ?Sized> CacheManager<T> for HybridCa
         let hybrid_cache = pipeline.cache().hybrid();
         let num_seqs = seqs.len();
         let zero_copy = hybrid_kv_zero_copy_enabled();
+
+        if num_seqs > 1 {
+            // Drain in-flight Metal reads from `clone_in_cache` / `forward_inputs` before
+            // overwriting and dropping each sequence's previous KV buffers back into Metal's
+            // pooled allocator (`Arc::strong_count == 1`, `HazardTrackingModeUntracked`).
+            sync_metal_devices(hybrid_cache.caches.iter().filter_map(|c| match c {
+                HybridLayerCache::Attention(KvCache::Normal { k, .. }) => {
+                    k.all_data.as_ref().map(Tensor::device)
+                }
+                HybridLayerCache::Attention(KvCache::Rotating { k, .. }) => {
+                    k.all_data.as_ref().map(Tensor::device)
+                }
+                _ => None,
+            }));
+        }
 
         // Split attention layers' and side K/V caches back to sequences.
         for layer_idx in 0..hybrid_cache.caches.len() {
@@ -1553,9 +1786,13 @@ impl<T: CacheManagerMixin + MetadataMixin + ?Sized> CacheManager<T> for HybridCa
                     let v_chunks = v.chunk(num_seqs, 0).unwrap();
 
                     for (seq_idx, seq) in seqs.iter_mut().enumerate() {
-                        // chunk() returns non-contiguous views; all_data must be contiguous.
-                        let seq_k = k_chunks.get(seq_idx).unwrap().contiguous().unwrap();
-                        let seq_v = v_chunks.get(seq_idx).unwrap().contiguous().unwrap();
+                        // Detach each sequence into its own unaliased buffer with `start_offset == 0`.
+                        // Plain `.contiguous()` is a no-op on already-contiguous `chunk()` slices
+                        // (e.g. `H_kv == 1` QSA index caches or full-capacity KV buffers), which
+                        // would leave `seq_idx > 0` aliasing the shared batched buffer at a
+                        // non-zero offset.
+                        let seq_k = detach_seq_tensor(k_chunks.get(seq_idx).unwrap()).unwrap();
+                        let seq_v = detach_seq_tensor(v_chunks.get(seq_idx).unwrap()).unwrap();
 
                         let seq_cache = if modify_draft_cache {
                             seq.normal_draft_cache()
@@ -1563,40 +1800,61 @@ impl<T: CacheManagerMixin + MetadataMixin + ?Sized> CacheManager<T> for HybridCa
                             seq.normal_cache()
                         };
 
-                        // Initialize cache if needed
-                        if seq_cache.get(layer_idx).is_none() || seq_cache[layer_idx].is_none() {
-                            while seq_cache.len() <= layer_idx {
-                                seq_cache.push(None);
-                            }
-                            seq_cache[layer_idx] = Some(kv_cache.clone());
+                        while seq_cache.len() <= layer_idx {
+                            seq_cache.push(None);
                         }
 
-                        if let Some(ref mut seq_kv) = seq_cache[layer_idx] {
-                            match (kv_cache, seq_kv) {
-                                (KvCache::Normal { k: src_k, .. }, KvCache::Normal { k, v }) => {
-                                    k.all_data = Some(seq_k);
-                                    k.current_seq_len = src_k.current_seq_len;
-                                    k.capacity_seq_len = src_k.current_seq_len;
-                                    v.all_data = Some(seq_v);
-                                    v.current_seq_len = src_k.current_seq_len;
-                                    v.capacity_seq_len = src_k.current_seq_len;
+                        seq_cache[layer_idx] = Some(match kv_cache {
+                            KvCache::Normal {
+                                k: src_k,
+                                v: src_v,
+                            } => {
+                                let k_cap = seq_k.dim(src_k.dim).unwrap();
+                                let v_cap = seq_v.dim(src_v.dim).unwrap();
+                                KvCache::Normal {
+                                    k: SingleCache {
+                                        all_data: Some(seq_k),
+                                        dim: src_k.dim,
+                                        current_seq_len: src_k.current_seq_len,
+                                        max_seq_len: src_k.max_seq_len,
+                                        capacity_seq_len: k_cap,
+                                    },
+                                    v: SingleCache {
+                                        all_data: Some(seq_v),
+                                        dim: src_v.dim,
+                                        current_seq_len: src_v.current_seq_len,
+                                        max_seq_len: src_v.max_seq_len,
+                                        capacity_seq_len: v_cap,
+                                    },
                                 }
-                                (
-                                    KvCache::Rotating { k: src_k, .. },
-                                    KvCache::Rotating { k, v },
-                                ) => {
-                                    k.all_data = Some(seq_k);
-                                    k.current_seq_len = src_k.current_seq_len;
-                                    k.capacity_seq_len = src_k.current_seq_len;
-                                    k.last_append_result = None;
-                                    v.all_data = Some(seq_v);
-                                    v.current_seq_len = src_k.current_seq_len;
-                                    v.capacity_seq_len = src_k.current_seq_len;
-                                    v.last_append_result = None;
-                                }
-                                _ => {}
                             }
-                        }
+                            KvCache::Rotating {
+                                k: src_k,
+                                v: src_v,
+                            } => {
+                                let k_cap = seq_k.dim(src_k.dim).unwrap();
+                                let v_cap = seq_v.dim(src_v.dim).unwrap();
+                                KvCache::Rotating {
+                                    k: RotatingCache {
+                                        all_data: Some(seq_k),
+                                        dim: src_k.dim,
+                                        current_seq_len: src_k.current_seq_len,
+                                        max_seq_len: src_k.max_seq_len,
+                                        capacity_seq_len: k_cap,
+                                        last_append_result: None,
+                                    },
+                                    v: RotatingCache {
+                                        all_data: Some(seq_v),
+                                        dim: src_v.dim,
+                                        current_seq_len: src_v.current_seq_len,
+                                        max_seq_len: src_v.max_seq_len,
+                                        capacity_seq_len: v_cap,
+                                        last_append_result: None,
+                                    },
+                                }
+                            }
+                            KvCache::Shared { owner } => KvCache::Shared { owner: *owner },
+                        });
                     }
                 }
             }
@@ -1604,16 +1862,15 @@ impl<T: CacheManagerMixin + MetadataMixin + ?Sized> CacheManager<T> for HybridCa
             // The pool was updated in-place during forward via scatter operations.
         }
 
-        // Persist per-layer Unlimited QSA Sliding Window & Zen 8 TTT fast-weight state back onto
-        // the sequence(s).
-        if !modify_draft_cache && !hybrid_cache.qsa_sliding.is_empty() {
-            for seq in seqs.iter_mut() {
-                *seq.qsa_sliding_mut() = hybrid_cache.qsa_sliding.clone();
+        // Persist per-layer Unlimited QSA Sliding Window & Zen 8 TTT fast-weight state only for
+        // single-sequence steps so multi-sequence batches never overwrite all sequences with one
+        // shared state.
+        if !modify_draft_cache && num_seqs == 1 {
+            if !hybrid_cache.qsa_sliding.is_empty() {
+                *seqs[0].qsa_sliding_mut() = hybrid_cache.qsa_sliding.clone();
             }
-        }
-        if !modify_draft_cache && !hybrid_cache.zen8_ttt.is_empty() {
-            for seq in seqs.iter_mut() {
-                *seq.zen8_ttt_mut() = hybrid_cache.zen8_ttt.clone();
+            if !hybrid_cache.zen8_ttt.is_empty() {
+                *seqs[0].zen8_ttt_mut() = hybrid_cache.zen8_ttt.clone();
             }
         }
     }
@@ -1795,8 +2052,8 @@ fn try_kv_append_dual_metal(
 
     let (k_src_s, k_src_l) = k_src.storage_and_layout();
     let (v_src_s, v_src_l) = v_src.storage_and_layout();
-    let (k_dst_s, _) = k_dst.storage_and_layout();
-    let (v_dst_s, _) = v_dst.storage_and_layout();
+    let (k_dst_s, k_dst_l) = k_dst.storage_and_layout();
+    let (v_dst_s, v_dst_l) = v_dst.storage_and_layout();
     let (
         Storage::Metal(k_src_m),
         Storage::Metal(v_src_m),
@@ -1821,7 +2078,9 @@ fn try_kv_append_dual_metal(
         v_src_m.buffer(),
         v_src_l.start_offset() * v_src.dtype().size_in_bytes(),
         k_dst_m.buffer(),
+        k_dst_l.start_offset() * k_dst.dtype().size_in_bytes(),
         v_dst_m.buffer(),
+        v_dst_l.start_offset() * v_dst.dtype().size_in_bytes(),
         head_dim,
         n_kv,
         src_seq,
@@ -1895,8 +2154,8 @@ fn try_kv_append_rotating_metal(
     {
         let (k_src_s, k_src_l) = k_src.storage_and_layout();
         let (v_src_s, v_src_l) = v_src.storage_and_layout();
-        let (k_dst_s, _) = k_dst.storage_and_layout();
-        let (v_dst_s, _) = v_dst.storage_and_layout();
+        let (k_dst_s, k_dst_l) = k_dst.storage_and_layout();
+        let (v_dst_s, v_dst_l) = v_dst.storage_and_layout();
         let (
             Storage::Metal(k_src_m),
             Storage::Metal(v_src_m),
@@ -1921,7 +2180,9 @@ fn try_kv_append_rotating_metal(
             v_src_m.buffer(),
             v_src_l.start_offset() * v_src.dtype().size_in_bytes(),
             k_dst_m.buffer(),
+            k_dst_l.start_offset() * k_dst.dtype().size_in_bytes(),
             v_dst_m.buffer(),
+            v_dst_l.start_offset() * v_dst.dtype().size_in_bytes(),
             head_dim,
             n_kv,
             src_seq,

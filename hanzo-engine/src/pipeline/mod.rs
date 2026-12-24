@@ -1333,6 +1333,14 @@ fn bind_recurrent_slots<P: Pipeline + ?Sized>(
         })
         .collect();
     let bound = host.and_then(|host| {
+        if hybrid_cache.state_indices_host() == Some(host.as_slice())
+            && hybrid_cache.state_indices().is_some()
+        {
+            return Some((
+                hybrid_cache.state_indices().cloned().unwrap(),
+                host,
+            ));
+        }
         let device = Tensor::from_vec(host.clone(), (host.len(),), &device).ok()?;
         Some((device, host))
     });
@@ -1773,6 +1781,10 @@ pub trait Pipeline:
                         }
                     }
 
+                    // Always ensure hybrid recurrent slots match `seq_indices` in row order,
+                    // including when `pre_op == CacheInstruction::Nothing` so a recurrent forward
+                    // can never read stale slot indices from an earlier step.
+                    bind_recurrent_slots(self, input_seqs, &seq_indices);
                     announce_forward(self, input_seqs, &seq_indices, len_inputs == 1);
                     let start = Instant::now();
                     let raw_logits = self.forward_inputs(inputs, return_raw_logits)?;

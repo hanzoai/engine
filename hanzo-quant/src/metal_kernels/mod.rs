@@ -5585,7 +5585,9 @@ pub fn call_kv_append_dual(
     v_src: &Buffer,
     v_src_offset: usize,
     k_dst: &Buffer,
+    k_dst_offset: usize,
     v_dst: &Buffer,
+    v_dst_offset: usize,
     head_dim: usize,
     n_kv: usize,
     src_seq: usize,
@@ -5609,8 +5611,8 @@ pub fn call_kv_append_dual(
     encoder.set_compute_pipeline_state(&pipeline);
     encoder.set_input_buffer(0, Some(k_src), k_src_offset);
     encoder.set_input_buffer(1, Some(v_src), v_src_offset);
-    encoder.set_output_buffer(2, Some(k_dst), 0);
-    encoder.set_output_buffer(3, Some(v_dst), 0);
+    encoder.set_output_buffer(2, Some(k_dst), k_dst_offset);
+    encoder.set_output_buffer(3, Some(v_dst), v_dst_offset);
     <i32 as EncoderParam>::set_param(encoder, 4, head_dim as i32);
     <i32 as EncoderParam>::set_param(encoder, 5, n_kv as i32);
     <i32 as EncoderParam>::set_param(encoder, 6, src_seq as i32);

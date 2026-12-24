@@ -680,6 +680,9 @@ impl Engine {
                                 .await
                         };
 
+                        if res.is_err() {
+                            last_completion_ids.clear();
+                        }
                         handle_pipeline_forward_error!(
                             "completion step",
                             res,
@@ -755,6 +758,10 @@ impl Engine {
                                 .await
                         };
 
+                        // Prompt execution resets/replaces the active pipeline cache, so
+                        // `last_completion_ids` must be cleared unconditionally before
+                        // `handle_pipeline_forward_error!` can `continue 'lp`.
+                        last_completion_ids.clear();
                         let prompt_exec_time = handle_pipeline_forward_error!(
                             "prompt step",
                             prompt_exec_time,

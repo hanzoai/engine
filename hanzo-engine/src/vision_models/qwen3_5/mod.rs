@@ -437,7 +437,10 @@ impl Qwen3_5Model {
             _ => (None, None),
         };
 
-        let is_decode = !is_first_chunk
+        let is_non_paged_decode = ctx.paged_input_metadata().is_none()
+            && !seqlen_offsets.is_empty()
+            && seqlen_offsets.iter().all(|&o| o > 0);
+        let is_decode = (!is_first_chunk || is_non_paged_decode)
             && matches!(attention_mask, AttentionMask::None)
             && seq_len == 1
             && pixel_values.is_none()
@@ -470,6 +473,13 @@ impl Qwen3_5Model {
                 let rp = Tensor::from_vec(offsets, (batch_size,), &device)?;
                 decode_mrope_position_ids(&rp, deltas)?
             }
+        } else if !has_vision_grid && matches!(attention_mask, AttentionMask::None) {
+            let len = input_ids.dim(1)? as i64;
+            let rows = seqlen_offsets
+                .iter()
+                .map(|off| Tensor::arange(*off as i64, *off as i64 + len, input_ids.device()))
+                .collect::<Result<Vec<_>>>()?;
+            Tensor::stack(&rows, 0)?.unsqueeze(0)?.repeat((3, 1, 1))?
         } else {
             let mut ropeidx_attn_mask_bs = Vec::new();
             let max_seqlens = *seqlens

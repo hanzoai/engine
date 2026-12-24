@@ -1931,4 +1931,602 @@ mod tests {
         run_hybrid_concurrent_sessions_stress(&dev, DType::F32, true)?;
         Ok(())
     }
+
+    #[test]
+    fn non_paged_cache_managers_zero_aliasing_offset_zero_and_headroom() -> Result<()> {
+        use crate::kv_cache::{
+            CacheManager, EitherCache, HybridCache, HybridCacheConfig, HybridCacheManager,
+            HybridLayerCache, HybridLayerType, KvCache, NormalCache, NormalCacheManager,
+            RecurrentLayerConfig,
+        };
+        use crate::pipeline::{
+            CacheManagerMixin, GeneralMetadata, MetadataMixin, Modalities, ModelKind,
+            SupportedModality,
+        };
+        use crate::sampler::Sampler;
+        use crate::sequence::{SeqStepType, Sequence, SequenceGroup, SequenceRecognizer};
+        use hanzo_ml::IndexOp;
+        use tokio::sync::{mpsc::channel, Mutex};
+
+        struct MockPipe {
+            cache: EitherCache,
+            meta: std::sync::Arc<GeneralMetadata>,
+        }
+        impl CacheManagerMixin for MockPipe {
+            fn clone_in_cache(&self, _: &mut [&mut Sequence]) {}
+            fn clone_out_cache(&self, _: &mut [&mut Sequence]) {}
+            fn set_none_cache(&self, _: &mut [&mut Sequence], _: bool, _: bool, _: bool) {}
+            fn cache(&self) -> &EitherCache {
+                &self.cache
+            }
+        }
+        impl MetadataMixin for MockPipe {
+            fn device(&self) -> Device {
+                Device::Cpu
+            }
+            fn tokenizer(&self) -> Option<std::sync::Arc<tokenizers::Tokenizer>> {
+                None
+            }
+            fn name(&self) -> String {
+                "mock-kv-pipe".to_string()
+            }
+            fn reset_non_granular_state(&self) {}
+            fn get_metadata(&self) -> std::sync::Arc<GeneralMetadata> {
+                self.meta.clone()
+            }
+            fn device_mapper(&self) -> Option<&dyn crate::device_map::DeviceMapper> {
+                None
+            }
+        }
+
+        let make_seq = |id: usize| -> Sequence {
+            let (tx, _rx) = channel(1);
+            let sampler =
+                Sampler::new(None, 0, None, None, None, None, None, 32, 1.0, 0.0, vec![]).unwrap();
+            let group = std::sync::Arc::new(Mutex::new(SequenceGroup::new(1, false, false, None)));
+            Sequence::new_waiting(
+                vec![1, 2, 3, 4],
+                format!("s-{id}"),
+                id,
+                0,
+                1,
+                tx,
+                sampler,
+                vec![],
+                vec![],
+                None,
+                false,
+                false,
+                group,
+                0,
+                0,
+                SequenceRecognizer::None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                SeqStepType::PromptAndDecode,
+                None,
+                None,
+                None,
+                false,
+                vec![],
+            )
+        };
+
+        let dev = Device::Cpu;
+        // 1. single_seq_zero_copy_eligible MUST reject a contiguous chunk with start_offset > 0.
+        let shared_buf = Tensor::zeros((2, 1, 8, 4), DType::F32, &dev)?;
+        let chunk1 = shared_buf.chunk(2, 0)?.remove(1);
+        assert!(chunk1.is_contiguous());
+        assert!(chunk1.layout().start_offset() > 0);
+        let mut aliased_kv = KvCache::new_normal(2, 64, 8);
+        if let KvCache::Normal { k, v } = &mut aliased_kv {
+            k.all_data = Some(chunk1.clone());
+            k.current_seq_len = 8;
+            k.capacity_seq_len = 8;
+            v.all_data = Some(chunk1);
+            v.current_seq_len = 8;
+            v.capacity_seq_len = 8;
+        }
+        assert!(
+            !crate::kv_cache::single_seq_zero_copy_eligible(&aliased_kv),
+            "single_seq_zero_copy_eligible must reject start_offset > 0 views"
+        );
+
+        // 2. HybridCacheManager with BOTH H_kv = 4 (main attention) and H_kv = 1 (QSA index):
+        //    B = 4 clone_out_cache must detach every sequence to start_offset == 0 with distinct
+        //    storage, and B = 4 clone_in_cache must preallocate CACHE_GROW_SIZE headroom.
+        let mut hc = HybridCache::new(
+            HybridCacheConfig::uniform(
+                vec![
+                    HybridLayerType::Recurrent,
+                    HybridLayerType::Attention,
+                    HybridLayerType::Attention,
+                ],
+                1024,
+                RecurrentLayerConfig {
+                    conv_dim: 8,
+                    conv_width: 4,
+                    state_dims: vec![2, 4, 4],
+                    conv_dtype: DType::F32,
+                    state_dtype: DType::F32,
+                },
+            ),
+            &dev,
+        )?;
+        // Populate layer 1 (H_kv = 4) and layer 2 (H_kv = 1, QSA index) with B = 4 distinct values.
+        let k_main = Tensor::cat(
+            &[
+                &Tensor::full(1.0f32, (1, 4, 6, 8), &dev)?,
+                &Tensor::full(2.0f32, (1, 4, 6, 8), &dev)?,
+                &Tensor::full(3.0f32, (1, 4, 6, 8), &dev)?,
+                &Tensor::full(4.0f32, (1, 4, 6, 8), &dev)?,
+            ],
+            0,
+        )?;
+        let v_main = (&k_main * 10.0)?;
+        let k_qsa = Tensor::cat(
+            &[
+                &Tensor::full(11.0f32, (1, 1, 6, 8), &dev)?,
+                &Tensor::full(12.0f32, (1, 1, 6, 8), &dev)?,
+                &Tensor::full(13.0f32, (1, 1, 6, 8), &dev)?,
+                &Tensor::full(14.0f32, (1, 1, 6, 8), &dev)?,
+            ],
+            0,
+        )?;
+        let v_qsa = (&k_qsa * 10.0)?;
+        if let HybridLayerCache::Attention(kv) = &mut hc.caches[1] {
+            kv.append(&k_main, &v_main)?;
+        }
+        if let HybridLayerCache::Attention(kv) = &mut hc.caches[2] {
+            kv.append(&k_qsa, &v_qsa)?;
+        }
+
+        let hybrid_pipe = MockPipe {
+            cache: EitherCache::Hybrid(std::sync::Arc::new(std::sync::Mutex::new(hc))),
+            meta: std::sync::Arc::new(GeneralMetadata {
+                max_seq_len: 1024,
+                llg_factory: None,
+                no_kv_cache: false,
+                no_prefix_cache: true,
+                num_hidden_layers: 3,
+                eos_tok: vec![],
+                kind: ModelKind::Normal,
+                is_xlora: false,
+                activation_dtype: DType::F32,
+                sliding_window: None,
+                cache_config: None,
+                cache_engine: None,
+                model_metadata: None,
+                modalities: Modalities {
+                    input: vec![SupportedModality::Text],
+                    output: vec![SupportedModality::Text],
+                },
+                qsa_sliding_capable: false,
+            }),
+        };
+        let mut seqs = [make_seq(0), make_seq(1), make_seq(2), make_seq(3)];
+        {
+            let mut refs: Vec<&mut Sequence> = seqs.iter_mut().collect();
+            HybridCacheManager.clone_out_cache(&hybrid_pipe, &mut refs, false);
+        }
+        // Assert zero aliasing and start_offset == 0 across all 4 sequences for BOTH H_kv=4 and H_kv=1.
+        for layer_idx in [1usize, 2usize] {
+            let mut ptrs: Vec<*const hanzo_ml::Storage> = Vec::new();
+            for (s_idx, seq) in seqs.iter_mut().enumerate() {
+                let c = seq.normal_cache();
+                let KvCache::Normal { k, v } = c[layer_idx].as_ref().unwrap() else {
+                    panic!("expected Normal KvCache");
+                };
+                for t in [k.all_data.as_ref().unwrap(), v.all_data.as_ref().unwrap()] {
+                    assert!(t.is_contiguous());
+                    assert_eq!(t.layout().start_offset(), 0);
+                    let (st, _) = t.storage_and_layout();
+                    let p: *const hanzo_ml::Storage = &*st;
+                    assert!(
+                        !ptrs.contains(&p),
+                        "HybridCacheManager::clone_out_cache aliased storage for seq {s_idx} layer {layer_idx}"
+                    );
+                    ptrs.push(p);
+                }
+            }
+        }
+        // Now clone_in_cache for B = 4 and verify headroom preallocation + exact values.
+        {
+            let mut refs: Vec<&mut Sequence> = seqs.iter_mut().collect();
+            HybridCacheManager.clone_in_cache(&hybrid_pipe, &mut refs, false);
+        }
+        {
+            let hc_guard = hybrid_pipe.cache.hybrid();
+            for (layer_idx, expected_base) in [(1usize, 1.0f32), (2usize, 11.0f32)] {
+                let HybridLayerCache::Attention(KvCache::Normal { k, v }) = &hc_guard.caches[layer_idx]
+                else {
+                    panic!("expected Normal KvCache");
+                };
+                assert_eq!(k.current_seq_len, 6);
+                assert!(
+                    k.capacity_seq_len >= 6 + NormalCache::CACHE_GROW_SIZE,
+                    "HybridCacheManager::clone_in_cache must preallocate headroom"
+                );
+                let kd = k.current_data()?.unwrap();
+                let vd = v.current_data()?.unwrap();
+                for s_idx in 0..4 {
+                    let row_k: Vec<f32> = kd.i(s_idx)?.flatten_all()?.to_vec1()?;
+                    let row_v: Vec<f32> = vd.i(s_idx)?.flatten_all()?.to_vec1()?;
+                    let want = expected_base + s_idx as f32;
+                    assert!(row_k.iter().all(|&x| x == want));
+                    assert!(row_v.iter().all(|&x| x == want * 10.0));
+                }
+            }
+        }
+
+        // 3. NormalCacheManager::clone_out_cache must also detach B = 4 chunks to start_offset == 0.
+        let nc = NormalCache::new(1, 1024);
+        nc.lock().unwrap().0[0].append(&k_main, &v_main)?;
+        let normal_pipe = MockPipe {
+            cache: EitherCache::Normal(nc),
+            meta: std::sync::Arc::new(GeneralMetadata {
+                max_seq_len: 1024,
+                llg_factory: None,
+                no_kv_cache: false,
+                no_prefix_cache: true,
+                num_hidden_layers: 1,
+                eos_tok: vec![],
+                kind: ModelKind::Normal,
+                is_xlora: false,
+                activation_dtype: DType::F32,
+                sliding_window: None,
+                cache_config: None,
+                cache_engine: None,
+                model_metadata: None,
+                modalities: Modalities {
+                    input: vec![SupportedModality::Text],
+                    output: vec![SupportedModality::Text],
+                },
+                qsa_sliding_capable: false,
+            }),
+        };
+        let mut nseqs = [make_seq(10), make_seq(11), make_seq(12), make_seq(13)];
+        for s in &mut nseqs {
+            *s.normal_cache() = vec![None];
+        }
+        {
+            let mut refs: Vec<&mut Sequence> = nseqs.iter_mut().collect();
+            NormalCacheManager.clone_out_cache(&normal_pipe, &mut refs, false);
+        }
+        let mut nptrs: Vec<*const hanzo_ml::Storage> = Vec::new();
+        for (s_idx, seq) in nseqs.iter_mut().enumerate() {
+            let c = seq.normal_cache();
+            let KvCache::Normal { k, v } = c[0].as_ref().unwrap() else {
+                panic!("expected Normal KvCache");
+            };
+            for t in [k.all_data.as_ref().unwrap(), v.all_data.as_ref().unwrap()] {
+                assert!(t.is_contiguous());
+                assert_eq!(
+                    t.layout().start_offset(),
+                    0,
+                    "NormalCacheManager::clone_out_cache must detach seq {s_idx} to start_offset == 0"
+                );
+                let (st, _) = t.storage_and_layout();
+                let p: *const hanzo_ml::Storage = &*st;
+                assert!(!nptrs.contains(&p));
+                nptrs.push(p);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn non_paged_gdn_and_full_attn_batch4_heterogeneous_bit_exact_vs_serial() -> Result<()> {
+        use crate::attention::{AttentionMask, Sdpa, SdpaParams};
+        use crate::kv_cache::{KvCache, RecurrentLayerConfig, RecurrentStatePool};
+        use crate::layers_masker::{CausalMaskConfig, CausalMasker, NotACache};
+        use crate::models::gdn::{
+            forward_pooled, GatedDeltaNet, GdnInProj, PoolSlots, RmsNormGated,
+        };
+        use hanzo_ml::IndexOp;
+        use hanzo_quant::{QuantMethod, QuantMethodConfig, UnquantLinear};
+        use rand::{rngs::StdRng, Rng, SeedableRng};
+
+        let dev = Device::Cpu;
+        let mut rng = StdRng::seed_from_u64(0x5EED_4242);
+        let rand_t = |rng: &mut StdRng, shape: &[usize]| -> Result<Tensor> {
+            let n: usize = shape.iter().product();
+            let data: Vec<f32> = (0..n).map(|_| rng.random_range(-0.3f32..0.3f32)).collect();
+            Tensor::from_vec(data, shape, &dev)
+        };
+
+        // --- Part A: GDN layer + RecurrentStatePool (batch_size = 4 heterogeneous lengths) ---
+        let (hidden, k_heads, v_heads, kd, vd, conv_k) = (16usize, 2usize, 4usize, 4usize, 4usize, 4usize);
+        let key_dim = k_heads * kd;
+        let val_dim = v_heads * vd;
+        let conv_dim = 2 * key_dim + val_dim;
+        let mk_lin = |rng: &mut StdRng, out_d: usize, in_d: usize| -> Result<std::sync::Arc<dyn hanzo_quant::QuantMethod>> {
+            let w = rand_t(rng, &[out_d, in_d])?;
+            Ok(std::sync::Arc::new(UnquantLinear::new(
+                QuantMethodConfig::Unquantized(hanzo_nn::Linear::new(w, None)),
+            )?))
+        };
+        let a_log = rand_t(&mut rng, &[v_heads])?;
+        let dt_bias = rand_t(&mut rng, &[v_heads])?;
+        let gdn = GatedDeltaNet {
+            in_proj: GdnInProj::Split {
+                qkv: mk_lin(&mut rng, conv_dim, hidden)?,
+                z: mk_lin(&mut rng, val_dim, hidden)?,
+                b: mk_lin(&mut rng, v_heads, hidden)?,
+                a: mk_lin(&mut rng, v_heads, hidden)?,
+            },
+            conv1d_weight: rand_t(&mut rng, &[conv_dim, 1, conv_k])?,
+            a_log: a_log.clone(),
+            neg_exp_a: a_log.exp()?.neg()?,
+            dt_bias: dt_bias.clone(),
+            dt_bias_f32: dt_bias,
+            norm: RmsNormGated::from_weight(Tensor::ones(vd, DType::F32, &dev)?, 1e-6),
+            out_proj: mk_lin(&mut rng, hidden, val_dim)?,
+            num_k_heads: k_heads,
+            num_v_heads: v_heads,
+            head_k_dim: kd,
+            head_v_dim: vd,
+            key_dim,
+            value_dim: val_dim,
+            conv_kernel_size: conv_k,
+        };
+        let rec_cfg = RecurrentLayerConfig {
+            conv_dim,
+            conv_width: conv_k,
+            state_dims: vec![v_heads, kd, vd],
+            conv_dtype: DType::F32,
+            state_dtype: DType::F32,
+        };
+        let lens = [3usize, 5, 7, 9];
+        let prompt_xs: Vec<Tensor> = lens
+            .iter()
+            .map(|&l| rand_t(&mut rng, &[1, l, hidden]))
+            .collect::<Result<_>>()?;
+        let decode_xs: Vec<Vec<Tensor>> = (0..4)
+            .map(|_| (0..6).map(|_| rand_t(&mut rng, &[1, 1, hidden])).collect::<Result<Vec<_>>>())
+            .collect::<Result<_>>()?;
+
+        // Serial B=1 reference for each of the 4 heterogeneous sequences.
+        let mut gdn_ref: Vec<Vec<Vec<f32>>> = Vec::new();
+        for s in 0..4 {
+            let mut pool = RecurrentStatePool::new(rec_cfg.clone(), &dev)?;
+            let slot = pool.allocate().unwrap();
+            let mut outs = Vec::new();
+            let y0 = forward_pooled(&mut pool, PoolSlots::One { slot, offset: 0 }, 0, false, |c| {
+                gdn.forward(&prompt_xs[s], c)
+            })?;
+            outs.push(y0.flatten_all()?.to_vec1::<f32>()?);
+            let mut off = lens[s];
+            for dx in &decode_xs[s] {
+                let y = forward_pooled(&mut pool, PoolSlots::One { slot, offset: off }, 0, false, |c| {
+                    gdn.forward(dx, c)
+                })?;
+                outs.push(y.flatten_all()?.to_vec1::<f32>()?);
+                off += 1;
+            }
+            gdn_ref.push(outs);
+        }
+
+        // Batched B=4 pool with interleaved prefill + contiguous [0,1,2,3] + permuted [3,1,0,2] decode.
+        let mut shared_pool = RecurrentStatePool::new(rec_cfg, &dev)?;
+        let slots: Vec<u32> = (0..4).map(|_| shared_pool.allocate().unwrap() as u32).collect();
+        let mut gdn_got: Vec<Vec<Vec<f32>>> = vec![Vec::new(); 4];
+        for s in 0..4 {
+            let y0 = forward_pooled(
+                &mut shared_pool,
+                PoolSlots::One {
+                    slot: slots[s] as usize,
+                    offset: 0,
+                },
+                0,
+                false,
+                |c| gdn.forward(&prompt_xs[s], c),
+            )?;
+            gdn_got[s].push(y0.flatten_all()?.to_vec1::<f32>()?);
+        }
+        let orders: [[usize; 4]; 6] = [
+            [0, 1, 2, 3],
+            [3, 1, 0, 2],
+            [2, 0, 3, 1],
+            [1, 3, 2, 0],
+            [0, 1, 2, 3],
+            [3, 2, 1, 0],
+        ];
+        for (step, order) in orders.iter().enumerate() {
+            let batch_x = Tensor::cat(
+                &order.iter().map(|&s| &decode_xs[s][step]).collect::<Vec<_>>(),
+                0,
+            )?;
+            let host_slots: Vec<u32> = order.iter().map(|&s| slots[s]).collect();
+            let dev_slots = Tensor::from_vec(host_slots.clone(), (4,), &dev)?;
+            let y = forward_pooled(
+                &mut shared_pool,
+                PoolSlots::Many {
+                    device: &dev_slots,
+                    host: &host_slots,
+                },
+                0,
+                false,
+                |c| gdn.forward(&batch_x, c),
+            )?;
+            for (row, &s) in order.iter().enumerate() {
+                gdn_got[s].push(y.i(row)?.flatten_all()?.to_vec1::<f32>()?);
+            }
+        }
+        for s in 0..4 {
+            for (step, (got, want)) in gdn_got[s].iter().zip(&gdn_ref[s]).enumerate() {
+                let max_diff = got
+                    .iter()
+                    .zip(want)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    max_diff <= 1e-6,
+                    "GDN batch_size=4 seq {s} step {step} diverged from serial B=1: max_abs_diff={max_diff:.3e}"
+                );
+            }
+        }
+
+        // --- Part B: Full-Attention (KvCache + CausalMasker + Sdpa) batch_size = 4 heterogeneous ---
+        let (n_q, n_kv, hd) = (4usize, 2usize, 8usize);
+        let sdpa_params = SdpaParams {
+            n_kv_groups: n_q / n_kv,
+            softcap: None,
+            softmax_scale: 1.0 / (hd as f32).sqrt(),
+            sliding_window: None,
+            sinks: None,
+        };
+        // 4 heterogeneous prompt lengths (3, 5, 7, 9); shorter sequences decode until they catch up
+        // and join the same batched KvCache (matching DefaultScheduler's bucketing lifecycle).
+        let total_len = 13usize;
+        let q_all: Vec<Tensor> = (0..4)
+            .map(|_| rand_t(&mut rng, &[1, n_q, total_len, hd]))
+            .collect::<Result<_>>()?;
+        let k_all: Vec<Tensor> = (0..4)
+            .map(|_| rand_t(&mut rng, &[1, n_kv, total_len, hd]))
+            .collect::<Result<_>>()?;
+        let v_all: Vec<Tensor> = (0..4)
+            .map(|_| rand_t(&mut rng, &[1, n_kv, total_len, hd]))
+            .collect::<Result<_>>()?;
+
+        // Serial B=1 reference for each of the 4 sequences.
+        let mut attn_ref: Vec<Vec<Vec<f32>>> = Vec::new();
+        for s in 0..4 {
+            let mut kv = KvCache::new_normal(2, 64, 16);
+            let p_len = lens[s];
+            let mut outs = Vec::new();
+            let q0 = q_all[s].narrow(2, 0, p_len)?;
+            let k0 = k_all[s].narrow(2, 0, p_len)?;
+            let v0 = v_all[s].narrow(2, 0, p_len)?;
+            let (kc, vc) = kv.append(&k0, &v0)?;
+            let dummy_ids = Tensor::zeros((1, p_len), DType::U32, &dev)?;
+            let mask = CausalMasker.make_causal_mask(
+                &dummy_ids,
+                &NotACache,
+                DType::F32,
+                &CausalMaskConfig::gguf(),
+            )?;
+            let y0 = Sdpa.run_attention(&q0, &kc, &vc, &mask, None, &sdpa_params)?;
+            outs.push(y0.flatten_all()?.to_vec1::<f32>()?);
+            for t in p_len..total_len {
+                let qt = q_all[s].narrow(2, t, 1)?;
+                let kt = k_all[s].narrow(2, t, 1)?;
+                let vt = v_all[s].narrow(2, t, 1)?;
+                let (kc, vc) = kv.append(&kt, &vt)?;
+                let yt = Sdpa.run_attention(&qt, &kc, &vc, &AttentionMask::None, None, &sdpa_params)?;
+                outs.push(yt.flatten_all()?.to_vec1::<f32>()?);
+            }
+            attn_ref.push(outs);
+        }
+
+        // Batched non-paged execution matching DefaultScheduler: prefill heterogeneous lengths,
+        // merge into B=2 -> B=3 -> B=4 with headroom preallocation & detached clone_out_cache.
+        let mut per_seq_kv: Vec<KvCache> = (0..4).map(|_| KvCache::new_normal(2, 64, 16)).collect();
+        let mut pos = vec![0usize; 4];
+        let mut attn_got: Vec<Vec<Vec<f32>>> = vec![Vec::new(); 4];
+        for s in 0..4 {
+            let p_len = lens[s];
+            let q0 = q_all[s].narrow(2, 0, p_len)?;
+            let k0 = k_all[s].narrow(2, 0, p_len)?;
+            let v0 = v_all[s].narrow(2, 0, p_len)?;
+            let (kc, vc) = per_seq_kv[s].append(&k0, &v0)?;
+            let dummy_ids = Tensor::zeros((1, p_len), DType::U32, &dev)?;
+            let mask = CausalMasker.make_causal_mask(
+                &dummy_ids,
+                &NotACache,
+                DType::F32,
+                &CausalMaskConfig::gguf(),
+            )?;
+            let y0 = Sdpa.run_attention(&q0, &kc, &vc, &mask, None, &sdpa_params)?;
+            attn_got[s].push(y0.flatten_all()?.to_vec1::<f32>()?);
+            pos[s] = p_len;
+        }
+        // Step shortest bucket(s) until all 4 sequences reach total_len, merging into B=4 at t=9..13.
+        while pos.iter().any(|&p| p < total_len) {
+            let min_p = pos.iter().copied().filter(|&p| p < total_len).min().unwrap();
+            let batch: Vec<usize> = (0..4).filter(|&s| pos[s] == min_p).collect();
+            let b = batch.len();
+            // Build batched KV with headroom (mirrors fixed HybridCacheManager::clone_in_cache).
+            let cap = (min_p + 16).min(64);
+            let bk = Tensor::zeros((b, n_kv, cap, hd), DType::F32, &dev)?;
+            let bv = Tensor::zeros((b, n_kv, cap, hd), DType::F32, &dev)?;
+            for (row, &s) in batch.iter().enumerate() {
+                let sk = per_seq_kv[s].k()?.unwrap().contiguous()?;
+                let sv = per_seq_kv[s].v()?.unwrap().contiguous()?;
+                bk.narrow(0, row, 1)?.slice_set(&sk, 2, 0)?;
+                bv.narrow(0, row, 1)?.slice_set(&sv, 2, 0)?;
+            }
+            let mut active = KvCache::new_normal(2, 64, cap);
+            if let KvCache::Normal { k, v } = &mut active {
+                k.all_data = Some(bk);
+                k.current_seq_len = min_p;
+                k.capacity_seq_len = cap;
+                v.all_data = Some(bv);
+                v.current_seq_len = min_p;
+                v.capacity_seq_len = cap;
+            }
+            let qt = Tensor::cat(
+                &batch
+                    .iter()
+                    .map(|&s| q_all[s].narrow(2, min_p, 1))
+                    .collect::<Result<Vec<_>>>()?,
+                0,
+            )?;
+            let kt = Tensor::cat(
+                &batch
+                    .iter()
+                    .map(|&s| k_all[s].narrow(2, min_p, 1))
+                    .collect::<Result<Vec<_>>>()?,
+                0,
+            )?;
+            let vt = Tensor::cat(
+                &batch
+                    .iter()
+                    .map(|&s| v_all[s].narrow(2, min_p, 1))
+                    .collect::<Result<Vec<_>>>()?,
+                0,
+            )?;
+            let (kc, vc) = active.append(&kt, &vt)?;
+            let yt = Sdpa.run_attention(&qt, &kc, &vc, &AttentionMask::None, None, &sdpa_params)?;
+            let k_chunks = kc.chunk(b, 0)?;
+            let v_chunks = vc.chunk(b, 0)?;
+            for (row, &s) in batch.iter().enumerate() {
+                attn_got[s].push(yt.i(row)?.flatten_all()?.to_vec1::<f32>()?);
+                let sk = k_chunks[row].force_contiguous()?;
+                let sv = v_chunks[row].force_contiguous()?;
+                assert_eq!(sk.layout().start_offset(), 0);
+                assert_eq!(sv.layout().start_offset(), 0);
+                if let KvCache::Normal { k, v } = &mut per_seq_kv[s] {
+                    k.all_data = Some(sk);
+                    k.current_seq_len = min_p + 1;
+                    k.capacity_seq_len = min_p + 1;
+                    v.all_data = Some(sv);
+                    v.current_seq_len = min_p + 1;
+                    v.capacity_seq_len = min_p + 1;
+                }
+                pos[s] += 1;
+            }
+        }
+        for s in 0..4 {
+            assert_eq!(attn_got[s].len(), attn_ref[s].len());
+            for (step, (got, want)) in attn_got[s].iter().zip(&attn_ref[s]).enumerate() {
+                let max_diff = got
+                    .iter()
+                    .zip(want)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert_eq!(
+                    max_diff, 0.0,
+                    "Full-Attention batch_size=4 seq {s} step {step} diverged from serial B=1: max_abs_diff={max_diff:.3e}"
+                );
+            }
+        }
+        Ok(())
+    }
 }

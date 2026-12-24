@@ -1952,7 +1952,9 @@ impl<'a> Pair<'a> {
         match self {
             Self::Eager(k, v) => {
                 let cache = if key { k } else { v };
-                Ok(Some(cache.index_select(tokens_gpu, 2)?.squeeze(0)?))
+                Ok(Some(
+                    cache.contiguous()?.index_select(tokens_gpu, 2)?.squeeze(0)?,
+                ))
             }
             Self::Paged {
                 k,
@@ -1994,7 +1996,7 @@ impl<'a> Pair<'a> {
         match (self, at) {
             (Self::Eager(k, v), At::Eager(ids)) => {
                 let cache = if key { k } else { v };
-                cache.index_select(ids, 2)?.squeeze(0)
+                cache.contiguous()?.index_select(ids, 2)?.squeeze(0)
             }
             (
                 Self::Paged {

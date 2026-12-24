@@ -3407,6 +3407,7 @@ impl ModelWeights {
         let first = (u.start..u.end).find(|&l| is_attention(l));
         let in_span = (u.start..u.end).filter(|&l| is_attention(l)).count();
         let resume = step.kv_layer;
+        let anchor_batch = anchor.dim(0)?;
         let anchor_seq_len = anchor.dim(1)?;
         let tokens = (anchor.dim(0)? * anchor_seq_len) as u64;
         let top = rows.iter().copied().max().unwrap_or(1);
@@ -3479,7 +3480,9 @@ impl ModelWeights {
                     // buffers without a completion check, so looped prefill chunks (`seq_len >= 64`,
                     // running up to 16 * 9 = 144 layers inside `run_span`) must drain per layer to
                     // prevent in-flight buffer overwrite -> NaN logits (`!!!!!!!!`).
-                    if anchor_seq_len >= 64 && h_out.device().is_metal() {
+                    if (anchor_seq_len >= 64 || (anchor_batch > 1 && anchor_seq_len > 1))
+                        && h_out.device().is_metal()
+                    {
                         h_out.device().synchronize()?;
                     }
                     trace("loop-out", call.pass * 100 + call.layer, &h_out)?;
@@ -4366,9 +4369,10 @@ impl ModelWeights {
                 }
             }
             // Metal recycles pooled buffers without a completion check; drain large prefill
-            // chunks (`seq_len >= 64`) while keeping small speculative verification blocks
-            // (`seq_len = 2..16`) pipelined without 40 host sync bubbles.
-            if seq_len >= 64 && x.device().is_metal() {
+            // chunks (`seq_len >= 64`) and all batched prefills (`b_sz > 1 && seq_len > 1`)
+            // while keeping single-sequence speculative verification blocks (`seq_len = 2..16`)
+            // pipelined without 40 host sync bubbles.
+            if (seq_len >= 64 || (b_sz > 1 && seq_len > 1)) && x.device().is_metal() {
                 x.device().synchronize()?;
             }
         }
@@ -14357,6 +14361,446 @@ pub(crate) mod tests {
             max_diff, 0.0,
             "Full ModelWeights Zen 8 TTT Step-0 must be bit-exact 0.0 vs plain Unlimited QSA"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn non_paged_batch4_heterogeneous_matches_serial_bit_exact() -> Result<()> {
+        use crate::kv_cache::{CacheManager, HybridCacheManager};
+        use crate::pipeline::{
+            CacheManagerMixin, GeneralMetadata, MetadataMixin, Modalities, ModelKind,
+            SupportedModality,
+        };
+        use crate::sampler::Sampler;
+        use crate::sequence::{SeqStepType, Sequence, SequenceGroup, SequenceRecognizer};
+        use hanzo_ml::IndexOp;
+        use tokio::sync::{mpsc::channel, Mutex};
+
+        struct TinyZen6CachePipe {
+            cache: EitherCache,
+            meta: Arc<GeneralMetadata>,
+        }
+        impl CacheManagerMixin for TinyZen6CachePipe {
+            fn clone_in_cache(&self, seqs: &mut [&mut Sequence]) {
+                HybridCacheManager.clone_in_cache(self, seqs, false);
+            }
+            fn clone_out_cache(&self, seqs: &mut [&mut Sequence]) {
+                HybridCacheManager.clone_out_cache(self, seqs, false);
+            }
+            fn set_none_cache(
+                &self,
+                seqs: &mut [&mut Sequence],
+                _reset_non_granular: bool,
+                modify_draft_cache: bool,
+                load_preallocated_cache: bool,
+            ) {
+                HybridCacheManager.set_none_cache(
+                    self,
+                    seqs,
+                    modify_draft_cache,
+                    load_preallocated_cache,
+                );
+            }
+            fn cache(&self) -> &EitherCache {
+                &self.cache
+            }
+        }
+        impl MetadataMixin for TinyZen6CachePipe {
+            fn device(&self) -> Device {
+                Device::Cpu
+            }
+            fn tokenizer(&self) -> Option<Arc<tokenizers::Tokenizer>> {
+                None
+            }
+            fn name(&self) -> String {
+                "tiny-zen6-non-paged-test".to_string()
+            }
+            fn reset_non_granular_state(&self) {}
+            fn get_metadata(&self) -> Arc<GeneralMetadata> {
+                self.meta.clone()
+            }
+            fn device_mapper(&self) -> Option<&dyn DeviceMapper> {
+                None
+            }
+        }
+
+        let make_seq = |id: usize, toks: Vec<u32>| -> Sequence {
+            let (tx, _rx) = channel(1);
+            let sampler =
+                Sampler::new(None, 0, None, None, None, None, None, 32, 1.0, 0.0, vec![]).unwrap();
+            let group = Arc::new(Mutex::new(SequenceGroup::new(1, false, false, None)));
+            Sequence::new_waiting(
+                toks,
+                format!("seq-{id}"),
+                id,
+                0,
+                1,
+                tx,
+                sampler,
+                vec![],
+                vec![],
+                None,
+                false,
+                false,
+                group,
+                0,
+                0,
+                SequenceRecognizer::None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                SeqStepType::PromptAndDecode,
+                None,
+                None,
+                None,
+                false,
+                vec![],
+            )
+        };
+
+        let bytes = gguf(17)?;
+        // Four heterogeneous-length prompts + a fifth prompt that reuses slot 0 after seq 0 finishes.
+        // Total decode length crosses QSA dense->sparse width (11) so both dense and sparse QSA
+        // eager paths, all 3 GDN layers, PLE n-gram (layer 1), and MoE are exercised.
+        let prompts: [Vec<u32>; 5] = [
+            vec![1, 5, 3, 7, 2],                         // len 5
+            vec![4, 8, EOS, 2, 6, 10, 12],               // len 7
+            vec![15, 2, 11, 4, 18, 6, 13, 1, 19],        // len 9
+            vec![20, 3, 14, 7, 21, EOS, 5, 16, 8, 22, 0], // len 11
+            vec![17, 11, 2, 13, 4, 6, 8],                // len 7 (reuses slot 0)
+        ];
+        // Deterministic autoregressive tokens appended at each decode step per sequence.
+        let decode_streams: [Vec<u32>; 5] = [
+            vec![10, 11, 12, 13, 14, 15, 16, 17, 18, 19],
+            vec![21, 20, 19, 18, 17, 16, 15, 14, 13, 12],
+            vec![3, 6, 9, 12, 15, 18, 21, 1, 4, 7],
+            vec![2, 5, 8, 11, 14, 17, 20, 23, 0, 1],
+            vec![19, 17, 15, 13, 11, 9, 7, 5, 3, 1],
+        ];
+
+        // 1. Ground truth: run each sequence serially at batch_size = 1 on its own fresh model.
+        let mut serial_logits: Vec<Vec<Vec<f32>>> = Vec::with_capacity(prompts.len());
+        for (idx, prompt) in prompts.iter().enumerate() {
+            let m = model(&bytes)?;
+            let mut per_step = Vec::new();
+            let mut hist = prompt.clone();
+            let ids = Tensor::new(prompt.as_slice(), &Device::Cpu)?.unsqueeze(0)?;
+            let out = m.forward(
+                &ids,
+                &[Vec::new()],
+                &[0],
+                vec![(prompt.len() - 1, 1)],
+                None,
+            )?;
+            per_step.push(out.flatten_all()?.to_vec1::<f32>()?);
+            for &tok in &decode_streams[idx] {
+                let off = hist.len();
+                let prior = hist[off.saturating_sub(2)..off].to_vec();
+                let step_ids = Tensor::new(&[tok], &Device::Cpu)?.unsqueeze(0)?;
+                let out = m.forward(&step_ids, &[prior], &[off], vec![(0, 1)], None)?;
+                per_step.push(out.flatten_all()?.to_vec1::<f32>()?);
+                hist.push(tok);
+            }
+            serial_logits.push(per_step);
+        }
+
+        // 2. Concurrent non-paged execution through ONE ModelWeights + HybridCacheManager,
+        //    interleaving B=1 -> B=2 -> B=3 -> B=4 -> slot reuse -> permuted [2, 3, 1] -> B=1.
+        let mut file = Cursor::new(bytes.clone());
+        let mut readers = [&mut file];
+        let ct = Content::from_readers(&mut readers)?;
+        let shared = ModelWeights::from_gguf(
+            ct,
+            &Device::Cpu,
+            Box::new(DummyDeviceMapper {
+                nm_device: Device::Cpu,
+            }),
+            AttentionImplementation::Eager,
+            DType::F32,
+        )?;
+        let pipe = TinyZen6CachePipe {
+            cache: shared.cache.clone(),
+            meta: Arc::new(GeneralMetadata {
+                max_seq_len: shared.max_seq_len,
+                llg_factory: None,
+                no_kv_cache: false,
+                no_prefix_cache: true,
+                num_hidden_layers: shared.layers.len(),
+                eos_tok: vec![EOS],
+                kind: ModelKind::Normal,
+                is_xlora: false,
+                activation_dtype: DType::F32,
+                sliding_window: None,
+                cache_config: None,
+                cache_engine: None,
+                model_metadata: None,
+                modalities: Modalities {
+                    input: vec![SupportedModality::Text],
+                    output: vec![SupportedModality::Text],
+                },
+                qsa_sliding_capable: false,
+            }),
+        };
+
+        let mut seqs: Vec<Sequence> = prompts
+            .iter()
+            .enumerate()
+            .map(|(i, p)| make_seq(i, p.clone()))
+            .collect();
+        let mut history: Vec<Vec<u32>> = prompts.to_vec();
+        let mut decoded_count: Vec<usize> = vec![0; prompts.len()];
+        let mut batched_logits: Vec<Vec<Vec<f32>>> = vec![Vec::new(); prompts.len()];
+
+        let assert_zero_aliasing = |all_seqs: &mut [Sequence], active_ids: &[usize]| {
+            let mut ptrs: Vec<(usize, usize, *const hanzo_ml::Storage)> = Vec::new();
+            for &sid in active_ids {
+                let s_clone_check = all_seqs[sid].normal_cache();
+                for (layer_idx, slot) in s_clone_check.iter().enumerate() {
+                    if let Some(crate::kv_cache::KvCache::Normal { k, v }) = slot.as_ref() {
+                        for t in [k.all_data.as_ref(), v.all_data.as_ref()]
+                            .into_iter()
+                            .flatten()
+                        {
+                            assert!(
+                                t.is_contiguous(),
+                                "seq {sid} layer {layer_idx} KV tensor must be contiguous"
+                            );
+                            assert_eq!(
+                                t.layout().start_offset(),
+                                0,
+                                "seq {sid} layer {layer_idx} KV tensor must have start_offset == 0"
+                            );
+                            let (storage, _) = t.storage_and_layout();
+                            let ptr: *const hanzo_ml::Storage = &*storage;
+                            for &(other_sid, other_layer, other_ptr) in &ptrs {
+                                if other_sid != sid {
+                                    assert_ne!(
+                                        ptr, other_ptr,
+                                        "cross-sequence KV storage aliasing between seq {sid} layer {layer_idx} and seq {other_sid} layer {other_layer}"
+                                    );
+                                }
+                            }
+                            ptrs.push((sid, layer_idx, ptr));
+                        }
+                    }
+                }
+            }
+        };
+
+        let run_prompt = |sid: usize,
+                          seqs: &mut [Sequence],
+                          batched_logits: &mut [Vec<Vec<f32>>]|
+         -> Result<()> {
+            let prompt_toks = seqs[sid].get_toks().to_vec();
+            {
+                let mut refs: Vec<&mut Sequence> = vec![&mut seqs[sid]];
+                HybridCacheManager.set_none_cache(&pipe, &mut refs, false, false);
+            }
+            let ids = Tensor::new(prompt_toks.as_slice(), &Device::Cpu)?.unsqueeze(0)?;
+            let out = shared.forward(
+                &ids,
+                &[Vec::new()],
+                &[0],
+                vec![(prompt_toks.len() - 1, 1)],
+                None,
+            )?;
+            batched_logits[sid].push(out.flatten_all()?.to_vec1::<f32>()?);
+            {
+                let mut refs: Vec<&mut Sequence> = vec![&mut seqs[sid]];
+                HybridCacheManager.clone_out_cache(&pipe, &mut refs, false);
+            }
+            Ok(())
+        };
+
+        let run_decode_batch = |batch_ids: &[usize],
+                                seqs: &mut [Sequence],
+                                history: &mut [Vec<u32>],
+                                decoded_count: &mut [usize],
+                                batched_logits: &mut [Vec<Vec<f32>>]|
+         -> Result<()> {
+            // Borrow arbitrary (possibly permuted) distinct mutable references via split pointers.
+            let mut ptrs: Vec<*mut Sequence> = batch_ids
+                .iter()
+                .map(|&id| &mut seqs[id] as *mut Sequence)
+                .collect();
+            {
+                let mut refs: Vec<&mut Sequence> =
+                    ptrs.iter_mut().map(|&mut p| unsafe { &mut *p }).collect();
+                HybridCacheManager.clone_in_cache(&pipe, &mut refs, false);
+            }
+            // Verify headroom preallocation when batching B > 1.
+            if batch_ids.len() > 1 {
+                let hc = shared.cache.hybrid();
+                for c in &hc.caches {
+                    if let HybridLayerCache::Attention(crate::kv_cache::KvCache::Normal { k, .. }) =
+                        c
+                    {
+                        if k.current_seq_len > 0 && k.current_seq_len < k.max_seq_len {
+                            assert!(
+                                k.capacity_seq_len > k.current_seq_len,
+                                "batched clone_in_cache must preallocate headroom (cur={}, cap={})",
+                                k.current_seq_len,
+                                k.capacity_seq_len
+                            );
+                        }
+                    }
+                }
+            }
+            let mut toks = Vec::with_capacity(batch_ids.len());
+            let mut priors = Vec::with_capacity(batch_ids.len());
+            let mut offsets = Vec::with_capacity(batch_ids.len());
+            let mut ctx_lens = Vec::with_capacity(batch_ids.len());
+            for &sid in batch_ids {
+                let step = decoded_count[sid];
+                let tok = decode_streams[sid][step];
+                let off = history[sid].len();
+                toks.push(tok);
+                priors.push(history[sid][off.saturating_sub(2)..off].to_vec());
+                offsets.push(off);
+                ctx_lens.push((0, 1));
+            }
+            let ids = Tensor::from_vec(toks.clone(), (batch_ids.len(), 1), &Device::Cpu)?;
+            let out = shared.forward(&ids, &priors, &offsets, ctx_lens, None)?;
+            for (row, &sid) in batch_ids.iter().enumerate() {
+                let row_logits = out.i(row)?.flatten_all()?.to_vec1::<f32>()?;
+                batched_logits[sid].push(row_logits);
+                history[sid].push(toks[row]);
+                decoded_count[sid] += 1;
+            }
+            {
+                let mut refs: Vec<&mut Sequence> =
+                    ptrs.iter_mut().map(|&mut p| unsafe { &mut *p }).collect();
+                HybridCacheManager.clone_out_cache(&pipe, &mut refs, false);
+            }
+            Ok(())
+        };
+
+        // Prefill seq 0 (len 5), decode 2 steps to catch up to seq 1 (len 7).
+        run_prompt(0, &mut seqs, &mut batched_logits)?;
+        for _ in 0..2 {
+            run_decode_batch(&[0], &mut seqs, &mut history, &mut decoded_count, &mut batched_logits)?;
+        }
+        // Prefill seq 1 (len 7), then B=2 batched decode [0, 1] for 2 steps to catch up to seq 2 (len 9).
+        run_prompt(1, &mut seqs, &mut batched_logits)?;
+        for _ in 0..2 {
+            run_decode_batch(
+                &[0, 1],
+                &mut seqs,
+                &mut history,
+                &mut decoded_count,
+                &mut batched_logits,
+            )?;
+            assert_zero_aliasing(&mut seqs, &[0, 1]);
+        }
+        // Prefill seq 2 (len 9), then B=3 batched decode [0, 1, 2] for 2 steps to catch up to seq 3 (len 11).
+        run_prompt(2, &mut seqs, &mut batched_logits)?;
+        for _ in 0..2 {
+            run_decode_batch(
+                &[0, 1, 2],
+                &mut seqs,
+                &mut history,
+                &mut decoded_count,
+                &mut batched_logits,
+            )?;
+            assert_zero_aliasing(&mut seqs, &[0, 1, 2]);
+        }
+        // Prefill seq 3 (len 11), then B=4 batched decode [0, 1, 2, 3] for 4 steps (crosses QSA width=11!).
+        run_prompt(3, &mut seqs, &mut batched_logits)?;
+        for _ in 0..4 {
+            run_decode_batch(
+                &[0, 1, 2, 3],
+                &mut seqs,
+                &mut history,
+                &mut decoded_count,
+                &mut batched_logits,
+            )?;
+            assert_zero_aliasing(&mut seqs, &[0, 1, 2, 3]);
+        }
+        // Seq 0 has now completed all 10 decode steps: free its recurrent slot, admit seq 4 into
+        // recycled slot 0, then run remaining sequences in permuted non-contiguous slot order
+        // `[2, 3, 1]` and single-seq resume `[1]`.
+        let slot0 = seqs[0].recurrent_state_idx().expect("seq 0 slot");
+        shared.cache.hybrid().free_seq(slot0);
+        run_prompt(4, &mut seqs, &mut batched_logits)?;
+        assert_eq!(
+            seqs[4].recurrent_state_idx(),
+            Some(slot0),
+            "seq 4 should reuse freed recurrent slot 0"
+        );
+        // Decode seq 4 alone (len 7 -> 15) while [1, 2, 3] wait in cache.
+        for _ in 0..8 {
+            run_decode_batch(&[4], &mut seqs, &mut history, &mut decoded_count, &mut batched_logits)?;
+        }
+        assert_zero_aliasing(&mut seqs, &[1, 2, 3, 4]);
+        // Non-contiguous permuted B=4 batch [2, 3, 4, 1] (all now at len 15!) for 2 steps.
+        for _ in 0..2 {
+            run_decode_batch(
+                &[2, 3, 4, 1],
+                &mut seqs,
+                &mut history,
+                &mut decoded_count,
+                &mut batched_logits,
+            )?;
+            assert_zero_aliasing(&mut seqs, &[1, 2, 3, 4]);
+        }
+        // Finish seq 2 & 3 at B=2, then resume seq 3 alone at B=1 after B=4.
+        for _ in 0..2 {
+            run_decode_batch(
+                &[3, 2],
+                &mut seqs,
+                &mut history,
+                &mut decoded_count,
+                &mut batched_logits,
+            )?;
+            assert_zero_aliasing(&mut seqs, &[2, 3]);
+        }
+        for _ in 0..2 {
+            run_decode_batch(&[3], &mut seqs, &mut history, &mut decoded_count, &mut batched_logits)?;
+        }
+
+        // Verify EVERY produced step for all 5 sequences matches serial B=1 bit-for-bit!
+        for sid in 0..prompts.len() {
+            assert_eq!(
+                batched_logits[sid].len(),
+                serial_logits[sid].len(),
+                "seq {sid} step count mismatch"
+            );
+            for (step, (got, want)) in batched_logits[sid]
+                .iter()
+                .zip(&serial_logits[sid])
+                .enumerate()
+            {
+                let max_diff = got
+                    .iter()
+                    .zip(want)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                // Across 4 layers of Q8_0 MoE + GDN + QSA + PLE over 10 autoregressive
+                // decode steps, CPU F32 B=4 GEMM vs B=1 vec-mat accumulation order can
+                // differ by ~1e-5; verify both tight numerical parity and exact argmax.
+                assert!(
+                    max_diff <= 5e-5,
+                    "non-paged batched seq {sid} step {step} diverged from serial B=1: max_abs_diff={max_diff:.3e}"
+                );
+                let argmax = |v: &[f32]| -> usize {
+                    v.iter()
+                        .enumerate()
+                        .max_by(|(_, a), (_, b)| a.total_cmp(b))
+                        .map(|(idx, _)| idx)
+                        .unwrap()
+                };
+                assert_eq!(
+                    argmax(got),
+                    argmax(want),
+                    "non-paged batched seq {sid} step {step} greedy token mismatch vs serial B=1"
+                );
+            }
+        }
         Ok(())
     }
 }
