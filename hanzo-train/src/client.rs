@@ -311,10 +311,10 @@ impl TrainingClient {
             let ka = format!("{}.lora_A.weight", delta.name);
             let kb = format!("{}.lora_B.weight", delta.name);
             if let (Some(va), Some(vb)) = (data.get(&ka), data.get(&kb)) {
-                let a_f32 = va.as_tensor().detach().to_dtype(DType::F32)?;
-                let b_f32 = vb.as_tensor().detach().to_dtype(DType::F32)?;
-                let btb = b_f32.t()?.matmul(&b_f32)?;
-                let aat = a_f32.matmul(&a_f32.t()?)?;
+                let a_f32 = va.as_tensor().detach().to_dtype(DType::F32)?.contiguous()?;
+                let b_f32 = vb.as_tensor().detach().to_dtype(DType::F32)?.contiguous()?;
+                let btb = b_f32.t()?.contiguous()?.matmul(&b_f32)?;
+                let aat = a_f32.matmul(&a_f32.t()?.contiguous()?)?;
                 let frob_sq = (btb * aat)?.sum_all()?;
                 entries.push((delta, vb));
                 frob_sq_tensors.push(frob_sq);
