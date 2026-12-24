@@ -210,8 +210,25 @@ pub struct AdmissionPolicy {
 }
 
 impl AdmissionPolicy {
+    /// Default post-`MemAvailable` OS burst safety margin on Linux unified-memory hosts.
+    ///
+    /// On Linux, `/proc/meminfo` `MemAvailable` already excludes kernel wired pages and every
+    /// running host service (`k3s`, `hanzod`, `sshd`, `sqld`, desktop). Subtracting a large
+    /// static `max(24 GiB, total / 5)` reserve double-counted running host services and
+    /// spuriously denied valid loads on 121.7 GiB GB10 / Strix Halo hosts. Reserve
+    /// `max(4 GiB, total / 16)` capped at `12 GiB` on `>= 16 GiB` hosts (`4 GiB` on 16–64 GiB,
+    /// `7.61 GiB` on 121.7 GiB, `8 GiB` on 128 GiB, `12 GiB` on `>= 192 GiB`), and `total / 4`
+    /// below `16 GiB`.
+    #[cfg(any(not(target_os = "macos"), test))]
+    pub(crate) fn default_linux_infra_reserve_bytes(total_bytes: usize) -> usize {
+        if total_bytes >= 16 * GIB {
+            (4 * GIB).max(total_bytes / 16).min(12 * GIB)
+        } else {
+            total_bytes / 4
+        }
+    }
+
     /// Derives the enforceable policy for a unified-memory host from its physical RAM.
-    #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
     pub fn for_host(phys: PhysicalMemory) -> Self {
         #[cfg(target_os = "macos")]
         let default_reserve = if phys.total_bytes >= 16 * GIB {
@@ -222,21 +239,39 @@ impl AdmissionPolicy {
             phys.total_bytes / 4
         };
         #[cfg(not(target_os = "macos"))]
-        let default_reserve = if phys.total_bytes >= 64 * GIB {
-            (24 * GIB).max(phys.total_bytes / 5)
-        } else if phys.total_bytes >= 16 * GIB {
-            (4 * GIB).max(phys.total_bytes / 4)
-        } else {
-            phys.total_bytes / 4
-        };
+        let default_reserve = Self::default_linux_infra_reserve_bytes(phys.total_bytes);
 
-        let env_reserve = std::env::var("HANZO_INFRA_RESERVE_MIB")
-            .ok()
+        let env_reserve_mib = std::env::var("HANZO_INFRA_RESERVE_MIB").ok();
+        let env_reserve_gib = std::env::var("HANZO_INFRA_RESERVE_GIB").ok();
+        let env_fraction = std::env::var("IGPU_MEMORY_FRACTION").ok();
+        let env_max_large = std::env::var("HANZO_MAX_CONCURRENT_LARGE_MODELS").ok();
+
+        Self::for_host_with_overrides(
+            phys,
+            default_reserve,
+            env_reserve_mib.as_deref(),
+            env_reserve_gib.as_deref(),
+            env_fraction.as_deref(),
+            env_max_large.as_deref(),
+        )
+    }
+
+    /// Deterministic testable core of [`Self::for_host`] accepting an explicit default reserve
+    /// and optional environment override values.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+    pub(crate) fn for_host_with_overrides(
+        phys: PhysicalMemory,
+        default_reserve: usize,
+        env_reserve_mib: Option<&str>,
+        env_reserve_gib: Option<&str>,
+        env_fraction: Option<&str>,
+        env_max_large: Option<&str>,
+    ) -> Self {
+        let env_reserve = env_reserve_mib
             .and_then(|v| v.parse::<usize>().ok())
             .map(|mib| mib.saturating_mul(MIB))
             .or_else(|| {
-                std::env::var("HANZO_INFRA_RESERVE_GIB")
-                    .ok()
+                env_reserve_gib
                     .and_then(|v| v.parse::<f64>().ok())
                     .filter(|g| g.is_finite() && *g >= 0.0)
                     .map(|g| (g * GIB as f64) as usize)
@@ -252,8 +287,7 @@ impl AdmissionPolicy {
             .max(floor)
             .min(phys.total_bytes);
 
-        let fraction = std::env::var("IGPU_MEMORY_FRACTION")
-            .ok()
+        let fraction = env_fraction
             .and_then(|s| s.parse::<f64>().ok())
             .filter(|f| f.is_finite() && *f > 0.0 && *f <= 1.0)
             .unwrap_or(0.85);
@@ -262,8 +296,7 @@ impl AdmissionPolicy {
         let host_budget_bytes =
             frac_budget.min(phys.total_bytes.saturating_sub(infra_reserve_bytes));
 
-        let max_concurrent_large_models = std::env::var("HANZO_MAX_CONCURRENT_LARGE_MODELS")
-            .ok()
+        let max_concurrent_large_models = env_max_large
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|&n| n >= 1)
             .unwrap_or(1);
@@ -1919,6 +1952,235 @@ SwapFree:        72351744 kB
         // Must equal MemAvailable (50 GiB), NEVER MemAvailable + SwapFree!
         assert_eq!(phys.available_bytes, 50 * GIB);
         assert_eq!(phys.swap_used_bytes, 26 * GIB);
+    }
+
+    #[test]
+    fn linux_default_infra_reserve_scales_post_memavailable_without_double_counting() {
+        assert_eq!(
+            AdmissionPolicy::default_linux_infra_reserve_bytes(8 * GIB),
+            2 * GIB
+        );
+        assert_eq!(
+            AdmissionPolicy::default_linux_infra_reserve_bytes(16 * GIB),
+            4 * GIB
+        );
+        assert_eq!(
+            AdmissionPolicy::default_linux_infra_reserve_bytes(32 * GIB),
+            4 * GIB
+        );
+        assert_eq!(
+            AdmissionPolicy::default_linux_infra_reserve_bytes(64 * GIB),
+            4 * GIB
+        );
+        // 122 GiB GB10 / Strix Halo: 122 / 16 = 7.625 GiB (NOT 24.4 GiB double-counting k3s).
+        let gb10_total = 122 * GIB;
+        assert_eq!(
+            AdmissionPolicy::default_linux_infra_reserve_bytes(gb10_total),
+            gb10_total / 16
+        );
+        // 128 GiB -> 8 GiB; 192+ GiB capped at 12 GiB.
+        assert_eq!(
+            AdmissionPolicy::default_linux_infra_reserve_bytes(128 * GIB),
+            8 * GIB
+        );
+        assert_eq!(
+            AdmissionPolicy::default_linux_infra_reserve_bytes(192 * GIB),
+            12 * GIB
+        );
+        assert_eq!(
+            AdmissionPolicy::default_linux_infra_reserve_bytes(512 * GIB),
+            12 * GIB
+        );
+
+        // Coherent host_budget_bytes: default IGPU_MEMORY_FRACTION=0.85 caps inference at 85%
+        // of total physical RAM even though total - infra_reserve is 93.75%.
+        let phys = PhysicalMemory {
+            total_bytes: gb10_total,
+            available_bytes: 36 * GIB,
+            swap_used_bytes: 0,
+        };
+        let default_reserve = AdmissionPolicy::default_linux_infra_reserve_bytes(phys.total_bytes);
+        let policy =
+            AdmissionPolicy::for_host_with_overrides(phys, default_reserve, None, None, None, None);
+        assert_eq!(policy.infra_reserve_bytes, gb10_total / 16);
+        assert_eq!(
+            policy.host_budget_bytes,
+            (gb10_total as f64 * 0.85) as usize
+        );
+
+        // Even with IGPU_MEMORY_FRACTION=0.98, host_budget_bytes never eats into infra_reserve.
+        let high_frac = AdmissionPolicy::for_host_with_overrides(
+            phys,
+            default_reserve,
+            None,
+            None,
+            Some("0.98"),
+            None,
+        );
+        assert_eq!(
+            high_frac.host_budget_bytes,
+            phys.total_bytes - high_frac.infra_reserve_bytes
+        );
+    }
+
+    #[test]
+    fn linux_122gib_unified_host_admits_nvfp4_with_36gib_avail_and_denies_with_30gib() {
+        // 122 GiB GB10 / Strix Halo with 86 GiB already used by k3s + host services -> 36 GiB
+        // MemAvailable. A 24.83 GiB NVFP4 model + 2 GiB overhead = 26.83 GiB needs
+        // 26.83 + 7.625 = 34.455 GiB <= 36 GiB and MUST admit cleanly.
+        let total = 122 * GIB;
+        let weights = (24.83 * GIB as f64) as usize;
+        let overhead = DEFAULT_RUNTIME_OVERHEAD_BYTES;
+        let default_reserve = AdmissionPolicy::default_linux_infra_reserve_bytes(total);
+
+        let phys_36 = PhysicalMemory {
+            total_bytes: total,
+            available_bytes: 36 * GIB,
+            swap_used_bytes: 0,
+        };
+        let policy_36 = AdmissionPolicy::for_host_with_overrides(
+            phys_36,
+            default_reserve,
+            None,
+            None,
+            None,
+            None,
+        );
+        let path = temp_ledger("linux-122gib-nvfp4-36gib");
+        let ctrl = AdmissionController::with_path(path.clone());
+        let admitted = ctrl
+            .acquire_with_probes(
+                "gb10-nvfp4-36".into(),
+                6101,
+                Some(1),
+                "zen7-nvfp4".into(),
+                weights,
+                0,
+                overhead,
+                phys_36,
+                policy_36,
+                |_, _| true,
+                |_| 0,
+            )
+            .expect(
+                "26.83 GiB NVFP4 model must admit on 122 GiB Linux host with 36 GiB MemAvailable",
+            );
+        assert_eq!(admitted.total_bytes, weights + overhead);
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+
+        // Same 122 GiB host with only 30 GiB MemAvailable (even with 40 GiB swap):
+        // 26.83 + 7.625 = 34.455 GiB > 30 GiB MUST still fail closed!
+        let phys_30 = PhysicalMemory {
+            total_bytes: total,
+            available_bytes: 30 * GIB,
+            swap_used_bytes: 40 * GIB,
+        };
+        let policy_30 = AdmissionPolicy::for_host_with_overrides(
+            phys_30,
+            default_reserve,
+            None,
+            None,
+            None,
+            None,
+        );
+        let path_30 = temp_ledger("linux-122gib-nvfp4-30gib");
+        let ctrl_30 = AdmissionController::with_path(path_30.clone());
+        let err = ctrl_30
+            .acquire_with_probes(
+                "gb10-nvfp4-30".into(),
+                6102,
+                Some(2),
+                "zen7-nvfp4".into(),
+                weights,
+                0,
+                overhead,
+                phys_30,
+                policy_30,
+                |_, _| true,
+                |_| 0,
+            )
+            .expect_err("26.83 GiB NVFP4 model MUST fail closed with only 30 GiB MemAvailable")
+            .to_string();
+        assert!(err.contains("ERR_UNIFIED_MEMORY_ADMISSION_DENIED"), "{err}");
+        assert!(err.contains("NEVER counted as model capacity"), "{err}");
+        let _ = fs::remove_dir_all(path_30.parent().unwrap());
+    }
+
+    #[test]
+    fn infra_reserve_env_overrides_and_min_floor_are_preserved() {
+        let total = 122 * GIB;
+        let phys = PhysicalMemory {
+            total_bytes: total,
+            available_bytes: 36 * GIB,
+            swap_used_bytes: 0,
+        };
+        let default_reserve = AdmissionPolicy::default_linux_infra_reserve_bytes(total);
+
+        // Explicit HANZO_INFRA_RESERVE_GIB=12 overrides the 7.625 GiB default and causes the
+        // 26.83 GiB model to fail closed at 36 GiB MemAvailable (26.83 + 12 = 38.83 > 36).
+        let override_gib = AdmissionPolicy::for_host_with_overrides(
+            phys,
+            default_reserve,
+            None,
+            Some("12"),
+            None,
+            None,
+        );
+        assert_eq!(override_gib.infra_reserve_bytes, 12 * GIB);
+        let path = temp_ledger("infra-reserve-override");
+        let ctrl = AdmissionController::with_path(path.clone());
+        let err = ctrl
+            .acquire_with_probes(
+                "gb10-override-12".into(),
+                6103,
+                Some(3),
+                "zen7-nvfp4".into(),
+                (24.83 * GIB as f64) as usize,
+                0,
+                DEFAULT_RUNTIME_OVERHEAD_BYTES,
+                phys,
+                override_gib,
+                |_, _| true,
+                |_| 0,
+            )
+            .expect_err("explicit HANZO_INFRA_RESERVE_GIB=12 must enforce 12 GiB reserve")
+            .to_string();
+        assert!(err.contains("ERR_UNIFIED_MEMORY_ADMISSION_DENIED"), "{err}");
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+
+        // HANZO_INFRA_RESERVE_MIB takes precedence over HANZO_INFRA_RESERVE_GIB.
+        let override_mib = AdmissionPolicy::for_host_with_overrides(
+            phys,
+            default_reserve,
+            Some("10240"),
+            Some("12"),
+            None,
+            None,
+        );
+        assert_eq!(override_mib.infra_reserve_bytes, 10 * GIB);
+
+        // Zeroing HANZO_INFRA_RESERVE_GIB on >=16 GiB still enforces MIN_INFRA_RESERVE_BYTES.
+        let floor_clamped = AdmissionPolicy::for_host_with_overrides(
+            phys,
+            default_reserve,
+            None,
+            Some("0"),
+            None,
+            None,
+        );
+        assert_eq!(floor_clamped.infra_reserve_bytes, MIN_INFRA_RESERVE_BYTES);
+
+        // Large explicit reserve (24 GiB) also tightens host_budget_bytes below the 85% cap.
+        let override_24 = AdmissionPolicy::for_host_with_overrides(
+            phys,
+            default_reserve,
+            None,
+            Some("24"),
+            None,
+            None,
+        );
+        assert_eq!(override_24.infra_reserve_bytes, 24 * GIB);
+        assert_eq!(override_24.host_budget_bytes, total - 24 * GIB);
     }
 
     #[test]
