@@ -196,8 +196,8 @@ pub use models::zen7_loop::{
     ENV_ZEN7_ADAPTIVE_L3_EXPERIMENTAL, MAX_ADAPTIVE_EXPERIMENTAL_PASSES,
 };
 pub use models::{
-    zen5, zen7, zen7_adapters, zen7_lora, zen7_merge, zen7_telemetry, zen7_tier2, zen7_train,
-    zen_family,
+    zen5, zen7, zen7_adapters, zen7_lora, zen7_merge, zen7_qat, zen7_telemetry, zen7_tier2,
+    zen7_train, zen_family,
 };
 pub use zen8::{
     active_zen8_runtime_config, set_zen8_runtime_config_override, DeltaProductConfig,

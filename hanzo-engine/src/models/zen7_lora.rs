@@ -303,8 +303,10 @@ pub struct Training {
     moe_gate: bool,
     ple_value: bool,
     ple_key: bool,
+    record_base_norms: bool,
     modules: Rc<RefCell<BTreeMap<String, Factors>>>,
     bases: Rc<RefCell<BTreeMap<String, Tensor>>>,
+    base_norms: Rc<RefCell<BTreeMap<String, f64>>>,
 }
 
 impl Training {
@@ -318,9 +320,18 @@ impl Training {
             moe_gate: false,
             ple_value: false,
             ple_key: false,
+            record_base_norms: false,
             modules: Rc::default(),
             bases: Rc::default(),
+            base_norms: Rc::default(),
         }
+    }
+
+    /// Record exact Frobenius norms `||W_base||_F` for each adapted dense module during `load`
+    /// without retaining any dequantized base tensor in memory (used for relative trust-region clipping).
+    pub fn with_base_norms(mut self, enabled: bool) -> Self {
+        self.record_base_norms = enabled;
+        self
     }
 
     /// Dequantizes every frozen base once to dense F32, so the forward is smooth and carries no
@@ -360,7 +371,13 @@ impl Training {
     /// Runs `load` with every projection wrapped: adapted ones get factors, the rest pass gradients.
     pub fn load<R>(&self, load: impl FnOnce() -> R) -> R {
         let (spec, experts, device) = (self.spec.clone(), self.experts, self.device.clone());
-        let (modules, exact, bases) = (self.modules.clone(), self.exact, self.bases.clone());
+        let (modules, exact, bases, base_norms, record_base_norms) = (
+            self.modules.clone(),
+            self.exact,
+            self.bases.clone(),
+            self.base_norms.clone(),
+            self.record_base_norms,
+        );
         let (linear_attn_out, moe_gate, ple_value, ple_key) = (
             self.linear_attn_out,
             self.moe_gate,
@@ -405,6 +422,16 @@ impl Training {
             });
             match adapted {
                 Some((key, switch)) => {
+                    if record_base_norms && !switch {
+                        if let Ok(w) = base.dequantize_w().and_then(|t| t.to_dtype(DType::F32)) {
+                            if let Ok(sq) = w.sqr().and_then(|t| t.sum_all()).and_then(|s| s.to_scalar::<f32>()) {
+                                let frob = (sq.max(0.0) as f64).sqrt();
+                                if frob.is_finite() && frob > 0.0 {
+                                    base_norms.borrow_mut().insert(key.clone(), frob);
+                                }
+                            }
+                        }
+                    }
                     let f = Factors::init(
                         switch.then_some(experts),
                         spec.rank,
@@ -430,6 +457,11 @@ impl Training {
     /// The dense F32 bases an [`Self::exact`] load built, keyed `layers.{L}.{module}`.
     pub fn bases(&self) -> BTreeMap<String, Tensor> {
         self.bases.borrow().clone()
+    }
+
+    /// Recorded `||W_base||_F` per adapted dense module when [`Self::with_base_norms`] was enabled.
+    pub fn base_norms(&self) -> BTreeMap<String, f64> {
+        self.base_norms.borrow().clone()
     }
 
     pub fn adapter(&self) -> Adapter {

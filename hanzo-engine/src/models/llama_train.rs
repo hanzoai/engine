@@ -48,6 +48,7 @@ use hanzo_train::LoraConfig;
 /// training config's default, so `head_dim` stays `None`.
 pub(crate) fn training_config(cfg: &Config) -> ModelConfig {
     ModelConfig {
+        model_type: None,
         vocab_size: cfg.vocab_size,
         hidden_size: cfg.hidden_size,
         intermediate_size: cfg.intermediate_size,
@@ -59,6 +60,16 @@ pub(crate) fn training_config(cfg: &Config) -> ModelConfig {
         rope_theta: f64::from(cfg.rope_theta),
         max_position_embeddings: cfg.max_position_embeddings,
         tie_word_embeddings: cfg.tie_word_embeddings,
+        layer_types: Vec::new(),
+        full_attention_interval: None,
+        attn_output_gate: false,
+        partial_rotary_factor: None,
+        rope_parameters: None,
+        linear_conv_kernel_dim: None,
+        linear_key_head_dim: None,
+        linear_num_key_heads: None,
+        linear_num_value_heads: None,
+        linear_value_head_dim: None,
     }
 }
 
@@ -426,6 +437,7 @@ mod tests {
             rank: 8,
             alpha: 16.0,
             target_modules: LoraConfig::default_target_modules(),
+            qat: Default::default(),
         }
     }
 
