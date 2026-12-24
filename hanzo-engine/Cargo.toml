@@ -67,6 +67,7 @@ pyo3 = { workspace = true, optional = true }
 indicatif.workspace = true
 libloading = { version = "0.8", optional = true }
 gemm = { version = "0.19", optional = true }
+memchr = { version = "2", optional = true }
 async-trait.workspace = true
 toml.workspace = true
 strum.workspace = true
@@ -138,7 +139,7 @@ objc2-metal = { workspace = true, optional = true }
 hanzo-metal-kernels = { workspace = true, optional = true }
 
 [features]
-cix-npu = ["dep:libloading"]
+cix-npu = ["dep:libloading", "dep:memchr"]
 openvino-npu = ["dep:openvino"]
 xdna-npu = ["dep:libloading", "dep:gemm"]
 # Compile-strip trace!/debug! from release binaries (true zero-cost noop in prod).

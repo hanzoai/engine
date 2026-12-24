@@ -120,6 +120,7 @@ Measured on a Sky1 board (Zhouyi X2, three cores) with BGE-M3 W16A16 graphs:
 - Tensor load and read-back take about 0.2 ms or less per job; the rest is NPU time. A fixed cost of about 50 ms per job plus about 0.6 ms per token makes `batch 8, seq 128` the best shape per text (11.6 texts/s against 7.6 for `batch 1, seq 128`). `batch 4, seq 512` is slower per text than `batch 1, seq 512`.
 - Jobs run one at a time on the NPU, so more jobs add no throughput. The executor keeps one job per graph.
 - Graph load is single-threaded in the vendor runtime: 12 to 18 s per BGE-M3 graph.
+- With an NPU driver that does not flush output buffers when a job completes, the host can read cache lines from before the NPU wrote, so parts of a vector hold the previous job's values and no error is reported. The executor therefore runs one inference per graph at load to find its output buffer and drops the cached lines of that buffer before every read. If the buffer cannot be identified, load logs a warning and every read sweeps all NPU mappings, which is slow. `ENGINE_NPU_CIX_OUTPUT_SYNC=0` (legacy `HANZO_NPU_CIX_OUTPUT_SYNC`) turns this off, for measurement only.
 
 ## Hardware Tests
 

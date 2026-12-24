@@ -3411,6 +3411,7 @@ dependencies = [
  "libloading 0.8.9",
  "llguidance",
  "lrtable",
+ "memchr",
  "memmap2",
  "mime_guess",
  "minijinja",
