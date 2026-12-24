@@ -195,6 +195,12 @@ pub const TRAINING_SAVE_WEIGHTS_ROUTE: RouteInfo = RouteInfo::new(
 );
 pub const WORLDS_INFERENCE_ROUTE: RouteInfo =
     RouteInfo::new("/v1/worlds/{world}/inference", "POST", RouteKind::Hanzo);
+pub const DISAGG_PREFILL_ROUTE: RouteInfo =
+    RouteInfo::new("/v1/internal/disagg/prefill", "POST", RouteKind::Hanzo);
+pub const DISAGG_DECODE_ROUTE: RouteInfo =
+    RouteInfo::new("/v1/internal/disagg/decode", "POST", RouteKind::Hanzo);
+pub const DISAGG_POLICY_ROUTE: RouteInfo =
+    RouteInfo::new("/v1/internal/disagg/policy", "GET", RouteKind::Hanzo);
 
 /// Every route the router registers, besides the docs.
 pub const API_ROUTES: &[RouteInfo] = &[
@@ -274,6 +280,9 @@ pub const API_ROUTES: &[RouteInfo] = &[
     TRAINING_SAMPLE_ROUTE,
     TRAINING_SAVE_WEIGHTS_ROUTE,
     WORLDS_INFERENCE_ROUTE,
+    DISAGG_PREFILL_ROUTE,
+    DISAGG_DECODE_ROUTE,
+    DISAGG_POLICY_ROUTE,
     ROUTE_ROUTE,
     ROUTING_ROUTE,
 ];

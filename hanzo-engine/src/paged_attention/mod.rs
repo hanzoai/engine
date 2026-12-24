@@ -8,6 +8,8 @@ pub mod block_hash;
 pub mod block_pool;
 mod cache_engine;
 mod config;
+/// Disaggregated prefill/decode KV block snapshot export & hydration (`HZHS` v1).
+pub mod disagg_snapshot;
 /// Encoder output cache for multimodal models (vision/audio encoder outputs).
 pub mod encoder_cache;
 /// KV Cache Manager: high-level block allocation, prefix cache lookups, per-request tracking.
@@ -35,6 +37,10 @@ pub use attention_backend::{
 };
 pub use cache_engine::{CacheConfig, CacheEngine, PagedCacheType};
 pub use config::{IndexEntries, KvCacheLayout, KvLayers, ModelConfigLike, ModelConfigMetadata};
+pub use disagg_snapshot::{
+    allocate_and_import_paged_kv_blocks, export_paged_kv_blocks, import_paged_kv_blocks,
+    ml_dtype_to_state_dtype, tensor_from_le_bytes, tensor_to_le_bytes,
+};
 use hanzo_ml::{DType, Device};
 pub use kv_cache_manager::KVCacheManager;
 pub use layers::PagedAttention;
