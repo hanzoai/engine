@@ -16,10 +16,14 @@ use tokenizers::Tokenizer;
 use crate::types::{Datum, ModelInput};
 
 /// One line of a `{ "prompt": ..., "completion": ... }` JSONL file.
+/// Optional `"kl_lock": true` marks a preservation anchor row (trains with KL only in mixed
+/// CE+KL logit-KL alignment runs, preventing teacher-prior KL from fighting CE target updates).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Example {
     pub prompt: String,
     pub completion: String,
+    #[serde(default)]
+    pub kl_lock: bool,
 }
 
 /// Build a supervised next-token [`Datum`] from tokenized prompt + completion.
@@ -52,6 +56,7 @@ pub fn build_datum(prompt: &[u32], completion: &[u32]) -> Option<Datum> {
         model_input: ModelInput::from_ints(input_tokens),
         target_tokens,
         weights,
+        kl_lock: false,
     })
 }
 
@@ -88,7 +93,10 @@ pub fn tokenize_example(
         completion.push(e);
     }
 
-    Ok(build_datum(&prompt, &completion))
+    Ok(build_datum(&prompt, &completion).map(|mut d| {
+        d.kl_lock = ex.kl_lock;
+        d
+    }))
 }
 
 /// Load and tokenize a `{prompt, completion}` JSONL file into a dataset of [`Datum`].

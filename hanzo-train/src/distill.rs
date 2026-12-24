@@ -213,6 +213,7 @@ fn sample_teacher_dataset(
         examples.push(Example {
             prompt: prompt.clone(),
             completion,
+            kl_lock: false,
         });
     }
     anyhow::ensure!(
@@ -254,10 +255,27 @@ pub fn run_logit_kl_with_clients(
         "starting pure-Rust logit-KL distillation"
     );
 
+    let has_kl_locks = dataset.iter().any(|d| d.kl_lock);
     let mut rng = StdRng::seed_from_u64(cfg.seed);
+    let mut ce_indices: Vec<usize> = dataset
+        .iter()
+        .enumerate()
+        .filter(|(_, d)| !d.kl_lock)
+        .map(|(i, _)| i)
+        .collect();
+    let mut kl_indices: Vec<usize> = dataset
+        .iter()
+        .enumerate()
+        .filter(|(_, d)| d.kl_lock)
+        .map(|(i, _)| i)
+        .collect();
     let mut order: Vec<usize> = (0..dataset.len()).collect();
     order.shuffle(&mut rng);
+    ce_indices.shuffle(&mut rng);
+    kl_indices.shuffle(&mut rng);
     let mut cursor = 0usize;
+    let mut ce_cursor = 0usize;
+    let mut kl_cursor = 0usize;
 
     let adam = AdamParams {
         lr: cfg.lr,
@@ -270,14 +288,36 @@ pub fn run_logit_kl_with_clients(
     student.device().synchronize()?;
     let loop_start = Instant::now();
     for step in 1..=cfg.steps {
-        let mut batch = Vec::with_capacity(cfg.batch_size);
-        while batch.len() < cfg.batch_size {
-            if cursor >= order.len() {
-                order.shuffle(&mut rng);
-                cursor = 0;
+        let mut batch = Vec::with_capacity(cfg.batch_size.max(if has_kl_locks { 2 } else { 1 }));
+        if has_kl_locks && !ce_indices.is_empty() && !kl_indices.is_empty() && cfg.batch_size >= 2 {
+            // Balanced CE + KL-lock batch so every step updates targets AND preserves base capability.
+            let n_ce = cfg.batch_size / 2;
+            let n_kl = cfg.batch_size - n_ce;
+            for _ in 0..n_ce {
+                if ce_cursor >= ce_indices.len() {
+                    ce_indices.shuffle(&mut rng);
+                    ce_cursor = 0;
+                }
+                batch.push(dataset[ce_indices[ce_cursor]].clone());
+                ce_cursor += 1;
             }
-            batch.push(dataset[order[cursor]].clone());
-            cursor += 1;
+            for _ in 0..n_kl {
+                if kl_cursor >= kl_indices.len() {
+                    kl_indices.shuffle(&mut rng);
+                    kl_cursor = 0;
+                }
+                batch.push(dataset[kl_indices[kl_cursor]].clone());
+                kl_cursor += 1;
+            }
+        } else {
+            while batch.len() < cfg.batch_size {
+                if cursor >= order.len() {
+                    order.shuffle(&mut rng);
+                    cursor = 0;
+                }
+                batch.push(dataset[order[cursor]].clone());
+                cursor += 1;
+            }
         }
 
         let mut t_logits = Vec::with_capacity(batch.len());
@@ -525,10 +565,12 @@ mod tests {
             Example {
                 prompt: "2+2=".into(),
                 completion: "4".into(),
+                kl_lock: false,
             },
             Example {
                 prompt: "with \"quotes\"\nand newline".into(),
                 completion: " spaced ".into(),
+                kl_lock: false,
             },
         ];
         write_examples(&path, &examples).unwrap();

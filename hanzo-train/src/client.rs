@@ -238,6 +238,7 @@ impl TrainingClient {
         }
         let inv_w = 1.0 / total_weight as f64;
 
+        let has_split_kl_locks = data.iter().any(|d| d.kl_lock);
         let mut total_loss_val = 0f32;
         let mut total_ce = 0f32;
         let mut total_kl = 0f32;
@@ -254,13 +255,26 @@ impl TrainingClient {
             let s_logits = s_logits.reshape((n, vocab))?;
             let t_logits = t_logits_raw.detach().reshape((n, vocab))?;
 
+            // If the dataset explicitly separates `kl_lock: true` anchor rows from CE target rows,
+            // apply ONLY KL on anchor rows and ONLY CE on target rows so the frozen teacher's
+            // stale prior never fights new factual/identity/neutrality targets.
+            let (row_ce_w, row_kl_w) = if has_split_kl_locks && ce_weight > 0.0 && kl_weight > 0.0 {
+                if datum.kl_lock {
+                    (0.0, kl_weight)
+                } else {
+                    (ce_weight, 0.0)
+                }
+            } else {
+                (ce_weight, kl_weight)
+            };
+
             let (item_loss, ce_sum, kl_sum) = crate::loss::masked_kl_ce_sum(
                 &s_logits,
                 &t_logits,
                 &targets,
                 &weights,
-                ce_weight,
-                kl_weight,
+                row_ce_w,
+                row_kl_w,
                 temperature,
             )?;
             let scaled_loss = (item_loss * inv_w)?;
