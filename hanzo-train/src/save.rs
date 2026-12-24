@@ -50,6 +50,32 @@ pub fn write_adapter(
     Ok(dir)
 }
 
+/// Export dense FP32 weight deltas `scale * (B @ A)` keyed by `<module_prefix>.weight` into a
+/// single `.safetensors` file ready for pure-Rust `hanzo-packager fuse-delta` and `hanzo-evo soup`.
+pub fn write_dense_delta(
+    path: impl AsRef<Path>,
+    adapters: &[LoraDelta],
+) -> anyhow::Result<PathBuf> {
+    if adapters.is_empty() {
+        anyhow::bail!("no LoRA adapters to export as dense delta");
+    }
+    let path = path.as_ref().to_path_buf();
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let mut tensors: HashMap<String, Tensor> = HashMap::with_capacity(adapters.len());
+    for delta in adapters {
+        let a = delta.a.detach().to_dtype(hanzo_ml::DType::F32)?;
+        let b = delta.b.detach().to_dtype(hanzo_ml::DType::F32)?;
+        let merged = (b.matmul(&a)? * delta.scale)?.contiguous()?;
+        tensors.insert(format!("{}.weight", delta.name), merged);
+    }
+    hanzo_ml::safetensors::save(&tensors, &path)?;
+    Ok(path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -73,11 +99,13 @@ mod tests {
             a,
             b,
             scale: 2.0,
+            base_frob: 0.0,
         };
         let lora = LoraConfig {
             rank,
             alpha: 8.0,
             target_modules: vec!["q_proj".into()],
+            ..LoraConfig::default()
         };
 
         let dir = std::env::temp_dir().join(format!("hanzo-train-save-{}", std::process::id()));

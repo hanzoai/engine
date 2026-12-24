@@ -196,8 +196,128 @@ impl TrainingClient {
         Ok(out)
     }
 
+    /// Logits over the vocabulary from the current student (base + LoRA + optional STE QAT), detached.
+    pub fn forward_logits(&self, input_ids: &Tensor) -> anyhow::Result<Tensor> {
+        Ok(self.model.forward(input_ids)?.detach())
+    }
+
+    /// Logits from ONLY the untouched frozen base weights (LoRA OFF, QAT OFF), detached.
+    /// Zero extra base-weight VRAM when `teacher == student` (self-teacher QAT / KL anchoring).
+    pub fn forward_base_logits(&self, input_ids: &Tensor) -> anyhow::Result<Tensor> {
+        Ok(self.model.forward_base(input_ids)?)
+    }
+
+    /// Forward with grad, compute mask-weighted CE + temperature-scaled forward KL against
+    /// detached `teacher_logits`, and backward. Gradients accumulate until [`Self::optim_step`].
+    pub fn forward_backward_kl(
+        &mut self,
+        data: &[Datum],
+        teacher_logits: &[Tensor],
+        ce_weight: f64,
+        kl_weight: f64,
+        temperature: f64,
+    ) -> anyhow::Result<ForwardBackwardOutput> {
+        if data.is_empty() {
+            anyhow::bail!("forward_backward_kl called with an empty batch");
+        }
+        if data.len() != teacher_logits.len() {
+            anyhow::bail!(
+                "batch size ({}) != teacher_logits count ({})",
+                data.len(),
+                teacher_logits.len()
+            );
+        }
+
+        let mut loss_sums: Vec<Tensor> = Vec::with_capacity(data.len());
+        let mut total_weight = 0f32;
+        let mut total_ce = 0f32;
+        let mut total_kl = 0f32;
+
+        for (datum, t_logits_raw) in data.iter().zip(teacher_logits.iter()) {
+            datum.validate()?;
+            let n = datum.model_input.len();
+            let input = Tensor::from_slice(datum.model_input.to_ints(), (1, n), &self.device)?;
+            let targets = Tensor::from_slice(datum.target_tokens.as_slice(), (n,), &self.device)?;
+            let weights = Tensor::from_slice(datum.weights.as_slice(), (n,), &self.device)?;
+
+            let s_logits = self.model.forward(&input)?;
+            let vocab = s_logits.dim(D::Minus1)?;
+            let s_logits = s_logits.reshape((n, vocab))?;
+            let t_logits = t_logits_raw.detach().reshape((n, vocab))?;
+
+            let (item_loss, ce_sum, kl_sum) = crate::loss::masked_kl_ce_sum(
+                &s_logits,
+                &t_logits,
+                &targets,
+                &weights,
+                ce_weight,
+                kl_weight,
+                temperature,
+            )?;
+            loss_sums.push(item_loss);
+            total_ce += ce_sum;
+            total_kl += kl_sum;
+            total_weight += datum.trained_tokens();
+        }
+
+        if total_weight <= 0.0 {
+            anyhow::bail!("batch has no supervised tokens (all loss weights are zero)");
+        }
+
+        let mut total_loss = loss_sums[0].clone();
+        for t in &loss_sums[1..] {
+            total_loss = (total_loss + t)?;
+        }
+        let loss = (total_loss * (1.0 / total_weight as f64))?;
+        let loss_val = loss.to_dtype(DType::F32)?.to_scalar::<f32>()?;
+
+        let grads = loss.backward()?;
+        match self.grads.take() {
+            None => self.grads = Some(grads),
+            Some(mut acc) => {
+                acc.extend(grads)?;
+                self.grads = Some(acc);
+            }
+        }
+
+        let mut out = ForwardBackwardOutput {
+            loss: loss_val,
+            num_tokens: total_weight as usize,
+            ..Default::default()
+        };
+        out.metrics.insert("loss".into(), loss_val);
+        out.metrics.insert("ce".into(), total_ce / total_weight);
+        out.metrics.insert("kl".into(), total_kl / total_weight);
+        Ok(out)
+    }
+
+    /// Project every adapted LoRA module onto the relative Frobenius trust-region ball
+    /// `||scale * B @ A||_F <= max_rel_frob * ||W_base||_F`. Returns the number of
+    /// modules whose `B` factor was rescaled.
+    pub fn project_trust_region(&self, max_rel_frob: f64) -> anyhow::Result<usize> {
+        let data = self
+            .varmap
+            .data()
+            .lock()
+            .map_err(|_| anyhow::anyhow!("varmap lock poisoned"))?;
+        let mut projected = 0usize;
+        for delta in self.model.adapters() {
+            let ka = format!("{}.lora_A.weight", delta.name);
+            let kb = format!("{}.lora_B.weight", delta.name);
+            if let (Some(va), Some(vb)) = (data.get(&ka), data.get(&kb)) {
+                if crate::qat::project_frob_ball(va, vb, delta.scale, delta.base_frob, max_rel_frob)?
+                {
+                    projected += 1;
+                }
+            }
+        }
+        Ok(projected)
+    }
+
     /// Apply AdamW to the accumulated gradients and clear them. The optimizer (and
     /// its momentum state) persists across calls; hyperparameters are refreshed each step.
+    /// If `lora.qat.max_rel_frob` is set, projects every adapted module back onto its
+    /// relative Frobenius trust-region ball immediately after the optimizer step.
     pub fn optim_step(&mut self, params: AdamParams) -> anyhow::Result<()> {
         let grads = self
             .grads
@@ -211,6 +331,9 @@ impl TrainingClient {
             Some(opt) => opt.set_params(params.to_hanzo()),
         }
         self.optimizer.as_mut().unwrap().step(&grads)?;
+        if let Some(max_rel_frob) = self.lora.qat.max_rel_frob {
+            let _ = self.project_trust_region(max_rel_frob)?;
+        }
         Ok(())
     }
 
@@ -246,6 +369,12 @@ impl TrainingClient {
         dir: impl AsRef<Path>,
     ) -> anyhow::Result<PathBuf> {
         crate::save::write_adapter(dir, self.model.adapters(), &self.lora)
+    }
+
+    /// Export dense FP32 deltas `scale * (B @ A)` keyed by `<module>.weight` into a
+    /// safetensors file for pure-Rust `hanzo-packager fuse-delta` and `hanzo-evo soup`.
+    pub fn save_dense_delta(&self, path: impl AsRef<Path>) -> anyhow::Result<PathBuf> {
+        crate::save::write_dense_delta(path, self.model.adapters())
     }
 }
 

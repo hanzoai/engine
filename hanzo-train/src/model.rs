@@ -54,6 +54,8 @@ struct Attention {
     k_proj: LoraLinear,
     v_proj: LoraLinear,
     o_proj: LoraLinear,
+    q_norm: Option<RmsNorm>,
+    k_norm: Option<RmsNorm>,
     num_heads: usize,
     num_kv_heads: usize,
     num_kv_groups: usize,
@@ -68,20 +70,33 @@ impl Attention {
         cos: &Tensor,
         sin: &Tensor,
         mask: Option<&Tensor>,
+        base_only: bool,
     ) -> Result<Tensor> {
         let (b, l, _) = xs.dims3()?;
-        let q = self.q_proj.forward(xs)?;
-        let k = self.k_proj.forward(xs)?;
-        let v = self.v_proj.forward(xs)?;
+        let (q, k, v) = if base_only {
+            (
+                self.q_proj.forward_base(xs)?,
+                self.k_proj.forward_base(xs)?,
+                self.v_proj.forward_base(xs)?,
+            )
+        } else {
+            (
+                self.q_proj.forward(xs)?,
+                self.k_proj.forward(xs)?,
+                self.v_proj.forward(xs)?,
+            )
+        };
 
-        let q = q
-            .reshape((b, l, self.num_heads, self.head_dim))?
-            .transpose(1, 2)?
-            .contiguous()?;
-        let k = k
-            .reshape((b, l, self.num_kv_heads, self.head_dim))?
-            .transpose(1, 2)?
-            .contiguous()?;
+        let mut q = q.reshape((b, l, self.num_heads, self.head_dim))?;
+        let mut k = k.reshape((b, l, self.num_kv_heads, self.head_dim))?;
+        if let Some(qn) = &self.q_norm {
+            q = qn.forward_diff(&q)?;
+        }
+        if let Some(kn) = &self.k_norm {
+            k = kn.forward_diff(&k)?;
+        }
+        let q = q.transpose(1, 2)?.contiguous()?;
+        let k = k.transpose(1, 2)?.contiguous()?;
         let v = v
             .reshape((b, l, self.num_kv_heads, self.head_dim))?
             .transpose(1, 2)?
@@ -110,7 +125,11 @@ impl Attention {
         let out = probs.matmul(&v)?; // (b, heads, l, hd)
 
         let out = out.transpose(1, 2)?.reshape((b, l, self.hidden_size))?;
-        self.o_proj.forward(&out)
+        if base_only {
+            self.o_proj.forward_base(&out)
+        } else {
+            self.o_proj.forward(&out)
+        }
     }
 }
 
@@ -121,10 +140,16 @@ struct Mlp {
 }
 
 impl Mlp {
-    fn forward(&self, xs: &Tensor) -> Result<Tensor> {
-        let gate = hanzo_nn::ops::silu(&self.gate_proj.forward(xs)?)?;
-        let up = self.up_proj.forward(xs)?;
-        self.down_proj.forward(&(gate * up)?)
+    fn forward(&self, xs: &Tensor, base_only: bool) -> Result<Tensor> {
+        if base_only {
+            let gate = hanzo_nn::ops::silu(&self.gate_proj.forward_base(xs)?)?;
+            let up = self.up_proj.forward_base(xs)?;
+            self.down_proj.forward_base(&(gate * up)?)
+        } else {
+            let gate = hanzo_nn::ops::silu(&self.gate_proj.forward(xs)?)?;
+            let up = self.up_proj.forward(xs)?;
+            self.down_proj.forward(&(gate * up)?)
+        }
     }
 }
 
@@ -142,16 +167,17 @@ impl Layer {
         cos: &Tensor,
         sin: &Tensor,
         mask: Option<&Tensor>,
+        base_only: bool,
     ) -> Result<Tensor> {
         // `forward_diff` is RmsNorm's differentiable path (primitive ops); the plain
         // `forward` dispatches to a fused CustomOp with no backward.
         let residual = xs;
         let hs = self.input_ln.forward_diff(xs)?;
-        let hs = self.attn.forward(&hs, cos, sin, mask)?;
+        let hs = self.attn.forward(&hs, cos, sin, mask, base_only)?;
         let xs = (residual + hs)?;
         let residual = &xs;
         let hs = self.post_ln.forward_diff(&xs)?;
-        let hs = self.mlp.forward(&hs)?;
+        let hs = self.mlp.forward(&hs, base_only)?;
         residual + hs
     }
 }
@@ -263,6 +289,12 @@ impl LoraModel {
                     cfg.hidden_size,
                     &mut adapters,
                 )?,
+                q_norm: weights
+                    .get_opt(&format!("{p}.self_attn.q_norm.weight"))?
+                    .map(|w| RmsNorm::new(w, cfg.rms_norm_eps)),
+                k_norm: weights
+                    .get_opt(&format!("{p}.self_attn.k_norm.weight"))?
+                    .map(|w| RmsNorm::new(w, cfg.rms_norm_eps)),
                 num_heads: n_heads,
                 num_kv_heads: n_kv,
                 num_kv_groups: cfg.num_kv_groups(),
@@ -369,22 +401,29 @@ impl LoraModel {
     }
 
     /// Hidden states for `input_ids` `(b, l)` -> `(b, l, hidden)`.
-    fn hidden(&self, input_ids: &Tensor) -> Result<Tensor> {
+    fn hidden(&self, input_ids: &Tensor, base_only: bool) -> Result<Tensor> {
         let (_b, l) = input_ids.dims2()?;
         let cos = self.cos.narrow(0, 0, l)?;
         let sin = self.sin.narrow(0, 0, l)?;
         let mask = self.causal_mask(l)?;
         let mut xs = self.embed.forward(input_ids)?;
         for layer in &self.layers {
-            xs = layer.forward(&xs, &cos, &sin, mask.as_ref())?;
+            xs = layer.forward(&xs, &cos, &sin, mask.as_ref(), base_only)?;
         }
         self.norm.forward_diff(&xs)
     }
 
     /// Logits over the vocabulary for every position: `(b, l) -> (b, l, vocab)`.
     pub fn forward(&self, input_ids: &Tensor) -> Result<Tensor> {
-        let hs = self.hidden(input_ids)?;
+        let hs = self.hidden(input_ids, false)?;
         self.lm_head.forward(&hs)
+    }
+
+    /// Logits from ONLY the untouched frozen base weights (LoRA OFF, QAT OFF), detached.
+    /// Zero extra base-weight VRAM for BF16-teacher QAT recovery and KL-anchored alignment.
+    pub fn forward_base(&self, input_ids: &Tensor) -> Result<Tensor> {
+        let hs = self.hidden(input_ids, true)?;
+        Ok(self.lm_head.forward(&hs)?.detach())
     }
 }
 
@@ -401,10 +440,21 @@ fn make_linear(
 ) -> Result<LoraLinear> {
     let weight = weights.get(&format!("{prefix}.weight"))?;
     let bias = weights.get_opt(&format!("{prefix}.bias"))?;
+    let base_frob = if lora.qat.max_rel_frob.is_some() {
+        (weight
+            .detach()
+            .to_dtype(DType::F32)?
+            .sqr()?
+            .sum_all()?
+            .to_scalar::<f32>()? as f64)
+            .sqrt()
+    } else {
+        0.0
+    };
     let base = Linear::new(weight, bias);
 
     if !lora.adapts(leaf) || lora.rank == 0 {
-        return Ok(LoraLinear::frozen(base));
+        return Ok(LoraLinear::frozen_qat(base, lora.qat));
     }
 
     // Keep trainable LoRA factors in F32 so AdamW uses full-precision moments + fused
@@ -431,9 +481,10 @@ fn make_linear(
         a,
         b,
         scale: lora.scale(),
+        base_frob,
     };
     adapters.push(delta.clone());
-    Ok(LoraLinear::with_delta(base, delta))
+    Ok(LoraLinear::with_delta_qat(base, delta, lora.qat))
 }
 
 #[cfg(test)]
@@ -564,6 +615,7 @@ mod tests {
             rank: 8,
             alpha: 16.0,
             target_modules: LoraConfig::default_target_modules(),
+            ..LoraConfig::default()
         };
         let varmap = VarMap::new();
         let model = LoraModel::new(&cfg, &weights, &lora, &varmap).unwrap();
@@ -685,6 +737,7 @@ mod tests {
             rank: 8,
             alpha: 16.0,
             target_modules: LoraConfig::default_target_modules(),
+            ..LoraConfig::default()
         };
         let client =
             create_lora_training_client_from_engine(base, lora.clone(), device, dtype).unwrap();

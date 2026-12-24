@@ -20,6 +20,7 @@ pub mod lora;
 pub mod loss;
 pub mod merge;
 pub mod model;
+pub mod qat;
 pub mod run;
 pub mod save;
 pub mod types;
@@ -31,7 +32,8 @@ pub use device::{
     format_device, format_dtype, resolve_training_dtype, select_training_device,
     select_training_device_and_dtype, TrainDType, TrainDevice,
 };
-pub use distill::{run_distill, DistillConfig, DistillReport};
+pub use distill::{run_distill, DistillConfig, DistillMode, DistillReport};
 pub use loader::BaseModel;
+pub use qat::{pack_ternary_afq2, project_frob_ball, ste_fake_quantize, QatConfig, QatMode};
 pub use run::{run_sft, run_sft_with_client, SftConfig, SftReport};
 pub use types::{AdamParams, Datum, ForwardBackwardOutput, LoraConfig, ModelInput, SamplingParams};

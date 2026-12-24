@@ -267,6 +267,13 @@ pub async fn run_main() -> Result<()> {
             teacher,
             student,
             prompts,
+            mode,
+            qat,
+            qat_group_size,
+            kl_beta,
+            ce_weight,
+            kl_temperature,
+            max_rel_frob,
             max_tokens,
             temperature,
             lora_rank,
@@ -275,8 +282,11 @@ pub async fn run_main() -> Result<()> {
             steps,
             batch_size,
             out,
+            export_delta,
             seed,
             sample_prompt,
+            device,
+            dtype,
         } => {
             args::refuse_zen(&teacher, "distill")?;
             args::refuse_zen(&student, "distill")?;
@@ -284,6 +294,13 @@ pub async fn run_main() -> Result<()> {
                 teacher,
                 student,
                 prompts,
+                mode,
+                qat,
+                qat_group_size,
+                kl_beta,
+                ce_weight,
+                kl_temperature,
+                max_rel_frob,
                 max_tokens,
                 temperature,
                 lora_rank,
@@ -292,8 +309,11 @@ pub async fn run_main() -> Result<()> {
                 steps,
                 batch_size,
                 out,
+                export_delta,
                 seed,
                 sample_prompt,
+                device,
+                dtype,
             })?;
         }
 

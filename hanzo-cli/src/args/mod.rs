@@ -293,19 +293,47 @@ pub enum Command {
         json: Option<PathBuf>,
     },
 
-    /// Distill: teacher samples completions for a prompt set, student LoRA-trains on them
+    /// Distill: teacher-to-student sequence SFT or logit-KL (+ optional STE QAT recovery)
     Distill {
         /// Teacher model: a Hugging Face repo id or a local directory.
         #[arg(long)]
         teacher: String,
 
-        /// Student model to fine-tune.
+        /// Student model to fine-tune (equal to --teacher enables zero-extra-VRAM self-teacher QAT).
         #[arg(long)]
         student: String,
 
-        /// Prompt set: JSONL of {"prompt"}.
+        /// Prompt or {prompt, completion} JSONL dataset.
         #[arg(long)]
         prompts: PathBuf,
+
+        /// Distillation mode: `sequence` (sample + SFT) or `logit-kl` (token-level KL + optional STE QAT).
+        #[arg(long, default_value = "sequence", value_name = "MODE")]
+        mode: hanzo_train::DistillMode,
+
+        /// STE QAT mode on student projections: `none`, `ternary` (PTQ1_0), `afq2` (lossless MLX 2-bit ternary), or `int4`.
+        #[arg(long, default_value = "none", value_name = "QAT")]
+        qat: hanzo_train::QatMode,
+
+        /// Quantization group size for STE QAT (0 = mode default: 32 for ternary, 64 for afq2/int4).
+        #[arg(long, default_value_t = 0)]
+        qat_group_size: usize,
+
+        /// Forward KL loss weight in `logit-kl` mode.
+        #[arg(long, default_value_t = 1.0)]
+        kl_beta: f64,
+
+        /// Ground-truth CE loss weight in `logit-kl` mode (0.0 = pure KL QAT recovery).
+        #[arg(long, default_value_t = 0.0)]
+        ce_weight: f64,
+
+        /// Softmax temperature T for T^2 * KL(p_teacher(T) || p_student(T)).
+        #[arg(long, default_value_t = 1.0)]
+        kl_temperature: f64,
+
+        /// Optional relative Frobenius trust-region radius ||s * B @ A||_F <= max_rel_frob * ||W_base||_F.
+        #[arg(long)]
+        max_rel_frob: Option<f64>,
 
         /// Teacher generation length per prompt.
         #[arg(long, default_value_t = 128)]
@@ -339,6 +367,10 @@ pub enum Command {
         #[arg(long, default_value = "./distilled")]
         out: PathBuf,
 
+        /// Optional path to also export dense FP32 weight deltas (`scale * B @ A`) for `hanzo-packager fuse-delta`.
+        #[arg(long)]
+        export_delta: Option<PathBuf>,
+
         /// Sampling + shuffle seed.
         #[arg(long, default_value_t = 0)]
         seed: u64,
@@ -346,6 +378,14 @@ pub enum Command {
         /// After training, greedy-sample the student for this prompt (smoke check).
         #[arg(long)]
         sample_prompt: Option<String>,
+
+        /// Execution device: auto, cpu, cuda[:N], metal[:N], or rocm[:N].
+        #[arg(long, default_value = "auto", value_name = "DEVICE")]
+        device: hanzo_train::TrainDevice,
+
+        /// Working dtype for frozen base weights: auto, f32, bf16, or f16.
+        #[arg(long, default_value = "auto", value_name = "DTYPE")]
+        dtype: hanzo_train::TrainDType,
     },
 
     /// Authenticate with HuggingFace Hub
