@@ -1684,6 +1684,9 @@ pub trait Pipeline:
         false
     }
 
+    /// Sets or clears the default active `CompressedDeltaBundle` SKU on this pipeline.
+    fn set_default_compressed_delta_bundle(&mut self, _sku: Option<String>) {}
+
     /// Returns `true` when `sku` resolves to a registered/mounted CompressedDeltaBundle on this
     /// pipeline.
     fn has_compressed_delta_bundle(&self, _sku: &str) -> bool {
