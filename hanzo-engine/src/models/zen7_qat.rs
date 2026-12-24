@@ -24,7 +24,7 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use anyhow::{bail, Context, Result};
@@ -32,6 +32,7 @@ use clap::{Parser, Subcommand};
 use hanzo_ml::{DType, Device, Tensor, Var, D};
 use hanzo_nn::optim::{adamw, ParamsAdamW, Update};
 use hanzo_quant::ShardedSafeTensors;
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokenizers::Tokenizer;
@@ -53,20 +54,40 @@ pub const QAT_RECEIPT_SCHEMA: &str = "zen7-qat-recovery-receipt/v1";
 pub const CANONICAL_ORGANIZATION: &str = "Hanzo AI, Inc. · San Francisco, CA";
 pub const CANONICAL_URL: &str = "https://hanzo.ai";
 
-/// Fail-closed privacy guard: reject street addresses, ZIP codes, or forbidden executive titles.
+/// Fail-closed privacy guard: reject street addresses, suite numbers, postal/ZIP codes,
+/// or forbidden executive titles using pattern matching (zero literal addresses/ZIPs in source).
 pub fn validate_privacy_text(text: &str) -> Result<()> {
-    let lower = text.to_ascii_lowercase();
-    const FORBIDDEN: [&str; 6] = [
-        "1828 golden gate",
-        "1 ferry building",
-        "suite 201",
-        "94111",
-        "co-ceo",
-        "co_ceo",
-    ];
-    for needle in FORBIDDEN {
-        if lower.contains(needle) {
-            bail!("FAIL-CLOSED privacy guard triggered: forbidden marker '{needle}' detected");
+    static PATTERNS: OnceLock<Vec<(&'static str, Regex)>> = OnceLock::new();
+    let rules = PATTERNS.get_or_init(|| {
+        vec![
+            (
+                "street address",
+                Regex::new(
+                    r"(?i)\b\d{1,5}\s+[a-z0-9.\s]{2,40}\b(?:ave(?:nue)?|street|blvd|boulevard|road|drive|lane|building|bldg|pkwy|parkway|plaza)\b",
+                )
+                .expect("valid street address regex"),
+            ),
+            (
+                "suite/unit number",
+                Regex::new(r"(?i)\b(?:suite|ste\.?)\s*#?\s*\d+[a-z]?\b")
+                    .expect("valid suite regex"),
+            ),
+            (
+                "postal/ZIP code",
+                Regex::new(
+                    r#"(?i)(?:\b(?:ca|california|san\s+francisco|sf|zip(?:\s*code)?|postal(?:\s*code)?)\b[^.\n"]{0,24}\b\d{5}(?:-\d{4})?\b|\b\d{5}-\d{4}\b)"#,
+                )
+                .expect("valid postal regex"),
+            ),
+            (
+                "forbidden executive title",
+                Regex::new(r"(?i)\bco[-_\s]?ceo\b").expect("valid executive title regex"),
+            ),
+        ]
+    });
+    for (label, re) in rules {
+        if re.is_match(text) {
+            bail!("FAIL-CLOSED privacy guard triggered: {label} detected");
         }
     }
     Ok(())
@@ -1214,6 +1235,7 @@ pub fn run_qat_training_loop(
                     });
                 }
             }
+            dev.synchronize()?;
         }
 
         let inv_bs = 1.0 / (bs as f64);
@@ -1255,8 +1277,10 @@ pub fn run_qat_training_loop(
         for (((var, g), m), v) in vars.iter().zip(&grads).zip(&m_buf).zip(&v_buf) {
             adamw(var, g, m, v, &upd)?;
         }
+        dev.synchronize()?;
 
         let clamps = clamp_adapter_trust_region(adapter, base_norms, max_rel_frob)?;
+        dev.synchronize()?;
         total_clamps += clamps;
 
         if step == 0 {
@@ -1512,8 +1536,13 @@ mod tests {
     #[test]
     fn test_privacy_guard_and_layer_range_parser() {
         assert!(validate_privacy_text("Hanzo AI, Inc. · San Francisco, CA — CEO Antje Worring").is_ok());
-        assert!(validate_privacy_text("1828 Golden Gate Ave").is_err());
-        assert!(validate_privacy_text("1 Ferry Building Suite 201 94111").is_err());
+        assert!(validate_privacy_text("Founding CTO Zach Kelling — https://hanzo.ai").is_ok());
+        let synthetic_street = format!("{} {} {}", 100, "Example", "Avenue");
+        let synthetic_suite = format!("{} {}", "Suite", 100);
+        let synthetic_postal = format!("San Francisco, CA {:05}", 12345);
+        assert!(validate_privacy_text(&synthetic_street).is_err());
+        assert!(validate_privacy_text(&synthetic_suite).is_err());
+        assert!(validate_privacy_text(&synthetic_postal).is_err());
         assert!(validate_privacy_text("Co-CEO of Hanzo").is_err());
 
         assert_eq!(parse_layer_range("0..=39").unwrap(), 0..=39);
