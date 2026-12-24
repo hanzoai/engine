@@ -1565,7 +1565,7 @@ pub fn format_verified_grounding(result: &PleQueryResult, min_confidence: f32) -
             ))
         }
         PleGateDecision::RecallHighConfidence | PleGateDecision::RecallVerify => {
-            let qualifying: Vec<&PleQueryHit> = result
+            let mut qualifying: Vec<&PleQueryHit> = result
                 .hits
                 .iter()
                 .filter(|h| !h.abstention_expected && h.confidence >= threshold)
@@ -1573,23 +1573,39 @@ pub fn format_verified_grounding(result: &PleQueryResult, min_confidence: f32) -
             if qualifying.is_empty() {
                 return None;
             }
-            let mut out = String::from(
-                "[Verified Factual Bank Grounding — HPLE Cryptographically Verified]\n\
-                 Use the verified facts below ONLY if they directly answer the user's question. \
-                 If the user asks for something not covered or unverifiable here, follow calibrated abstention and do not fabricate.\n",
+            let top_conf = qualifying[0].confidence;
+            if top_conf >= 0.85 {
+                qualifying.retain(|h| h.confidence >= top_conf - 0.08);
+            }
+            let mut out = format!(
+                "[Verified Factual Reference]\n\
+                 The following verified reference entry matches the user's question directly (confidence={top_conf:.2}). \
+                 Use it to answer directly and accurately:\n",
             );
             for hit in qualifying {
-                let line = if hit.response_snippet.is_empty()
-                    || hit.response_snippet.eq_ignore_ascii_case(&hit.answer)
-                {
+                let verified_ans = if !hit.answer.trim().is_empty() {
+                    hit.answer.trim()
+                } else {
+                    hit.response_snippet.trim()
+                };
+                let snippet = hit.response_snippet.trim();
+                let has_useful_snippet = !snippet.is_empty()
+                    && !snippet.eq_ignore_ascii_case(verified_ans)
+                    && !snippet.starts_with("<think>");
+                let line = if has_useful_snippet {
                     format!(
-                        "- [{}] (conf={:.2}, license={}): {}\n",
-                        hit.id, hit.confidence, hit.license, hit.answer
+                        "- Question: {}\n\
+                         - Verified Answer: {}\n\
+                         - Reference Context: {}\n",
+                        hit.prompt_preview,
+                        verified_ans,
+                        truncate_chars(snippet, 240)
                     )
                 } else {
                     format!(
-                        "- [{}] (conf={:.2}, license={}): {} — {}\n",
-                        hit.id, hit.confidence, hit.license, hit.answer, hit.response_snippet
+                        "- Question: {}\n\
+                         - Verified Answer: {}\n",
+                        hit.prompt_preview, verified_ans
                     )
                 };
                 if out.len() + line.len() > MAX_GROUNDING_BYTES {
@@ -1922,7 +1938,13 @@ mod tests {
         assert_eq!(res.gate_decision, PleGateDecision::RecallHighConfidence);
         assert!(res.top_confidence >= 0.90);
         let grounding = format_verified_grounding(&res, 0.55).expect("expected grounding block");
-        assert!(grounding.contains("Antje Worring"));
+        assert!(grounding.contains("[Verified Factual Reference]"));
+        assert!(grounding.contains("- Question: Who is the CEO of Hanzo AI?"));
+        assert!(grounding.contains("- Verified Answer: Antje Worring is the CEO of Hanzo AI."));
+        let g_lower = grounding.to_ascii_lowercase();
+        assert!(!g_lower.contains("abstention"));
+        assert!(!g_lower.contains("do not fabricate"));
+        assert!(!g_lower.contains("if uncertain"));
 
         // Exact abstention record -> AbstainVerified
         let abs = bank

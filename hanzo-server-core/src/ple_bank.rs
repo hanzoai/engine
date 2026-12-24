@@ -340,7 +340,10 @@ mod tests {
             .as_deref()
             .and_then(|c| c.as_ref().left())
             .unwrap();
-        assert!(sys_text.contains("Verified Factual Bank Grounding"));
+        assert!(sys_text.contains("[Verified Factual Reference]"));
+        assert!(sys_text.contains("- Verified Answer:"));
+        assert!(!sys_text.to_ascii_lowercase().contains("abstention"));
+        assert!(!sys_text.to_ascii_lowercase().contains("do not fabricate"));
 
         // Low-evidence unrelated query leaves messages completely untouched
         let mut miss_msgs = Either::Left(vec![Message {
