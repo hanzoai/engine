@@ -16,7 +16,7 @@ use super::{
     Glm5MoeLoader, GptOssLoader, GraniteMoeHybridLoader, HunYuanDenseV1Loader, HunYuanMoEV1Loader,
     LlamaLoader, MambaLoader, MiniMaxM2Loader, MistralLoader, MixtralLoader, NormalLoaderType,
     OlmoLoader, Phi2Loader, Phi3Loader, Phi3_5MoELoader, Qwen2Loader, Qwen3Loader, Qwen3MoELoader,
-    Qwen3NextLoader, SmolLm3Loader, Starcoder2Loader, Zen6Loader,
+    Qwen3NextLoader, SmolLm3Loader, Starcoder2Loader, Zen7Loader,
 };
 use crate::amoe::AnyMoeExpertType;
 use crate::attention::ATTENTION_CHUNK_SIZE;
@@ -337,7 +337,7 @@ impl NormalLoaderBuilder {
             Some(NormalLoaderType::HunYuanDenseV1) => Box::new(HunYuanDenseV1Loader),
             Some(NormalLoaderType::HunYuanMoEV1) => Box::new(HunYuanMoEV1Loader),
             Some(NormalLoaderType::Qwen3Next) => Box::new(Qwen3NextLoader),
-            Some(NormalLoaderType::Zen6) => Box::new(Zen6Loader),
+            Some(NormalLoaderType::Zen7) => Box::new(Zen7Loader),
             Some(NormalLoaderType::MiniMaxM2) => Box::new(MiniMaxM2Loader),
             Some(NormalLoaderType::GPT2) => Box::new(GPT2Loader),
             Some(NormalLoaderType::Falcon) => Box::new(FalconLoader),

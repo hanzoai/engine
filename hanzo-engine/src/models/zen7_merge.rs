@@ -9,7 +9,7 @@ use hanzo_ml::{DType, Device, Result, Tensor};
 use hanzo_quant::blockwise_fp8::fp8_blockwise_dequantize;
 use hanzo_quant::nvfp4::ops::nvfp4_dequantize;
 
-use crate::models::zen6::PREFIX;
+use crate::models::zen7_config::PREFIX;
 use crate::models::zen7_lora::{merged_delta, Adapter};
 
 /// How the merged routed experts are written.

@@ -126,6 +126,7 @@ pub(crate) mod test_device {
     #[allow(unused_imports)]
     use hanzo_ml::{Device, Result};
 
+    #[allow(dead_code)]
     pub(crate) fn require_gpu() -> bool {
         matches!(
             std::env::var("HANZO_REQUIRE_GPU").as_deref(),

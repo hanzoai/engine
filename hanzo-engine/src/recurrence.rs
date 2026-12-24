@@ -537,6 +537,7 @@ thread_local! {
 
 /// RAII guard that disables per-lap host readbacks (`state_convergence`) during CUDA graph
 /// capture so stream capture never fails on DtoH scalar syncs, restoring the prior state on drop.
+#[allow(dead_code)]
 pub(crate) struct CaptureObserveGuard {
     prev_observe: bool,
     prev_auto_halt: bool,
@@ -551,6 +552,7 @@ impl Drop for CaptureObserveGuard {
 
 /// Suppress host-side lap convergence observations and auto-halting for the duration of a CUDA
 /// graph capture call.
+#[allow(dead_code)]
 pub(crate) fn suppress_observation_for_capture() -> CaptureObserveGuard {
     let prev_observe = STEP_OBSERVE.with(|c| c.replace(false));
     let prev_auto_halt = STEP_AUTO_HALT.with(|c| c.replace(false));

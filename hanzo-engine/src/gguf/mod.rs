@@ -51,13 +51,21 @@ pub enum GGUFArchitecture {
     /// full attention + 512-expert sparse MoE. Own loader `quantized_qwen3_next`.
     #[strum(to_string = "qwen3next", serialize = "zen4next")]
     Qwen3Next,
+    #[strum(to_string = "qwen35", serialize = "zen6-nano", serialize = "zen6nano")]
     Qwen35,
+    #[strum(
+        to_string = "qwen35moe",
+        serialize = "zen6",
+        serialize = "zen6-flash",
+        serialize = "zen6flash"
+    )]
     Qwen35MoE,
-    /// zen7: Qwen3.5 blocks behind hyper-connections, plus a hashed n-gram memory. Files that
-    /// spell the architecture `zen6` or the pre-standard way (`crate::legacy`) read as this
-    /// variant, `Content` moves the file's keys under `zen6`, and nothing writes it back.
-    #[strum(to_string = "zen6", serialize = "zen7")]
-    Zen6,
+    /// zen7/zen8: Qwen3.5 blocks behind hyper-connections, with optional hashed n-gram memory
+    /// (table-free on Zen 7.0 Mini). Files that spell the architecture `zen7`, `zen8`, or the
+    /// pre-standard way (`crate::legacy`) read as this variant, `Content` moves the file's keys
+    /// under `zen7`, and nothing writes legacy spellings back.
+    #[strum(to_string = "zen7", serialize = "zen8")]
+    Zen7,
     Mistral3,
     #[strum(serialize = "gpt-oss")]
     GptOss,

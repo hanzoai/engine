@@ -97,7 +97,7 @@ impl Hash {
 
     /// Reconstruct the n-gram hash constants deterministically from `TextConfig` (as MLX
     /// pre-sanitized checkpoints omit the constant buffers).
-    pub(crate) fn from_config(text: &crate::models::zen6::TextConfig) -> Result<Self> {
+    pub(crate) fn from_config(text: &crate::models::zen7_config::TextConfig) -> Result<Self> {
         const GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
         const M1: u64 = 0xBF58_476D_1CE4_E5B9;
         const M2: u64 = 0x94D0_49BB_1331_11EB;
@@ -1004,6 +1004,7 @@ impl Ngram {
     /// The block at `vb` (`...ple`) of a safetensors checkpoint: `key_proj`/`value_proj` bf16
     /// GEMMs, the three Gemma norms as `1 + w` in f32, the depthwise conv `[c, 1, k]` as bf16
     /// taps `[c, k]`, and the table and hash given.
+    #[allow(dead_code)]
     pub(crate) fn new(
         vb: &hanzo_quant::ShardedVarBuilder,
         hash: Hash,
@@ -1325,6 +1326,7 @@ impl Ngram {
     /// Gather n-gram rows and apply an optional MVCC-pinned `hanzo_ml::ple_ngram::SparseMemoryOverlay`
     /// without mutating or copying the immutable base PLE table. When `overlay` is `None` or no
     /// queried row hits the overlay, returns the exact baseline `embed` tensor.
+    #[allow(dead_code)]
     pub(crate) fn embed_with_overlay(
         &self,
         prior: &[Vec<u32>],
@@ -1380,6 +1382,7 @@ impl Ngram {
     /// their dot product and the gate stay f32; `gate · value` is stored (and normed from its
     /// unrounded square sum); the norm is stored; the conv (f32 accumulate) is stored, then its
     /// silu. With f32 activations every rounding is a no-op.
+    #[allow(dead_code)]
     pub(crate) fn forward(
         &self,
         x: &Tensor,
@@ -1403,6 +1406,7 @@ impl Ngram {
     }
 
     /// [`Self::forward`], noting each stored stage in `probe` when given (for the goldens).
+    #[allow(dead_code)]
     pub(crate) fn forward_probed(
         &self,
         x: &Tensor,
@@ -1824,18 +1828,18 @@ mod tests {
         use gguf_file::Value;
         let u64s = |v: &[u64]| Value::Array(v.iter().map(|&x| Value::U64(x)).collect());
         HashMap::from([
-            ("zen6.ple.ngram_size".into(), Value::U32(mult.len() as u32)),
-            ("zen6.ple.heads_per_ngram".into(), Value::U32(heads)),
-            ("zen6.ple.eos_token_id".into(), Value::U32(eos)),
-            ("zen6.ple.layer_multipliers".into(), u64s(mult)),
-            ("zen6.ple.head_offsets".into(), u64s(offset)),
-            ("zen6.ple.head_vocab_sizes".into(), u64s(size)),
+            ("zen7.ple.ngram_size".into(), Value::U32(mult.len() as u32)),
+            ("zen7.ple.heads_per_ngram".into(), Value::U32(heads)),
+            ("zen7.ple.eos_token_id".into(), Value::U32(eos)),
+            ("zen7.ple.layer_multipliers".into(), u64s(mult)),
+            ("zen7.ple.head_offsets".into(), u64s(offset)),
+            ("zen7.ple.head_vocab_sizes".into(), u64s(size)),
         ])
     }
 
     fn hash_of(md: &HashMap<String, gguf_file::Value>) -> Result<Hash> {
         Hash::from_gguf(&ContentMetadata {
-            path_prefix: "zen6",
+            path_prefix: "zen7",
             metadata: md,
         })
     }
@@ -2013,7 +2017,7 @@ mod tests {
             })
             .collect::<Result<Vec<_>>>()?;
         // The block reads only the keys and tensors above.
-        let arch = gguf_file::Value::String("zen6".into());
+        let arch = gguf_file::Value::String("zen7".into());
         let md = metadata(EOS, HEADS, &MULT, &OFFSET, &SIZE);
         let mut kv: Vec<(&str, &gguf_file::Value)> = vec![("general.architecture", &arch)];
         kv.extend(md.iter().map(|(k, v)| (k.as_str(), v)));
@@ -2025,7 +2029,7 @@ mod tests {
         let mut readers = [&mut file];
         let mut ct = Content::from_readers(&mut readers)?;
         let hash = Hash::from_gguf(&ContentMetadata {
-            path_prefix: "zen6",
+            path_prefix: "zen7",
             metadata: ct.get_metadata(),
         })?;
         Ok((Ngram::load(&mut ct, hash, 1, EPS, &dev)?, weights))
@@ -2504,6 +2508,7 @@ mod tests {
         assert_eq!(r_int4, 1);
         assert!(strict_bank.memory_bytes() < 16 * 2);
 
+        #[allow(unused_mut)]
         let mut devices = vec![Device::Cpu];
         #[cfg(feature = "cuda")]
         if let Ok(cuda_dev) = Device::new_cuda(0) {

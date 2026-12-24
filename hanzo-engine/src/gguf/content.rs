@@ -212,8 +212,9 @@ impl<'a, R: std::io::Seek + std::io::Read> Content<'a, R> {
             all_metadata.extend(content.metadata.clone())
         }
 
-        // A file may spell its architecture another way (`GGUFArchitecture::Zen6` reads
-        // `zen6`, `zen7` and the pre-standard names). Its metadata is read under our name, so every key lookup sees one spelling.
+        // A file may spell its architecture another way (`GGUFArchitecture::Zen7` reads
+        // `zen7`, `zen8` and the pre-standard names; `Qwen35`/`Qwen35MoE` read `zen6-nano`/`zen6`/`zen6-flash`).
+        // Its metadata is read under our canonical name, so every key lookup sees one spelling.
         let name = arch.to_string();
         if let Some(Value::String(spelled)) = all_metadata.get("general.architecture").cloned() {
             if spelled != name {
@@ -652,11 +653,11 @@ mod tests {
         );
     }
 
-    /// `zen6`, `zen7` and the pre-standard spellings read as one architecture, keys moved under
-    /// its internal name.
+    /// `zen7`, `zen8` and the pre-standard spellings read as one architecture, keys moved under
+    /// its internal name (`zen7`).
     #[test]
     fn every_spelling_reads_as_one_architecture() {
-        let spellings = ["zen6", "zen7"]
+        let spellings = ["zen7", "zen8"]
             .into_iter()
             .chain(crate::legacy::spellings::GGUF_ARCHITECTURES);
         for raw_arch in spellings {
@@ -672,11 +673,50 @@ mod tests {
             let mut cur = Cursor::new(buf.into_inner());
             let mut readers = [&mut cur];
             let ct = Content::from_readers(&mut readers).unwrap();
-            assert!(matches!(ct.arch(), GGUFArchitecture::Zen6), "{raw_arch}");
+            assert!(matches!(ct.arch(), GGUFArchitecture::Zen7), "{raw_arch}");
             let md = ct.get_metadata();
-            assert_eq!(md["general.architecture"].to_string().unwrap(), "zen6");
-            assert_eq!(md["zen6.block_count"].to_u32().unwrap(), 48);
+            assert_eq!(md["general.architecture"].to_string().unwrap(), "zen7");
+            assert_eq!(md["zen7.block_count"].to_u32().unwrap(), 48);
             assert_eq!(md.len(), 2);
+        }
+    }
+
+    /// Zen 6 GGUF aliases map unambiguously to Qwen3.5 (`zen6-nano`) and Qwen3.5-MoE (`zen6`, `zen6-flash`).
+    #[test]
+    fn zen6_gguf_aliases_route_to_qwen35_family() {
+        for (raw_arch, expect_canonical, expect_moe) in [
+            ("zen6-nano", "qwen35", false),
+            ("zen6nano", "qwen35", false),
+            ("zen6", "qwen35moe", true),
+            ("zen6-flash", "qwen35moe", true),
+            ("zen6flash", "qwen35moe", true),
+        ] {
+            let arch = Value::String(raw_arch.to_string());
+            let blocks = Value::U32(32);
+            let block_key = format!("{raw_arch}.block_count");
+            let kv = [
+                ("general.architecture", &arch),
+                (block_key.as_str(), &blocks),
+            ];
+            let mut buf = Cursor::new(Vec::new());
+            gguf_file::write(&mut buf, &kv, &[]).unwrap();
+            let mut cur = Cursor::new(buf.into_inner());
+            let mut readers = [&mut cur];
+            let ct = Content::from_readers(&mut readers).unwrap();
+            if expect_moe {
+                assert!(matches!(ct.arch(), GGUFArchitecture::Qwen35MoE), "{raw_arch}");
+            } else {
+                assert!(matches!(ct.arch(), GGUFArchitecture::Qwen35), "{raw_arch}");
+            }
+            let md = ct.get_metadata();
+            assert_eq!(
+                md["general.architecture"].to_string().unwrap(),
+                expect_canonical
+            );
+            assert_eq!(
+                md[&format!("{expect_canonical}.block_count")].to_u32().unwrap(),
+                32
+            );
         }
     }
 

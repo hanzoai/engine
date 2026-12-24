@@ -256,6 +256,7 @@ impl Config {
     }
 
     /// `heads` query heads `dim` wide keeping `tokens` per query in groups of `ratio`.
+    #[allow(dead_code)]
     pub(crate) fn new(heads: usize, dim: usize, ratio: usize, tokens: usize) -> Result<Self> {
         // Every value positive and the budget a whole number of groups.
         if heads == 0 || dim == 0 || ratio == 0 || tokens == 0 || !tokens.is_multiple_of(ratio) {
@@ -521,6 +522,7 @@ impl Indexer {
     /// (`...self_attn.indexer`): the projection's first `heads·dim` rows are the queries and the
     /// next `dim` the key, which the GGUF stores as `q_proj` and `k_proj`; the norms are `w`, held
     /// as `1 + w` in f32.
+    #[allow(dead_code)]
     pub(crate) fn new(
         vb: &ShardedVarBuilder,
         cfg: Config,
@@ -2240,6 +2242,7 @@ impl Batch {
     /// `offsets[b]` is sequence `b`'s first position; `seq` the row length. With `paged` the real
     /// tokens are the slots its mapping does not pad and the tables are its block tables, else
     /// every row is real.
+    #[allow(dead_code)]
     pub(crate) fn new(
         cfg: Config,
         offsets: &[usize],
@@ -3963,14 +3966,14 @@ mod tests {
                 .map(gguf_file::Value::I32)
                 .to_vec(),
         );
-        let arch = gguf_file::Value::String("zen6".to_string());
+        let arch = gguf_file::Value::String("zen7".to_string());
         let (heads, dim, top_k) = (u32v(cfg.heads), u32v(cfg.dim), u32v(cfg.blocks * cfg.ratio));
         let metadata = [
             ("general.architecture", &arch),
-            ("zen6.attention.indexer.head_count", &heads),
-            ("zen6.attention.indexer.key_length", &dim),
-            ("zen6.attention.indexer.top_k", &top_k),
-            ("zen6.attention.compress_ratios", &ratios),
+            ("zen7.attention.indexer.head_count", &heads),
+            ("zen7.attention.indexer.key_length", &dim),
+            ("zen7.attention.indexer.top_k", &top_k),
+            ("zen7.attention.compress_ratios", &ratios),
         ];
         let mut file = std::fs::File::create(path).map_err(hanzo_ml::Error::msg)?;
         gguf_file::write(&mut file, &metadata, &tensors)?;
@@ -3984,7 +3987,7 @@ mod tests {
         let mut ct = Content::from_readers(&mut readers)?;
         let cfg = Config::from_gguf(
             &ContentMetadata {
-                path_prefix: "zen6",
+                path_prefix: "zen7",
                 metadata: ct.get_metadata(),
             },
             3,
@@ -4009,10 +4012,10 @@ mod tests {
             ("compress_ratios", Value::Array(ratios)),
         ]
         .into_iter()
-        .map(|(k, v)| (format!("zen6.attention.{k}"), v))
+        .map(|(k, v)| (format!("zen7.attention.{k}"), v))
         .collect();
         let md = ContentMetadata {
-            path_prefix: "zen6",
+            path_prefix: "zen7",
             metadata: &metadata,
         };
         let cfg = Config::from_gguf(&md, 47)?;
@@ -5311,7 +5314,7 @@ mod tests {
         }
         let path = dir.path().join("qsa_fp8.gguf");
         let mut file = std::fs::File::create(&path).map_err(hanzo_ml::Error::msg)?;
-        let arch_val = gguf_file::Value::String("zen6".into());
+        let arch_val = gguf_file::Value::String("zen7".into());
         gguf_file::write(
             &mut file,
             &[("general.architecture", &arch_val)],
@@ -7075,6 +7078,7 @@ mod tests {
             .collect();
 
         let devices = {
+            #[allow(unused_mut)]
             let mut devs = vec![Device::Cpu];
             #[cfg(feature = "metal")]
             if let Ok(d) = Device::new_metal(0) {
@@ -7720,7 +7724,7 @@ mod tests {
                 .map(gguf_file::Value::I32)
                 .to_vec(),
         );
-        let arch = gguf_file::Value::String("zen6".to_string());
+        let arch = gguf_file::Value::String("zen7".to_string());
         let (ih, id, itk) = (
             u32v(qsa_cfg.heads),
             u32v(qsa_cfg.dim),
@@ -7728,10 +7732,10 @@ mod tests {
         );
         let metadata = [
             ("general.architecture", &arch),
-            ("zen6.attention.indexer.head_count", &ih),
-            ("zen6.attention.indexer.key_length", &id),
-            ("zen6.attention.indexer.top_k", &itk),
-            ("zen6.attention.compress_ratios", &ratios),
+            ("zen7.attention.indexer.head_count", &ih),
+            ("zen7.attention.indexer.key_length", &id),
+            ("zen7.attention.indexer.top_k", &itk),
+            ("zen7.attention.compress_ratios", &ratios),
         ];
         let path = dir.join(format!("sliding_{structured_weights}_{max_seq_len}.gguf"));
         let mut file = std::fs::File::create(&path).map_err(hanzo_ml::Error::msg)?;

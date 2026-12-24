@@ -66,7 +66,7 @@ use crate::{
     models::quantized_qwen3_moe::ModelWeights as QQwen3MoE,
     models::quantized_qwen3_next::ModelWeights as QQwen3Next,
     models::quantized_starcoder2::ModelWeights as QStarcoder2,
-    models::quantized_zen6::ModelWeights as QZen6,
+    models::quantized_zen7::ModelWeights as QZen7,
     utils::tokens::get_token,
     xlora_models::{XLoraQLlama, XLoraQPhi3},
 };
@@ -101,7 +101,7 @@ enum Model {
     Qwen3MoE(QQwen3MoE),
     Qwen3Next(QQwen3Next),
     Qwen35(QQwen35),
-    Zen6(QZen6),
+    Zen7(QZen7),
     Deepseek2(QDeepSeek2),
     Deepseek4(QDeepSeek4),
     GptOss(QGptOss),
@@ -125,7 +125,7 @@ impl Model {
             Model::Qwen3MoE(_) => "Qwen3MoE",
             Model::Qwen3Next(_) => "Qwen3Next",
             Model::Qwen35(_) => "Qwen35",
-            Model::Zen6(_) => "Zen6",
+            Model::Zen7(_) => "Zen7",
             Model::Deepseek2(_) => "Deepseek2",
             Model::Deepseek4(_) => "Deepseek4",
             Model::GptOss(_) => "GptOss",
@@ -166,7 +166,7 @@ impl Model {
     #[cfg(any(feature = "cuda", feature = "rocm"))]
     fn active_recurrent_state_indices(&self) -> Option<Tensor> {
         match self {
-            Model::Zen6(model) => model.active_recurrent_state_indices(),
+            Model::Zen7(model) => model.active_recurrent_state_indices(),
             _ => None,
         }
     }
@@ -174,7 +174,7 @@ impl Model {
     #[cfg(any(feature = "cuda", feature = "rocm"))]
     fn active_recurrent_slot(&self) -> Option<usize> {
         match self {
-            Model::Zen6(model) => model.active_recurrent_slot(),
+            Model::Zen7(model) => model.active_recurrent_slot(),
             Model::Qwen35(model) => model
                 .cache
                 .hybrid()
@@ -188,7 +188,7 @@ impl Model {
     #[cfg(any(feature = "cuda", feature = "rocm"))]
     fn recurrent_pool_generation(&self) -> u64 {
         match self {
-            Model::Zen6(model) => model.recurrent_pool_generation(),
+            Model::Zen7(model) => model.recurrent_pool_generation(),
             Model::Qwen35(model) => model.cache.hybrid().recurrent_pool_generation(),
             _ => 0,
         }
@@ -198,7 +198,7 @@ impl Model {
     #[allow(dead_code)]
     fn overlay_rev(&self) -> u32 {
         match self {
-            Model::Zen6(model) => model.overlay_rev(),
+            Model::Zen7(model) => model.overlay_rev(),
             _ => 0,
         }
     }
@@ -206,7 +206,7 @@ impl Model {
     #[cfg(any(feature = "cuda", feature = "rocm"))]
     fn advance_hybrid_seqlen_offset(&self, seqlen_offsets: &[usize], passes: usize) {
         match self {
-            Model::Zen6(model) => model.advance_hybrid_seqlen_offset(seqlen_offsets, passes),
+            Model::Zen7(model) => model.advance_hybrid_seqlen_offset(seqlen_offsets, passes),
             Model::Qwen35(model) => {
                 let [offset] = *seqlen_offsets else {
                     return;
@@ -244,7 +244,7 @@ impl Model {
             // Qwen3.5 carries its head as the block trailing the transformer.
             Model::Qwen35(m) => Some(m),
             // Qwen3.8-Flash-Next's head ships as a GGUF of its own.
-            Model::Zen6(m) => Some(m),
+            Model::Zen7(m) => Some(m),
             _ => None,
         }
     }
@@ -257,13 +257,13 @@ impl Model {
 /// post-budget sparse steps eagerly). Deepseek2's paged materialized-MLA path is
 /// stable. Deepseek4 stays excluded because graph capture currently regresses its
 /// kernel-bound decode. Llama has a separate runtime-specific support test.
-/// `Model::Zen6` is default-on for hardware-autotuned CUDA/ROCm decode graphs
+/// `Model::Zen7` is default-on for hardware-autotuned CUDA/ROCm decode graphs
 /// with staged PLE n-gram `Var`, QSA boundary guard, recurrent-slot and recurrence-pass keying,
 /// and FP8 KV warmup deferral.
 #[allow(dead_code)]
 fn gguf_graph_eligible_variant_with_zen6(name: &str, zen6_enabled: bool) -> bool {
     matches!(name, "Qwen" | "Qwen3" | "Qwen3MoE" | "Qwen35" | "Deepseek2")
-        || (zen6_enabled && name == "Zen6")
+        || (zen6_enabled && name == "Zen7")
 }
 
 #[allow(dead_code)]
@@ -276,9 +276,9 @@ mod gguf_decode_graph_eligibility_tests {
     use super::{gguf_graph_eligible_variant, gguf_graph_eligible_variant_with_zen6};
     #[test]
     fn zen6_gguf_decode_graph_eligibility_default_on_with_opt_out() {
-        assert!(gguf_graph_eligible_variant("Zen6"));
-        assert!(gguf_graph_eligible_variant_with_zen6("Zen6", true));
-        assert!(!gguf_graph_eligible_variant_with_zen6("Zen6", false));
+        assert!(gguf_graph_eligible_variant("Zen7"));
+        assert!(gguf_graph_eligible_variant_with_zen6("Zen7", true));
+        assert!(!gguf_graph_eligible_variant_with_zen6("Zen7", false));
         assert!(gguf_graph_eligible_variant("Qwen35"));
         assert!(gguf_graph_eligible_variant("Qwen3"));
         assert!(!gguf_graph_eligible_variant("Qwen3Next"));
@@ -338,7 +338,7 @@ struct RocmDecodeGraphEntry {
     /// Stable input-ids buffer the captured `tok_embeddings` reads; refreshed in
     /// place each replay.
     input_ids: Var,
-    /// Stable PLE n-gram embedding buffer for `Model::Zen6`; refreshed in place each replay.
+    /// Stable PLE n-gram embedding buffer for `Model::Zen7`; refreshed in place each replay.
     ngram_embed: Option<Var>,
     metadata_buffers: RocmDecodeGraphMetadataBuffers,
     /// Owns the rebound metadata referencing the stable device buffers so the
@@ -556,7 +556,7 @@ struct CudaDecodeGraphEntry {
     graph: CudaGraphHandle,
     input_ids: Var,
     /// Stable device buffer for single-token Zen6 PLE n-gram rows, refreshed on host
-    /// before `graph.launch()` so `Model::Zen6` performs zero `DtoH` syncs under capture.
+    /// before `graph.launch()` so `Model::Zen7` performs zero `DtoH` syncs under capture.
     ngram_embed: Option<Var>,
     metadata_buffers: CudaDecodeGraphMetadataBuffers,
     _metadata: PagedAttentionInputMetadata,
@@ -1167,8 +1167,8 @@ impl Loader for GGUFLoader {
                 GGUFArchitecture::Qwen35 | GGUFArchitecture::Qwen35MoE => {
                     Model::Qwen35(QQwen35::try_from(model_config)?)
                 }
-                GGUFArchitecture::Zen6 => {
-                    let mut m = QZen6::try_from(model_config)?;
+                GGUFArchitecture::Zen7 => {
+                    let mut m = QZen7::try_from(model_config)?;
                     if let Some(dir) = weight_filenames.first().and_then(|p| p.parent()) {
                         m.set_base_dir(dir.to_path_buf());
                         m.set_base_sha256(measured.base_sha256());
@@ -1195,7 +1195,7 @@ impl Loader for GGUFLoader {
                         m.register_compressed_delta_bundle(spec)?;
                         m.set_default_compressed_delta_bundle(Some(sku));
                     }
-                    Model::Zen6(m)
+                    Model::Zen7(m)
                 }
                 GGUFArchitecture::Deepseek2 | GGUFArchitecture::GlmDsa => {
                     Model::Deepseek2(QDeepSeek2::try_from(model_config)?)
@@ -1223,7 +1223,7 @@ impl Loader for GGUFLoader {
         let (cache_config, cache_engine) = if let Some(paged_attn_config) = paged_attn_config {
             let (model_config, cache_layer_devices): (&dyn ModelConfigLike, Vec<Option<Device>>) =
                 match &model {
-                    Model::Zen6(m) if m.paged_meta().is_some() => (
+                    Model::Zen7(m) if m.paged_meta().is_some() => (
                         m.paged_meta().expect("checked"),
                         m.expand_layer_devices(&layer_devices),
                     ),
@@ -1282,7 +1282,7 @@ impl Loader for GGUFLoader {
             Model::Qwen3MoE(ref p) => p.max_seq_len,
             Model::Qwen3Next(ref p) => p.max_seq_len,
             Model::Qwen35(ref p) => p.max_seq_len,
-            Model::Zen6(ref p) => p.max_seq_len,
+            Model::Zen7(ref p) => p.max_seq_len,
             Model::Deepseek2(ref p) => p.max_seq_len,
             Model::Deepseek4(ref p) => p.max_seq_len,
             Model::GptOss(ref p) => p.max_seq_len,
@@ -1301,7 +1301,7 @@ impl Loader for GGUFLoader {
             Model::Qwen3(ref model) => model.cache.normal().0.len(),
             Model::Qwen3MoE(ref model) => model.cache.normal().0.len(),
             Model::Qwen35(ref model) => model.cache.hybrid().num_layers(),
-            Model::Zen6(ref model) => model.cache.hybrid().num_layers(),
+            Model::Zen7(ref model) => model.cache.hybrid().num_layers(),
             Model::Qwen3Next(ref model) => model.cache.hybrid().num_layers(),
             Model::Deepseek2(ref model) => model.cache.normal().0.len(),
             Model::Deepseek4(ref model) => model.cache.normal().0.len(),
@@ -1349,7 +1349,7 @@ impl Loader for GGUFLoader {
             model.graph_single_seq_only(),
         );
         admission_lease.commit();
-        let qsa_sliding_capable = matches!(model, Model::Zen6(ref m) if m.has_qsa());
+        let qsa_sliding_capable = matches!(model, Model::Zen7(ref m) if m.has_qsa());
         let qsa_unlimited_active = qsa_sliding_capable
             && cache_config.is_none()
             && crate::kv_cache::QsaSlidingWindowConfig::global().is_some();
@@ -1505,7 +1505,7 @@ impl CacheManagerMixin for GGUFPipeline {
             Model::Qwen3(ref model) => &model.cache,
             Model::Qwen3MoE(ref model) => &model.cache,
             Model::Qwen35(ref model) => &model.cache,
-            Model::Zen6(ref model) => &model.cache,
+            Model::Zen7(ref model) => &model.cache,
             Model::Qwen3Next(ref model) => &model.cache,
             Model::Deepseek2(ref model) => &model.cache,
             Model::Deepseek4(ref model) => &model.cache,
@@ -1530,7 +1530,7 @@ impl MetadataMixin for GGUFPipeline {
             Model::Qwen3(ref model) => model.device.clone(),
             Model::Qwen3MoE(ref model) => model.device.clone(),
             Model::Qwen35(ref model) => model.device.clone(),
-            Model::Zen6(ref model) => model.device.clone(),
+            Model::Zen7(ref model) => model.device.clone(),
             Model::Qwen3Next(ref model) => model.device.clone(),
             Model::Deepseek2(ref model) => model.device.clone(),
             Model::Deepseek4(ref model) => model.device.clone(),
@@ -1617,7 +1617,7 @@ impl GGUFPipeline {
                     .is_some_and(|p| p.needs_target_hiddens())
                     && !model.spec_capture.is_forward_paused()
             }
-            Model::Zen6(ref model) => {
+            Model::Zen7(ref model) => {
                 self.draft_proposer
                     .as_ref()
                     .is_some_and(|p| p.needs_target_hiddens())
@@ -1640,7 +1640,7 @@ impl GGUFPipeline {
         });
         match self.model {
             Model::Qwen35(ref model) if is_mtp => model.set_store_spec(capture),
-            Model::Zen6(ref model) if is_mtp => model.set_store_spec(capture),
+            Model::Zen7(ref model) if is_mtp => model.set_store_spec(capture),
             Model::Deepseek2(ref model) => model.set_store_spec_hidden(capture),
             Model::Deepseek4(ref model) => model.set_store_spec_hidden(capture),
             _ => {}
@@ -1710,11 +1710,11 @@ impl GGUFPipeline {
             Model::Qwen35(ref model) => {
                 model.forward(input_ids, seqlen_offsets, context_lens, paged_attn_meta)
             }
-            Model::Zen6(ref model) => {
-                let ngram_embed = ngram_embed.ok_or_else(|| {
-                    hanzo_ml::Error::msg("decode graph: missing precomputed Zen6 n-gram embed")
-                })?;
-                model.forward_decode_graph_with_passes_and_adapters(
+            Model::Zen7(ref model) => {
+                if model.has_ple_layer() && ngram_embed.is_none() {
+                    hanzo_ml::bail!("decode graph: missing precomputed Zen7 n-gram embed");
+                }
+                model.forward_decode_graph_with_optional_ngram(
                     input_ids,
                     ngram_embed,
                     seqlen_offsets,
@@ -1793,7 +1793,7 @@ impl GGUFPipeline {
             zen7_telemetry::record_decode_graph_fallback(FallbackReason::Other);
             return Ok(None);
         }
-        if let Model::Zen6(ref model) = self.model {
+        if let Model::Zen7(ref model) = self.model {
             if let Some(reason) = model.decode_graph_ineligible_reason(seqlen_offsets) {
                 zen7_telemetry::record_decode_graph_fallback(reason);
                 return Ok(None);
@@ -1818,8 +1818,8 @@ impl GGUFPipeline {
         };
         let block_size = cache_config.block_size;
         let overlay_snap = match (pinned_snapshot, &self.model) {
-            (Some(s), Model::Zen6(_)) => Some(Arc::clone(s)),
-            (None, Model::Zen6(ref model)) => model.memory_overlay_snapshot()?,
+            (Some(s), Model::Zen7(_)) => Some(Arc::clone(s)),
+            (None, Model::Zen7(ref model)) => model.memory_overlay_snapshot()?,
             _ => None,
         };
         if let Some(ref snap) = overlay_snap {
@@ -1843,14 +1843,14 @@ impl GGUFPipeline {
         };
         let overlay_rev = overlay_snap.as_ref().map_or(0, |s| s.rev);
         let effective_passes = match self.model {
-            Model::Zen6(ref model) => model.effective_decode_passes(passes),
+            Model::Zen7(ref model) => model.effective_decode_passes(passes),
             _ => 1,
         };
         if crate::recurrence::step_auto_halt() && effective_passes > 1 {
             return Ok(None);
         }
         let qsa_cfg = match self.model {
-            Model::Zen6(ref model) => model.qsa_config(),
+            Model::Zen7(ref model) => model.qsa_config(),
             _ => None,
         };
         if let Some(cfg) = qsa_cfg {
@@ -1866,7 +1866,7 @@ impl GGUFPipeline {
             }
         }
         let pers_pin = match self.model {
-            Model::Zen6(ref model) => model.pin_decode_personalization(adapter_skus)?,
+            Model::Zen7(ref model) => model.pin_decode_personalization(adapter_skus)?,
             _ => crate::models::zen7_adapters::Zen7PersonalizationPin::none(0),
         };
         let pool_gen = self.model.recurrent_pool_generation();
@@ -1918,13 +1918,19 @@ impl GGUFPipeline {
         }
 
         let ngram_embed = match self.model {
-            Model::Zen6(ref model) => Some(model.compute_decode_ngram_embed_pinned_with_host(
-                prior,
-                input_ids,
-                metadata.decode_tokens_cpu.as_deref(),
-                overlay_snap.as_ref(),
-                memory_scope,
-            )?),
+            Model::Zen7(ref model) => {
+                if model.has_ple_layer() {
+                    Some(model.compute_decode_ngram_embed_pinned_with_host(
+                        prior,
+                        input_ids,
+                        metadata.decode_tokens_cpu.as_deref(),
+                        overlay_snap.as_ref(),
+                        memory_scope,
+                    )?)
+                } else {
+                    None
+                }
+            }
             _ => None,
         };
 
@@ -2384,7 +2390,7 @@ impl GGUFPipeline {
             zen7_telemetry::record_decode_graph_fallback(FallbackReason::Other);
             return Ok(None);
         }
-        if let Model::Zen6(ref model) = self.model {
+        if let Model::Zen7(ref model) = self.model {
             if let Some(reason) = model.decode_graph_ineligible_reason(seqlen_offsets) {
                 zen7_telemetry::record_decode_graph_fallback(reason);
                 return Ok(None);
@@ -2415,8 +2421,8 @@ impl GGUFPipeline {
         };
         let block_size = cache_config.block_size;
         let overlay_snap = match (pinned_snapshot, &self.model) {
-            (Some(s), Model::Zen6(_)) => Some(Arc::clone(s)),
-            (None, Model::Zen6(ref model)) => model.memory_overlay_snapshot()?,
+            (Some(s), Model::Zen7(_)) => Some(Arc::clone(s)),
+            (None, Model::Zen7(ref model)) => model.memory_overlay_snapshot()?,
             _ => None,
         };
         if let Some(ref snap) = overlay_snap {
@@ -2440,14 +2446,14 @@ impl GGUFPipeline {
         };
         let overlay_rev = overlay_snap.as_ref().map_or(0, |s| s.rev);
         let effective_passes = match self.model {
-            Model::Zen6(ref model) => model.effective_decode_passes(passes),
+            Model::Zen7(ref model) => model.effective_decode_passes(passes),
             _ => 1,
         };
         if crate::recurrence::step_auto_halt() && effective_passes > 1 {
             return Ok(None);
         }
         let qsa_cfg = match self.model {
-            Model::Zen6(ref model) => model.qsa_config(),
+            Model::Zen7(ref model) => model.qsa_config(),
             _ => None,
         };
         if let Some(cfg) = qsa_cfg {
@@ -2463,7 +2469,7 @@ impl GGUFPipeline {
             }
         }
         let pers_pin = match self.model {
-            Model::Zen6(ref model) => model.pin_decode_personalization(adapter_skus)?,
+            Model::Zen7(ref model) => model.pin_decode_personalization(adapter_skus)?,
             _ => crate::models::zen7_adapters::Zen7PersonalizationPin::none(0),
         };
         let pool_gen = self.model.recurrent_pool_generation();
@@ -2499,13 +2505,19 @@ impl GGUFPipeline {
         }
 
         let ngram_embed = match self.model {
-            Model::Zen6(ref model) => Some(model.compute_decode_ngram_embed_pinned_with_host(
-                prior,
-                input_ids,
-                metadata.decode_tokens_cpu.as_deref(),
-                overlay_snap.as_ref(),
-                memory_scope,
-            )?),
+            Model::Zen7(ref model) => {
+                if model.has_ple_layer() {
+                    Some(model.compute_decode_ngram_embed_pinned_with_host(
+                        prior,
+                        input_ids,
+                        metadata.decode_tokens_cpu.as_deref(),
+                        overlay_snap.as_ref(),
+                        memory_scope,
+                    )?)
+                } else {
+                    None
+                }
+            }
             _ => None,
         };
 
@@ -3113,7 +3125,7 @@ impl Pipeline for GGUFPipeline {
         #[cfg(any(feature = "cuda", feature = "rocm", feature = "vulkan"))]
         let adapter_active = latent_edit_active
             || match &self.model {
-                Model::Zen6(m) => {
+                Model::Zen7(m) => {
                     m.has_default_switch_linear_adapter()
                         || m.has_default_compressed_delta_bundle()
                         || adapter_skus.iter().any(|s| {
@@ -3335,7 +3347,7 @@ impl Pipeline for GGUFPipeline {
             Model::Qwen35(ref model) => {
                 model.forward(&input_ids, &seqlen_offsets, context_lens, paged_attn_meta)?
             }
-            Model::Zen6(ref model) => model.forward_with_batch_memory_adapters_and_latent_edits(
+            Model::Zen7(ref model) => model.forward_with_batch_memory_adapters_and_latent_edits(
                 &input_ids,
                 &prior,
                 &seqlen_offsets,
@@ -3374,13 +3386,13 @@ impl Pipeline for GGUFPipeline {
         &self,
     ) -> hanzo_ml::Result<Option<Arc<crate::memory::OverlaySnapshot>>> {
         match self.model {
-            Model::Zen6(ref model) => model.memory_overlay_snapshot(),
+            Model::Zen7(ref model) => model.memory_overlay_snapshot(),
             _ => Ok(None),
         }
     }
     fn memory_overlay_handle(&self) -> Option<crate::memory::LiveMemoryOverlayHandle> {
         match self.model {
-            Model::Zen6(ref model) => model.memory_overlay_handle(),
+            Model::Zen7(ref model) => model.memory_overlay_handle(),
             _ => None,
         }
     }
@@ -3389,7 +3401,7 @@ impl Pipeline for GGUFPipeline {
         spec: crate::models::zen7_adapters::SwitchLinearAdapterSpec,
     ) -> anyhow::Result<()> {
         match self.model {
-            Model::Zen6(ref mut model) => model.register_switch_linear_adapter(spec),
+            Model::Zen7(ref mut model) => model.register_switch_linear_adapter(spec),
             _ => anyhow::bail!(
                 "GGUF model `{}` does not support SwitchLinear MoE LoRA adapters",
                 self.name()
@@ -3398,7 +3410,7 @@ impl Pipeline for GGUFPipeline {
     }
     fn has_switch_linear_adapter(&self, sku: &str) -> bool {
         match self.model {
-            Model::Zen6(ref model) => model.has_switch_linear_adapter(sku),
+            Model::Zen7(ref model) => model.has_switch_linear_adapter(sku),
             _ => false,
         }
     }
@@ -3407,7 +3419,7 @@ impl Pipeline for GGUFPipeline {
         spec: crate::models::zen7_adapters::CompressedDeltaSpec,
     ) -> anyhow::Result<()> {
         match self.model {
-            Model::Zen6(ref mut model) => model.register_compressed_delta_bundle(spec),
+            Model::Zen7(ref mut model) => model.register_compressed_delta_bundle(spec),
             _ => anyhow::bail!(
                 "GGUF model `{}` does not support CompressedDeltaBundle dense residuals",
                 self.name()
@@ -3416,24 +3428,24 @@ impl Pipeline for GGUFPipeline {
     }
     fn unmount_compressed_delta_bundle(&mut self, sku: &str) -> bool {
         match self.model {
-            Model::Zen6(ref mut model) => model.unmount_compressed_delta_bundle(sku),
+            Model::Zen7(ref mut model) => model.unmount_compressed_delta_bundle(sku),
             _ => false,
         }
     }
     fn set_default_compressed_delta_bundle(&mut self, sku: Option<String>) {
-        if let Model::Zen6(ref mut model) = self.model {
+        if let Model::Zen7(ref mut model) = self.model {
             model.set_default_compressed_delta_bundle(sku);
         }
     }
     fn has_compressed_delta_bundle(&self, sku: &str) -> bool {
         match self.model {
-            Model::Zen6(ref model) => model.has_compressed_delta_bundle(sku),
+            Model::Zen7(ref model) => model.has_compressed_delta_bundle(sku),
             _ => false,
         }
     }
     fn compressed_delta_resident_bytes(&self) -> usize {
         match self.model {
-            Model::Zen6(ref model) => model.compressed_delta_resident_bytes(),
+            Model::Zen7(ref model) => model.compressed_delta_resident_bytes(),
             _ => 0,
         }
     }
@@ -3442,7 +3454,7 @@ impl Pipeline for GGUFPipeline {
         spec: &crate::models::zen7_tier2::InProcessTier2CompileSpec,
     ) -> anyhow::Result<crate::models::zen7_tier2::Tier2AlphaEditReport> {
         match self.model {
-            Model::Zen6(ref model) => {
+            Model::Zen7(ref model) => {
                 crate::models::zen7_tier2::compile_tier2_in_process_with_template(
                     model,
                     &self.tokenizer,
@@ -3462,7 +3474,7 @@ impl Pipeline for GGUFPipeline {
         spec: &crate::models::zen7_tier2::Tier2DeltaEvalSpec,
     ) -> anyhow::Result<crate::models::zen7_tier2::Tier2DeltaEvalReport> {
         match self.model {
-            Model::Zen6(ref model) => crate::models::zen7_tier2::evaluate_tier2_delta_in_process(
+            Model::Zen7(ref model) => crate::models::zen7_tier2::evaluate_tier2_delta_in_process(
                 model,
                 &self.tokenizer,
                 Some(self.chat_template.as_ref()),
@@ -3477,7 +3489,7 @@ impl Pipeline for GGUFPipeline {
     }
     fn compressed_delta_cache_tag(&self, sku: Option<&str>) -> Option<String> {
         match self.model {
-            Model::Zen6(ref model) => model.compressed_delta_cache_tag(sku),
+            Model::Zen7(ref model) => model.compressed_delta_cache_tag(sku),
             _ => None,
         }
     }
@@ -3495,49 +3507,49 @@ impl Pipeline for GGUFPipeline {
 
     fn indexer_budget(&self) -> Option<usize> {
         match self.model {
-            Model::Zen6(ref model) => Some(model.indexer_budget),
+            Model::Zen7(ref model) => Some(model.indexer_budget),
             _ => None,
         }
     }
 
     fn recurrence(&self) -> Option<crate::recurrence::Limits> {
         match self.model {
-            Model::Zen6(ref model) => model.recurrence_limits(),
+            Model::Zen7(ref model) => model.recurrence_limits(),
             _ => None,
         }
     }
 
     fn recurrence_trained_passes(&self) -> Option<usize> {
         match self.model {
-            Model::Zen6(ref model) => model.recurrence_trained_passes(),
+            Model::Zen7(ref model) => model.recurrence_trained_passes(),
             _ => None,
         }
     }
 
     fn recurrence_span_layers(&self) -> Option<usize> {
         match self.model {
-            Model::Zen6(ref model) => model.recurrence_span_layers(),
+            Model::Zen7(ref model) => model.recurrence_span_layers(),
             _ => None,
         }
     }
 
     fn recurrence_abandon_layer(&self, keep_passes: usize) -> Option<usize> {
         match self.model {
-            Model::Zen6(ref model) => model.recurrence_abandon_layer(keep_passes),
+            Model::Zen7(ref model) => model.recurrence_abandon_layer(keep_passes),
             _ => None,
         }
     }
 
     fn recurrence_required_recurrent_pools(&self, passes: usize) -> Option<usize> {
         match self.model {
-            Model::Zen6(ref model) => model.recurrence_required_recurrent_pools(passes),
+            Model::Zen7(ref model) => model.recurrence_required_recurrent_pools(passes),
             _ => None,
         }
     }
 
     fn latent_edit_capabilities(&self) -> crate::latent_edit::LatentEditCapabilities {
         match self.model {
-            Model::Zen6(ref model) => model.latent_edit_capabilities(),
+            Model::Zen7(ref model) => model.latent_edit_capabilities(),
             _ => crate::latent_edit::LatentEditCapabilities::unsupported(
                 self.name(),
                 crate::recurrence::device_backend_name(&self.device()),
@@ -3557,7 +3569,7 @@ impl Pipeline for GGUFPipeline {
                 model.spec_capture.note_forward(seq_ids);
                 model.spec_capture.set_forward_paused(paused);
             }
-            Model::Zen6(ref model) => {
+            Model::Zen7(ref model) => {
                 model.note_forward(seq_ids);
                 model.spec_capture.note_forward(seq_ids);
                 model.spec_capture.set_forward_paused(paused);
@@ -3575,7 +3587,7 @@ impl Pipeline for GGUFPipeline {
             .map_err(|e| hanzo_ml::Error::msg(e.to_string()))?;
         match self.model {
             Model::Qwen35(ref model) => model.set_store_spec(false),
-            Model::Zen6(ref model) => model.detach_mtp(),
+            Model::Zen7(ref model) => model.detach_mtp(),
             _ => {}
         }
         match config {
@@ -3595,7 +3607,7 @@ impl Pipeline for GGUFPipeline {
                     Model::Qwen35(ref model) => {
                         (&model.device, model.shared_heads(), &model.spec_capture)
                     }
-                    Model::Zen6(ref model) => {
+                    Model::Zen7(ref model) => {
                         (&model.device, model.shared_heads(), &model.spec_capture)
                     }
                     _ => {
@@ -3835,7 +3847,7 @@ impl crate::speculative::driver::SpeculativePipelineExt for GGUFPipeline {
                     .last_spec()
                     .map(|(hidden, positions)| (hidden, positions, model.mtp_anchors())),
             ),
-            Model::Zen6(ref model) => Some(model.last_spec()),
+            Model::Zen7(ref model) => Some(model.last_spec()),
             _ => None,
         };
         if let Some(stash) = stash {
@@ -3878,7 +3890,7 @@ impl crate::speculative::driver::SpeculativePipelineExt for GGUFPipeline {
         }
         match self.model {
             Model::Qwen35(ref model) => Ok(model.spec_capture.hiddens()),
-            Model::Zen6(ref model) => Ok(model.spec_capture.hiddens()),
+            Model::Zen7(ref model) => Ok(model.spec_capture.hiddens()),
             _ => Ok(None),
         }
     }

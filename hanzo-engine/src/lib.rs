@@ -187,7 +187,7 @@ pub mod zen8;
 /// `Llama`, for engine-backed LoRA training.
 pub use models::llama_train::load_llama_base_for_training;
 pub use models::ngram::ModeServingSession;
-pub use models::quantized_zen6::ModelWeights as Zen6ModelWeights;
+pub use models::quantized_zen7::ModelWeights as Zen7ModelWeights;
 pub use models::replay_gdn;
 pub use models::zen7_loop::{
     is_verbal_self_confidence_metric, AdaptiveRecurrencePolicy, EscalationBudget,
@@ -210,11 +210,11 @@ pub use zen8::{
 
 /// Load a Zen 7 GGUF model (optionally split across main + PLE GGUF files) with an
 /// eager single-slot hybrid cache for offline Stage-1/Stage-2 programmable memory compilation.
-pub fn load_zen6_gguf_for_compile(
+pub fn load_zen7_gguf_for_compile(
     gguf_paths: &[std::path::PathBuf],
     device: &hanzo_ml::Device,
     dtype: hanzo_ml::DType,
-) -> hanzo_ml::Result<Zen6ModelWeights> {
+) -> hanzo_ml::Result<Zen7ModelWeights> {
     use crate::utils::model_config::FromGGUF;
     use std::fs::File;
     let mut files: Vec<File> = gguf_paths
@@ -227,7 +227,7 @@ pub fn load_zen6_gguf_for_compile(
         Box::new(crate::device_map::DummyDeviceMapper {
             nm_device: device.clone(),
         });
-    let model = Zen6ModelWeights::from_gguf(
+    let model = Zen7ModelWeights::from_gguf(
         ct,
         device,
         mapper,
@@ -244,13 +244,14 @@ pub fn load_zen7_safetensors_for_compile(
     model_dir: &std::path::Path,
     device: &hanzo_ml::Device,
     dtype: hanzo_ml::DType,
-) -> hanzo_ml::Result<(Zen6ModelWeights, usize)> {
+) -> hanzo_ml::Result<(Zen7ModelWeights, usize)> {
     let cfg_path = model_dir.join("config.json");
     let cfg_raw = std::fs::read_to_string(&cfg_path).map_err(hanzo_ml::Error::msg)?;
     let cfg_raw =
         crate::pipeline::QuantizationConfigShim::merge_sibling_hf_quant_config(&cfg_path, cfg_raw)
             .map_err(hanzo_ml::Error::msg)?;
-    let cfg: models::zen6::Config = serde_json::from_str(&cfg_raw).map_err(hanzo_ml::Error::msg)?;
+    let cfg: models::zen7_config::Config =
+        serde_json::from_str(&cfg_raw).map_err(hanzo_ml::Error::msg)?;
     let num_experts = cfg.text().num_experts;
     let mut shards: Vec<std::path::PathBuf> = std::fs::read_dir(model_dir)
         .map_err(hanzo_ml::Error::msg)?
@@ -285,7 +286,7 @@ pub fn load_zen7_safetensors_for_compile(
         Box::new(crate::device_map::DummyDeviceMapper {
             nm_device: device.clone(),
         });
-    let model = Zen6ModelWeights::new(
+    let model = Zen7ModelWeights::new(
         &cfg,
         vb,
         &shards,
@@ -296,9 +297,6 @@ pub fn load_zen7_safetensors_for_compile(
     model.reset_single_slot_cache()?;
     Ok((model, num_experts))
 }
-
-/// Preferred Zen 7 alias for [`load_zen6_gguf_for_compile`].
-pub use load_zen6_gguf_for_compile as load_zen7_gguf_for_compile;
 mod paged_attention;
 mod perf_flags;
 mod pipeline;

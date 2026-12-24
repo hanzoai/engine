@@ -438,8 +438,8 @@ pub enum NormalLoaderType {
     Olmo,
     #[serde(rename = "mamba")]
     Mamba,
-    #[serde(rename = "zen7", alias = "zen6")]
-    Zen6,
+    #[serde(rename = "zen7", alias = "zen8")]
+    Zen7,
 }
 
 // https://github.com/huggingface/transformers/blob/cff06aac6fad28019930be03f5d467055bf62177/src/transformers/models/auto/modeling_auto.py#L448
@@ -477,13 +477,14 @@ impl NormalLoaderType {
             "HunYuanDenseV1ForCausalLM" => Ok(Self::HunYuanDenseV1),
             "HunYuanMoEV1ForCausalLM" => Ok(Self::HunYuanMoEV1),
             "Qwen3NextForCausalLM" | "Zen4NextForCausalLM" => Ok(Self::Qwen3Next),
-            // Zen 7 and the classes of checkpoints published before it (see `crate::legacy`).
-            "Zen6ForCausalLM"
-            | "Zen6ForConditionalGeneration"
-            | "Zen7ForCausalLM"
+            // Zen 7 / Zen 8 and the classes of checkpoints published before it (see `crate::legacy`).
+            "Zen7ForCausalLM"
             | "Zen7ForConditionalGeneration"
-            | "Zen7MoeForConditionalGeneration" => Ok(Self::Zen6),
-            a if crate::legacy::is_architecture(a) => Ok(Self::Zen6),
+            | "Zen7MoeForConditionalGeneration"
+            | "Zen8ForCausalLM"
+            | "Zen8ForConditionalGeneration"
+            | "Zen8MoeForConditionalGeneration" => Ok(Self::Zen7),
+            a if crate::legacy::is_architecture(a) => Ok(Self::Zen7),
             "MiniMaxM2ForCausalLM" => Ok(Self::MiniMaxM2),
             "GPT2LMHeadModel" => Ok(Self::GPT2),
             "FalconForCausalLM" | "RWForCausalLM" => Ok(Self::Falcon),
@@ -531,8 +532,8 @@ impl FromStr for NormalLoaderType {
             "falcon" => Ok(Self::Falcon),
             "olmo" => Ok(Self::Olmo),
             "mamba" => Ok(Self::Mamba),
-            "zen6" | "zen7" => Ok(Self::Zen6),
-            a => Err(format!("Unknown architecture `{a}`. Possible architectures: `mistral`, `gemma`, `mixtral`, `llama`, `phi2`, `phi3`, `qwen2`, `gemma2`, `starcoder2`, `phi3.5moe`, `deepseekv2`, `deepseekv3`, `deepseekv32`, `deepseekv4`, `qwen3`, `glm4`, `glm4moelite`, `glm4moe`, `glm5moe`, `qwen3moe`, `smollm3`, `granitemoehybrid`, `gpt_oss`, `qwen3next`, `minimax_m2`, `gpt2`, `falcon`, `olmo`, `mamba`, `zen1`, `zen2`, `zen3`, `zen4`, `zen5`, `zen7`.")),
+            s if matches!(s, "zen7" | "zen8") || crate::legacy::is_model_type(s) => Ok(Self::Zen7),
+            a => Err(format!("Unknown architecture `{a}`. Possible architectures: `mistral`, `gemma`, `mixtral`, `llama`, `phi2`, `phi3`, `qwen2`, `gemma2`, `starcoder2`, `phi3.5moe`, `deepseekv2`, `deepseekv3`, `deepseekv32`, `deepseekv4`, `qwen3`, `glm4`, `glm4moelite`, `glm4moe`, `glm5moe`, `qwen3moe`, `smollm3`, `granitemoehybrid`, `gpt_oss`, `qwen3next`, `minimax_m2`, `gpt2`, `falcon`, `olmo`, `mamba`, `zen1`, `zen2`, `zen3`, `zen4`, `zen5`, `zen7`, `zen8`.")),
         }
     }
 }
@@ -571,7 +572,7 @@ impl Display for NormalLoaderType {
             Self::Falcon => write!(f, "falcon"),
             Self::Olmo => write!(f, "olmo"),
             Self::Mamba => write!(f, "mamba"),
-            Self::Zen6 => write!(f, "zen7"),
+            Self::Zen7 => write!(f, "zen7"),
         }
     }
 }
@@ -644,7 +645,7 @@ impl AutoNormalLoader {
             NormalLoaderType::Falcon => Ok(Box::new(FalconLoader)),
             NormalLoaderType::Olmo => Ok(Box::new(OlmoLoader)),
             NormalLoaderType::Mamba => Ok(Box::new(MambaLoader)),
-            NormalLoaderType::Zen6 => Ok(Box::new(Zen6Loader)),
+            NormalLoaderType::Zen7 => Ok(Box::new(Zen7Loader)),
         }
     }
 }
@@ -6167,16 +6168,16 @@ impl DeviceMappedModelLoader for Qwen3NextLoader {
     }
 }
 
-// ======================== Zen6 (Qwen3.8-Flash-Next) loader
+// ======================== Zen7 (`qwen4_moe` + Hanzo extensions) loader
 
-/// [`NormalLoader`] for Qwen3.8-Flash-Next from its safetensors snapshot, text only: the vision
+/// [`NormalLoader`] for Zen 7 / Zen 8 from its safetensors snapshot, text only: the vision
 /// tower (`model.visual.*`) is never read.
 ///
 /// [`NormalLoader`]: https://docs.rs/hanzo/latest/hanzo/struct.NormalLoader.html
-pub struct Zen6Loader;
+pub struct Zen7Loader;
 
-impl Zen6Loader {
-    fn cfg(config: &str) -> Result<crate::models::zen6::Config> {
+impl Zen7Loader {
+    fn cfg(config: &str) -> Result<crate::models::zen7_config::Config> {
         Ok(serde_json::from_str(config)?)
     }
 
@@ -6185,8 +6186,8 @@ impl Zen6Loader {
     /// A_log, dt_bias, conv, in_proj_a/b, the Gemma norms, the QSA indexer's included) count 4
     /// bytes an element, the rest their stored size. Host entries (the n-gram table and hash)
     /// count nothing.
-    pub(crate) fn device_bytes(e: &crate::models::zen6::Entry) -> usize {
-        use crate::models::zen6::Role;
+    pub(crate) fn device_bytes(e: &crate::models::zen7_config::Entry) -> usize {
+        use crate::models::zen7_config::Role;
         if e.role == Role::Host {
             return 0;
         }
@@ -6231,7 +6232,7 @@ impl Zen6Loader {
         let quant = cfg.quant()?;
         let mut layers = vec![0usize; text.num_hidden_layers];
         let mut rest = 0usize;
-        for e in crate::models::zen6::manifest(text)? {
+        for e in crate::models::zen7_config::manifest(text)? {
             // When dense layers (self_attn, linear_attn, shared_expert) are listed in `ignore`
             // (e.g. third-party NVFP4 builds of the base keep dense layers in BF16 rather
             // than block-FP8), account for BF16 weight bytes and skip phantom weight_scale_inv.
@@ -6240,7 +6241,7 @@ impl Zen6Loader {
                 .strip_suffix(".weight")
                 .or_else(|| e.name.strip_suffix(".weight_scale_inv"));
             let dense_is_bf16 = e.dtype == DType::F8E4M3
-                && e.role == crate::models::zen6::Role::Device
+                && e.role == crate::models::zen7_config::Role::Device
                 && module_path
                     .is_some_and(|p| quant.as_ref().is_some_and(|q| q.is_module_ignored(p)));
             let skip_scale_inv = e.name.ends_with(".weight_scale_inv")
@@ -6255,7 +6256,7 @@ impl Zen6Loader {
             };
             let layer = e
                 .name
-                .strip_prefix(&format!("{}layers.", crate::models::zen6::PREFIX))
+                .strip_prefix(&format!("{}layers.", crate::models::zen7_config::PREFIX))
                 .and_then(|r| r.split('.').next())
                 .and_then(|i| i.parse::<usize>().ok());
             match layer {
@@ -6267,7 +6268,7 @@ impl Zen6Loader {
     }
 }
 
-impl NormalModelLoader for Zen6Loader {
+impl NormalModelLoader for Zen7Loader {
     fn load(
         &self,
         config: &str,
@@ -6278,7 +6279,7 @@ impl NormalModelLoader for Zen6Loader {
         let cfg = Self::cfg(config)?;
         let dtype = vb.dtype();
         Ok(Box::new(
-            models::quantized_zen6::ModelWeights::new_with_adapter_layers(
+            models::quantized_zen7::ModelWeights::new_with_adapter_layers(
                 &cfg,
                 vb,
                 &normal_loading_metadata.weights,
@@ -6299,7 +6300,7 @@ impl NormalModelLoader for Zen6Loader {
         _normal_loading_metadata: NormalLoadingMetadata,
         _preload_adapters: &Option<HashMap<String, (ShardedVarBuilder, LoraConfig)>>,
     ) -> Result<Box<dyn NormalModel + Send + Sync>> {
-        anyhow::bail!("zen6 does not support X-LoRA")
+        anyhow::bail!("zen7 does not support X-LoRA")
     }
     fn is_gptx(&self, _: &str) -> Result<bool> {
         Ok(true)
@@ -6312,7 +6313,7 @@ impl NormalModelLoader for Zen6Loader {
     }
 }
 
-impl IsqModelLoader for Zen6Loader {
+impl IsqModelLoader for Zen7Loader {
     fn isq_layer_regexes(&self, _config: &str) -> Result<Vec<Regex>> {
         // Already quantized: NVFP4 experts and block-FP8 side layers.
         Ok(Vec::new())
@@ -6322,7 +6323,7 @@ impl IsqModelLoader for Zen6Loader {
     }
 }
 
-impl DeviceMappedModelLoader for Zen6Loader {
+impl DeviceMappedModelLoader for Zen7Loader {
     fn mapped_max_act_size_elems(
         &self,
         config: &str,

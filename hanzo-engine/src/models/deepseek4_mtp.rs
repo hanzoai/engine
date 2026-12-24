@@ -68,6 +68,7 @@ impl MtpHead {
     /// Load the `mtp.0.*` head from an opened MTP-GGUF [`Content`]. `props` is the base
     /// model's config (the MTP block shares all V4 hyperparams). The MTP block is a
     /// Full-mode V4 block (no compressor, bias-routed MoE).
+    #[allow(private_interfaces)]
     pub fn load<R: std::io::Seek + std::io::Read>(
         ct: &mut Content<'_, R>,
         props: &PropsGGUF,

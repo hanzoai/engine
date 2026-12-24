@@ -1015,6 +1015,7 @@ impl Sampler {
                 .is_none_or(|params| params.multiplier.abs() <= f32::EPSILON)
     }
 
+    #[allow(dead_code)]
     fn can_sample_topk_on_device(
         &self,
         return_logprobs: bool,

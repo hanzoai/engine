@@ -820,6 +820,7 @@ impl FusedMoe {
     /// `[E, h]`, NVFP4 expert banks (gate and up quantize one input, so they share its
     /// activation scale), the shared expert through `quant` (block FP8), and a bf16
     /// `shared_expert_gate` `[1, h]`.
+    #[allow(dead_code)]
     pub(crate) fn new(
         vb: &hanzo_quant::ShardedVarBuilder,
         props: &PropsGGUF,
@@ -2322,7 +2323,7 @@ impl GatedFullAttention {
     /// with the per-head `[q | gate]` layout GGUF `attn_q` uses, `k_proj`/`v_proj` `[hkv·d, h]`,
     /// `o_proj` `[h, hq·d]`, all through `quant` (block FP8 in a ModelOpt checkpoint), and the
     /// Gemma q/k norms as `1 + w` in f32. Attends with the QSA kernel's math.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code, clippy::too_many_arguments)]
     pub(crate) fn new(
         vb: &hanzo_quant::ShardedVarBuilder,
         props: &PropsGGUF,
@@ -3374,6 +3375,7 @@ impl QGatedDeltaNet {
     }
 
     /// A zeroed conv and recurrent state for one sequence.
+    #[allow(dead_code)]
     pub(crate) fn fresh_cache(&self, device: &Device) -> Result<GdnLayerCache> {
         let conv_dim = 2 * self.key_dim + self.value_dim;
         Ok(GdnLayerCache {
@@ -3428,6 +3430,7 @@ impl QGatedDeltaNet {
     }
 
     /// [`Self::forward`], noting each stored stage in `probe` when given (for the goldens).
+    #[allow(dead_code)]
     pub(crate) fn forward_probed(
         &self,
         x: &Tensor,

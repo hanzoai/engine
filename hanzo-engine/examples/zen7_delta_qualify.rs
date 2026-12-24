@@ -15,7 +15,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 use clap::Parser;
-use hanzo_engine::load_zen6_gguf_for_compile;
+use hanzo_engine::load_zen7_gguf_for_compile;
 use hanzo_engine::memory::RequestMemoryScope;
 use hanzo_engine::zen7::{CompressedDeltaSpec, Zen7ModelWeights};
 use hanzo_ml::{DType, Device, Tensor};
@@ -410,7 +410,7 @@ fn main() -> Result<()> {
     }
     println!("[load] Loading frozen 40-layer Zen 7 onto {:?}...", dev);
     let t0 = Instant::now();
-    let mut model = load_zen6_gguf_for_compile(&gguf_paths, &dev, dtype)?;
+    let mut model = load_zen7_gguf_for_compile(&gguf_paths, &dev, dtype)?;
     println!("[load] Base ready in {:.1}s", t0.elapsed().as_secs_f64());
 
     let p0_str = format_chat_prompt("What is the capital of France? Answer in one word.");

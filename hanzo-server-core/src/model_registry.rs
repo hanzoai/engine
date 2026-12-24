@@ -323,16 +323,16 @@ fn zen_sku_table() -> &'static [ZenSku] {
             quant: Some("Q4_K_M"),
             modality: Modality::Text,
         },
-        // ---- Zen 6 ladder (LSA / PLE + Qwen3.5 Bonsai-2) -------------
+        // ---- Zen 6 ladder (Qwen3.5 Nano + Qwen3.5-MoE Flash) ---------
         ZenSku {
             sku: "zen6",
             canonical_model: "zen6",
             representations: &["gguf"],
             activation: ActivationStatus::Active,
             hf_repo: "zenlm/zen6",
-            arch: ArchKind::Supported("zen6"),
+            arch: ArchKind::SupportedVision("qwen3_5moe"),
             quant: None,
-            modality: Modality::Text,
+            modality: Modality::Vision,
         },
         ZenSku {
             sku: "zen6-coder",
@@ -340,9 +340,9 @@ fn zen_sku_table() -> &'static [ZenSku] {
             representations: &["gguf"],
             activation: ActivationStatus::Active,
             hf_repo: "zenlm/zen6-coder",
-            arch: ArchKind::Supported("zen6"),
+            arch: ArchKind::SupportedVision("qwen3_5moe"),
             quant: None,
-            modality: Modality::Text,
+            modality: Modality::Vision,
         },
         // zen6-nano*: Bonsai-2 Small (Qwen3.5 hybrid GDN + MRoPE VL) 2-bit MLX
         // Hadamard weights served natively on Metal/CUDA/CPU via Qwen3_5Loader.
@@ -1344,8 +1344,8 @@ mod tests {
                 // Text loaders: NormalLoaderType names.
                 ArchKind::Supported(name) => match *name {
                     "qwen2" | "qwen3" | "qwen3moe" | "qwen3next" | "deepseekv3" | "deepseekv4"
-                    | "glm4moelite" | "glm4moe" | "llama" | "mixtral" | "gpt_oss" | "zen6"
-                    | "zen7" => {}
+                    | "glm4moelite" | "glm4moe" | "llama" | "mixtral" | "gpt_oss" | "zen7"
+                    | "zen8" => {}
                     other => panic!(
                         "SKU `{}` uses text arch `{}` not in NormalLoaderType",
                         e.sku, other

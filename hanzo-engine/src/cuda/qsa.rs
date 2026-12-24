@@ -6,6 +6,7 @@ use hanzo_ml::DType;
 use hanzo_ml::{Result, Tensor};
 
 /// Paged KV cache layout discriminator passed to `qsa_sparse_prefill_*`.
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QsaCudaPagedLayout {
     /// Standard paged KV: K `[B, kv_heads, HD/x, S, x]`, V `[B, kv_heads, HD, S]` (BF16/F16).
@@ -26,6 +27,7 @@ const QSA_LAYOUT_PAGED_STD_FP8: i32 = 2;
 const QSA_LAYOUT_PAGED_HND: i32 = 3;
 
 /// Returns `true` unless `HANZO_QSA_CUDA_PREFILL=0` explicitly disables the fused CUDA kernel.
+#[allow(dead_code)]
 pub fn qsa_cuda_prefill_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {

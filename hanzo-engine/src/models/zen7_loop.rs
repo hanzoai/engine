@@ -101,6 +101,7 @@ pub(crate) struct Zen7Loop {
     /// Active pass ceiling (`cfg.num_passes..=MAX_LOOP_PASSES`); passes beyond `cfg.num_passes`
     /// reuse the deepest trained pass gates, mixers, and router bias with dedicated KV/GDN banks.
     max_passes: usize,
+    #[allow(dead_code)]
     shape: Shape,
     sha256: String,
     entry: Entry,
@@ -430,7 +431,8 @@ impl Zen7Loop {
     pub(crate) fn load(
         path: &Path,
         cfg: &LoopConfig,
-        shape: Shape,
+        #[allow(dead_code)]
+    shape: Shape,
         device: &Device,
     ) -> Result<Self> {
         cfg.check(&shape)?;
@@ -537,6 +539,7 @@ impl Zen7Loop {
 
     /// Estimate additional decoder layer-tokens required to escalate from `from_passes` to
     /// `to_passes` across `tokens` tokens.
+    #[allow(dead_code)]
     pub fn estimate_extra_layer_tokens(
         &self,
         tokens: usize,
@@ -552,6 +555,7 @@ impl Zen7Loop {
     /// Evaluate an adaptive recurrence escalation request against this loaded Zen 7 loop
     /// checkpoint, automatically enforcing the checkpoint's `trained_passes()` ceiling and
     /// span layer-token estimate.
+    #[allow(dead_code)]
     pub fn plan_adaptive_escalation(
         &self,
         policy: &AdaptiveRecurrencePolicy,

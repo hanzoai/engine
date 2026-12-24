@@ -41,6 +41,7 @@ impl DeviceMemory {
     feature = "wgpu",
     test
 ))]
+#[allow(dead_code)]
 fn system_memory_bytes() -> Result<(usize, usize)> {
     use sysinfo::{MemoryRefreshKind, RefreshKind};
     let sys = System::new_with_specifics(
@@ -412,6 +413,7 @@ impl MemoryUsage {
     feature = "wgpu",
     test
 ))]
+#[allow(dead_code)]
 fn igpu_memory_fraction() -> f64 {
     // Fraction of the unified pool the GPU may use on an integrated/UMA device
     // (NVIDIA GB10/DGX Spark, Apple Silicon, Strix Halo). On true unified memory

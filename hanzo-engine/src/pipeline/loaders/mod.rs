@@ -28,7 +28,7 @@ pub use normal_loaders::{
     LlamaLoader, MambaLoader, MiniMaxM2Loader, MistralLoader, MixtralLoader, NormalLoaderType,
     NormalLoadingMetadata, NormalModel, NormalModelLoader, OlmoLoader, Phi2Loader, Phi3Loader,
     Phi3_5MoELoader, Qwen2Loader, Qwen3Loader, Qwen3MoELoader, Qwen3NextLoader, SmolLm3Loader,
-    Starcoder2Loader, Zen6Loader,
+    Starcoder2Loader, Zen7Loader,
 };
 
 pub use multimodal_loaders::{

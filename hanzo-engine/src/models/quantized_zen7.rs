@@ -44,7 +44,7 @@ use crate::utils::gguf_metadata::ContentMetadata;
 use crate::utils::model_config as ModelConfig;
 use crate::utils::progress::{new_multi_progress, NiceProgressBar};
 
-pub(crate) const ARCH: &str = "zen6";
+pub(crate) const ARCH: &str = "zen7";
 
 /// One decoder layer: a mixing block (attention or gated delta-net) and the MoE, each behind its
 /// own hyper-connection branch, and on one layer the n-gram block in front of them.
@@ -179,7 +179,7 @@ impl Layer {
         lvb: &ShardedVarBuilder,
         prefix: &str,
         folded: bool,
-        cfg: &crate::models::zen6::Config,
+        cfg: &crate::models::zen7_config::Config,
         weights: &[std::path::PathBuf],
         rotary: Arc<Qwen3VLRotaryEmbedding>,
         attention_mechanism: AttentionImplementation,
@@ -224,7 +224,7 @@ impl Layer {
         } else {
             None
         };
-        let ngram = if i == text.ple_layer()? {
+        let ngram = if Some(i) == text.ple_layer()? {
             let ple_vb = lvb.pp("ple");
             let ple_emb_vb = ple_vb.pp("ple_embedding");
             let hash = if ple_emb_vb.contains_tensor("layer_multipliers") {
@@ -579,8 +579,8 @@ pub struct ModelWeights {
     pub(crate) tok_embeddings: Embedding,
     /// Residual streams.
     pub(crate) streams: usize,
-    /// The layer whose input the n-gram delta joins.
-    ngram_layer: usize,
+    /// The layer whose input the n-gram delta joins, or `None` for table-free checkpoints.
+    ngram_layer: Option<usize>,
     layers: Vec<Layer>,
     head: Mixer,
     pub(crate) output: Arc<dyn QuantMethod>,
@@ -595,7 +595,7 @@ pub struct ModelWeights {
     mapper: Option<Box<dyn DeviceMapper + Send + Sync>>,
     pub(crate) dtype: DType,
     /// The MTP head every forward feeds while one is attached.
-    pub(crate) mtp: crate::models::quantized_zen6_mtp::Slot,
+    pub(crate) mtp: crate::models::quantized_zen7_mtp::Slot,
     /// Hidden-state capture for a parallel-block draft (DFlash 2). Off until a draft names layers.
     pub(crate) spec_capture: crate::speculative::HiddenPrefixCapture,
     /// Each layer's output with its zero probe, and the head's input, while a
@@ -687,7 +687,7 @@ fn resolve_pass_limits(has_loop_weights: bool) -> Result<Limits> {
 }
 
 /// Whether `cfg` declares a `zen7_loop` block whose weights file is present beside `weights`.
-fn has_loop_weights(cfg: &crate::models::zen6::Config, weights: &[std::path::PathBuf]) -> bool {
+fn has_loop_weights(cfg: &crate::models::zen7_config::Config, weights: &[std::path::PathBuf]) -> bool {
     cfg.zen7_loop.as_ref().is_some_and(|lc| {
         weights
             .first()
@@ -703,7 +703,7 @@ fn hybrid_cache(
     props: &PropsGGUF,
     layers: usize,
     attention: &dyn Fn(usize) -> bool,
-    ngram: &Ngram,
+    ngram: Option<&Ngram>,
     index: usize,
     dtype: DType,
     device: &Device,
@@ -736,7 +736,9 @@ fn hybrid_cache(
         .count();
     let lazy_recurrent_from = (layers > props.block_count).then_some(base_recurrent);
     let mut pools = vec![gdn; recurrent];
-    pools.push(ngram.pool(dtype)?);
+    if let Some(ngram) = ngram {
+        pools.push(ngram.pool(dtype)?);
+    }
     let cache = HybridCache::new(
         HybridCacheConfig {
             layer_types,
@@ -755,8 +757,9 @@ impl ModelWeights {
     /// The text model of a Qwen3.8-Flash-Next safetensors snapshot (`vb` at its root, `weights`
     /// its files, which the n-gram table maps itself): block-FP8 side layers, NVFP4 experts,
     /// bf16 elsewhere, with the served numerics.
+    #[allow(private_interfaces)]
     pub fn new(
-        cfg: &crate::models::zen6::Config,
+        cfg: &crate::models::zen7_config::Config,
         vb: ShardedVarBuilder,
         weights: &[std::path::PathBuf],
         mapper: Box<dyn DeviceMapper + Send + Sync>,
@@ -777,8 +780,9 @@ impl ModelWeights {
     /// [`Self::new`] keeping 3-bank `Banks::Quant` on any layer covered by `adapter_layers` (so
     /// SwitchLinear MoE LoRA deltas apply cleanly on NVFP4) while keeping `Banks::Nvfp4Fused` on
     /// all unadapted layers.
+    #[allow(private_interfaces)]
     pub fn new_with_adapter_layers(
-        cfg: &crate::models::zen6::Config,
+        cfg: &crate::models::zen7_config::Config,
         vb: ShardedVarBuilder,
         weights: &[std::path::PathBuf],
         mapper: Box<dyn DeviceMapper + Send + Sync>,
@@ -799,8 +803,9 @@ impl ModelWeights {
     }
 
     /// [`Self::new`] holding cache for `limits.max` passes of the checkpoint's loop.
+    #[allow(private_interfaces)]
     pub fn with_limits(
-        cfg: &crate::models::zen6::Config,
+        cfg: &crate::models::zen7_config::Config,
         vb: ShardedVarBuilder,
         weights: &[std::path::PathBuf],
         mapper: Box<dyn DeviceMapper + Send + Sync>,
@@ -822,7 +827,7 @@ impl ModelWeights {
 
     #[allow(clippy::too_many_arguments)]
     fn with_limits_and_adapter_layers(
-        cfg: &crate::models::zen6::Config,
+        cfg: &crate::models::zen7_config::Config,
         vb: ShardedVarBuilder,
         weights: &[std::path::PathBuf],
         mapper: Box<dyn DeviceMapper + Send + Sync>,
@@ -839,8 +844,8 @@ impl ModelWeights {
         let streams = text.hc_count;
         let ngram_layer = text.ple_layer()?;
         let attention = |i: usize| text.attention(i);
-        let prefix = crate::models::zen6::Config::prefix(&vb);
-        let folded = crate::models::zen6::Config::is_mlx_folded(&vb, prefix);
+        let prefix = crate::models::zen7_config::Config::prefix(&vb);
+        let folded = crate::models::zen7_config::Config::is_mlx_folded(&vb, prefix);
         let lm = vb.pp(prefix);
 
         let t_load_start = std::time::Instant::now();
@@ -962,8 +967,12 @@ impl ModelWeights {
             "zen7 safetensors load: embed+head={embed_ms:.0}ms layers({block_count}, parallel={allow_parallel})={layers_ms:.0}ms",
             block_count = props.block_count,
         );
-        let Some(ngram) = layers[ngram_layer].ngram.as_ref() else {
-            hanzo_ml::bail!("layer {ngram_layer} has no n-gram block");
+        let ngram = match ngram_layer {
+            Some(layer) => match layers.get(layer).and_then(|l| l.ngram.as_ref()) {
+                Some(ngram) => Some(ngram),
+                None => hanzo_ml::bail!("layer {layer} has no n-gram block"),
+            },
+            None => None,
         };
         let looped = match (&cfg.zen7_loop, limits.max) {
             (_, 1) => None,
@@ -974,8 +983,13 @@ impl ModelWeights {
                 "ENGINE_ZEN7_MAX_PASSES={max} exceeds the maximum supported {} loop passes",
                 crate::models::zen7_loop::MAX_LOOP_PASSES
             ),
-            (Some(lc), _) if (lc.core_start..lc.core_end).contains(&ngram_layer) => {
-                hanzo_ml::bail!("the loop span contains the n-gram layer {ngram_layer}")
+            (Some(lc), _)
+                if ngram_layer.is_some_and(|l| (lc.core_start..lc.core_end).contains(&l)) =>
+            {
+                hanzo_ml::bail!(
+                    "the loop span contains the n-gram layer {}",
+                    ngram_layer.unwrap()
+                )
             }
             (Some(lc), max) => {
                 let dir = weights
@@ -1121,11 +1135,48 @@ impl ModelConfig::FromGGUF for ModelWeights {
             .map(|i| qsa::Config::from_gguf(&md, i))
             .collect::<Result<Vec<_>>>()?;
         // An INT32 array in the file, as the converter writes Python ints.
-        let ngram_layer = match md.get_value::<Vec<i32>>("ple.layers") {
-            Ok(layers) if layers.len() == 1 && layers[0] >= 0 => layers[0] as usize,
-            other => hanzo_ml::bail!("zen6 needs exactly one n-gram layer, got {other:?}"),
+        // Empty `[]` or absent `ple.layers` (with zero PLE tensors) denotes a table-free checkpoint.
+        let has_ple_tensors = ct.has_tensor("per_layer_token_embd.weight")
+            || (0..props.block_count).any(|i| ct.has_tensor(&format!("blk.{i}.ple_key.weight")));
+        let ngram_layer = match md.get_option_value::<Vec<i32>>("ple.layers") {
+            Ok(Some(layers)) if layers.is_empty() => {
+                if has_ple_tensors {
+                    hanzo_ml::bail!(
+                        "zen7/zen6 GGUF declares empty `ple.layers` but still contains PLE tensors"
+                    );
+                }
+                None
+            }
+            Ok(Some(layers)) if layers.len() == 1 && layers[0] >= 0 => {
+                let idx = layers[0] as usize;
+                if idx >= props.block_count {
+                    hanzo_ml::bail!(
+                        "zen7/zen6 checkpoint `ple.layers` index {idx} out of range for {} blocks",
+                        props.block_count
+                    );
+                }
+                Some(idx)
+            }
+            Ok(Some(layers)) => hanzo_ml::bail!(
+                "zen7/zen6 checkpoint supports 0 (table-free) or 1 n-gram PLE layer, got {layers:?}"
+            ),
+            Ok(None) => {
+                if has_ple_tensors {
+                    hanzo_ml::bail!(
+                        "zen7/zen6 GGUF contains PLE tensors but is missing `ple.layers` metadata"
+                    );
+                }
+                None
+            }
+            Err(err) => hanzo_ml::bail!(
+                "zen7/zen6 checkpoint supports 0 (table-free) or 1 n-gram PLE layer, got invalid `ple.layers`: {err}"
+            ),
         };
-        let hash = Hash::from_gguf(&md)?;
+        let hash = if ngram_layer.is_some() {
+            Some(Hash::from_gguf(&md)?)
+        } else {
+            None
+        };
         let eps = props.rms_norm_eps;
 
         let attention = |i: usize| (i + 1) % props.full_attention_interval == 0;
@@ -1146,14 +1197,19 @@ impl ModelConfig::FromGGUF for ModelWeights {
         let embed_ms = t_load_start.elapsed().as_secs_f64() * 1000.0;
 
         let t_ple = std::time::Instant::now();
-        let ngram_dev = mapper.device_for(ngram_layer, false).unwrap_or(device);
-        let mut ngram = Some(Ngram::load(
-            &mut ct,
-            hash,
-            ngram_layer,
-            f64::from(eps),
-            ngram_dev,
-        )?);
+        let mut ngram = match (ngram_layer, hash) {
+            (Some(layer), Some(hash)) => {
+                let ngram_dev = mapper.device_for(layer, false).unwrap_or(device);
+                Some(Ngram::load(
+                    &mut ct,
+                    hash,
+                    layer,
+                    f64::from(eps),
+                    ngram_dev,
+                )?)
+            }
+            _ => None,
+        };
         let ple_ms = t_ple.elapsed().as_secs_f64() * 1000.0;
 
         let rotary = Arc::new(Qwen3VLRotaryEmbedding::new_yarn(
@@ -1220,13 +1276,17 @@ impl ModelConfig::FromGGUF for ModelWeights {
                 attn: Branch::from_gguf(&mut ct, &format!("{prefix}.hc_attn"), streams, eps, dev)?,
                 ffn: Branch::from_gguf(&mut ct, &format!("{prefix}.hc_ffn"), streams, eps, dev)?,
                 moe: FusedMoe::from_gguf(&mut ct, &prefix, dev, props.num_experts_per_tok)?,
-                ngram: if i == ngram_layer { ngram.take() } else { None },
+                ngram: if Some(i) == ngram_layer { ngram.take() } else { None },
             });
         }
         let layers_ms = t_layers.elapsed().as_secs_f64() * 1000.0;
 
-        let Some(ngram) = layers[ngram_layer].ngram.as_ref() else {
-            hanzo_ml::bail!("layer {ngram_layer} has no n-gram block");
+        let ngram = match ngram_layer {
+            Some(layer) => match layers.get(layer).and_then(|l| l.ngram.as_ref()) {
+                Some(ngram) => Some(ngram),
+                None => hanzo_ml::bail!("layer {layer} has no n-gram block"),
+            },
+            None => None,
         };
         let qsa = shape.ok_or_else(|| hanzo_ml::Error::msg("zen6 without attention"))?;
         let attention_layers = layers.iter().filter(|l| l.index.is_some()).count();
@@ -1730,6 +1790,7 @@ impl ModelWeights {
     /// all batch rows in `adapter_skus` (falling back to model defaults) so single-sequence AND
     /// batched (`c=2..4`) CUDA/ROCm decode graphs can safely capture and replay personalized
     /// inference with zero dangling pointers and strict per-row isolation.
+    #[allow(dead_code)]
     pub(crate) fn pin_decode_personalization(
         &self,
         adapter_skus: &[Option<String>],
@@ -1882,11 +1943,11 @@ impl ModelWeights {
         let num_layers = self.layers.len();
         let hidden_size = self.tok_embeddings.embeddings().dim(1).unwrap_or(0);
         let coordinate_revision = format!(
-            "zen6:layers={num_layers}:hidden={hidden_size}:streams={}",
+            "zen7:layers={num_layers}:hidden={hidden_size}:streams={}",
             self.streams
         );
         crate::latent_edit::LatentEditCapabilities::native_model(
-            "zen6",
+            "zen7",
             &self.device,
             num_layers,
             hidden_size,
@@ -2038,11 +2099,10 @@ impl ModelWeights {
                 crate::models::zen7_loop::MAX_LOOP_PASSES
             );
         }
-        if (lc.core_start..lc.core_end).contains(&self.ngram_layer) {
-            hanzo_ml::bail!(
-                "the loop span contains the n-gram layer {}",
-                self.ngram_layer
-            );
+        if let Some(ngram_layer) = self.ngram_layer {
+            if (lc.core_start..lc.core_end).contains(&ngram_layer) {
+                hanzo_ml::bail!("the loop span contains the n-gram layer {ngram_layer}");
+            }
         }
         let mixer = Zen7Loop::load(path, lc, shape, &self.device)?.with_max_passes(limits.max);
         let unroll = Unroll::new(props.block_count, lc.core_start, lc.core_end, limits.max)?;
@@ -2057,8 +2117,12 @@ impl ModelWeights {
         };
         let attention_cache = |c: usize| attention(physical(c));
         let attention_layers = unroll.expand(&attention);
-        let Some(ngram) = self.layers[self.ngram_layer].ngram.as_ref() else {
-            hanzo_ml::bail!("layer {} has no n-gram block", self.ngram_layer);
+        let ngram = match self.ngram_layer {
+            Some(layer) => match self.layers.get(layer).and_then(|l| l.ngram.as_ref()) {
+                Some(ngram) => Some(ngram),
+                None => hanzo_ml::bail!("layer {layer} has no n-gram block"),
+            },
+            None => None,
         };
         let had_single_slot = self
             .cache
@@ -2314,6 +2378,27 @@ impl ModelWeights {
         self.embed_ngram_with_snapshot_and_host(prior, input_ids, None, snapshot, scope)
     }
 
+    /// Whether this model carries a PLE n-gram layer (`false` for TableFree Zen 7.0 Mini).
+    pub fn has_ple_layer(&self) -> bool {
+        self.ngram_block().is_some()
+    }
+
+    fn ngram_block(&self) -> Option<&Ngram> {
+        self.ngram_layer
+            .and_then(|i| self.layers.get(i))
+            .and_then(|l| l.ngram.as_ref())
+    }
+
+    fn require_ngram(&self) -> Result<(usize, &Ngram)> {
+        let Some(layer) = self.ngram_layer else {
+            hanzo_ml::bail!("table-free zen6/zen7 model has no PLE n-gram layer");
+        };
+        let Some(ngram) = self.layers.get(layer).and_then(|l| l.ngram.as_ref()) else {
+            hanzo_ml::bail!("layer {layer} has no n-gram block");
+        };
+        Ok((layer, ngram))
+    }
+
     /// Same as [`Self::embed_ngram_with_snapshot`], consuming host-resident single-token decode
     /// IDs when available so the caller avoids a synchronous `input_ids.to_vec2()` GPU->CPU stall.
     #[allow(dead_code)]
@@ -2325,9 +2410,7 @@ impl ModelWeights {
         snapshot: Option<&Arc<crate::memory::OverlaySnapshot>>,
         scope: &crate::memory::RequestMemoryScope,
     ) -> Result<Tensor> {
-        let Some(ngram) = self.layers[self.ngram_layer].ngram.as_ref() else {
-            hanzo_ml::bail!("layer {} has no n-gram block", self.ngram_layer);
-        };
+        let (_, ngram) = self.require_ngram()?;
         let ids: Vec<Vec<u32>> = match host_tokens {
             Some(toks) if toks.len() == prior.len() && input_ids.dims() == [toks.len(), 1] => {
                 toks.iter().map(|&t| vec![t]).collect()
@@ -2349,10 +2432,7 @@ impl ModelWeights {
     /// Handle to the MVCC [`crate::memory::SparseMemoryOverlay`] attached to this model's PLE
     /// n-gram block, preserving the immutable pretrained table `E_0`.
     pub fn memory_overlay(&self) -> Option<Arc<crate::memory::SparseMemoryOverlay>> {
-        self.layers
-            .get(self.ngram_layer)
-            .and_then(|l| l.ngram.as_ref())
-            .map(|n| Arc::clone(n.overlay()))
+        self.ngram_block().map(|n| Arc::clone(n.overlay()))
     }
 
     /// Pin the current immutable [`crate::memory::OverlaySnapshot`] for a request or decode step.
@@ -2365,7 +2445,7 @@ impl ModelWeights {
 
     /// Expose a thread-safe handle to the live MVCC memory overlay + model PLE compatibility metadata.
     pub fn memory_overlay_handle(&self) -> Option<crate::memory::LiveMemoryOverlayHandle> {
-        let ngram = self.layers.get(self.ngram_layer)?.ngram.as_ref()?;
+        let ngram = self.ngram_block()?;
         let head_width = ngram.head_width().ok()?;
         let ple_fp = ngram.ple_hash_fingerprint();
         Some(crate::memory::LiveMemoryOverlayHandle::new(
@@ -2382,33 +2462,25 @@ impl ModelWeights {
 
     /// Per-head embedding width of the PLE n-gram table (for compiling compatible `.hmem` banks).
     pub fn ple_head_width(&self) -> Result<usize> {
-        let Some(ngram) = self.layers[self.ngram_layer].ngram.as_ref() else {
-            hanzo_ml::bail!("layer {} has no n-gram block", self.ngram_layer);
-        };
+        let (_, ngram) = self.require_ngram()?;
         ngram.head_width()
     }
 
     /// Deterministic hex fingerprint of this model's PLE hash parameters.
     pub fn ple_hash_fingerprint(&self) -> Result<String> {
-        let Some(ngram) = self.layers[self.ngram_layer].ngram.as_ref() else {
-            hanzo_ml::bail!("layer {} has no n-gram block", self.ngram_layer);
-        };
+        let (_, ngram) = self.require_ngram()?;
         Ok(ngram.ple_hash_fingerprint())
     }
 
     /// Hash `chunk` after `prior` using this model's exact PLE n-gram hash constants.
     pub fn ple_hash_rows(&self, prior: &[u32], chunk: &[u32]) -> Result<Vec<u32>> {
-        let Some(ngram) = self.layers[self.ngram_layer].ngram.as_ref() else {
-            hanzo_ml::bail!("layer {} has no n-gram block", self.ngram_layer);
-        };
+        let (_, ngram) = self.require_ngram()?;
         Ok(ngram.hash_rows(prior, chunk))
     }
 
     /// Number of PLE heads per token.
     pub fn ple_num_heads(&self) -> Result<usize> {
-        let Some(ngram) = self.layers[self.ngram_layer].ngram.as_ref() else {
-            hanzo_ml::bail!("layer {} has no n-gram block", self.ngram_layer);
-        };
+        let (_, ngram) = self.require_ngram()?;
         Ok(ngram.num_heads())
     }
 
@@ -2434,8 +2506,10 @@ impl ModelWeights {
     }
 
     /// Index of the decoder layer carrying the PLE hashed n-gram memory block.
-    pub fn ple_layer_index(&self) -> usize {
-        self.ngram_layer
+    pub fn ple_layer_index(&self) -> Result<usize> {
+        self.ngram_layer.ok_or_else(|| {
+            hanzo_ml::Error::msg("table-free zen6/zen7 model has no PLE n-gram layer")
+        })
     }
 
     /// Returns `Some((num_k_heads, num_v_heads, head_v_dim))` when linear-attention `out_proj`
@@ -2454,9 +2528,7 @@ impl ModelWeights {
         input_ids: &Tensor,
         ple_rows: &crate::models::zen7_train::PleRowTable,
     ) -> Result<Tensor> {
-        let Some(ngram) = self.layers[self.ngram_layer].ngram.as_ref() else {
-            hanzo_ml::bail!("layer {} has no n-gram block", self.ngram_layer);
-        };
+        let (_, ngram) = self.require_ngram()?;
         let toks = input_ids.to_vec2::<u32>()?;
         if toks.len() != 1 {
             hanzo_ml::bail!(
@@ -2505,9 +2577,7 @@ impl ModelWeights {
         input_ids: &Tensor,
         ple_rows: Option<&crate::models::zen7_train::PleRowTable>,
     ) -> Result<Tensor> {
-        let Some(ngram) = self.layers[self.ngram_layer].ngram.as_ref() else {
-            hanzo_ml::bail!("layer {} has no n-gram block", self.ngram_layer);
-        };
+        let (ngram_layer, ngram) = self.require_ngram()?;
         let (b_sz, seq_len) = input_ids.dims2()?;
         let e_ple = match ple_rows {
             Some(tbl) => self.ple_embed_with_deltas(input_ids, tbl)?,
@@ -2578,7 +2648,7 @@ impl ModelWeights {
             zen8_ttt: None,
         };
         let mut pending: Option<crate::models::hyper::PendingWrite> = None;
-        for (i, layer) in self.layers.iter().enumerate().take(self.ngram_layer) {
+        for (i, layer) in self.layers.iter().enumerate().take(ngram_layer) {
             if let Some(ref mapper) = self.mapper {
                 x = crate::models::hyper::flush_pending(x, pending.take())?;
                 x = mapper.map(x, i)?;
@@ -2961,23 +3031,20 @@ impl ModelWeights {
         prior: &[u32],
         chunk: &[u32],
     ) -> Result<(Tensor, Tensor)> {
-        let Some(ngram) = self.layers[self.ngram_layer].ngram.as_ref() else {
-            hanzo_ml::bail!("layer {} has no n-gram block", self.ngram_layer);
-        };
+        let (_, ngram) = self.require_ngram()?;
         ngram.base_embed_and_value_f32(prior, chunk, &self.device, self.dtype)
     }
 
     /// Extract `(w_key, w_value, norm_query, norm_key)` in F32 on CPU from the live PLE block.
     pub fn ple_weights_f32(&self) -> Result<(Tensor, Tensor, Tensor, Tensor)> {
-        let Some(ngram) = self.layers[self.ngram_layer].ngram.as_ref() else {
-            hanzo_ml::bail!("layer {} has no n-gram block", self.ngram_layer);
-        };
+        let (_, ngram) = self.require_ngram()?;
         ngram.key_value_norm_weights_f32(&self.device, self.dtype)
     }
 
     /// Run `tok_embeddings -> expand -> layers[0..ngram_layer]` on a fresh slot-0 cache and return
     /// the exact 4-stream tensor `[1, seq, streams, hidden]` (F32 CPU) entering the PLE layer.
     pub fn capture_ple_layer_input(&self, input_ids: &Tensor) -> Result<Tensor> {
+        let (ngram_layer, _) = self.require_ngram()?;
         self.reset_single_slot_cache()?;
         let (b_sz, seq_len) = input_ids.dims2()?;
         let e = self.tok_embeddings.forward(input_ids)?;
@@ -3036,7 +3103,7 @@ impl ModelWeights {
             zen8_ttt: None,
         };
         let mut pending: Option<crate::models::hyper::PendingWrite> = None;
-        for (i, layer) in self.layers.iter().enumerate().take(self.ngram_layer) {
+        for (i, layer) in self.layers.iter().enumerate().take(ngram_layer) {
             if let Some(ref mapper) = self.mapper {
                 if mapper
                     .device_for(i, false)
@@ -3159,10 +3226,33 @@ impl ModelWeights {
         passes: &[usize],
         adapter_skus: &[Option<String>],
     ) -> Result<Tensor> {
+        self.forward_decode_graph_with_optional_ngram(
+            input_ids,
+            Some(ngram_embed),
+            seqlen_offsets,
+            context_lens,
+            metadata,
+            passes,
+            adapter_skus,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code)]
+    pub(crate) fn forward_decode_graph_with_optional_ngram(
+        &self,
+        input_ids: &Tensor,
+        ngram_embed: Option<&Tensor>,
+        seqlen_offsets: &[usize],
+        context_lens: Vec<(usize, usize)>,
+        metadata: Option<(Vec<(Tensor, Tensor)>, &PagedAttentionInputMetadata)>,
+        passes: &[usize],
+        adapter_skus: &[Option<String>],
+    ) -> Result<Tensor> {
         self.forward_inner(
             input_ids,
             &[],
-            Some(ngram_embed),
+            ngram_embed,
             seqlen_offsets,
             context_lens,
             metadata,
@@ -3602,10 +3692,7 @@ impl ModelWeights {
     ) -> Result<Tensor> {
         let (b_sz, seq_len) = input_ids.dims2()?;
         let full_host_ids: Vec<Vec<u32>> = input_ids.to_vec2::<u32>()?;
-        let prior_span = self.layers[self.ngram_layer]
-            .ngram
-            .as_ref()
-            .map_or(0, |n| n.prior_len());
+        let prior_span = self.ngram_block().map_or(0, |n| n.prior_len());
 
         let mut per_batch_logits: Vec<Vec<Tensor>> = vec![Vec::new(); b_sz];
         let mut full_result: Option<Tensor> = None;
@@ -3850,7 +3937,7 @@ impl ModelWeights {
         }
         let overlay_selection = if graph_decode || session.is_some() {
             Some(crate::memory::OverlaySelection::empty_base(b_sz * seq_len))
-        } else if let Some(ngram) = self.layers[self.ngram_layer].ngram.as_ref() {
+        } else if let Some(ngram) = self.ngram_block() {
             let hw = ngram.head_width()?;
             crate::memory::OverlaySelection::from_batch(
                 ngram.overlay(),
@@ -3866,38 +3953,40 @@ impl ModelWeights {
         };
 
         let owned_g;
-        let g = match precomputed_ngram {
-            Some(g) => g,
-            None => {
-                let Some(ngram) = self.layers[self.ngram_layer].ngram.as_ref() else {
-                    hanzo_ml::bail!("layer {} has no n-gram block", self.ngram_layer);
-                };
-                let owned_host_ids;
-                let host_ids: &[Vec<u32>] = if let Some(pre) = host_ids_override {
-                    pre
-                } else {
-                    owned_host_ids = match metadata
-                        .as_ref()
-                        .and_then(|(_, meta)| meta.decode_tokens_cpu.as_deref())
-                    {
-                        Some(toks) if seq_len == 1 && toks.len() == b_sz => {
-                            toks.iter().map(|&t| vec![t]).collect()
-                        }
-                        _ => input_ids.to_vec2::<u32>()?,
+        let g: Option<&Tensor> = match precomputed_ngram {
+            Some(g) => Some(g),
+            None => match self.ngram_block() {
+                Some(ngram) => {
+                    let owned_host_ids;
+                    let host_ids: &[Vec<u32>] = if let Some(pre) = host_ids_override {
+                        pre
+                    } else {
+                        owned_host_ids = match metadata
+                            .as_ref()
+                            .and_then(|(_, meta)| meta.decode_tokens_cpu.as_deref())
+                        {
+                            Some(toks) if seq_len == 1 && toks.len() == b_sz => {
+                                toks.iter().map(|&t| vec![t]).collect()
+                            }
+                            _ => input_ids.to_vec2::<u32>()?,
+                        };
+                        &owned_host_ids
                     };
-                    &owned_host_ids
-                };
-                owned_g = ngram.embed_selected(
-                    prior,
-                    host_ids,
-                    e.device(),
-                    overlay_selection.as_ref(),
-                )?;
-                &owned_g
-            }
+                    owned_g = ngram.embed_selected(
+                        prior,
+                        host_ids,
+                        e.device(),
+                        overlay_selection.as_ref(),
+                    )?;
+                    Some(&owned_g)
+                }
+                None => None,
+            },
         };
         trace("embed", 0, &e)?;
-        trace("ngram-rows", 0, g)?;
+        if let Some(g) = g {
+            trace("ngram-rows", 0, g)?;
+        }
         let mut x = expand(&e, self.streams)?;
 
         let mut hybrid_cache = self.cache.hybrid();
@@ -4087,12 +4176,13 @@ impl ModelWeights {
         } else {
             DeviceMappedMask::from_single(mask)
         };
-        // The eager index caches follow the n-gram pool; the paged index entries follow the
-        // attention layers' K/V.
+        // The eager index caches follow the n-gram pool (when present); the paged index entries
+        // follow the attention layers' K/V.
         let side = self.cache_layers;
+        let has_ngram = self.ngram_block().is_some();
         let index = batch.as_ref().map(|batch| Index {
             batch,
-            eager: side + 1,
+            eager: side + usize::from(has_ngram),
             paged: self.indexed_layers(),
         });
         let zen8_ttt_active = if eager_qsa_sliding_active {
@@ -4114,7 +4204,7 @@ impl ModelWeights {
             cos_sin: &cos_sin,
             paged: metadata.as_ref(),
             kv_layer: 0,
-            ngram: Some(g),
+            ngram: g,
             side,
             index,
             capture_attn_in: None,
@@ -4775,6 +4865,9 @@ impl crate::pipeline::NormalModel for ModelWeights {
         snapshot: Option<&Arc<crate::memory::OverlaySnapshot>>,
         scope: &crate::memory::RequestMemoryScope,
     ) -> Result<Option<Tensor>> {
+        if !self.has_ple_layer() {
+            return Ok(None);
+        }
         Ok(Some(self.compute_decode_ngram_embed_pinned_with_host(
             prior,
             input_ids,
@@ -4804,10 +4897,10 @@ impl crate::pipeline::NormalModel for ModelWeights {
         ngram_embed: Option<&Tensor>,
         ctx: &mut crate::pipeline::ModelForwardContext<'_>,
     ) -> Result<Tensor> {
-        if let Some(embed) = ngram_embed {
-            self.forward_decode_graph_with_passes_and_adapters(
+        if ngram_embed.is_some() || !self.has_ple_layer() {
+            self.forward_decode_graph_with_optional_ngram(
                 input_ids,
-                embed,
+                ngram_embed,
                 ctx.seqlen_offsets(),
                 ctx.context_lens_vec(),
                 ctx.paged_metadata(),
@@ -5218,8 +5311,8 @@ pub(crate) mod tests {
     // The safetensors constructor
     // ---------------------------------------------------------------------------------------
 
-    use crate::models::zen6::manifest;
-    use crate::models::zen6::tests::{
+    use crate::models::zen7_config::manifest;
+    use crate::models::zen7_config::tests::{
         assert_close, config, fixture, gpu, rows, snapshot, tiny_checkpoint, tiny_config,
         vb as snapshot_vb, weights, Recorder, Tol, CHUNKS,
     };
@@ -6086,7 +6179,7 @@ pub(crate) mod tests {
     /// every unadapted tensor of its own dtype unchanged. The adapter is the one read back from disk.
     #[test]
     fn merged_checkpoint_holds_base_plus_adapter() -> Result<()> {
-        use crate::models::zen6::PREFIX;
+        use crate::models::zen7_config::PREFIX;
         use crate::models::zen7_lora::{merged_delta, Adapter, Training};
         use crate::models::zen7_merge::{merge_out, Experts};
         let dev = Device::Cpu;
@@ -7153,23 +7246,26 @@ pub(crate) mod tests {
         for legacy in crate::legacy::spellings::ARCHITECTURES {
             assert_eq!(
                 NormalLoaderType::from_causal_lm_name(legacy).unwrap(),
-                NormalLoaderType::Zen6
+                NormalLoaderType::Zen7
             );
         }
         let t = NormalLoaderType::from_causal_lm_name("Zen7ForCausalLM").unwrap();
-        assert_eq!(t, NormalLoaderType::Zen6);
+        assert_eq!(t, NormalLoaderType::Zen7);
         assert_eq!(t.to_string(), "zen7");
-        assert_eq!(
-            "zen6".parse::<NormalLoaderType>().unwrap(),
-            NormalLoaderType::Zen6
-        );
-        assert_eq!(
-            "zen7".parse::<NormalLoaderType>().unwrap(),
-            NormalLoaderType::Zen6
-        );
+        for alias in ["zen7", "zen8", "qwen4_moe", "qwen4moe", "qwen4_exp", "qwen4exp"] {
+            assert_eq!(
+                alias.parse::<NormalLoaderType>().unwrap(),
+                NormalLoaderType::Zen7,
+                "alias={alias}"
+            );
+        }
         assert_eq!(
             serde_json::from_str::<NormalLoaderType>("\"zen7\"").unwrap(),
-            NormalLoaderType::Zen6
+            NormalLoaderType::Zen7
+        );
+        assert_eq!(
+            serde_json::from_str::<NormalLoaderType>("\"zen8\"").unwrap(),
+            NormalLoaderType::Zen7
         );
     }
 
@@ -7203,7 +7299,7 @@ pub(crate) mod tests {
             matformer_slicing_config: None,
             switch_linear_adapter_layers: Vec::new(),
         };
-        let model = crate::pipeline::Zen6Loader
+        let model = crate::pipeline::Zen7Loader
             .load(&tiny_json(), vb, meta, AttentionImplementation::Eager)
             .map_err(hanzo_ml::Error::msg)?;
         assert_eq!(model.config().num_layers, 4);
@@ -7523,7 +7619,7 @@ pub(crate) mod tests {
         {
             assert_eq!(
                 NormalLoaderType::from_causal_lm_name(arch).unwrap(),
-                NormalLoaderType::Zen6
+                NormalLoaderType::Zen7
             );
         }
 
@@ -7570,7 +7666,7 @@ pub(crate) mod tests {
                 matformer_slicing_config: None,
                 switch_linear_adapter_layers: Vec::new(),
             };
-            let model = crate::pipeline::Zen6Loader
+            let model = crate::pipeline::Zen7Loader
                 .load(&cfg_json, vb, meta, AttentionImplementation::Eager)
                 .map_err(hanzo_ml::Error::msg)?;
             {
@@ -7624,7 +7720,7 @@ pub(crate) mod tests {
         use crate::pipeline::DeviceMappedModelLoader;
         let json = tiny_json();
         let text = tiny_config().text().clone();
-        let cfg = crate::pipeline::Zen6Loader
+        let cfg = crate::pipeline::Zen7Loader
             .model_config(&json)
             .map_err(hanzo_ml::Error::msg)?;
         let attention: Vec<usize> = (0..4).filter(|&i| text.attention(i)).collect();
@@ -7660,7 +7756,7 @@ pub(crate) mod tests {
         let json = std::fs::read_to_string(snapshot().join("config.json"))
             .map_err(hanzo_ml::Error::wrap)?;
         let (layers, rest) =
-            crate::pipeline::Zen6Loader::sizes(&json).map_err(hanzo_ml::Error::msg)?;
+            crate::pipeline::Zen7Loader::sizes(&json).map_err(hanzo_ml::Error::msg)?;
         let estimate = layers.iter().sum::<usize>() + rest;
         println!(
             "estimate {estimate} B ({:.3} GiB)",
@@ -7670,7 +7766,7 @@ pub(crate) mod tests {
             (74_934_629_888..=74_934_629_888 + (32 << 20)).contains(&estimate),
             "estimate {estimate}"
         );
-        let per_token = crate::pipeline::Zen6Loader
+        let per_token = crate::pipeline::Zen7Loader
             .model_config(&json)
             .map_err(hanzo_ml::Error::msg)?
             .kv_cache_elements_per_token();
@@ -7685,10 +7781,10 @@ pub(crate) mod tests {
 
     #[test]
     fn table_never_charged() -> Result<()> {
-        use crate::models::zen6::Role;
+        use crate::models::zen7_config::Role;
         let json = tiny_json();
         let (layers, rest) =
-            crate::pipeline::Zen6Loader::sizes(&json).map_err(hanzo_ml::Error::msg)?;
+            crate::pipeline::Zen7Loader::sizes(&json).map_err(hanzo_ml::Error::msg)?;
         let entries = manifest(tiny_config().text())?;
         let host: usize = entries
             .iter()
@@ -7708,7 +7804,7 @@ pub(crate) mod tests {
         let charged: usize = layers.iter().sum::<usize>() + rest;
         let device: usize = pure
             .iter()
-            .map(crate::pipeline::Zen6Loader::device_bytes)
+            .map(crate::pipeline::Zen7Loader::device_bytes)
             .sum();
         assert_eq!(charged, device, "every charged byte is a device entry's");
         Ok(())
@@ -7768,7 +7864,7 @@ pub(crate) mod tests {
         };
         let json = tiny_json();
         let (layers, rest) =
-            crate::pipeline::Zen6Loader::sizes(&json).map_err(hanzo_ml::Error::msg)?;
+            crate::pipeline::Zen7Loader::sizes(&json).map_err(hanzo_ml::Error::msg)?;
         let estimate = (layers.iter().sum::<usize>() + rest) as u64;
         let before = used();
         let (model, _, _dir) = tiny_model(&dev, DType::BF16)?;
@@ -7869,7 +7965,7 @@ pub(crate) mod tests {
         )
         .map_err(|e| hanzo_ml::Error::Msg(e.to_string()))?;
         let slot = cache.allocate_seq().expect("slot");
-        let toks = crate::models::zen6::tests::tokens();
+        let toks = crate::models::zen7_config::tests::tokens();
         let mut x = expand(
             &fixture("embed").to_device(&dev)?.unsqueeze(0)?,
             text.hc_count,
@@ -14801,6 +14897,223 @@ pub(crate) mod tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    /// Build a TableFree GGUF fixture (no `per_layer_token_embd`, no `blk.*.ple_*` tensors,
+    /// and either `ple.layers = []` or completely omitted `ple.*` keys).
+    fn tablefree_gguf(
+        seed: u64,
+        arch_name: &str,
+        ple_layers_override: Option<Vec<i32>>,
+        include_ple_tensors: bool,
+    ) -> Result<Vec<u8>> {
+        let mut rng = StdRng::seed_from_u64(seed);
+        let quantized = tensors()
+            .into_iter()
+            .filter(|(name, _)| {
+                include_ple_tensors
+                    || (!name.starts_with("per_layer_token_embd") && !name.contains(".ple_"))
+            })
+            .map(|(name, shape)| {
+                let n: usize = shape.iter().product();
+                let (lo, hi) = if name.ends_with("ssm_a") {
+                    (-1.0, -0.2)
+                } else if shape.len() == 1 && !name.contains("dt.bias") && !name.ends_with("shexp")
+                {
+                    (0.7, 1.3)
+                } else {
+                    (-0.5, 0.5)
+                };
+                let data: Vec<f32> = (0..n).map(|_| rng.random_range(lo..hi)).collect();
+                let t = Tensor::from_vec(data, shape, &Device::Cpu)?;
+                let key = if name.ends_with(".bias") || name.ends_with("ssm_a") {
+                    name
+                } else {
+                    format!("{name}.weight")
+                };
+                let dtype = if key.contains("_exps.") {
+                    GgmlDType::Q8_0
+                } else {
+                    GgmlDType::F32
+                };
+                Ok((key, QTensor::quantize(&t, dtype)?))
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        let mut md: HashMap<String, gguf_file::Value> = metadata()
+            .into_iter()
+            .filter(|(k, _)| !k.contains(".ple."))
+            .map(|(k, v)| {
+                let suffix = k.strip_prefix(&format!("{ARCH}.")).unwrap_or(&k);
+                (format!("{arch_name}.{suffix}"), v)
+            })
+            .collect();
+        if let Some(layers) = ple_layers_override {
+            md.insert(
+                format!("{arch_name}.ple.layers"),
+                gguf_file::Value::Array(layers.into_iter().map(gguf_file::Value::I32).collect()),
+            );
+        }
+        let arch = gguf_file::Value::String(arch_name.into());
+        let mut kv: Vec<(&str, &gguf_file::Value)> = vec![("general.architecture", &arch)];
+        kv.extend(md.iter().map(|(k, v)| (k.as_str(), v)));
+        let named: Vec<(&str, &QTensor)> = quantized.iter().map(|(n, t)| (n.as_str(), t)).collect();
+        let mut file = Cursor::new(Vec::new());
+        gguf_file::write(&mut file, &kv, &named)?;
+        Ok(file.into_inner())
+    }
+
+    #[test]
+    fn tablefree_gguf_loads_forwards_and_fails_closed_on_malformed_ple() -> Result<()> {
+        for (label, arch, ple_override) in [
+            ("empty_ple_layers_zen7", "zen7", Some(vec![])),
+            ("absent_ple_layers_zen7", "zen7", None),
+            ("empty_ple_layers_zen8", "zen8", Some(vec![])),
+            ("absent_ple_layers_qwen4exp", "qwen4exp", None),
+        ] {
+            let bytes = tablefree_gguf(42, arch, ple_override, false)?;
+            let m = model(&bytes)?;
+            assert!(!m.has_ple_layer(), "{label}: must be table-free");
+            assert!(m.memory_overlay().is_none(), "{label}");
+            assert!(m.memory_overlay_handle().is_none(), "{label}");
+            // 3 GDN + 1 QSA + 0 PLE side + 1 QSA index side = 5 caches.
+            assert_eq!(m.cache.hybrid().caches.len(), 5, "{label}");
+
+            // Prefill 5 tokens then autoregressive decode 2 tokens on CPU.
+            let prompt = Tensor::new(&[1u32, 3, 5, 7, 2], &Device::Cpu)?.unsqueeze(0)?;
+            let logits0 = m.forward(&prompt, &[vec![]], &[0], vec![(4, 1)], None)?;
+            assert_eq!(logits0.dims(), &[1, 1, VOCAB], "{label}");
+            let v0: Vec<f32> = logits0.flatten_all()?.to_vec1()?;
+            assert!(v0.iter().all(|x| x.is_finite()), "{label}: non-finite prefill");
+
+            let tok1 = Tensor::new(&[4u32], &Device::Cpu)?.unsqueeze(0)?;
+            let logits1 = m.forward(&tok1, &[vec![7, 2]], &[5], vec![(0, 1)], None)?;
+            assert_eq!(logits1.dims(), &[1, 1, VOCAB], "{label}");
+            let v1: Vec<f32> = logits1.flatten_all()?.to_vec1()?;
+            assert!(v1.iter().all(|x| x.is_finite()), "{label}: non-finite decode");
+
+            // PLE-specific APIs fail gracefully with the explicit TableFree diagnostic.
+            let expected = "table-free zen6/zen7 model has no PLE n-gram layer";
+            assert!(
+                m.ple_layer_index().unwrap_err().to_string().contains(expected),
+                "{label}: ple_layer_index"
+            );
+            assert!(
+                m.capture_ple_layer_input(&prompt)
+                    .unwrap_err()
+                    .to_string()
+                    .contains(expected),
+                "{label}: capture_ple_layer_input"
+            );
+            assert!(
+                m.ple_head_width().unwrap_err().to_string().contains(expected),
+                "{label}: ple_head_width"
+            );
+            let dummy_rows =
+                crate::models::zen7_train::PleRowTable::new(vec![0u32], 2, &Device::Cpu)?;
+            assert!(
+                m.ple_embed_with_deltas(&prompt, &dummy_rows)
+                    .unwrap_err()
+                    .to_string()
+                    .contains(expected),
+                "{label}: ple_embed_with_deltas"
+            );
+        }
+
+        // Malformed GGUFs must still fail closed.
+        for (label, ple_override, include_ple_tensors) in [
+            ("negative_layer", Some(vec![-1]), false),
+            ("multiple_layers", Some(vec![1, 2]), false),
+            ("out_of_range_layer", Some(vec![9]), false),
+            ("missing_meta_with_ple_tensors", None, true),
+            ("empty_meta_with_ple_tensors", Some(vec![]), true),
+        ] {
+            let bytes = tablefree_gguf(43, "zen7", ple_override, include_ple_tensors)?;
+            assert!(
+                model(&bytes).is_err(),
+                "{label}: malformed PLE GGUF must fail closed"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tablefree_safetensors_loads_and_forwards_via_zen7_loader() -> Result<()> {
+        use crate::pipeline::text_models_inputs_processor::FlashParams;
+        use crate::pipeline::{
+            ModelForwardContext, NormalLoadingMetadata, NormalModel, NormalModelLoader,
+        };
+
+        let dev = Device::Cpu;
+        let dir = tempfile::tempdir().map_err(hanzo_ml::Error::msg)?;
+        // Reuse the tiny safetensors checkpoint and strip all `.ple.` tensors so a TableFree
+        // checkpoint (`ple_layer_ids: []`) has zero PLE tensors on disk.
+        let orig_files = tiny_checkpoint(dir.path())?;
+        let orig_heads = crate::models::zen7_config::tests::headers(&orig_files);
+        let mut owned: Vec<(String, Vec<u8>, Vec<usize>, String)> = Vec::new();
+        for (name, h) in &orig_heads {
+            if name.contains(".ple.") {
+                continue;
+            }
+            let file_bytes = std::fs::read(&h.file).map_err(hanzo_ml::Error::msg)?;
+            owned.push((
+                name.clone(),
+                file_bytes[h.start as usize..h.end as usize].to_vec(),
+                h.shape.clone(),
+                h.dtype.clone(),
+            ));
+        }
+        let entries: Vec<(String, Vec<u8>, Vec<usize>, &str)> = owned
+            .iter()
+            .map(|(n, bytes, shape, dtype)| (n.clone(), bytes.clone(), shape.clone(), dtype.as_str()))
+            .collect();
+        let tf_path = dir.path().join("tablefree.safetensors");
+        write_raw_safetensors(&tf_path, &entries)?;
+
+        let mut cfg = tiny_config();
+        cfg.text_config.ple_layer_ids = vec![];
+        let tf_json = serde_json::to_string(&cfg).expect("tablefree config serializes");
+
+        let vb = unsafe {
+            hanzo_quant::ShardedSafeTensors::sharded(
+                &[tf_path.clone()],
+                DType::F32,
+                &dev,
+                None,
+                Arc::new(|_| true),
+            )?
+        };
+        let meta = NormalLoadingMetadata {
+            weights: vec![tf_path],
+            mapper: Box::new(DummyDeviceMapper {
+                nm_device: dev.clone(),
+            }),
+            loading_isq: false,
+            real_device: dev.clone(),
+            multi_progress: Arc::new(indicatif::MultiProgress::new()),
+            matformer_slicing_config: None,
+            switch_linear_adapter_layers: Vec::new(),
+        };
+        let model = crate::pipeline::Zen7Loader
+            .load(&tf_json, vb, meta, AttentionImplementation::Eager)
+            .map_err(hanzo_ml::Error::msg)?;
+        {
+            let mut cache = model.cache().hybrid();
+            assert_eq!(cache.caches.len(), 5);
+            let slot = cache.allocate_seq().expect("a free recurrent slot") as u32;
+            cache.set_state_indices(Some(Tensor::new(&[slot], &dev)?));
+            cache.set_state_indices_host(Some(vec![slot]));
+        }
+        let ids = Tensor::new(&[1u32, 2, 3, 4], &dev)?.unsqueeze(0)?;
+        let (offsets, lens, pos, prior) = ([0usize], [(3usize, 1usize)], [0usize], [vec![]]);
+        let fp = FlashParams::empty(true);
+        let mut ctx =
+            ModelForwardContext::new(&offsets, &lens, &pos, None, &fp).with_prior(&prior);
+        let logits = NormalModel::forward(model.as_ref(), &ids, &mut ctx)?;
+        assert_eq!(logits.dims(), &[1, 1, cfg.text().vocab_size]);
+        let vals: Vec<f32> = logits.flatten_all()?.to_vec1()?;
+        assert!(vals.iter().all(|x| x.is_finite()));
         Ok(())
     }
 }

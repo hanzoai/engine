@@ -2353,6 +2353,7 @@ struct AdaptiveDFlashGate {
 }
 
 impl AdaptiveDFlashGate {
+    #[allow(dead_code)]
     fn new(max_bs: usize, enabled: bool) -> Self {
         Self::with_options(
             max_bs,

@@ -259,7 +259,9 @@ impl MultimodalLoaderType {
             "Qwen3_5ForConditionalGeneration" | "Zen6NanoForConditionalGeneration" => {
                 Ok(Self::Qwen3_5)
             }
-            "Qwen3_5MoeForConditionalGeneration" | "Zen6FlashForConditionalGeneration" => {
+            "Qwen3_5MoeForConditionalGeneration"
+            | "Zen6FlashForConditionalGeneration"
+            | "Zen6ForConditionalGeneration" => {
                 Ok(Self::Qwen3_5Moe)
             }
             "Qwen3OmniMoeForConditionalGeneration" | "Zen3OmniMoeForConditionalGeneration" => {
@@ -295,8 +297,8 @@ impl FromStr for MultimodalLoaderType {
             "gemma4" => Ok(Self::Gemma4),
             "qwen3vl" | "qwen3-vl" | "zen3vl" | "zen3-vl" => Ok(Self::Qwen3VL),
             "qwen3vlmoe" | "qwen3-vl-moe" | "zen3vlmoe" | "zen3-vl-moe" => Ok(Self::Qwen3VLMoE),
-            "qwen3_5" | "prism_hadamard_qwen35" | "zen6-nano" => Ok(Self::Qwen3_5),
-            "qwen3_5moe" | "zen6-flash" => Ok(Self::Qwen3_5Moe),
+            "qwen3_5" | "prism_hadamard_qwen35" | "zen6-nano" | "zen6nano" => Ok(Self::Qwen3_5),
+            "qwen3_5moe" | "zen6" | "zen6-flash" | "zen6flash" => Ok(Self::Qwen3_5Moe),
             "qwen3_omni_moe" | "qwen3-omni" | "zen3omni" | "zen3-omni" => Ok(Self::Qwen3Omni),
             "voxtral" => Ok(Self::Voxtral),
             a => Err(format!("Unknown architecture `{a}`. Possible architectures: `phi3v`, `idefics2`, `llava_next`, `llava`, `vllama`, `qwen2vl`, `idefics3`, `minicpmo`, `phi4mm`, `qwen2_5vl`, `gemma3`, `mistral3`, `llama4`, `gemma3n`, `gemma4`, `qwen3vl`, `qwen3vlmoe`, `qwen3_5`, `qwen3_5moe`, `qwen3_omni_moe`, `voxtral`.")),

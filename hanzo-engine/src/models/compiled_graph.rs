@@ -99,6 +99,7 @@ pub fn cuda_hw_profile_for_sm(sm: Option<u32>) -> (HwProfile, &'static str) {
 
 /// Map a `WgpuDevice::adapter_description()` string (e.g. `"NVIDIA RTX 4090 [Dx12]"`) to a
 /// stable compiled-graph driver capability tag.
+#[allow(dead_code)]
 pub fn wgpu_driver_tag_from_desc(desc: &str) -> &'static str {
     let lower = desc.to_ascii_lowercase();
     if lower.contains("[dx12]") {

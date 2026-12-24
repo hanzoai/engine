@@ -162,6 +162,7 @@ impl Mixer {
     /// `hc_norm.weight` `[n·h]` BF16 holds the Gemma weight, so the norm multiplies by `1 + w`
     /// (the `+1` GGUF folds in at conversion); `input_mix_weight_down` `[rank, n·h]` and
     /// `input_mix_weight_up` `[n·h, rank]` are bf16 GEMMs.
+    #[allow(dead_code)]
     pub(crate) fn new(vb: &hanzo_quant::ShardedVarBuilder, n: usize, eps: f32) -> Result<Self> {
         Self::new_with_quant(vb, n, eps, &None, false)
     }
@@ -303,6 +304,7 @@ pub(crate) struct Branch {
 impl Branch {
     /// The branch at `vb` over `n` streams: the [`Mixer`] and `block_inject_weight` `[n, n·h]`, a
     /// bf16 GEMM of its own (merged into the down projection, each output row is the same).
+    #[allow(dead_code)]
     pub(crate) fn new(vb: &hanzo_quant::ShardedVarBuilder, n: usize, eps: f32) -> Result<Self> {
         Self::new_with_quant(vb, n, eps, &None, false)
     }

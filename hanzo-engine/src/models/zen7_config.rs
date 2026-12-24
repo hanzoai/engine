@@ -73,7 +73,9 @@ pub(crate) struct TextConfig {
     /// Tokens pooled into one compressed key.
     pub(crate) indexer_compress_ratio: usize,
     pub(crate) rope_parameters: RopeParameters,
-    /// 1-based: the n-gram block runs before layer `ple_layer_ids[0] - 1`.
+    /// 1-based: the n-gram block runs before layer `ple_layer_ids[0] - 1`. Empty (`[]`) for
+    /// table-free checkpoints (e.g. Zen 7.0 Mini).
+    #[serde(default)]
     pub(crate) ple_layer_ids: Vec<usize>,
     pub(crate) ngram_size: usize,
     pub(crate) heads_per_ngram: usize,
@@ -188,11 +190,15 @@ impl TextConfig {
         self.layer_types[i] == "full_attention"
     }
 
-    /// The layer whose input the n-gram delta joins.
-    pub(crate) fn ple_layer(&self) -> Result<usize> {
+    /// The layer whose input the n-gram delta joins, or `None` for table-free checkpoints
+    /// (`ple_layer_ids: []`).
+    pub(crate) fn ple_layer(&self) -> Result<Option<usize>> {
         match self.ple_layer_ids.as_slice() {
-            [id] if *id >= 1 => Ok(id - 1),
-            other => hanzo_ml::bail!("zen6 needs exactly one n-gram layer, got {other:?}"),
+            [] => Ok(None),
+            [id] if *id >= 1 => Ok(Some(id - 1)),
+            other => hanzo_ml::bail!(
+                "zen7/zen6 checkpoint supports 0 (table-free) or 1 n-gram PLE layer, got {other:?}"
+            ),
         }
     }
 
@@ -254,11 +260,15 @@ impl TextConfig {
         let layers = (0..self.num_hidden_layers)
             .filter(|&i| !self.attention(i))
             .count();
-        let ngram = self.hc_count
-            * self.hidden_size
-            * (self.ple_conv_kernel_size - 1)
-            * self.ngram_size
-            * DType::BF16.size_in_bytes();
+        let ngram = if self.ple_layer_ids.is_empty() {
+            0
+        } else {
+            self.hc_count
+                * self.hidden_size
+                * self.ple_conv_kernel_size.saturating_sub(1)
+                * self.ngram_size
+                * DType::BF16.size_in_bytes()
+        };
         layers * gdn + ngram
     }
 
@@ -400,7 +410,7 @@ pub(crate) fn manifest(cfg: &TextConfig) -> Result<Vec<Entry>> {
     let ff = cfg.moe_intermediate_size;
     for i in 0..cfg.num_hidden_layers {
         let l = |s: &str| lm(&format!("layers.{i}.{s}"));
-        if i == ple_layer {
+        if Some(i) == ple_layer {
             let p = |s: &str| l(&format!("ple.{s}"));
             put(
                 p("key_proj.weight"),
@@ -727,7 +737,7 @@ pub(crate) mod tests {
         let shard = |s: usize| {
             &heads[&format!(
                 "{PREFIX}layers.{}.ple.ple_embedding.ngram_embedding.shard_{s}.weight",
-                text.ple_layer().unwrap()
+                text.ple_layer().unwrap().unwrap()
             )]
         };
         let mut spans: Vec<&Header> = (0..text.split_ngram_parts).map(shard).collect();
@@ -2167,7 +2177,7 @@ pub(crate) mod tests {
         let hash = crate::models::ngram::Hash::new(
             &vb.pp(format!(
                 "{PREFIX}layers.{}.ple.ple_embedding",
-                t.ple_layer()?
+                t.ple_layer()?.expect("ple layer")
             )),
             t.eos_token_id,
             t.heads_per_ngram,
@@ -2195,7 +2205,7 @@ pub(crate) mod tests {
         let dev = g.dev.clone();
         let cfg = config(&snapshot());
         let t = cfg.text();
-        let layer = t.ple_layer()?;
+        let layer = t.ple_layer()?.expect("ple layer");
         let files = weights(&snapshot());
         let (vb, names) = Recorder::over(&files, DType::BF16, &dev)?;
         let pre = format!("{PREFIX}layers.{layer}.ple");
@@ -2503,7 +2513,7 @@ pub(crate) mod tests {
             assert_eq!(props.block_count, 40);
             assert_eq!(props.num_experts, Some(256));
             let (layers, rest) =
-                crate::pipeline::Zen6Loader::sizes(&s).map_err(hanzo_ml::Error::msg)?;
+                crate::pipeline::Zen7Loader::sizes(&s).map_err(hanzo_ml::Error::msg)?;
             assert_eq!(layers.len(), 40);
             assert!(rest > 0);
         }
@@ -2513,10 +2523,10 @@ pub(crate) mod tests {
         let mut fp8_hybrid = radix_json.clone();
         fp8_hybrid["quantization_config"]["ignore"] = serde_json::json!([]);
         let (bf16_layers, _) =
-            crate::pipeline::Zen6Loader::sizes(&serde_json::to_string(&primitive_json).unwrap())
+            crate::pipeline::Zen7Loader::sizes(&serde_json::to_string(&primitive_json).unwrap())
                 .map_err(hanzo_ml::Error::msg)?;
         let (fp8_layers, _) =
-            crate::pipeline::Zen6Loader::sizes(&serde_json::to_string(&fp8_hybrid).unwrap())
+            crate::pipeline::Zen7Loader::sizes(&serde_json::to_string(&fp8_hybrid).unwrap())
                 .map_err(hanzo_ml::Error::msg)?;
         assert!(
             bf16_layers[0] > fp8_layers[0],
@@ -2524,6 +2534,64 @@ pub(crate) mod tests {
             bf16_layers[0],
             fp8_layers[0]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn tablefree_ple_layer_ids_parse_and_fail_closed() -> Result<()> {
+        // Default tiny() has ple_layer_ids = [2] -> Ok(Some(1)).
+        let mut cfg = tiny();
+        assert_eq!(cfg.ple_layer()?, Some(1));
+        let with_ple_state = cfg.state_bytes_per_sequence();
+        let with_ple_manifest = manifest(&cfg)?;
+        assert!(with_ple_manifest.iter().any(|e| e.name.contains(".ple.")));
+
+        // TableFree: ple_layer_ids = [] -> Ok(None), zero PLE manifest entries, no n-gram state.
+        cfg.ple_layer_ids = vec![];
+        assert_eq!(cfg.ple_layer()?, None);
+        let tablefree_manifest = manifest(&cfg)?;
+        assert!(
+            !tablefree_manifest.iter().any(|e| e.name.contains(".ple.")),
+            "table-free manifest must not include PLE tensors"
+        );
+        assert!(
+            cfg.state_bytes_per_sequence() < with_ple_state,
+            "table-free state_bytes_per_sequence should omit PLE conv history"
+        );
+
+        // Invalid 1-based layer id 0 must fail closed.
+        cfg.ple_layer_ids = vec![0];
+        let err0 = cfg.ple_layer().unwrap_err().to_string();
+        assert!(
+            err0.contains("0 (table-free) or 1 n-gram PLE layer"),
+            "unexpected error for [0]: {err0}"
+        );
+
+        // Multiple PLE layers must fail closed.
+        cfg.ple_layer_ids = vec![2, 3];
+        let err2 = cfg.ple_layer().unwrap_err().to_string();
+        assert!(
+            err2.contains("0 (table-free) or 1 n-gram PLE layer"),
+            "unexpected error for [2, 3]: {err2}"
+        );
+
+        // Real Zen 7.0 Mini MLX 2-bit TableFree checkpoint config.json (when staged on disk).
+        let staging_cfg = Path::new(
+            "/Users/a/.hanzo/models/_staging_zen7_mini_a072/zen7-mini-35b-a3b-mlx-2bit/config.json",
+        );
+        if staging_cfg.is_file() {
+            let raw = std::fs::read_to_string(staging_cfg).map_err(hanzo_ml::Error::msg)?;
+            let parsed: Config = serde_json::from_str(&raw).map_err(hanzo_ml::Error::msg)?;
+            assert_eq!(parsed.text().ple_layer()?, None);
+            assert_eq!(parsed.text().num_hidden_layers, 40);
+            assert_eq!(parsed.text().num_experts, 256);
+            assert!(parsed.quant()?.is_some());
+            assert!(parsed.zen7_loop.is_some());
+            let (layer_sizes, rest) =
+                crate::pipeline::Zen7Loader::sizes(&raw).map_err(hanzo_ml::Error::msg)?;
+            assert_eq!(layer_sizes.len(), 40);
+            assert!(rest > 0);
+        }
         Ok(())
     }
 }

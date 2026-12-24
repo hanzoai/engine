@@ -196,14 +196,14 @@ struct AutoConfig {
 /// The loader for a config that names a `model_type` and no architectures.
 fn from_model_type(model_type: &str) -> Option<Detected> {
     match model_type {
-        "prism_hadamard_qwen35" | "qwen3_5" => {
+        "prism_hadamard_qwen35" | "qwen3_5" | "zen6-nano" | "zen6nano" => {
             Some(Detected::Multimodal(MultimodalLoaderType::Qwen3_5))
         }
-        "qwen3_5_moe" | "qwen3_5moe" => {
+        "qwen3_5_moe" | "qwen3_5moe" | "zen6" | "zen6-flash" | "zen6flash" => {
             Some(Detected::Multimodal(MultimodalLoaderType::Qwen3_5Moe))
         }
-        "zen6" | "zen7" => Some(Detected::Normal(NormalLoaderType::Zen6)),
-        m if crate::legacy::is_model_type(m) => Some(Detected::Normal(NormalLoaderType::Zen6)),
+        "zen7" | "zen8" => Some(Detected::Normal(NormalLoaderType::Zen7)),
+        m if crate::legacy::is_model_type(m) => Some(Detected::Normal(NormalLoaderType::Zen7)),
         _ => None,
     }
 }
@@ -596,12 +596,27 @@ mod tests {
 
     #[test]
     fn zen7_config_without_architectures_loads_natively() {
-        let cfg: AutoConfig = serde_json::from_str(r#"{"model_type":"zen7"}"#).unwrap();
-        assert!(cfg.architectures.is_empty());
-        let detected = from_model_type(cfg.model_type.as_deref().unwrap());
+        for mt in ["zen7", "zen8"] {
+            let cfg: AutoConfig =
+                serde_json::from_str(&format!(r#"{{"model_type":"{mt}"}}"#)).unwrap();
+            assert!(cfg.architectures.is_empty());
+            let detected = from_model_type(cfg.model_type.as_deref().unwrap());
+            assert!(
+                matches!(detected, Some(Detected::Normal(NormalLoaderType::Zen7))),
+                "model_type={mt}"
+            );
+        }
         assert!(matches!(
-            detected,
-            Some(Detected::Normal(NormalLoaderType::Zen6))
+            from_model_type("zen6-nano"),
+            Some(Detected::Multimodal(MultimodalLoaderType::Qwen3_5))
+        ));
+        assert!(matches!(
+            from_model_type("zen6"),
+            Some(Detected::Multimodal(MultimodalLoaderType::Qwen3_5Moe))
+        ));
+        assert!(matches!(
+            from_model_type("zen6-flash"),
+            Some(Detected::Multimodal(MultimodalLoaderType::Qwen3_5Moe))
         ));
         assert!(from_model_type("unknown").is_none());
     }
@@ -611,7 +626,7 @@ mod tests {
         let detected = from_model_type(crate::legacy::spellings::MODEL_TYPE);
         assert!(matches!(
             detected,
-            Some(Detected::Normal(NormalLoaderType::Zen6))
+            Some(Detected::Normal(NormalLoaderType::Zen7))
         ));
     }
 }

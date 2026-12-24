@@ -30,13 +30,13 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{bail, Context, Result};
-use hanzo_engine::load_zen6_gguf_for_compile;
+use hanzo_engine::load_zen7_gguf_for_compile;
 use hanzo_engine::memory::{
     combine_cache_salt, train_contextual_router, BankProvenance, ContextualRouterConfig,
     LowRankWeightDelta, MemoryBank, MoDEGate, RequestMemoryScope, RouterSample, RowQuant,
     SparseMemoryOverlay,
 };
-use hanzo_engine::Zen6ModelWeights;
+use hanzo_engine::Zen7ModelWeights;
 use hanzo_ml::{DType, Device, Tensor};
 use regex::RegexBuilder;
 use serde::{Deserialize, Serialize};
@@ -371,7 +371,7 @@ impl CholeskyFactor {
 
 /// Greedy decode returning `(decoded_text, tokens_generated, elapsed_ms, first_step_logits_f32)`.
 fn greedy_generate(
-    model: &Zen6ModelWeights,
+    model: &Zen7ModelWeights,
     tok: &Tokenizer,
     eos_ids: &HashSet<u32>,
     prompt: &str,
@@ -458,7 +458,7 @@ fn argmax_f32(v: &[f32]) -> u32 {
 /// Evaluate single-pass multi-token sequence margin across all tokens of `target_ids`
 /// returning `(min_margin, mean_margin)`. Greedy decode emits `target_ids` verbatim iff `min_margin > 0`.
 fn eval_seq_margin(
-    model: &Zen6ModelWeights,
+    model: &Zen7ModelWeights,
     prompt_ids: &[u32],
     target_ids: &[u32],
     scope: &RequestMemoryScope,
@@ -783,7 +783,7 @@ fn build_bank_from_facts(
 #[allow(clippy::too_many_arguments)]
 fn evaluate_configuration(
     config_name: &str,
-    model: &Zen6ModelWeights,
+    model: &Zen7ModelWeights,
     overlay: &Arc<SparseMemoryOverlay>,
     tok: &Tokenizer,
     eos_ids: &HashSet<u32>,
@@ -1089,7 +1089,7 @@ fn main() -> Result<()> {
         "[load] Loading frozen 40-layer Zen 7 GGUF onto {:?}...",
         dev
     );
-    let model = load_zen6_gguf_for_compile(&gguf_paths, &dev, dtype)?;
+    let model = load_zen7_gguf_for_compile(&gguf_paths, &dev, dtype)?;
     let overlay = model
         .memory_overlay()
         .context("loaded Zen 7 model has no PLE SparseMemoryOverlay")?;

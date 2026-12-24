@@ -36,7 +36,7 @@ use crate::models::hyper::{expand, Branch, Mixer, Norm};
 use crate::models::quantized_qwen3_5_moe::{
     gguf_qmm, text_mrope, verify_arch, FusedMoe, GatedFullAttention, PropsGGUF,
 };
-use crate::models::quantized_zen6::{ModelWeights, ARCH};
+use crate::models::quantized_zen7::{ModelWeights, ARCH};
 use crate::models::qwen3_5_mtp::{
     default_n_predict, AnchorPositions, MtpOut, MtpStep, Qwen3_5MtpProposer,
 };
@@ -583,7 +583,7 @@ mod tests {
 
     use super::*;
     use crate::models::hyper::reference as hc;
-    use crate::models::quantized_zen6::tests::{gguf, model};
+    use crate::models::quantized_zen7::tests::{gguf, model};
     use crate::models::qwen3_5_mtp::anchor_rows;
     use crate::sequence::test_sequence;
     use crate::speculative::{Lookup, SpeculativeKvCache, SpeculativeProposeBatchCtx};

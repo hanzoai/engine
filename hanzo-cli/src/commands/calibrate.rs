@@ -35,7 +35,7 @@ pub fn run_calibrate(a: CalibrateArgs) -> Result<()> {
         );
     }
     let device = Device::Cpu;
-    let model = hanzo_engine::load_zen6_gguf_for_compile(&a.gguf, &device, DType::F32)?;
+    let model = hanzo_engine::load_zen7_gguf_for_compile(&a.gguf, &device, DType::F32)?;
     let layers = model.num_layers();
     tap::start(layers);
     for (i, w) in ids.chunks_exact(a.length).take(a.samples).enumerate() {
