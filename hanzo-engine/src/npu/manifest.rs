@@ -2,7 +2,6 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-/// Canonical numerics fingerprint class identifier.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NumericsFingerprint(String);
 
@@ -33,14 +32,17 @@ pub struct ManifestBucket {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SelfCheckReference {
     pub sentence: String,
-    /// Expected normalized vector, either full-length or a prefix.
+    // May be a prefix of the full vector.
     pub expected: Vec<f32>,
     #[serde(default = "default_cosine_gate")]
     pub cosine_gate: f64,
 }
 
+const DEFAULT_COSINE_GATE: f64 = 0.98;
+const DEFAULT_MAX_SEQ_LEN: usize = 512;
+
 fn default_cosine_gate() -> f64 {
-    0.98
+    DEFAULT_COSINE_GATE
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -49,7 +51,6 @@ pub struct Manifest {
     pub tokenizer_path: String,
     #[serde(default)]
     pub pooling: Option<String>,
-    /// L2-normalize outputs. Defaults to true because the documented embedding path is normalized.
     #[serde(default = "default_normalize")]
     pub normalize: bool,
     pub executor: String,
@@ -57,9 +58,8 @@ pub struct Manifest {
     pub graphs: Vec<ManifestBucket>,
     #[serde(default)]
     pub self_check: Option<SelfCheckReference>,
-    /// Hidden dimension used by the pooling/normalization path and NPU executors.
     pub hidden_dim: usize,
-    /// Default max sequence length used when a request does not specify one.
+    // Used when a request does not specify a length.
     #[serde(default = "default_max_seq_len")]
     pub max_seq_len: usize,
 }
@@ -69,11 +69,10 @@ fn default_normalize() -> bool {
 }
 
 fn default_max_seq_len() -> usize {
-    512
+    DEFAULT_MAX_SEQ_LEN
 }
 
-/// A compiled graph file name must be a plain relative path inside the model
-/// directory; absolute paths and `..` traversal escape the model directory.
+// Absolute paths and `..` would escape the model directory.
 fn validate_relative_file_name(file_name: &str) -> anyhow::Result<()> {
     let path = Path::new(file_name);
     if path.is_absolute() {
@@ -90,13 +89,9 @@ fn validate_relative_file_name(file_name: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Largest sequence length or hidden width a manifest may declare.
 const MAX_DIM: usize = 65_536;
-/// Largest compiled batch a manifest may declare.
 const MAX_BATCH: usize = 1_024;
-/// Largest number of compiled graphs in one manifest.
 const MAX_GRAPHS: usize = 64;
-/// Largest manifest file read.
 const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
 
 impl Manifest {
@@ -215,7 +210,7 @@ model_id = "test-npu-model"
 tokenizer_path = "tokenizer.json"
 normalize = true
 executor = "cix-zhouyi"
-numerics = "cix-zhouyi-v3-w8a8"
+numerics = "cix-zhouyi-v3-w16a16"
 max_seq_len = 512
 hidden_dim = 768
 

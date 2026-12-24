@@ -1,8 +1,8 @@
 use anyhow::Result;
 
-/// Compute cosine similarity between two vectors.
-///
-/// Vectors must have the same non-zero length; otherwise an error is returned.
+// Rows with a smaller norm are left unscaled rather than divided by near zero.
+const MIN_NORM: f32 = 1e-12;
+
 pub fn cosine_similarity(a: &[f32], b: &[f32]) -> Result<f64> {
     if a.len() != b.len() || a.is_empty() {
         anyhow::bail!("vectors must have the same non-zero length");
@@ -24,10 +24,7 @@ pub fn cosine_similarity(a: &[f32], b: &[f32]) -> Result<f64> {
     Ok(dot / denom)
 }
 
-/// Masked mean pooling over `[batch, seq, hidden]`.
-///
-/// Validates the shapes before touching any slice so a short or mismatched
-/// executor output returns an error instead of panicking with an index-out-of-bounds.
+// Shapes are checked first so a short executor output errors instead of panicking.
 pub fn masked_mean_pool(
     hidden: &[f32],
     batch: usize,
@@ -85,9 +82,6 @@ pub fn masked_mean_pool(
     Ok(out)
 }
 
-/// L2-normalize each row of `[batch, hidden]` in place.
-///
-/// Returns an error if `vecs` is shorter than `batch * hidden_dim`.
 pub fn l2_normalize_batch(vecs: &mut [f32], batch: usize, hidden_dim: usize) -> Result<()> {
     let need = batch
         .checked_mul(hidden_dim)
@@ -106,7 +100,7 @@ pub fn l2_normalize_batch(vecs: &mut [f32], batch: usize, hidden_dim: usize) -> 
             sum += x * x;
         }
         let norm = sum.sqrt();
-        if norm > 1e-12 {
+        if norm > MIN_NORM {
             let inv = 1.0 / norm;
             for x in row.iter_mut() {
                 *x *= inv;
@@ -120,17 +114,19 @@ pub fn l2_normalize_batch(vecs: &mut [f32], batch: usize, hidden_dim: usize) -> 
 mod tests {
     use super::*;
 
+    const TOLERANCE: f32 = 1e-6;
+
     #[test]
     fn cosine_similarity_identical_vectors() {
         let a = vec![1.0, 0.0, 0.0];
-        assert!((cosine_similarity(&a, &a).unwrap() - 1.0).abs() < 1e-6);
+        assert!((cosine_similarity(&a, &a).unwrap() - 1.0).abs() < f64::from(TOLERANCE));
     }
 
     #[test]
     fn cosine_similarity_orthogonal_vectors() {
         let a = vec![1.0, 0.0];
         let b = vec![0.0, 1.0];
-        assert!(cosine_similarity(&a, &b).unwrap().abs() < 1e-6);
+        assert!(cosine_similarity(&a, &b).unwrap().abs() < f64::from(TOLERANCE));
     }
 
     #[test]
@@ -142,8 +138,7 @@ mod tests {
 
     #[test]
     fn masked_mean_pool_ignores_padding() {
-        // seq=4, hidden_dim=2: rows are [1,2] [3,4] [5,6] [7,8]; only the first two
-        // tokens are unmasked, so the mean is [2.0, 3.0] and padding is ignored.
+        // Only the first two tokens are unmasked, so the mean is [2.0, 3.0].
         let hidden = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
         let mask = vec![1, 1, 0, 0];
         let pooled = masked_mean_pool(&hidden, 1, 4, 2, &mask).unwrap();
@@ -169,10 +164,10 @@ mod tests {
     fn l2_normalize_batch_scales_rows() {
         let mut vecs = vec![3.0, 4.0, 0.0, 5.0];
         l2_normalize_batch(&mut vecs, 2, 2).unwrap();
-        assert!((vecs[0] - 0.6).abs() < 1e-6);
-        assert!((vecs[1] - 0.8).abs() < 1e-6);
-        assert!((vecs[2]).abs() < 1e-6);
-        assert!((vecs[3] - 1.0).abs() < 1e-6);
+        assert!((vecs[0] - 0.6).abs() < TOLERANCE);
+        assert!((vecs[1] - 0.8).abs() < TOLERANCE);
+        assert!((vecs[2]).abs() < TOLERANCE);
+        assert!((vecs[3] - 1.0).abs() < TOLERANCE);
     }
 
     #[test]

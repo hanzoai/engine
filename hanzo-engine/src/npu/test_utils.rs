@@ -6,7 +6,6 @@ use std::sync::{
 use crate::npu::executor::{BucketSpec, GraphBundle, GraphExecutor, ProbeStatus};
 use crate::npu::model::NpuTokenizer;
 
-/// Deterministic mock tokenizer: word ids from character codes, padded by the model.
 pub struct MockTokenizer;
 
 impl NpuTokenizer for MockTokenizer {
@@ -17,7 +16,6 @@ impl NpuTokenizer for MockTokenizer {
     }
 }
 
-/// Shared deterministic mock executor state for concurrency tests.
 #[derive(Default)]
 pub struct MockShared {
     pub runs: AtomicUsize,
@@ -25,7 +23,6 @@ pub struct MockShared {
     pub concurrent: AtomicUsize,
 }
 
-/// Deterministic mock executor for tests without hardware.
 pub struct MockExecutor {
     pub available: bool,
     pub reason: String,
