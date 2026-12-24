@@ -2,9 +2,50 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc,
 };
+#[cfg(any(feature = "cix-npu", feature = "openvino-npu", feature = "xdna-npu"))]
+use std::sync::{Mutex, MutexGuard};
 
 use crate::npu::executor::{BucketSpec, GraphBundle, GraphExecutor, ProbeStatus};
 use crate::npu::model::NpuTokenizer;
+
+/// Process-wide lock for tests that mutate `ENGINE_NPU_*` / `HANZO_NPU_*` env vars.
+#[cfg(any(feature = "cix-npu", feature = "openvino-npu", feature = "xdna-npu"))]
+pub(crate) fn env_test_lock() -> MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Restores an environment variable on drop; callers must hold [`env_test_lock`].
+#[cfg(any(feature = "cix-npu", feature = "openvino-npu", feature = "xdna-npu"))]
+pub(crate) struct EnvVarGuard {
+    key: &'static str,
+    prev: Option<std::ffi::OsString>,
+}
+
+#[cfg(any(feature = "cix-npu", feature = "openvino-npu", feature = "xdna-npu"))]
+impl EnvVarGuard {
+    pub(crate) fn set(key: &'static str, value: &str) -> Self {
+        let prev = std::env::var_os(key);
+        std::env::set_var(key, value);
+        Self { key, prev }
+    }
+
+    pub(crate) fn unset(key: &'static str) -> Self {
+        let prev = std::env::var_os(key);
+        std::env::remove_var(key);
+        Self { key, prev }
+    }
+}
+
+#[cfg(any(feature = "cix-npu", feature = "openvino-npu", feature = "xdna-npu"))]
+impl Drop for EnvVarGuard {
+    fn drop(&mut self) {
+        match self.prev.take() {
+            Some(v) => std::env::set_var(self.key, v),
+            None => std::env::remove_var(self.key),
+        }
+    }
+}
 
 /// Deterministic mock tokenizer: word ids from character codes, padded by the model.
 pub struct MockTokenizer;

@@ -61,6 +61,7 @@ fn timed<T>(f: impl FnOnce() -> Result<T>) -> Result<(f64, T)> {
 }
 
 /// Speed and vectors of one loaded model.
+#[allow(clippy::cast_precision_loss)]
 fn measure(
     model: &NpuEmbeddingModel,
     refs: &[Reference],
@@ -149,10 +150,15 @@ fn main() -> Result<()> {
 
     let (device, target) = xdna_device()?;
     println!("device: {device}, kernel target: {target:?}");
-    let target = match std::env::var("HANZO_NPU_XDNA_TARGET") {
-        Ok(t) => t,
-        Err(_) => target
-            .context("unrecognized NPU; set HANZO_NPU_XDNA_TARGET to npu or npu2")?
+    let target = match hanzo_engine::engine_env_var(
+        "ENGINE_NPU_XDNA_TARGET",
+        "HANZO_NPU_XDNA_TARGET",
+    ) {
+        Ok(t) if !t.trim().is_empty() => t,
+        _ => target
+            .context(
+                "unrecognized NPU; set ENGINE_NPU_XDNA_TARGET (or HANZO_NPU_XDNA_TARGET) to npu or npu2",
+            )?
             .to_string(),
     };
     let mut pass = true;

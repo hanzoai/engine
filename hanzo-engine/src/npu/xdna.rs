@@ -9,7 +9,7 @@
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
 use libloading::{Library, Symbol};
@@ -21,12 +21,15 @@ use crate::npu::hybrid_encoder::{
     multiply, CpuProjector, EncoderConfig, HybridEncoder, Projection, Projector,
 };
 
-/// Environment variable naming the XRT shim library.
-pub const XDNA_LIB_ENV: &str = "HANZO_NPU_XDNA_LIB";
+/// Primary environment variable naming the XRT shim library; falls back to [`XDNA_LIB_ENV_LEGACY`].
+pub const XDNA_LIB_ENV: &str = "ENGINE_NPU_XDNA_LIB";
+pub const XDNA_LIB_ENV_LEGACY: &str = "HANZO_NPU_XDNA_LIB";
 /// Numerics of the CPU reference, the same encoder in f32 without the NPU.
 const REFERENCE_NUMERICS: &str = "cpu-f32";
-/// Overrides the NPU generation read from the device name: `npu` or `npu2`.
-pub const XDNA_TARGET_ENV: &str = "HANZO_NPU_XDNA_TARGET";
+/// Primary override for the NPU generation read from the device name: `npu` or `npu2`;
+/// falls back to [`XDNA_TARGET_ENV_LEGACY`].
+pub const XDNA_TARGET_ENV: &str = "ENGINE_NPU_XDNA_TARGET";
+pub const XDNA_TARGET_ENV_LEGACY: &str = "HANZO_NPU_XDNA_TARGET";
 
 const DEFAULT_LIB: &str = "libhanzo_xdna.so";
 const SHIM_ABI: u32 = 1;
@@ -67,6 +70,19 @@ fn checked(what: &str, call: impl FnOnce(*mut c_char, usize) -> c_int) -> Result
     Err(anyhow!("{what}: {text}"))
 }
 
+fn shim_lib_path() -> String {
+    crate::engine_env_var(XDNA_LIB_ENV, XDNA_LIB_ENV_LEGACY)
+        .ok()
+        .filter(|p| !p.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_LIB.to_string())
+}
+
+fn target_override() -> Option<String> {
+    crate::engine_env_var(XDNA_TARGET_ENV, XDNA_TARGET_ENV_LEGACY)
+        .ok()
+        .filter(|t| !t.trim().is_empty())
+}
+
 struct Shim {
     device: DeviceFn,
     open: OpenFn,
@@ -74,16 +90,13 @@ struct Shim {
     alloc: AllocFn,
     sync: SyncFn,
     run: RunFn,
-    // The functions above point into it.
-    _library: Library,
+    // The functions above point into it. Tests have none.
+    _library: Option<Library>,
 }
 
 impl Shim {
     fn load() -> Result<Self> {
-        let path = std::env::var(XDNA_LIB_ENV)
-            .ok()
-            .filter(|p| !p.trim().is_empty())
-            .unwrap_or_else(|| DEFAULT_LIB.to_string());
+        let path = shim_lib_path();
         // SAFETY: loading runs only the initializers of XRT and the shim.
         let library = unsafe { Library::new(&path) }
             .map_err(|e| anyhow!("loading `{path}` (set {XDNA_LIB_ENV}): {e}"))?;
@@ -102,7 +115,7 @@ impl Shim {
                 alloc: *library.get::<AllocFn>(b"hanzo_xdna_alloc\0")?,
                 sync: *library.get::<SyncFn>(b"hanzo_xdna_sync\0")?,
                 run: *library.get::<RunFn>(b"hanzo_xdna_run\0")?,
-                _library: library,
+                _library: Some(library),
             })
         }
     }
@@ -172,13 +185,22 @@ impl KernelIndex {
         {
             anyhow::bail!("{} lists an empty shape", path.display());
         }
+        // Buffer sizes are products of two dimensions and at most 4 bytes.
+        let fits = |a: usize, b: usize| a.checked_mul(b).and_then(|n| n.checked_mul(4)).is_some();
+        if !index
+            .streams
+            .iter()
+            .all(|s| fits(s.rows, s.inner) && fits(s.inner, s.cols) && fits(s.rows, s.cols))
+        {
+            anyhow::bail!("{} lists a shape that is too large", path.display());
+        }
         Ok(index)
     }
 
     fn check_target(&self, device: &str) -> Result<()> {
-        let target = match std::env::var(XDNA_TARGET_ENV) {
-            Ok(t) if !t.trim().is_empty() => t,
-            _ => target_of(device)
+        let target = match target_override() {
+            Some(t) => t,
+            None => target_of(device)
                 .ok_or_else(|| {
                     anyhow!("unknown NPU `{device}`; set {XDNA_TARGET_ENV} to npu or npu2")
                 })?
@@ -202,12 +224,13 @@ struct Buffer {
 }
 
 /// A hardware context with one xclbin loaded.
+///
+/// A failed command may still be running, so it closes the session: that
+/// cancels the command (destroying `hw_context` before buffers) and unmaps
+/// every buffer. The handle is then null and each later call fails closed.
 struct Session {
     handle: *mut c_void,
     shim: Shim,
-    /// Set once any NPU command fails or times out so no subsequent sync/run
-    /// can ever trust stale DMA buffers even against an older shim binary.
-    poisoned: bool,
 }
 
 // SAFETY: XRT objects may move between threads; `Session` is used by one
@@ -227,10 +250,27 @@ impl Session {
             // SAFETY: `path` is NUL-terminated and the outputs are writable.
             unsafe { (shim.open)(path.as_ptr(), &mut handle, err, len) }
         })?;
-        Ok(Self { handle, shim, poisoned: false })
+        Ok(Self { handle, shim })
+    }
+
+    /// Check this before touching a buffer's host mapping.
+    fn ensure_open(&self) -> Result<()> {
+        if self.handle.is_null() {
+            anyhow::bail!("the NPU session closed after a failed command; load the model again");
+        }
+        Ok(())
+    }
+
+    fn close(&mut self) {
+        let handle = std::mem::replace(&mut self.handle, std::ptr::null_mut());
+        if !handle.is_null() {
+            // SAFETY: the handle came from `open` and is closed once.
+            unsafe { (self.shim.close)(handle) }
+        }
     }
 
     fn alloc(&mut self, arg: c_int, bytes: usize) -> Result<Buffer> {
+        self.ensure_open()?;
         let (mut index, mut host) = (0, std::ptr::null_mut());
         checked("allocating NPU memory", |err, len| {
             // SAFETY: the handle is open and the outputs are writable.
@@ -244,9 +284,7 @@ impl Session {
     }
 
     fn sync(&mut self, buffer: &Buffer, from_device: bool, bytes: usize) -> Result<()> {
-        if self.poisoned {
-            anyhow::bail!("XDNA NPU session poisoned after prior timeout/failure; reopen before continuing");
-        }
+        self.ensure_open()?;
         checked("synchronizing NPU memory", |err, len| {
             // SAFETY: the handle is open; XRT checks the index and size.
             unsafe {
@@ -263,11 +301,9 @@ impl Session {
     }
 
     fn run(&mut self, code: &Buffer, a: &Buffer, b: &Buffer, c: &Buffer) -> Result<()> {
-        if self.poisoned {
-            anyhow::bail!("XDNA NPU session poisoned after prior timeout/failure; reopen before continuing");
-        }
+        self.ensure_open()?;
         let words = u32::try_from(code.bytes / 4)?;
-        let res = checked("running an NPU multiplication", |err, len| {
+        let result = checked("running an NPU multiplication", |err, len| {
             // SAFETY: the handle is open and the buffers belong to it.
             unsafe {
                 (self.shim.run)(
@@ -283,17 +319,16 @@ impl Session {
                 )
             }
         });
-        if res.is_err() {
-            self.poisoned = true;
+        if result.is_err() {
+            self.close();
         }
-        res
+        result
     }
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
-        // SAFETY: the handle came from `open` and is closed once.
-        unsafe { (self.shim.close)(self.handle) }
+        self.close();
     }
 }
 
@@ -330,7 +365,7 @@ struct NpuProjector {
     a: Buffer,
     c: Buffer,
     config: EncoderConfig,
-    npu_us: Arc<Mutex<u128>>,
+    npu_time: Arc<Mutex<Duration>>,
 }
 
 // SAFETY: the raw host mappings belong to `session` and move with it.
@@ -338,12 +373,12 @@ unsafe impl Send for NpuProjector {}
 
 impl NpuProjector {
     fn new(
+        shim: Shim,
         dir: &Path,
         index: &KernelIndex,
         config: EncoderConfig,
-        npu_us: Arc<Mutex<u128>>,
+        npu_time: Arc<Mutex<Duration>>,
     ) -> Result<Self> {
-        let shim = Shim::load()?;
         index.check_target(&shim.device_name()?)?;
         let mut session = Session::open(shim, &sibling(dir, &index.xclbin)?)?;
         let mut compiled = Vec::new();
@@ -385,7 +420,7 @@ impl NpuProjector {
             a,
             c,
             config,
-            npu_us,
+            npu_time,
         })
     }
 
@@ -404,6 +439,7 @@ impl NpuProjector {
 
     /// Run compiled shape `shape` on `x`, at most its rows, by weight `weight`.
     fn run(&mut self, shape: usize, weight: usize, x: &[f32], out: &mut [f32]) -> Result<()> {
+        self.session.ensure_open()?;
         let Compiled {
             rows, inner, cols, ..
         } = self.compiled[shape];
@@ -414,8 +450,8 @@ impl NpuProjector {
         if x.len() > rows * inner || b.bytes != inner * cols * 2 || out.len() > rows * cols {
             anyhow::bail!("an NPU multiplication does not fit {rows}x{inner}x{cols}");
         }
-        // SAFETY: `a` holds the largest `rows * inner` bf16 values, and the
-        // device is idle.
+        // SAFETY: `a` holds the largest `rows * inner` bf16 values. The session
+        // is open, so it is mapped and the device is idle.
         let a = unsafe { std::slice::from_raw_parts_mut(self.a.host.cast::<u16>(), rows * inner) };
         let (used, padding) = a.split_at_mut(x.len());
         fill_bf16(used, x);
@@ -424,8 +460,8 @@ impl NpuProjector {
         let start = Instant::now();
         self.session
             .run(&self.compiled[shape].code, &self.a, b, &self.c)?;
-        if let Ok(mut us) = self.npu_us.lock() {
-            *us += start.elapsed().as_micros();
+        if let Ok(mut time) = self.npu_time.lock() {
+            *time += start.elapsed();
         }
         self.session.sync(&self.c, true, out.len() * 4)?;
         // SAFETY: `c` holds the largest `rows * cols` f32 values, and the
@@ -483,7 +519,7 @@ pub struct XdnaExecutor {
     model_dir: PathBuf,
     shapes: Vec<BucketSpec>,
     encoder: Mutex<Option<HybridEncoder>>,
-    npu_us: Arc<Mutex<u128>>,
+    npu_time: Arc<Mutex<Duration>>,
 }
 
 impl XdnaExecutor {
@@ -502,7 +538,7 @@ impl XdnaExecutor {
             model_dir: PathBuf::new(),
             shapes: Vec::new(),
             encoder: Mutex::new(None),
-            npu_us: Arc::default(),
+            npu_time: Arc::default(),
         }
     }
 }
@@ -589,10 +625,11 @@ impl GraphExecutor for XdnaExecutor {
             let index = KernelIndex::read(&path)?;
             check_numerics(&format!("xdna-{}", index.arithmetic))?;
             Box::new(NpuProjector::new(
+                Shim::load()?,
                 path.parent().unwrap_or(&self.model_dir),
                 &index,
                 config.clone(),
-                self.npu_us.clone(),
+                self.npu_time.clone(),
             )?)
         } else {
             check_numerics(REFERENCE_NUMERICS)?;
@@ -648,14 +685,14 @@ impl GraphExecutor for XdnaExecutor {
             .ok_or_else(|| anyhow!("no XDNA model is loaded"))?;
         let mut out = encoder.first_states(&rows)?;
         out.resize(bucket.batch * bucket.hidden_dim, 0.);
-        if let Ok(mut us) = self.npu_us.lock() {
+        if let Ok(mut npu) = self.npu_time.lock() {
             tracing::debug!(
                 rows = used,
-                total_us = start.elapsed().as_micros() as u64,
-                npu_us = *us as u64,
+                total = ?start.elapsed(),
+                npu = ?*npu,
                 "xdna encode"
             );
-            *us = 0;
+            *npu = Duration::ZERO;
         }
         Ok(out)
     }
@@ -720,9 +757,9 @@ pub fn xdna_check_kernels(kernels: &Path, rounds: usize) -> Result<Vec<XdnaShape
         layer_norm_eps: 1e-5,
         pad_token_id: 0,
     };
-    let npu_us = Arc::new(Mutex::new(0));
+    let npu_time = Arc::new(Mutex::new(Duration::ZERO));
     let dir = kernels.parent().unwrap_or(Path::new("."));
-    let mut npu = NpuProjector::new(dir, &index, config.clone(), npu_us.clone())?;
+    let mut npu = NpuProjector::new(Shim::load()?, dir, &index, config.clone(), npu_time.clone())?;
     let mut rng = StdRng::seed_from_u64(7);
     let mut random = |n: usize| -> Vec<f32> {
         (0..n)
@@ -770,11 +807,19 @@ pub fn xdna_check_kernels(kernels: &Path, rounds: usize) -> Result<Vec<XdnaShape
             );
             cpu_ms.push(start.elapsed().as_secs_f64() * 1e3);
             let mut got = vec![f32::NAN; rows * cols];
-            *npu_us.lock().map_err(|_| anyhow!("timer lock poisoned"))? = 0;
+            *npu_time
+                .lock()
+                .map_err(|_| anyhow!("timer lock poisoned"))? = Duration::ZERO;
             let start = Instant::now();
             npu.run(shape, which as usize, &x, &mut got)?;
             total_ms.push(start.elapsed().as_secs_f64() * 1e3);
-            npu_ms.push(*npu_us.lock().map_err(|_| anyhow!("timer lock poisoned"))? as f64 / 1e3);
+            npu_ms.push(
+                npu_time
+                    .lock()
+                    .map_err(|_| anyhow!("timer lock poisoned"))?
+                    .as_secs_f64()
+                    * 1e3,
+            );
             let peak = want.iter().fold(0f32, |m, v| m.max(v.abs()));
             for (w, g) in want.iter().zip(&got) {
                 let error = f64::from((w - g).abs()) / f64::from(peak);
@@ -796,70 +841,5 @@ pub fn xdna_check_kernels(kernels: &Path, rounds: usize) -> Result<Vec<XdnaShape
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn bf16_rounds_to_nearest_even() {
-        let one = 0x3f80_0000u32;
-        let bf = |bits: u32| to_bf16(f32::from_bits(bits));
-        assert_eq!(bf(one), 0x3f80);
-        assert_eq!(bf(one + 0x7fff), 0x3f80);
-        assert_eq!(bf(one + 0x8000), 0x3f80);
-        assert_eq!(bf(one + 0x8001), 0x3f81);
-        assert_eq!(bf(one + 0x1_8000), 0x3f82);
-        assert_eq!(to_bf16(-0.0), 0x8000);
-    }
-
-    #[test]
-    fn maps_device_names_to_kernel_targets() {
-        assert_eq!(target_of("RyzenAI-npu1"), Some("npu"));
-        assert_eq!(target_of("NPU Phoenix"), Some("npu"));
-        assert_eq!(target_of("RyzenAI-npu5"), Some("npu2"));
-        assert_eq!(target_of("NPU Strix Halo"), Some("npu2"));
-        assert_eq!(target_of("RyzenAI-npu10"), None);
-        assert_eq!(target_of("something else"), None);
-    }
-
-    #[test]
-    fn splits_rows_and_rejects_leading_padding() {
-        let rows = sequences(&[5, 6, 0, 7, 0, 0], &[1, 1, 0, 1, 0, 0], 3).unwrap();
-        assert_eq!(rows, vec![vec![5, 6], vec![7]]);
-        assert!(sequences(&[0, 5], &[0, 1], 2).is_err());
-    }
-
-    #[test]
-    fn kernel_files_must_sit_beside_the_index() {
-        let dir = Path::new("/kernels");
-        assert!(sibling(dir, "mm.xclbin").is_ok());
-        assert!(sibling(dir, "../mm.xclbin").is_err());
-        assert!(sibling(dir, "/mm.xclbin").is_err());
-        assert!(sibling(dir, "..").is_err());
-    }
-
-    #[test]
-    fn rejects_wrong_input_length_before_loading() {
-        let bucket = BucketSpec {
-            batch: 1,
-            seq: 8,
-            dtype: "bf16".to_string(),
-            hidden_dim: 4,
-            file_name: "k/kernels.json".to_string(),
-        };
-        let err = XdnaExecutor::new().run(&[1], &[1], &bucket).unwrap_err();
-        assert!(err.to_string().contains("must both equal 8"));
-    }
-}
-
-#[cfg(test)]
-mod xdna_poison_tests {
-    use super::*;
-
-    #[test]
-    fn xdna_target_detection_distinguishes_xdna1_and_xdna2() {
-        assert_eq!(target_of("RyzenAI-npu1"), Some("npu"));
-        assert_eq!(target_of("RyzenAI-npu4"), Some("npu2"));
-        assert_eq!(target_of("RyzenAI-npu5"), Some("npu2"));
-        assert_eq!(target_of("RyzenAI-npu6"), Some("npu2"));
-    }
-}
+#[path = "xdna_tests.rs"]
+mod tests;

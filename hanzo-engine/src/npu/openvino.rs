@@ -4,16 +4,25 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use anyhow::{anyhow, Context, Result};
-use openvino::{CompiledModel, Core, DeviceType, ElementType, InferRequest, Shape, Tensor};
+use openvino::{
+    CompiledModel, Core, DeviceType, ElementType, InferRequest, PropertyKey, RwPropertyKey, Shape,
+    Tensor,
+};
 
 use crate::npu::executor::{BucketSpec, GraphBundle, GraphExecutor, ProbeStatus};
 
-/// Environment variable naming the OpenVINO device; `NPU` when unset.
-pub const OPENVINO_DEVICE_ENV: &str = "HANZO_NPU_OV_DEVICE";
+/// Primary environment variable naming the OpenVINO device; falls back to
+/// [`OPENVINO_DEVICE_ENV_LEGACY`], then `NPU` when unset.
+pub const OPENVINO_DEVICE_ENV: &str = "ENGINE_NPU_OV_DEVICE";
+pub const OPENVINO_DEVICE_ENV_LEGACY: &str = "HANZO_NPU_OV_DEVICE";
 const DEFAULT_DEVICE: &str = "NPU";
+const JOB_TIMEOUT_MS: i64 = 5_000;
+const NUMERICS_PREFIX: &str = "openvino-";
 
 struct Loaded {
     request: InferRequest,
+    ids_type: ElementType,
+    mask_type: ElementType,
     // Declared after `request` so the request is released first.
     _compiled: CompiledModel,
     _core: Core,
@@ -32,14 +41,17 @@ unsafe impl Send for OpenVinoExecutor {}
 // SAFETY: as above; no handle is used without holding the lock.
 unsafe impl Sync for OpenVinoExecutor {}
 
+fn resolved_device() -> String {
+    crate::engine_env_var(OPENVINO_DEVICE_ENV, OPENVINO_DEVICE_ENV_LEGACY)
+        .ok()
+        .filter(|d| !d.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_DEVICE.to_string())
+}
+
 impl OpenVinoExecutor {
     pub fn new() -> Self {
-        let device = std::env::var(OPENVINO_DEVICE_ENV)
-            .ok()
-            .filter(|d| !d.trim().is_empty())
-            .unwrap_or_else(|| DEFAULT_DEVICE.to_string());
         Self {
-            device,
+            device: resolved_device(),
             model_dir: PathBuf::new(),
             shapes: Vec::new(),
             loaded: Mutex::new(None),
@@ -68,7 +80,7 @@ impl OpenVinoExecutor {
         ))
     }
 
-    fn compile(&self, bucket: &BucketSpec) -> Result<Loaded> {
+    fn compile(&self, bucket: &BucketSpec, precision: &str) -> Result<Loaded> {
         let xml = self.model_dir.join(&bucket.file_name);
         let bin = xml.with_extension("bin");
         let as_str = |p: &Path| -> Result<String> {
@@ -86,14 +98,29 @@ impl OpenVinoExecutor {
                 xml.display()
             );
         }
+        // Devices pick their own precision unless told, which would change the numerics class.
+        let device = DeviceType::from(self.device.as_str());
+        core.set_property(&device, &RwPropertyKey::HintInferencePrecision, precision)
+            .with_context(|| format!("{} cannot run at {precision}", self.device))?;
         let compiled = core
-            .compile_model(&model, DeviceType::from(self.device.as_str()))
+            .compile_model(&model, device)
             .with_context(|| format!("compiling {} for {}", xml.display(), self.device))?;
+        let got = compiled
+            .get_property(&PropertyKey::Rw(RwPropertyKey::HintInferencePrecision))
+            .context("reading the compiled precision")?
+            .into_owned();
+        if precision_name(&got) != Some(precision) {
+            anyhow::bail!("{} compiled at {got}, not {precision}", self.device);
+        }
+        let ids_type = input_type(&compiled, "input_ids")?;
+        let mask_type = input_type(&compiled, "attention_mask")?;
         let request = compiled
             .create_infer_request()
             .context("creating the inference request")?;
         Ok(Loaded {
             request,
+            ids_type,
+            mask_type,
             _compiled: compiled,
             _core: core,
         })
@@ -106,11 +133,46 @@ impl Default for OpenVinoExecutor {
     }
 }
 
-fn input_tensor(shape: &Shape, values: impl Iterator<Item = i64>) -> Result<Tensor> {
-    let mut tensor = Tensor::new(ElementType::I64, shape).context("allocating an input")?;
-    let data = tensor.get_data_mut::<i64>().context("mapping an input")?;
-    for (slot, value) in data.iter_mut().zip(values) {
-        *slot = value;
+fn precision_name(reported: &str) -> Option<&'static str> {
+    match reported {
+        "f16" | "float16" => Some("f16"),
+        "f32" | "float32" => Some("f32"),
+        _ => None,
+    }
+}
+
+fn declared_precision(numerics: &str) -> Result<&'static str> {
+    numerics
+        .strip_prefix(NUMERICS_PREFIX)
+        .and_then(precision_name)
+        .ok_or_else(|| {
+            anyhow!("openvino numerics must be `openvino-f16` or `openvino-f32`, got `{numerics}`")
+        })
+}
+
+fn input_type(compiled: &CompiledModel, name: &str) -> Result<ElementType> {
+    let kind = compiled
+        .get_input_by_name(name)
+        .and_then(|node| node.get_element_type())
+        .with_context(|| format!("reading the type of graph input `{name}`"))?;
+    if kind != ElementType::I32 && kind != ElementType::I64 {
+        anyhow::bail!("graph input `{name}` must be i32 or i64, got {kind:?}");
+    }
+    Ok(kind)
+}
+
+fn input_tensor(shape: &Shape, kind: ElementType, values: &[u32]) -> Result<Tensor> {
+    let mut tensor = Tensor::new(kind, shape).context("allocating an input")?;
+    if kind == ElementType::I32 {
+        let data = tensor.get_data_mut::<i32>().context("mapping an input")?;
+        for (slot, &value) in data.iter_mut().zip(values) {
+            *slot = i32::try_from(value).context("input value does not fit i32")?;
+        }
+    } else {
+        let data = tensor.get_data_mut::<i64>().context("mapping an input")?;
+        for (slot, &value) in data.iter_mut().zip(values) {
+            *slot = i64::from(value);
+        }
     }
     Ok(tensor)
 }
@@ -147,7 +209,10 @@ impl GraphExecutor for OpenVinoExecutor {
                 bundle.graphs.len()
             );
         };
-        let loaded = self.compile(bucket)?;
+        let precision = declared_precision(&bundle.numerics)?;
+        // The NPU and iGPU cannot hold the old graph while the new one compiles.
+        self.close()?;
+        let loaded = self.compile(bucket, precision)?;
         *self
             .loaded
             .lock()
@@ -166,6 +231,9 @@ impl GraphExecutor for OpenVinoExecutor {
         attention_mask: &[u8],
         bucket: &BucketSpec,
     ) -> Result<Vec<f32>> {
+        if bucket.batch == 0 || bucket.seq == 0 {
+            anyhow::bail!("bucket batch and seq must be greater than zero");
+        }
         let cells = bucket
             .batch
             .checked_mul(bucket.seq)
@@ -181,10 +249,11 @@ impl GraphExecutor for OpenVinoExecutor {
         let states = cells
             .checked_mul(bucket.hidden_dim)
             .ok_or_else(|| anyhow!("output size overflow"))?;
-        let pooled = states / bucket.seq;
+        let pooled = bucket
+            .batch
+            .checked_mul(bucket.hidden_dim)
+            .ok_or_else(|| anyhow!("output size overflow"))?;
         let shape = Shape::new(&[i64::try_from(bucket.batch)?, i64::try_from(bucket.seq)?])?;
-        let ids = input_tensor(&shape, input_ids.iter().map(|&v| i64::from(v)))?;
-        let mask = input_tensor(&shape, attention_mask.iter().map(|&v| i64::from(v)))?;
         let mut guard = self
             .loaded
             .lock()
@@ -192,9 +261,20 @@ impl GraphExecutor for OpenVinoExecutor {
         let loaded = guard
             .as_mut()
             .ok_or_else(|| anyhow!("no OpenVINO graph is loaded"))?;
+        let mask_values: Vec<u32> = attention_mask.iter().map(|&v| u32::from(v)).collect();
+        let ids = input_tensor(&shape, loaded.ids_type, input_ids)?;
+        let mask = input_tensor(&shape, loaded.mask_type, &mask_values)?;
         loaded.request.set_tensor("input_ids", &ids)?;
         loaded.request.set_tensor("attention_mask", &mask)?;
-        loaded.request.infer().context("OpenVINO inference")?;
+        loaded.request.infer_async().context("OpenVINO inference")?;
+        if let Err(e) = loaded.request.wait(JOB_TIMEOUT_MS) {
+            if let Err(cancel) = loaded.request.cancel() {
+                tracing::warn!("cancelling the OpenVINO job failed: {cancel}");
+            }
+            return Err(anyhow!(
+                "OpenVINO inference did not finish within {JOB_TIMEOUT_MS} ms: {e}"
+            ));
+        }
         let output = loaded.request.get_output_tensor_by_index(0)?;
         if output.get_element_type()? != ElementType::F32 {
             anyhow::bail!("graph output must be f32");
@@ -247,5 +327,45 @@ mod tests {
         let executor = OpenVinoExecutor::new();
         let err = executor.run(&[1], &[1], &bucket("a.xml")).unwrap_err();
         assert!(err.to_string().contains("must both equal 8"));
+    }
+
+    #[test]
+    fn numerics_names_the_compiled_precision() {
+        assert_eq!(declared_precision("openvino-f16").unwrap(), "f16");
+        assert_eq!(declared_precision("openvino-f32").unwrap(), "f32");
+        assert_eq!(precision_name("float16"), Some("f16"));
+        assert_eq!(precision_name("float32"), Some("f32"));
+        assert!(declared_precision("openvino-i8").is_err());
+        assert!(declared_precision("f32").is_err());
+    }
+
+    #[test]
+    fn rejects_empty_bucket_shape() {
+        let executor = OpenVinoExecutor::new();
+        let mut empty_seq = bucket("a.xml");
+        empty_seq.seq = 0;
+        let err = executor.run(&[], &[], &empty_seq).unwrap_err();
+        assert!(err.to_string().contains("greater than zero"));
+
+        let mut empty_batch = bucket("a.xml");
+        empty_batch.batch = 0;
+        let err = executor.run(&[], &[], &empty_batch).unwrap_err();
+        assert!(err.to_string().contains("greater than zero"));
+    }
+
+    #[test]
+    fn engine_device_override_wins_over_legacy() {
+        use crate::npu::test_utils::{env_test_lock, EnvVarGuard};
+
+        let _lock = env_test_lock();
+        let _legacy = EnvVarGuard::set(OPENVINO_DEVICE_ENV_LEGACY, "CPU");
+        let primary = EnvVarGuard::set(OPENVINO_DEVICE_ENV, "GPU");
+        assert_eq!(resolved_device(), "GPU");
+        drop(primary);
+        let _unset_primary = EnvVarGuard::unset(OPENVINO_DEVICE_ENV);
+        assert_eq!(resolved_device(), "CPU");
+        drop(_legacy);
+        let _unset_legacy = EnvVarGuard::unset(OPENVINO_DEVICE_ENV_LEGACY);
+        assert_eq!(resolved_device(), DEFAULT_DEVICE);
     }
 }

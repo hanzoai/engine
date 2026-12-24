@@ -5,26 +5,27 @@
 use std::path::PathBuf;
 #[cfg(feature = "cix-npu")]
 use std::path::{Component, Path};
-#[cfg(all(feature = "cix-npu", test))]
-use std::sync::Mutex;
 
 use anyhow::Result;
 #[cfg(feature = "cix-npu")]
-use libloading::{Library, Symbol};
+use libloading::Library;
 
 use crate::npu::executor::{BucketSpec, GraphBundle, GraphExecutor, ProbeStatus};
 
 #[cfg(feature = "cix-npu")]
-pub const CIX_LIB_ENV: &str = "HANZO_NPU_CIX_LIB";
+pub const CIX_LIB_ENV: &str = "ENGINE_NPU_CIX_LIB";
+#[cfg(feature = "cix-npu")]
+pub const CIX_LIB_ENV_LEGACY: &str = "HANZO_NPU_CIX_LIB";
 #[cfg(feature = "cix-npu")]
 const CIX_JOB_TIMEOUT_MS: i32 = 5_000;
 /// Default soname, resolved by the system dynamic linker search path when
-/// `HANZO_NPU_CIX_LIB` is unset.
+/// neither `ENGINE_NPU_CIX_LIB` nor `HANZO_NPU_CIX_LIB` is set.
 #[cfg(feature = "cix-npu")]
 const CIX_DEFAULT_LIB: &str = "libnoe.so";
 
 // Values from the vendor header.
 const NOE_STATUS_SUCCESS: u32 = 0;
+const NOE_STATUS_BUF_ALLOC_FAIL: u32 = 0x16;
 const NOE_DEVICE_AIPU: u32 = 0;
 const NOE_TENSOR_INPUT: u32 = 0;
 const NOE_TENSOR_OUTPUT: u32 = 1;
@@ -61,9 +62,10 @@ fn element_size(data_type: u32) -> Result<usize> {
 
 /// Convert a raw output tensor to `f32`. The AIPU convention, as in the vendor
 /// runtime wrapper, is `(raw + zero_point) / scale` for integer tensors.
+#[allow(clippy::cast_precision_loss)]
 fn dequantize(raw: &[u8], desc: &TensorDesc) -> Result<Vec<f32>> {
     let width = element_size(desc.data_type)?;
-    if raw.len() % width != 0 {
+    if !raw.len().is_multiple_of(width) {
         anyhow::bail!(
             "NPU output of {} bytes is not a multiple of {width}",
             raw.len()
@@ -124,35 +126,26 @@ pub(crate) fn checked_run_dims(
     Ok(tokens)
 }
 
-#[cfg(all(feature = "cix-npu", test))]
-pub(crate) fn env_test_lock() -> std::sync::MutexGuard<'static, ()> {
-    static LOCK: Mutex<()> = Mutex::new(());
-    LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+#[cfg(feature = "cix-npu")]
+fn library_path() -> String {
+    crate::engine_env_var(CIX_LIB_ENV, CIX_LIB_ENV_LEGACY)
+        .ok()
+        .filter(|p| !p.trim().is_empty())
+        .unwrap_or_else(|| CIX_DEFAULT_LIB.to_string())
 }
 
 #[cfg(all(feature = "cix-npu", test))]
-pub(crate) struct EnvVarGuard {
-    key: &'static str,
-    prev: Option<std::ffi::OsString>,
-}
+pub(crate) use crate::npu::test_utils::{env_test_lock, EnvVarGuard};
 
-#[cfg(all(feature = "cix-npu", test))]
-impl EnvVarGuard {
-    /// Set `key` while holding the process-wide env test lock for the guard's lifetime.
-    pub(crate) fn set(key: &'static str, value: &str) -> Self {
-        let prev = std::env::var_os(key);
-        std::env::set_var(key, value);
-        Self { key, prev }
-    }
-}
-
-#[cfg(all(feature = "cix-npu", test))]
-impl Drop for EnvVarGuard {
-    fn drop(&mut self) {
-        match self.prev.take() {
-            Some(v) => std::env::set_var(self.key, v),
-            None => std::env::remove_var(self.key),
-        }
+fn status_message(status: u32, what: &str) -> String {
+    if status == NOE_STATUS_BUF_ALLOC_FAIL {
+        format!(
+            "{what} failed with NPU status {status:#x}: no NPU address space left; \
+             the graphs loaded by all processes on this NPU must fit together \
+             (about 3 GB; one BGE-M3 graph is 1.6 to 1.8 GB)"
+        )
+    } else {
+        format!("{what} failed with NPU status {status:#x}")
     }
 }
 
@@ -227,7 +220,7 @@ impl CixZhouyiExecutor {
         if self.lib.is_some() {
             return Ok(());
         }
-        let path = std::env::var(CIX_LIB_ENV).unwrap_or_else(|_| CIX_DEFAULT_LIB.to_string());
+        let path = library_path();
         // SAFETY: libloading resolves symbols only when requested.
         self.lib = Some(unsafe { Library::new(path)? });
         Ok(())
@@ -275,7 +268,7 @@ impl CixZhouyiExecutor {
 
     #[cfg(feature = "cix-npu")]
     fn probe_status(&self) -> ProbeStatus {
-        let path = std::env::var(CIX_LIB_ENV).unwrap_or_else(|_| CIX_DEFAULT_LIB.to_string());
+        let path = library_path();
         // An explicit path must exist on disk; a bare soname (e.g. `libnoe.so`) is
         // resolved by the system dynamic linker search path, so ask dlopen directly.
         if path.contains(std::path::MAIN_SEPARATOR) && !Path::new(&path).exists() {
@@ -310,7 +303,7 @@ macro_rules! noe {
 #[cfg(feature = "cix-npu")]
 fn check(status: u32, what: &str) -> Result<()> {
     if status != NOE_STATUS_SUCCESS {
-        anyhow::bail!("{what} failed with NPU status {status:#x}");
+        anyhow::bail!("{}", status_message(status, what));
     }
     Ok(())
 }
@@ -456,7 +449,7 @@ impl CixZhouyiExecutor {
         }
         let output = self.descriptor(ctx, id, NOE_TENSOR_OUTPUT, 0)?;
         let width = element_size(output.data_type)?;
-        if output.size as usize % width != 0 {
+        if !(output.size as usize).is_multiple_of(width) {
             anyhow::bail!(
                 "graph `{}` output of {} bytes is not a multiple of {width}",
                 path.display(),
@@ -684,6 +677,15 @@ mod tests {
     }
 
     #[test]
+    fn buffer_allocation_failure_is_explained() {
+        assert!(
+            status_message(NOE_STATUS_BUF_ALLOC_FAIL, "noe_load_graph").contains("address space")
+        );
+        let other = status_message(0x1f, "noe_load_graph");
+        assert!(other.contains("0x1f") && !other.contains("address space"));
+    }
+
+    #[test]
     fn dequantize_uses_the_aipu_convention() {
         let desc = TensorDesc {
             scale: 4.0,
@@ -729,6 +731,21 @@ mod tests {
             ProbeStatus::Unavailable(_) => {}
             ProbeStatus::Available => panic!("expected unavailable"),
         }
+    }
+
+    #[cfg(feature = "cix-npu")]
+    #[test]
+    fn engine_library_override_wins_over_legacy() {
+        let _lock = env_test_lock();
+        let _legacy = EnvVarGuard::set(CIX_LIB_ENV_LEGACY, "/legacy/libnoe.so");
+        let primary = EnvVarGuard::set(CIX_LIB_ENV, "/engine/libnoe.so");
+        assert_eq!(library_path(), "/engine/libnoe.so");
+        drop(primary);
+        let _unset_primary = EnvVarGuard::unset(CIX_LIB_ENV);
+        assert_eq!(library_path(), "/legacy/libnoe.so");
+        drop(_legacy);
+        let _unset_legacy = EnvVarGuard::unset(CIX_LIB_ENV_LEGACY);
+        assert_eq!(library_path(), CIX_DEFAULT_LIB);
     }
 
     #[cfg(not(feature = "cix-npu"))]

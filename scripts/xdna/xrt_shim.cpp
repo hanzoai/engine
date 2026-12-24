@@ -24,14 +24,16 @@
 
 namespace {
 
+// Members are destroyed last to first: the hardware context goes before the
+// buffers its commands use.
 struct Context {
   xrt::device device;
+  std::vector<std::unique_ptr<xrt::bo>> buffers;
   xrt::xclbin xclbin;
   xrt::hw_context hw;
   xrt::kernel kernel;
-  std::vector<std::unique_ptr<xrt::bo>> buffers;
   // Set once any command times out or fails so subsequent calls fail closed
-  // instead of reading/writing buffers that a hung hardware op may still touch.
+  // even if a direct C caller fails to close the handle immediately.
   bool poisoned = false;
 };
 
@@ -87,6 +89,8 @@ int hanzo_xdna_open(const char *xclbin, void **out, char *err, size_t len) {
   });
 }
 
+// Destroying the hardware context makes the driver cancel any command still
+// running in it before buffers are freed.
 void hanzo_xdna_close(void *handle) {
   try {
     delete static_cast<Context *>(handle);
@@ -100,6 +104,9 @@ int hanzo_xdna_alloc(void *handle, int arg, size_t size, uint32_t *index,
                      void **host, char *err, size_t len) {
   return guarded(err, len, [&] {
     auto *ctx = static_cast<Context *>(handle);
+    if (ctx->poisoned)
+      throw std::runtime_error(
+          "NPU context poisoned after prior timeout/failure; reopen before continuing");
     auto flags = arg == 1 ? xrt::bo::flags::cacheable : xrt::bo::flags::host_only;
     auto bo = std::make_unique<xrt::bo>(ctx->device, size, flags,
                                         ctx->kernel.group_id(arg));
@@ -124,6 +131,11 @@ int hanzo_xdna_sync(void *handle, uint32_t index, int from_device, size_t size,
 }
 
 // Run one instruction stream of `words` 32-bit words over A, B and C.
+//
+// After an error the command may still be running: the caller must not touch
+// the buffers again and must close the handle, which cancels it. run.abort()
+// is no substitute: the amdxdna driver does not implement the abort packet,
+// and abort() waits for the original command without a time limit.
 int hanzo_xdna_run(void *handle, uint32_t insts, uint32_t words, uint32_t a,
                    uint32_t b, uint32_t c, uint32_t timeout_ms, char *err,
                    size_t len) {
@@ -136,20 +148,17 @@ int hanzo_xdna_run(void *handle, uint32_t insts, uint32_t words, uint32_t a,
     auto run = ctx->kernel(opcode, *ctx->buffers.at(insts), words,
                            *ctx->buffers.at(a), *ctx->buffers.at(b),
                            *ctx->buffers.at(c));
-    // state 0: the wait itself timed out.
     auto state = run.wait(std::chrono::milliseconds(timeout_ms));
+    // `run` must be destroyed by this exception: XRT ends the process when an
+    // unfinished run is destroyed outside of one.
+    if (state == ERT_CMD_STATE_TIMEOUT) {
+      ctx->poisoned = true;
+      throw std::runtime_error("NPU command timed out");
+    }
     if (state != ERT_CMD_STATE_COMPLETED) {
       ctx->poisoned = true;
-      // Best-effort abort and bounded drain so a timed-out command cannot keep
-      // mutating DMA buffers after we report the failure.
-      try {
-        run.abort();
-        (void)run.wait(std::chrono::milliseconds(500));
-      } catch (...) {
-      }
       throw std::runtime_error("NPU command ended in state " +
-                               std::to_string(static_cast<int>(state)) +
-                               " (aborted; context poisoned)");
+                               std::to_string(static_cast<int>(state)));
     }
   });
 }

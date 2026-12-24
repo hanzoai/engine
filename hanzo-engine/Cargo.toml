@@ -211,3 +211,7 @@ cudaforge = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile = "3"
+
+[[example]]
+name = "xdna_check"
+required-features = ["xdna-npu"]
