@@ -55,7 +55,7 @@ impl Factors {
         out_dim: usize,
         device: &Device,
     ) -> Result<Self> {
-        let bound = 1.0 / (in_dim as f64).sqrt();
+        let bound = 1.0f32 / (in_dim as f32).sqrt();
         let (a_shape, b_shape) = match experts {
             None => (vec![rank, in_dim], vec![out_dim, rank]),
             Some(e) => (vec![e, rank, in_dim], vec![e, out_dim, rank]),
