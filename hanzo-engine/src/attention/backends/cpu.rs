@@ -7,8 +7,8 @@ use half::f16;
 use rayon::prelude::*;
 use rayon::ThreadPool;
 
+use std::iter::Sum;
 use std::sync::LazyLock;
-use std::{f32, iter::Sum};
 
 // Optional hardware prefetch for ping‑pong style scheduling.
 #[cfg(target_arch = "x86_64")]
@@ -414,10 +414,10 @@ where
 
     // final output
     let mut out = vec![T::cast(0.0); b * h * dv];
-    // scratch: one tile  ×  heads ×  dv  (flattened)
-    let mut scratch = vec![0f32; kv_tiles * h * dv];
-    let mut scratch_s = vec![0f32; kv_tiles * h]; // softmax S per tile
-    let mut scratch_m = vec![f32::NEG_INFINITY; kv_tiles * h];
+    // scratch: batch × tiles × heads × dv (flattened)
+    let mut scratch = vec![0f32; b * kv_tiles * h * dv];
+    let mut scratch_s = vec![0f32; b * kv_tiles * h]; // softmax S per (batch, tile, head)
+    let mut scratch_m = vec![f32::NEG_INFINITY; b * kv_tiles * h];
 
     // Store as plain usize so the capture is Sync (raw *mut T is not Sync)
     let scratch_ptr = scratch.as_mut_ptr() as usize;
@@ -445,9 +445,10 @@ where
                     let k_head = h_i / rk2;
                     let v_head = h_i / rv2;
 
-                    // pointers into scratch
-                    let base_vk = ((tile_idx * h + h_i) * dv) as isize;
-                    let base_s = (tile_idx * h + h_i) as isize;
+                    // pointers into scratch (isolated per batch item, tile, and head)
+                    let slot = (b_i * kv_tiles + tile_idx) * h + h_i;
+                    let base_vk = (slot * dv) as isize;
+                    let base_s = slot as isize;
 
                     let q_base = b_i * qstride[0] + h_i * qstride[2];
                     let q_row = &q_data[q_base..q_base + d];
@@ -525,20 +526,21 @@ where
         });
     });
 
-    // -------- serial reduction over tiles (per head) --------
+    // -------- serial reduction over tiles (per batch item and head) --------
     for b_i in 0..b {
         for h_i in 0..h {
             let out_off = (b_i * h + h_i) * dv;
 
-            // start with tile 0
+            // start with tile 0 for this (b_i, h_i)
+            let slot0 = (b_i * kv_tiles) * h + h_i;
             let mut vkq = vec![0f32; dv];
-            vkq.copy_from_slice(&scratch[(h_i * dv)..(h_i * dv + dv)]);
-            let mut s = scratch_s[h_i];
-            let mut m = scratch_m[h_i];
+            vkq.copy_from_slice(&scratch[(slot0 * dv)..(slot0 * dv + dv)]);
+            let mut s = scratch_s[slot0];
+            let mut m = scratch_m[slot0];
 
             for tile_idx in 1..kv_tiles {
-                let base = (tile_idx * h + h_i) * dv;
-                let base_s = tile_idx * h + h_i;
+                let base_s = (b_i * kv_tiles + tile_idx) * h + h_i;
+                let base = base_s * dv;
 
                 let m_b = scratch_m[base_s];
                 let s_b = scratch_s[base_s];

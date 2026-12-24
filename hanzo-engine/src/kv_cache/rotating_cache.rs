@@ -253,6 +253,11 @@ impl RotatingCache {
                     .contiguous()?;
                 ad.slice_set(&retained, self.dim, 0)?;
             }
+            if src.device().is_metal() {
+                // Drain in-flight Metal reads of the previous backing buffer before dropping it
+                // back into Metal's pooled allocator.
+                src.device().synchronize()?;
+            }
             self.all_data = Some(ad);
         }
 
