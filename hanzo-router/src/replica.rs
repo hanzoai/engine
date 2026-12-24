@@ -197,6 +197,7 @@ impl ReplicaSet {
     }
 
     /// Join the queue for a held slot unless `limit` requests already wait.
+    #[allow(deprecated)]
     pub fn wait(&self, limit: usize) -> Option<Waiter> {
         self.waiting
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {

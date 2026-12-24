@@ -47,7 +47,10 @@ struct PropsGGUF {
 impl PropsGGUF {
     fn zen7_bpe(&self) -> bool {
         self.model == "gpt2"
-            && matches!(self.pre.as_deref(), Some("zen7" | crate::legacy::GGUF_PRE))
+            && matches!(
+                self.pre.as_deref(),
+                Some("zen7" | "zen8" | crate::legacy::GGUF_PRE)
+            )
     }
 }
 

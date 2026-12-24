@@ -196,9 +196,9 @@ pub(super) fn zen_sku_table() -> &'static [ZenSku] {
             representations: &["nvfp4", "gguf"],
             activation: ActivationStatus::Active,
             hf_repo: "zenlm/zen6",
-            arch: ArchKind::Supported("zen6"),
+            arch: ArchKind::SupportedVision("qwen3_5moe"),
             quant: None,
-            modality: Modality::Text,
+            modality: Modality::Vision,
         },
         ZenSku {
             sku: "zen6-nano",
@@ -286,9 +286,9 @@ pub(super) fn zen_sku_table() -> &'static [ZenSku] {
             representations: &["ptq1", "pq2"],
             activation: ActivationStatus::Active,
             hf_repo: "zenlm/zen6-gguf",
-            arch: ArchKind::Supported("zen6"),
+            arch: ArchKind::SupportedVision("qwen3_5"),
             quant: Some("PTQ1_0"),
-            modality: Modality::Text,
+            modality: Modality::Vision,
         },
         // ---- Zen 5 (35B-A3B pending weights; Zen 5 Nano 9B live) ------------
         ZenSku {

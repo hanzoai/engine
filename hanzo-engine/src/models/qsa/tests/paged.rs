@@ -557,7 +557,7 @@ fn cuda_fp8_qsa_paged_short_and_long_context_parity() -> Result<()> {
     }
     let path = dir.path().join("qsa_fp8.gguf");
     let mut file = std::fs::File::create(&path).map_err(hanzo_ml::Error::msg)?;
-    let arch_val = gguf_file::Value::String("zen6".into());
+    let arch_val = gguf_file::Value::String("zen7".into());
     gguf_file::write(
         &mut file,
         &[("general.architecture", &arch_val)],

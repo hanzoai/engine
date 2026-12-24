@@ -2733,7 +2733,7 @@ mod continuous_batching_tests {
                 sched.record_step_duration(Duration::from_millis(if is_long { 200 } else { 15 }));
             } else {
                 for seq in &out.scheduled {
-                    let mut g = get_mut_arcmutex!(seq);
+                    let g = get_mut_arcmutex!(seq);
                     let id = *g.id();
                     let n = decode_counts.entry(id).or_insert(0);
                     *n += 1;
@@ -2848,7 +2848,7 @@ mod continuous_batching_tests {
                 sched.record_step_duration(Duration::from_millis(if has_long { 200 } else { 15 }));
             } else {
                 for seq in &out.scheduled {
-                    let mut g = get_mut_arcmutex!(seq);
+                    let g = get_mut_arcmutex!(seq);
                     let id = *g.id();
                     let n = decode_counts.entry(id).or_insert(0);
                     *n += 1;

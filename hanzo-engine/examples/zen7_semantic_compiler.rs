@@ -40,7 +40,7 @@ use hanzo_engine::zen7_tier2::{
 use hanzo_engine::zen7_train::{
     AnchorExample, CompositeWeights, Config as TrainConfig, Example, PleRowTable, Schedule, Trainer,
 };
-use hanzo_engine::{load_zen6_gguf_for_compile, load_zen7_safetensors_for_compile};
+use hanzo_engine::{load_zen7_gguf_for_compile, load_zen7_safetensors_for_compile};
 use hanzo_ml::{DType, Device, Tensor};
 use hanzo_quant::FactorEncoding;
 use regex::RegexBuilder;
@@ -759,7 +759,7 @@ fn main() -> Result<()> {
             if let Some(ref p) = args.ple_gguf {
                 paths.push(p.clone());
             }
-            load_zen6_gguf_for_compile(&paths, &dev, dtype)?
+            load_zen7_gguf_for_compile(&paths, &dev, dtype)?
         };
         if let Some(dir) = args
             .model_dir
@@ -793,7 +793,7 @@ fn main() -> Result<()> {
             if let Some(ref p) = args.ple_gguf {
                 paths.push(p.clone());
             }
-            training_scope.load(|| load_zen6_gguf_for_compile(&paths, &dev, dtype))?
+            training_scope.load(|| load_zen7_gguf_for_compile(&paths, &dev, dtype))?
         };
         if let Some(dir) = args
             .model_dir
@@ -1966,7 +1966,7 @@ fn run_gen_compile_pack() -> Result<()> {
             if let Some(ref p) = ple_gguf {
                 paths.push(p.clone());
             }
-            load_zen6_gguf_for_compile(&paths, &dev, dtype)?
+            load_zen7_gguf_for_compile(&paths, &dev, dtype)?
         };
         m.set_base_dir(base_dir.clone());
         Ok(m)
@@ -1993,7 +1993,7 @@ fn run_gen_compile_pack() -> Result<()> {
             if let Some(ref p) = ple_gguf {
                 paths.push(p.clone());
             }
-            training_scope.load(|| load_zen6_gguf_for_compile(&paths, &dev, dtype))?
+            training_scope.load(|| load_zen7_gguf_for_compile(&paths, &dev, dtype))?
         };
         m.set_base_dir(base_dir.clone());
         let adapter = training_scope.adapter();

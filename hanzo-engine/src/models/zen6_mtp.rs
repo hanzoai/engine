@@ -16,8 +16,8 @@ use serde::Deserialize;
 use crate::layers::QRmsNorm;
 use crate::models::hyper::{Branch, Mixer, Norm};
 use crate::models::quantized_qwen3_5_moe::{FusedMoe, GatedFullAttention, PropsGGUF};
-use crate::models::quantized_zen6_mtp::{EntryProj, Head, HeadFile};
-use crate::models::zen6::{Config as Zen6Config, Model, TextConfig as Zen6TextConfig};
+use crate::models::quantized_zen7_mtp::{EntryProj, Head, HeadFile};
+use crate::models::zen7_config::{Config as Zen6Config, Model, TextConfig as Zen6TextConfig};
 use crate::utils::varbuilder_utils::{from_mmaped_safetensors, DeviceForLoadTensor};
 
 const PREFIX_CANDIDATES: [&str; 4] = ["mtp", "model.mtp", "language_model.mtp", ""];
@@ -406,8 +406,8 @@ mod tests {
     use rand_isaac::Isaac64Rng;
 
     use super::*;
-    use crate::models::quantized_zen6::tests::tiny_model;
-    use crate::models::zen6::tests::tiny;
+    use crate::models::quantized_zen7::tests::tiny_model;
+    use crate::models::zen7_config::tests::tiny;
     use crate::pipeline::NormalModel;
     use crate::sequence::test_sequence;
     use crate::speculative::{

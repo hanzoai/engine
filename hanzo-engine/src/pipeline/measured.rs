@@ -19,7 +19,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::{AdapterPaths, MetadataMixin, ModelPaths, QuantizationConfigShim};
+use super::{AdapterPaths, ModelPaths, QuantizationConfigShim};
 use crate::models::zen7_adapters::{fold_canonical, is_canonical_meta, sha256_reader};
 use crate::topology::Topology;
 

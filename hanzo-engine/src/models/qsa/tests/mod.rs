@@ -129,14 +129,14 @@ pub(super) fn fixture(path: &std::path::Path, cfg: &Config, rng: &mut StdRng) ->
             .map(gguf_file::Value::I32)
             .to_vec(),
     );
-    let arch = gguf_file::Value::String("zen6".to_string());
+    let arch = gguf_file::Value::String("zen7".to_string());
     let (heads, dim, top_k) = (u32v(cfg.heads), u32v(cfg.dim), u32v(cfg.blocks * cfg.ratio));
     let metadata = [
         ("general.architecture", &arch),
-        ("zen6.attention.indexer.head_count", &heads),
-        ("zen6.attention.indexer.key_length", &dim),
-        ("zen6.attention.indexer.top_k", &top_k),
-        ("zen6.attention.compress_ratios", &ratios),
+        ("zen7.attention.indexer.head_count", &heads),
+        ("zen7.attention.indexer.key_length", &dim),
+        ("zen7.attention.indexer.top_k", &top_k),
+        ("zen7.attention.compress_ratios", &ratios),
     ];
     let mut file = std::fs::File::create(path).map_err(hanzo_ml::Error::msg)?;
     gguf_file::write(&mut file, &metadata, &tensors)?;
@@ -150,7 +150,7 @@ pub(super) fn load(path: &std::path::Path) -> Result<(Config, Indexer)> {
     let mut ct = Content::from_readers(&mut readers)?;
     let cfg = Config::from_gguf(
         &ContentMetadata {
-            path_prefix: "zen6",
+            path_prefix: "zen7",
             metadata: ct.get_metadata(),
         },
         3,
@@ -495,7 +495,7 @@ pub(super) fn build_sliding_layer(
             .map(gguf_file::Value::I32)
             .to_vec(),
     );
-    let arch = gguf_file::Value::String("zen6".to_string());
+    let arch = gguf_file::Value::String("zen7".to_string());
     let (ih, id, itk) = (
         u32v(qsa_cfg.heads),
         u32v(qsa_cfg.dim),
@@ -503,10 +503,10 @@ pub(super) fn build_sliding_layer(
     );
     let metadata = [
         ("general.architecture", &arch),
-        ("zen6.attention.indexer.head_count", &ih),
-        ("zen6.attention.indexer.key_length", &id),
-        ("zen6.attention.indexer.top_k", &itk),
-        ("zen6.attention.compress_ratios", &ratios),
+        ("zen7.attention.indexer.head_count", &ih),
+        ("zen7.attention.indexer.key_length", &id),
+        ("zen7.attention.indexer.top_k", &itk),
+        ("zen7.attention.compress_ratios", &ratios),
     ];
     let path = dir.join(format!("sliding_{structured_weights}_{max_seq_len}.gguf"));
     let mut file = std::fs::File::create(&path).map_err(hanzo_ml::Error::msg)?;

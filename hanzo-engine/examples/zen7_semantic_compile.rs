@@ -27,11 +27,11 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use anyhow::{bail, Context, Result};
-use hanzo_engine::load_zen6_gguf_for_compile;
+use hanzo_engine::load_zen7_gguf_for_compile;
 use hanzo_engine::memory::{
     BankProvenance, LowRankWeightDelta, MemoryBank, MoDEGate, RequestMemoryScope, RowQuant,
 };
-use hanzo_engine::Zen6ModelWeights;
+use hanzo_engine::Zen7ModelWeights;
 use hanzo_ml::{DType, Device, Tensor};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
@@ -382,7 +382,7 @@ fn find_subslice_last_pos(haystack: &[u32], needle: &[u32]) -> Result<usize> {
 
 /// Evaluate last-token logits (`Vec<f32>`) on a single prompt using `model`.
 fn eval_prompt_logits(
-    model: &Zen6ModelWeights,
+    model: &Zen7ModelWeights,
     dev: &Device,
     prompt_ids: &[u32],
     scope: &RequestMemoryScope,
@@ -408,7 +408,7 @@ fn eval_prompt_logits(
 
 /// Greedy multi-token generation (prefill + up to `max_new_tokens` decode steps).
 fn greedy_generate(
-    model: &Zen6ModelWeights,
+    model: &Zen7ModelWeights,
     tok: &Tokenizer,
     dev: &Device,
     prompt_ids: &[u32],
@@ -538,7 +538,7 @@ fn main() -> Result<()> {
         gguf_paths.push(p.clone());
     }
     println!("[load] Loading Zen 7 GGUF onto {:?}...", dev);
-    let model = load_zen6_gguf_for_compile(&gguf_paths, &dev, dtype)?;
+    let model = load_zen7_gguf_for_compile(&gguf_paths, &dev, dtype)?;
     let overlay = model
         .memory_overlay()
         .context("loaded model has no PLE SparseMemoryOverlay")?;

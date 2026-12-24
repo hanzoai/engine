@@ -170,8 +170,8 @@ fn supported_arch_names_match_loaders() {
                         | "llama"
                         | "mixtral"
                         | "gpt_oss"
-                        | "zen6"
                         | "zen7"
+                        | "zen8"
                 ),
                 "SKU `{}` uses unexpected text arch `{}`",
                 e.sku,

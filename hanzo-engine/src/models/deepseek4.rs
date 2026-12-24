@@ -1126,6 +1126,7 @@ impl DeepSeekV4 {
         })
     }
 
+    #[allow(private_interfaces)]
     pub fn forward(&self, input_ids: &Tensor, ctx: &mut ModelForwardContext<'_>) -> Result<Tensor> {
         let xs = self.embed_tokens.forward(input_ids)?;
         let cache = &mut self.cache.normal().0;

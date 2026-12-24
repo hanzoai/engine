@@ -15,10 +15,10 @@ fn config_reads_gguf_keys() -> Result<()> {
         ("compress_ratios", Value::Array(ratios)),
     ]
     .into_iter()
-    .map(|(k, v)| (format!("zen6.attention.{k}"), v))
+    .map(|(k, v)| (format!("zen7.attention.{k}"), v))
     .collect();
     let md = ContentMetadata {
-        path_prefix: "zen6",
+        path_prefix: "zen7",
         metadata: &metadata,
     };
     let cfg = Config::from_gguf(&md, 47)?;

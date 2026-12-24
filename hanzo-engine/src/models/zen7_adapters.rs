@@ -118,6 +118,7 @@ pub fn compute_canonical_base_sha256(
 
 /// Background identity verification already runs on an independent blocking thread.
 /// Never enqueue multi-gigabyte reads on the global inference pool.
+#[allow(dead_code)]
 pub(crate) fn compute_background_base_sha256(
     base_dir: &Path,
 ) -> std::result::Result<String, AdapterLineageError> {

@@ -11,9 +11,9 @@
 //!   [`crate::models::zen_dsl`].
 //! - **Zen 7 (including pre-standard legacy checkpoints):**
 //!   resolved canonically through [`crate::legacy`] into [`crate::models::zen7`] /
-//!   [`crate::models::quantized_zen6`], which is the unified Safetensors (BF16/FP8/NVFP4/AFQ/ISQ)
-//!   and GGUF (PQ2_0/PTQ1_0/Q4K/Q8) runtime. There is intentionally no separate legacy MoE
-//!   module so pre-standard checkpoints never fork Zen 7 optimizations.
+//!   [`crate::models::quantized_zen7`], which is the unified Safetensors (BF16/FP8/NVFP4/AFQ/ISQ)
+//!   and GGUF (PQ2_0/PTQ1_0/Q4K/Q8) runtime. There is intentionally no separate `qwen4_moe.rs`
+//!   file so Qwen4-lineage checkpoints never fork Zen 7 optimizations.
 
 #[allow(unused_imports)]
 pub(crate) use crate::models::quantized_qwen3_5_moe::{

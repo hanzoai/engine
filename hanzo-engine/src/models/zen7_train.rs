@@ -11,7 +11,7 @@ use std::path::Path;
 use hanzo_ml::{DType, Device, Result, Tensor, Var, D};
 use hanzo_nn::optim::{adamw, ParamsAdamW, Update};
 
-use crate::models::quantized_zen6::ModelWeights;
+use crate::models::quantized_zen7::ModelWeights;
 use crate::models::zen7_lora::{fake_quantize_factor, Adapter};
 
 /// One training sequence: its tokens and which of them the model is trained to produce.

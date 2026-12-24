@@ -1351,6 +1351,7 @@ impl ModelWeights {
     }
 
     /// Base-model config, for loading the MTP head against it.
+    #[allow(private_interfaces)]
     pub fn base_props(&self) -> &PropsGGUF {
         &self.base_props
     }

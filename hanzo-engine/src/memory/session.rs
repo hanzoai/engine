@@ -783,7 +783,7 @@ mod tests {
     // A loader/forward regression only. No accuracy or model claim follows from this fixture.
     #[test]
     fn session_memory_reaches_the_lm_head_and_does_not_persist() -> Result<()> {
-        use crate::models::quantized_zen6::tests::{gguf, model};
+        use crate::models::quantized_zen7::tests::{gguf, model};
         let m = model(&gguf(53)?)?;
         let prompt = [2u32, 9, 4, 11, 3, 7, 1, 8];
         let run = |memory: Option<Session>| -> Result<Vec<f32>> {

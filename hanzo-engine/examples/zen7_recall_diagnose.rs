@@ -16,7 +16,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 use clap::Parser;
-use hanzo_engine::load_zen6_gguf_for_compile;
+use hanzo_engine::load_zen7_gguf_for_compile;
 use hanzo_engine::memory::{
     LowRankWeightDelta, MemoryBank, MoDEGate, RequestMemoryScope, RowQuant,
 };
@@ -625,7 +625,7 @@ fn main() -> Result<()> {
     if let Some(ref p) = args.ple_gguf {
         gguf_paths.push(p.clone());
     }
-    let model = load_zen6_gguf_for_compile(&gguf_paths, &dev, dtype)?;
+    let model = load_zen7_gguf_for_compile(&gguf_paths, &dev, dtype)?;
     let overlay = model.memory_overlay().context("no PLE overlay")?;
     let head_width = model.ple_head_width()?;
     let num_heads = model.ple_num_heads()?;

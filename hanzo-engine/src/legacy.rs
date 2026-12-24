@@ -5,16 +5,17 @@
 //! This file is the only place in the source tree that spells them.
 
 /// `config.json` `model_type` values read as `zen7`.
-const MODEL_TYPES: [&str; 1] = ["qwen4_moe"];
+const MODEL_TYPES: [&str; 4] = ["qwen4_moe", "qwen4moe", "qwen4_exp", "qwen4exp"];
 
 /// `config.json` `architectures` entries read as `zen7`.
-const ARCHITECTURES: [&str; 2] = [
+const ARCHITECTURES: [&str; 3] = [
     "Qwen4ExpForConditionalGeneration",
     "Qwen4MoeForConditionalGeneration",
+    "Qwen4MoeForCausalLM",
 ];
 
 /// GGUF `general.architecture` values read as `zen7`.
-const GGUF_ARCHITECTURES: [&str; 2] = ["qwen4exp", "qwen4moe"];
+const GGUF_ARCHITECTURES: [&str; 4] = ["qwen4exp", "qwen4moe", "qwen4_exp", "qwen4_moe"];
 
 /// Legacy tokenizer.ggml.pre alias used in Zen 7 GGUF files.
 pub(crate) const GGUF_PRE: &str = "qwen4";
@@ -35,10 +36,10 @@ pub(crate) fn is_gguf_architecture(s: &str) -> bool {
 #[cfg(test)]
 pub(crate) mod spellings {
     pub(crate) const MODEL_TYPE: &str = super::MODEL_TYPES[0];
-    pub(crate) const ARCHITECTURES: [&str; 2] = super::ARCHITECTURES;
+    pub(crate) const ARCHITECTURES: [&str; 3] = super::ARCHITECTURES;
     pub(crate) const ARCHITECTURE: &str = super::ARCHITECTURES[1];
     pub(crate) const TEXT_MODEL_TYPE: &str = "qwen4_moe_text";
-    pub(crate) const GGUF_ARCHITECTURES: [&str; 2] = super::GGUF_ARCHITECTURES;
+    pub(crate) const GGUF_ARCHITECTURES: [&str; 4] = super::GGUF_ARCHITECTURES;
 }
 
 /// `hanzo_ml` still names the first 3-gram row of the PLE table after the base; `models::zen7`
@@ -58,7 +59,7 @@ mod tests {
         ]
         .concat();
         let printed = [
-            NormalLoaderType::Zen6.to_string(),
+            NormalLoaderType::Zen7.to_string(),
             NormalLoaderType::from_causal_lm_name("unknown")
                 .unwrap_err()
                 .to_string(),

@@ -24,7 +24,7 @@ use hanzo_ml::{DType, Device, Result, Tensor, Var, D};
 use hanzo_nn::optim::{adamw, Update};
 
 use crate::memory::solver::{solve_alpha_edit_dual_low_rank, truncated_svd, Mat, WoodburyRlsState};
-use crate::models::quantized_zen6::ModelWeights;
+use crate::models::quantized_zen7::ModelWeights;
 use crate::models::zen7_lora::{
     export_lora_to_compressed_delta_bundle, Adapter, CompressedDeltaExportOptions,
     CompressedDeltaExportReport, Factors, LoraSpec,
@@ -2488,7 +2488,7 @@ pub fn solve_tier2_woodbury_incremental(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::quantized_zen6::tests::tiny_model;
+    use crate::models::quantized_zen7::tests::tiny_model;
     use crate::models::zen7_adapters::CompressedDeltaSpec;
     use hanzo_quant::FactorEncoding;
 

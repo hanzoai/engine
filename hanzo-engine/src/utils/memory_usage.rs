@@ -34,7 +34,14 @@ impl DeviceMemory {
 
 /// `(total, available)` system RAM in bytes via a memory-only `sysinfo` refresh.
 /// `System::new_all()` also scans every process/CPU (~110ms on GB10); we only need memory.
-#[cfg(any(feature = "cuda", feature = "rocm", feature = "vulkan", feature = "wgpu", test))]
+#[cfg(any(
+    feature = "cuda",
+    feature = "rocm",
+    feature = "vulkan",
+    feature = "wgpu",
+    test
+))]
+#[allow(dead_code)]
 fn system_memory_bytes() -> Result<(usize, usize)> {
     use sysinfo::{MemoryRefreshKind, RefreshKind};
     let sys = System::new_with_specifics(
@@ -397,7 +404,14 @@ impl MemoryUsage {
     }
 }
 
-#[cfg(any(feature = "cuda", feature = "rocm", feature = "vulkan", feature = "wgpu", test))]
+#[cfg(any(
+    feature = "cuda",
+    feature = "rocm",
+    feature = "vulkan",
+    feature = "wgpu",
+    test
+))]
+#[allow(dead_code)]
 fn igpu_memory_fraction() -> f64 {
     // Fraction of the unified pool the GPU may use on an integrated/UMA device
     // (NVIDIA GB10/DGX Spark, Apple Silicon, Strix Halo). On true unified memory
