@@ -290,6 +290,9 @@ impl TrainingClient {
                     self.grads = Some(acc);
                 }
             }
+            // Flush GPU command buffers between examples so Metal/CUDA immediately
+            // reclaim per-example autograd intermediates instead of accumulating across the batch.
+            self.device.synchronize()?;
         }
 
         let mut out = ForwardBackwardOutput {
@@ -317,7 +320,8 @@ impl TrainingClient {
             .lock()
             .map_err(|_| anyhow::anyhow!("varmap lock poisoned"))?;
         let mut entries: Vec<(&crate::lora::LoraDelta, &hanzo_ml::Var)> = Vec::new();
-        let mut frob_sq_tensors: Vec<Tensor> = Vec::new();
+        let mut norms_sq: Vec<f32> = Vec::new();
+        let mut frob_sq_chunk: Vec<Tensor> = Vec::new();
         for delta in self.model.adapters() {
             if delta.base_frob <= 0.0 {
                 continue;
@@ -331,14 +335,20 @@ impl TrainingClient {
                 let aat = a_f32.matmul(&a_f32.t()?.contiguous()?)?;
                 let frob_sq = (btb * aat)?.sum_all()?;
                 entries.push((delta, vb));
-                frob_sq_tensors.push(frob_sq);
+                frob_sq_chunk.push(frob_sq);
+                // Flush every 24 modules so Metal command buffers never exhaust the queue.
+                if frob_sq_chunk.len() >= 24 {
+                    norms_sq.extend(Tensor::stack(&frob_sq_chunk, 0)?.to_vec1::<f32>()?);
+                    frob_sq_chunk.clear();
+                }
             }
         }
-        if frob_sq_tensors.is_empty() {
+        if !frob_sq_chunk.is_empty() {
+            norms_sq.extend(Tensor::stack(&frob_sq_chunk, 0)?.to_vec1::<f32>()?);
+        }
+        if entries.is_empty() {
             return Ok(0);
         }
-        // Single GPU->CPU synchronization for all adapted modules.
-        let norms_sq = Tensor::stack(&frob_sq_tensors, 0)?.to_vec1::<f32>()?;
         let mut projected = 0usize;
         for ((delta, vb), &fsq) in entries.iter().zip(norms_sq.iter()) {
             let delta_frob = (fsq.max(0.0) as f64).sqrt() * delta.scale.abs();
@@ -370,8 +380,11 @@ impl TrainingClient {
             Some(opt) => opt.set_params(params.to_hanzo()),
         }
         self.optimizer.as_mut().unwrap().step(&grads)?;
+        drop(grads);
+        self.device.synchronize()?;
         if let Some(max_rel_frob) = self.lora.qat.max_rel_frob {
             let _ = self.project_trust_region(max_rel_frob)?;
+            self.device.synchronize()?;
         }
         Ok(())
     }
