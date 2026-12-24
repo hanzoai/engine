@@ -92,6 +92,10 @@ pub struct QatConfig {
     /// Optional relative Frobenius trust-region radius `||s * B @ A||_F <= max_rel_frob * ||W_base||_F`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_rel_frob: Option<f64>,
+    /// When `true`, apply STE fake-quantization ONLY to LoRA-adapted projections (e.g. FFN-only
+    /// `gate_proj,up_proj,down_proj` when attention/GDN remain `Q8_0`-protected).
+    #[serde(default)]
+    pub adapted_only: bool,
 }
 
 impl QatConfig {

@@ -21,6 +21,8 @@ pub struct DistillRunConfig {
     pub ce_weight: f64,
     pub kl_temperature: f64,
     pub max_rel_frob: Option<f64>,
+    pub qat_adapted_only: bool,
+    pub target_modules: Option<Vec<String>>,
     pub max_tokens: usize,
     pub temperature: f64,
     pub lora_rank: usize,
@@ -40,11 +42,15 @@ pub fn run_distill_cmd(cfg: DistillRunConfig) -> Result<()> {
     let lora = LoraConfig {
         rank: cfg.lora_rank,
         alpha: cfg.lora_alpha.unwrap_or(2.0 * cfg.lora_rank as f64),
-        target_modules: LoraConfig::default_target_modules(),
+        target_modules: cfg
+            .target_modules
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(LoraConfig::default_target_modules),
         qat: QatConfig {
             mode: cfg.qat,
             group_size: cfg.qat_group_size,
             max_rel_frob: cfg.max_rel_frob,
+            adapted_only: cfg.qat_adapted_only,
         },
     };
     let report = run_distill(&DistillConfig {

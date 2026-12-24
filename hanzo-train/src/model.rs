@@ -16,6 +16,8 @@ use hanzo_nn::{rotary_emb, Embedding, Init, Linear, RmsNorm, VarMap};
 
 use crate::config::ModelConfig;
 use crate::lora::{LoraDelta, LoraLinear};
+use crate::qat::QatConfig;
+use crate::qwen3_5::Qwen35LoraModel;
 use crate::types::LoraConfig;
 
 /// Frozen base weights keyed by Hugging Face tensor name.
@@ -30,21 +32,29 @@ impl Weights {
         Self { map, dtype, device }
     }
 
-    fn get(&self, name: &str) -> Result<Tensor> {
+    pub(crate) fn device(&self) -> &Device {
+        &self.device
+    }
+
+    pub(crate) fn dtype(&self) -> DType {
+        self.dtype
+    }
+
+    pub(crate) fn get(&self, name: &str) -> Result<Tensor> {
         self.map
             .get(name)
             .ok_or_else(|| hanzo_ml::Error::Msg(format!("missing base tensor `{name}`")))?
             .to_dtype(self.dtype)
     }
 
-    fn get_opt(&self, name: &str) -> Result<Option<Tensor>> {
+    pub(crate) fn get_opt(&self, name: &str) -> Result<Option<Tensor>> {
         match self.map.get(name) {
             Some(t) => Ok(Some(t.to_dtype(self.dtype)?)),
             None => Ok(None),
         }
     }
 
-    fn contains(&self, name: &str) -> bool {
+    pub(crate) fn contains(&self, name: &str) -> bool {
         self.map.contains_key(name)
     }
 }
@@ -183,8 +193,13 @@ impl Layer {
 }
 
 /// A trainable LoRA decoder-LM. Base frozen; only the LoRA factors are [`Var`](hanzo_ml::Var)s
-/// in `varmap`.
-pub struct LoraModel {
+/// in `varmap`. Dispatches transparently between Llama/Qwen2/Qwen3 and hybrid Qwen3.5 (GDN + full).
+pub enum LoraModel {
+    Standard(StandardLoraModel),
+    Qwen35(Qwen35LoraModel),
+}
+
+pub struct StandardLoraModel {
     embed: Embedding,
     layers: Vec<Layer>,
     norm: RmsNorm,
@@ -225,6 +240,63 @@ fn rope_tables(cfg: &ModelConfig, dtype: DType, device: &Device) -> Result<(Tens
 }
 
 impl LoraModel {
+    /// Build the model: frozen base from `weights`, trainable LoRA factors registered in `varmap`.
+    /// Automatically selects [`Qwen35LoraModel`] for `qwen3_5` configs and [`StandardLoraModel`]
+    /// for Llama / Qwen2 / Qwen3 configs.
+    pub fn new(
+        cfg: &ModelConfig,
+        weights: &Weights,
+        lora: &LoraConfig,
+        varmap: &VarMap,
+    ) -> Result<Self> {
+        if cfg.is_qwen3_5() {
+            Ok(Self::Qwen35(Qwen35LoraModel::new(
+                cfg, weights, lora, varmap,
+            )?))
+        } else {
+            Ok(Self::Standard(StandardLoraModel::new(
+                cfg, weights, lora, varmap,
+            )?))
+        }
+    }
+
+    pub fn device(&self) -> &Device {
+        match self {
+            Self::Standard(m) => m.device(),
+            Self::Qwen35(m) => m.device(),
+        }
+    }
+
+    pub fn dtype(&self) -> DType {
+        match self {
+            Self::Standard(m) => m.dtype(),
+            Self::Qwen35(m) => m.dtype(),
+        }
+    }
+
+    pub fn adapters(&self) -> &[LoraDelta] {
+        match self {
+            Self::Standard(m) => m.adapters(),
+            Self::Qwen35(m) => m.adapters(),
+        }
+    }
+
+    pub fn forward(&self, input_ids: &Tensor) -> Result<Tensor> {
+        match self {
+            Self::Standard(m) => m.forward(input_ids),
+            Self::Qwen35(m) => m.forward(input_ids),
+        }
+    }
+
+    pub fn forward_base(&self, input_ids: &Tensor) -> Result<Tensor> {
+        match self {
+            Self::Standard(m) => m.forward_base(input_ids),
+            Self::Qwen35(m) => m.forward_base(input_ids),
+        }
+    }
+}
+
+impl StandardLoraModel {
     /// Build the model: frozen base from `weights`, trainable LoRA factors registered in `varmap`.
     pub fn new(
         cfg: &ModelConfig,
@@ -454,7 +526,12 @@ fn make_linear(
     let base = Linear::new(weight, bias);
 
     if !lora.adapts(leaf) || lora.rank == 0 {
-        return Ok(LoraLinear::frozen_qat(base, lora.qat));
+        let frozen_qat = if lora.qat.adapted_only {
+            QatConfig::default()
+        } else {
+            lora.qat
+        };
+        return Ok(LoraLinear::frozen_qat(base, frozen_qat));
     }
 
     // Keep trainable LoRA factors in F32 so AdamW uses full-precision moments + fused
@@ -495,6 +572,7 @@ mod tests {
 
     fn tiny_config() -> ModelConfig {
         ModelConfig {
+            model_type: None,
             vocab_size: 48,
             hidden_size: 16,
             intermediate_size: 32,
@@ -506,6 +584,16 @@ mod tests {
             rope_theta: 10000.0,
             max_position_embeddings: 64,
             tie_word_embeddings: true,
+            layer_types: Vec::new(),
+            full_attention_interval: None,
+            attn_output_gate: false,
+            partial_rotary_factor: None,
+            rope_parameters: None,
+            linear_conv_kernel_dim: None,
+            linear_key_head_dim: None,
+            linear_num_key_heads: None,
+            linear_num_value_heads: None,
+            linear_value_head_dim: None,
         }
     }
 

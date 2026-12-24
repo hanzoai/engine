@@ -110,8 +110,11 @@ fn load_weights(
 pub fn load_base_model(model: &str, dtype: DType, device: &Device) -> anyhow::Result<BaseModel> {
     let config_path = require(model, "config.json")?;
     let config_text = std::fs::read_to_string(&config_path)?;
-    let config: ModelConfig = serde_json::from_str(&config_text)?;
-    let special: SpecialTokens = serde_json::from_str(&config_text)?;
+    let config = ModelConfig::from_json_str(&config_text)?;
+    let root_val: serde_json::Value = serde_json::from_str(&config_text)?;
+    let special_val = root_val.get("text_config").unwrap_or(&root_val);
+    let special: SpecialTokens = serde_json::from_value(special_val.clone())?;
+    let root_special: SpecialTokens = serde_json::from_value(root_val)?;
 
     let tokenizer_path = require(model, "tokenizer.json")?;
     let tokenizer = Tokenizer::from_file(&tokenizer_path).map_err(anyhow::Error::msg)?;
@@ -129,8 +132,16 @@ pub fn load_base_model(model: &str, dtype: DType, device: &Device) -> anyhow::Re
         config,
         tokenizer,
         weights,
-        bos_token_id: special.bos_token_id.as_ref().and_then(first_int),
-        eos_token_id: special.eos_token_id.as_ref().and_then(first_int),
+        bos_token_id: special
+            .bos_token_id
+            .as_ref()
+            .and_then(first_int)
+            .or_else(|| root_special.bos_token_id.as_ref().and_then(first_int)),
+        eos_token_id: special
+            .eos_token_id
+            .as_ref()
+            .and_then(first_int)
+            .or_else(|| root_special.eos_token_id.as_ref().and_then(first_int)),
         base_model_sha256,
     })
 }
