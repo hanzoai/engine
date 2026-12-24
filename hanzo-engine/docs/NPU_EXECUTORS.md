@@ -1,6 +1,6 @@
 # NPU Executors
 
-NPU executors run embedding graphs compiled for vendor NPUs behind a common `GraphExecutor` trait, so that other runtimes (Intel OpenVINO, AMD XDNA, Qualcomm Hexagon, Apple ANE) can plug in later. This is a library API; the HTTP server does not serve NPU models yet.
+NPU executors run embedding graphs compiled for vendor NPUs behind a common `GraphExecutor` trait. This is a library API; the HTTP server does not serve NPU models yet.
 
 ## Trait: `GraphExecutor`
 
@@ -73,7 +73,35 @@ Implement `GraphExecutor` behind a cargo feature:
 6. Add an `#[ignore]` hardware test documented here.
 7. Register the executor kind string in `hanzo-engine/src/npu/model.rs:create_executor`.
 
-Future targets: Intel OpenVINO, AMD XDNA, Qualcomm Hexagon, Apple ANE.
+## OpenVINO (Intel NPU, iGPU, CPU)
+
+Build with `--features openvino-npu`; the OpenVINO C library is found at run time (`LD_LIBRARY_PATH` or `OPENVINO_INSTALL_DIR`).
+Export a graph with `scripts/export_openvino_embedding.py MODEL.onnx TOKENIZER.json OUT_DIR --seq 128`.
+One model directory holds one fixed shape; `HANZO_NPU_OV_DEVICE` selects the device (default `NPU`).
+
+## AMD XDNA (hybrid)
+
+Build with `--features xdna-npu`. The `xdna` executor runs XLM-RoBERTa encoders such as BGE-M3: the four weight multiplications of each layer run on the NPU, and embeddings, attention, normalization and activation run on the CPU. Inputs and weights are rounded to bf16 and products accumulate in f32.
+
+One kernel source, mlir-aie's `whole_array` matrix multiply, is compiled for either generation, and compiling needs no NPU:
+
+- XDNA1 (Phoenix, Hawk Point): `scripts/xdna/build_kernels.py MLIR_AIE_CHECKOUT OUT --dev npu`
+- XDNA2 (Strix, Strix Halo, Krackan): the same with `--dev npu2`; `--bfp16` selects block floating point.
+
+XDNA1 has been checked on hardware. The XDNA2 kernels compile but have not run on an XDNA2 device.
+
+The engine reaches XRT through a small C bridge loaded at run time:
+
+    # Ubuntu 24.04 prerequisites: sudo apt install g++ uuid-dev libxrt2 libxrt-npu2 libxrt-dev libxrt-utils libxrt-utils-npu
+    g++ -std=c++17 -O2 -fPIC -shared scripts/xdna/xrt_shim.cpp -o libhanzo_xdna.so -lxrt_coreutil
+
+Set `HANZO_NPU_XDNA_LIB` to its path. The user needs access to `/dev/accel/accel0` and a locked-memory limit above the size of the bf16 weights (about 600 MB for BGE-M3).
+
+The model directory holds `config.json`, `tokenizer.json`, `model.safetensors` or `pytorch_model.bin`, and the kernel directory. Every `[[graphs]]` entry names the same `kernels.json`; its `batch` and `seq` only bound a request, because the tokens of a batch are packed without padding. Use `executor = "xdna"`, `pooling = "graph"` (the executor returns each text's first hidden state) and `numerics = "xdna-bf16"` or `"xdna-bfp16"`. `executor = "xdna-cpu-reference"` with `numerics = "cpu-f32"` runs the same encoder without the NPU.
+
+`cargo run --release -p hanzo-engine --features xdna-npu --example xdna_check -- MODEL_DIR REFERENCE.jsonl OUT.json` compares every kernel and the embeddings with the CPU and times them.
+
+Future targets: Qualcomm Hexagon, Apple ANE.
 
 ## Numerics Fingerprint Rule
 

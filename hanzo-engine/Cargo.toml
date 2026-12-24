@@ -65,8 +65,9 @@ rand_isaac.workspace = true
 futures.workspace = true
 pyo3 = { workspace = true, optional = true }
 indicatif.workspace = true
-async-trait.workspace = true
 libloading = { version = "0.8", optional = true }
+gemm = { version = "0.19", optional = true }
+async-trait.workspace = true
 toml.workspace = true
 strum.workspace = true
 image.workspace = true
@@ -128,6 +129,7 @@ hanzo-code-exec = { workspace = true, optional = true }
 hanzo-sandbox.workspace = true
 statrs.workspace = true
 openai-harmony = "0.0.8"
+openvino = { version = "0.11", features = ["runtime-linking"], optional = true }
 ash = { version = "0.38", optional = true }
 
 [target.'cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))'.dependencies]
@@ -137,6 +139,8 @@ hanzo-metal-kernels = { workspace = true, optional = true }
 
 [features]
 cix-npu = ["dep:libloading"]
+openvino-npu = ["dep:openvino"]
+xdna-npu = ["dep:libloading", "dep:gemm"]
 # Compile-strip trace!/debug! from release binaries (true zero-cost noop in prod).
 # OFF by default so trace!/debug! stay runtime-gated — near-free when RUST_LOG is
 # unset, and available in *release* builds for debug-in-release (needed for big
@@ -165,7 +169,8 @@ vulkan = [
     "hanzo-quant/vulkan",
     "hanzo-paged-attn/vulkan",
 ]
-wgpu = ["hanzo-ml/wgpu", "hanzo-quant/wgpu"]
+wgpu = ["hanzo-ml/wgpu", "hanzo-nn/wgpu", "hanzo-quant/wgpu"]
+dx12 = ["wgpu"]
 rocm = [
     "hanzo-ml/rocm",
     "hanzo-nn/rocm",
