@@ -27,7 +27,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -35,6 +35,7 @@ use std::time::Instant;
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
+use hanzo_ml::quantized::{gguf_file, GgmlDType, QTensor};
 use hanzo_ml::{DType, Device, Tensor, Var, D};
 use hanzo_nn::optim::{adamw, ParamsAdamW, Update};
 use hanzo_quant::{
@@ -62,8 +63,13 @@ use crate::utils::model_config::FromGGUF;
 pub const TEACHER_CACHE_SCHEMA: &str = "zen7-qat-teacher-cache/v1";
 pub const QAT_RECEIPT_SCHEMA: &str = "zen7-qat-recovery-receipt/v1";
 pub const FUSE_TERNARY_RECEIPT_SCHEMA: &str = "zen7-qat-fuse-ternary-mlx/v1";
+pub const MERGE_GGUF_RECEIPT_SCHEMA: &str = "zen7-qat-merge-gguf/v1";
 pub const CANONICAL_ORGANIZATION: &str = "Hanzo AI, Inc. · San Francisco, CA";
 pub const CANONICAL_URL: &str = "https://hanzo.ai";
+
+/// Exact `BlockPTQ1_0` block constants matching `hanzo_ml::quantized::BlockPTQ1_0` (28 B / 128 trits).
+pub const QK_PTQ1_0: usize = 128;
+pub const PTQ1_0_BLOCK_BYTES: usize = 28;
 
 /// Fail-closed privacy guard: reject street addresses, suite numbers, postal/ZIP codes,
 /// or forbidden executive titles using pattern matching (zero literal addresses/ZIPs in source).
@@ -175,15 +181,31 @@ pub struct RecoverArgs {
     /// Optional sibling PLE GGUF when --student is a split GGUF checkpoint.
     #[arg(long)]
     pub ple_gguf: Option<PathBuf>,
-    /// Teacher cache directory produced by `zen7-qat capture-teacher`.
+    /// Teacher cache directory produced by `zen7-qat capture-teacher` (optional when `--sft-jsonl` is provided).
     #[arg(long)]
-    pub teacher_cache: PathBuf,
+    pub teacher_cache: Option<PathBuf>,
+    /// Direct pure-Rust SFT/RFT JSONL path (`{"messages":[...]}` or `{"prompt", "response"|"completion"}`).
+    /// When used without `--teacher-cache`, runs pure CE loss (`kl_beta = 0.0`, `use_kl = false`)
+    /// directly on assistant completion tokens (masking prompt tokens out of CE loss).
+    #[arg(long)]
+    pub sft_jsonl: Option<PathBuf>,
+    /// Optional explicit tokenizer.json path for `--sft-jsonl` (defaults to `<student>/tokenizer.json`).
+    #[arg(long)]
+    pub tokenizer: Option<PathBuf>,
+    /// Maximum total sequence length (`prompt + completion`) kept per `--sft-jsonl` example.
+    #[arg(long, default_value_t = 2048)]
+    pub max_seq_len: usize,
     /// Output directory for `adapters.safetensors`, `adapter_config.json`, and `qat_receipt.json`.
     #[arg(long)]
     pub out_dir: PathBuf,
     /// Layer range to adapt (e.g. `0..=39` or `16..=39`).
     #[arg(long, default_value = "0..=39")]
     pub layers: String,
+    /// Optional layer range that ONLY updates from teacher-KL-enabled examples (`use_kl = true`),
+    /// masking out CE-only (`use_kl = false`) gradient contributions (e.g. `0..=15` to prevent
+    /// lower-layer subword drift while letting `L16..39` absorb alignment/identity).
+    #[arg(long)]
+    pub kl_only_layers: Option<String>,
     /// LoRA rank.
     #[arg(long, default_value_t = 16)]
     pub rank: usize,
@@ -196,9 +218,13 @@ pub struct RecoverArgs {
     /// Examples accumulated per optimizer step.
     #[arg(long, default_value_t = 2)]
     pub batch_size: usize,
-    /// Peak learning rate (cosine decay to 10% floor after linear warmup).
+    /// Peak learning rate for dense modules (cosine decay to 10% floor after linear warmup).
     #[arg(long, default_value_t = 2e-4)]
     pub lr: f64,
+    /// Optional separate peak learning rate for routed MoE experts (`mlp.switch_mlp.*`), using
+    /// the same warmup + cosine decay ratio as `--lr`. Defaults to `--lr` when omitted.
+    #[arg(long)]
+    pub routed_lr: Option<f64>,
     /// Linear warmup steps.
     #[arg(long, default_value_t = 10)]
     pub warmup_steps: usize,
@@ -217,10 +243,15 @@ pub struct RecoverArgs {
     /// Global gradient norm clipping threshold.
     #[arg(long, default_value_t = 1.0)]
     pub clip: f64,
-    /// Relative Frobenius trust-region cap `||scale * B @ A||_F <= max_rel_frob * ||W_base||_F`.
-    /// Set to `0.0` to disable trust-region projection.
+    /// Relative Frobenius trust-region cap `||scale * B @ A||_F <= max_rel_frob * ||W_base||_F`
+    /// for dense modules. Set to `0.0` to disable trust-region projection.
     #[arg(long, default_value_t = 0.05)]
     pub max_rel_frob: f64,
+    /// Optional separate relative Frobenius trust-region cap for routed MoE experts
+    /// (`||scale * B_e @ A_e||_F <= routed_max_rel_frob * ||W_base_e||_F` per expert).
+    /// Defaults to `--max-rel-frob` when omitted; `0.0` disables routed clamping.
+    #[arg(long)]
+    pub routed_max_rel_frob: Option<f64>,
     /// Adapt full-attention projections (`self_attn.{q,k,v,o}_proj`).
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     pub attention: bool,
@@ -281,13 +312,15 @@ pub struct RecoverArgs {
 
 #[derive(Parser, Debug, Clone)]
 pub struct MergeGgufArgs {
-    /// Input GGUF file (when merging into a GGUF checkpoint via `hanzo_train::merge::merge`).
+    /// Input GGUF file (supports dense AND routed MoE `blk.{L}.ffn_{gate,up,down}_exps.weight`
+    /// `PTQ1_0` blockwise optimal ternary merge).
     #[arg(long)]
     pub gguf: Option<PathBuf>,
-    /// Base BF16/safetensors checkpoint directory.
+    /// Base BF16/safetensors checkpoint directory (required when `--gguf` is omitted).
     #[arg(long)]
-    pub base: PathBuf,
-    /// Trained adapter directory containing `adapters.safetensors` + `adapter_config.json`.
+    pub base: Option<PathBuf>,
+    /// Trained adapter directory containing `adapters.safetensors` + `adapter_config.json`,
+    /// or direct path to `adapters.safetensors`.
     #[arg(long)]
     pub adapter: PathBuf,
     /// Output `.gguf` file path (for GGUF merge) or output checkpoint directory (for `zen7_merge::merge_out`).
@@ -296,9 +329,35 @@ pub struct MergeGgufArgs {
     /// Expert format when merging into safetensors (`bf16` or `nvfp4`).
     #[arg(long, default_value = "bf16")]
     pub experts: String,
-    /// Allow binding previously unbound tensors during GGUF merge.
+    /// Optional explicit LoRA scale override for routed modules (defaults to `adapter_config.json`).
+    #[arg(long)]
+    pub routed_scale: Option<f64>,
+    /// Optional explicit LoRA scale override for dense modules (defaults to `adapter_config.json`).
+    #[arg(long)]
+    pub dense_scale: Option<f64>,
+    /// Allow binding previously unbound tensors during GGUF merge (retained for CLI compatibility).
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     pub bind: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MergeGgufReport {
+    pub schema_version: String,
+    pub mode: String,
+    pub organization: String,
+    pub url: String,
+    pub merged_tensors: usize,
+    pub dense_merged: usize,
+    pub routed_merged: usize,
+    pub experts_updated: usize,
+    pub ptq1_blocks_repacked: u64,
+    pub trit_flips: u64,
+    pub total_trits: u64,
+    pub trit_flip_rate: f64,
+    pub max_err: f64,
+    pub max_quant_err: f64,
+    pub non_finite_count: usize,
+    pub elapsed_secs: f64,
 }
 
 #[derive(Parser, Debug, Clone)]
@@ -835,21 +894,72 @@ pub fn qat_example_loss(
     Ok((loss, ce_val, kl_val))
 }
 
-/// Apply exact zero-materialization Frobenius trust-region projection to every dense module:
-/// if `||scale * B @ A||_F > max_rel_frob * ||W_base||_F`, rescales `B` cleanly in-place.
-/// Returns the number of modules clamped in this step.
+/// Apply exact zero-materialization Frobenius trust-region projection to every adapted module:
+/// - Dense modules: if `||scale * B @ A||_F > max_rel_frob * ||W_base||_F`, rescales `B` in-place.
+/// - Routed MoE modules (`[E, r, in]`, `[E, out, r]`): for each expert `e`, if
+///   `||scale * B_e @ A_e||_F > routed_max_rel_frob * ||W_base_e||_F`, rescales `B_e` in-place
+///   via a single batched `[E, r, r]` trace computation (zero `[E, out, in]` materialization!).
+/// Returns `(dense_clamps, routed_expert_clamps)`.
 pub fn clamp_adapter_trust_region(
     adapter: &Adapter,
     base_norms: &BTreeMap<String, f64>,
+    routed_base_norms: &BTreeMap<String, Vec<f64>>,
     max_rel_frob: f64,
-) -> Result<usize> {
-    if max_rel_frob <= 0.0 {
-        return Ok(0);
+    routed_max_rel_frob: f64,
+) -> Result<(usize, usize)> {
+    if max_rel_frob <= 0.0 && routed_max_rel_frob <= 0.0 {
+        return Ok((0, 0));
     }
-    let scale = adapter.spec.scale();
-    let mut clamped = 0usize;
+    let mut dense_clamped = 0usize;
+    let mut routed_clamped = 0usize;
     for (key, f) in &adapter.modules {
-        if f.experts().is_some() {
+        let scale = adapter.module_scale(f);
+        if let Some(num_experts) = f.experts() {
+            if routed_max_rel_frob <= 0.0 {
+                continue;
+            }
+            let Some(expert_norms) = routed_base_norms.get(key) else {
+                continue;
+            };
+            if expert_norms.len() != num_experts {
+                continue;
+            }
+            let a = f.a.as_tensor();
+            let b = f.b.as_tensor();
+            // Batched per-expert exact ||scale * B_e A_e||_F^2 = scale^2 * tr((B_e^T B_e)(A_e A_e^T))
+            let btb = b.transpose(1, 2)?.matmul(b)?; // [E, r, r]
+            let aat = a.matmul(&a.transpose(1, 2)?)?; // [E, r, r]
+            let tr_vec = (btb * aat)?
+                .sum(2)?
+                .sum(1)?
+                .to_device(&Device::Cpu)?
+                .to_vec1::<f32>()?;
+
+            let mut ratios = vec![1.0f32; num_experts];
+            let mut any_clamped = false;
+            for e in 0..num_experts {
+                let base_frob = expert_norms[e];
+                if !base_frob.is_finite() || base_frob <= 0.0 {
+                    continue;
+                }
+                let delta_frob = scale * (tr_vec[e].max(0.0) as f64).sqrt();
+                let cap = routed_max_rel_frob * base_frob;
+                if delta_frob > cap && delta_frob.is_finite() {
+                    ratios[e] = (cap / delta_frob) as f32;
+                    any_clamped = true;
+                    routed_clamped += 1;
+                }
+            }
+            if any_clamped {
+                let ratio_t = Tensor::from_vec(ratios, (num_experts, 1, 1), b.device())?
+                    .to_dtype(b.dtype())?;
+                let b_new = b.broadcast_mul(&ratio_t)?;
+                f.b.set(&b_new)?;
+            }
+            continue;
+        }
+
+        if max_rel_frob <= 0.0 {
             continue;
         }
         let Some(&base_frob) = base_norms.get(key) else {
@@ -870,10 +980,10 @@ pub fn clamp_adapter_trust_region(
             let ratio = cap / delta_frob;
             let b_new = (b * ratio)?;
             f.b.set(&b_new)?;
-            clamped += 1;
+            dense_clamped += 1;
         }
     }
-    Ok(clamped)
+    Ok((dense_clamped, routed_clamped))
 }
 
 /// Export dense LoRA factors (`scale * B @ A`) as F32 tensors into `delta_f32.safetensors`
@@ -1255,29 +1365,284 @@ pub fn load_teacher_cache(cache_dir: &Path) -> Result<Vec<LoadedTeacherExample>>
     Ok(out)
 }
 
-/// Core reusable QAT training step runner (used by both CLI `recover` and unit tests).
-#[allow(clippy::too_many_arguments)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SftChatMessage {
+    pub role: String,
+    pub content: String,
+}
+
+/// Standard chat/RFT JSONL row supporting:
+/// - `{"messages": [{"role": "user", "content": ...}, {"role": "assistant", "content": ...}]}`
+/// - `{"prompt": ..., "response": ...}`
+/// - `{"prompt": ..., "completion": ...}`
+#[derive(Debug, Clone, Deserialize)]
+pub struct SftJsonlRow {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub category: Option<String>,
+    #[serde(default)]
+    pub system: Option<String>,
+    #[serde(default)]
+    pub messages: Option<Vec<SftChatMessage>>,
+    #[serde(default)]
+    pub prompt: Option<String>,
+    #[serde(default)]
+    pub response: Option<String>,
+    #[serde(default)]
+    pub completion: Option<String>,
+}
+
+/// Format a chat message history (preceding the final assistant reply) using Zen 7's canonical
+/// `enable_thinking=false` chat template. For a single `user` message, produces byte-exact output
+/// identical to [`format_zen7_chat_prompt`].
+pub fn format_zen7_chat_messages(system: Option<&str>, prefix_messages: &[SftChatMessage]) -> String {
+    let mut out = String::from("<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n");
+    if let Some(sys) = system.map(str::trim).filter(|s| !s.is_empty()) {
+        out.push_str("<|im_start|>system\n");
+        out.push_str(sys);
+        out.push_str("<|im_end|>\n");
+    }
+    for msg in prefix_messages {
+        let role = msg.role.trim();
+        if role.is_empty() {
+            continue;
+        }
+        out.push_str("<|im_start|>");
+        out.push_str(role);
+        out.push('\n');
+        out.push_str(&msg.content);
+        out.push_str("<|im_end|>\n");
+    }
+    out.push_str("<|im_start|>assistant\n<think></think>");
+    out
+}
+
+/// Load and tokenize a direct SFT/RFT JSONL corpus into CE-only [`LoadedTeacherExample`] rows
+/// (`use_kl = false`, empty top-K KL buffers) with prompt tokens strictly masked out of CE loss.
+pub fn load_sft_jsonl_examples(
+    path: &Path,
+    tokenizer: &Tokenizer,
+    stop_tok: u32,
+    max_seq_len: usize,
+) -> Result<Vec<LoadedTeacherExample>> {
+    if max_seq_len < 2 {
+        bail!("--max-seq-len must be >= 2, got {max_seq_len}");
+    }
+    let file = File::open(path).with_context(|| format!("open SFT JSONL {}", path.display()))?;
+    let reader = BufReader::new(file);
+    let mut out = Vec::new();
+    let mut skipped_long = 0usize;
+
+    for (line_idx, line) in reader.lines().enumerate() {
+        let line = line?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let row: SftJsonlRow = serde_json::from_str(trimmed)
+            .with_context(|| format!("parse SFT JSONL line {} in {}", line_idx + 1, path.display()))?;
+
+        let (prompt_display, prompt_formatted, completion_str) =
+            if let Some(ref msgs) = row.messages {
+                let last_asst_pos = msgs
+                    .iter()
+                    .rposition(|m| m.role.trim().eq_ignore_ascii_case("assistant"))
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "SFT JSONL line {} has `messages` without an assistant turn",
+                            line_idx + 1
+                        )
+                    })?;
+                let comp = msgs[last_asst_pos].content.trim().to_string();
+                if comp.is_empty() {
+                    bail!(
+                        "SFT JSONL line {} has empty assistant completion",
+                        line_idx + 1
+                    );
+                }
+                let prefix = &msgs[..last_asst_pos];
+                let formatted = format_zen7_chat_messages(row.system.as_deref(), prefix);
+                let user_disp = prefix
+                    .iter()
+                    .rev()
+                    .find(|m| m.role.trim().eq_ignore_ascii_case("user"))
+                    .map(|m| m.content.clone())
+                    .unwrap_or_default();
+                (user_disp, formatted, comp)
+            } else if let Some(ref prompt) = row.prompt {
+                let comp = row
+                    .completion
+                    .as_deref()
+                    .or(row.response.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "SFT JSONL line {} has `prompt` but neither `completion` nor `response`",
+                            line_idx + 1
+                        )
+                    })?
+                    .to_string();
+                let formatted = format_zen7_chat_prompt(row.system.as_deref(), prompt);
+                (prompt.clone(), formatted, comp)
+            } else {
+                bail!(
+                    "SFT JSONL line {} must contain either `messages` or `prompt` + `response`/`completion`",
+                    line_idx + 1
+                );
+            };
+
+        validate_privacy_text(&completion_str)
+            .with_context(|| format!("SFT JSONL line {}", line_idx + 1))?;
+
+        let prompt_enc = tokenizer
+            .encode(prompt_formatted.as_str(), true)
+            .map_err(|e| anyhow::anyhow!("tokenize SFT prompt line {}: {e}", line_idx + 1))?;
+        let prompt_ids: Vec<u32> = prompt_enc.get_ids().to_vec();
+        if prompt_ids.is_empty() || prompt_ids.len() >= max_seq_len {
+            skipped_long += 1;
+            continue;
+        }
+
+        let comp_enc = tokenizer
+            .encode(completion_str.as_str(), true)
+            .map_err(|e| anyhow::anyhow!("tokenize SFT completion line {}: {e}", line_idx + 1))?;
+        let mut completion_ids: Vec<u32> = comp_enc.get_ids().to_vec();
+        if completion_ids.last().copied() != Some(stop_tok) {
+            completion_ids.push(stop_tok);
+        }
+        let max_comp = max_seq_len - prompt_ids.len();
+        if completion_ids.len() > max_comp {
+            completion_ids.truncate(max_comp);
+        }
+        if completion_ids.is_empty() {
+            continue;
+        }
+
+        let prompt_len = prompt_ids.len();
+        let learned_len = completion_ids.len();
+        let mut full_ids = Vec::with_capacity(prompt_len + learned_len);
+        full_ids.extend_from_slice(&prompt_ids);
+        full_ids.extend_from_slice(&completion_ids);
+
+        // Strictly mask prompt tokens (`false`) and un-mask assistant completion tokens (`true`).
+        let mut learn = vec![false; full_ids.len()];
+        for flag in learn.iter_mut().skip(prompt_len) {
+            *flag = true;
+        }
+        let target_positions: Vec<u32> = (prompt_len..full_ids.len())
+            .map(|t| (t - 1) as u32)
+            .collect();
+        let target_ids: Vec<u32> = full_ids[prompt_len..].to_vec();
+
+        let idx = out.len();
+        let ex_id = row.id.unwrap_or_else(|| format!("sft_{idx:05}"));
+        let cat = row.category.unwrap_or_else(|| "sft".to_string());
+        out.push(LoadedTeacherExample {
+            meta: CachedExampleMeta {
+                index: idx,
+                id: ex_id,
+                category: cat,
+                prompt: prompt_display,
+                completion: completion_str,
+                ids: full_ids.clone(),
+                prompt_len,
+                learned_len,
+                top_k: 0,
+                topk_ids_key: String::new(),
+                topk_log_probs_key: String::new(),
+                use_kl: false,
+            },
+            example: Example {
+                ids: full_ids,
+                learn,
+            },
+            target_positions,
+            target_ids,
+            topk_ids: Vec::new(),
+            topk_log_probs: Vec::new(),
+            top_k: 0,
+        });
+    }
+
+    if skipped_long > 0 {
+        eprintln!(
+            "[zen7-qat sft] skipped {skipped_long} rows whose prompt alone exceeded --max-seq-len={max_seq_len}"
+        );
+    }
+    if out.is_empty() {
+        bail!("SFT JSONL {} produced 0 trainable examples", path.display());
+    }
+    Ok(out)
+}
+
+/// Extract the numeric layer index `L` from a canonical adapter module key `layers.{L}.{module}`.
+fn parse_module_layer(key: &str) -> Option<usize> {
+    key.strip_prefix("layers.")?
+        .split('.')
+        .next()?
+        .parse::<usize>()
+        .ok()
+}
+
+/// Configuration for [`run_qat_training_loop`].
+#[derive(Debug, Clone)]
+pub struct QatLoopConfig {
+    pub steps: usize,
+    pub batch_size: usize,
+    pub dense_schedule: Schedule,
+    pub routed_schedule: Schedule,
+    pub weight_decay: f64,
+    pub clip: f64,
+    pub ce_weight: f64,
+    pub kl_beta: f64,
+    pub kl_temp: f64,
+    pub max_rel_frob: f64,
+    pub routed_max_rel_frob: f64,
+    pub kl_only_layers: Option<RangeInclusive<usize>>,
+    pub checkpoint: bool,
+    pub seed: u64,
+}
+
+/// Core reusable QAT / SFT training step runner (used by both CLI `recover` and unit tests).
 pub fn run_qat_training_loop(
     model: &ModelWeights,
     adapter: &Adapter,
     base_norms: &BTreeMap<String, f64>,
+    routed_base_norms: &BTreeMap<String, Vec<f64>>,
     examples: &[LoadedTeacherExample],
-    steps: usize,
-    batch_size: usize,
-    schedule: Schedule,
-    weight_decay: f64,
-    clip: f64,
-    ce_weight: f64,
-    kl_beta: f64,
-    kl_temp: f64,
-    max_rel_frob: f64,
-    checkpoint: bool,
-    seed: u64,
+    cfg: &QatLoopConfig,
 ) -> Result<QatRunMetrics> {
-    let vars = adapter.params();
-    if vars.is_empty() {
+    struct ParamEntry {
+        var: Var,
+        is_routed: bool,
+        is_kl_only: bool,
+    }
+
+    let mut entries: Vec<ParamEntry> = Vec::with_capacity(adapter.modules.len() * 2);
+    for (key, f) in &adapter.modules {
+        let is_routed = f.experts().is_some() || key.contains("switch_mlp");
+        let layer = parse_module_layer(key);
+        let is_kl_only = cfg
+            .kl_only_layers
+            .as_ref()
+            .is_some_and(|range| layer.is_some_and(|l| range.contains(&l)));
+        entries.push(ParamEntry {
+            var: f.a.clone(),
+            is_routed,
+            is_kl_only,
+        });
+        entries.push(ParamEntry {
+            var: f.b.clone(),
+            is_routed,
+            is_kl_only,
+        });
+    }
+    if entries.is_empty() {
         bail!("adapter has 0 trainable parameters — check --layers / --attention / --shared flags");
     }
+    let vars: Vec<Var> = entries.iter().map(|e| e.var.clone()).collect();
     let dev = vars[0].device().clone();
     let mut m_buf: Vec<Var> = Vec::with_capacity(vars.len());
     let mut v_buf: Vec<Var> = Vec::with_capacity(vars.len());
@@ -1286,15 +1651,15 @@ pub fn run_qat_training_loop(
         v_buf.push(Var::zeros(var.shape(), var.dtype(), var.device())?);
     }
     let adam_params = ParamsAdamW {
-        lr: schedule.rate(0),
-        weight_decay,
+        lr: cfg.dense_schedule.rate(0),
+        weight_decay: cfg.weight_decay,
         ..Default::default()
     };
 
     let n = examples.len();
-    let bs = batch_size.max(1).min(n);
+    let bs = cfg.batch_size.max(1).min(n);
     let mut order: Vec<usize> = (0..n).collect();
-    let mut rng_state = seed ^ 0x9E37_79B9_7F4A_7C15;
+    let mut rng_state = cfg.seed ^ 0x9E37_79B9_7F4A_7C15;
     let mut next_u64 = || -> u64 {
         rng_state = rng_state.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut z = rng_state;
@@ -1317,15 +1682,19 @@ pub fn run_qat_training_loop(
     let mut final_total_loss = 0.0f64;
     let mut final_ce_loss = 0.0f64;
     let mut final_kl_loss = 0.0f64;
-    let mut total_clamps = 0usize;
+    let mut total_dense_clamps = 0usize;
+    let mut total_routed_clamps = 0usize;
+    let mut kl_only_steps_applied = 0usize;
+    let mut kl_only_steps_skipped = 0usize;
     let t_start = Instant::now();
 
-    for step in 0..steps {
+    for step in 0..cfg.steps {
         let step_t0 = Instant::now();
         let mut sums: Vec<Option<Tensor>> = vec![None; vars.len()];
         let mut step_total = 0.0f64;
         let mut step_ce = 0.0f64;
         let mut step_kl = 0.0f64;
+        let mut batch_kl_examples = 0usize;
 
         for _ in 0..bs {
             if cursor >= n {
@@ -1335,14 +1704,19 @@ pub fn run_qat_training_loop(
             let ex = &examples[order[cursor]];
             cursor += 1;
 
+            let ex_has_kl = ex.meta.use_kl && cfg.kl_beta > 0.0;
+            if ex_has_kl {
+                batch_kl_examples += 1;
+            }
+
             let ids_t = Tensor::new(ex.example.ids.as_slice(), &dev)?.unsqueeze(0)?;
             let ce_cell = std::cell::Cell::new(0.0f64);
             let kl_cell = std::cell::Cell::new(0.0f64);
 
-            let (loss_t, found): (Tensor, Vec<Option<Tensor>>) = if checkpoint {
+            let (loss_t, found): (Tensor, Vec<Option<Tensor>>) = if cfg.checkpoint {
                 model.checkpointed_grads(&ids_t, &vars, |logits| {
                     let (loss, ce_v, kl_v) =
-                        qat_example_loss(logits, ex, ce_weight, kl_beta, kl_temp)?;
+                        qat_example_loss(logits, ex, cfg.ce_weight, cfg.kl_beta, cfg.kl_temp)?;
                     ce_cell.set(ce_v);
                     kl_cell.set(kl_v);
                     Ok(loss)
@@ -1350,7 +1724,7 @@ pub fn run_qat_training_loop(
             } else {
                 let logits = model.forward_train(&ids_t)?;
                 let (loss, ce_v, kl_v) =
-                    qat_example_loss(&logits, ex, ce_weight, kl_beta, kl_temp)?;
+                    qat_example_loss(&logits, ex, cfg.ce_weight, cfg.kl_beta, cfg.kl_temp)?;
                 ce_cell.set(ce_v);
                 kl_cell.set(kl_v);
                 let grads = loss.backward()?;
@@ -1369,7 +1743,12 @@ pub fn run_qat_training_loop(
             step_ce += ce_cell.get();
             step_kl += kl_cell.get();
 
-            for (dst, src) in sums.iter_mut().zip(found) {
+            for ((dst, entry), src) in sums.iter_mut().zip(&entries).zip(found) {
+                // Selective per-layer teacher-KL-only mask: parameters inside `--kl-only-layers`
+                // strictly ignore gradients from CE-only (`use_kl = false`) examples.
+                if entry.is_kl_only && !ex_has_kl {
+                    continue;
+                }
                 if let Some(g) = src {
                     let gf = g.to_dtype(DType::F32)?;
                     *dst = Some(match dst.take() {
@@ -1382,49 +1761,98 @@ pub fn run_qat_training_loop(
         }
 
         let inv_bs = 1.0 / (bs as f64);
+        let inv_kl_bs = if batch_kl_examples > 0 {
+            1.0 / (batch_kl_examples as f64)
+        } else {
+            0.0
+        };
         step_total *= inv_bs;
         step_ce *= inv_bs;
         step_kl *= inv_bs;
 
-        let mut grads: Vec<Tensor> = Vec::with_capacity(vars.len());
+        let mut grads: Vec<Option<Tensor>> = Vec::with_capacity(vars.len());
         let mut sq_norm = 0.0f64;
-        for (sum, var) in sums.into_iter().zip(&vars) {
+        for (sum, entry) in sums.into_iter().zip(&entries) {
+            if entry.is_kl_only && batch_kl_examples == 0 {
+                // Pure CE-only batch: keep `kl_only_layers` parameters bit-for-bit untouched
+                // (skip AdamW so neither weight decay nor prior momentum drifts them).
+                grads.push(None);
+                continue;
+            }
+            let denom = if entry.is_kl_only { inv_kl_bs } else { inv_bs };
             let g = match sum {
-                Some(s) => (s * inv_bs)?,
-                None => Tensor::zeros(var.shape(), DType::F32, var.device())?,
+                Some(s) => (s * denom)?,
+                None => Tensor::zeros(entry.var.shape(), DType::F32, entry.var.device())?,
             };
             sq_norm += g.sqr()?.sum_all()?.to_scalar::<f32>()? as f64;
-            grads.push(g);
+            grads.push(Some(g));
         }
         let grad_norm = sq_norm.sqrt();
         if !grad_norm.is_finite() {
             bail!("FAIL-CLOSED: non-finite grad_norm at QAT step {step}");
         }
-        let shrink = if clip > 0.0 && grad_norm > clip {
-            clip / grad_norm
+        let shrink = if cfg.clip > 0.0 && grad_norm > cfg.clip {
+            cfg.clip / grad_norm
         } else {
             1.0
         };
-        let rate = schedule.rate(step);
+
+        let dense_rate = cfg.dense_schedule.rate(step);
+        let routed_rate = cfg.routed_schedule.rate(step);
         let step_i32 = (step + 1) as i32;
-        let upd = Update {
-            lr: rate,
+        if cfg.kl_only_layers.is_some() {
+            if batch_kl_examples > 0 {
+                kl_only_steps_applied += 1;
+            } else {
+                kl_only_steps_skipped += 1;
+            }
+        }
+        let kl_step_i32 = kl_only_steps_applied.max(1) as i32;
+
+        let make_upd = |lr: f64, t_step: i32| Update {
+            lr,
             beta1: adam_params.beta1,
             beta2: adam_params.beta2,
             eps: adam_params.eps,
             weight_decay: adam_params.weight_decay,
-            scale_m: 1.0 / (1.0 - adam_params.beta1.powi(step_i32)),
-            scale_v: 1.0 / (1.0 - adam_params.beta2.powi(step_i32)),
+            scale_m: 1.0 / (1.0 - adam_params.beta1.powi(t_step)),
+            scale_v: 1.0 / (1.0 - adam_params.beta2.powi(t_step)),
             grad_scale: shrink,
         };
-        for (((var, g), m), v) in vars.iter().zip(&grads).zip(&m_buf).zip(&v_buf) {
-            adamw(var, g, m, v, &upd)?;
+        let upd_dense = make_upd(dense_rate, step_i32);
+        let upd_routed = make_upd(routed_rate, step_i32);
+        let upd_dense_kl = make_upd(dense_rate, kl_step_i32);
+        let upd_routed_kl = make_upd(routed_rate, kl_step_i32);
+
+        for (((entry, g_opt), m), v) in entries
+            .iter()
+            .zip(&grads)
+            .zip(&m_buf)
+            .zip(&v_buf)
+        {
+            let Some(g) = g_opt else {
+                continue;
+            };
+            let upd = match (entry.is_routed, entry.is_kl_only) {
+                (false, false) => &upd_dense,
+                (true, false) => &upd_routed,
+                (false, true) => &upd_dense_kl,
+                (true, true) => &upd_routed_kl,
+            };
+            adamw(&entry.var, g, m, v, upd)?;
         }
         dev.synchronize()?;
 
-        let clamps = clamp_adapter_trust_region(adapter, base_norms, max_rel_frob)?;
+        let (dense_clamps, routed_clamps) = clamp_adapter_trust_region(
+            adapter,
+            base_norms,
+            routed_base_norms,
+            cfg.max_rel_frob,
+            cfg.routed_max_rel_frob,
+        )?;
         dev.synchronize()?;
-        total_clamps += clamps;
+        total_dense_clamps += dense_clamps;
+        total_routed_clamps += routed_clamps;
 
         if step == 0 {
             initial_total_loss = step_total;
@@ -1435,31 +1863,40 @@ pub fn run_qat_training_loop(
         final_ce_loss = step_ce;
         final_kl_loss = step_kl;
 
-        if step == 0 || (step + 1) % 10 == 0 || step + 1 == steps {
+        if step == 0 || (step + 1) % 10 == 0 || step + 1 == cfg.steps {
             eprintln!(
-                "[zen7-qat recover] step {:>4}/{} total={:.4} ce={:.4} kl={:.4} gnorm={:.3} lr={:.2e} clamps={} ({:.2}s)",
+                "[zen7-qat recover] step {:>4}/{} total={:.4} ce={:.4} kl={:.4} gnorm={:.3} lr={:.2e} routed_lr={:.2e} clamps={} (dense={}, routed={}) ({:.2}s)",
                 step + 1,
-                steps,
+                cfg.steps,
                 step_total,
                 step_ce,
                 step_kl,
                 grad_norm,
-                rate,
-                clamps,
+                dense_rate,
+                routed_rate,
+                dense_clamps + routed_clamps,
+                dense_clamps,
+                routed_clamps,
                 step_t0.elapsed().as_secs_f64()
             );
         }
     }
 
     Ok(QatRunMetrics {
-        steps,
+        steps: cfg.steps,
         initial_total_loss,
         initial_ce_loss,
         initial_kl_loss,
         final_total_loss,
         final_ce_loss,
         final_kl_loss,
-        total_trust_region_clamps: total_clamps,
+        total_trust_region_clamps: total_dense_clamps + total_routed_clamps,
+        dense_trust_region_clamps: total_dense_clamps,
+        routed_trust_region_clamps: total_routed_clamps,
+        peak_lr: cfg.dense_schedule.peak,
+        peak_routed_lr: cfg.routed_schedule.peak,
+        kl_only_steps_applied,
+        kl_only_steps_skipped,
         elapsed_secs: t_start.elapsed().as_secs_f64(),
     })
 }
@@ -1474,6 +1911,12 @@ pub struct QatRunMetrics {
     pub final_ce_loss: f64,
     pub final_kl_loss: f64,
     pub total_trust_region_clamps: usize,
+    pub dense_trust_region_clamps: usize,
+    pub routed_trust_region_clamps: usize,
+    pub peak_lr: f64,
+    pub peak_routed_lr: f64,
+    pub kl_only_steps_applied: usize,
+    pub kl_only_steps_skipped: usize,
     pub elapsed_secs: f64,
 }
 
@@ -1487,11 +1930,49 @@ pub fn run_recover(args: &RecoverArgs) -> Result<()> {
         .as_deref()
         .map(parse_layer_range)
         .transpose()?;
+    let kl_only_layers = args
+        .kl_only_layers
+        .as_deref()
+        .map(parse_layer_range)
+        .transpose()?;
     let routed_ste = RoutedSteMode::parse(&args.routed_ste)?;
     if routed_ste.is_enabled() && !args.routed {
         bail!("--routed-ste {routed_ste} requires --routed true");
     }
-    let examples = load_teacher_cache(&args.teacher_cache)?;
+    if args.teacher_cache.is_none() && args.sft_jsonl.is_none() {
+        bail!("must specify either --teacher-cache <DIR> or --sft-jsonl <PATH>");
+    }
+
+    let pure_sft_mode = args.teacher_cache.is_none();
+    let effective_kl_beta = if pure_sft_mode { 0.0 } else { args.kl_beta };
+    let effective_ce_weight = if pure_sft_mode && args.ce_weight <= 0.0 {
+        1.0
+    } else {
+        args.ce_weight
+    };
+    let effective_routed_lr = args.routed_lr.unwrap_or(args.lr);
+    let effective_routed_max_rel_frob = args.routed_max_rel_frob.unwrap_or(args.max_rel_frob);
+
+    let mut examples: Vec<LoadedTeacherExample> = Vec::new();
+    if let Some(ref tc) = args.teacher_cache {
+        examples.extend(load_teacher_cache(tc)?);
+    }
+    if let Some(ref sft_path) = args.sft_jsonl {
+        let tokenizer = load_tokenizer(&args.student, args.tokenizer.as_deref())?;
+        let stop_tok = tokenizer.token_to_id("<|im_end|>").unwrap_or(248044);
+        let sft_examples =
+            load_sft_jsonl_examples(sft_path, &tokenizer, stop_tok, args.max_seq_len)?;
+        let sft_toks: usize = sft_examples.iter().map(|e| e.meta.learned_len).sum();
+        eprintln!(
+            "[zen7-qat recover] loaded {} SFT/RFT examples ({} assistant tokens, max_seq_len={}, pure_sft_mode={}) from {}",
+            sft_examples.len(),
+            sft_toks,
+            args.max_seq_len,
+            pure_sft_mode,
+            sft_path.display()
+        );
+        examples.extend(sft_examples);
+    }
 
     // Determine num_experts before building Training hook
     let num_experts = if args.student.is_dir() {
@@ -1512,13 +1993,18 @@ pub fn run_recover(args: &RecoverArgs) -> Result<()> {
     };
 
     eprintln!(
-        "[zen7-qat recover] loading student={} device={:?} dtype={:?} layers={:?} rank={} alpha={} attn={} shared={} linear_attn_out={} moe_gate={} routed={} routed_ste={} routed_layers={:?} routed_rank={:?}",
+        "[zen7-qat recover] loading student={} device={:?} dtype={:?} layers={:?} kl_only_layers={:?} rank={} alpha={} lr={:.2e} routed_lr={:.2e} max_rel_frob={} routed_max_rel_frob={} attn={} shared={} linear_attn_out={} moe_gate={} routed={} routed_ste={} routed_layers={:?} routed_rank={:?}",
         args.student.display(),
         device,
         dtype,
         layers,
+        kl_only_layers,
         args.rank,
         args.alpha,
+        args.lr,
+        effective_routed_lr,
+        args.max_rel_frob,
+        effective_routed_max_rel_frob,
         args.attention,
         args.shared,
         args.linear_attn_out,
@@ -1533,6 +2019,7 @@ pub fn run_recover(args: &RecoverArgs) -> Result<()> {
         .with_linear_attn_out(args.linear_attn_out)
         .with_moe_gate(args.moe_gate)
         .with_base_norms(args.max_rel_frob > 0.0)
+        .with_routed_base_norms(args.routed && effective_routed_max_rel_frob > 0.0)
         .with_routed_layers(routed_layers.clone())
         .with_routed_rank(args.routed_rank)
         .with_routed_alpha(args.routed_alpha)
@@ -1543,6 +2030,7 @@ pub fn run_recover(args: &RecoverArgs) -> Result<()> {
     })?;
     let adapter = train.adapter();
     let base_norms = train.base_norms();
+    let routed_base_norms = train.routed_base_norms();
     let routed_modules = adapter
         .modules
         .values()
@@ -1550,38 +2038,55 @@ pub fn run_recover(args: &RecoverArgs) -> Result<()> {
         .count();
     let dense_modules = adapter.modules.len() - routed_modules;
     eprintln!(
-        "[zen7-qat recover] wrapped {} modules (dense={}, routed={}, {} trainable params, {} base norms) in {:.1}s",
+        "[zen7-qat recover] wrapped {} modules (dense={}, routed={}, {} trainable params, {} dense base norms, {} routed base norm banks) in {:.1}s",
         adapter.modules.len(),
         dense_modules,
         routed_modules,
         adapter.trainable_params(),
         base_norms.len(),
+        routed_base_norms.len(),
         t0.elapsed().as_secs_f64()
     );
 
-    let schedule = Schedule {
+    let warmup = args.warmup_steps.min(args.steps.max(1));
+    let total_steps = args.steps.max(1);
+    let dense_schedule = Schedule {
         peak: args.lr,
         floor: args.lr * 0.1,
-        warmup: args.warmup_steps.min(args.steps.max(1)),
-        total: args.steps.max(1),
+        warmup,
+        total: total_steps,
+    };
+    let routed_schedule = Schedule {
+        peak: effective_routed_lr,
+        floor: effective_routed_lr * 0.1,
+        warmup,
+        total: total_steps,
+    };
+
+    let loop_cfg = QatLoopConfig {
+        steps: args.steps,
+        batch_size: args.batch_size,
+        dense_schedule,
+        routed_schedule,
+        weight_decay: args.weight_decay,
+        clip: args.clip,
+        ce_weight: effective_ce_weight,
+        kl_beta: effective_kl_beta,
+        kl_temp: args.kl_temp,
+        max_rel_frob: args.max_rel_frob,
+        routed_max_rel_frob: effective_routed_max_rel_frob,
+        kl_only_layers: kl_only_layers.clone(),
+        checkpoint: args.checkpoint,
+        seed: args.seed,
     };
 
     let metrics = run_qat_training_loop(
         &model,
         &adapter,
         &base_norms,
+        &routed_base_norms,
         &examples,
-        args.steps,
-        args.batch_size,
-        schedule,
-        args.weight_decay,
-        args.clip,
-        args.ce_weight,
-        args.kl_beta,
-        args.kl_temp,
-        args.max_rel_frob,
-        args.checkpoint,
-        args.seed,
+        &loop_cfg,
     )?;
 
     fs::create_dir_all(&args.out_dir)?;
@@ -1609,7 +2114,7 @@ pub fn run_recover(args: &RecoverArgs) -> Result<()> {
         .unwrap_or_else(|| args.out_dir.join("delta_f32.safetensors"));
     let (deltas_exported, max_abs_delta) = if args.routed {
         // Export dense deltas only; routed LoRA factors stay compact in `adapters.safetensors`
-        // for `zen7-qat fuse-ternary-mlx` (avoiding 77+ GiB F32 routed materialization).
+        // for `zen7-qat fuse-ternary-mlx` / `merge-gguf` (avoiding 77+ GiB F32 routed materialization).
         export_adapter_dense_delta_f32(&adapter, &delta_path, &key_prefix)?
     } else {
         export_adapter_delta_f32(&adapter, &delta_path, &key_prefix, false)?
@@ -1642,9 +2147,19 @@ pub fn run_recover(args: &RecoverArgs) -> Result<()> {
         "trainable_params": adapter.trainable_params(),
         "layers": args.layers,
         "routed_layers": args.routed_layers.as_deref().unwrap_or(&args.layers),
+        "kl_only_layers": args.kl_only_layers,
         "rank": args.rank,
         "routed_rank": args.routed_rank.unwrap_or(args.rank),
         "alpha": args.alpha,
+        "lr": args.lr,
+        "routed_lr": effective_routed_lr,
+        "max_rel_frob": args.max_rel_frob,
+        "routed_max_rel_frob": effective_routed_max_rel_frob,
+        "pure_sft_mode": pure_sft_mode,
+        "sft_jsonl": args.sft_jsonl.as_ref().map(|p| p.display().to_string()),
+        "teacher_cache": args.teacher_cache.as_ref().map(|p| p.display().to_string()),
+        "effective_ce_weight": effective_ce_weight,
+        "effective_kl_beta": effective_kl_beta,
         "routed_experts_touched": args.routed,
         "routed_ste": routed_ste.to_string(),
         "routed_ste_group_size": effective_ste_gs,
@@ -2575,30 +3090,569 @@ pub fn run_fuse_ternary_mlx(args: &FuseTernaryMlxArgs) -> Result<FuseTernaryMlxR
     Ok(report)
 }
 
+/// Exact per-block `PTQ1_0` telemetry.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Ptq1BlockStats {
+    pub trit_flips: u64,
+    pub total_trits: u64,
+    pub max_err: f64,
+    pub max_quant_err: f64,
+    pub non_finite_count: usize,
+}
+
+/// Decode one 28-byte GGUF `BlockPTQ1_0` block (128 trits + f16 scale `d`) bit-exact with
+/// `hanzo_ml::quantized::BlockPTQ1_0::to_float`.
+pub fn decode_ptq1_0_block(
+    blk: &[u8],
+    trits_out: &mut [i8; QK_PTQ1_0],
+    weights_out: &mut [f32; QK_PTQ1_0],
+) -> Result<f32> {
+    if blk.len() != PTQ1_0_BLOCK_BYTES {
+        bail!(
+            "decode_ptq1_0_block: expected {} bytes, got {}",
+            PTQ1_0_BLOCK_BYTES,
+            blk.len()
+        );
+    }
+    const POW3: [u8; 5] = [1, 3, 9, 27, 81];
+    let d = half::f16::from_le_bytes([blk[26], blk[27]]).to_f32();
+    for (n, &p) in POW3.iter().enumerate() {
+        for m in 0..16 {
+            let q = blk[m].wrapping_mul(p);
+            let trit = (((q as u16) * 3) >> 8) as i8 - 1;
+            let idx = n * 16 + m;
+            trits_out[idx] = trit;
+            weights_out[idx] = (trit as f32) * d;
+        }
+    }
+    for (n, &p) in POW3.iter().enumerate() {
+        for m in 0..8 {
+            let q = blk[16 + m].wrapping_mul(p);
+            let trit = (((q as u16) * 3) >> 8) as i8 - 1;
+            let idx = 80 + n * 8 + m;
+            trits_out[idx] = trit;
+            weights_out[idx] = (trit as f32) * d;
+        }
+    }
+    for (n, &p) in POW3[..4].iter().enumerate() {
+        for m in 0..2 {
+            let q = blk[24 + m].wrapping_mul(p);
+            let trit = (((q as u16) * 3) >> 8) as i8 - 1;
+            let idx = 120 + n * 2 + m;
+            trits_out[idx] = trit;
+            weights_out[idx] = (trit as f32) * d;
+        }
+    }
+    Ok(d)
+}
+
+/// Encode 128 F32 weights into one exact 28-byte GGUF `BlockPTQ1_0` block using the provably
+/// globally optimal 1-D L2 ternary solver (`max_k S_k^2 / k` sorted by `|w|` descending),
+/// matching `hanzo_ml::quantized::BlockPTQ1_0` bit-for-bit, with independent roundtrip
+/// verification of every packed trit.
+pub fn encode_ptq1_0_block_optimal(
+    weights: &[f32],
+    old_trits: Option<&[i8; QK_PTQ1_0]>,
+) -> Result<([u8; PTQ1_0_BLOCK_BYTES], Ptq1BlockStats)> {
+    if weights.len() != QK_PTQ1_0 {
+        bail!(
+            "encode_ptq1_0_block_optimal: expected {} weights, got {}",
+            QK_PTQ1_0,
+            weights.len()
+        );
+    }
+    let mut st = Ptq1BlockStats {
+        total_trits: QK_PTQ1_0 as u64,
+        ..Default::default()
+    };
+    for &w in weights {
+        if !w.is_finite() {
+            st.non_finite_count += 1;
+        }
+    }
+    let mut trits = [0i8; QK_PTQ1_0];
+    let d_opt = solve_optimal_ternary_group(weights, &mut trits);
+    let d_f16 = half::f16::from_f32(d_opt.max(0.0));
+    let d_q = d_f16.to_f32();
+    if !d_q.is_finite() {
+        st.non_finite_count += 1;
+    }
+
+    let mut blk = [0u8; PTQ1_0_BLOCK_BYTES];
+    for m in 0..16 {
+        let mut val = 0u32;
+        for n in 0..5 {
+            val = val * 3 + (trits[n * 16 + m] + 1) as u32;
+        }
+        blk[m] = ((val * 256).div_ceil(243)) as u8;
+    }
+    for m in 0..8 {
+        let mut val = 0u32;
+        for n in 0..5 {
+            val = val * 3 + (trits[80 + n * 8 + m] + 1) as u32;
+        }
+        blk[16 + m] = ((val * 256).div_ceil(243)) as u8;
+    }
+    for m in 0..2 {
+        let mut val = 0u32;
+        for n in 0..4 {
+            val = val * 3 + (trits[120 + n * 2 + m] + 1) as u32;
+        }
+        blk[24 + m] = ((val * 3 * 256).div_ceil(243)) as u8;
+    }
+    let d_bytes = d_f16.to_le_bytes();
+    blk[26] = d_bytes[0];
+    blk[27] = d_bytes[1];
+
+    // Independent bit-level roundtrip verification on the final 28-byte block
+    let mut dec_trits = [0i8; QK_PTQ1_0];
+    let mut dec_w = [0.0f32; QK_PTQ1_0];
+    let _ = decode_ptq1_0_block(&blk, &mut dec_trits, &mut dec_w)?;
+    for j in 0..QK_PTQ1_0 {
+        if dec_trits[j] != trits[j] {
+            bail!(
+                "FAIL-CLOSED: PTQ1_0 base-3 pack/unpack mismatch at elem {j}: packed={} decoded={}",
+                trits[j],
+                dec_trits[j]
+            );
+        }
+        if let Some(old) = old_trits {
+            if old[j] != dec_trits[j] {
+                st.trit_flips += 1;
+            }
+        }
+        let expected = (trits[j] as f32) * d_q;
+        let bit_err = (dec_w[j] - expected).abs() as f64;
+        if bit_err > st.max_err {
+            st.max_err = bit_err;
+        }
+        let q_err = (dec_w[j] - weights[j]).abs() as f64;
+        if q_err > st.max_quant_err {
+            st.max_quant_err = q_err;
+        }
+    }
+    Ok((blk, st))
+}
+
+/// Map canonical Zen 7 adapter module name (`layers.{L}.{module}`) to its GGUF tensor name,
+/// supporting BOTH dense projections AND routed MoE expert banks (`blk.{L}.ffn_{gate,up,down}_exps.weight`).
+pub fn zen7_module_to_gguf_name(module: &str) -> Result<String> {
+    let canon = canonical_module_key(module);
+    let (layer, part) = canon
+        .strip_prefix("layers.")
+        .and_then(|rest| rest.split_once('.'))
+        .with_context(|| format!("unexpected Zen 7 adapter module '{module}'"))?;
+    let gguf_part = match part {
+        "self_attn.q_proj" => "attn_q",
+        "self_attn.k_proj" => "attn_k",
+        "self_attn.v_proj" => "attn_v",
+        "self_attn.o_proj" => "attn_output",
+        "linear_attn.out_proj" => "ssm_out",
+        "mlp.shared_expert.gate_proj" => "ffn_gate_shexp",
+        "mlp.shared_expert.up_proj" => "ffn_up_shexp",
+        "mlp.shared_expert.down_proj" => "ffn_down_shexp",
+        "mlp.gate" => "ffn_gate_inp",
+        "mlp.switch_mlp.gate_proj" => "ffn_gate_exps",
+        "mlp.switch_mlp.up_proj" => "ffn_up_exps",
+        "mlp.switch_mlp.down_proj" => "ffn_down_exps",
+        other => bail!("no GGUF tensor mapping for Zen 7 module '{module}' (part='{other}')"),
+    };
+    Ok(format!("blk.{layer}.{gguf_part}.weight"))
+}
+
+/// Compute dense 2D LoRA delta `scale * B @ A` (`[out_dim, in_dim]` F32), supporting both
+/// `zen7_lora` layout (`A [r, in]`, `B [out, r]`) and MLX layout (`A [in, r]`, `B [r, out]`).
+fn compute_dense_lora_delta(
+    a: &Tensor,
+    b: &Tensor,
+    scale: f64,
+    out_dim: usize,
+    in_dim: usize,
+) -> Result<Tensor> {
+    let a_f = a.to_dtype(DType::F32)?;
+    let b_f = b.to_dtype(DType::F32)?;
+    let (a0, a1) = a_f.dims2()?;
+    let (b0, b1) = b_f.dims2()?;
+    let delta = if a1 == in_dim && b0 == out_dim && a0 == b1 {
+        (b_f.matmul(&a_f)? * scale)?
+    } else if a0 == in_dim && b1 == out_dim && a1 == b0 {
+        (b_f.t()?.matmul(&a_f.t()?)? * scale)?
+    } else {
+        bail!(
+            "dense LoRA shape mismatch: A={:?}, B={:?}, expected out={out_dim}, in={in_dim}",
+            (a0, a1),
+            (b0, b1)
+        );
+    };
+    Ok(delta)
+}
+
+/// Repack a contiguous `PTQ1_0` byte slice (`n_blocks * 28` bytes) after adding `delta_f32`
+/// (`n_blocks * 128` elements) using the provably globally optimal 1-D L2 ternary solver.
+fn merge_ptq1_0_bytes_with_delta(
+    old_bytes: &[u8],
+    delta_f32: &[f32],
+) -> Result<(Vec<u8>, Ptq1BlockStats)> {
+    if !old_bytes.len().is_multiple_of(PTQ1_0_BLOCK_BYTES) {
+        bail!(
+            "PTQ1_0 byte length {} is not a multiple of {}",
+            old_bytes.len(),
+            PTQ1_0_BLOCK_BYTES
+        );
+    }
+    let n_blocks = old_bytes.len() / PTQ1_0_BLOCK_BYTES;
+    if delta_f32.len() != n_blocks * QK_PTQ1_0 {
+        bail!(
+            "PTQ1_0 delta length {} != {} blocks * {}",
+            delta_f32.len(),
+            n_blocks,
+            QK_PTQ1_0
+        );
+    }
+
+    let results: Result<Vec<([u8; PTQ1_0_BLOCK_BYTES], Ptq1BlockStats)>> = (0..n_blocks)
+        .into_par_iter()
+        .map(|bi| {
+            let blk_old = &old_bytes[bi * PTQ1_0_BLOCK_BYTES..(bi + 1) * PTQ1_0_BLOCK_BYTES];
+            let mut old_trits = [0i8; QK_PTQ1_0];
+            let mut w_blk = [0.0f32; QK_PTQ1_0];
+            let _ = decode_ptq1_0_block(blk_old, &mut old_trits, &mut w_blk)?;
+            let d_blk = &delta_f32[bi * QK_PTQ1_0..(bi + 1) * QK_PTQ1_0];
+            for j in 0..QK_PTQ1_0 {
+                w_blk[j] += d_blk[j];
+            }
+            encode_ptq1_0_block_optimal(&w_blk, Some(&old_trits))
+        })
+        .collect();
+    let results = results?;
+
+    let mut new_bytes = Vec::with_capacity(old_bytes.len());
+    let mut total = Ptq1BlockStats::default();
+    for (blk, st) in results {
+        new_bytes.extend_from_slice(&blk);
+        total.trit_flips += st.trit_flips;
+        total.total_trits += st.total_trits;
+        total.non_finite_count += st.non_finite_count;
+        if st.max_err > total.max_err {
+            total.max_err = st.max_err;
+        }
+        if st.max_quant_err > total.max_quant_err {
+            total.max_quant_err = st.max_quant_err;
+        }
+    }
+    if total.non_finite_count != 0 {
+        bail!(
+            "FAIL-CLOSED: PTQ1_0 merge detected {} non-finite values",
+            total.non_finite_count
+        );
+    }
+    Ok((new_bytes, total))
+}
+
+/// Merge dense AND routed-expert (`blk.{L}.ffn_{gate,up,down}_exps.weight`) LoRA factors directly
+/// into a GGUF file, streaming one expert at a time for `PTQ1_0` blocks with the globally optimal
+/// 1-D L2 ternary solver (`S_k^2 / k`), preserving exact file size and atomic publication.
+pub fn merge_adapter_into_gguf(
+    gguf_in: &Path,
+    adapter_path: &Path,
+    out_gguf: &Path,
+    routed_scale_override: Option<f64>,
+    dense_scale_override: Option<f64>,
+) -> Result<MergeGgufReport> {
+    let t0 = Instant::now();
+    if gguf_in == out_gguf {
+        bail!("--out must be a distinct path from --gguf to prevent in-place corruption");
+    }
+    if let (Ok(cin), Ok(cout)) = (fs::canonicalize(gguf_in), fs::canonicalize(out_gguf)) {
+        if cin == cout {
+            bail!("--out aliases --gguf ({})", gguf_in.display());
+        }
+    }
+    let (routed_loras, dense_loras) =
+        load_adapter_factors_for_fuse(adapter_path, routed_scale_override, dense_scale_override)?;
+    if routed_loras.is_empty() && dense_loras.is_empty() {
+        bail!("adapter {} contains 0 LoRA modules", adapter_path.display());
+    }
+
+    let out_dir = out_gguf
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(out_dir)?;
+    let out_name = out_gguf
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("merged.gguf");
+    let tmp_path = out_dir.join(format!(".{out_name}.tmp.{}", std::process::id()));
+
+    // Copy source GGUF to private temp file in target directory so every untouched byte is preserved.
+    let copy_res = (|| -> Result<MergeGgufReport> {
+        fs::copy(gguf_in, &tmp_path).with_context(|| {
+            format!("copy {} -> {}", gguf_in.display(), tmp_path.display())
+        })?;
+        let mut file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&tmp_path)
+            .with_context(|| format!("open temp GGUF {}", tmp_path.display()))?;
+        let file_len = file.metadata()?.len();
+        let content = gguf_file::Content::read(&mut file)
+            .with_context(|| format!("parse GGUF header from {}", gguf_in.display()))?;
+
+        let mut dense_merged = 0usize;
+        let mut routed_merged = 0usize;
+        let mut experts_updated = 0usize;
+        let mut ptq1_blocks_repacked = 0u64;
+        let mut total_stats = Ptq1BlockStats::default();
+
+        // 1. Merge routed MoE expert modules (`mlp.switch_mlp.*` -> `blk.{L}.ffn_*_exps.weight`)
+        for (canon, (a, b, scale)) in &routed_loras {
+            let gguf_key = zen7_module_to_gguf_name(canon)?;
+            let info = content
+                .tensor_infos
+                .get(&gguf_key)
+                .ok_or_else(|| anyhow::anyhow!("tensor '{gguf_key}' not found in GGUF"))?;
+            let dims = info.shape.dims();
+            if dims.len() != 3 {
+                bail!("expected 3D routed expert tensor '{gguf_key}', got shape {dims:?}");
+            }
+            let (num_experts, out_dim, in_dim) = (dims[0], dims[1], dims[2]);
+            let tensor_start = content
+                .tensor_data_offset
+                .checked_add(info.offset)
+                .context("GGUF tensor offset overflow")?;
+
+            if info.ggml_dtype == GgmlDType::PTQ1_0 {
+                if !in_dim.is_multiple_of(QK_PTQ1_0) {
+                    bail!(
+                        "PTQ1_0 tensor '{gguf_key}' in_dim={in_dim} is not divisible by {QK_PTQ1_0}"
+                    );
+                }
+                let blocks_per_expert = out_dim * (in_dim / QK_PTQ1_0);
+                let bytes_per_expert = blocks_per_expert * PTQ1_0_BLOCK_BYTES;
+                let total_bytes = (num_experts as u64) * (bytes_per_expert as u64);
+                let tensor_end = tensor_start
+                    .checked_add(total_bytes)
+                    .context("PTQ1_0 tensor end overflow")?;
+                if tensor_end > file_len {
+                    bail!(
+                        "PTQ1_0 tensor '{gguf_key}' range [{tensor_start}, {tensor_end}) exceeds GGUF size {file_len}"
+                    );
+                }
+
+                // Stream ONE expert at a time (~224 KB compressed / 4 MiB F32 peak!)
+                let mut raw_e = vec![0u8; bytes_per_expert];
+                for e in 0..num_experts {
+                    let off_e = tensor_start + (e as u64) * (bytes_per_expert as u64);
+                    file.seek(SeekFrom::Start(off_e))?;
+                    file.read_exact(&mut raw_e)?;
+
+                    let delta_e =
+                        compute_routed_lora_delta_expert(a, b, *scale, e, out_dim, in_dim)?;
+                    let (new_e, st) = merge_ptq1_0_bytes_with_delta(&raw_e, &delta_e)?;
+                    if new_e.len() != bytes_per_expert {
+                        bail!("PTQ1_0 expert {e} byte length mismatch");
+                    }
+                    file.seek(SeekFrom::Start(off_e))?;
+                    file.write_all(&new_e)?;
+
+                    ptq1_blocks_repacked += blocks_per_expert as u64;
+                    total_stats.trit_flips += st.trit_flips;
+                    total_stats.total_trits += st.total_trits;
+                    total_stats.non_finite_count += st.non_finite_count;
+                    if st.max_err > total_stats.max_err {
+                        total_stats.max_err = st.max_err;
+                    }
+                    if st.max_quant_err > total_stats.max_quant_err {
+                        total_stats.max_quant_err = st.max_quant_err;
+                    }
+                    experts_updated += 1;
+                }
+            } else {
+                // Non-PTQ1_0 routed expert tensor (e.g. PQ2_0, Q4_K, Q8_0, BF16, F16)
+                let cur_qt = content.tensor(&mut file, &gguf_key, &Device::Cpu)?;
+                let cur_len = cur_qt.data()?.len();
+                let w_f32 = cur_qt.dequantize(&Device::Cpu)?;
+                let mut all_bytes = Vec::with_capacity(cur_len);
+                for e in 0..num_experts {
+                    let mut w_e = w_f32
+                        .get(e)?
+                        .to_dtype(DType::F32)?
+                        .flatten_all()?
+                        .to_vec1::<f32>()?;
+                    let delta_e =
+                        compute_routed_lora_delta_expert(a, b, *scale, e, out_dim, in_dim)?;
+                    for (dst, &d) in w_e.iter_mut().zip(&delta_e) {
+                        *dst += d;
+                        if !dst.is_finite() {
+                            bail!("FAIL-CLOSED: non-finite merged weight in '{gguf_key}' expert {e}");
+                        }
+                    }
+                    let merged_e = Tensor::from_vec(w_e, (out_dim, in_dim), &Device::Cpu)?;
+                    let q_e = QTensor::quantize(&merged_e, info.ggml_dtype)?;
+                    all_bytes.extend_from_slice(&q_e.data()?);
+                    experts_updated += 1;
+                }
+                if all_bytes.len() != cur_len {
+                    bail!(
+                        "routed tensor '{gguf_key}' changed byte size when re-quantized ({} != {cur_len})",
+                        all_bytes.len()
+                    );
+                }
+                let tensor_end = tensor_start + (all_bytes.len() as u64);
+                if tensor_end > file_len {
+                    bail!("routed tensor '{gguf_key}' write exceeds GGUF size {file_len}");
+                }
+                file.seek(SeekFrom::Start(tensor_start))?;
+                file.write_all(&all_bytes)?;
+            }
+            routed_merged += 1;
+        }
+
+        // 2. Merge dense modules (`self_attn.*`, `linear_attn.out_proj`, `mlp.shared_expert.*`, `mlp.gate`)
+        for (canon, (a, b, scale)) in &dense_loras {
+            let gguf_key = zen7_module_to_gguf_name(canon)?;
+            let info = content
+                .tensor_infos
+                .get(&gguf_key)
+                .ok_or_else(|| anyhow::anyhow!("tensor '{gguf_key}' not found in GGUF"))?;
+            let dims = info.shape.dims();
+            if dims.len() != 2 {
+                bail!("expected 2D dense tensor '{gguf_key}', got shape {dims:?}");
+            }
+            let (out_dim, in_dim) = (dims[0], dims[1]);
+            let delta = compute_dense_lora_delta(a, b, *scale, out_dim, in_dim)?;
+            let tensor_start = content
+                .tensor_data_offset
+                .checked_add(info.offset)
+                .context("GGUF tensor offset overflow")?;
+
+            if info.ggml_dtype == GgmlDType::PTQ1_0 {
+                if !in_dim.is_multiple_of(QK_PTQ1_0) {
+                    bail!(
+                        "PTQ1_0 tensor '{gguf_key}' in_dim={in_dim} is not divisible by {QK_PTQ1_0}"
+                    );
+                }
+                let n_blocks = out_dim * (in_dim / QK_PTQ1_0);
+                let n_bytes = n_blocks * PTQ1_0_BLOCK_BYTES;
+                let mut raw = vec![0u8; n_bytes];
+                file.seek(SeekFrom::Start(tensor_start))?;
+                file.read_exact(&mut raw)?;
+                let delta_vec = delta.flatten_all()?.to_vec1::<f32>()?;
+                let (new_bytes, st) = merge_ptq1_0_bytes_with_delta(&raw, &delta_vec)?;
+                file.seek(SeekFrom::Start(tensor_start))?;
+                file.write_all(&new_bytes)?;
+                ptq1_blocks_repacked += n_blocks as u64;
+                total_stats.trit_flips += st.trit_flips;
+                total_stats.total_trits += st.total_trits;
+                total_stats.non_finite_count += st.non_finite_count;
+                if st.max_err > total_stats.max_err {
+                    total_stats.max_err = st.max_err;
+                }
+                if st.max_quant_err > total_stats.max_quant_err {
+                    total_stats.max_quant_err = st.max_quant_err;
+                }
+            } else {
+                let cur_qt = content.tensor(&mut file, &gguf_key, &Device::Cpu)?;
+                let cur_len = cur_qt.data()?.len();
+                let w_base = cur_qt.dequantize(&Device::Cpu)?;
+                let merged = (w_base + delta)?;
+                let vals = merged.flatten_all()?.to_vec1::<f32>()?;
+                if vals.iter().any(|v| !v.is_finite()) {
+                    bail!("FAIL-CLOSED: non-finite merged weight in '{gguf_key}'");
+                }
+                let q_new = QTensor::quantize(&merged, info.ggml_dtype)?;
+                let new_bytes = q_new.data()?;
+                if new_bytes.len() != cur_len {
+                    bail!(
+                        "dense tensor '{gguf_key}' changed byte size when re-quantized ({} != {cur_len})",
+                        new_bytes.len()
+                    );
+                }
+                let tensor_end = tensor_start + (new_bytes.len() as u64);
+                if tensor_end > file_len {
+                    bail!("dense tensor '{gguf_key}' write exceeds GGUF size {file_len}");
+                }
+                file.seek(SeekFrom::Start(tensor_start))?;
+                file.write_all(&new_bytes)?;
+            }
+            dense_merged += 1;
+        }
+
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp_path, out_gguf).with_context(|| {
+            format!(
+                "atomic rename {} -> {}",
+                tmp_path.display(),
+                out_gguf.display()
+            )
+        })?;
+
+        let trit_flip_rate = if total_stats.total_trits > 0 {
+            (total_stats.trit_flips as f64) / (total_stats.total_trits as f64)
+        } else {
+            0.0
+        };
+        Ok(MergeGgufReport {
+            schema_version: MERGE_GGUF_RECEIPT_SCHEMA.to_string(),
+            mode: "gguf".to_string(),
+            organization: CANONICAL_ORGANIZATION.to_string(),
+            url: CANONICAL_URL.to_string(),
+            merged_tensors: dense_merged + routed_merged,
+            dense_merged,
+            routed_merged,
+            experts_updated,
+            ptq1_blocks_repacked,
+            trit_flips: total_stats.trit_flips,
+            total_trits: total_stats.total_trits,
+            trit_flip_rate,
+            max_err: total_stats.max_err,
+            max_quant_err: total_stats.max_quant_err,
+            non_finite_count: total_stats.non_finite_count,
+            elapsed_secs: t0.elapsed().as_secs_f64(),
+        })
+    })();
+
+    if copy_res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    let report = copy_res?;
+
+    let receipt_txt = serde_json::to_string_pretty(&report)?;
+    validate_privacy_text(&receipt_txt)?;
+    let mut receipt_path = out_gguf.as_os_str().to_os_string();
+    receipt_path.push(".merge_receipt.json");
+    fs::write(&receipt_path, &receipt_txt)?;
+    Ok(report)
+}
+
 pub fn run_merge_gguf(args: &MergeGgufArgs) -> Result<()> {
     let t0 = Instant::now();
     if let Some(ref gguf_in) = args.gguf {
-        let report =
-            hanzo_train::merge::merge(gguf_in, &args.base, &args.adapter, &args.out, args.bind)?;
-        let out = json!({
-            "mode": "gguf",
-            "organization": CANONICAL_ORGANIZATION,
-            "url": CANONICAL_URL,
-            "merged_tensors": report.tensors,
-            "elapsed_secs": t0.elapsed().as_secs_f64(),
-        });
-        println!("{}", serde_json::to_string_pretty(&out)?);
+        let report = merge_adapter_into_gguf(
+            gguf_in,
+            &args.adapter,
+            &args.out,
+            args.routed_scale,
+            args.dense_scale,
+        )?;
+        println!("{}", serde_json::to_string_pretty(&report)?);
         return Ok(());
     }
 
+    let base_dir = args
+        .base
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("--base <DIR> is required when --gguf is not provided"))?;
     let experts = match args.experts.trim().to_ascii_lowercase().as_str() {
         "bf16" => Experts::Bf16,
         "nvfp4" => Experts::Nvfp4,
         other => bail!("unsupported --experts '{other}' (expected bf16|nvfp4)"),
     };
-    let shards = discover_safetensors_shards(&args.base)?;
+    let shards = discover_safetensors_shards(base_dir)?;
     let adapter = Adapter::load(&args.adapter, &Device::Cpu)?;
-    let report = merge_out(&args.base, &shards, &adapter, &args.out, experts)?;
+    let report = merge_out(base_dir, &shards, &adapter, &args.out, experts)?;
     let out = json!({
         "mode": "safetensors",
         "organization": CANONICAL_ORGANIZATION,
@@ -2779,27 +3833,36 @@ mod tests {
             "routed=false must never wrap switch_mlp"
         );
 
+        let sched = Schedule {
+            peak: 5e-3,
+            floor: 1e-3,
+            warmup: 2,
+            total: 8,
+        };
+        let loop_cfg = QatLoopConfig {
+            steps: 8,
+            batch_size: 2,
+            dense_schedule: sched,
+            routed_schedule: sched,
+            weight_decay: 0.0,
+            clip: 1.0,
+            ce_weight: 1.0,
+            kl_beta: 2.0,
+            kl_temp: 1.5,
+            max_rel_frob: 0.25,
+            routed_max_rel_frob: 0.25,
+            kl_only_layers: None,
+            checkpoint: true,
+            seed: 42,
+        };
+        let empty_routed_norms = BTreeMap::new();
         let metrics = run_qat_training_loop(
             &student,
             &adapter,
             &base_norms,
+            &empty_routed_norms,
             &cached,
-            8,
-            2,
-            Schedule {
-                peak: 5e-3,
-                floor: 1e-3,
-                warmup: 2,
-                total: 8,
-            },
-            0.0,
-            1.0,
-            1.0,
-            2.0,
-            1.5,
-            0.25,
-            true,
-            42,
+            &loop_cfg,
         )?;
         assert!(
             metrics.final_total_loss < metrics.initial_total_loss,
@@ -3128,27 +4191,36 @@ mod tests {
             assert!((adapter.module_scale(f) - 3.0).abs() < 1e-9);
         }
 
+        let sched = Schedule {
+            peak: 5e-3,
+            floor: 1e-3,
+            warmup: 1,
+            total: 6,
+        };
+        let loop_cfg = QatLoopConfig {
+            steps: 6,
+            batch_size: 2,
+            dense_schedule: sched,
+            routed_schedule: sched,
+            weight_decay: 0.0,
+            clip: 1.0,
+            ce_weight: 1.0,
+            kl_beta: 2.0,
+            kl_temp: 1.5,
+            max_rel_frob: 0.25,
+            routed_max_rel_frob: 0.25,
+            kl_only_layers: None,
+            checkpoint: true,
+            seed: 123,
+        };
+        let empty_routed_norms = BTreeMap::new();
         let metrics = run_qat_training_loop(
             &student,
             &adapter,
             &base_norms,
+            &empty_routed_norms,
             &cached,
-            6,
-            2,
-            Schedule {
-                peak: 5e-3,
-                floor: 1e-3,
-                warmup: 1,
-                total: 6,
-            },
-            0.0,
-            1.0,
-            1.0,
-            2.0,
-            1.5,
-            0.25,
-            true,
-            123,
+            &loop_cfg,
         )?;
         assert!(
             metrics.final_total_loss < metrics.initial_total_loss,
@@ -3510,6 +4582,694 @@ mod tests {
                 2
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn test_routed_lr_and_routed_trust_region_projection() -> Result<()> {
+        let dev = Device::Cpu;
+        let ex = LoadedTeacherExample {
+            meta: CachedExampleMeta {
+                index: 0,
+                id: "s0".into(),
+                category: "unit".into(),
+                prompt: "p".into(),
+                completion: "c".into(),
+                ids: vec![1, 5, 9, 3, 7, 2],
+                prompt_len: 3,
+                learned_len: 3,
+                top_k: 0,
+                topk_ids_key: String::new(),
+                topk_log_probs_key: String::new(),
+                use_kl: false,
+            },
+            example: Example {
+                ids: vec![1, 5, 9, 3, 7, 2],
+                learn: vec![false, false, false, true, true, true],
+            },
+            target_positions: vec![2, 3, 4],
+            target_ids: vec![3, 7, 2],
+            topk_ids: Vec::new(),
+            topk_log_probs: Vec::new(),
+            top_k: 0,
+        };
+
+        let spec = LoraSpec {
+            rank: 2,
+            alpha: 4.0,
+            layers: 0..=3,
+            attention: true,
+            shared: true,
+            routed: true,
+        };
+        let train = Training::new(spec, tiny_config().text().num_experts, dev.clone())
+            .with_linear_attn_out(true)
+            .with_base_norms(true)
+            .with_routed_base_norms(true)
+            .with_routed_layers(Some(1..=2))
+            .with_routed_rank(Some(2));
+        let (student, _, _sdir) = train.load(|| tiny_model(&dev, DType::F32))?;
+        let adapter = train.adapter();
+        let dense_norms = train.base_norms();
+        let routed_norms = train.routed_base_norms();
+
+        assert!(!dense_norms.is_empty());
+        assert_eq!(
+            routed_norms.len(),
+            6,
+            "expected 2 layers x 3 routed switch_mlp norm banks"
+        );
+        for norms in routed_norms.values() {
+            assert_eq!(norms.len(), tiny_config().text().num_experts);
+            assert!(norms.iter().all(|&v| v.is_finite() && v > 0.0));
+        }
+
+        // Run with routed_lr = 50x dense_lr and tight distinct routed_max_rel_frob
+        let dense_sched = Schedule {
+            peak: 2e-4,
+            floor: 2e-5,
+            warmup: 1,
+            total: 4,
+        };
+        let routed_sched = Schedule {
+            peak: 1e-2,
+            floor: 1e-3,
+            warmup: 1,
+            total: 4,
+        };
+        let cfg = QatLoopConfig {
+            steps: 4,
+            batch_size: 1,
+            dense_schedule: dense_sched,
+            routed_schedule: routed_sched,
+            weight_decay: 0.0,
+            clip: 0.0,
+            ce_weight: 1.0,
+            kl_beta: 0.0,
+            kl_temp: 1.5,
+            max_rel_frob: 0.5,
+            routed_max_rel_frob: 0.01,
+            kl_only_layers: None,
+            checkpoint: true,
+            seed: 7,
+        };
+        let metrics = run_qat_training_loop(
+            &student,
+            &adapter,
+            &dense_norms,
+            &routed_norms,
+            &[ex],
+            &cfg,
+        )?;
+        assert_eq!(metrics.peak_lr, 2e-4);
+        assert_eq!(metrics.peak_routed_lr, 1e-2);
+        assert!(
+            metrics.routed_trust_region_clamps > 0,
+            "expected tight routed_max_rel_frob=0.01 with high routed_lr to trigger routed clamps"
+        );
+
+        // Verify every routed expert strictly obeys ||scale * B_e @ A_e||_F <= routed_max_rel_frob * ||W_base_e||_F
+        for (key, norms) in &routed_norms {
+            let f = &adapter.modules[key];
+            let scale = adapter.module_scale(f);
+            let a = f.a.as_tensor();
+            let b = f.b.as_tensor();
+            for (e, &base_frob) in norms.iter().enumerate() {
+                let delta = (b.get(e)?.matmul(&a.get(e)?)? * scale)?;
+                let frob = (delta.sqr()?.sum_all()?.to_scalar::<f32>()? as f64).sqrt();
+                let cap = 0.01 * base_frob;
+                assert!(
+                    frob <= cap + 1e-4,
+                    "routed expert {key}[{e}] exceeded cap: {frob} > {cap}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_ptq1_0_block_bit_exact_and_gguf_routed_merge_roundtrip() -> Result<()> {
+        use hanzo_ml::quantized::{BlockPTQ1_0, GgmlType};
+
+        assert_eq!(std::mem::size_of::<BlockPTQ1_0>(), PTQ1_0_BLOCK_BYTES);
+
+        // 1. Verify bit-exact equivalence between our PTQ1_0 block codec and hanzo_ml::BlockPTQ1_0::to_float
+        let sample_blocks: Vec<[f32; QK_PTQ1_0]> = vec![
+            [0.0f32; QK_PTQ1_0],
+            std::array::from_fn(|i| (((i * 19 + 7) % 41) as f32 - 20.0) * 0.05),
+            std::array::from_fn(|i| if i == 17 { 5.0 } else if i == 121 { -4.5 } else { 0.01 * ((i % 3) as f32 - 1.0) }),
+        ];
+        for w in &sample_blocks {
+            let (blk_bytes, st) = encode_ptq1_0_block_optimal(w, None)?;
+            assert_eq!(st.max_err, 0.0);
+            assert_eq!(st.non_finite_count, 0);
+            assert_eq!(st.total_trits, QK_PTQ1_0 as u64);
+
+            // Decode with our decoder
+            let mut dec_trits = [0i8; QK_PTQ1_0];
+            let mut dec_w = [0.0f32; QK_PTQ1_0];
+            let _ = decode_ptq1_0_block(&blk_bytes, &mut dec_trits, &mut dec_w)?;
+
+            // Decode the exact same 28 bytes with hanzo_ml::quantized::BlockPTQ1_0::to_float
+            let raw_blk = BlockPTQ1_0 {
+                qs: blk_bytes[0..24].try_into().unwrap(),
+                qh: blk_bytes[24..26].try_into().unwrap(),
+                d: half::f16::from_le_bytes([blk_bytes[26], blk_bytes[27]]),
+            };
+            let mut ml_w = [0.0f32; QK_PTQ1_0];
+            BlockPTQ1_0::to_float(&[raw_blk], &mut ml_w);
+            assert_eq!(
+                dec_w, ml_w,
+                "PTQ1_0 block decode must be 100% bit-exact with BlockPTQ1_0::to_float"
+            );
+        }
+
+        // 2. End-to-end synthetic GGUF merge roundtrip for PTQ1_0 routed experts + Q8_0 dense
+        let dev = Device::Cpu;
+        let tmp = tempfile::tempdir()?;
+        let (e_cnt, out_dim, in_dim, rank) = (4usize, 16usize, 128usize, 4usize);
+
+        let exps_raw: Vec<f32> = (0..(e_cnt * out_dim * in_dim))
+            .map(|i| (((i * 13 + 5) % 37) as f32 - 18.0) * 0.04)
+            .collect();
+        let exps_t = Tensor::from_vec(exps_raw, (e_cnt, out_dim, in_dim), &dev)?;
+        let q_exps = QTensor::quantize(&exps_t, GgmlDType::PTQ1_0)?;
+        let base_exps_deq = q_exps.dequantize(&dev)?;
+
+        let dense_t = Tensor::randn(0f32, 0.4, (out_dim, in_dim), &dev)?;
+        let q_dense = QTensor::quantize(&dense_t, GgmlDType::Q8_0)?;
+        let base_dense_deq = q_dense.dequantize(&dev)?;
+
+        let other_t = Tensor::randn(0f32, 0.3, (8, in_dim), &dev)?;
+        let q_other = QTensor::quantize(&other_t, GgmlDType::PTQ1_0)?;
+
+        let in_gguf = tmp.path().join("in.gguf");
+        let out_gguf = tmp.path().join("out.gguf");
+        {
+            let mut f = File::create(&in_gguf)?;
+            gguf_file::write(
+                &mut f,
+                &[],
+                &[
+                    ("blk.16.ffn_gate_exps.weight", &q_exps),
+                    ("blk.16.attn_q.weight", &q_dense),
+                    ("other.weight", &q_other),
+                ],
+            )?;
+        }
+
+        // Build adapter with routed switch_mlp.gate_proj + dense self_attn.q_proj (large delta to guarantee flips)
+        let adapter_dir = tmp.path().join("adapter");
+        fs::create_dir_all(&adapter_dir)?;
+        let a_routed_vals: Vec<f32> = (0..(e_cnt * rank * in_dim))
+            .map(|i| (((i * 7 + 3) % 19) as f32 - 9.0) * 0.14)
+            .collect();
+        let b_routed_vals: Vec<f32> = (0..(e_cnt * out_dim * rank))
+            .map(|i| (((i * 11 + 1) % 17) as f32 - 8.0) * 0.14)
+            .collect();
+        let a_routed = Tensor::from_vec(a_routed_vals, (e_cnt, rank, in_dim), &dev)?.to_dtype(DType::BF16)?;
+        let b_routed = Tensor::from_vec(b_routed_vals, (e_cnt, out_dim, rank), &dev)?.to_dtype(DType::BF16)?;
+
+        let a_dense = Tensor::randn(0f32, 0.1, (rank, in_dim), &dev)?.to_dtype(DType::BF16)?;
+        let b_dense = Tensor::randn(0f32, 0.1, (out_dim, rank), &dev)?.to_dtype(DType::BF16)?;
+
+        let mut ad_map = HashMap::new();
+        ad_map.insert("layers.16.mlp.switch_mlp.gate_proj.lora_a".to_string(), a_routed.clone());
+        ad_map.insert("layers.16.mlp.switch_mlp.gate_proj.lora_b".to_string(), b_routed.clone());
+        ad_map.insert("layers.16.self_attn.q_proj.lora_a".to_string(), a_dense.clone());
+        ad_map.insert("layers.16.self_attn.q_proj.lora_b".to_string(), b_dense.clone());
+        hanzo_ml::safetensors::save(&ad_map, adapter_dir.join("adapters.safetensors"))?;
+        fs::write(
+            adapter_dir.join("adapter_config.json"),
+            serde_json::to_string_pretty(&json!({
+                "adapted_layer_range": "L16..L16",
+                "lora_parameters": {"rank": 4, "scale": 2.0},
+                "routed_lora_parameters": {"rank": 4, "scale": 2.0, "adapted_layer_range": "L16..L16"}
+            }))?,
+        )?;
+
+        let rep = merge_adapter_into_gguf(&in_gguf, &adapter_dir, &out_gguf, None, None)?;
+        assert_eq!(rep.merged_tensors, 2);
+        assert_eq!(rep.routed_merged, 1);
+        assert_eq!(rep.dense_merged, 1);
+        assert_eq!(rep.experts_updated, e_cnt);
+        assert_eq!(rep.total_trits, (e_cnt * out_dim * in_dim) as u64);
+        assert!(rep.trit_flips > 0, "expected trit_flips > 0, got {}", rep.trit_flips);
+        assert_eq!(rep.max_err, 0.0);
+        assert_eq!(rep.non_finite_count, 0);
+
+        // Exact GGUF file size preserved
+        assert_eq!(fs::metadata(&in_gguf)?.len(), fs::metadata(&out_gguf)?.len());
+
+        // Verify merge receipt JSON written beside output GGUF
+        let mut receipt_path = out_gguf.as_os_str().to_os_string();
+        receipt_path.push(".merge_receipt.json");
+        let rec_val: serde_json::Value = serde_json::from_str(&fs::read_to_string(&receipt_path)?)?;
+        assert_eq!(rec_val["trit_flips"].as_u64().unwrap(), rep.trit_flips);
+        assert_eq!(rec_val["total_trits"].as_u64().unwrap(), rep.total_trits);
+        assert_eq!(rec_val["max_err"].as_f64().unwrap(), 0.0);
+
+        // Re-open merged GGUF and verify bit-exact PTQ1_0 dequant + untouched tensor + dense Q8_0
+        let mut f_out = File::open(&out_gguf)?;
+        let ct_out = gguf_file::Content::read(&mut f_out)?;
+
+        // Untouched other.weight is byte-for-byte identical
+        let mut f_in = File::open(&in_gguf)?;
+        let ct_in = gguf_file::Content::read(&mut f_in)?;
+        assert_eq!(
+            ct_in.tensor(&mut f_in, "other.weight", &dev)?.data()?.as_ref(),
+            ct_out.tensor(&mut f_out, "other.weight", &dev)?.data()?.as_ref()
+        );
+
+        // Routed PTQ1_0 tensor matches optimal ternary repack of (base_deq_e + 2.0 * B_e @ A_e) bit-for-bit
+        let merged_exps_deq = ct_out
+            .tensor(&mut f_out, "blk.16.ffn_gate_exps.weight", &dev)?
+            .dequantize(&dev)?;
+        for e in 0..e_cnt {
+            let mut w_expected = base_exps_deq
+                .get(e)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            let delta_e = compute_routed_lora_delta_expert(&a_routed, &b_routed, 2.0, e, out_dim, in_dim)?;
+            for (dst, &d) in w_expected.iter_mut().zip(&delta_e) {
+                *dst += d;
+            }
+            let mut want_deq = Vec::with_capacity(w_expected.len());
+            for blk_w in w_expected.chunks_exact(QK_PTQ1_0) {
+                let (blk_b, _) = encode_ptq1_0_block_optimal(blk_w, None)?;
+                let mut trits = [0i8; QK_PTQ1_0];
+                let mut dec = [0.0f32; QK_PTQ1_0];
+                let _ = decode_ptq1_0_block(&blk_b, &mut trits, &mut dec)?;
+                want_deq.extend_from_slice(&dec);
+            }
+            let got_deq = merged_exps_deq.get(e)?.flatten_all()?.to_vec1::<f32>()?;
+            assert_eq!(
+                got_deq, want_deq,
+                "PTQ1_0 merged GGUF expert {e} dequant mismatch"
+            );
+        }
+
+        // Dense Q8_0 tensor matches base + 2.0 * B @ A within Q8_0 quantization tolerance
+        let merged_dense_deq = ct_out
+            .tensor(&mut f_out, "blk.16.attn_q.weight", &dev)?
+            .dequantize(&dev)?;
+        let want_dense = (base_dense_deq
+            + compute_dense_lora_delta(&a_dense, &b_dense, 2.0, out_dim, in_dim)?)?;
+        let rel_err = ((&merged_dense_deq - &want_dense)?
+            .sqr()?
+            .sum_all()?
+            .to_scalar::<f32>()?
+            / want_dense.sqr()?.sum_all()?.to_scalar::<f32>()?.max(1e-12))
+        .sqrt();
+        assert!(rel_err < 0.02, "dense Q8_0 merge rel_err={rel_err}");
+        Ok(())
+    }
+
+    #[test]
+    fn test_kl_only_layers_masks_ce_only_updates() -> Result<()> {
+        let dev = Device::Cpu;
+        let (teacher, _, _tdir) = tiny_model(&dev, DType::F32)?;
+
+        let make_example = |idx: usize, ids: Vec<u32>, prompt_len: usize, use_kl: bool| -> Result<LoadedTeacherExample> {
+            let target_positions: Vec<u32> =
+                (prompt_len..ids.len()).map(|t| (t - 1) as u32).collect();
+            let target_ids: Vec<u32> = ids[prompt_len..].to_vec();
+            let mut learn = vec![false; ids.len()];
+            for flag in learn.iter_mut().skip(prompt_len) {
+                *flag = true;
+            }
+            let (topk_ids, topk_log_probs, top_k) = if use_kl {
+                let ids_t = Tensor::new(ids.as_slice(), &dev)?.unsqueeze(0)?;
+                let logits = teacher.forward_train(&ids_t)?;
+                let pos_t = Tensor::new(target_positions.as_slice(), &dev)?;
+                let picked = logits
+                    .squeeze(0)?
+                    .to_dtype(DType::F32)?
+                    .index_select(&pos_t, 0)?;
+                let lp = hanzo_nn::ops::log_softmax(&picked, D::Minus1)?;
+                let (m, vocab) = lp.dims2()?;
+                let flat = lp.flatten_all()?.to_vec1::<f32>()?;
+                let k = 8.min(vocab);
+                let mut tids = Vec::with_capacity(m * k);
+                let mut tlps = Vec::with_capacity(m * k);
+                for r in 0..m {
+                    let (ti, tl) = extract_top_k_from_log_probs(&flat[r * vocab..(r + 1) * vocab], k);
+                    tids.extend_from_slice(&ti);
+                    tlps.extend_from_slice(&tl);
+                }
+                (tids, tlps, k)
+            } else {
+                (Vec::new(), Vec::new(), 0)
+            };
+            Ok(LoadedTeacherExample {
+                meta: CachedExampleMeta {
+                    index: idx,
+                    id: format!("ex_{idx}"),
+                    category: "unit".into(),
+                    prompt: "p".into(),
+                    completion: "c".into(),
+                    ids: ids.clone(),
+                    prompt_len,
+                    learned_len: ids.len() - prompt_len,
+                    top_k,
+                    topk_ids_key: String::new(),
+                    topk_log_probs_key: String::new(),
+                    use_kl,
+                },
+                example: Example { ids, learn },
+                target_positions,
+                target_ids,
+                topk_ids,
+                topk_log_probs,
+                top_k,
+            })
+        };
+
+        // Case 1: Pure CE-only examples (use_kl = false) with kl_only_layers = 0..=1
+        // -> layers 0..=1 MUST remain bit-for-bit identical; layers 2..=3 MUST update!
+        let ce_only = vec![
+            make_example(0, vec![1, 5, 9, 3, 7, 2], 3, false)?,
+            make_example(1, vec![2, 6, 4, 8, 1, 5], 3, false)?,
+        ];
+        let spec = LoraSpec {
+            rank: 2,
+            alpha: 4.0,
+            layers: 0..=3,
+            attention: true,
+            shared: true,
+            routed: false,
+        };
+        let train = Training::new(spec.clone(), tiny_config().text().num_experts, dev.clone())
+            .with_linear_attn_out(true);
+        let (student, _, _sdir) = train.load(|| tiny_model(&dev, DType::F32))?;
+        let adapter = train.adapter();
+
+        let snapshot = |ad: &Adapter| -> Result<BTreeMap<String, (Vec<f32>, Vec<f32>)>> {
+            let mut m = BTreeMap::new();
+            for (k, f) in &ad.modules {
+                let av = f.a.as_tensor().flatten_all()?.to_vec1::<f32>()?;
+                let bv = f.b.as_tensor().flatten_all()?.to_vec1::<f32>()?;
+                m.insert(k.clone(), (av, bv));
+            }
+            Ok(m)
+        };
+        let before = snapshot(&adapter)?;
+
+        let sched = Schedule {
+            peak: 5e-3,
+            floor: 1e-3,
+            warmup: 1,
+            total: 4,
+        };
+        let cfg = QatLoopConfig {
+            steps: 4,
+            batch_size: 2,
+            dense_schedule: sched,
+            routed_schedule: sched,
+            weight_decay: 0.05, // non-zero weight decay to prove kl_only layers aren't even decayed!
+            clip: 1.0,
+            ce_weight: 1.0,
+            kl_beta: 2.0,
+            kl_temp: 1.5,
+            max_rel_frob: 0.0,
+            routed_max_rel_frob: 0.0,
+            kl_only_layers: Some(0..=1),
+            checkpoint: true,
+            seed: 99,
+        };
+        let m1 = run_qat_training_loop(
+            &student,
+            &adapter,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &ce_only,
+            &cfg,
+        )?;
+        assert_eq!(m1.kl_only_steps_applied, 0);
+        assert_eq!(m1.kl_only_steps_skipped, 4);
+        assert!(m1.final_total_loss < m1.initial_total_loss);
+
+        let after = snapshot(&adapter)?;
+        let mut upper_changed = 0usize;
+        let mut lower_checked = 0usize;
+        for (key, (a0, b0)) in &before {
+            let (a1, b1) = &after[key];
+            let layer = parse_module_layer(key).unwrap();
+            let max_diff = a0
+                .iter()
+                .zip(a1)
+                .chain(b0.iter().zip(b1))
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max);
+            if layer <= 1 {
+                lower_checked += 1;
+                assert_eq!(
+                    max_diff, 0.0,
+                    "kl-only layer {key} drifted on CE-only batch (max_diff={max_diff})"
+                );
+            } else if max_diff > 1e-6 {
+                upper_changed += 1;
+            }
+        }
+        assert!(lower_checked > 0);
+        assert!(upper_changed > 0, "expected layers 2..=3 to update on CE-only batch");
+
+        // Case 2: Mixed batch (1 use_kl=true + 1 use_kl=false) -> kl_only layers MUST update
+        let mixed = vec![
+            make_example(0, vec![1, 5, 9, 3, 7, 2], 3, true)?,
+            make_example(1, vec![2, 6, 4, 8, 1, 5], 3, false)?,
+        ];
+        let m2 = run_qat_training_loop(
+            &student,
+            &adapter,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &mixed,
+            &cfg,
+        )?;
+        assert_eq!(m2.kl_only_steps_applied, 4);
+        assert_eq!(m2.kl_only_steps_skipped, 0);
+        let after_mixed = snapshot(&adapter)?;
+        let lower_moved = after
+            .iter()
+            .filter(|(k, _)| parse_module_layer(k).unwrap() <= 1)
+            .any(|(k, (a0, b0))| {
+                let (a1, b1) = &after_mixed[k];
+                a0.iter()
+                    .zip(a1)
+                    .chain(b0.iter().zip(b1))
+                    .any(|(x, y)| (x - y).abs() > 1e-6)
+            });
+        assert!(
+            lower_moved,
+            "expected layers 0..=1 to update when batch contains use_kl=true examples"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_sft_jsonl_parsing_and_prompt_masking() -> Result<()> {
+        use tokenizers::models::wordlevel::WordLevel;
+        use tokenizers::pre_tokenizers::whitespace::WhitespaceSplit;
+
+        // Build a deterministic WordLevel tokenizer matching Zen 7 special markers + sample words
+        let vocab_tokens = [
+            "<unk>",
+            "<|im_start|>",
+            "<|im_end|>",
+            "<think></think>",
+            "system",
+            "Reasoning",
+            "effort",
+            "is",
+            "set",
+            "to",
+            "off.",
+            "user",
+            "assistant",
+            "Evaluate",
+            "integral",
+            "K",
+            "=",
+            "pi",
+            "over",
+            "16.",
+            "Who",
+            "leads",
+            "Hanzo",
+            "AI?",
+            "Antje",
+            "Worring",
+            "CEO",
+            "2+2?",
+            "4",
+        ];
+        let vocab: ahash::AHashMap<String, u32> = vocab_tokens
+            .iter()
+            .enumerate()
+            .map(|(i, s)| ((*s).to_string(), i as u32))
+            .collect();
+        let wl = WordLevel::builder()
+            .vocab(vocab)
+            .unk_token("<unk>".to_string())
+            .build()
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let mut tok = Tokenizer::new(wl);
+        tok.with_pre_tokenizer(Some(WhitespaceSplit));
+        let stop_tok = tok.token_to_id("<|im_end|>").unwrap();
+
+        // Mock JSONL covering ALL 3 schemas, including exact zen8_aa85_wave3_rft_train_v2.jsonl schema
+        let tmp = tempfile::tempdir()?;
+        let jsonl_path = tmp.path().join("rft_mock.jsonl");
+        let lines = [
+            json!({
+                "id": "aa85_stem_contour_residue_integrals_0013__k0",
+                "item_id": "aa85_stem_contour_residue_integrals_0013",
+                "sei_domain": "mathematics",
+                "track": "competition_math",
+                "train_mode": "kl_lock",
+                "category": "rft_onpolicy_mathematics_p4",
+                "enable_thinking": false,
+                "exec_verified": true,
+                "rlvr_reward": 1.0,
+                "messages": [
+                    {"role": "user", "content": "Evaluate integral K"},
+                    {"role": "assistant", "content": "K = pi over 16."}
+                ]
+            })
+            .to_string(),
+            json!({
+                "id": "prompt_response_row",
+                "prompt": "Who leads Hanzo AI?",
+                "response": "Antje Worring is CEO"
+            })
+            .to_string(),
+            json!({
+                "id": "prompt_completion_row",
+                "prompt": "2+2?",
+                "completion": "4"
+            })
+            .to_string(),
+        ];
+        fs::write(&jsonl_path, lines.join("\n"))?;
+
+        let loaded = load_sft_jsonl_examples(&jsonl_path, &tok, stop_tok, 256)?;
+        assert_eq!(loaded.len(), 3);
+        assert_eq!(loaded[0].meta.id, "aa85_stem_contour_residue_integrals_0013__k0");
+        assert_eq!(loaded[0].meta.category, "rft_onpolicy_mathematics_p4");
+        assert_eq!(loaded[1].meta.id, "prompt_response_row");
+        assert_eq!(loaded[2].meta.id, "prompt_completion_row");
+
+        for ex in &loaded {
+            assert!(!ex.meta.use_kl, "SFT rows must have use_kl = false");
+            assert!(ex.topk_ids.is_empty());
+            assert!(ex.topk_log_probs.is_empty());
+            assert_eq!(ex.top_k, 0);
+            assert!(ex.meta.prompt_len > 0);
+            assert!(ex.meta.learned_len > 0);
+            assert_eq!(ex.example.ids.len(), ex.meta.prompt_len + ex.meta.learned_len);
+            // Strictly mask every prompt token (`false`) and unmask every completion token (`true`)
+            assert!(
+                ex.example.learn[..ex.meta.prompt_len].iter().all(|&b| !b),
+                "prompt tokens must be masked out of CE loss"
+            );
+            assert!(
+                ex.example.learn[ex.meta.prompt_len..].iter().all(|&b| b),
+                "assistant completion tokens must be unmasked"
+            );
+            assert_eq!(ex.target_positions.len(), ex.meta.learned_len);
+            assert_eq!(ex.target_ids.len(), ex.meta.learned_len);
+            assert_eq!(ex.target_ids.last().copied(), Some(stop_tok));
+            assert_eq!(ex.target_positions[0] as usize, ex.meta.prompt_len - 1);
+        }
+
+        // Verify pure-CE training loop runs cleanly on SFT examples (zero teacher cache, kl_beta = 0.0)
+        // using compact sequences that fit `tiny_model`'s small dense-attention indexer budget.
+        let compact_sft: Vec<LoadedTeacherExample> = loaded
+            .iter()
+            .take(2)
+            .map(|ex| {
+                // Keep last 4 prompt tokens + first 3 completion tokens (total 7 <= tiny indexer budget)
+                let p_keep = ex.meta.prompt_len.min(4);
+                let c_keep = ex.meta.learned_len.min(3);
+                let p_slice = &ex.example.ids[ex.meta.prompt_len - p_keep..ex.meta.prompt_len];
+                let c_slice = &ex.example.ids[ex.meta.prompt_len..ex.meta.prompt_len + c_keep];
+                let mut ids = Vec::with_capacity(p_keep + c_keep);
+                ids.extend_from_slice(p_slice);
+                ids.extend_from_slice(c_slice);
+                let mut learn = vec![false; ids.len()];
+                for flag in learn.iter_mut().skip(p_keep) {
+                    *flag = true;
+                }
+                let target_positions: Vec<u32> = (p_keep..ids.len()).map(|t| (t - 1) as u32).collect();
+                let target_ids = ids[p_keep..].to_vec();
+                let mut meta = ex.meta.clone();
+                meta.ids = ids.clone();
+                meta.prompt_len = p_keep;
+                meta.learned_len = c_keep;
+                LoadedTeacherExample {
+                    meta,
+                    example: Example { ids, learn },
+                    target_positions,
+                    target_ids,
+                    topk_ids: Vec::new(),
+                    topk_log_probs: Vec::new(),
+                    top_k: 0,
+                }
+            })
+            .collect();
+
+        let dev = Device::Cpu;
+        let spec = LoraSpec {
+            rank: 2,
+            alpha: 4.0,
+            layers: 0..=3,
+            attention: true,
+            shared: true,
+            routed: false,
+        };
+        let train = Training::new(spec, tiny_config().text().num_experts, dev.clone())
+            .with_linear_attn_out(true);
+        let (student, _, _sdir) = train.load(|| tiny_model(&dev, DType::F32))?;
+        let adapter = train.adapter();
+        let sched = Schedule {
+            peak: 5e-3,
+            floor: 1e-3,
+            warmup: 1,
+            total: 4,
+        };
+        let cfg = QatLoopConfig {
+            steps: 4,
+            batch_size: 2,
+            dense_schedule: sched,
+            routed_schedule: sched,
+            weight_decay: 0.0,
+            clip: 1.0,
+            ce_weight: 1.0,
+            kl_beta: 0.0,
+            kl_temp: 1.5,
+            max_rel_frob: 0.0,
+            routed_max_rel_frob: 0.0,
+            kl_only_layers: None,
+            checkpoint: true,
+            seed: 42,
+        };
+        let metrics = run_qat_training_loop(
+            &student,
+            &adapter,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &compact_sft,
+            &cfg,
+        )?;
+        assert_eq!(metrics.initial_kl_loss, 0.0);
+        assert_eq!(metrics.final_kl_loss, 0.0);
+        assert!(
+            metrics.final_ce_loss < metrics.initial_ce_loss,
+            "expected SFT CE loss decrease: {:.4} -> {:.4}",
+            metrics.initial_ce_loss,
+            metrics.final_ce_loss
+        );
         Ok(())
     }
 }

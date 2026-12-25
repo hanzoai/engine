@@ -622,6 +622,7 @@ pub struct Training {
     ple_value: bool,
     ple_key: bool,
     record_base_norms: bool,
+    record_routed_base_norms: bool,
     routed_layers: Option<RangeInclusive<usize>>,
     routed_rank: Option<usize>,
     routed_alpha: Option<f64>,
@@ -630,6 +631,7 @@ pub struct Training {
     modules: Rc<RefCell<BTreeMap<String, Factors>>>,
     bases: Rc<RefCell<BTreeMap<String, Tensor>>>,
     base_norms: Rc<RefCell<BTreeMap<String, f64>>>,
+    routed_base_norms: Rc<RefCell<BTreeMap<String, Vec<f64>>>>,
 }
 
 impl Training {
@@ -644,6 +646,7 @@ impl Training {
             ple_value: false,
             ple_key: false,
             record_base_norms: false,
+            record_routed_base_norms: false,
             routed_layers: None,
             routed_rank: None,
             routed_alpha: None,
@@ -652,6 +655,7 @@ impl Training {
             modules: Rc::default(),
             bases: Rc::default(),
             base_norms: Rc::default(),
+            routed_base_norms: Rc::default(),
         }
     }
 
@@ -687,6 +691,14 @@ impl Training {
     /// without retaining any dequantized base tensor in memory (used for relative trust-region clipping).
     pub fn with_base_norms(mut self, enabled: bool) -> Self {
         self.record_base_norms = enabled;
+        self
+    }
+
+    /// Record exact per-expert Frobenius norms `||W_base_e||_F` for each adapted routed MoE
+    /// module during `load` (materializing at most one expert at a time when supported) for
+    /// `--routed-max-rel-frob` trust-region projection.
+    pub fn with_routed_base_norms(mut self, enabled: bool) -> Self {
+        self.record_routed_base_norms = enabled;
         self
     }
 
@@ -727,12 +739,22 @@ impl Training {
     /// Runs `load` with every projection wrapped: adapted ones get factors, the rest pass gradients.
     pub fn load<R>(&self, load: impl FnOnce() -> R) -> R {
         let (spec, experts, device) = (self.spec.clone(), self.experts, self.device.clone());
-        let (modules, exact, bases, base_norms, record_base_norms) = (
+        let (
+            modules,
+            exact,
+            bases,
+            base_norms,
+            record_base_norms,
+            routed_base_norms,
+            record_routed_base_norms,
+        ) = (
             self.modules.clone(),
             self.exact,
             self.bases.clone(),
             self.base_norms.clone(),
             self.record_base_norms,
+            self.routed_base_norms.clone(),
+            self.record_routed_base_norms,
         );
         let (linear_attn_out, moe_gate, ple_value, ple_key) = (
             self.linear_attn_out,
@@ -799,6 +821,38 @@ impl Training {
                             }
                         }
                     }
+                    if record_routed_base_norms && switch {
+                        let mut norms: Vec<f64> = Vec::with_capacity(experts);
+                        if base.supports_single_expert_dequant() {
+                            for e in 0..experts {
+                                let frob = base
+                                    .dequantize_expert(e)
+                                    .and_then(|t| t.to_dtype(DType::F32))
+                                    .and_then(|t| t.sqr())
+                                    .and_then(|t| t.sum_all())
+                                    .and_then(|s| s.to_scalar::<f32>())
+                                    .map(|sq| (sq.max(0.0) as f64).sqrt())
+                                    .unwrap_or(0.0);
+                                norms.push(if frob.is_finite() { frob } else { 0.0 });
+                            }
+                        } else if let Ok(w) = base.dequantize_w().and_then(|t| t.to_dtype(DType::F32)) {
+                            if let Ok(sq_vec) = w
+                                .sqr()
+                                .and_then(|t| t.sum(2))
+                                .and_then(|t| t.sum(1))
+                                .and_then(|t| t.to_device(&Device::Cpu))
+                                .and_then(|t| t.to_vec1::<f32>())
+                            {
+                                for sq in sq_vec {
+                                    let frob = (sq.max(0.0) as f64).sqrt();
+                                    norms.push(if frob.is_finite() { frob } else { 0.0 });
+                                }
+                            }
+                        }
+                        if norms.len() == experts {
+                            routed_base_norms.borrow_mut().insert(key.clone(), norms);
+                        }
+                    }
                     let mod_rank = if switch {
                         routed_rank.unwrap_or(spec.rank)
                     } else {
@@ -854,6 +908,12 @@ impl Training {
     /// Recorded `||W_base||_F` per adapted dense module when [`Self::with_base_norms`] was enabled.
     pub fn base_norms(&self) -> BTreeMap<String, f64> {
         self.base_norms.borrow().clone()
+    }
+
+    /// Recorded per-expert `||W_base_e||_F` per adapted routed MoE module when
+    /// [`Self::with_routed_base_norms`] was enabled.
+    pub fn routed_base_norms(&self) -> BTreeMap<String, Vec<f64>> {
+        self.routed_base_norms.borrow().clone()
     }
 
     pub fn adapter(&self) -> Adapter {
