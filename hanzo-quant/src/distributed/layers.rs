@@ -268,21 +268,21 @@ impl RowParallelLayer {
                     }
                 }
                 QuantizedConfig::Bitsandbytes { .. } => {
-                    Arc::new(BnbLinear::linear_b(in_dim, out_dim, bias, vb.clone())?) as Arc<_>
+                    Arc::new(BnbLinear::linear_b(in_dim, out_dim, false, vb.clone())?) as Arc<_>
                 }
                 QuantizedConfig::Afq { .. } => {
-                    AfqLayer::afq_linear_b(in_dim, out_dim, quant_conf, bias, vb.clone())?
+                    AfqLayer::afq_linear_b(in_dim, out_dim, quant_conf, false, vb.clone())?
                 }
                 QuantizedConfig::MXFP4 {} => {
-                    MXFP4Layer::linear_b(in_dim, out_dim, quant_conf, bias, vb.clone())?
+                    MXFP4Layer::linear_b(in_dim, out_dim, quant_conf, false, vb.clone())?
                 }
                 QuantizedConfig::ModelOpt {
                     quantized_layers, ..
                 } => {
-                    load_modelopt_linear(in_dim, out_dim, bias, quant_conf, quantized_layers, &vb)?
+                    load_modelopt_linear(in_dim, out_dim, false, quant_conf, quantized_layers, &vb)?
                 }
                 QuantizedConfig::CompressedTensors { .. } => {
-                    load_compressed_tensors_linear(in_dim, out_dim, bias, quant_conf, &vb)?
+                    load_compressed_tensors_linear(in_dim, out_dim, false, quant_conf, &vb)?
                 }
             }
         } else {
@@ -578,21 +578,21 @@ impl ColumnParallelLayer {
                     }
                 }
                 QuantizedConfig::Bitsandbytes { .. } => {
-                    Arc::new(BnbLinear::linear_b(in_dim, out_dim, bias, vb.clone())?) as Arc<_>
+                    Arc::new(BnbLinear::linear_b(in_dim, out_dim, false, vb.clone())?) as Arc<_>
                 }
                 QuantizedConfig::Afq { .. } => {
-                    AfqLayer::afq_linear_b(in_dim, out_dim, quant_conf, bias, vb.clone())?
+                    AfqLayer::afq_linear_b(in_dim, out_dim, quant_conf, false, vb.clone())?
                 }
                 QuantizedConfig::MXFP4 {} => {
-                    MXFP4Layer::linear_b(in_dim, out_dim, quant_conf, bias, vb.clone())?
+                    MXFP4Layer::linear_b(in_dim, out_dim, quant_conf, false, vb.clone())?
                 }
                 QuantizedConfig::ModelOpt {
                     quantized_layers, ..
                 } => {
-                    load_modelopt_linear(in_dim, out_dim, bias, quant_conf, quantized_layers, &vb)?
+                    load_modelopt_linear(in_dim, out_dim, false, quant_conf, quantized_layers, &vb)?
                 }
                 QuantizedConfig::CompressedTensors { .. } => {
-                    load_compressed_tensors_linear(in_dim, out_dim, bias, quant_conf, &vb)?
+                    load_compressed_tensors_linear(in_dim, out_dim, false, quant_conf, &vb)?
                 }
             }
         } else {
