@@ -141,58 +141,92 @@ impl TrainingClient {
             .map_err(anyhow::Error::msg)
     }
 
+    /// Extract ONLY gradients for trainable `VarMap` variables from `grads` and
+    /// accumulate them into `self.grads`, immediately dropping all intermediate
+    /// activation and non-variable leaf gradients before the next example runs.
+    fn accumulate_var_grads(&mut self, mut grads: GradStore) -> anyhow::Result<()> {
+        let mut filtered = GradStore::default();
+        for var in self.varmap.all_vars() {
+            let t = var.as_tensor();
+            if let Some(g) = grads.remove(t) {
+                filtered.insert(t, g.detach());
+            }
+        }
+        drop(grads);
+        match self.grads.take() {
+            None => self.grads = Some(filtered),
+            Some(mut acc) => {
+                acc.extend(filtered)?;
+                self.grads = Some(acc);
+            }
+        }
+        Ok(())
+    }
+
     /// Forward the batch with gradient tracking, compute mask-weighted next-token
-    /// cross-entropy, and backward. Gradients accumulate until [`Self::optim_step`].
+    /// cross-entropy on supervised positions only, and backward one example at a time.
+    /// Gradients accumulate (variables only) until [`Self::optim_step`].
     pub fn forward_backward(&mut self, data: &[Datum]) -> anyhow::Result<ForwardBackwardOutput> {
         if data.is_empty() {
             anyhow::bail!("forward_backward called with an empty batch");
         }
 
-        let mut nll_sums: Vec<Tensor> = Vec::with_capacity(data.len());
         let mut total_weight = 0f32;
-
         for datum in data {
             datum.validate()?;
-            let n = datum.model_input.len();
-            let input = Tensor::from_slice(datum.model_input.to_ints(), (1, n), &self.device)?;
-            let targets = Tensor::from_slice(datum.target_tokens.as_slice(), (n,), &self.device)?;
-            let weights = Tensor::from_slice(datum.weights.as_slice(), (n,), &self.device)?;
-
-            // (1, n, vocab) -> (n, vocab)
-            let logits = self.model.forward(&input)?;
-            let vocab = logits.dim(D::Minus1)?;
-            let logits = logits.reshape((n, vocab))?;
-
-            nll_sums.push(crate::loss::masked_nll_sum(&logits, &targets, &weights)?);
             total_weight += datum.trained_tokens();
         }
-
         if total_weight <= 0.0 {
             anyhow::bail!("batch has no supervised tokens (all loss weights are zero)");
         }
+        let inv_w = 1.0 / total_weight as f64;
+        let mut total_loss_val = 0f32;
 
-        let mut total_nll = nll_sums[0].clone();
-        for t in &nll_sums[1..] {
-            total_nll = (total_nll + t)?;
-        }
-        let loss = (total_nll * (1.0 / total_weight as f64))?;
-        let loss_val = loss.to_dtype(DType::F32)?.to_scalar::<f32>()?;
-
-        let grads = loss.backward()?;
-        match self.grads.take() {
-            None => self.grads = Some(grads),
-            Some(mut acc) => {
-                acc.extend(grads)?;
-                self.grads = Some(acc);
+        // Accumulate gradients one example at a time, projecting `lm_head` ONLY on
+        // supervised positions (`weights[i] > 0.0`) so large vocabularies (152K/248K)
+        // never materialize prompt-position logits.
+        for datum in data {
+            let active_pos = active_positions(&datum.weights);
+            if active_pos.is_empty() {
+                continue;
             }
+            let n = datum.model_input.len();
+            let n_active = active_pos.len();
+            let active_targets: Vec<u32> = active_pos
+                .iter()
+                .map(|&i| datum.target_tokens[i as usize])
+                .collect();
+            let active_weights: Vec<f32> = active_pos
+                .iter()
+                .map(|&i| datum.weights[i as usize])
+                .collect();
+
+            let input = Tensor::from_slice(datum.model_input.to_ints(), (1, n), &self.device)?;
+            let targets = Tensor::from_slice(&active_targets, (n_active,), &self.device)?;
+            let weights = Tensor::from_slice(&active_weights, (n_active,), &self.device)?;
+
+            // (1, n, hidden) -> (n_active, hidden) -> (n_active, vocab)
+            let hs = self.model.forward_hidden(&input)?;
+            let (_b, _seq, h) = hs.dims3()?;
+            let hs_flat = hs.reshape((n, h))?;
+            let hs_active = select_positions(&hs_flat, &active_pos, &self.device)?;
+            let logits = self.model.project_lm_head(&hs_active)?;
+
+            let item_nll = crate::loss::masked_nll_sum(&logits, &targets, &weights)?;
+            let scaled_loss = (item_nll * inv_w)?;
+            total_loss_val += scaled_loss.to_dtype(DType::F32)?.to_scalar::<f32>()?;
+
+            let grads = scaled_loss.backward()?;
+            self.accumulate_var_grads(grads)?;
+            self.device.synchronize()?;
         }
 
         let mut out = ForwardBackwardOutput {
-            loss: loss_val,
+            loss: total_loss_val,
             num_tokens: total_weight as usize,
             ..Default::default()
         };
-        out.metrics.insert("loss".into(), loss_val);
+        out.metrics.insert("loss".into(), total_loss_val);
         Ok(out)
     }
 
@@ -207,8 +241,38 @@ impl TrainingClient {
         Ok(self.model.forward_base(input_ids)?)
     }
 
+    /// Logits for ONLY the selected token positions (`positions` in `0..seq`) from the current
+    /// student (base + LoRA + optional STE QAT), detached. Shape: `(positions.len(), vocab)`.
+    pub fn forward_logits_at(
+        &self,
+        input_ids: &Tensor,
+        positions: &[u32],
+    ) -> anyhow::Result<Tensor> {
+        let hs = self.model.forward_hidden(input_ids)?.detach();
+        let (_b, n, h) = hs.dims3()?;
+        let flat = hs.reshape((n, h))?;
+        let selected = select_positions(&flat, positions, &self.device)?;
+        Ok(self.model.project_lm_head(&selected)?.detach())
+    }
+
+    /// Logits for ONLY the selected token positions (`positions` in `0..seq`) from ONLY the
+    /// untouched frozen base weights (LoRA OFF, QAT OFF), detached. Shape: `(positions.len(), vocab)`.
+    pub fn forward_base_logits_at(
+        &self,
+        input_ids: &Tensor,
+        positions: &[u32],
+    ) -> anyhow::Result<Tensor> {
+        let hs = self.model.forward_base_hidden(input_ids)?;
+        let (_b, n, h) = hs.dims3()?;
+        let flat = hs.reshape((n, h))?;
+        let selected = select_positions(&flat, positions, &self.device)?;
+        Ok(self.model.project_lm_head(&selected)?.detach())
+    }
+
     /// Forward with grad, compute mask-weighted CE + temperature-scaled forward KL against
-    /// detached `teacher_logits`, and backward. Gradients accumulate until [`Self::optim_step`].
+    /// detached `teacher_logits` on supervised positions only, and backward.
+    /// Accepts either compact `(n_active, vocab)` or full-sequence `(1, seq, vocab)` / `(seq, vocab)`
+    /// `teacher_logits`. Gradients accumulate (variables only) until [`Self::optim_step`].
     pub fn forward_backward_kl(
         &mut self,
         data: &[Datum],
@@ -245,15 +309,45 @@ impl TrainingClient {
 
         // Accumulate gradients one example at a time so only one autograd graph is live on GPU.
         for (datum, t_logits_raw) in data.iter().zip(teacher_logits.iter()) {
+            let active_pos = active_positions(&datum.weights);
+            if active_pos.is_empty() {
+                continue;
+            }
             let n = datum.model_input.len();
-            let input = Tensor::from_slice(datum.model_input.to_ints(), (1, n), &self.device)?;
-            let targets = Tensor::from_slice(datum.target_tokens.as_slice(), (n,), &self.device)?;
-            let weights = Tensor::from_slice(datum.weights.as_slice(), (n,), &self.device)?;
+            let n_active = active_pos.len();
+            let active_targets: Vec<u32> = active_pos
+                .iter()
+                .map(|&i| datum.target_tokens[i as usize])
+                .collect();
+            let active_weights: Vec<f32> = active_pos
+                .iter()
+                .map(|&i| datum.weights[i as usize])
+                .collect();
 
-            let s_logits = self.model.forward(&input)?;
+            let input = Tensor::from_slice(datum.model_input.to_ints(), (1, n), &self.device)?;
+            let targets = Tensor::from_slice(&active_targets, (n_active,), &self.device)?;
+            let weights = Tensor::from_slice(&active_weights, (n_active,), &self.device)?;
+
+            // Project `lm_head` ONLY on supervised positions (`weights[i] > 0.0`).
+            let hs = self.model.forward_hidden(&input)?;
+            let (_b, _seq, h) = hs.dims3()?;
+            let hs_flat = hs.reshape((n, h))?;
+            let hs_active = select_positions(&hs_flat, &active_pos, &self.device)?;
+            let s_logits = self.model.project_lm_head(&hs_active)?;
             let vocab = s_logits.dim(D::Minus1)?;
-            let s_logits = s_logits.reshape((n, vocab))?;
-            let t_logits = t_logits_raw.detach().reshape((n, vocab))?;
+
+            let t_raw = t_logits_raw.detach();
+            let t_rows = t_raw.elem_count() / vocab;
+            let t_logits = if t_rows == n_active {
+                t_raw.reshape((n_active, vocab))?
+            } else if t_rows == n {
+                let t_full = t_raw.reshape((n, vocab))?;
+                select_positions(&t_full, &active_pos, &self.device)?
+            } else {
+                anyhow::bail!(
+                    "teacher_logits row count ({t_rows}) matches neither active positions ({n_active}) nor sequence length ({n})"
+                );
+            };
 
             // If the dataset explicitly separates `kl_lock: true` anchor rows from CE target rows,
             // apply ONLY KL on anchor rows and ONLY CE on target rows so the frozen teacher's
@@ -283,13 +377,7 @@ impl TrainingClient {
             total_kl += kl_sum;
 
             let grads = scaled_loss.backward()?;
-            match self.grads.take() {
-                None => self.grads = Some(grads),
-                Some(mut acc) => {
-                    acc.extend(grads)?;
-                    self.grads = Some(acc);
-                }
-            }
+            self.accumulate_var_grads(grads)?;
             // Flush GPU command buffers between examples so Metal/CUDA immediately
             // reclaim per-example autograd intermediates instead of accumulating across the batch.
             self.device.synchronize()?;
@@ -501,4 +589,178 @@ fn argmax(logits: &[f32]) -> u32 {
             }
         })
         .0 as u32
+}
+
+/// Indices of token positions with strictly positive loss weight.
+fn active_positions(weights: &[f32]) -> Vec<u32> {
+    weights
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &w)| (w > 0.0).then_some(i as u32))
+        .collect()
+}
+
+/// Index-select rows along dim 0, avoiding a copy when `positions` is already `0..rows`.
+fn select_positions(tensor: &Tensor, positions: &[u32], device: &Device) -> anyhow::Result<Tensor> {
+    let rows = tensor.dim(0)?;
+    if positions.len() == rows && positions.iter().enumerate().all(|(i, &p)| p as usize == i) {
+        return Ok(tensor.clone());
+    }
+    let idx = Tensor::from_slice(positions, (positions.len(),), device)?;
+    Ok(tensor.index_select(&idx, 0)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{HashMap, HashSet};
+
+    use super::*;
+    use crate::config::ModelConfig;
+    use crate::loader::BaseModel;
+    use crate::model::Weights;
+
+    fn tiny_client() -> TrainingClient {
+        let dev = Device::Cpu;
+        let dtype = DType::F32;
+        let cfg = ModelConfig {
+            model_type: None,
+            vocab_size: 32,
+            hidden_size: 16,
+            intermediate_size: 32,
+            num_hidden_layers: 1,
+            num_attention_heads: 4,
+            num_key_value_heads: Some(2),
+            head_dim: Some(4),
+            rms_norm_eps: 1e-5,
+            rope_theta: 10000.0,
+            max_position_embeddings: 32,
+            tie_word_embeddings: true,
+            layer_types: Vec::new(),
+            full_attention_interval: None,
+            attn_output_gate: false,
+            partial_rotary_factor: None,
+            rope_parameters: None,
+            linear_conv_kernel_dim: None,
+            linear_key_head_dim: None,
+            linear_num_key_heads: None,
+            linear_num_value_heads: None,
+            linear_value_head_dim: None,
+        };
+        let mut m: HashMap<String, Tensor> = HashMap::new();
+        m.insert(
+            "model.embed_tokens.weight".into(),
+            Tensor::randn(0f32, 0.5f32, (32, 16), &dev).unwrap(),
+        );
+        let mut put = |name: &str, out: usize, inp: usize| {
+            m.insert(
+                name.to_string(),
+                Tensor::randn(0f32, 0.1f32, (out, inp), &dev).unwrap(),
+            );
+        };
+        put("model.layers.0.self_attn.q_proj.weight", 16, 16);
+        put("model.layers.0.self_attn.k_proj.weight", 8, 16);
+        put("model.layers.0.self_attn.v_proj.weight", 8, 16);
+        put("model.layers.0.self_attn.o_proj.weight", 16, 16);
+        put("model.layers.0.mlp.gate_proj.weight", 32, 16);
+        put("model.layers.0.mlp.up_proj.weight", 32, 16);
+        put("model.layers.0.mlp.down_proj.weight", 16, 32);
+        m.insert(
+            "model.layers.0.input_layernorm.weight".into(),
+            Tensor::ones((16,), dtype, &dev).unwrap(),
+        );
+        m.insert(
+            "model.layers.0.post_attention_layernorm.weight".into(),
+            Tensor::ones((16,), dtype, &dev).unwrap(),
+        );
+        m.insert(
+            "model.norm.weight".into(),
+            Tensor::ones((16,), dtype, &dev).unwrap(),
+        );
+        let tok_json = r#"{
+            "version": "1.0", "truncation": null, "padding": null, "added_tokens": [],
+            "normalizer": null, "pre_tokenizer": {"type": "Whitespace"}, "post_processor": null,
+            "decoder": null,
+            "model": {"type": "WordLevel", "vocab": {"<unk>":0,"<bos>":1,"<eos>":2,"a":3,"b":4,"c":5}, "unk_token": "<unk>"}
+        }"#;
+        let base = BaseModel {
+            config: cfg,
+            tokenizer: tok_json.parse().unwrap(),
+            weights: Weights::new(m, dtype, dev.clone()),
+            bos_token_id: Some(1),
+            eos_token_id: Some(2),
+        };
+        let lora = LoraConfig {
+            rank: 4,
+            alpha: 8.0,
+            target_modules: LoraConfig::default_target_modules(),
+            ..LoraConfig::default()
+        };
+        create_lora_training_client_from_engine(base, lora, dev, dtype).unwrap()
+    }
+
+    #[test]
+    fn retains_only_varmap_gradients_and_matches_compact_vs_full_teacher_logits() {
+        let mut client = tiny_client();
+        let var_ids: HashSet<_> = client
+            .varmap
+            .all_vars()
+            .into_iter()
+            .map(|v| v.as_tensor().id())
+            .collect();
+
+        // Masked prompt (weights 0, 0) + supervised completion (weights 1, 1).
+        let datum = Datum {
+            model_input: ModelInput::from_ints(vec![1, 3, 4, 5]),
+            target_tokens: vec![3, 4, 5, 2],
+            weights: vec![0.0, 0.0, 1.0, 1.0],
+            kl_lock: false,
+        };
+
+        // 1. SFT forward_backward retains ONLY trainable VarMap tensors in self.grads.
+        let _ = client.forward_backward(std::slice::from_ref(&datum)).unwrap();
+        let stored_ids: HashSet<_> = client
+            .grads
+            .as_ref()
+            .unwrap()
+            .get_ids()
+            .copied()
+            .collect();
+        assert!(!stored_ids.is_empty());
+        assert!(
+            stored_ids.is_subset(&var_ids),
+            "non-variable gradients leaked into client.grads: {} stored vs {} vars",
+            stored_ids.len(),
+            var_ids.len()
+        );
+        client.grads = None;
+
+        // 2. Compact teacher_logits (2, vocab) vs full teacher_logits (1, 4, vocab) produce identical loss.
+        let input = Tensor::from_slice(&[1u32, 3, 4, 5], (1, 4), client.device()).unwrap();
+        let full_t = client.forward_base_logits(&input).unwrap();
+        let compact_t = client.forward_base_logits_at(&input, &[2, 3]).unwrap();
+        assert_eq!(compact_t.dims(), &[2, 32]);
+
+        let out_full = client
+            .forward_backward_kl(std::slice::from_ref(&datum), &[full_t], 1.0, 1.0, 1.5)
+            .unwrap();
+        let kl_stored_ids: HashSet<_> = client
+            .grads
+            .as_ref()
+            .unwrap()
+            .get_ids()
+            .copied()
+            .collect();
+        assert!(kl_stored_ids.is_subset(&var_ids));
+        client.grads = None;
+
+        let out_compact = client
+            .forward_backward_kl(std::slice::from_ref(&datum), &[compact_t], 1.0, 1.0, 1.5)
+            .unwrap();
+        assert!(
+            (out_full.loss - out_compact.loss).abs() < 1e-5,
+            "full={} vs compact={}",
+            out_full.loss,
+            out_compact.loss
+        );
+    }
 }
