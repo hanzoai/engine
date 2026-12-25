@@ -19,7 +19,7 @@
 
 use std::collections::HashMap;
 
-use hanzo_ml::rocm_backend::rocm_rs::hip::bindings as hip;
+use hanzo_ml::rocm_backend::{rocm_rs::hip::bindings as hip, GraphBuffers};
 use hanzo_ml::{DType, Device, DeviceLocation, RocmDevice, Tensor, Var};
 
 use crate::models::qsa;
@@ -57,6 +57,9 @@ pub(crate) struct RocmGraphHandle {
     /// Kept alive so the captured stream outlives the graph; the device owns the
     /// real stream, this is the handle we replay onto.
     device: RocmDevice,
+    /// What the capture allocated. Fields drop after `drop` has destroyed the graph, and
+    /// only then may the pool recycle these.
+    _buffers: GraphBuffers,
 }
 
 // The raw HIP graph/exec pointers are only ever touched on the owning device's
@@ -88,7 +91,7 @@ impl RocmGraphHandle {
     /// Ends capture on the device stream and instantiates the executable graph.
     /// Returns `Ok(None)` if capture produced no graph (caller falls back to
     /// eager). Mirrors `CudaGraphHandle::end_capture`.
-    pub(crate) fn end_capture(device: &RocmDevice) -> hanzo_ml::Result<Option<Self>> {
+    fn end_capture(device: &RocmDevice, buffers: GraphBuffers) -> hanzo_ml::Result<Option<Self>> {
         let stream = device.stream().as_raw();
         let mut graph: hip::hipGraph_t = std::ptr::null_mut();
         let result = unsafe { hip::hipStreamEndCapture(stream, &mut graph) };
@@ -116,6 +119,7 @@ impl RocmGraphHandle {
             graph,
             exec,
             device: device.clone(),
+            _buffers: buffers,
         }))
     }
 
@@ -643,7 +647,7 @@ pub(crate) fn zen6_rocm_decode_graphs_enabled() -> bool {
 /// drain a failed capture leaves the stream invalidated and the next eager launch
 /// fails with `hipErrorStreamCaptureInvalidated`. Mirrors `end_cuda_capture_discard`
 /// but adds the explicit reset the ROCm runtime needs.
-pub(crate) fn end_rocm_capture_discard(device: &RocmDevice) {
+fn end_rocm_capture_discard(device: &RocmDevice) {
     let stream = device.stream().as_raw();
     unsafe {
         // A capture invalidated mid-flight (e.g. by hipErrorStreamCaptureImplicit)
@@ -680,7 +684,7 @@ pub(crate) fn end_rocm_capture_discard(device: &RocmDevice) {
 }
 
 /// Begins capture on the device stream in RELAXED mode.
-pub(crate) fn begin_rocm_capture(device: &RocmDevice) -> hanzo_ml::Result<()> {
+fn begin_rocm_capture(device: &RocmDevice) -> hanzo_ml::Result<()> {
     let stream = device.stream().as_raw();
     let result = unsafe { hip::hipStreamBeginCapture(stream, ROCM_CAPTURE_MODE_RELAXED) };
     if result != hip::hipError_t_hipSuccess {
@@ -693,11 +697,52 @@ pub(crate) fn begin_rocm_capture(device: &RocmDevice) -> hanzo_ml::Result<()> {
 
 /// Extracts the [`RocmDevice`] from a hanzo-ml [`Device`], or errors if it is not
 /// a ROCm device.
-pub(crate) fn rocm_device(device: &Device) -> hanzo_ml::Result<RocmDevice> {
+fn rocm_device(device: &Device) -> hanzo_ml::Result<RocmDevice> {
     match device {
         Device::Rocm(d) => Ok(d.clone()),
         _ => hanzo_ml::bail!("ROCm decode graph expected a ROCm device"),
     }
+}
+
+/// Captures `forward` into an instantiated + uploaded [`RocmGraphHandle`] that owns
+/// the buffers the capture allocated, under the GDN capture-mode guard. On any
+/// failure the aborted stream capture is discarded and drained before its buffers
+/// are recycled so subsequent eager execution never sees
+/// `hipErrorStreamCaptureInvalidated`.
+pub(crate) fn capture_rocm_graph(
+    device: &Device,
+    forward: impl FnOnce() -> hanzo_ml::Result<Tensor>,
+) -> hanzo_ml::Result<(RocmGraphHandle, Tensor)> {
+    let device = rocm_device(device)?;
+    let buffers = device.graph_buffers();
+    let gdn_capture_guard = crate::models::gdn::enter_graph_capture();
+
+    begin_rocm_capture(&device)?;
+    let logits = match forward() {
+        Ok(logits) => logits,
+        Err(err) => {
+            end_rocm_capture_discard(&device);
+            return Err(err);
+        }
+    };
+
+    buffers.close();
+
+    let graph = match RocmGraphHandle::end_capture(&device, buffers) {
+        Ok(Some(graph)) => graph,
+        Ok(None) => {
+            let _ = device.synchronize();
+            return Err(hanzo_ml::Error::msg("ROCm graph capture returned no graph"));
+        }
+        Err(err) => {
+            end_rocm_capture_discard(&device);
+            return Err(err);
+        }
+    };
+    drop(gdn_capture_guard);
+
+    graph.upload()?;
+    Ok((graph, logits))
 }
 
 fn device_location_sort_key(location: &DeviceLocation) -> (u8, usize) {
