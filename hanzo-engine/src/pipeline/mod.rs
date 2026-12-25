@@ -25,7 +25,7 @@ mod normal;
 mod paths;
 mod processing;
 mod response;
-#[cfg(feature = "rocm")]
+#[cfg(any(feature = "rocm", test))]
 pub(crate) mod rocm_graph;
 pub(crate) mod sampling;
 mod speech;

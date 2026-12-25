@@ -39,6 +39,8 @@ use crate::pipeline::metal_graph::{
     metal_decode_graphs_enabled, MetalDecodeGraphKey, MetalDecodeGraphMetadataBuffers,
     METAL_DECODE_GRAPH_CACHE_CAPACITY,
 };
+#[cfg(feature = "rocm")]
+use crate::pipeline::rocm_graph::{normal::NormalRocmDecodeGraphState, rocm_decode_graphs_enabled};
 use crate::pipeline::sampling::sample_and_add_toks;
 use crate::pipeline::text_models_inputs_processor::{make_prompt_chunk, InputMetadata};
 #[cfg(any(feature = "cuda", feature = "metal"))]
@@ -75,7 +77,7 @@ use std::borrow::Cow;
 use std::env;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-#[cfg(any(feature = "cuda", feature = "metal"))]
+#[cfg(any(feature = "cuda", feature = "metal", feature = "rocm"))]
 use std::sync::Mutex as StdMutex;
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
@@ -99,6 +101,8 @@ pub struct NormalPipeline {
     cuda_decode_graph: StdMutex<CudaDecodeGraphState>,
     #[cfg(feature = "metal")]
     metal_decode_graph: StdMutex<MetalDecodeGraphState>,
+    #[cfg(feature = "rocm")]
+    rocm_decode_graph: StdMutex<NormalRocmDecodeGraphState>,
     // For full UQFF serialization
     template_filename: Option<PathBuf>,
     generation_config: Option<PathBuf>,
@@ -1198,6 +1202,14 @@ impl Loader for NormalLoader {
             cuda_decode_graphs_enabled(),
             model.cuda_decode_graph_single_seq_only(),
         );
+        #[cfg(feature = "rocm")]
+        info!(
+            "rocm_decode_graph eligibility: model={} eligible={} enabled={} single_seq_only={}",
+            self.model_id,
+            model.supports_rocm_decode_graphs(),
+            rocm_decode_graphs_enabled(),
+            model.rocm_decode_graph_single_seq_only(),
+        );
         admission_lease.commit();
         Ok(Arc::new(Mutex::new(NormalPipeline {
             model,
@@ -1239,6 +1251,8 @@ impl Loader for NormalLoader {
             cuda_decode_graph: StdMutex::new(CudaDecodeGraphState::default()),
             #[cfg(feature = "metal")]
             metal_decode_graph: StdMutex::new(MetalDecodeGraphState::default()),
+            #[cfg(feature = "rocm")]
+            rocm_decode_graph: StdMutex::new(NormalRocmDecodeGraphState::default()),
             template_filename: paths.get_template_filename().clone(),
             generation_config: paths.get_gen_conf_filename().cloned(),
             generation_defaults,
@@ -1396,6 +1410,12 @@ impl MetadataMixin for NormalPipeline {
                 .entries
                 .clear();
         }
+        #[cfg(feature = "rocm")]
+        crate::pipeline::rocm_graph::normal::cleanup(
+            &self.rocm_decode_graph,
+            &self.model_id,
+            self.model.as_ref(),
+        );
     }
     fn get_metadata(&self) -> Arc<GeneralMetadata> {
         self.metadata.clone()
@@ -1476,7 +1496,7 @@ impl crate::speculative::driver::SpeculativePipelineExt for NormalPipeline {
     }
 }
 
-#[cfg(any(feature = "cuda", feature = "metal"))]
+#[cfg(any(feature = "cuda", feature = "metal", feature = "rocm"))]
 impl NormalPipeline {
     fn draft_needs_target_hiddens(&self) -> bool {
         self.draft_proposer
@@ -2081,7 +2101,7 @@ impl Pipeline for NormalPipeline {
             latent_edits,
             latent_edit_recorders,
         } = *inputs.downcast().expect("Downcast failed.");
-        #[cfg(any(feature = "cuda", feature = "metal"))]
+        #[cfg(any(feature = "cuda", feature = "metal", feature = "rocm"))]
         let dynamic_memory = latent_edits.iter().any(Option::is_some)
             || memory_scopes.iter().any(|s| s.session.is_some());
         #[cfg(feature = "metal")]
@@ -2165,6 +2185,47 @@ impl Pipeline for NormalPipeline {
                     if let Ok(mut state) = self.cuda_decode_graph.lock() {
                         state.eager_steps += 1;
                     }
+                }
+
+                #[cfg(feature = "rocm")]
+                if !return_raw_logits && !dynamic_memory {
+                    let decode_scope = memory_scopes
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(crate::memory::RequestMemoryScope::public_only);
+                    let decode_pinned_snapshot = memory_snapshots.first().and_then(|s| s.as_ref());
+                    match crate::pipeline::rocm_graph::normal::try_forward(
+                        &self.rocm_decode_graph,
+                        self.model.as_ref(),
+                        &self.metadata,
+                        &self.forward_telemetry,
+                        self.draft_needs_target_hiddens(),
+                        &input_ids,
+                        &prior,
+                        &seqlen_offsets,
+                        &context_lens,
+                        &position_ids,
+                        paged_attn_meta.as_ref().map(|(a, b)| (a.clone(), b)),
+                        &flash_meta,
+                        decode_pinned_snapshot,
+                        &decode_scope,
+                        &passes,
+                        &adapter_skus,
+                    ) {
+                        Ok(Some(logits)) => {
+                            return Ok(ForwardInputsResult::CausalGeneration { logits })
+                        }
+                        Ok(None) => {}
+                        Err(err) => crate::pipeline::rocm_graph::normal::disable(
+                            &self.rocm_decode_graph,
+                            &err,
+                        ),
+                    }
+                }
+
+                #[cfg(feature = "rocm")]
+                if input_ids.dims().len() == 2 && input_ids.dims()[1] == 1 {
+                    crate::pipeline::rocm_graph::normal::record_eager_step(&self.rocm_decode_graph);
                 }
 
                 #[cfg(feature = "metal")]

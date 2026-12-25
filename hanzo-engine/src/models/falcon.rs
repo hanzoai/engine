@@ -724,7 +724,7 @@ impl NormalModel for Model {
     fn config(&self) -> &ModelConfigMetadata {
         &self.cfg
     }
-    #[cfg(any(feature = "cuda", feature = "metal"))]
+    #[cfg(any(feature = "cuda", feature = "metal", feature = "rocm", test))]
     fn supports_cuda_decode_graphs(&self) -> bool {
         // ALiBi builds a host-shaped mask each step, so keep it off the position-invariant fast path.
         self.alibi_slopes.is_none()

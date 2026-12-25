@@ -4813,7 +4813,7 @@ impl crate::pipeline::NormalModel for ModelWeights {
     fn supports_qsa_sliding_window(&self) -> bool {
         self.has_qsa()
     }
-    #[cfg(any(feature = "cuda", feature = "metal"))]
+    #[cfg(any(feature = "cuda", feature = "metal", feature = "rocm", test))]
     fn supports_cuda_decode_graphs(&self) -> bool {
         #[cfg(feature = "cuda")]
         {
@@ -4824,35 +4824,39 @@ impl crate::pipeline::NormalModel for ModelWeights {
             false
         }
     }
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "rocm", test))]
+    fn supports_rocm_decode_graphs(&self) -> bool {
+        crate::pipeline::rocm_graph::zen6_rocm_decode_graphs_enabled()
+    }
+    #[cfg(any(feature = "cuda", feature = "rocm", test))]
     fn can_use_cuda_decode_graph(&self, seqlen_offsets: &[usize]) -> bool {
         self.can_use_decode_graph(seqlen_offsets)
     }
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "rocm", test))]
     fn cuda_decode_graph_single_seq_only(&self) -> bool {
         false
     }
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
     fn active_recurrent_slot(&self) -> Option<usize> {
         self.active_recurrent_slot()
     }
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
     fn active_recurrent_state_indices(&self) -> Option<Tensor> {
         self.active_recurrent_state_indices()
     }
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
     fn recurrent_pool_generation(&self) -> u64 {
         self.recurrent_pool_generation()
     }
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "rocm", test))]
     fn effective_decode_passes(&self, passes: &[usize]) -> usize {
         self.effective_decode_passes(passes)
     }
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "rocm", test))]
     fn qsa_decode_graph_config(&self) -> Option<crate::models::qsa::Config> {
         self.qsa_config()
     }
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
     fn compute_decode_ngram_embed(
         &self,
         prior: &[Vec<u32>],
@@ -4869,21 +4873,21 @@ impl crate::pipeline::NormalModel for ModelWeights {
             scope,
         )?))
     }
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "rocm", test))]
     fn decode_graph_ineligible_reason(
         &self,
         seqlen_offsets: &[usize],
     ) -> Option<crate::models::zen7_telemetry::DecodeGraphFallbackReason> {
         self.decode_graph_ineligible_reason(seqlen_offsets)
     }
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
     fn pin_decode_personalization(
         &self,
         adapter_skus: &[Option<String>],
     ) -> Result<crate::models::zen7_adapters::Zen7PersonalizationPin> {
         self.pin_decode_personalization(adapter_skus)
     }
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
     fn forward_decode_graph(
         &self,
         input_ids: &Tensor,
@@ -4914,7 +4918,7 @@ impl crate::pipeline::NormalModel for ModelWeights {
             )
         }
     }
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
     fn advance_hybrid_seqlen_offset(&self, seqlen_offsets: &[usize], passes: usize) {
         self.advance_hybrid_seqlen_offset(seqlen_offsets, passes);
     }

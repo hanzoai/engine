@@ -650,7 +650,7 @@ impl NormalModel for Model {
     fn config(&self) -> &ModelConfigMetadata {
         &self.cfg
     }
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "rocm", test))]
     fn supports_cuda_decode_graphs(&self) -> bool {
         true
     }

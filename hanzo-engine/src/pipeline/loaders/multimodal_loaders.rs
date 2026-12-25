@@ -111,6 +111,24 @@ pub trait MultimodalModel: IsqModel + AnyMoeBaseModelMixin + SpeculativeTargetMi
     fn supports_cuda_decode_graphs(&self) -> bool {
         false
     }
+    /// Whether this model is safe to run under the ROCm HIP decode-graph capture path.
+    /// Defaults to [`Self::supports_cuda_decode_graphs`] so decoders vetted as
+    /// position-invariant for CUDA are eligible on ROCm too; override to `false`
+    /// for models with ROCm-specific hazards.
+    #[allow(dead_code)]
+    fn supports_rocm_decode_graphs(&self) -> bool {
+        self.supports_cuda_decode_graphs()
+    }
+    /// Dynamic per-step eligibility check for ROCm HIP decode graphs.
+    #[allow(dead_code)]
+    fn can_use_rocm_decode_graph(&self, _seqlen_offsets: &[usize]) -> bool {
+        true
+    }
+    /// Whether ROCm HIP decode graph capture/replay is restricted to batch size 1.
+    #[allow(dead_code)]
+    fn rocm_decode_graph_single_seq_only(&self) -> bool {
+        false
+    }
 }
 
 pub trait MultimodalModelLoader: IsqModelLoader + Send + Sync + DeviceMappedModelLoader {

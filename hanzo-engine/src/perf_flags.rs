@@ -50,7 +50,7 @@ static CUDA_GRAPHS_ENABLED: OnceLock<bool> = OnceLock::new();
 static CUDA_PREFILL_GRAPHS_ENABLED: OnceLock<bool> = OnceLock::new();
 #[cfg(feature = "metal")]
 static METAL_GRAPHS_ENABLED: OnceLock<bool> = OnceLock::new();
-#[cfg(feature = "rocm")]
+#[cfg(any(feature = "rocm", test))]
 static ROCM_GRAPHS_ENABLED: OnceLock<bool> = OnceLock::new();
 static FLASHINFER_DECODE_ENABLED: OnceLock<bool> = OnceLock::new();
 #[allow(dead_code)]
@@ -105,7 +105,7 @@ pub(crate) fn metal_graphs_enabled() -> bool {
     *METAL_GRAPHS_ENABLED.get_or_init(|| resolve("METAL_GRAPHS", Some("GRAPHS"), true))
 }
 
-#[cfg(feature = "rocm")]
+#[cfg(any(feature = "rocm", test))]
 pub(crate) fn rocm_graphs_enabled() -> bool {
     // Default on, and coherent/bit-exact (token-for-token identical to graphs-off on the same
     // prompt+seed). The decode forward captures into a hipGraph cleanly; all per-token state is
@@ -318,6 +318,55 @@ mod tests {
         // ENGINE_OVERLAP_SCHED=0 takes top precedence for A/B benchmarking.
         std::env::set_var("ENGINE_OVERLAP_SCHED", "0");
         assert!(!resolve("OVERLAP_SCHED", None, true));
+
+        for k in keys {
+            std::env::remove_var(k);
+        }
+    }
+
+    #[test]
+    fn rocm_graphs_flag_defaults_on_and_respects_overrides() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let keys = [
+            "ENGINE_ROCM_GRAPHS",
+            "ROCM_GRAPHS",
+            "HANZO_ROCM_GRAPHS",
+            "ENGINE_GRAPHS",
+            "GRAPHS",
+            "HANZO_GRAPHS",
+            "ENGINE_PERF",
+            "PERF",
+            "HANZO_PERF",
+        ];
+        for k in keys {
+            std::env::remove_var(k);
+        }
+
+        // Autotuned default is enabled.
+        assert!(resolve("ROCM_GRAPHS", Some("GRAPHS"), true));
+
+        // Master PERF=0 disables ROCm graphs.
+        std::env::set_var("PERF", "0");
+        assert!(!resolve("ROCM_GRAPHS", Some("GRAPHS"), true));
+
+        // Concept GRAPHS=0 disables ROCm graphs independently.
+        std::env::remove_var("PERF");
+        std::env::set_var("GRAPHS", "0");
+        assert!(!resolve("ROCM_GRAPHS", Some("GRAPHS"), true));
+
+        // Backend ROCM_GRAPHS=1 overrides GRAPHS=0.
+        std::env::set_var("ROCM_GRAPHS", "1");
+        assert!(resolve("ROCM_GRAPHS", Some("GRAPHS"), true));
+
+        // Bare ROCM_GRAPHS=0 disables ROCm graphs.
+        std::env::set_var("ROCM_GRAPHS", "0");
+        assert!(!resolve("ROCM_GRAPHS", Some("GRAPHS"), true));
+
+        // ENGINE_ROCM_GRAPHS takes top precedence.
+        std::env::set_var("ENGINE_ROCM_GRAPHS", "1");
+        assert!(resolve("ROCM_GRAPHS", Some("GRAPHS"), true));
+        std::env::set_var("ENGINE_ROCM_GRAPHS", "0");
+        assert!(!resolve("ROCM_GRAPHS", Some("GRAPHS"), true));
 
         for k in keys {
             std::env::remove_var(k);

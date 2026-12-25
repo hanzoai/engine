@@ -27,6 +27,10 @@ use crate::pipeline::cuda_graph::{
 use crate::pipeline::llg::build_llg_factory;
 use crate::pipeline::loaders::auto_device_map;
 use crate::pipeline::loaders::QuantizationConfigShim;
+#[cfg(feature = "rocm")]
+use crate::pipeline::rocm_graph::{
+    multimodal::MultimodalRocmDecodeGraphState, rocm_decode_graphs_enabled,
+};
 use crate::pipeline::sampling::sample_and_add_toks;
 use crate::pipeline::text_models_inputs_processor::{make_prompt_chunk, InputMetadata};
 #[cfg(feature = "cuda")]
@@ -67,7 +71,7 @@ use std::borrow::Cow;
 use std::env;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 use std::sync::Mutex as StdMutex;
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
@@ -91,6 +95,8 @@ pub struct MultimodalPipeline {
     organization: IsqOrganization,
     #[cfg(feature = "cuda")]
     cuda_decode_graph: StdMutex<MultimodalCudaDecodeGraphState>,
+    #[cfg(feature = "rocm")]
+    rocm_decode_graph: StdMutex<MultimodalRocmDecodeGraphState>,
 
     // For full UQFF serialization
     template_filename: Option<PathBuf>,
@@ -986,6 +992,14 @@ impl Loader for MultimodalLoader {
         let eos = calculate_eos_tokens(&chat_template, gen_conf.as_ref(), &tokenizer);
         let llg_factory = build_llg_factory(tokenizer.clone(), eos.first().copied())?;
         let sliding_window = model.config().sliding_window;
+        #[cfg(feature = "rocm")]
+        info!(
+            "rocm_decode_graph eligibility: model={} eligible={} enabled={} single_seq_only={}",
+            self.model_id,
+            model.supports_rocm_decode_graphs(),
+            rocm_decode_graphs_enabled(),
+            model.rocm_decode_graph_single_seq_only(),
+        );
         admission_lease.commit();
         Ok(Arc::new(Mutex::new(MultimodalPipeline {
             model,
@@ -1018,6 +1032,8 @@ impl Loader for MultimodalLoader {
             organization: self.config.organization,
             #[cfg(feature = "cuda")]
             cuda_decode_graph: StdMutex::new(MultimodalCudaDecodeGraphState::default()),
+            #[cfg(feature = "rocm")]
+            rocm_decode_graph: StdMutex::new(MultimodalRocmDecodeGraphState::default()),
             template_filename: paths.get_template_filename().clone(),
             generation_config: paths.get_gen_conf_filename().cloned(),
             generation_defaults,
@@ -1163,6 +1179,12 @@ impl MetadataMixin for MultimodalPipeline {
                 .entries
                 .clear();
         }
+        #[cfg(feature = "rocm")]
+        crate::pipeline::rocm_graph::multimodal::cleanup(
+            &self.rocm_decode_graph,
+            &self.model_id,
+            self.model.as_ref(),
+        );
     }
     fn tokenizer(&self) -> Option<Arc<Tokenizer>> {
         Some(self.tokenizer.clone())
@@ -1431,6 +1453,31 @@ impl Pipeline for MultimodalPipeline {
                 Ok(None) => {}
                 Err(err) => self.disable_cuda_decode_graph(&err),
             }
+        }
+        #[cfg(feature = "rocm")]
+        if !return_raw_logits && pixel_values.is_none() {
+            match crate::pipeline::rocm_graph::multimodal::try_forward(
+                &self.rocm_decode_graph,
+                self.model.as_ref(),
+                &self.metadata,
+                &self.forward_telemetry,
+                &input_ids,
+                &seqlen_offsets,
+                &context_lens,
+                &position_ids,
+                paged_attn_meta.as_ref().map(|(a, b)| (a.clone(), *b)),
+                &flash_meta,
+            ) {
+                Ok(Some(logits)) => return Ok(ForwardInputsResult::CausalGeneration { logits }),
+                Ok(None) => {}
+                Err(err) => {
+                    crate::pipeline::rocm_graph::multimodal::disable(&self.rocm_decode_graph, &err)
+                }
+            }
+        }
+        #[cfg(feature = "rocm")]
+        if input_ids.dims().len() == 2 && input_ids.dims()[1] == 1 {
+            crate::pipeline::rocm_graph::multimodal::record_eager_step(&self.rocm_decode_graph);
         }
         let mut ctx = ModelForwardContext::new(
             &seqlen_offsets,
