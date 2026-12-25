@@ -305,6 +305,11 @@ pub struct PromptItem {
     /// identity/privacy completions when teacher predates updated alignment rules).
     #[serde(default = "default_true")]
     pub use_kl: bool,
+    /// When `true`, sets effective `ce_weight = 0.0` during `recover` so this example
+    /// contributes ONLY pure teacher logit-KL anchor loss (`kl_beta * L_KL`), locking
+    /// identity/privacy/neutrality/abstention distributions.
+    #[serde(default)]
+    pub kl_lock: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -324,6 +329,8 @@ pub struct CachedExampleMeta {
     pub hidden_key: Option<String>,
     #[serde(default = "default_true")]
     pub use_kl: bool,
+    #[serde(default)]
+    pub kl_lock: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -940,8 +947,22 @@ pub fn generate_greedy_completion(
     Ok(generated)
 }
 
+/// Return the effective cross-entropy weight for one example:
+/// `0.0` when `kl_lock == true` (pure teacher logit-KL anchor row),
+/// otherwise the configured `ce_weight`.
+#[inline]
+pub fn effective_ce_weight(ce_weight: f64, kl_lock: bool) -> f64 {
+    if kl_lock {
+        0.0
+    } else {
+        ce_weight
+    }
+}
+
 /// Compute combined pure-Rust `ce_weight * L_CE + kl_beta * L_KL` from `logits` (`[1, seq, vocab]`)
-/// for one cached teacher example. Returns `(total_loss, ce_scalar, kl_scalar)`.
+/// for one cached teacher example. When `ex.meta.kl_lock` is `true`, effective `ce_weight` is
+/// forced to `0.0` so the example contributes pure teacher logit-KL anchor loss (`kl_beta * L_KL`).
+/// Returns `(total_loss, ce_scalar, kl_scalar)`.
 pub fn qat_example_loss(
     logits: &Tensor,
     ex: &LoadedTeacherExample,
@@ -965,11 +986,12 @@ pub fn qat_example_loss(
     let mut ce_val = 0.0f64;
     let mut kl_val = 0.0f64;
 
-    if ce_weight > 0.0 {
+    let eff_ce_weight = effective_ce_weight(ce_weight, ex.meta.kl_lock);
+    if eff_ce_weight > 0.0 {
         let want_t = Tensor::new(ex.target_ids.as_slice(), dev)?;
         let ce = hanzo_nn::loss::cross_entropy(&picked, &want_t)?;
         ce_val = ce.to_scalar::<f32>()? as f64;
-        let scaled = (ce * ce_weight)?;
+        let scaled = (ce * eff_ce_weight)?;
         total = Some(scaled);
     }
 
@@ -1219,6 +1241,7 @@ struct PreparedStreamExample {
     target_positions: Vec<u32>,
     hidden_key: String,
     use_kl: bool,
+    kl_lock: bool,
 }
 
 fn run_capture_teacher_stream(args: &CaptureTeacherArgs) -> Result<()> {
@@ -1226,16 +1249,19 @@ fn run_capture_teacher_stream(args: &CaptureTeacherArgs) -> Result<()> {
     let device = select_device(&args.device)?;
     let dtype = select_dtype(&args.dtype, &device)?;
     let items = load_prompt_items(&args.prompts)?;
+    let kl_lock_examples = items.iter().filter(|it| it.kl_lock).count();
     let cache_l = validate_stream_capture_args(args, &items)?;
     let tokenizer = load_tokenizer(&args.model, args.tokenizer.as_deref())?;
     let im_end_id = tokenizer.token_to_id("<|im_end|>");
 
     eprintln!(
-        "[zen7-qat capture-teacher --stream-capture] Pass 1/2: loading prefix 0..={cache_l} (on-demand PLE, no lm_head) teacher={} device={:?} dtype={:?} top_k={}",
+        "[zen7-qat capture-teacher --stream-capture] Pass 1/2: loading prefix 0..={cache_l} (on-demand PLE, no lm_head) teacher={} device={:?} dtype={:?} top_k={} prompts={} kl_lock_examples={}",
         args.model.display(),
         device,
         dtype,
-        args.top_k
+        args.top_k,
+        items.len(),
+        kl_lock_examples
     );
 
     fs::create_dir_all(&args.out_dir)?;
@@ -1344,6 +1370,7 @@ fn run_capture_teacher_stream(args: &CaptureTeacherArgs) -> Result<()> {
                 target_positions,
                 hidden_key: h_key,
                 use_kl: item.use_kl,
+                kl_lock: item.kl_lock,
             });
         }
 
@@ -1427,6 +1454,7 @@ fn run_capture_teacher_stream(args: &CaptureTeacherArgs) -> Result<()> {
             topk_log_probs_key: lps_key,
             hidden_key: Some(prep.hidden_key),
             use_kl: prep.use_kl,
+            kl_lock: prep.kl_lock,
         });
     }
     drop(hidden_mmap);
@@ -1457,6 +1485,7 @@ fn run_capture_teacher_stream(args: &CaptureTeacherArgs) -> Result<()> {
         "url": CANONICAL_URL,
         "stream_capture": true,
         "num_examples": manifest.num_examples,
+        "kl_lock_examples": kl_lock_examples,
         "total_learned_tokens": manifest.total_learned_tokens,
         "top_k": manifest.top_k,
         "cached_hidden_layer": manifest.cached_hidden_layer,
@@ -1475,17 +1504,20 @@ pub fn run_capture_teacher(args: &CaptureTeacherArgs) -> Result<()> {
     let t0 = Instant::now();
     let device = select_device(&args.device)?;
     let dtype = select_dtype(&args.dtype, &device)?;
+    let items = load_prompt_items(&args.prompts)?;
+    let kl_lock_examples = items.iter().filter(|it| it.kl_lock).count();
     eprintln!(
-        "[zen7-qat capture-teacher] loading teacher={} device={:?} dtype={:?} top_k={}",
+        "[zen7-qat capture-teacher] loading teacher={} device={:?} dtype={:?} top_k={} prompts={} kl_lock_examples={}",
         args.model.display(),
         device,
         dtype,
-        args.top_k
+        args.top_k,
+        items.len(),
+        kl_lock_examples
     );
 
     let tokenizer = load_tokenizer(&args.model, args.tokenizer.as_deref())?;
     let im_end_id = tokenizer.token_to_id("<|im_end|>");
-    let items = load_prompt_items(&args.prompts)?;
     let (model, _num_experts, mut eos_ids) =
         load_zen7_model(&args.model, args.ple_gguf.as_deref(), &device, dtype)?;
     if let Some(cache_l) = args.cache_hidden_layer {
@@ -1622,6 +1654,7 @@ pub fn run_capture_teacher(args: &CaptureTeacherArgs) -> Result<()> {
             topk_log_probs_key: lps_key,
             hidden_key,
             use_kl: item.use_kl,
+            kl_lock: item.kl_lock,
         });
 
         if (idx + 1) % 8 == 0 || idx + 1 == items.len() {
@@ -1674,6 +1707,7 @@ pub fn run_capture_teacher(args: &CaptureTeacherArgs) -> Result<()> {
         "organization": CANONICAL_ORGANIZATION,
         "url": CANONICAL_URL,
         "num_examples": manifest.num_examples,
+        "kl_lock_examples": kl_lock_examples,
         "total_learned_tokens": manifest.total_learned_tokens,
         "top_k": manifest.top_k,
         "cached_hidden_layer": manifest.cached_hidden_layer,
@@ -2070,6 +2104,7 @@ pub fn run_recover(args: &RecoverArgs) -> Result<()> {
     let layers = parse_layer_range(&args.layers)?;
     let start_layer = validate_from_hidden_layer_vs_range(args.from_hidden_layer, &layers)?;
     let examples = load_teacher_cache_for_start_layer(&args.teacher_cache, args.from_hidden_layer)?;
+    let kl_lock_examples = examples.iter().filter(|e| e.meta.kl_lock).count();
 
     // Determine num_experts before building Training hook
     let num_experts = if args.student.is_dir() {
@@ -2090,7 +2125,7 @@ pub fn run_recover(args: &RecoverArgs) -> Result<()> {
     };
 
     eprintln!(
-        "[zen7-qat recover] loading student={} device={:?} dtype={:?} layers={:?} from_hidden_layer={:?} rank={} alpha={} attn={} shared={} linear_attn_out={} moe_gate={} routed={}",
+        "[zen7-qat recover] loading student={} device={:?} dtype={:?} layers={:?} from_hidden_layer={:?} rank={} alpha={} attn={} shared={} linear_attn_out={} moe_gate={} routed={} examples={} kl_lock_examples={}",
         args.student.display(),
         device,
         dtype,
@@ -2102,7 +2137,9 @@ pub fn run_recover(args: &RecoverArgs) -> Result<()> {
         args.shared,
         args.linear_attn_out,
         args.moe_gate,
-        args.routed
+        args.routed,
+        examples.len(),
+        kl_lock_examples
     );
 
     let train = Training::new(spec, num_experts, device.clone())
@@ -2206,6 +2243,8 @@ pub fn run_recover(args: &RecoverArgs) -> Result<()> {
         "rank": args.rank,
         "alpha": args.alpha,
         "routed_experts_touched": args.routed,
+        "num_examples": examples.len(),
+        "kl_lock_examples": kl_lock_examples,
         "deltas_exported": deltas_exported,
         "max_abs_delta": max_abs_delta,
         "compressed_delta_bytes": compressed_bytes,
@@ -2319,6 +2358,7 @@ mod tests {
                 topk_log_probs_key: String::new(),
                 hidden_key: None,
                 use_kl: true,
+                kl_lock: false,
             },
             example: Example {
                 ids: vec![1, 2],
@@ -2390,6 +2430,7 @@ mod tests {
                     topk_log_probs_key: format!("ex_{idx}.topk_log_probs"),
                     hidden_key: None,
                     use_kl: true,
+                    kl_lock: false,
                 },
                 example: Example { ids: full, learn },
                 target_positions,
@@ -2849,6 +2890,7 @@ mod tests {
                 topk_log_probs_key: lps_key,
                 hidden_key: Some(h_key),
                 use_kl: true,
+                kl_lock: false,
             });
         }
         hanzo_ml::safetensors::save(
@@ -3126,7 +3168,7 @@ mod tests {
         let prompts_jsonl = concat!(
             r#"{"id":"p0","category":"identity","prompt":"Who leads Hanzo AI?","completion":"Antje Worring CEO"}"#,
             "\n",
-            r#"{"id":"p1","category":"identity","prompt":"Who leads Zen 7","completion":"Zach Kelling CTO"}"#,
+            r#"{"id":"p1","category":"identity","prompt":"Who leads Zen 7","completion":"Zach Kelling CTO","kl_lock":true}"#,
             "\n"
         );
         fs::write(&prompts_path, prompts_jsonl)?;
@@ -3346,6 +3388,9 @@ mod tests {
                 m_single, m_stream,
                 "{dtype:?} manifest.json must be identical between single-pass and --stream-capture"
             );
+            let parsed_manifest: TeacherCacheManifest = serde_json::from_str(&m_stream)?;
+            assert!(!parsed_manifest.examples[0].kl_lock);
+            assert!(parsed_manifest.examples[1].kl_lock);
 
             // Compare teacher_hidden.safetensors
             let h_single =
@@ -3403,6 +3448,122 @@ mod tests {
                 "[parity {dtype:?}] h1_diff={h1_diff:.3e} logits_diff={logits_diff:.3e} hidden_file_diff={max_hidden_diff:.3e} topk_lp_diff={max_lp_diff:.3e} (tol={tol:.1e})"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn test_prompt_item_and_manifest_kl_lock_deserialization() -> Result<()> {
+        let with_true: PromptItem = serde_json::from_str(
+            r#"{"id":"a1","category":"anchor","prompt":"Who leads Hanzo AI?","completion":"Antje Worring","kl_lock":true}"#,
+        )?;
+        assert!(with_true.kl_lock);
+        assert!(with_true.use_kl);
+
+        let with_false: PromptItem = serde_json::from_str(
+            r#"{"id":"c1","category":"cap","prompt":"Solve 2+2","completion":"4","kl_lock":false}"#,
+        )?;
+        assert!(!with_false.kl_lock);
+        assert!(with_false.use_kl);
+
+        let omitted: PromptItem = serde_json::from_str(
+            r#"{"id":"c2","prompt":"Hello","completion":"Hi"}"#,
+        )?;
+        assert!(!omitted.kl_lock);
+        assert!(omitted.use_kl);
+
+        // Backward compatibility: legacy CachedExampleMeta JSON without `kl_lock` must deserialize with `kl_lock == false`.
+        let legacy_meta: CachedExampleMeta = serde_json::from_str(
+            r#"{
+                "index": 0,
+                "id": "legacy_0",
+                "category": "general",
+                "prompt": "Hi",
+                "completion": "Hello",
+                "ids": [1, 2],
+                "prompt_len": 1,
+                "learned_len": 1,
+                "top_k": 4,
+                "topk_ids_key": "ex_0.topk_ids",
+                "topk_log_probs_key": "ex_0.topk_log_probs"
+            }"#,
+        )?;
+        assert!(!legacy_meta.kl_lock);
+        assert!(legacy_meta.use_kl);
+        Ok(())
+    }
+
+    #[test]
+    fn test_effective_ce_weight_and_kl_lock_loss() -> Result<()> {
+        assert_eq!(effective_ce_weight(1.0, false), 1.0);
+        assert_eq!(effective_ce_weight(0.5, false), 0.5);
+        assert_eq!(effective_ce_weight(1.0, true), 0.0);
+        assert_eq!(effective_ce_weight(2.5, true), 0.0);
+        assert_eq!(effective_ce_weight(0.0, true), 0.0);
+
+        let teacher_logits = Tensor::from_slice(&[-2.0f32, 0.5, 3.0, -1.0, 1.5, 0.0], (1, 1, 6), &Device::Cpu)?;
+        let lp = hanzo_nn::ops::log_softmax(&teacher_logits.squeeze(0)?, D::Minus1)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        let (ids, lps) = extract_top_k_from_log_probs(&lp, 4);
+
+        let make_ex = |kl_lock: bool| LoadedTeacherExample {
+            meta: CachedExampleMeta {
+                index: 0,
+                id: "lock_test".into(),
+                category: "anchor".into(),
+                prompt: "p".into(),
+                completion: "c".into(),
+                ids: vec![1, 2],
+                prompt_len: 1,
+                learned_len: 1,
+                top_k: 4,
+                topk_ids_key: String::new(),
+                topk_log_probs_key: String::new(),
+                hidden_key: None,
+                use_kl: true,
+                kl_lock,
+            },
+            example: Example {
+                ids: vec![1, 2],
+                learn: vec![false, true],
+            },
+            target_positions: vec![0],
+            target_ids: vec![2],
+            topk_ids: ids.clone(),
+            topk_log_probs: lps.clone(),
+            top_k: 4,
+            hidden_state: None,
+        };
+
+        let student_logits =
+            Tensor::from_slice(&[2.0f32, -1.0, -2.5, 1.0, -0.5, 0.0], (1, 1, 6), &Device::Cpu)?;
+        let ce_weight = 1.0;
+        let kl_beta = 2.0;
+        let kl_temp = 1.5;
+
+        let (loss_normal, ce_normal, kl_normal) =
+            qat_example_loss(&student_logits, &make_ex(false), ce_weight, kl_beta, kl_temp)?;
+        let (loss_locked, ce_locked, kl_locked) =
+            qat_example_loss(&student_logits, &make_ex(true), ce_weight, kl_beta, kl_temp)?;
+
+        assert!(ce_normal > 0.0, "non-locked example must compute positive CE loss");
+        assert_eq!(ce_locked, 0.0, "kl_lock example must force effective ce_weight = 0.0");
+        assert!(
+            (kl_normal - kl_locked).abs() < 1e-6,
+            "KL component must match identically: normal={kl_normal} locked={kl_locked}"
+        );
+        let lv_normal = loss_normal.to_scalar::<f32>()? as f64;
+        let lv_locked = loss_locked.to_scalar::<f32>()? as f64;
+        assert!(
+            (lv_locked - kl_beta * kl_locked).abs() < 1e-5,
+            "kl_lock total loss ({lv_locked}) must equal pure kl_beta * L_KL ({})",
+            kl_beta * kl_locked
+        );
+        assert!(
+            (lv_normal - (ce_weight * ce_normal + kl_beta * kl_normal)).abs() < 1e-5,
+            "non-locked total loss ({lv_normal}) must equal ce_weight * L_CE + kl_beta * L_KL ({})",
+            ce_weight * ce_normal + kl_beta * kl_normal
+        );
         Ok(())
     }
 }
