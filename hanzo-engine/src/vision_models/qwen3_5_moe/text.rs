@@ -863,8 +863,16 @@ impl Qwen3_5MoeTextModel {
             }
         }
         let xs = xs.to_device(&self.device)?;
-        let xs = xs.apply(&self.norm)?;
         let xs = ctx.logits(&xs)?;
+        if let Some((_, logits)) = crate::models::zen6_nvfp4_fused::try_fused_rms_norm_single(
+            &xs,
+            None,
+            crate::models::zen6_nvfp4_fused::NormSpec::from_gemma(&self.norm),
+            self.lm_head.as_ref(),
+        )? {
+            return Ok(logits);
+        }
+        let xs = xs.apply(&self.norm)?;
         self.lm_head.forward(&xs)
     }
 

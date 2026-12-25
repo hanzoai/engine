@@ -879,46 +879,127 @@ impl FusedMoe {
                 held("down_proj", bank("down_proj", &[], h, ff)?, ff, h),
             ]))
         };
-        let banks = if let Some(q) = quant
-            .as_ref()
-            .filter(|q| matches!(q, hanzo_quant::QuantizedConfig::Afq { .. }))
-        {
-            if vb.pp("switch_mlp.gate_proj").contains_tensor("scales") {
-                Banks::Quant([
-                    hanzo_quant::AfqLayer::afq_packed_linear_b(
-                        e,
-                        h,
-                        ff,
-                        q,
-                        false,
-                        vb.pp("switch_mlp.gate_proj"),
-                    )?,
-                    hanzo_quant::AfqLayer::afq_packed_linear_b(
-                        e,
-                        h,
-                        ff,
-                        q,
-                        false,
-                        vb.pp("switch_mlp.up_proj"),
-                    )?,
-                    hanzo_quant::AfqLayer::afq_packed_linear_b(
-                        e,
-                        ff,
-                        h,
-                        q,
-                        false,
-                        vb.pp("switch_mlp.down_proj"),
-                    )?,
-                ])
-            } else {
-                load_nvfp4_banks(&vb.pp("experts"))?
+        let unquant_bank = |w: Tensor| -> Result<Arc<dyn QuantMethod>> {
+            Ok(Arc::new(hanzo_quant::UnquantLinear::new(
+                QuantMethodConfig::Unquantized(hanzo_nn::Linear::new(w, None)),
+            )?))
+        };
+        let load_unquant_stacked = |experts: &hanzo_quant::ShardedVarBuilder| -> Result<Banks> {
+            let mut gu = experts.get_unchecked_dtype("gate_up_proj", dtype)?;
+            let gu_dims = gu.dims3()?;
+            if gu_dims == (e, h, 2 * ff) && h != 2 * ff {
+                gu = gu.transpose(1, 2)?.contiguous()?;
+            } else if gu_dims != (e, 2 * ff, h) {
+                hanzo_ml::bail!(
+                    "{}.gate_up_proj shape {:?} does not match [{e}, {}, {h}]",
+                    experts.prefix(),
+                    gu_dims,
+                    2 * ff
+                );
             }
+            let gate = gu.narrow(1, 0, ff)?.contiguous()?;
+            let up = gu.narrow(1, ff, ff)?.contiguous()?;
+            let mut down = experts.get_unchecked_dtype("down_proj", dtype)?;
+            let down_dims = down.dims3()?;
+            if down_dims == (e, ff, h) && h != ff {
+                down = down.transpose(1, 2)?.contiguous()?;
+            } else if down_dims != (e, h, ff) {
+                hanzo_ml::bail!(
+                    "{}.down_proj shape {:?} does not match [{e}, {h}, {ff}]",
+                    experts.prefix(),
+                    down_dims
+                );
+            }
+            Ok(Banks::Quant([
+                unquant_bank(gate)?,
+                unquant_bank(up)?,
+                unquant_bank(down)?,
+            ]))
+        };
+        let load_unquant_per_expert = |experts: &hanzo_quant::ShardedVarBuilder| -> Result<Banks> {
+            let stack_proj = |proj: &str, out_dim: usize, in_dim: usize| -> Result<Tensor> {
+                let mut rows = Vec::with_capacity(e);
+                for idx in 0..e {
+                    rows.push(experts.pp(idx).pp(proj).get_with_hints_dtype(
+                        (out_dim, in_dim),
+                        "weight",
+                        Default::default(),
+                        dtype,
+                    )?);
+                }
+                Tensor::stack(&rows, 0)?.contiguous()
+            };
+            Ok(Banks::Quant([
+                unquant_bank(stack_proj("gate_proj", ff, h)?)?,
+                unquant_bank(stack_proj("up_proj", ff, h)?)?,
+                unquant_bank(stack_proj("down_proj", h, ff)?)?,
+            ]))
+        };
+        let experts_vb = vb.pp("experts");
+        let trellis_banks = match quant.as_ref() {
+            Some(q) if q.is_oqh_trellis() => {
+                crate::models::zen6_trellis::TrellisExpertBank::try_load(vb, e, h, ff, q, dtype)?
+            }
+            _ => None,
+        };
+        let banks = if let Some(tbank) = trellis_banks {
+            Banks::Quant(tbank.into_quant_banks())
+        } else if let Some(q) = quant
+            .as_ref()
+            .filter(|q| {
+                matches!(
+                    q,
+                    hanzo_quant::QuantizedConfig::Afq { .. }
+                        | hanzo_quant::QuantizedConfig::OqhTrellis { .. }
+                )
+            })
+            .filter(|_| vb.pp("switch_mlp.gate_proj").contains_tensor("scales"))
+        {
+            Banks::Quant([
+                hanzo_quant::AfqLayer::afq_packed_linear_b(
+                    e,
+                    h,
+                    ff,
+                    q,
+                    false,
+                    vb.pp("switch_mlp.gate_proj"),
+                )?,
+                hanzo_quant::AfqLayer::afq_packed_linear_b(
+                    e,
+                    h,
+                    ff,
+                    q,
+                    false,
+                    vb.pp("switch_mlp.up_proj"),
+                )?,
+                hanzo_quant::AfqLayer::afq_packed_linear_b(
+                    e,
+                    ff,
+                    h,
+                    q,
+                    false,
+                    vb.pp("switch_mlp.down_proj"),
+                )?,
+            ])
+        } else if experts_vb.contains_tensor("gate_up_proj")
+            && experts_vb.contains_tensor("down_proj")
+        {
+            load_unquant_stacked(&experts_vb)?
+        } else if experts_vb
+            .pp(0)
+            .pp("gate_proj")
+            .contains_tensor("weight_scale")
+        {
+            load_nvfp4_banks(&experts_vb)?
+        } else if experts_vb.pp(0).pp("gate_proj").contains_tensor("weight") {
+            load_unquant_per_expert(&experts_vb)?
         } else {
-            load_nvfp4_banks(&vb.pp("experts"))?
+            load_nvfp4_banks(&experts_vb)?
         };
         // The shared expert runs inside the served MoE custom op, where the
         // standalone QuantFP8 kernel quantizes its inputs (amax div.full 448): a block-FP8
-        // projection takes the Eager quantizer, anything else loads through `quant`.
+        // projection takes the Eager quantizer, anything else loads through `quant` when
+        // quantized tensors are present or unquantized otherwise.
         let shared = |i: usize, o: usize, name: &str| -> Result<Arc<dyn QuantMethod>> {
             let p = vb.pp(name);
             if p.contains_tensor("weight_scale_inv") {
@@ -938,8 +1019,14 @@ impl FusedMoe {
                     hanzo_quant::quantize::Fp8Mode::Eager,
                 )?;
                 Ok(hanzo_quant::projection::wrap(&p.prefix(), i, o, layer))
-            } else {
+            } else if p.contains_tensor("scales")
+                || p.contains_tensor("weight_scale")
+                || p.contains_tensor("weight_packed")
+                || p.contains_tensor("trellis_tiles")
+            {
                 lin(i, o, quant, name)
+            } else {
+                lin(i, o, &None, name)
             }
         };
         // The shared expert's intermediate width is its gate_proj's rows.
@@ -949,24 +1036,35 @@ impl FusedMoe {
                 .get_unchecked_dtype("shared_expert.gate_proj.weight_scale_inv", DType::F32)
                 .map(|s| s.dim(0).map(|b| b * 128))
                 .unwrap_or(Ok(ff))?
+        } else if host_vb.contains_tensor("shared_expert.gate_proj.row_scales") {
+            host_vb
+                .get_unchecked_dtype("shared_expert.gate_proj.row_scales", DType::F32)
+                .and_then(|w| w.dim(0))
+                .unwrap_or(ff)
         } else if host_vb.contains_tensor("shared_expert.gate_proj.scales") {
             host_vb
                 .get_unchecked_dtype("shared_expert.gate_proj.weight", DType::U32)
                 .and_then(|w| w.dim(0))
                 .unwrap_or(ff)
+        } else if host_vb.contains_tensor("shared_expert.gate_proj.weight") {
+            host_vb
+                .get_unchecked_dtype("shared_expert.gate_proj.weight", dtype)
+                .and_then(|w| w.dim(0))
+                .unwrap_or(ff)
         } else {
             ff
         };
-        let gate_quant = if vb.pp("gate").contains_tensor("scales") {
+        let gate_quant = if crate::models::zen6_trellis::has_oqh_quant_tensors(&vb.pp("gate")) {
             quant
         } else {
             &None
         };
-        let sgate_quant = if vb.pp("shared_expert_gate").contains_tensor("scales") {
-            quant
-        } else {
-            &None
-        };
+        let sgate_quant =
+            if crate::models::zen6_trellis::has_oqh_quant_tensors(&vb.pp("shared_expert_gate")) {
+                quant
+            } else {
+                &None
+            };
         let shared_gate_proj = shared(h, sff, "shared_expert.gate_proj")?;
         let shared_up_proj = shared(h, sff, "shared_expert.up_proj")?;
         let shared_gate_up_proj = if !hanzo_quant::projection::training() {
@@ -1525,11 +1623,53 @@ impl FusedMoe {
                     }
                     out
                 } else {
-                    let mut g = gate.gather_forward(gate_in, &ids)?;
+                    let (mut g, mut u) =
+                        if let (Some(g_nv), Some(u_nv)) = (gate.as_nvfp4(), up.as_nvfp4()) {
+                            let shared_gs = (!gate_in.track_op()
+                                && self.gate_exps_had.is_some() == self.up_exps_had.is_some())
+                            .then(|| {
+                                let gs_g = g_nv.stacked_activation_gs()?;
+                                let gs_u = u_nv.stacked_activation_gs()?;
+                                (gs_g.to_bits() == gs_u.to_bits()).then_some(gs_g)
+                            })
+                            .flatten();
+                            if let Some(gs) = shared_gs {
+                                let k = gate_in.dim(D::Minus1)?;
+                                let rows = gate_in.elem_count() / k;
+                                let input_has_topk_dim = rows > ids.dim(0)?;
+                                let (codes, scales) =
+                                    hanzo_quant::quantize::nvfp4(&gate_in.reshape((rows, k))?, gs)?;
+                                (
+                                    g_nv.gather_forward_prequantized(
+                                        &codes,
+                                        &scales,
+                                        &ids,
+                                        input_has_topk_dim,
+                                        gate_in.dtype(),
+                                    )?,
+                                    u_nv.gather_forward_prequantized(
+                                        &codes,
+                                        &scales,
+                                        &ids,
+                                        input_has_topk_dim,
+                                        up_in.dtype(),
+                                    )?,
+                                )
+                            } else {
+                                (
+                                    gate.gather_forward(gate_in, &ids)?,
+                                    up.gather_forward(up_in, &ids)?,
+                                )
+                            }
+                        } else {
+                            (
+                                gate.gather_forward(gate_in, &ids)?,
+                                up.gather_forward(up_in, &ids)?,
+                            )
+                        };
                     if let Some(d) = gate_delta {
                         g = (g + d.apply_routed(gate_in, &ids)?)?;
                     }
-                    let mut u = up.gather_forward(up_in, &ids)?;
                     if let Some(d) = up_delta {
                         u = (u + d.apply_routed(up_in, &ids)?)?;
                     }
@@ -1676,22 +1816,63 @@ impl FusedMoe {
         } else {
             xs
         };
+        let has_gate_up_delta = deltas.is_some_and(|(layer_idx, bundles)| {
+            crate::models::zen7_adapters::any_compressed_delta_target(
+                bundles,
+                layer_idx,
+                CompressedDeltaTarget::SharedExpertGate,
+            ) || crate::models::zen7_adapters::any_compressed_delta_target(
+                bundles,
+                layer_idx,
+                CompressedDeltaTarget::SharedExpertUp,
+            )
+        });
         let (g, u) = if let (Some(ref gate_up), true) = (
             &self.shared_gate_up_proj,
             self.shexp_gate_had.is_none() && self.shexp_up_had.is_none(),
         ) {
             let gu = gate_up.forward(xs)?;
             let half = gu.dim(D::Minus1)? / 2;
-            (
-                gu.narrow(D::Minus1, 0, half)?.contiguous()?,
-                gu.narrow(D::Minus1, half, half)?.contiguous()?,
-            )
+            let g_view = gu.narrow(D::Minus1, 0, half)?;
+            let u_view = gu.narrow(D::Minus1, half, half)?;
+            if has_gate_up_delta {
+                (g_view.contiguous()?, u_view.contiguous()?)
+            } else {
+                (g_view, u_view)
+            }
+        } else if self.shexp_gate_had.is_none() && self.shexp_up_had.is_none() {
+            if let Some(gu) = crate::models::zen6_nvfp4_fused::try_shared_nvfp4_pair(
+                xs,
+                &*self.shared_gate_proj,
+                &*self.shared_up_proj,
+            )? {
+                gu
+            } else {
+                (
+                    self.shared_gate_proj.forward(gate_in)?,
+                    self.shared_up_proj.forward(up_in)?,
+                )
+            }
         } else {
             (
                 self.shared_gate_proj.forward(gate_in)?,
                 self.shared_up_proj.forward(up_in)?,
             )
         };
+        self.finish_shared_from_gu(xs, g, u, batch, seq_len, deltas)
+    }
+
+    fn finish_shared_from_gu(
+        &self,
+        xs: &Tensor,
+        g: Tensor,
+        u: Tensor,
+        batch: usize,
+        seq_len: usize,
+        deltas: Option<(usize, &[crate::models::zen7_adapters::RowDeltaStack])>,
+    ) -> Result<Tensor> {
+        use hanzo_quant::CompressedDeltaTarget;
+
         let g = Self::apply_2d_batch_compressed_delta(
             xs,
             g,
@@ -1710,6 +1891,8 @@ impl FusedMoe {
         )?;
         if self.router_dtype == DType::F32 {
             // GGUF: matching qwen3_next SparseMoeBlock.
+            let g = g.contiguous()?;
+            let u = u.contiguous()?;
             let act_unrot = crate::ops::mul_and_act(&g, &u, crate::layers::Activation::Silu)?;
             let act = match &self.shexp_down_had {
                 Some(had) => had.forward(&act_unrot)?,
@@ -1731,28 +1914,62 @@ impl FusedMoe {
         // Served: SiluAndMul in f32 with one rounding; `sigmoid(gate)` and its product with the
         // expert each rounded, as the eager module inside moe_forward_shared computes them.
         let dtype = xs.dtype();
-        let act_unrot = if xs.device().is_metal() {
-            crate::ops::mul_and_act(
-                &g.to_dtype(dtype)?,
-                &u.to_dtype(dtype)?,
-                crate::layers::Activation::Silu,
-            )?
+        let has_down_delta = deltas.is_some_and(|(layer_idx, bundles)| {
+            crate::models::zen7_adapters::any_compressed_delta_target(
+                bundles,
+                layer_idx,
+                CompressedDeltaTarget::SharedExpertDown,
+            )
+        });
+        let out = if self.shexp_down_had.is_none() && !has_down_delta {
+            let g_dt = if g.dtype() == dtype {
+                g
+            } else {
+                g.to_dtype(dtype)?
+            };
+            let u_dt = if u.dtype() == dtype {
+                u
+            } else {
+                u.to_dtype(dtype)?
+            };
+            if let Some(fused_out) = crate::models::zen6_nvfp4_fused::try_fused_swiglu_nvfp4_down(
+                &g_dt,
+                &u_dt,
+                &*self.shared_down_proj,
+            )? {
+                fused_out.to_dtype(dtype)?
+            } else {
+                let g_c = g_dt.contiguous()?;
+                let u_c = u_dt.contiguous()?;
+                let act_unrot = if xs.device().is_metal() {
+                    crate::ops::mul_and_act(&g_c, &u_c, crate::layers::Activation::Silu)?
+                } else {
+                    swiglu_rounded(&g_c, &u_c, dtype)?
+                };
+                self.shared_down_proj.forward(&act_unrot)?.to_dtype(dtype)?
+            }
         } else {
-            swiglu_rounded(&g.to_dtype(dtype)?, &u.to_dtype(dtype)?, dtype)?
+            let g_c = g.to_dtype(dtype)?.contiguous()?;
+            let u_c = u.to_dtype(dtype)?.contiguous()?;
+            let act_unrot = if xs.device().is_metal() {
+                crate::ops::mul_and_act(&g_c, &u_c, crate::layers::Activation::Silu)?
+            } else {
+                swiglu_rounded(&g_c, &u_c, dtype)?
+            };
+            let act = match &self.shexp_down_had {
+                Some(had) => had.forward(&act_unrot)?,
+                None => act_unrot.clone(),
+            };
+            let out = self.shared_down_proj.forward(&act)?.to_dtype(dtype)?;
+            Self::apply_2d_batch_compressed_delta(
+                &act_unrot,
+                out,
+                batch,
+                seq_len,
+                deltas,
+                CompressedDeltaTarget::SharedExpertDown,
+            )?
         };
-        let act = match &self.shexp_down_had {
-            Some(had) => had.forward(&act_unrot)?,
-            None => act_unrot.clone(),
-        };
-        let out = self.shared_down_proj.forward(&act)?.to_dtype(dtype)?;
-        let out = Self::apply_2d_batch_compressed_delta(
-            &act_unrot,
-            out,
-            batch,
-            seq_len,
-            deltas,
-            CompressedDeltaTarget::SharedExpertDown,
-        )?;
         let gate = sigmoid(
             &self
                 .shared_gate_batched(xs, batch, seq_len, false)?
@@ -1760,6 +1977,138 @@ impl FusedMoe {
         )?
         .to_dtype(dtype)?;
         out.broadcast_mul(&gate)
+    }
+
+    /// Fused `post_attention_layernorm (+ residual) -> NVFP4` for MoE blocks on Blackwell SM12x.
+    ///
+    /// Computes `(res_out, normed, shared_gate_out, shared_up_out)` in ONE fused
+    /// `RMSNorm (+ residual) -> NVFP4` launch + shared-expert pre-quantized GEMM(s), completes
+    /// the shared expert via `try_fused_swiglu_nvfp4_down` when eligible, and runs router +
+    /// routed experts on `normed` passing the pre-computed `shared` tensor. Fails closed
+    /// (`Ok(None)`) without mutating `attn_out` whenever any guard is unmet.
+    pub(crate) fn forward_with_nvfp4_norm(
+        &self,
+        attn_out: &Tensor,
+        residual: Option<&Tensor>,
+        norm: crate::models::zen6_nvfp4_fused::NormSpec<'_>,
+        adapter: Option<(
+            usize,
+            &crate::models::zen7_adapters::LoadedSwitchLinearAdapter,
+        )>,
+    ) -> Result<Option<(Option<Tensor>, Tensor)>> {
+        self.forward_with_nvfp4_norm_with_policy(attn_out, residual, norm, adapter, true)
+    }
+
+    pub(crate) fn forward_with_nvfp4_norm_with_policy(
+        &self,
+        attn_out: &Tensor,
+        residual: Option<&Tensor>,
+        norm: crate::models::zen6_nvfp4_fused::NormSpec<'_>,
+        adapter: Option<(
+            usize,
+            &crate::models::zen7_adapters::LoadedSwitchLinearAdapter,
+        )>,
+        require_native: bool,
+    ) -> Result<Option<(Option<Tensor>, Tensor)>> {
+        if self.shexp_gate_had.is_some() || self.shexp_up_had.is_some() {
+            return Ok(None);
+        }
+        let Ok((batch, seq_len, hidden_dim)) = attn_out.dims3() else {
+            return Ok(None);
+        };
+        let original_dtype = attn_out.dtype();
+        let (res_out, normed, g_2d, u_2d) = if let Some(ref gate_up) = self.shared_gate_up_proj {
+            let Some((res_out, normed, gu)) =
+                crate::models::zen6_nvfp4_fused::try_fused_rms_norm_single_with_norm_and_policy(
+                    attn_out,
+                    residual,
+                    norm,
+                    &**gate_up,
+                    require_native,
+                )?
+            else {
+                return Ok(None);
+            };
+            let gu_2d = gu.reshape((batch * seq_len, gu.dim(D::Minus1)?))?;
+            let half = gu_2d.dim(1)? / 2;
+            (
+                res_out,
+                normed,
+                gu_2d.narrow(1, 0, half)?,
+                gu_2d.narrow(1, half, half)?,
+            )
+        } else {
+            let Some((res_out, normed, g, u)) =
+                crate::models::zen6_nvfp4_fused::try_fused_rms_norm_pair_with_norm_and_policy(
+                    attn_out,
+                    residual,
+                    norm,
+                    &*self.shared_gate_proj,
+                    &*self.shared_up_proj,
+                    require_native,
+                )?
+            else {
+                return Ok(None);
+            };
+            let g_2d = g.reshape((batch * seq_len, g.dim(D::Minus1)?))?;
+            let u_2d = u.reshape((batch * seq_len, u.dim(D::Minus1)?))?;
+            (res_out, normed, g_2d, u_2d)
+        };
+
+        let normed_2d = normed.reshape((batch * seq_len, hidden_dim))?;
+        let shared = self.finish_shared_from_gu(&normed_2d, g_2d, u_2d, batch, seq_len, None)?;
+        let xs_rot = match self.gate_exps_had.as_ref().or(self.up_exps_had.as_ref()) {
+            Some(had) => Some(had.forward(&normed_2d)?),
+            None => None,
+        };
+        let logits = self.logits_batched(&normed_2d, batch, seq_len)?;
+        let (ids, weights) = self.route(&logits)?;
+        let out = self.experts_with_rot(
+            &normed_2d,
+            xs_rot.as_ref(),
+            &ids,
+            &weights,
+            Some(&shared),
+            adapter,
+        )?;
+        let ffn_out = out
+            .reshape((batch, seq_len, hidden_dim))?
+            .to_dtype(original_dtype)?;
+        Ok(Some((res_out, ffn_out)))
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_test_parts(
+        gate: Arc<dyn QuantMethod>,
+        banks: Banks,
+        shared_gate: Arc<dyn QuantMethod>,
+        shared_gate_proj: Arc<dyn QuantMethod>,
+        shared_up_proj: Arc<dyn QuantMethod>,
+        shared_gate_up_proj: Option<Arc<dyn QuantMethod>>,
+        shared_down_proj: Arc<dyn QuantMethod>,
+        num_experts_per_tok: usize,
+        router_dtype: DType,
+    ) -> Self {
+        Self {
+            gate: Gemm::Quant(gate),
+            banks,
+            shared_gate: Gemm::Quant(shared_gate),
+            shared_gate_proj,
+            shared_up_proj,
+            shared_gate_up_proj,
+            shared_down_proj,
+            norm_topk_prob: true,
+            num_experts_per_tok,
+            layer: 0,
+            router_dtype,
+            gate_exps_had: None,
+            up_exps_had: None,
+            down_exps_had: None,
+            shexp_gate_had: None,
+            shexp_up_had: None,
+            shexp_down_had: None,
+        }
     }
 
     pub(crate) fn forward(&self, xs: &Tensor) -> Result<Tensor> {
@@ -2222,6 +2571,17 @@ impl DenseMlp {
     }
 
     fn finish_down(&self, gate: Tensor, up: Tensor, out_dtype: DType) -> Result<Tensor> {
+        if self.down_had.is_none() {
+            if let Some(out) = prof::timed(gate.device(), &prof::QPROJ_MLP_NS, || {
+                crate::models::zen6_nvfp4_fused::try_fused_swiglu_nvfp4_down(
+                    &gate,
+                    &up,
+                    &*self.down,
+                )
+            })? {
+                return Ok(out);
+            }
+        }
         let y = crate::ops::mul_and_act(&gate, &up, crate::layers::Activation::Silu)?;
         if let Some(ref had) = self.down_had {
             if self.down.supports_shared_iq_q8() && can_fuse_single_row_iq_q8(&y, had.block_size())
@@ -2239,6 +2599,30 @@ impl DenseMlp {
         prof::timed(y.device(), &prof::QPROJ_MLP_NS, || self.down.forward(&y))
     }
 
+    pub(crate) fn forward_with_nvfp4_norm(
+        &self,
+        x: &Tensor,
+        residual: Option<&Tensor>,
+        norm: crate::models::zen6_nvfp4_fused::NormSpec<'_>,
+    ) -> Result<Option<(Option<Tensor>, Tensor)>> {
+        if self.gate_had.is_some() || self.up_had.is_some() {
+            return Ok(None);
+        }
+        let Some((res_out, gate, up)) = crate::models::zen6_nvfp4_fused::try_fused_rms_norm_pair(
+            x,
+            residual,
+            norm,
+            &*self.gate,
+            &*self.up,
+        )?
+        else {
+            return Ok(None);
+        };
+        let out_dtype = res_out.as_ref().map_or(x.dtype(), Tensor::dtype);
+        let y = self.finish_down(gate, up, out_dtype)?;
+        Ok(Some((res_out, y)))
+    }
+
     fn forward(&self, xs: &Tensor) -> Result<Tensor> {
         if let (Some(ref g_had), true, true) = (
             &self.gate_had,
@@ -2248,6 +2632,13 @@ impl DenseMlp {
             if can_fuse_single_row_iq_q8(xs, g_had.block_size()) {
                 let q8 = g_had.forward_iq_q8(xs, self.presigned_input)?;
                 return self.forward_iq_q8(&q8, xs.dtype());
+            }
+        }
+        if self.gate_had.is_none() && self.up_had.is_none() {
+            if let Some((gate, up)) = prof::timed(xs.device(), &prof::QPROJ_MLP_NS, || {
+                crate::models::zen6_nvfp4_fused::try_shared_nvfp4_pair(xs, &*self.gate, &*self.up)
+            })? {
+                return self.finish_down(gate, up, xs.dtype());
             }
         }
         let xs_rot = match self.gate_had.as_ref().or(self.up_had.as_ref()) {
@@ -2599,6 +2990,40 @@ impl GatedFullAttention {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_with_nvfp4_norm(
+        &self,
+        x: &Tensor,
+        norm: crate::models::zen6_nvfp4_fused::NormSpec<'_>,
+        mask: &AttentionMask,
+        cos_sin: &(Tensor, Tensor),
+        kv_cache: &mut KvCache,
+        paged: Option<((Tensor, Tensor), &PagedAttentionInputMetadata)>,
+    ) -> Result<Option<Tensor>> {
+        if self.q_had.is_some() || self.k_had.is_some() || self.v_had.is_some() {
+            return Ok(None);
+        }
+        let (b_sz, seq_len, _) = x.dims3()?;
+        let Some((q_gate, k, v)) = prof::timed(x.device(), &prof::QPROJ_ATTN_NS, || {
+            crate::models::zen6_nvfp4_fused::try_fused_rms_norm_qkv(
+                x,
+                norm,
+                &*self.attn_q,
+                &*self.attn_k,
+                &*self.attn_v,
+            )
+        })?
+        else {
+            return Ok(None);
+        };
+        let (q, k, v, gate) =
+            self.split_norm_rope_qkv(q_gate, k, v, b_sz, seq_len, x.device(), cos_sin)?;
+        let y = prof::timed(x.device(), &prof::FULL_ATTN_NS, || {
+            self.attend(&q, &k, &v, mask, kv_cache, paged)
+        })?;
+        Ok(Some(self.output(&y, &gate, x.dtype())?))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn forward_with_q8(
         &self,
         q8: &hanzo_ml::quantized::IqQ8Activation,
@@ -2780,6 +3205,19 @@ impl GatedFullAttention {
         } else {
             x
         };
+
+        if self.q_had.is_none() && self.k_had.is_none() && self.v_had.is_none() {
+            if let Some(qkv) = prof::timed(x.device(), &prof::QPROJ_ATTN_NS, || {
+                crate::models::zen6_nvfp4_fused::try_shared_nvfp4_qkv(
+                    x,
+                    &*self.attn_q,
+                    &*self.attn_k,
+                    &*self.attn_v,
+                )
+            })? {
+                return Ok(qkv);
+            }
+        }
 
         prof::timed(x.device(), &prof::QPROJ_ATTN_NS, || {
             let q_gate = self.attn_q.forward(q_in)?;
@@ -3158,11 +3596,16 @@ impl QGatedDeltaNet {
                 }
             };
             if host.contains_tensor(&format!("{name}.scales")) {
-                let Some(qcfg) = quant
-                    .as_ref()
-                    .filter(|q| matches!(q, hanzo_quant::QuantizedConfig::Afq { .. }))
-                else {
-                    hanzo_ml::bail!("{name}: found AFQ scales without AFQ quantization config");
+                let Some(qcfg) = quant.as_ref().filter(|q| {
+                    matches!(
+                        q,
+                        hanzo_quant::QuantizedConfig::Afq { .. }
+                            | hanzo_quant::QuantizedConfig::OqhTrellis { .. }
+                    )
+                }) else {
+                    hanzo_ml::bail!(
+                        "{name}: found AFQ scales without AFQ/omlx_oqh quantization config"
+                    );
                 };
                 let p = vb.pp(name);
                 let Some((bits, group_size)) = qcfg.afq_at(&p.prefix()) else {
@@ -3235,11 +3678,16 @@ impl QGatedDeltaNet {
         // or AFQ layers when quantized (AfqLayer preserves caller's f32 output dtype).
         let f32_lin = |name: &str| -> Result<Arc<dyn QuantMethod>> {
             if host.contains_tensor(&format!("{name}.scales")) {
-                let Some(qcfg) = quant
-                    .as_ref()
-                    .filter(|q| matches!(q, hanzo_quant::QuantizedConfig::Afq { .. }))
-                else {
-                    hanzo_ml::bail!("{name}: found AFQ scales without AFQ quantization config");
+                let Some(qcfg) = quant.as_ref().filter(|q| {
+                    matches!(
+                        q,
+                        hanzo_quant::QuantizedConfig::Afq { .. }
+                            | hanzo_quant::QuantizedConfig::OqhTrellis { .. }
+                    )
+                }) else {
+                    hanzo_ml::bail!(
+                        "{name}: found AFQ scales without AFQ/omlx_oqh quantization config"
+                    );
                 };
                 let p = vb.pp(name);
                 let Some((bits, group_size)) = qcfg.afq_at(&p.prefix()) else {
@@ -3494,6 +3942,7 @@ impl QGatedDeltaNet {
         deltas: &[crate::models::zen7_adapters::RowDeltaStack],
     ) -> Result<Tensor> {
         let rd = x.dtype();
+        let device = x.device();
         let (batch_size, seq_len, _hidden) = x.dims3()?;
         if seq_len != 1 {
             hanzo_ml::bail!("forward_indexed_decode_with_deltas expects seq_len=1, got {seq_len}");
@@ -3632,7 +4081,7 @@ impl QGatedDeltaNet {
             layer_idx,
             deltas,
             prof_gdn_t0,
-            x.device(),
+            device,
         )
     }
 
@@ -3724,6 +4173,51 @@ impl QGatedDeltaNet {
                 x
             };
             prof::timed(x.device(), &prof::QPROJ_GDN_NS, || {
+                let no_had = self.qkv_had.is_none()
+                    && self.z_had.is_none()
+                    && self.b_had.is_none()
+                    && self.a_had.is_none();
+                if no_had {
+                    if let (QkvGateProj::Split { qkv, z }, BetaAlphaProj::Split { b, a }) =
+                        (&self.qkv_gate, &self.beta_alpha)
+                    {
+                        if let Some((qkv_o, z_o, b_o, a_o)) =
+                            crate::models::zen6_nvfp4_fused::try_shared_nvfp4_quad(
+                                x, &**qkv, &**z, &**b, &**a,
+                            )?
+                        {
+                            return Ok((store(qkv_o)?, store(z_o)?, store(b_o)?, store(a_o)?));
+                        }
+                        if let Some((qkv_o, z_o)) =
+                            crate::models::zen6_nvfp4_fused::try_shared_nvfp4_pair(x, &**qkv, &**z)?
+                        {
+                            return Ok((
+                                store(qkv_o)?,
+                                store(z_o)?,
+                                store(b.forward(b_in)?)?,
+                                store(a.forward(a_in)?)?,
+                            ));
+                        }
+                    } else if let (QkvGateProj::Merged(mq), BetaAlphaProj::Merged(mba)) =
+                        (&self.qkv_gate, &self.beta_alpha)
+                    {
+                        if let Some((qkv_z, ba)) =
+                            crate::models::zen6_nvfp4_fused::try_shared_nvfp4_pair(
+                                x, &**mq, &**mba,
+                            )?
+                        {
+                            let qkv_z = store(qkv_z)?;
+                            let ba = store(ba)?;
+                            let mixed_qkv = qkv_z.narrow(2, 0, conv_dim)?.contiguous()?;
+                            let z = qkv_z.narrow(2, conv_dim, self.value_dim)?.contiguous()?;
+                            let b = ba.narrow(2, 0, self.num_v_heads)?.contiguous()?;
+                            let a = ba
+                                .narrow(2, self.num_v_heads, self.num_v_heads)?
+                                .contiguous()?;
+                            return Ok((mixed_qkv, z, b, a));
+                        }
+                    }
+                }
                 let (mixed_qkv, z) = match &self.qkv_gate {
                     QkvGateProj::Split { qkv, z } => {
                         (store(qkv.forward(qkv_in)?)?, store(z.forward(z_in)?)?)
@@ -3862,24 +4356,22 @@ impl QGatedDeltaNet {
         )
     }
 
-    fn forward_probed_with_deltas(
+    fn try_project_inputs_fused_norm(
         &self,
         x: &Tensor,
-        cache: &mut GdnLayerCache,
-        mut probe: Option<&mut Vec<(&'static str, Tensor)>>,
-        layer_idx: usize,
-        deltas: &[crate::models::zen7_adapters::RowDeltaStack],
-    ) -> Result<Tensor> {
-        let is_probed = probe.is_some();
-        let mut note = |name: &'static str, t: &Tensor| {
-            if let Some(p) = probe.as_mut() {
-                p.push((name, t.clone()));
-            }
-        };
-        let rd = x.dtype();
-        let fast_gpu = !is_probed
-            && !x.track_op()
-            && (x.device().is_cuda() || x.device().is_metal() || x.device().is_rocm());
+        norm: crate::models::zen6_nvfp4_fused::NormSpec<'_>,
+        fast_gpu: bool,
+        rd: DType,
+    ) -> Result<Option<(Tensor, Tensor, Tensor, Tensor, Option<std::time::Instant>)>> {
+        if self.qkv_had.is_some()
+            || self.z_had.is_some()
+            || self.b_had.is_some()
+            || self.a_had.is_some()
+        {
+            return Ok(None);
+        }
+        let (batch_size, seq_len, _) = x.dims3()?;
+        let conv_dim = 2 * self.key_dim + self.value_dim;
         let store = |t: Tensor| -> Result<Tensor> {
             if fast_gpu {
                 if t.dtype() == DType::F32 {
@@ -3891,6 +4383,101 @@ impl QGatedDeltaNet {
                 t.to_dtype(rd)?.to_dtype(DType::F32)
             }
         };
+        let projected = prof::timed(x.device(), &prof::QPROJ_GDN_NS, || {
+            match (&self.qkv_gate, &self.beta_alpha) {
+                (QkvGateProj::Split { qkv, z }, BetaAlphaProj::Split { b, a }) => {
+                    let Some((qkv_o, z_o, b_o, a_o)) =
+                        crate::models::zen6_nvfp4_fused::try_fused_rms_norm_quad(
+                            x, norm, &**qkv, &**z, &**b, &**a,
+                        )?
+                    else {
+                        return Ok(None);
+                    };
+                    Ok(Some((store(qkv_o)?, store(z_o)?, store(b_o)?, store(a_o)?)))
+                }
+                (QkvGateProj::Merged(mq), BetaAlphaProj::Merged(mba)) => {
+                    let Some((_, qkv_z, ba)) =
+                        crate::models::zen6_nvfp4_fused::try_fused_rms_norm_pair(
+                            x, None, norm, &**mq, &**mba,
+                        )?
+                    else {
+                        return Ok(None);
+                    };
+                    let qkv_z = store(qkv_z)?;
+                    let ba = store(ba)?;
+                    let mixed_qkv = qkv_z.narrow(2, 0, conv_dim)?.contiguous()?;
+                    let z = qkv_z.narrow(2, conv_dim, self.value_dim)?.contiguous()?;
+                    let b = ba.narrow(2, 0, self.num_v_heads)?.contiguous()?;
+                    let a = ba
+                        .narrow(2, self.num_v_heads, self.num_v_heads)?
+                        .contiguous()?;
+                    Ok(Some((mixed_qkv, z, b, a)))
+                }
+                _ => Ok(None),
+            }
+        })?;
+        let Some((mixed_qkv, z, b, a)) = projected else {
+            return Ok(None);
+        };
+        let prof_gdn_t0 = if prof::enabled() {
+            x.device().synchronize()?;
+            Some(std::time::Instant::now())
+        } else {
+            None
+        };
+        let z = z.reshape((batch_size, seq_len, self.num_v_heads, self.head_v_dim))?;
+        let b = b.reshape((batch_size, seq_len, self.num_v_heads))?;
+        let a = a.reshape((batch_size, seq_len, self.num_v_heads))?;
+        Ok(Some((mixed_qkv, z, b, a, prof_gdn_t0)))
+    }
+
+    pub(crate) fn forward_with_fused_norm(
+        &self,
+        x: &Tensor,
+        norm: crate::models::zen6_nvfp4_fused::NormSpec<'_>,
+        cache: &mut GdnLayerCache,
+    ) -> Result<Option<Tensor>> {
+        let rd = x.dtype();
+        let fast_gpu = !x.track_op()
+            && (x.device().is_cuda() || x.device().is_metal() || x.device().is_rocm());
+        let Some((mixed_qkv, z, b, a, prof_gdn_t0)) =
+            self.try_project_inputs_fused_norm(x, norm, fast_gpu, rd)?
+        else {
+            return Ok(None);
+        };
+        let (batch_size, seq_len, _) = x.dims3()?;
+        self.forward_from_projected(
+            mixed_qkv,
+            z,
+            b,
+            a,
+            prof_gdn_t0,
+            batch_size,
+            seq_len,
+            rd,
+            fast_gpu,
+            x.device(),
+            cache,
+            None,
+            0,
+            &[],
+        )
+        .map(Some)
+    }
+
+    fn forward_probed_with_deltas(
+        &self,
+        x: &Tensor,
+        cache: &mut GdnLayerCache,
+        probe: Option<&mut Vec<(&'static str, Tensor)>>,
+        layer_idx: usize,
+        deltas: &[crate::models::zen7_adapters::RowDeltaStack],
+    ) -> Result<Tensor> {
+        let is_probed = probe.is_some();
+        let rd = x.dtype();
+        let fast_gpu = !is_probed
+            && !x.track_op()
+            && (x.device().is_cuda() || x.device().is_metal() || x.device().is_rocm());
         let x_f32_buf;
         let x: &Tensor = if fast_gpu {
             x
@@ -3899,10 +4486,63 @@ impl QGatedDeltaNet {
             &x_f32_buf
         };
         let (batch_size, seq_len, _hidden) = x.dims3()?;
-        let v_per_group = self.num_v_heads / self.num_k_heads;
 
         // 1-2. Projections: qkv is merged [q | k | v]; z is the gate; b and a are bf16 GEMMs.
         let (mixed_qkv, z, b, a, prof_gdn_t0) = self.project_inputs(x, fast_gpu, rd)?;
+        self.forward_from_projected(
+            mixed_qkv,
+            z,
+            b,
+            a,
+            prof_gdn_t0,
+            batch_size,
+            seq_len,
+            rd,
+            fast_gpu,
+            x.device(),
+            cache,
+            probe,
+            layer_idx,
+            deltas,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_from_projected(
+        &self,
+        mixed_qkv: Tensor,
+        z: Tensor,
+        b: Tensor,
+        a: Tensor,
+        prof_gdn_t0: Option<std::time::Instant>,
+        batch_size: usize,
+        seq_len: usize,
+        rd: DType,
+        fast_gpu: bool,
+        device: &Device,
+        cache: &mut GdnLayerCache,
+        mut probe: Option<&mut Vec<(&'static str, Tensor)>>,
+        layer_idx: usize,
+        deltas: &[crate::models::zen7_adapters::RowDeltaStack],
+    ) -> Result<Tensor> {
+        let is_probed = probe.is_some();
+        let mut note = |name: &'static str, t: &Tensor| {
+            if let Some(p) = probe.as_mut() {
+                p.push((name, t.clone()));
+            }
+        };
+        let store = |t: Tensor| -> Result<Tensor> {
+            if fast_gpu {
+                if t.dtype() == DType::F32 {
+                    Ok(t)
+                } else {
+                    t.to_dtype(DType::F32)
+                }
+            } else {
+                t.to_dtype(rd)?.to_dtype(DType::F32)
+            }
+        };
+        let v_per_group = self.num_v_heads / self.num_k_heads;
 
         cache.trail_conv(&mixed_qkv)?;
 
@@ -4222,7 +4862,7 @@ impl QGatedDeltaNet {
             layer_idx,
             deltas,
             prof_gdn_t0,
-            x.device(),
+            device,
         )
     }
 
@@ -4577,6 +5217,15 @@ impl DecoderLayer {
                 kv_cache,
                 None,
             )?
+        } else if let Some(out) = attn.forward_with_nvfp4_norm(
+            x,
+            crate::models::zen6_nvfp4_fused::NormSpec::from_qrms(&self.input_layernorm),
+            mask,
+            cos_sin,
+            kv_cache,
+            None,
+        )? {
+            out
         } else {
             let normed = self.input_layernorm.forward(x)?;
             attn.forward(&normed, mask, cos_sin, kv_cache, None)?
@@ -4597,6 +5246,26 @@ impl DecoderLayer {
                     )
                 })?;
                 return dense.forward_iq_q8(&q8, x_mid.dtype())? + x_mid;
+            }
+            if let Some((Some(x_mid), ffn_out)) = dense.forward_with_nvfp4_norm(
+                &attn_out,
+                Some(&residual),
+                crate::models::zen6_nvfp4_fused::NormSpec::from_qrms(
+                    &self.post_attention_layernorm,
+                ),
+            )? {
+                return ffn_out + x_mid;
+            }
+        } else if let MoeOrMlp::FusedMoe(ref moe) = self.mlp {
+            if let Some((Some(x_mid), ffn_out)) = moe.forward_with_nvfp4_norm(
+                &attn_out,
+                Some(&residual),
+                crate::models::zen6_nvfp4_fused::NormSpec::from_qrms(
+                    &self.post_attention_layernorm,
+                ),
+                None,
+            )? {
+                return ffn_out + x_mid;
             }
         }
         let (x_mid, normed) = self
@@ -4802,6 +5471,7 @@ pub struct ModelWeights {
     layer_types: Vec<LayerType>,
     norm: QRmsNorm,
     output: Arc<dyn QuantMethod>,
+    vocab_head: crate::vocab_prune::CachedVocabHead,
     output_hadamard: Option<Arc<DeviceHadamard>>,
     rotary: Arc<Qwen3VLRotaryEmbedding>,
     pub device: Device,
@@ -5074,6 +5744,7 @@ impl ModelConfig::FromGGUF for ModelWeights {
             layer_types,
             norm,
             output,
+            vocab_head: crate::vocab_prune::CachedVocabHead::new(),
             output_hadamard,
             rotary: default_rotary,
             device: device.clone(),
@@ -5215,6 +5886,17 @@ impl ModelWeights {
                             kv_cache,
                             paged,
                         )?
+                    } else if let Some(out) = attn.forward_with_nvfp4_norm(
+                        &x,
+                        crate::models::zen6_nvfp4_fused::NormSpec::from_qrms(
+                            &layer.input_layernorm,
+                        ),
+                        &mask.get(x.device()),
+                        &cos_sin,
+                        kv_cache,
+                        paged.as_ref().map(|(kv, meta)| (kv.clone(), *meta)),
+                    )? {
+                        out
                     } else {
                         let normed = layer.input_layernorm.forward(&x)?;
                         attn.forward(
@@ -5227,7 +5909,6 @@ impl ModelWeights {
                     }
                 }
                 LayerImpl::LinearAttention(gdn) => {
-                    let normed = layer.input_layernorm.forward(&x)?;
                     let Some(HybridLayerCache::Recurrent(pool)) = hybrid_cache.get_mut(layer_idx)
                     else {
                         hanzo_ml::bail!("Hybrid cache layer {layer_idx} not recurrent.");
@@ -5248,10 +5929,18 @@ impl ModelWeights {
                             slot,
                             offset: seqlen_offsets.first().copied().unwrap_or(0),
                         };
+                        let norm = crate::models::zen6_nvfp4_fused::NormSpec::from_qrms(
+                            &layer.input_layernorm,
+                        );
                         forward_pooled(pool, slots, layer_idx, trail, |cache| {
+                            if let Some(out) = gdn.forward_with_fused_norm(&x, norm, cache)? {
+                                return Ok(out);
+                            }
+                            let normed = layer.input_layernorm.forward(&x)?;
                             gdn.forward(&normed, cache)
                         })?
                     } else {
+                        let normed = layer.input_layernorm.forward(&x)?;
                         let slots =
                             PoolSlots::many(state_indices.as_ref(), state_indices_host.as_deref())?;
                         #[cfg(any(feature = "cuda", feature = "rocm"))]
@@ -5323,6 +6012,24 @@ impl ModelWeights {
                 })?;
                 let ffn_out = dense.forward_iq_q8(&q8, x_mid.dtype())?;
                 (ffn_out + &x_mid)?
+            } else if let Some((Some(x_mid), ffn_out)) = match &layer.mlp {
+                MoeOrMlp::Mlp(dense) => dense.forward_with_nvfp4_norm(
+                    &attn_out,
+                    Some(&residual),
+                    crate::models::zen6_nvfp4_fused::NormSpec::from_qrms(
+                        &layer.post_attention_layernorm,
+                    ),
+                )?,
+                MoeOrMlp::FusedMoe(moe) => moe.forward_with_nvfp4_norm(
+                    &attn_out,
+                    Some(&residual),
+                    crate::models::zen6_nvfp4_fused::NormSpec::from_qrms(
+                        &layer.post_attention_layernorm,
+                    ),
+                    None,
+                )?,
+            } {
+                (ffn_out + &x_mid)?
             } else {
                 let (x_mid, normed) = layer
                     .post_attention_layernorm
@@ -5356,7 +6063,7 @@ impl ModelWeights {
         let x = x.to_device(&self.device)?;
         let x = extract_logits(&x, context_lens.clone())?;
         let store_spec = self.store_spec.load(Ordering::Relaxed);
-        if !store_spec {
+        if !store_spec && crate::vocab_prune_eps().is_none() {
             if let Some(ref had) = self.output_hadamard {
                 if self.output.supports_shared_iq_q8()
                     && can_fuse_single_row_iq_q8(&x, had.block_size())
@@ -5397,33 +6104,81 @@ impl ModelWeights {
                 }
             }
         }
-        let x = self.norm.forward(&x)?;
-        if store_spec {
-            // The rows `extract_logits` kept, and where each sits in its sequence, so a row index
-            // means the same position in both.
-            let positions = context_lens
-                .iter()
-                .enumerate()
-                .map(|(seq, (start, len))| {
-                    let offset = seqlen_offsets.get(seq).copied().unwrap_or(0) + start;
-                    (offset..offset + len).collect()
+        let fused_out = if self.output_hadamard.is_none() && crate::vocab_prune_eps().is_none() {
+            let norm_spec = crate::models::zen6_nvfp4_fused::NormSpec::from_qrms(&self.norm);
+            if !store_spec {
+                prof::timed(&self.device, &prof::LM_HEAD_NS, || {
+                    crate::models::zen6_nvfp4_fused::try_fused_rms_norm_single(
+                        &x,
+                        None,
+                        norm_spec,
+                        self.output.as_ref(),
+                    )
+                })?
+                .map(|(_, logits)| logits)
+            } else {
+                prof::timed(&self.device, &prof::LM_HEAD_NS, || {
+                    crate::models::zen6_nvfp4_fused::try_fused_rms_norm_single_with_norm(
+                        &x,
+                        None,
+                        norm_spec,
+                        self.output.as_ref(),
+                    )
+                })?
+                .map(|(_, normed, logits)| {
+                    let positions = context_lens
+                        .iter()
+                        .enumerate()
+                        .map(|(seq, (start, len))| {
+                            let offset = seqlen_offsets.get(seq).copied().unwrap_or(0) + start;
+                            (offset..offset + len).collect()
+                        })
+                        .collect();
+                    if let Ok(mut slot) = self.last_spec.lock() {
+                        *slot = Some(SpecRows {
+                            hidden: normed,
+                            positions,
+                        });
+                    }
+                    logits
                 })
-                .collect();
-            if let Ok(mut slot) = self.last_spec.lock() {
-                *slot = Some(SpecRows {
-                    hidden: x.clone(),
-                    positions,
-                });
             }
-        }
-        let x = match &self.output_hadamard {
-            Some(had) => had.forward(&x)?,
-            None => x,
+        } else {
+            None
         };
-        let x_in = x.contiguous()?;
-        let out = prof::timed(&self.device, &prof::LM_HEAD_NS, || {
-            self.output.forward(&x_in)
-        })?;
+        let out = match fused_out {
+            Some(logits) => logits,
+            None => {
+                let x = self.norm.forward(&x)?;
+                if store_spec {
+                    // The rows `extract_logits` kept, and where each sits in its sequence, so a
+                    // row index means the same position in both.
+                    let positions = context_lens
+                        .iter()
+                        .enumerate()
+                        .map(|(seq, (start, len))| {
+                            let offset = seqlen_offsets.get(seq).copied().unwrap_or(0) + start;
+                            (offset..offset + len).collect()
+                        })
+                        .collect();
+                    if let Ok(mut slot) = self.last_spec.lock() {
+                        *slot = Some(SpecRows {
+                            hidden: x.clone(),
+                            positions,
+                        });
+                    }
+                }
+                let x = match &self.output_hadamard {
+                    Some(had) => had.forward(&x)?,
+                    None => x,
+                };
+                let x_in = x.contiguous()?;
+                prof::timed(&self.device, &prof::LM_HEAD_NS, || {
+                    self.vocab_head
+                        .forward_or_fallback(self.output.as_ref(), &x_in)
+                })?
+            }
+        };
         if let Some(t0) = prof_t0 {
             self.device.synchronize()?;
             prof::TOTAL_NS.fetch_add(

@@ -34,6 +34,8 @@ pub struct ServeConfig {
     #[serde(default)]
     pub paged_attn: PagedAttentionOptions,
     #[serde(default)]
+    pub cache: CacheOptions,
+    #[serde(default)]
     pub sandbox: SandboxOptions,
     #[serde(default)]
     pub models: Vec<ModelEntry>,
@@ -52,6 +54,8 @@ pub struct RunConfig {
     pub runtime: RuntimeOptions,
     #[serde(default)]
     pub paged_attn: PagedAttentionOptions,
+    #[serde(default)]
+    pub cache: CacheOptions,
     #[serde(default)]
     pub sandbox: SandboxOptions,
     #[serde(default)]

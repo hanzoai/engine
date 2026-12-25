@@ -37,6 +37,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Test verifier and build universal candidate
         shell: bash
+        env:
+          HANZO_ENGINE_COMMIT: ${{ github.sha }}
         run: |
           set -euo pipefail
           bash scripts/build-cuda-release-test.sh

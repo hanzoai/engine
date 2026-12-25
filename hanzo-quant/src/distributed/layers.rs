@@ -284,6 +284,13 @@ impl RowParallelLayer {
                 QuantizedConfig::CompressedTensors { .. } => {
                     load_compressed_tensors_linear(in_dim, out_dim, bias, quant_conf, &vb)?
                 }
+                QuantizedConfig::OqhTrellis { .. } => crate::TrellisLayer::trellis_linear_b(
+                    in_dim,
+                    out_dim,
+                    quant_conf,
+                    bias,
+                    vb.clone(),
+                )?,
             }
         } else {
             if !vb.contains_tensor("weight") {
@@ -468,6 +475,31 @@ impl QuantMethod for RowParallelLayer {
     fn is_distributed(&self) -> Option<DistributedKind> {
         Some(DistributedKind::RowParallel)
     }
+
+    fn nvfp4_input_scale(&self) -> Option<f32> {
+        self.weight.nvfp4_input_scale()
+    }
+
+    fn supports_nvfp4_prequant(&self, act_dtype: hanzo_ml::DType, k: usize) -> bool {
+        self.weight.supports_nvfp4_prequant(act_dtype, k)
+    }
+
+    fn can_nvfp4_prequant(&self, act_dtype: hanzo_ml::DType, k: usize) -> bool {
+        self.weight.can_nvfp4_prequant(act_dtype, k)
+    }
+
+    fn nvfp4_activation_global(&self) -> Option<&Tensor> {
+        self.weight.nvfp4_activation_global()
+    }
+
+    fn forward_prequantized(&self, input: &crate::PreQuantizedNvfp4Input) -> Result<Tensor> {
+        let mut xs = self.weight.forward_prequantized(input)?;
+        xs = self.all_reduce.sum_all_reduce(&xs.contiguous()?)?;
+        if let Some(bias) = &self.bias {
+            xs = xs.broadcast_add(bias)?;
+        }
+        Ok(xs)
+    }
 }
 
 impl QuantizedSerde for RowParallelLayer {
@@ -594,6 +626,13 @@ impl ColumnParallelLayer {
                 QuantizedConfig::CompressedTensors { .. } => {
                     load_compressed_tensors_linear(in_dim, out_dim, bias, quant_conf, &vb)?
                 }
+                QuantizedConfig::OqhTrellis { .. } => crate::TrellisLayer::trellis_linear_b(
+                    in_dim,
+                    out_dim,
+                    quant_conf,
+                    bias,
+                    vb.clone(),
+                )?,
             }
         } else {
             if !vb.contains_tensor("weight") {
@@ -809,6 +848,38 @@ impl QuantMethod for ColumnParallelLayer {
     fn is_distributed(&self) -> Option<DistributedKind> {
         Some(DistributedKind::ColumnParallel)
     }
+
+    fn as_nvfp4(&self) -> Option<&crate::NVFP4Layer> {
+        if self.bias.is_none() {
+            self.weight.as_nvfp4()
+        } else {
+            None
+        }
+    }
+
+    fn nvfp4_input_scale(&self) -> Option<f32> {
+        self.weight.nvfp4_input_scale()
+    }
+
+    fn supports_nvfp4_prequant(&self, act_dtype: hanzo_ml::DType, k: usize) -> bool {
+        self.weight.supports_nvfp4_prequant(act_dtype, k)
+    }
+
+    fn can_nvfp4_prequant(&self, act_dtype: hanzo_ml::DType, k: usize) -> bool {
+        self.weight.can_nvfp4_prequant(act_dtype, k)
+    }
+
+    fn nvfp4_activation_global(&self) -> Option<&Tensor> {
+        self.weight.nvfp4_activation_global()
+    }
+
+    fn forward_prequantized(&self, input: &crate::PreQuantizedNvfp4Input) -> Result<Tensor> {
+        let mut xs = self.weight.forward_prequantized(input)?;
+        if let Some(bias) = &self.bias {
+            xs = xs.broadcast_add(bias)?;
+        }
+        Ok(xs)
+    }
 }
 
 impl QuantizedSerde for ColumnParallelLayer {
@@ -963,6 +1034,13 @@ impl ReplicatedLayer {
                 QuantizedConfig::CompressedTensors { .. } => {
                     load_compressed_tensors_linear(in_dim, out_dim, bias, quant_conf, &vb)?
                 }
+                QuantizedConfig::OqhTrellis { .. } => crate::TrellisLayer::trellis_linear_b(
+                    in_dim,
+                    out_dim,
+                    quant_conf,
+                    bias,
+                    vb.clone(),
+                )?,
             }
         } else {
             if !vb.contains_tensor("weight") {
@@ -1052,6 +1130,13 @@ impl ReplicatedLayer {
                 QuantizedConfig::CompressedTensors { .. } => {
                     load_compressed_tensors_linear(in_dim, out_dim, bias, quant_conf, &vb)?
                 }
+                QuantizedConfig::OqhTrellis { .. } => crate::TrellisLayer::trellis_linear_b(
+                    in_dim,
+                    out_dim,
+                    quant_conf,
+                    bias,
+                    vb.clone(),
+                )?,
             }
         } else {
             if !vb.contains_tensor("weight") {
@@ -1159,6 +1244,30 @@ impl QuantMethod for ReplicatedLayer {
 
     fn is_distributed(&self) -> Option<DistributedKind> {
         Some(DistributedKind::Replicated)
+    }
+
+    fn as_nvfp4(&self) -> Option<&crate::NVFP4Layer> {
+        self.0.as_nvfp4()
+    }
+
+    fn nvfp4_input_scale(&self) -> Option<f32> {
+        self.0.nvfp4_input_scale()
+    }
+
+    fn supports_nvfp4_prequant(&self, act_dtype: hanzo_ml::DType, k: usize) -> bool {
+        self.0.supports_nvfp4_prequant(act_dtype, k)
+    }
+
+    fn can_nvfp4_prequant(&self, act_dtype: hanzo_ml::DType, k: usize) -> bool {
+        self.0.can_nvfp4_prequant(act_dtype, k)
+    }
+
+    fn nvfp4_activation_global(&self) -> Option<&Tensor> {
+        self.0.nvfp4_activation_global()
+    }
+
+    fn forward_prequantized(&self, input: &crate::PreQuantizedNvfp4Input) -> Result<Tensor> {
+        self.0.forward_prequantized(input)
     }
 }
 

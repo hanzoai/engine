@@ -28,14 +28,35 @@ use crate::pipeline::cuda_graph::{
     CudaGraphHandle, CUDA_DECODE_GRAPH_CACHE_CAPACITY,
 };
 use crate::pipeline::loaders::DeviceMappedModelLoader;
+#[cfg(feature = "metal")]
+use crate::pipeline::metal_graph::{metal_decode_graphs_enabled, zen6_metal_decode_graphs_enabled};
+#[cfg(feature = "metal")]
+use crate::pipeline::metal_graph_gguf::{
+    cleanup_gguf_metal_decode_graph, disable_gguf_metal_decode_graph,
+    try_gguf_metal_decode_graph_forward, GgufMetalDecodeGraphState, GgufMetalDecodeStep,
+};
 #[cfg(feature = "rocm")]
 use crate::pipeline::rocm_graph::{
     rocm_decode_graphs_enabled, zen6_rocm_decode_graphs_enabled, RocmDecodeGraphKey,
     RocmDecodeGraphMetadataBuffers, RocmGraphHandle, ROCM_DECODE_GRAPH_CACHE_CAPACITY,
 };
 use crate::pipeline::sampling::sample_and_add_toks;
-#[cfg(any(feature = "cuda", feature = "rocm"))]
+#[cfg(any(
+    feature = "cuda",
+    feature = "rocm",
+    feature = "metal",
+    feature = "vulkan"
+))]
 use crate::pipeline::text_models_inputs_processor::{FlashParams, PagedAttentionInputMetadata};
+#[cfg(feature = "vulkan")]
+use crate::pipeline::vulkan_graph::{
+    vulkan_decode_graphs_enabled, zen6_vulkan_decode_graphs_enabled,
+};
+#[cfg(feature = "vulkan")]
+use crate::pipeline::vulkan_graph_gguf::{
+    cleanup_gguf_vulkan_decode_graph, disable_gguf_vulkan_decode_graph,
+    try_gguf_vulkan_decode_graph_forward, GgufVulkanDecodeGraphState, GgufVulkanDecodeStep,
+};
 use crate::pipeline::ChatTemplate;
 use crate::pipeline::{get_chat_template, Modalities, SupportedModality};
 use crate::pipeline_parallel::{pp_worker_step, use_pipeline_parallel};
@@ -109,7 +130,12 @@ enum Model {
 }
 
 impl Model {
-    #[cfg(any(feature = "cuda", feature = "rocm"))]
+    #[cfg(any(
+        feature = "cuda",
+        feature = "rocm",
+        feature = "metal",
+        feature = "vulkan"
+    ))]
     fn variant_name(&self) -> &'static str {
         match self {
             Model::Llama(_) => "Llama",
@@ -133,37 +159,51 @@ impl Model {
         }
     }
 
-    #[cfg(any(feature = "cuda", feature = "rocm"))]
+    #[cfg(any(
+        feature = "cuda",
+        feature = "rocm",
+        feature = "metal",
+        feature = "vulkan"
+    ))]
     fn variant_supports_decode_graph_static(&self) -> bool {
         #[cfg(feature = "cuda")]
         let zen6_enabled = zen6_cuda_decode_graphs_enabled();
         #[cfg(all(not(feature = "cuda"), feature = "rocm"))]
         let zen6_enabled = zen6_rocm_decode_graphs_enabled();
+        #[cfg(all(not(feature = "cuda"), not(feature = "rocm"), feature = "metal"))]
+        let zen6_enabled = zen6_metal_decode_graphs_enabled();
+        #[cfg(all(
+            not(feature = "cuda"),
+            not(feature = "rocm"),
+            not(feature = "metal"),
+            feature = "vulkan"
+        ))]
+        let zen6_enabled = zen6_vulkan_decode_graphs_enabled();
         match self {
             Model::Llama(model) => model.supports_decode_graph(),
             model => gguf_graph_eligible_variant_with_zen6(model.variant_name(), zen6_enabled),
         }
     }
 
-    #[cfg(any(feature = "cuda", feature = "rocm"))]
+    #[cfg(any(
+        feature = "cuda",
+        feature = "rocm",
+        feature = "metal",
+        feature = "vulkan"
+    ))]
     fn graph_single_seq_only(&self) -> bool {
-        #[cfg(feature = "cuda")]
-        {
-            matches!(
-                self,
-                Model::Qwen35(_) | Model::Qwen3MoE(_) | Model::Deepseek2(_)
-            )
-        }
-        #[cfg(all(not(feature = "cuda"), feature = "rocm"))]
-        {
-            matches!(
-                self,
-                Model::Qwen35(_) | Model::Qwen3MoE(_) | Model::Deepseek2(_)
-            )
-        }
+        matches!(
+            self,
+            Model::Qwen35(_) | Model::Qwen3MoE(_) | Model::Deepseek2(_)
+        )
     }
 
-    #[cfg(any(feature = "cuda", feature = "rocm"))]
+    #[cfg(any(
+        feature = "cuda",
+        feature = "rocm",
+        feature = "metal",
+        feature = "vulkan"
+    ))]
     fn active_recurrent_state_indices(&self) -> Option<Tensor> {
         match self {
             Model::Zen6(model) => model.active_recurrent_state_indices(),
@@ -171,7 +211,12 @@ impl Model {
         }
     }
 
-    #[cfg(any(feature = "cuda", feature = "rocm"))]
+    #[cfg(any(
+        feature = "cuda",
+        feature = "rocm",
+        feature = "metal",
+        feature = "vulkan"
+    ))]
     fn active_recurrent_slot(&self) -> Option<usize> {
         match self {
             Model::Zen6(model) => model.active_recurrent_slot(),
@@ -185,7 +230,12 @@ impl Model {
         }
     }
 
-    #[cfg(any(feature = "cuda", feature = "rocm"))]
+    #[cfg(any(
+        feature = "cuda",
+        feature = "rocm",
+        feature = "metal",
+        feature = "vulkan"
+    ))]
     fn recurrent_pool_generation(&self) -> u64 {
         match self {
             Model::Zen6(model) => model.recurrent_pool_generation(),
@@ -194,7 +244,12 @@ impl Model {
         }
     }
 
-    #[cfg(any(feature = "cuda", feature = "rocm"))]
+    #[cfg(any(
+        feature = "cuda",
+        feature = "rocm",
+        feature = "metal",
+        feature = "vulkan"
+    ))]
     #[allow(dead_code)]
     fn overlay_rev(&self) -> u32 {
         match self {
@@ -203,7 +258,7 @@ impl Model {
         }
     }
 
-    #[cfg(any(feature = "cuda", feature = "rocm"))]
+    #[cfg(any(feature = "cuda", feature = "rocm", feature = "vulkan"))]
     fn advance_hybrid_seqlen_offset(&self, seqlen_offsets: &[usize], passes: usize) {
         match self {
             Model::Zen6(model) => model.advance_hybrid_seqlen_offset(seqlen_offsets, passes),
@@ -312,10 +367,19 @@ pub struct GGUFPipeline {
     cuda_decode_graph: std::sync::Mutex<CudaDecodeGraphState>,
     #[cfg(feature = "cuda")]
     cuda_prefill_graph: std::sync::Mutex<CudaPrefillGraphState>,
+    /// Metal decode-graph cache (stable device metadata buffers + LRU entry reuse).
+    /// See [`crate::pipeline::metal_graph_gguf`].
+    #[cfg(feature = "metal")]
+    metal_decode_graph: std::sync::Mutex<GgufMetalDecodeGraphState>,
     /// Captured Vulkan decode command-graph (single-token, naive KV cache). One graph at a time,
     /// invalidated on a KV-cache capacity grow. See [`crate::perf_flags::vulkan_graphs_enabled`].
     #[cfg(feature = "vulkan")]
     vulkan_decode_graph: std::sync::Mutex<VulkanDecodeGraphState>,
+    /// Captured Vulkan decode command-graphs for PagedAttention GGUF models
+    /// (`Zen 6` / `Zen 7` / `Zen 7 Mini`, Llama, Qwen2/3/3MoE/3.5, DeepSeek2).
+    /// See [`crate::pipeline::vulkan_graph_gguf`].
+    #[cfg(feature = "vulkan")]
+    vulkan_paged_decode_graph: std::sync::Mutex<GgufVulkanDecodeGraphState>,
     forward_telemetry: crate::pipeline::AtomicForwardStepTelemetry,
 }
 
@@ -926,31 +990,49 @@ impl Loader for GGUFLoader {
 
         let mut files = Vec::new();
         let weight_filenames: Vec<std::path::PathBuf> = paths.get_weight_filenames().to_vec();
+        if hanzo_ml::quantized::expert_stream::evict_page_cache() {
+            for filename in &weight_filenames {
+                let _ = hanzo_ml::quantized::expert_stream::evict_file_page_cache(filename);
+            }
+        }
         for filename in &weight_filenames {
             files.push(hanzo_quant::pinned::open(filename)?);
         }
+        if env::var("STREAM_EXPERTS").is_ok_and(|v| v != "0" && !v.is_empty()) {
+            hanzo_ml::quantized::expert_stream::set_enabled(true);
+        }
+        let streaming_experts = hanzo_ml::quantized::expert_stream::enabled();
+        let has_pinned_identity = weight_filenames
+            .iter()
+            .any(|p| hanzo_quant::pinned::pin(p).is_some());
+        if streaming_experts && has_pinned_identity {
+            anyhow::bail!(
+                "Expert streaming reads expert banks from disk after the model is measured; \
+                 disable --mem-budget/--stream-experts to serve a model with a pinned measured identity"
+            );
+        }
+
         let mmaps: Vec<std::sync::Arc<memmap2::Mmap>> = files
             .iter()
             .map(|f| {
                 let mm = unsafe { memmap2::Mmap::map(f) }?;
-                #[cfg(target_os = "linux")]
-                let _ = mm.advise(memmap2::Advice::Sequential);
+                #[cfg(unix)]
+                let _ = mm.advise(if streaming_experts {
+                    memmap2::Advice::Random
+                } else {
+                    memmap2::Advice::Sequential
+                });
                 Ok(std::sync::Arc::new(mm))
             })
             .collect::<std::io::Result<_>>()?;
+        #[cfg(unix)]
+        if !streaming_experts && !hanzo_ml::quantized::expert_stream::no_page_cache() {
+            spawn_gguf_mmap_prefetch(&mmaps);
+        }
         let mut readers = files.iter_mut().collect::<Vec<_>>();
         let mut model = Content::from_readers_with_mmaps(&mut readers, mmaps)?;
         if let Some(factor) = self.config.rope_yarn_factor {
             model.extend_context(factor)?;
-        }
-
-        // Stacked MoE expert banks streamed from disk are read after the weights are measured,
-        // by path, so what is served would not be what was hashed. A measured model refuses it.
-        if env::var("STREAM_EXPERTS").is_ok_and(|v| v != "0" && !v.is_empty()) {
-            anyhow::bail!(
-                "STREAM_EXPERTS reads expert banks from disk after the model is measured; \
-                 unset it to serve a model with a measured identity"
-            );
         }
         // Always record shard paths so `Content::tensor_shared` can deduplicate shared PLE /
         // expert tensors across multi-model slots by `(dev, ino)`.
@@ -1220,6 +1302,10 @@ impl Loader for GGUFLoader {
             _ => unreachable!(),
         };
 
+        if hanzo_ml::quantized::expert_stream::enabled() {
+            hanzo_ml::quantized::expert_stream::finalize();
+        }
+
         let (cache_config, cache_engine) = if let Some(paged_attn_config) = paged_attn_config {
             let (model_config, cache_layer_devices): (&dyn ModelConfigLike, Vec<Option<Device>>) =
                 match &model {
@@ -1348,6 +1434,24 @@ impl Loader for GGUFLoader {
             rocm_decode_graphs_enabled(),
             model.graph_single_seq_only(),
         );
+        #[cfg(feature = "metal")]
+        info!(
+            "metal_decode_graph eligibility: model={} eligible={} enabled={} single_seq_only={}",
+            model.variant_name(),
+            pipeline_mapper.get_unique_devices().len() <= 1
+                && model.variant_supports_decode_graph_static(),
+            metal_decode_graphs_enabled(),
+            model.graph_single_seq_only(),
+        );
+        #[cfg(feature = "vulkan")]
+        info!(
+            "vulkan_decode_graph eligibility: model={} eligible={} enabled={} single_seq_only={}",
+            model.variant_name(),
+            pipeline_mapper.get_unique_devices().len() <= 1
+                && model.variant_supports_decode_graph_static(),
+            vulkan_decode_graphs_enabled(),
+            model.graph_single_seq_only(),
+        );
         admission_lease.commit();
         let qsa_sliding_capable = matches!(model, Model::Zen6(ref m) if m.has_qsa());
         let qsa_unlimited_active = qsa_sliding_capable
@@ -1400,8 +1504,12 @@ impl Loader for GGUFLoader {
             cuda_decode_graph: std::sync::Mutex::new(CudaDecodeGraphState::default()),
             #[cfg(feature = "cuda")]
             cuda_prefill_graph: std::sync::Mutex::new(CudaPrefillGraphState::default()),
+            #[cfg(feature = "metal")]
+            metal_decode_graph: std::sync::Mutex::new(GgufMetalDecodeGraphState::default()),
             #[cfg(feature = "vulkan")]
             vulkan_decode_graph: std::sync::Mutex::new(VulkanDecodeGraphState::default()),
+            #[cfg(feature = "vulkan")]
+            vulkan_paged_decode_graph: std::sync::Mutex::new(GgufVulkanDecodeGraphState::default()),
             forward_telemetry: crate::pipeline::AtomicForwardStepTelemetry::default(),
         })))
     }
@@ -1596,6 +1704,20 @@ impl MetadataMixin for GGUFPipeline {
             );
             state.entries.clear();
         }
+        #[cfg(feature = "metal")]
+        cleanup_gguf_metal_decode_graph(
+            &self.metal_decode_graph,
+            self.model.variant_name(),
+            self.model_supports_decode_graph(),
+            self.model.graph_single_seq_only(),
+        );
+        #[cfg(feature = "vulkan")]
+        cleanup_gguf_vulkan_decode_graph(
+            &self.vulkan_paged_decode_graph,
+            self.model.variant_name(),
+            self.model_supports_decode_graph(),
+            self.model.graph_single_seq_only(),
+        );
     }
     fn get_metadata(&self) -> Arc<GeneralMetadata> {
         self.metadata.clone()
@@ -1648,7 +1770,12 @@ impl GGUFPipeline {
     }
 }
 
-#[cfg(any(feature = "cuda", feature = "rocm"))]
+#[cfg(any(
+    feature = "cuda",
+    feature = "rocm",
+    feature = "metal",
+    feature = "vulkan"
+))]
 impl GGUFPipeline {
     /// Whether the active model variant's decode forward is position-invariant under
     /// graph capture, i.e. it reads its RoPE rotation from the device `metadata.rope_positions`
@@ -2705,6 +2832,126 @@ impl GGUFPipeline {
     }
 }
 
+#[cfg(feature = "metal")]
+impl GGUFPipeline {
+    #[allow(clippy::too_many_arguments)]
+    fn try_metal_decode_graph_forward(
+        &self,
+        input_ids: &Tensor,
+        prior: &[Vec<u32>],
+        seqlen_offsets: &[usize],
+        context_lens: &[(usize, usize)],
+        kv_cache: &[(Tensor, Tensor)],
+        metadata: &PagedAttentionInputMetadata,
+        pinned_snapshot: Option<&Arc<crate::memory::OverlaySnapshot>>,
+        memory_scope: &crate::memory::RequestMemoryScope,
+        passes: &[usize],
+        adapter_skus: &[Option<String>],
+    ) -> Result<Option<Tensor>, hanzo_ml::Error> {
+        use crate::models::zen7_telemetry::{self, DecodeGraphFallbackReason as FallbackReason};
+        let (batch, q_len) = input_ids.dims2()?;
+        if q_len != 1 || metadata.is_first_prompt_chunk || metadata.num_cached_tokens.is_some() {
+            return Ok(None);
+        }
+        if !metal_decode_graphs_enabled()
+            || !self.model_supports_decode_graph()
+            || metadata.disable_cuda_graphs
+            || !input_ids.device().is_metal()
+        {
+            return Ok(None);
+        }
+        if let Model::Zen6(ref model) = self.model {
+            if let Some(reason) = model.decode_graph_ineligible_reason(seqlen_offsets) {
+                zen7_telemetry::record_decode_graph_fallback(reason);
+                return Ok(None);
+            }
+        }
+        let Some(cache_config) = self.metadata.cache_config.as_ref() else {
+            return Ok(None);
+        };
+        let overlay_snap = match (pinned_snapshot, &self.model) {
+            (Some(s), Model::Zen6(_)) => Some(Arc::clone(s)),
+            (None, Model::Zen6(ref model)) => model.memory_overlay_snapshot()?,
+            _ => None,
+        };
+        if let Some(ref snap) = overlay_snap {
+            if snap.has_contextual_gate {
+                zen7_telemetry::record_decode_graph_fallback(FallbackReason::ContextualMemoryGate);
+                return Ok(None);
+            }
+            if snap.has_value_proj_delta {
+                zen7_telemetry::record_decode_graph_fallback(FallbackReason::ValueProjDelta);
+                return Ok(None);
+            }
+            if batch > 1 && snap.is_active() {
+                zen7_telemetry::record_decode_graph_fallback(FallbackReason::BatchGtOne);
+                return Ok(None);
+            }
+        }
+        let active_state_indices = if batch > 1 {
+            self.model.active_recurrent_state_indices()
+        } else {
+            None
+        };
+        let effective_passes = match self.model {
+            Model::Zen6(ref model) => model.effective_decode_passes(passes),
+            _ => 1,
+        };
+        let pers_pin = match self.model {
+            Model::Zen6(ref model) => model.pin_decode_personalization(adapter_skus)?,
+            _ => crate::models::zen7_adapters::Zen7PersonalizationPin::none(0),
+        };
+        let ngram_embed = match self.model {
+            Model::Zen6(ref model) => Some(model.compute_decode_ngram_embed_pinned_with_host(
+                prior,
+                input_ids,
+                metadata.decode_tokens_cpu.as_deref(),
+                overlay_snap.as_ref(),
+                memory_scope,
+            )?),
+            _ => None,
+        };
+        let step = GgufMetalDecodeStep {
+            input_ids,
+            seqlen_offsets,
+            context_lens,
+            metadata,
+            block_size: cache_config.block_size,
+            model_supported: true,
+            single_seq_only: self.model_decode_graph_single_seq_only(),
+            draft_needs_target_hiddens: self.draft_needs_target_hiddens(),
+            effective_passes,
+            passes,
+            active_state_indices,
+            recurrent_slot: self.model.active_recurrent_slot(),
+            pool_gen: self.model.recurrent_pool_generation(),
+            overlay_rev: overlay_snap.as_ref().map_or(0, |s| s.rev),
+            pers_pin,
+            ngram_embed,
+        };
+        try_gguf_metal_decode_graph_forward(
+            &self.metal_decode_graph,
+            step,
+            &self.forward_telemetry,
+            |g_input_ids, g_ngram_embed, g_meta| {
+                self.run_decode_forward(
+                    g_input_ids,
+                    g_ngram_embed,
+                    seqlen_offsets,
+                    context_lens.to_vec(),
+                    Some((kv_cache.to_vec(), g_meta)),
+                    passes,
+                    adapter_skus,
+                )
+            },
+        )
+    }
+
+    fn disable_metal_decode_graph(&self, err: &hanzo_ml::Error) {
+        disable_gguf_metal_decode_graph(&self.metal_decode_graph, err);
+    }
+}
+
 /// The per-model surface the Vulkan decode command-graph seam drives: the eager warmup `forward`, the
 /// capture-time `forward_vk_graph`, and the three KV/attention accessors that let one captured graph
 /// replay a strictly-sequential continuation. One abstraction over every graph-eligible GGUF text model
@@ -3062,6 +3309,135 @@ impl GGUFPipeline {
         state.disabled = true;
         state.entry = None;
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_vulkan_paged_decode_graph_forward(
+        &self,
+        input_ids: &Tensor,
+        prior: &[Vec<u32>],
+        seqlen_offsets: &[usize],
+        context_lens: &[(usize, usize)],
+        kv_cache: &[(Tensor, Tensor)],
+        metadata: &PagedAttentionInputMetadata,
+        pinned_snapshot: Option<&Arc<crate::memory::OverlaySnapshot>>,
+        memory_scope: &crate::memory::RequestMemoryScope,
+        passes: &[usize],
+        adapter_skus: &[Option<String>],
+    ) -> Result<Option<Tensor>, hanzo_ml::Error> {
+        use crate::models::zen7_telemetry::{self, DecodeGraphFallbackReason as FallbackReason};
+        let (batch, q_len) = input_ids.dims2()?;
+        if q_len != 1 || metadata.is_first_prompt_chunk || metadata.num_cached_tokens.is_some() {
+            return Ok(None);
+        }
+        if !vulkan_decode_graphs_enabled()
+            || !self.model_supports_decode_graph()
+            || metadata.disable_cuda_graphs
+            || !input_ids.device().is_vulkan()
+        {
+            return Ok(None);
+        }
+        if let Model::Zen6(ref model) = self.model {
+            if let Some(reason) = model.decode_graph_ineligible_reason(seqlen_offsets) {
+                zen7_telemetry::record_decode_graph_fallback(reason);
+                return Ok(None);
+            }
+        }
+        let Some(cache_config) = self.metadata.cache_config.as_ref() else {
+            return Ok(None);
+        };
+        let (k_head_dim, v_head_dim) = self
+            .metadata
+            .model_metadata
+            .as_ref()
+            .map_or((0, 0), |m| (m.k_head_dim(), m.v_head_dim()));
+        let overlay_snap = match (pinned_snapshot, &self.model) {
+            (Some(s), Model::Zen6(_)) => Some(Arc::clone(s)),
+            (None, Model::Zen6(ref model)) => model.memory_overlay_snapshot()?,
+            _ => None,
+        };
+        if let Some(ref snap) = overlay_snap {
+            if snap.has_contextual_gate {
+                zen7_telemetry::record_decode_graph_fallback(FallbackReason::ContextualMemoryGate);
+                return Ok(None);
+            }
+            if snap.has_value_proj_delta {
+                zen7_telemetry::record_decode_graph_fallback(FallbackReason::ValueProjDelta);
+                return Ok(None);
+            }
+            if batch > 1 && snap.is_active() {
+                zen7_telemetry::record_decode_graph_fallback(FallbackReason::BatchGtOne);
+                return Ok(None);
+            }
+        }
+        let active_state_indices = if batch > 1 {
+            self.model.active_recurrent_state_indices()
+        } else {
+            None
+        };
+        let effective_passes = match self.model {
+            Model::Zen6(ref model) => model.effective_decode_passes(passes),
+            _ => 1,
+        };
+        let pers_pin = match self.model {
+            Model::Zen6(ref model) => model.pin_decode_personalization(adapter_skus)?,
+            _ => crate::models::zen7_adapters::Zen7PersonalizationPin::none(0),
+        };
+        let ngram_embed = match self.model {
+            Model::Zen6(ref model) => Some(model.compute_decode_ngram_embed_pinned_with_host(
+                prior,
+                input_ids,
+                metadata.decode_tokens_cpu.as_deref(),
+                overlay_snap.as_ref(),
+                memory_scope,
+            )?),
+            _ => None,
+        };
+        let step = GgufVulkanDecodeStep {
+            input_ids,
+            seqlen_offsets,
+            context_lens,
+            metadata,
+            block_size: cache_config.block_size,
+            cache_type: cache_config.cache_type,
+            k_head_dim,
+            v_head_dim,
+            model_supported: true,
+            single_seq_only: self.model_decode_graph_single_seq_only(),
+            draft_needs_target_hiddens: self.draft_needs_target_hiddens(),
+            effective_passes,
+            passes,
+            active_state_indices,
+            recurrent_slot: self.model.active_recurrent_slot(),
+            pool_gen: self.model.recurrent_pool_generation(),
+            overlay_rev: overlay_snap.as_ref().map_or(0, |s| s.rev),
+            pers_pin,
+            ngram_embed,
+        };
+        try_gguf_vulkan_decode_graph_forward(
+            &self.vulkan_paged_decode_graph,
+            step,
+            &self.forward_telemetry,
+            |g_input_ids, g_ngram_embed, g_meta| {
+                self.run_decode_forward(
+                    g_input_ids,
+                    g_ngram_embed,
+                    seqlen_offsets,
+                    context_lens.to_vec(),
+                    Some((kv_cache.to_vec(), g_meta)),
+                    passes,
+                    adapter_skus,
+                )
+            },
+            || {
+                self.model
+                    .advance_hybrid_seqlen_offset(seqlen_offsets, effective_passes);
+            },
+        )
+    }
+
+    fn disable_vulkan_paged_decode_graph(&self, err: &hanzo_ml::Error) {
+        disable_gguf_vulkan_decode_graph(&self.vulkan_paged_decode_graph, err);
+    }
 }
 
 #[async_trait::async_trait]
@@ -3125,15 +3501,30 @@ impl Pipeline for GGUFPipeline {
                 }
                 _ => false,
             };
-        #[cfg(any(feature = "cuda", feature = "rocm"))]
+        #[cfg(any(
+            feature = "cuda",
+            feature = "rocm",
+            feature = "metal",
+            feature = "vulkan"
+        ))]
         let graph_pinned_snapshot = if memory_snapshots.len() == 1 {
             memory_snapshots[0].as_ref()
         } else {
             None
         };
-        #[cfg(any(feature = "cuda", feature = "rocm"))]
+        #[cfg(any(
+            feature = "cuda",
+            feature = "rocm",
+            feature = "metal",
+            feature = "vulkan"
+        ))]
         let fail_closed_scope = crate::memory::RequestMemoryScope::none();
-        #[cfg(any(feature = "cuda", feature = "rocm"))]
+        #[cfg(any(
+            feature = "cuda",
+            feature = "rocm",
+            feature = "metal",
+            feature = "vulkan"
+        ))]
         let graph_memory_scope = if memory_scopes.len() == 1 {
             &memory_scopes[0]
         } else {
@@ -3271,11 +3662,83 @@ impl Pipeline for GGUFPipeline {
                 }
             }
         }
+        // Metal decode graph fast path. Reuses stable in-place device metadata buffers
+        // (and refreshes CPU mirror fields) for steady-state single-token decode; fails closed
+        // back to eager on any error so stale logits can never be returned.
+        #[cfg(feature = "metal")]
+        if !latent_edits.iter().any(Option::is_some) {
+            if let Some((ref kv_cache, meta)) = paged_attn_meta {
+                match self.try_metal_decode_graph_forward(
+                    &input_ids,
+                    &prior,
+                    &seqlen_offsets,
+                    &context_lens,
+                    kv_cache,
+                    meta,
+                    graph_pinned_snapshot,
+                    graph_memory_scope,
+                    &passes,
+                    &adapter_skus,
+                ) {
+                    Ok(Some(logits)) => {
+                        return if return_raw_logits {
+                            Ok(ForwardInputsResult::RawLogits { logits })
+                        } else {
+                            Ok(ForwardInputsResult::CausalGeneration { logits })
+                        };
+                    }
+                    Ok(None) => {}
+                    Err(err) => self.disable_metal_decode_graph(&err),
+                }
+            }
+        }
+        // Vulkan paged decode command-graph fast path (Zen 6 / Zen 7 / Zen 7 Mini, Llama,
+        // Qwen2/3/3MoE/3.5, DeepSeek2). Replays captured VkGraph command buffers with in-place
+        // metadata refresh; fails closed back to eager on any error.
+        #[cfg(feature = "vulkan")]
+        if !latent_edits.iter().any(Option::is_some) {
+            if let Some((ref kv_cache, meta)) = paged_attn_meta {
+                match self.try_vulkan_paged_decode_graph_forward(
+                    &input_ids,
+                    &prior,
+                    &seqlen_offsets,
+                    &context_lens,
+                    kv_cache,
+                    meta,
+                    graph_pinned_snapshot,
+                    graph_memory_scope,
+                    &passes,
+                    &adapter_skus,
+                ) {
+                    Ok(Some(logits)) => {
+                        return if return_raw_logits {
+                            Ok(ForwardInputsResult::RawLogits { logits })
+                        } else {
+                            Ok(ForwardInputsResult::CausalGeneration { logits })
+                        };
+                    }
+                    Ok(None) => {}
+                    Err(err) => self.disable_vulkan_paged_decode_graph(&err),
+                }
+            }
+        }
         // Count actual single-token eager forwards, not prefill.
         #[cfg(feature = "cuda")]
         if input_ids.dims().len() == 2 && input_ids.dims()[1] == 1 {
             if let Ok(mut state) = self.cuda_decode_graph.lock() {
                 state.eager_steps += 1;
+            }
+        }
+        #[cfg(feature = "metal")]
+        if input_ids.dims().len() == 2 && input_ids.dims()[1] == 1 {
+            if let Ok(mut state) = self.metal_decode_graph.lock() {
+                state.eager_steps += 1;
+            }
+        }
+        #[cfg(feature = "vulkan")]
+        if input_ids.dims().len() == 2 && input_ids.dims()[1] == 1 {
+            if let Ok(mut state) = self.vulkan_paged_decode_graph.lock() {
+                state.record_eager_step();
             }
         }
         let logits = match self.model {
@@ -3917,3 +4380,49 @@ impl crate::speculative::driver::SpeculativePipelineExt for GGUFPipeline {
 
 // TODO
 impl AnyMoePipelineMixin for GGUFPipeline {}
+
+/// Kick off bounded, cancellation-safe background OS page-in (`MADV_WILLNEED`) for GGUF
+/// weight mappings on Unix (macOS/Linux) so NVMe DMA overlaps with metadata parsing and
+/// parallel layer construction. Disabled when `HANZO_NO_MMAP_PREFETCH=1`, when streaming
+/// experts from SSD, or when `no_page_cache` is active.
+#[cfg(unix)]
+fn spawn_gguf_mmap_prefetch(mmaps: &[std::sync::Arc<memmap2::Mmap>]) {
+    const MIN_PREFETCH_BYTES: usize = 4 * 1024 * 1024;
+    const PREFETCH_CHUNK_BYTES: usize = 64 * 1024 * 1024;
+
+    if matches!(
+        env::var("HANZO_NO_MMAP_PREFETCH").as_deref(),
+        Ok("1" | "true" | "TRUE" | "yes" | "YES")
+    ) {
+        return;
+    }
+    let total_bytes: usize = mmaps
+        .iter()
+        .map(|m| m.len())
+        .fold(0usize, usize::saturating_add);
+    if total_bytes < MIN_PREFETCH_BYTES {
+        return;
+    }
+    let weak_mmaps: Vec<std::sync::Weak<memmap2::Mmap>> =
+        mmaps.iter().map(std::sync::Arc::downgrade).collect();
+    let _ = std::thread::Builder::new()
+        .name("gguf-prefetch".into())
+        .spawn(move || {
+            for weak in weak_mmaps {
+                let len = match weak.upgrade() {
+                    Some(mm) => mm.len(),
+                    None => return,
+                };
+                let mut offset = 0usize;
+                while offset < len {
+                    let Some(mm) = weak.upgrade() else {
+                        return;
+                    };
+                    let chunk = (len - offset).min(PREFETCH_CHUNK_BYTES);
+                    let _ = mm.advise_range(memmap2::Advice::WillNeed, offset, chunk);
+                    drop(mm);
+                    offset += chunk;
+                }
+            }
+        });
+}

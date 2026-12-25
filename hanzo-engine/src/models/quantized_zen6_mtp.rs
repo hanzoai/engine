@@ -45,27 +45,40 @@ use crate::speculative::target::SharedLayer;
 use crate::speculative::{MtpConfig, SelfSpeculative, SpeculativeProposer, SpeculativeSharedHeads};
 use crate::utils::gguf_metadata::ContentMetadata;
 
-/// The block at `blk.{depth}` with its entry and exit.
-struct Head {
-    enorm: QRmsNorm,
-    hnorm: Norm,
-    eh_proj: Arc<dyn QuantMethod>,
-    attn: GatedFullAttention,
-    attn_hc: Branch,
-    ffn_hc: Branch,
-    moe: FusedMoe,
-    mixer: Mixer,
-    rotary: Arc<Qwen3VLRotaryEmbedding>,
-    streams: usize,
+/// How the MTP head projects `[enorm(embed(x_{t+1})) | hnorm_s(h_t,s)]` into the residual width.
+pub(crate) enum EntryProj {
+    /// Fused `[H, 2H]` projection (`eh_proj` in GGUF or `fc` in fused safetensors checkpoints).
+    Fused(Arc<dyn QuantMethod>),
+    /// Split `[H, H]` embedding + `[H, H]` hidden projections (`mtp.fc_embedding` + `mtp.fc_hidden`
+    /// in Hugging Face Zen 7 safetensors checkpoints).
+    Split {
+        embedding: Arc<dyn QuantMethod>,
+        hidden: Arc<dyn QuantMethod>,
+    },
+}
+
+/// The block at `blk.{depth}` (GGUF) or `mtp.layers.0` (safetensors) with its entry and exit.
+pub(crate) struct Head {
+    pub(crate) enorm: QRmsNorm,
+    pub(crate) hnorm: Norm,
+    pub(crate) entry: EntryProj,
+    pub(crate) entry_dtype: DType,
+    pub(crate) attn: GatedFullAttention,
+    pub(crate) attn_hc: Branch,
+    pub(crate) ffn_hc: Branch,
+    pub(crate) moe: FusedMoe,
+    pub(crate) mixer: Mixer,
+    pub(crate) rotary: Arc<Qwen3VLRotaryEmbedding>,
+    pub(crate) streams: usize,
 }
 
 /// A head file: the block, its width, and the token embedding and output projection a
 /// self-contained file carries, each `[vocab, hidden]`.
-struct HeadFile {
-    head: Head,
-    hidden: usize,
-    embed: Option<Tensor>,
-    output: Option<(Arc<dyn QuantMethod>, usize)>,
+pub(crate) struct HeadFile {
+    pub(crate) head: Head,
+    pub(crate) hidden: usize,
+    pub(crate) embed: Option<Tensor>,
+    pub(crate) output: Option<(Arc<dyn QuantMethod>, usize)>,
 }
 
 impl Head {
@@ -98,7 +111,8 @@ impl Head {
         let head = Self {
             enorm: QRmsNorm::new(ct.tensor(&nextn("enorm.weight"), device)?, eps)?,
             hnorm: Norm::from_gguf(ct, &nextn("hnorm.weight"), streams, eps, device)?,
-            eh_proj: gguf_qmm(ct.tensor(&nextn("eh_proj.weight"), device)?)?,
+            entry: EntryProj::Fused(gguf_qmm(ct.tensor(&nextn("eh_proj.weight"), device)?)?),
+            entry_dtype: DType::F32,
             // The head keeps its own KV, so it takes no slot in the target's paged cache.
             attn: GatedFullAttention::load(
                 ct,
@@ -143,14 +157,43 @@ impl Head {
     fn entry(&self, embeds: &Tensor, hidden: &Tensor) -> Result<Tensor> {
         let (b, r, h) = embeds.dims3()?;
         let n = self.streams;
-        let e = expand(&self.enorm.forward(&embeds.to_dtype(DType::F32)?)?, n)?;
         let hn = self
             .hnorm
-            .forward(&hidden.reshape((b, r, n, h))?.to_dtype(DType::F32)?)?;
-        let cat = Tensor::cat(&[&e, &hn], D::Minus1)?;
-        self.eh_proj
-            .forward(&cat.reshape((b, r * n, 2 * h))?)?
-            .reshape((b, r, n, h))
+            .forward(&hidden.reshape((b, r, n, h))?.to_dtype(self.entry_dtype)?)?;
+        match &self.entry {
+            EntryProj::Fused(eh_proj) => {
+                let e1 = self
+                    .enorm
+                    .forward(&embeds.to_dtype(DType::F32)?)?
+                    .to_dtype(self.entry_dtype)?;
+                let e = expand(&e1, n)?;
+                let cat = Tensor::cat(&[&e, &hn], D::Minus1)?;
+                eh_proj
+                    .forward(&cat.reshape((b, r * n, 2 * h))?)?
+                    .reshape((b, r, n, h))
+            }
+            EntryProj::Split { embedding, hidden } => {
+                let pe = if let Some((_, pe)) =
+                    crate::models::zen6_nvfp4_fused::try_fused_rms_norm_single(
+                        embeds,
+                        None,
+                        crate::models::zen6_nvfp4_fused::NormSpec::from_qrms(&self.enorm),
+                        &**embedding,
+                    )? {
+                    pe.unsqueeze(2)?
+                } else {
+                    let e1 = self
+                        .enorm
+                        .forward(&embeds.to_dtype(DType::F32)?)?
+                        .to_dtype(self.entry_dtype)?;
+                    embedding.forward(&e1)?.unsqueeze(2)?
+                };
+                let ph = hidden
+                    .forward(&hn.reshape((b, r * n, h))?)?
+                    .reshape((b, r, n, h))?;
+                ph.broadcast_add(&pe)
+            }
+        }
     }
 
     /// Appends to `kv` the keys and values of the pairs `(hidden[i], embeds[i])` at positions
@@ -345,8 +388,26 @@ impl Mtp {
         hidden: &Tensor,
         positions: &Tensor,
     ) -> Result<MtpOut> {
+        self.draft_with_host_positions(seqs, embeds, hidden, positions, None)
+    }
+
+    fn draft_with_host_positions(
+        &mut self,
+        seqs: &[usize],
+        embeds: &Tensor,
+        hidden: &Tensor,
+        positions: &Tensor,
+        host_positions: Option<&[u32]>,
+    ) -> Result<MtpOut> {
         let b = embeds.dim(0)?;
-        let at: Vec<u32> = positions.get(0)?.flatten_all()?.to_vec1()?;
+        let at_owned: Vec<u32>;
+        let at: &[u32] = match host_positions {
+            Some(hp) if hp.len() == b => hp,
+            _ => {
+                at_owned = positions.get(0)?.flatten_all()?.to_vec1()?;
+                &at_owned
+            }
+        };
         let Self {
             head,
             tracks,
@@ -406,6 +467,30 @@ impl MtpStep for Drafter {
             .as_mut()
             .ok_or_else(|| hanzo_ml::Error::msg("the zen6 MTP head was detached"))?;
         mtp.draft(seqs, input_embeds, target_hidden, positions)
+    }
+
+    fn step_with_host_positions(
+        &mut self,
+        seqs: &[usize],
+        input_embeds: &Tensor,
+        target_hidden: &Tensor,
+        positions: &Tensor,
+        host_positions: &[u32],
+    ) -> Result<MtpOut> {
+        let mut slot = self
+            .slot
+            .lock()
+            .map_err(|_| hanzo_ml::Error::msg("zen6 MTP state poisoned"))?;
+        let mtp = slot
+            .as_mut()
+            .ok_or_else(|| hanzo_ml::Error::msg("the zen6 MTP head was detached"))?;
+        mtp.draft_with_host_positions(
+            seqs,
+            input_embeds,
+            target_hidden,
+            positions,
+            Some(host_positions),
+        )
     }
 
     /// A chain needs no reset: each step drops what sits at or past its own position.
@@ -497,17 +582,34 @@ impl ModelWeights {
     }
 }
 
-/// Qwen3.8-Flash-Next is self-speculative: its head ships as a companion GGUF, the path `cfg`
-/// names, and reads the target's streams. This impl is the one place that knowledge lives.
+/// Zen 6 / Zen 7 (Qwen3.8-Flash-Next) is self-speculative: its MTP head ships either
+/// embedded in its safetensors snapshot (`mtp.*` / `model.mtp.*`), as a standalone safetensors
+/// directory/file, or as a companion GGUF. This impl is the one place that knowledge lives.
 impl SelfSpeculative for ModelWeights {
     fn attach_mtp(&self, cfg: &MtpConfig) -> Result<Box<dyn SpeculativeProposer + Send + Sync>> {
-        let path = cfg.resolve_path()?;
-        let mut files = [std::fs::File::open(&path).map_err(|e| {
-            hanzo_ml::Error::Msg(format!("failed to open MTP GGUF {}: {e}", path.display()))
-        })?];
-        let mut readers: Vec<&mut std::fs::File> = files.iter_mut().collect();
-        let mut ct = Content::from_readers(&mut readers)?;
-        let file = Head::load(&mut ct, self.rotary.clone(), &self.device, self.dtype)?;
+        let path = if cfg.model == "self" {
+            self.base_dir.clone().ok_or_else(|| {
+                hanzo_ml::Error::msg(
+                    "`--mtp-model self` needs the checkpoint path this model was read from",
+                )
+            })?
+        } else {
+            cfg.resolve_path()?
+        };
+        let file = if path.is_dir()
+            || path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("safetensors"))
+        {
+            crate::models::zen6_mtp::load_safetensors_head(self, &path)?
+        } else {
+            let mut files = [std::fs::File::open(&path).map_err(|e| {
+                hanzo_ml::Error::Msg(format!("failed to open MTP GGUF {}: {e}", path.display()))
+            })?];
+            let mut readers: Vec<&mut std::fs::File> = files.iter_mut().collect();
+            let mut ct = Content::from_readers(&mut readers)?;
+            Head::load(&mut ct, self.rotary.clone(), &self.device, self.dtype)?
+        };
 
         // A head reads the target's streams and writes its vocabulary: both must match.
         let (vocab, hidden) = self.tok_embeddings.dims2()?;
