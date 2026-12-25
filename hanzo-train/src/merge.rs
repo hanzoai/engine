@@ -47,7 +47,15 @@ const LOSSLESS_FLOOR: f32 = 1e-4;
 const MANIFEST_VERSION: u32 = 2;
 
 /// What adapter keys may carry before `layers.`; anything else is another part of the model.
-const PREFIXES: [&str; 3] = ["base_model.model.model.", "base_model.model.", "model."];
+/// Ordered longest-first so multimodal `language_model.` prefixes are stripped before shorter ones.
+const PREFIXES: [&str; 6] = [
+    "base_model.model.model.language_model.",
+    "base_model.model.language_model.",
+    "base_model.model.model.",
+    "base_model.model.",
+    "model.language_model.",
+    "model.",
+];
 
 /// Primary tokenizer files: at least one must exist in `base_dir`.
 const PRIMARY_TOKENIZER_FILES: [&str; 2] = ["tokenizer.json", "tokenizer.model"];
@@ -117,16 +125,51 @@ fn hash_named_file(hasher: &mut Sha256, label: &str, path: &Path) -> Result<()> 
     Ok(())
 }
 
-/// Canonical SHA-256 over base checkpoint identity (`config.json` + `model.safetensors.index.json`).
+/// Hash a single-shard safetensors file's size and metadata header without loading the full file.
+fn hash_safetensors_header(hasher: &mut Sha256, label: &str, path: &Path) -> Result<()> {
+    let mut file = File::open(path).with_context(|| path.display().to_string())?;
+    let file_len = file.metadata()?.len();
+    ensure!(
+        file_len >= 8,
+        "{} is too small to be a valid safetensors file",
+        path.display()
+    );
+    let mut len_buf = [0u8; 8];
+    file.read_exact(&mut len_buf)?;
+    let header_len = u64::from_le_bytes(len_buf);
+    ensure!(
+        header_len <= 128 * 1024 * 1024 && 8u64.saturating_add(header_len) <= file_len,
+        "{} has invalid safetensors header length {header_len} (file size {file_len})",
+        path.display()
+    );
+    let mut header = vec![0u8; header_len as usize];
+    file.read_exact(&mut header)?;
+    hasher.update(label.as_bytes());
+    hasher.update([0u8]);
+    hasher.update(file_len.to_le_bytes());
+    hasher.update(header_len.to_le_bytes());
+    hasher.update(&header);
+    Ok(())
+}
+
+/// Canonical SHA-256 over base checkpoint identity (`config.json` + `model.safetensors.index.json`,
+/// or `config.json` + `model.safetensors` header for single-shard checkpoints).
 fn base_model_digest(base_dir: &Path) -> Result<String> {
     let mut hasher = Sha256::new();
     hasher.update(b"hanzo.base_model.v1\0");
     hash_named_file(&mut hasher, "config.json", &base_dir.join("config.json"))?;
-    hash_named_file(
-        &mut hasher,
-        "model.safetensors.index.json",
-        &base_dir.join("model.safetensors.index.json"),
-    )?;
+    let index_path = base_dir.join("model.safetensors.index.json");
+    if index_path.is_file() {
+        hash_named_file(&mut hasher, "model.safetensors.index.json", &index_path)?;
+    } else {
+        let single_path = base_dir.join("model.safetensors");
+        ensure!(
+            single_path.is_file(),
+            "{} has neither model.safetensors.index.json nor model.safetensors",
+            base_dir.display()
+        );
+        hash_safetensors_header(&mut hasher, "model.safetensors", &single_path)?;
+    }
     Ok(hex::encode(hasher.finalize()))
 }
 
@@ -287,7 +330,7 @@ struct Factors {
     down: Option<Tensor>,
 }
 
-/// A safetensors checkpoint with an index.
+/// A safetensors checkpoint (sharded with index or single-shard `model.safetensors`).
 struct Base {
     dir: PathBuf,
     map: Map<String, Value>,
@@ -296,14 +339,36 @@ struct Base {
 
 impl Base {
     fn open(dir: &Path) -> Result<Self> {
-        let mut index = json(&dir.join("model.safetensors.index.json"))?;
-        let Value::Object(map) = index["weight_map"].take() else {
-            bail!("{}: index has no weight_map", dir.display());
-        };
+        let index_path = dir.join("model.safetensors.index.json");
+        if index_path.is_file() {
+            let mut index = json(&index_path)?;
+            let Value::Object(map) = index["weight_map"].take() else {
+                bail!("{}: index has no weight_map", dir.display());
+            };
+            return Ok(Self {
+                dir: dir.to_path_buf(),
+                map,
+                shards: HashMap::new(),
+            });
+        }
+        let single_path = dir.join("model.safetensors");
+        ensure!(
+            single_path.is_file(),
+            "{}: neither model.safetensors.index.json nor model.safetensors found",
+            dir.display()
+        );
+        let shard_name = "model.safetensors".to_string();
+        let shard = unsafe { MmapedSafetensors::new(&single_path)? };
+        let mut map = Map::new();
+        for (name, _) in shard.tensors() {
+            map.insert(name, Value::String(shard_name.clone()));
+        }
+        let mut shards = HashMap::new();
+        shards.insert(shard_name, shard);
         Ok(Self {
             dir: dir.to_path_buf(),
             map,
-            shards: HashMap::new(),
+            shards,
         })
     }
 
@@ -543,6 +608,9 @@ fn gguf_name(module: &str) -> Result<String> {
         "self_attn.v_proj" => "attn_v",
         "self_attn.o_proj" => "attn_output",
         "linear_attn.out_proj" => "ssm_out",
+        "mlp.gate_proj" => "ffn_gate",
+        "mlp.up_proj" => "ffn_up",
+        "mlp.down_proj" => "ffn_down",
         "mlp.shared_expert.gate_proj" => "ffn_gate_shexp",
         "mlp.shared_expert.up_proj" => "ffn_up_shexp",
         "mlp.shared_expert.down_proj" => "ffn_down_shexp",
@@ -1025,6 +1093,115 @@ mod tests {
             name("layers.27.self_attn.o_proj"),
             "blk.27.attn_output.weight"
         );
+        assert_eq!(name("layers.8.mlp.gate_proj"), "blk.8.ffn_gate.weight");
+        assert_eq!(name("layers.8.mlp.up_proj"), "blk.8.ffn_up.weight");
+        assert_eq!(name("layers.8.mlp.down_proj"), "blk.8.ffn_down.weight");
+    }
+
+    #[test]
+    fn merges_qwen3_5_language_model_dense_mlp_on_single_shard_checkpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let gate_w = random((OUT, IN), 1.0);
+        let up_w = random((OUT, IN), 1.0);
+        let down_w = random((IN, OUT), 1.0);
+
+        // Single-shard checkpoint (NO model.safetensors.index.json), matching Zen 6 Nano 0.8B / 2B.
+        fs::write(dir.path().join("config.json"), r#"{"model_type":"qwen3_5"}"#).unwrap();
+        fs::write(
+            dir.path().join("tokenizer.json"),
+            r#"{"version":"1.0","model":{"vocab":{"<bos>":0,"<eos>":1,"hi":2}}}"#,
+        )
+        .unwrap();
+        save(
+            &dir.path().join("model.safetensors"),
+            &[
+                (
+                    "model.language_model.layers.8.mlp.gate_proj.weight",
+                    &gate_w,
+                ),
+                ("model.language_model.layers.8.mlp.up_proj.weight", &up_w),
+                (
+                    "model.language_model.layers.8.mlp.down_proj.weight",
+                    &down_w,
+                ),
+            ],
+        );
+
+        let q_gate = QTensor::quantize(&gate_w, GgmlDType::Q8_0).unwrap();
+        let q_up = QTensor::quantize(&up_w, GgmlDType::Q8_0).unwrap();
+        let q_down = QTensor::quantize(&down_w, GgmlDType::Q8_0).unwrap();
+        let input = dir.path().join("in.gguf");
+        let mut f = File::create(&input).unwrap();
+        gguf_file::write(
+            &mut f,
+            &[],
+            &[
+                ("blk.8.ffn_gate.weight", &q_gate),
+                ("blk.8.ffn_up.weight", &q_up),
+                ("blk.8.ffn_down.weight", &q_down),
+            ],
+        )
+        .unwrap();
+
+        let scale = 2.0;
+        let gate_a = random((RANK, IN), 0.5);
+        let gate_b = random((OUT, RANK), 0.5);
+        let up_a = random((RANK, IN), 0.5);
+        let up_b = random((OUT, RANK), 0.5);
+        let down_a = random((RANK, OUT), 0.5);
+        let down_b = random((IN, RANK), 0.5);
+
+        fs::write(
+            dir.path().join("adapter_config.json"),
+            r#"{"r":4,"lora_alpha":8,"target_modules":["gate_proj","up_proj","down_proj"]}"#,
+        )
+        .unwrap();
+        save(
+            &dir.path().join("adapter_model.safetensors"),
+            &[
+                (
+                    "base_model.model.model.language_model.layers.8.mlp.gate_proj.lora_A.weight",
+                    &gate_a,
+                ),
+                (
+                    "base_model.model.model.language_model.layers.8.mlp.gate_proj.lora_B.weight",
+                    &gate_b,
+                ),
+                (
+                    "base_model.model.model.language_model.layers.8.mlp.up_proj.lora_A.weight",
+                    &up_a,
+                ),
+                (
+                    "base_model.model.model.language_model.layers.8.mlp.up_proj.lora_B.weight",
+                    &up_b,
+                ),
+                (
+                    "base_model.model.model.language_model.layers.8.mlp.down_proj.lora_A.weight",
+                    &down_a,
+                ),
+                (
+                    "base_model.model.model.language_model.layers.8.mlp.down_proj.lora_B.weight",
+                    &down_b,
+                ),
+            ],
+        );
+
+        let out = dir.path().join("out.gguf");
+        let report = merge(&input, dir.path(), dir.path(), &out, true).unwrap();
+        assert_eq!((report.tensors, report.bound), (3, 3));
+
+        for (gguf_key, base_w, up, down) in [
+            ("blk.8.ffn_gate.weight", &gate_w, &gate_b, &gate_a),
+            ("blk.8.ffn_up.weight", &up_w, &up_b, &up_a),
+            ("blk.8.ffn_down.weight", &down_w, &down_b, &down_a),
+        ] {
+            let expected = (base_w + (up.matmul(down).unwrap() * scale).unwrap()).unwrap();
+            let merged = read(&out, gguf_key).dequantize(&Device::Cpu).unwrap();
+            assert!(
+                relative_error(&merged, &expected).unwrap() < 0.02,
+                "mismatch on {gguf_key}"
+            );
+        }
     }
 
     #[test]

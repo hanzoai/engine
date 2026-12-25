@@ -324,9 +324,22 @@ pub fn run_logit_kl_with_clients(
         for datum in &batch {
             let n = datum.model_input.len();
             let input = Tensor::from_slice(datum.model_input.to_ints(), (1, n), student.device())?;
-            let logits = match teacher {
-                Some(t) => t.forward_logits(&input)?,
-                None => student.forward_base_logits(&input)?,
+            let active_pos: Vec<u32> = datum
+                .weights
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &w)| (w > 0.0).then_some(i as u32))
+                .collect();
+            let logits = if active_pos.is_empty() {
+                match teacher {
+                    Some(t) => t.forward_logits(&input)?,
+                    None => student.forward_base_logits(&input)?,
+                }
+            } else {
+                match teacher {
+                    Some(t) => t.forward_logits_at(&input, &active_pos)?,
+                    None => student.forward_base_logits_at(&input, &active_pos)?,
+                }
             };
             t_logits.push(logits);
         }

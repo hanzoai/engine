@@ -20,7 +20,7 @@ use hanzo_ml::{DType, Device, IndexOp, Module, Result, Tensor, D};
 use hanzo_nn::{rotary_emb, Embedding, Init, Linear, RmsNorm, VarMap};
 
 use crate::config::ModelConfig;
-use crate::lora::{LoraDelta, LoraLinear};
+use crate::lora::{FrozenLinear, LoraDelta, LoraLinear};
 use crate::model::Weights;
 use crate::qat::QatConfig;
 use crate::types::LoraConfig;
@@ -419,7 +419,7 @@ pub struct Qwen35LoraModel {
     embed: Embedding,
     layers: Vec<Qwen35Layer>,
     norm: RmsNorm,
-    lm_head: Linear,
+    lm_head: FrozenLinear,
     cos: Tensor,
     sin: Tensor,
     device: Device,
@@ -763,7 +763,7 @@ impl Qwen35LoraModel {
         } else {
             embed_w
         };
-        let lm_head = Linear::new(lm_head_w, None);
+        let lm_head = FrozenLinear::new(lm_head_w, None);
 
         Ok(Self {
             embed,
@@ -819,14 +819,29 @@ impl Qwen35LoraModel {
         self.norm.forward_diff(&xs)
     }
 
+    /// Final normalized hidden states `(b, l, hidden)` from student (base + LoRA + optional STE QAT).
+    pub fn forward_hidden(&self, input_ids: &Tensor) -> Result<Tensor> {
+        self.hidden(input_ids, false)
+    }
+
+    /// Final normalized hidden states `(b, l, hidden)` from ONLY frozen base weights, detached.
+    pub fn forward_base_hidden(&self, input_ids: &Tensor) -> Result<Tensor> {
+        Ok(self.hidden(input_ids, true)?.detach())
+    }
+
+    /// Project hidden states `(..., hidden)` through the frozen `lm_head` -> `(..., vocab)`.
+    pub fn project_lm_head(&self, hidden: &Tensor) -> Result<Tensor> {
+        self.lm_head.forward(hidden)
+    }
+
     pub fn forward(&self, input_ids: &Tensor) -> Result<Tensor> {
-        let hs = self.hidden(input_ids, false)?;
-        self.lm_head.forward(&hs)
+        let hs = self.forward_hidden(input_ids)?;
+        self.project_lm_head(&hs)
     }
 
     pub fn forward_base(&self, input_ids: &Tensor) -> Result<Tensor> {
-        let hs = self.hidden(input_ids, true)?;
-        Ok(self.lm_head.forward(&hs)?.detach())
+        let hs = self.forward_base_hidden(input_ids)?;
+        Ok(self.project_lm_head(&hs)?.detach())
     }
 }
 

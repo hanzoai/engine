@@ -10,6 +10,8 @@
 //! [`TrainingClient::optim_step`], [`TrainingClient::sample`],
 //! [`TrainingClient::save_weights_and_get_sampling_client`]) mirror Thinking Machines' Tinker.
 
+#![deny(warnings)]
+
 pub mod client;
 pub mod config;
 pub mod data;
