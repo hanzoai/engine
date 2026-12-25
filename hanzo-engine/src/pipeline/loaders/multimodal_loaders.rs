@@ -136,6 +136,14 @@ pub trait MultimodalModel: IsqModel + AnyMoeBaseModelMixin + SpeculativeTargetMi
     fn supports_metal_decode_graphs(&self) -> bool {
         false
     }
+    /// Whether this model is safe to run under the Vulkan decode command-graph capture path.
+    /// Defaults to [`Self::supports_cuda_decode_graphs`] so decoders vetted as
+    /// position-invariant for CUDA are eligible on Vulkan too; override to `false`
+    /// for models with Vulkan-specific hazards.
+    #[allow(dead_code)]
+    fn supports_vulkan_decode_graphs(&self) -> bool {
+        self.supports_cuda_decode_graphs()
+    }
 }
 
 pub trait MultimodalModelLoader: IsqModelLoader + Send + Sync + DeviceMappedModelLoader {

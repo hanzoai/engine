@@ -1,21 +1,10 @@
-//! Vulkan decode command-graph capture + replay for `NormalPipeline` (safetensors / BF16 / FP16 /
-//! ISQ models with PagedAttention).
+//! Vulkan decode command-graph capture + replay for PagedAttention pipelines (`NormalPipeline`,
+//! `GGUFPipeline`, `MultimodalPipeline`) over `hanzo_ml::VkGraph`.
 //!
-//! Mirrors [`crate::pipeline::rocm_graph`] and [`crate::pipeline::cuda_graph`] for the
-//! position-invariant paged decode forward over `hanzo_ml::VkGraph`:
-//!
-//! - Captures the entire single-token paged decode forward into one reusable Vulkan primary
-//!   command buffer (`vdev.begin_graph_capture()` ... `vdev.end_graph_capture()`), baking buffer
-//!   handles inline via `VK_KHR_push_descriptor` and reserving capture-scoped intermediates in
-//!   `BufPool::reserved` for the graph's lifetime.
-//! - Between replays, refreshes only the *contents* of a fixed set of stable device `Var` buffers
-//!   (`input_ids`, `slot_mappings`, `context_lens`, `full_context_lens`, `rope_positions`, plus
-//!   `block_tables` / `full_block_tables` when their signatures change), drains the eager copy
-//!   batch via `device.synchronize()`, and re-submits the recorded forward in a single queue
-//!   submit via [`hanzo_ml::VkGraph::replay`].
-//! - Fail-closed: any capture, metadata-shape, or replay error disables the fast path for the
-//!   pipeline, aborts any in-flight capture, and falls back to the always-correct eager decode
-//!   without losing a token (the warmup eager forward produces the first token's logits).
+//! Captures the single-token paged decode forward into a reusable primary command buffer
+//! (`vdev.begin_graph_capture()` .. `vdev.end_graph_capture()`), refreshes stable device `Var`
+//! buffers in place between replays, syncs before `VkGraph::replay()`, and fails closed to eager
+//! on any error.
 
 #![cfg_attr(not(feature = "vulkan"), allow(dead_code))]
 
@@ -35,7 +24,7 @@ pub(crate) const VULKAN_DECODE_GRAPH_CACHE_CAPACITY: usize = 32;
 /// Maximum retired graphs parked awaiting deferred teardown (bounded so pinned intermediates
 /// never accumulate unboundedly; drained right before the next capture or on pipeline cleanup).
 #[allow(dead_code)]
-const VULKAN_DECODE_GRAPH_MAX_RETIRED: usize = 2;
+pub(crate) const VULKAN_DECODE_GRAPH_MAX_RETIRED: usize = 2;
 
 /// Maximum head dimension supported by the native Vulkan paged-attention kernels (`paged_attn`,
 /// `paged_attn_q8`, and DSL paged FlashAttention) without falling back to a host-syncing CPU
@@ -55,6 +44,30 @@ pub(crate) fn vulkan_decode_graphs_enabled() -> bool {
     {
         false
     }
+}
+
+pub(crate) fn parse_zen6_vulkan_graphs_flag(raw: Option<&str>) -> bool {
+    match raw {
+        Some(v) => !matches!(
+            v.trim(),
+            "0" | "false" | "FALSE" | "no" | "NO" | "off" | "OFF"
+        ),
+        None => true,
+    }
+}
+
+/// Gate for `Zen6` / Zen 7 / Zen 7 Mini Vulkan decode command graphs (both safetensors and GGUF).
+/// Default-on; set `ENGINE_ZEN6_VULKAN_GRAPHS=0` (or `HANZO_ZEN6_VULKAN_GRAPHS=0` /
+/// `ENGINE_ZEN6_VK_GRAPHS=0` / `VK_GRAPHS=0` / `GRAPHS=0`) to force eager decode.
+#[allow(dead_code)]
+pub(crate) fn zen6_vulkan_decode_graphs_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let raw = crate::engine_env_var("ENGINE_ZEN6_VULKAN_GRAPHS", "HANZO_ZEN6_VULKAN_GRAPHS")
+            .or_else(|_| crate::engine_env_var("ENGINE_ZEN6_VK_GRAPHS", "HANZO_ZEN6_VK_GRAPHS"))
+            .ok();
+        parse_zen6_vulkan_graphs_flag(raw.as_deref())
+    })
 }
 
 /// Whether `cache_type` executes 100% on-device on Vulkan without host readbacks.
@@ -79,6 +92,12 @@ pub(crate) struct VulkanDecodeGraphKey {
     input_dtype: DType,
     max_context_len: Option<usize>,
     full_max_context_len: Option<usize>,
+    recurrent_slot: Option<usize>,
+    recurrent_pool_gen: u64,
+    overlay_rev: u32,
+    passes: usize,
+    personalization_sig: u64,
+    personalization_gen: u64,
     tensors: Vec<VulkanGraphTensorKey>,
 }
 
@@ -103,6 +122,7 @@ pub(crate) struct VulkanDecodeGraphMetadataBuffers {
     full_block_tables: Option<VulkanGraphVarMap>,
     full_context_lens: Option<VulkanGraphVarMap>,
     rope_positions: VulkanGraphVarMap,
+    recurrent_state_indices: Option<VulkanGraphVarMap>,
     block_table_signature: Option<Vec<u64>>,
     full_block_table_signature: Option<Vec<u64>>,
 }
@@ -259,8 +279,54 @@ impl VulkanDecodeGraphKey {
                 metadata.full_block_tables.as_ref(),
                 block_size,
             ),
+            recurrent_slot: None,
+            recurrent_pool_gen: 0,
+            overlay_rev: 0,
+            passes: 1,
+            personalization_sig: 0,
+            personalization_gen: 0,
             tensors,
         })
+    }
+
+    pub(crate) fn with_recurrent_slot(mut self, slot: Option<usize>) -> Self {
+        self.recurrent_slot = slot;
+        self
+    }
+    pub(crate) fn with_recurrent_pool_gen(mut self, gen: u64) -> Self {
+        self.recurrent_pool_gen = gen;
+        self
+    }
+    pub(crate) fn recurrent_pool_gen(&self) -> u64 {
+        self.recurrent_pool_gen
+    }
+    pub(crate) fn with_overlay_rev(mut self, rev: u32) -> Self {
+        self.overlay_rev = rev;
+        self
+    }
+    pub(crate) fn with_passes(mut self, passes: usize) -> Self {
+        self.passes = passes;
+        self
+    }
+    pub(crate) fn with_personalization(mut self, sig: u64, gen: u64) -> Self {
+        self.personalization_sig = sig;
+        self.personalization_gen = gen;
+        self
+    }
+    pub(crate) fn personalization_gen(&self) -> u64 {
+        self.personalization_gen
+    }
+    #[allow(dead_code)]
+    pub(crate) fn input_shape(&self) -> &[usize] {
+        &self.input_shape
+    }
+    #[allow(dead_code)]
+    pub(crate) fn max_context_len(&self) -> Option<usize> {
+        self.max_context_len
+    }
+    #[allow(dead_code)]
+    pub(crate) fn full_max_context_len(&self) -> Option<usize> {
+        self.full_max_context_len
     }
 }
 
@@ -270,8 +336,21 @@ impl VulkanDecodeGraphMetadataBuffers {
         seqlen_offsets: &[usize],
         block_size: usize,
     ) -> hanzo_ml::Result<(Self, PagedAttentionInputMetadata)> {
+        Self::new_with_recurrent(metadata, seqlen_offsets, block_size, None)
+    }
+
+    pub(crate) fn new_with_recurrent(
+        metadata: &PagedAttentionInputMetadata,
+        seqlen_offsets: &[usize],
+        block_size: usize,
+        recurrent_state_indices: Option<&Tensor>,
+    ) -> hanzo_ml::Result<(Self, PagedAttentionInputMetadata)> {
         let slot_mappings = var_map_from_tensor_map(&metadata.slot_mappings)?;
         let rope_positions = rope_positions_var_map(&metadata.slot_mappings, seqlen_offsets)?;
+        let recurrent_state_indices = match recurrent_state_indices {
+            Some(idx) => Some(recurrent_indices_var_map(&metadata.slot_mappings, idx)?),
+            None => None,
+        };
         let buffers = Self {
             slot_mappings,
             block_tables: option_var_map_from_tensor_map(metadata.block_tables.as_ref())?,
@@ -279,6 +358,7 @@ impl VulkanDecodeGraphMetadataBuffers {
             full_block_tables: option_var_map_from_tensor_map(metadata.full_block_tables.as_ref())?,
             full_context_lens: option_var_map_from_tensor_map(metadata.full_context_lens.as_ref())?,
             rope_positions,
+            recurrent_state_indices,
             block_table_signature: metadata.block_table_signature.clone(),
             full_block_table_signature: metadata.full_block_table_signature.clone(),
         };
@@ -294,6 +374,17 @@ impl VulkanDecodeGraphMetadataBuffers {
         &mut self,
         metadata: &PagedAttentionInputMetadata,
         seqlen_offsets: &[usize],
+    ) -> hanzo_ml::Result<()> {
+        self.copy_from_with_recurrent(metadata, seqlen_offsets, None)
+    }
+
+    /// Refresh all per-token metadata device buffers (plus optional batched recurrent state
+    /// indices) in place for the next decode step.
+    pub(crate) fn copy_from_with_recurrent(
+        &mut self,
+        metadata: &PagedAttentionInputMetadata,
+        seqlen_offsets: &[usize],
+        recurrent_state_indices: Option<&Tensor>,
     ) -> hanzo_ml::Result<()> {
         let block_tables_changed =
             signature_changed(&self.block_table_signature, &metadata.block_table_signature);
@@ -334,6 +425,13 @@ impl VulkanDecodeGraphMetadataBuffers {
             self.full_block_table_signature = metadata.full_block_table_signature.clone();
         }
         copy_rope_positions(&self.rope_positions, seqlen_offsets)?;
+        match (&self.recurrent_state_indices, recurrent_state_indices) {
+            (Some(dst), Some(src)) => copy_recurrent_indices(dst, src)?,
+            (None, None) => {}
+            _ => hanzo_ml::bail!(
+                "recurrent_state_indices changed optional state during Vulkan decode graph replay"
+            ),
+        }
         Ok(())
     }
 
@@ -360,6 +458,8 @@ impl VulkanDecodeGraphMetadataBuffers {
         rebound.full_context_lens = option_detached_tensor_map(self.full_context_lens.as_ref());
         rebound.full_max_context_len = full_max_context_len;
         rebound.rope_positions = Some(detached_tensor_map(&self.rope_positions));
+        rebound.recurrent_state_indices =
+            option_detached_tensor_map(self.recurrent_state_indices.as_ref());
         rebound.block_table_signature = self.block_table_signature.clone();
         rebound.full_block_table_signature = self.full_block_table_signature.clone();
         rebound
@@ -565,8 +665,37 @@ fn copy_rope_positions(dst: &VulkanGraphVarMap, seqlen_offsets: &[usize]) -> han
     let positions: Vec<u32> = seqlen_offsets.iter().map(|&o| o as u32).collect();
     let cpu = Tensor::from_vec(positions, (seqlen_offsets.len(),), &Device::Cpu)?;
     for var in dst.values() {
-        let on_dev = cpu.to_device(var.device())?;
-        var.set(&on_dev)?;
+        var.set(&cpu.to_device(var.device())?)?;
+    }
+    Ok(())
+}
+
+fn tensor_on_device(t: &Tensor, dev: &Device) -> hanzo_ml::Result<Tensor> {
+    if t.device().same_device(dev) {
+        Ok(t.clone())
+    } else {
+        t.to_device(dev)
+    }
+}
+
+fn recurrent_indices_var_map(
+    slot_mappings: &HashMap<DeviceLocation, Tensor>,
+    indices: &Tensor,
+) -> hanzo_ml::Result<VulkanGraphVarMap> {
+    slot_mappings
+        .iter()
+        .map(|(loc, sm)| {
+            Ok((
+                *loc,
+                Var::from_tensor(&tensor_on_device(indices, sm.device())?)?,
+            ))
+        })
+        .collect()
+}
+
+fn copy_recurrent_indices(dst: &VulkanGraphVarMap, indices: &Tensor) -> hanzo_ml::Result<()> {
+    for var in dst.values() {
+        var.set(&tensor_on_device(indices, var.device())?)?;
     }
     Ok(())
 }

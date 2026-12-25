@@ -1100,11 +1100,7 @@ impl ModelWeights {
             dtype,
             &device,
         )?;
-        let zen8_ttt_overlay = load_zen8_ttt_overlay_if_active(
-            &layers,
-            text.hidden_size,
-            &device,
-        )?;
+        let zen8_ttt_overlay = load_zen8_ttt_overlay_if_active(&layers, text.hidden_size, &device)?;
         Ok(Self {
             tok_embeddings: TokenEmbedding::dense(tok_embeddings, text.hidden_size),
             streams,
@@ -1237,9 +1233,11 @@ impl ModelConfig::FromGGUF for ModelWeights {
             let cold_ids: Vec<u32> = (0..total_vocab as u32)
                 .filter(|&id| !is_hot[id as usize])
                 .collect();
-            Arc::new(crate::models::vocab_head::FrequencyBucketedHead::from_quantized_buckets(
-                hot_qt, cold_qt, hot_ids, cold_ids, device,
-            )?)
+            Arc::new(
+                crate::models::vocab_head::FrequencyBucketedHead::from_quantized_buckets(
+                    hot_qt, cold_qt, hot_ids, cold_ids, device,
+                )?,
+            )
         } else {
             let output_qt = ct.tensor("output.weight", device)?;
             let (output_out, output_in) = output_qt.shape().dims2()?;
@@ -1360,11 +1358,8 @@ impl ModelConfig::FromGGUF for ModelWeights {
             total_ms,
         );
 
-        let zen8_ttt_overlay = load_zen8_ttt_overlay_if_active(
-            &layers,
-            props.embedding_length,
-            device,
-        )?;
+        let zen8_ttt_overlay =
+            load_zen8_ttt_overlay_if_active(&layers, props.embedding_length, device)?;
         Ok(Self {
             tok_embeddings,
             streams,
@@ -4063,7 +4058,14 @@ impl ModelWeights {
         let cos_sin = if eager_qsa_sliding_active && all_attn_indexed {
             // Each QSA layer computes exact bounded logical RoPE inside `forward_sliding_with_deltas`;
             // avoid evaluating OOD positions when `seqlen_offsets` exceeds `max_position_embeddings`.
-            text_mrope(&self.rotary, &self.device, &zero_offsets, 1, e.dtype(), None)?
+            text_mrope(
+                &self.rotary,
+                &self.device,
+                &zero_offsets,
+                1,
+                e.dtype(),
+                None,
+            )?
         } else {
             text_mrope(
                 &self.rotary,
@@ -4154,9 +4156,9 @@ impl ModelWeights {
         // When QSA handles attention in sparse mode (`batch.is_sparse()`) or via Unlimited QSA
         // Sliding Window, attention builds its own bounded mask and never reads `mask`, so skip
         // materializing the O(seq * kv_len) causal mask.
-        let skip_causal_mask =
-            (batch.as_ref().is_some_and(qsa::Batch::is_sparse) || eager_qsa_sliding_active)
-                && all_attn_indexed;
+        let skip_causal_mask = (batch.as_ref().is_some_and(qsa::Batch::is_sparse)
+            || eager_qsa_sliding_active)
+            && all_attn_indexed;
         let mask = if skip_causal_mask {
             crate::attention::AttentionMask::None
         } else {
@@ -4218,9 +4220,7 @@ impl ModelWeights {
             adapters: &row_adapters,
             deltas: &row_deltas,
             active_rows: None,
-            zen8_ttt: zen8_ttt_active
-                .as_ref()
-                .map(|(cfg, ov)| (cfg, ov.as_ref())),
+            zen8_ttt: zen8_ttt_active.as_ref().map(|(cfg, ov)| (cfg, ov.as_ref())),
         };
         // Hidden-state capture for DFlash/DSpark drafts is single-pass only; looped forwards
         // (`passes > 1`) bypass speculative drafting (`add_request` marks the sequence serial)
@@ -4861,35 +4861,39 @@ impl crate::pipeline::NormalModel for ModelWeights {
     fn supports_rocm_decode_graphs(&self) -> bool {
         crate::pipeline::rocm_graph::zen6_rocm_decode_graphs_enabled()
     }
-    #[cfg(any(feature = "cuda", feature = "rocm", test))]
+    #[cfg(feature = "vulkan")]
+    fn supports_vulkan_decode_graphs(&self) -> bool {
+        crate::pipeline::vulkan_graph::zen6_vulkan_decode_graphs_enabled()
+    }
+    #[cfg(any(feature = "cuda", feature = "rocm", feature = "vulkan", test))]
     fn can_use_cuda_decode_graph(&self, seqlen_offsets: &[usize]) -> bool {
         self.can_use_decode_graph(seqlen_offsets)
     }
-    #[cfg(any(feature = "cuda", feature = "rocm", test))]
+    #[cfg(any(feature = "cuda", feature = "rocm", feature = "vulkan", test))]
     fn cuda_decode_graph_single_seq_only(&self) -> bool {
         false
     }
-    #[cfg(any(feature = "cuda", feature = "rocm"))]
+    #[cfg(any(feature = "cuda", feature = "rocm", feature = "vulkan"))]
     fn active_recurrent_slot(&self) -> Option<usize> {
         self.active_recurrent_slot()
     }
-    #[cfg(any(feature = "cuda", feature = "rocm"))]
+    #[cfg(any(feature = "cuda", feature = "rocm", feature = "vulkan"))]
     fn active_recurrent_state_indices(&self) -> Option<Tensor> {
         self.active_recurrent_state_indices()
     }
-    #[cfg(any(feature = "cuda", feature = "rocm"))]
+    #[cfg(any(feature = "cuda", feature = "rocm", feature = "vulkan"))]
     fn recurrent_pool_generation(&self) -> u64 {
         self.recurrent_pool_generation()
     }
-    #[cfg(any(feature = "cuda", feature = "rocm", test))]
+    #[cfg(any(feature = "cuda", feature = "rocm", feature = "vulkan", test))]
     fn effective_decode_passes(&self, passes: &[usize]) -> usize {
         self.effective_decode_passes(passes)
     }
-    #[cfg(any(feature = "cuda", feature = "rocm", test))]
+    #[cfg(any(feature = "cuda", feature = "rocm", feature = "vulkan", test))]
     fn qsa_decode_graph_config(&self) -> Option<crate::models::qsa::Config> {
         self.qsa_config()
     }
-    #[cfg(any(feature = "cuda", feature = "rocm"))]
+    #[cfg(any(feature = "cuda", feature = "rocm", feature = "vulkan"))]
     fn compute_decode_ngram_embed(
         &self,
         prior: &[Vec<u32>],
@@ -4906,21 +4910,21 @@ impl crate::pipeline::NormalModel for ModelWeights {
             scope,
         )?))
     }
-    #[cfg(any(feature = "cuda", feature = "rocm", test))]
+    #[cfg(any(feature = "cuda", feature = "rocm", feature = "vulkan", test))]
     fn decode_graph_ineligible_reason(
         &self,
         seqlen_offsets: &[usize],
     ) -> Option<crate::models::zen7_telemetry::DecodeGraphFallbackReason> {
         self.decode_graph_ineligible_reason(seqlen_offsets)
     }
-    #[cfg(any(feature = "cuda", feature = "rocm"))]
+    #[cfg(any(feature = "cuda", feature = "rocm", feature = "vulkan"))]
     fn pin_decode_personalization(
         &self,
         adapter_skus: &[Option<String>],
     ) -> Result<crate::models::zen7_adapters::Zen7PersonalizationPin> {
         self.pin_decode_personalization(adapter_skus)
     }
-    #[cfg(any(feature = "cuda", feature = "rocm"))]
+    #[cfg(any(feature = "cuda", feature = "rocm", feature = "vulkan"))]
     fn forward_decode_graph(
         &self,
         input_ids: &Tensor,
@@ -4951,7 +4955,7 @@ impl crate::pipeline::NormalModel for ModelWeights {
             )
         }
     }
-    #[cfg(any(feature = "cuda", feature = "rocm"))]
+    #[cfg(any(feature = "cuda", feature = "rocm", feature = "vulkan"))]
     fn advance_hybrid_seqlen_offset(&self, seqlen_offsets: &[usize], passes: usize) {
         self.advance_hybrid_seqlen_offset(seqlen_offsets, passes);
     }
@@ -14094,7 +14098,11 @@ pub(crate) mod tests {
         let logits2 = model
             .forward(&ids2, &[Vec::new()], &[0], vec![(15, 1)], None)?
             .to_dtype(DType::F32)?;
-        assert!(logits2.flatten_all()?.to_vec1::<f32>()?.iter().all(|v| v.is_finite()));
+        assert!(logits2
+            .flatten_all()?
+            .to_vec1::<f32>()?
+            .iter()
+            .all(|v| v.is_finite()));
         {
             let cache = model.cache.hybrid();
             let sliding = cache.qsa_sliding[0].as_ref().unwrap();
@@ -14392,7 +14400,8 @@ pub(crate) mod tests {
             .with_num_heads(2)
             .with_mem_head_dim(8)
             .with_mem_ff_dim(32);
-        let overlay = Zen8TttOverlay::new_orthogonal_for_layers(&[3], hidden, &ttt_cfg_build, &dev)?;
+        let overlay =
+            Zen8TttOverlay::new_orthogonal_for_layers(&[3], hidden, &ttt_cfg_build, &dev)?;
         let overlay_path = dir.path().join("zen8_overlay.safetensors");
         overlay.save_safetensors(&overlay_path, false)?;
 
@@ -14456,7 +14465,10 @@ pub(crate) mod tests {
                 let ttt = cache.zen8_ttt[0]
                     .as_ref()
                     .expect("zen8_ttt layer 0 state must be populated on QSA sliding forward");
-                assert!(ttt.evictions_seen > 0, "must have processed eviction boundaries");
+                assert!(
+                    ttt.evictions_seen > 0,
+                    "must have processed eviction boundaries"
+                );
                 cache.reset();
                 let ttt_after_reset = cache.zen8_ttt[0].as_ref().unwrap();
                 assert_eq!(ttt_after_reset.evictions_seen, 0);

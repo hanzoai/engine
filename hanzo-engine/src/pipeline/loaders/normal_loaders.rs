@@ -197,9 +197,10 @@ pub trait NormalModel: IsqModel + AnyMoeBaseModelMixin + SpeculativeTargetMixin 
     fn compressed_delta_cache_tag(&self, _sku: Option<&str>) -> Option<String> {
         None
     }
-    /// Dynamic per-step eligibility check for CUDA/ROCm decode graphs (e.g. hybrid recurrent/QSA
+    /// Dynamic per-step eligibility check for CUDA/ROCm/Vulkan decode graphs (e.g. hybrid recurrent/QSA
     /// models such as Zen 7 NVFP4 skip offset==0 or contextual-gate steps).
-    #[cfg(any(feature = "cuda", feature = "rocm", test))]
+    #[cfg(any(feature = "cuda", feature = "rocm", feature = "vulkan", test))]
+    #[allow(dead_code)]
     fn can_use_cuda_decode_graph(&self, _seqlen_offsets: &[usize]) -> bool {
         true
     }
@@ -209,8 +210,9 @@ pub trait NormalModel: IsqModel + AnyMoeBaseModelMixin + SpeculativeTargetMixin 
     fn can_use_rocm_decode_graph(&self, seqlen_offsets: &[usize]) -> bool {
         self.can_use_cuda_decode_graph(seqlen_offsets)
     }
-    /// Exact reason a decode step is ineligible for CUDA/ROCm decode graphs, or `None` when eligible.
-    #[cfg(any(feature = "cuda", feature = "rocm", test))]
+    /// Exact reason a decode step is ineligible for CUDA/ROCm/Vulkan decode graphs, or `None` when eligible.
+    #[cfg(any(feature = "cuda", feature = "rocm", feature = "vulkan", test))]
+    #[allow(dead_code)]
     fn decode_graph_ineligible_reason(
         &self,
         seqlen_offsets: &[usize],
@@ -222,8 +224,9 @@ pub trait NormalModel: IsqModel + AnyMoeBaseModelMixin + SpeculativeTargetMixin 
         }
     }
     /// Pins any device-resident adapters and compressed delta bundles active for a decode step
-    /// so CUDA/ROCm decode graphs can safely capture and replay personalized inference.
-    #[cfg(any(feature = "cuda", feature = "rocm"))]
+    /// so CUDA/ROCm/Vulkan decode graphs can safely capture and replay personalized inference.
+    #[cfg(any(feature = "cuda", feature = "rocm", feature = "vulkan"))]
+    #[allow(dead_code)]
     fn pin_decode_personalization(
         &self,
         _adapter_skus: &[Option<String>],
@@ -232,8 +235,9 @@ pub trait NormalModel: IsqModel + AnyMoeBaseModelMixin + SpeculativeTargetMixin 
             0,
         ))
     }
-    /// Whether CUDA decode graph capture/replay is restricted to batch size 1.
-    #[cfg(any(feature = "cuda", feature = "rocm", test))]
+    /// Whether CUDA/ROCm/Vulkan decode graph capture/replay is restricted to batch size 1.
+    #[cfg(any(feature = "cuda", feature = "rocm", feature = "vulkan", test))]
+    #[allow(dead_code)]
     fn cuda_decode_graph_single_seq_only(&self) -> bool {
         false
     }
@@ -243,21 +247,24 @@ pub trait NormalModel: IsqModel + AnyMoeBaseModelMixin + SpeculativeTargetMixin 
     fn rocm_decode_graph_single_seq_only(&self) -> bool {
         self.cuda_decode_graph_single_seq_only()
     }
-    /// Active recurrent/hybrid state slot index folded into the CUDA/ROCm decode graph key (`B == 1`).
-    #[cfg(any(feature = "cuda", feature = "rocm"))]
+    /// Active recurrent/hybrid state slot index folded into the CUDA/ROCm/Vulkan decode graph key (`B == 1`).
+    #[cfg(any(feature = "cuda", feature = "rocm", feature = "vulkan"))]
+    #[allow(dead_code)]
     fn active_recurrent_slot(&self) -> Option<usize> {
         None
     }
     /// Active GPU recurrent/hybrid state slot indices `[B]` (`U32`) staged into a fixed-address
-    /// buffer for batched (`B > 1`) CUDA/ROCm decode graphs.
-    #[cfg(any(feature = "cuda", feature = "rocm"))]
+    /// buffer for batched (`B > 1`) CUDA/ROCm/Vulkan decode graphs.
+    #[cfg(any(feature = "cuda", feature = "rocm", feature = "vulkan"))]
+    #[allow(dead_code)]
     fn active_recurrent_state_indices(&self) -> Option<Tensor> {
         None
     }
     /// Monotonic generation counter of the recurrent state pool backing storage.
-    /// Increments whenever the pool reallocates (`grow` or `reset`) so captured CUDA/ROCm
+    /// Increments whenever the pool reallocates (`grow` or `reset`) so captured CUDA/ROCm/Vulkan
     /// decode graphs baking raw pool pointers are invalidated before replay.
-    #[cfg(any(feature = "cuda", feature = "rocm"))]
+    #[cfg(any(feature = "cuda", feature = "rocm", feature = "vulkan"))]
+    #[allow(dead_code)]
     fn recurrent_pool_generation(&self) -> u64 {
         0
     }
@@ -267,17 +274,20 @@ pub trait NormalModel: IsqModel + AnyMoeBaseModelMixin + SpeculativeTargetMixin 
         false
     }
     /// Effective recurrence pass count for single-sequence decode graph keying.
-    #[cfg(any(feature = "cuda", feature = "rocm", test))]
+    #[cfg(any(feature = "cuda", feature = "rocm", feature = "vulkan", test))]
+    #[allow(dead_code)]
     fn effective_decode_passes(&self, _passes: &[usize]) -> usize {
         1
     }
     /// QSA indexer configuration for models with sparse-attention indexers (Zen 6 / Zen 7).
-    #[cfg(any(feature = "cuda", feature = "rocm", test))]
+    #[cfg(any(feature = "cuda", feature = "rocm", feature = "vulkan", test))]
+    #[allow(dead_code)]
     fn qsa_decode_graph_config(&self) -> Option<crate::models::qsa::Config> {
         None
     }
-    /// Optional host-computed PLE n-gram embedding staged outside CUDA/ROCm graph capture/replay.
-    #[cfg(any(feature = "cuda", feature = "rocm"))]
+    /// Optional host-computed PLE n-gram embedding staged outside CUDA/ROCm/Vulkan graph capture/replay.
+    #[cfg(any(feature = "cuda", feature = "rocm", feature = "vulkan"))]
+    #[allow(dead_code)]
     fn compute_decode_ngram_embed(
         &self,
         _prior: &[Vec<u32>],
@@ -288,9 +298,10 @@ pub trait NormalModel: IsqModel + AnyMoeBaseModelMixin + SpeculativeTargetMixin 
     ) -> hanzo_ml::Result<Option<Tensor>> {
         Ok(None)
     }
-    /// Single-token decode forward for CUDA/ROCm graph capture/warmup with optional precomputed
+    /// Single-token decode forward for CUDA/ROCm/Vulkan graph capture/warmup with optional precomputed
     /// `ngram_embed` tensor. Defaults to [`Self::forward`].
-    #[cfg(any(feature = "cuda", feature = "rocm"))]
+    #[cfg(any(feature = "cuda", feature = "rocm", feature = "vulkan"))]
+    #[allow(dead_code)]
     fn forward_decode_graph(
         &self,
         input_ids: &Tensor,
@@ -299,8 +310,9 @@ pub trait NormalModel: IsqModel + AnyMoeBaseModelMixin + SpeculativeTargetMixin 
     ) -> hanzo_ml::Result<Tensor> {
         self.forward(input_ids, ctx)
     }
-    /// Advances host-tracked recurrent metadata after a captured CUDA/ROCm decode graph replays.
-    #[cfg(any(feature = "cuda", feature = "rocm"))]
+    /// Advances host-tracked recurrent metadata after a captured CUDA/ROCm/Vulkan decode graph replays.
+    #[cfg(any(feature = "cuda", feature = "rocm", feature = "vulkan"))]
+    #[allow(dead_code)]
     fn advance_hybrid_seqlen_offset(&self, _seqlen_offsets: &[usize], _passes: usize) {}
     fn model_config(&self) -> Arc<dyn ModelConfigLike + Send + Sync> {
         Arc::new(self.config().clone())
