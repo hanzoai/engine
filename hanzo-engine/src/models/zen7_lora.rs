@@ -527,15 +527,25 @@ impl QuantMethod for LoraQuant {
             }
         }
 
+        let base_gather = |x_in: &Tensor| -> Result<Tensor> {
+            // AFQ `gather_forward` treats dims before the last two as batch dims, so a 3D
+            // `[t, 1|k, in_dim]` input must be unsqueezed to `[t, 1|k, 1, in_dim]` and its
+            // `[t, k, 1, out_dim]` output squeezed back to 3D `[t, k, out_dim]`.
+            if self.base.afq_inner().is_some() && x_in.rank() == 3 {
+                self.base.gather_forward(&x_in.unsqueeze(2)?, ids)?.squeeze(2)
+            } else {
+                self.base.gather_forward(x_in, ids)
+            }
+        };
         let y = if x.track_op() {
-            let y = self.base.gather_forward(&x.detach(), ids)?;
+            let y = base_gather(&x.detach())?;
             let bwd = GatherBwd {
                 base: self.base.clone(),
                 ids: ids.clone(),
             };
             x.with_bwd(&y, Arc::new(Box::new(bwd)))?
         } else {
-            self.base.gather_forward(x, ids)?
+            base_gather(x)?
         };
         let Some(f) = &self.factors else {
             return Ok(y);
