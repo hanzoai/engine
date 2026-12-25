@@ -1976,6 +1976,9 @@ pub fn try_fused_qkv_metal(
     let Some(vi) = v.afq_inner() else {
         return Ok(None);
     };
+    if qi.bias.is_some() || ki.bias.is_some() || vi.bias.is_some() {
+        return Ok(None);
+    }
     if qi.bits != ki.bits || qi.bits != vi.bits {
         return Ok(None);
     }

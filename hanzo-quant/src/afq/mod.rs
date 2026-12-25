@@ -363,6 +363,10 @@ impl QuantMethod for AfqLayer {
         None
     }
 
+    fn has_bias(&self) -> bool {
+        self.bias.is_some()
+    }
+
     fn afq_inner(&self) -> Option<crate::AfqInner<'_>> {
         if self.signs.is_some() {
             return None;

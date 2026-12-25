@@ -1142,6 +1142,10 @@ impl QuantMethod for NVFP4Layer {
         None
     }
 
+    fn has_bias(&self) -> bool {
+        self.bias.is_some()
+    }
+
     fn add_delta_w(&self, _delta: &Tensor) -> Result<Arc<dyn QuantMethod>> {
         hanzo_ml::bail!("NVFP4Layer does not support add_delta_w")
     }

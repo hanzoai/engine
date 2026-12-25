@@ -250,6 +250,10 @@ impl QuantMethod for UnquantLinear {
         (self.w.dtype(), self.w.device().clone())
     }
 
+    fn has_bias(&self) -> bool {
+        self.b.is_some()
+    }
+
     fn apply_isq(
         self: Arc<Self>,
         dtype: Option<IsqType>,
