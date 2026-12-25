@@ -413,7 +413,14 @@ impl QuantMethod for LoraQuant {
         }
         let y = if x.track_op() {
             let y = self.base.forward(&x.detach())?;
-            x.with_bwd(&y, Arc::new(Box::new(DenseBwd(self.base.clone()))))?
+            let y_dt = y.dtype();
+            if y_dt == x.dtype() {
+                x.with_bwd(&y, Arc::new(Box::new(DenseBwd(self.base.clone()))))?
+            } else {
+                let y_same = y.to_dtype(x.dtype())?;
+                x.with_bwd(&y_same, Arc::new(Box::new(DenseBwd(self.base.clone()))))?
+                    .to_dtype(y_dt)?
+            }
         } else {
             self.base.forward(x)?
         };
@@ -513,7 +520,14 @@ impl QuantMethod for LoraQuant {
                         base: self.base.clone(),
                         ids: ids.clone(),
                     };
-                    x.with_bwd(&y_q, Arc::new(Box::new(bwd)))?
+                    let y_dt = y_q.dtype();
+                    if y_dt == x.dtype() {
+                        x.with_bwd(&y_q, Arc::new(Box::new(bwd)))?
+                    } else {
+                        let y_same = y_q.to_dtype(x.dtype())?;
+                        x.with_bwd(&y_same, Arc::new(Box::new(bwd)))?
+                            .to_dtype(y_dt)?
+                    }
                 } else {
                     y_q
                 };
@@ -543,7 +557,14 @@ impl QuantMethod for LoraQuant {
                 base: self.base.clone(),
                 ids: ids.clone(),
             };
-            x.with_bwd(&y, Arc::new(Box::new(bwd)))?
+            let y_dt = y.dtype();
+            if y_dt == x.dtype() {
+                x.with_bwd(&y, Arc::new(Box::new(bwd)))?
+            } else {
+                let y_same = y.to_dtype(x.dtype())?;
+                x.with_bwd(&y_same, Arc::new(Box::new(bwd)))?
+                    .to_dtype(y_dt)?
+            }
         } else {
             base_gather(x)?
         };
@@ -893,7 +914,11 @@ impl Training {
                         LoraQuant::new(base, f, mod_scale)
                     }
                 }
-                None if base.unquant_weight_bias().is_some() => base,
+                None if base.unquant_weight_bias().is_some()
+                    && !prefix.contains("switch_mlp.") =>
+                {
+                    base
+                }
                 None => LoraQuant::frozen(base),
             }
         });

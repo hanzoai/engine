@@ -2638,6 +2638,69 @@ fn load_adapter_factors_for_fuse(
     Ok((routed, dense))
 }
 
+/// Load a single tensor from another safetensors shard on disk via zero-copy mmap without loading
+/// the entire shard (used when `.scales` or `.biases` live in a different shard than `.weight`).
+fn load_single_tensor_from_safetensors(path: &Path, key: &str) -> Result<Tensor> {
+    let f = File::open(path).with_context(|| format!("open shard {}", path.display()))?;
+    let map = unsafe { memmap2::Mmap::map(&f) }
+        .with_context(|| format!("mmap shard {}", path.display()))?;
+    let st = ::safetensors::SafeTensors::deserialize(&map)
+        .with_context(|| format!("parse safetensors header {}", path.display()))?;
+    let tv = st
+        .tensor(key)
+        .with_context(|| format!("tensor '{key}' missing from {}", path.display()))?;
+    let dt = match tv.dtype() {
+        ::safetensors::Dtype::U32 => DType::U32,
+        ::safetensors::Dtype::BF16 => DType::BF16,
+        ::safetensors::Dtype::F16 => DType::F16,
+        ::safetensors::Dtype::F32 => DType::F32,
+        ::safetensors::Dtype::U8 => DType::U8,
+        ::safetensors::Dtype::I64 => DType::I64,
+        other => bail!("unsupported cross-shard companion dtype {other:?} for '{key}'"),
+    };
+    Ok(Tensor::from_raw_buffer(tv.data(), dt, tv.shape(), &Device::Cpu)?)
+}
+
+/// Build a complete `tensor_name -> shard_path` index across `base_shards`, reading
+/// `model.safetensors.index.json` when present and falling back to scanning shard headers.
+fn build_tensor_shard_index(
+    base_dir: &Path,
+    base_shards: &[PathBuf],
+) -> Result<HashMap<String, PathBuf>> {
+    let mut map: HashMap<String, PathBuf> = HashMap::new();
+    let idx_path = base_dir.join("model.safetensors.index.json");
+    if idx_path.is_file() {
+        let raw = fs::read_to_string(&idx_path)
+            .with_context(|| format!("read {}", idx_path.display()))?;
+        let val: serde_json::Value = serde_json::from_str(&raw)?;
+        if let Some(wm) = val.get("weight_map").and_then(|v| v.as_object()) {
+            for (k, v) in wm {
+                if let Some(fname) = v.as_str() {
+                    map.insert(k.clone(), base_dir.join(fname));
+                }
+            }
+        }
+    }
+    if map.is_empty() {
+        for shard_path in base_shards {
+            let mut f = File::open(shard_path)
+                .with_context(|| format!("open shard {}", shard_path.display()))?;
+            let mut len = [0u8; 8];
+            f.read_exact(&mut len)?;
+            let n = u64::from_le_bytes(len) as usize;
+            let mut buf = vec![0u8; n];
+            f.read_exact(&mut buf)?;
+            let header: HashMap<String, serde_json::Value> = serde_json::from_slice(&buf)?;
+            for k in header.into_keys() {
+                if k != "__metadata__" {
+                    map.insert(k, shard_path.clone());
+                }
+            }
+        }
+    }
+    Ok(map)
+}
+
 /// Fuse dense FP32 deltas + routed expert LoRA factors into a canonical MLX/BF16 checkpoint,
 /// re-quantizing every updated routed expert back into 100% EXACT ternary AFQ-2
 /// (`scales = +d`, `biases = -d`, `q in {0, 1, 2}`, strictly `0` `q==3` codes, `0` NaN/Inf)
@@ -2655,6 +2718,7 @@ pub fn run_fuse_ternary_mlx(args: &FuseTernaryMlxArgs) -> Result<FuseTernaryMlxR
     }
 
     let base_shards = discover_safetensors_shards(&args.base)?;
+    let tensor_to_shard = build_tensor_shard_index(&args.base, &base_shards)?;
     let cfg_path = args.base.join("config.json");
     let base_quant_cfg: Option<QuantizedConfig> = if cfg_path.is_file() {
         let raw = fs::read_to_string(&cfg_path)?;
@@ -2692,6 +2756,45 @@ pub fn run_fuse_ternary_mlx(args: &FuseTernaryMlxArgs) -> Result<FuseTernaryMlxR
         }
     }
 
+    // Precompute cross-shard companion skips so that when `.weight` lives in shard A and its
+    // `.scales` / `.biases` live in shard B (in either shard order!), shard A emits the updated
+    // co-located `.weight`/`.scales`/`.biases` triplet and shard B skips the stale split
+    // companion — guaranteeing ZERO duplicate tensor keys across shards.
+    let mut skip_in_shard: HashMap<PathBuf, BTreeSet<String>> = HashMap::new();
+    for (name, w_shard) in &tensor_to_shard {
+        let Some(prefix) = name.strip_suffix(".weight") else {
+            continue;
+        };
+        let scales_key = format!("{prefix}.scales");
+        let biases_key = format!("{prefix}.biases");
+        if !tensor_to_shard.contains_key(&scales_key) || !tensor_to_shard.contains_key(&biases_key) {
+            continue;
+        }
+        let canon = canonical_module_key(name);
+        let emits_triplet = canon.contains("mlp.switch_mlp.")
+            || dense_deltas.contains_key(&canon)
+            || dense_loras.contains_key(&canon);
+        if !emits_triplet {
+            continue;
+        }
+        if let Some(sc_shard) = tensor_to_shard.get(&scales_key) {
+            if sc_shard != w_shard {
+                skip_in_shard
+                    .entry(sc_shard.clone())
+                    .or_default()
+                    .insert(scales_key);
+            }
+        }
+        if let Some(bi_shard) = tensor_to_shard.get(&biases_key) {
+            if bi_shard != w_shard {
+                skip_in_shard
+                    .entry(bi_shard.clone())
+                    .or_default()
+                    .insert(biases_key);
+            }
+        }
+    }
+
     fs::create_dir_all(&args.out)?;
     let mut weight_map: BTreeMap<String, String> = BTreeMap::new();
     let mut total_size_bytes: usize = 0;
@@ -2712,7 +2815,20 @@ pub fn run_fuse_ternary_mlx(args: &FuseTernaryMlxArgs) -> Result<FuseTernaryMlxR
         let shard = hanzo_ml::safetensors::load(shard_path, &Device::Cpu)
             .with_context(|| format!("load base shard {}", shard_path.display()))?;
         let mut out_tensors: HashMap<String, Tensor> = HashMap::new();
-        let mut consumed_companions: BTreeSet<String> = BTreeSet::new();
+        let mut consumed_companions: BTreeSet<String> = skip_in_shard
+            .get(shard_path)
+            .cloned()
+            .unwrap_or_default();
+
+        let resolve_companion = |key: &str| -> Result<Option<Tensor>> {
+            if let Some(t) = shard.get(key) {
+                return Ok(Some(t.clone()));
+            }
+            if let Some(other_shard) = tensor_to_shard.get(key) {
+                return load_single_tensor_from_safetensors(other_shard, key).map(Some);
+            }
+            Ok(None)
+        };
 
         // Collect sorted keys for deterministic processing
         let mut keys: Vec<String> = shard.keys().cloned().collect();
@@ -2729,15 +2845,31 @@ pub fn run_fuse_ternary_mlx(args: &FuseTernaryMlxArgs) -> Result<FuseTernaryMlxR
             let w_tensor = &shard[name];
             let scales_key = format!("{prefix}.scales");
             let biases_key = format!("{prefix}.biases");
-            let has_afq_companions =
-                w_tensor.dtype() == DType::U32 && shard.contains_key(&scales_key) && shard.contains_key(&biases_key);
+            let has_afq_companions = w_tensor.dtype() == DType::U32
+                && (shard.contains_key(&scales_key) || tensor_to_shard.contains_key(&scales_key))
+                && (shard.contains_key(&biases_key) || tensor_to_shard.contains_key(&biases_key));
 
             let is_switch = canon.contains("mlp.switch_mlp.");
             if is_switch {
+                if w_tensor.dtype() == DType::U32 && !has_afq_companions {
+                    bail!(
+                        "FAIL-CLOSED: packed U32 switch_mlp tensor '{name}' is missing required AFQ '{scales_key}' / '{biases_key}' across all shards"
+                    );
+                }
+                let afq_pair: Option<(Tensor, Tensor)> = if has_afq_companions {
+                    let sc = resolve_companion(&scales_key)?.ok_or_else(|| {
+                        anyhow::anyhow!("missing companion tensor '{scales_key}' for '{name}'")
+                    })?;
+                    let bi = resolve_companion(&biases_key)?.ok_or_else(|| {
+                        anyhow::anyhow!("missing companion tensor '{biases_key}' for '{name}'")
+                    })?;
+                    Some((sc, bi))
+                } else {
+                    None
+                };
                 let routed_entry = routed_loras.get(&canon);
                 let (src_bits, src_gs, scale_dtype, num_experts, out_dim, in_dim) =
-                    if has_afq_companions {
-                        let sc = &shard[&scales_key];
+                    if let Some((ref sc, _)) = afq_pair {
                         let (sb, sgs) = infer_afq_bits_and_group(
                             prefix,
                             w_tensor,
@@ -2768,7 +2900,8 @@ pub fn run_fuse_ternary_mlx(args: &FuseTernaryMlxArgs) -> Result<FuseTernaryMlxR
                 }
 
                 if !need_repack {
-                    // Untouched AFQ-2 routed tensor: verify 0 q==3 codes and copy verbatim.
+                    // Untouched AFQ-2 routed tensor: verify 0 q==3 codes and copy verbatim
+                    // (co-locating `.scales`/`.biases` into this shard if they were split).
                     let (q3, checked) = scan_afq2_u32_for_q3(w_tensor)?;
                     q3_count += q3;
                     total_trits_checked += checked;
@@ -2777,9 +2910,10 @@ pub fn run_fuse_ternary_mlx(args: &FuseTernaryMlxArgs) -> Result<FuseTernaryMlxR
                             "FAIL-CLOSED: untouched base AFQ-2 tensor '{name}' contains {q3} forbidden q==3 codes"
                         );
                     }
+                    let (sc_t, bi_t) = afq_pair.expect("AFQ-2 base has scales and biases");
                     out_tensors.insert(name.clone(), w_tensor.clone());
-                    out_tensors.insert(scales_key.clone(), shard[&scales_key].clone());
-                    out_tensors.insert(biases_key.clone(), shard[&biases_key].clone());
+                    out_tensors.insert(scales_key.clone(), sc_t);
+                    out_tensors.insert(biases_key.clone(), bi_t);
                     routed_verified_copied += 1;
                     continue;
                 }
@@ -2792,10 +2926,11 @@ pub fn run_fuse_ternary_mlx(args: &FuseTernaryMlxArgs) -> Result<FuseTernaryMlxR
                 let mut all_biases = Vec::with_capacity(num_experts * out_dim * groups_per_row);
 
                 for e in 0..num_experts {
-                    let (mut w_e, old_packed_opt) = if has_afq_companions {
+                    let (mut w_e, old_packed_opt) = if let Some((ref sc_all, ref bi_all)) = afq_pair
+                    {
                         let wq_e = w_tensor.get(e)?.contiguous()?;
-                        let sc_e = shard[&scales_key].get(e)?.contiguous()?;
-                        let bi_e = shard[&biases_key].get(e)?.contiguous()?;
+                        let sc_e = sc_all.get(e)?.contiguous()?;
+                        let bi_e = bi_all.get(e)?.contiguous()?;
                         let deq = afq_dequantize_op(
                             &wq_e,
                             &sc_e,
@@ -2909,19 +3044,23 @@ pub fn run_fuse_ternary_mlx(args: &FuseTernaryMlxArgs) -> Result<FuseTernaryMlxR
 
             if let Some(delta_f32) = dense_delta_opt {
                 if has_afq_companions {
-                    let sc = &shard[&scales_key];
-                    let bi = &shard[&biases_key];
+                    let sc = resolve_companion(&scales_key)?.ok_or_else(|| {
+                        anyhow::anyhow!("missing companion tensor '{scales_key}' for '{name}'")
+                    })?;
+                    let bi = resolve_companion(&biases_key)?.ok_or_else(|| {
+                        anyhow::anyhow!("missing companion tensor '{biases_key}' for '{name}'")
+                    })?;
                     let (src_bits, src_gs) = infer_afq_bits_and_group(
                         prefix,
                         w_tensor,
-                        sc,
+                        &sc,
                         base_quant_cfg.as_ref(),
                         args.group_size,
                     )?;
                     let w_base = afq_dequantize_op(
                         w_tensor,
-                        sc,
-                        bi,
+                        &sc,
+                        &bi,
                         AfqGroupSize::try_from(src_gs)?,
                         AfqBits::try_from(src_bits)?,
                     )?
@@ -2990,7 +3129,9 @@ pub fn run_fuse_ternary_mlx(args: &FuseTernaryMlxArgs) -> Result<FuseTernaryMlxR
         }
         total_size_bytes += written_bytes;
         for k in out_tensors.keys() {
-            weight_map.insert(k.clone(), shard_name.clone());
+            if let Some(prev) = weight_map.insert(k.clone(), shard_name.clone()) {
+                bail!("FAIL-CLOSED: duplicate tensor '{k}' emitted in both '{prev}' and '{shard_name}'");
+            }
         }
     }
 
@@ -3651,7 +3792,23 @@ pub fn run_merge_gguf(args: &MergeGgufArgs) -> Result<()> {
         other => bail!("unsupported --experts '{other}' (expected bf16|nvfp4)"),
     };
     let shards = discover_safetensors_shards(base_dir)?;
-    let adapter = Adapter::load(&args.adapter, &Device::Cpu)?;
+    let adapter_dir = if args.adapter.is_file() {
+        args.adapter
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("adapter path {} has no parent dir", args.adapter.display()))?
+    } else {
+        args.adapter.as_path()
+    };
+    let mut adapter = Adapter::load(adapter_dir, &Device::Cpu)?;
+    for f in adapter.modules.values_mut() {
+        if f.experts().is_some() {
+            if let Some(rs) = args.routed_scale {
+                f.scale_override = Some(rs);
+            }
+        } else if let Some(ds) = args.dense_scale {
+            f.scale_override = Some(ds);
+        }
+    }
     let report = merge_out(base_dir, &shards, &adapter, &args.out, experts)?;
     let out = json!({
         "mode": "safetensors",
@@ -5269,6 +5426,482 @@ mod tests {
             "expected SFT CE loss decrease: {:.4} -> {:.4}",
             metrics.initial_ce_loss,
             metrics.final_ce_loss
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_canonical_bf16_stacked_experts_load_train_and_merge_roundtrip() -> Result<()> {
+        use crate::models::zen7_config::tests::tiny_checkpoint;
+        use hanzo_quant::blockwise_fp8::fp8_blockwise_dequantize;
+        use hanzo_quant::nvfp4::ops::nvfp4_dequantize;
+
+        let dev = Device::Cpu;
+        let tmp = tempfile::tempdir()?;
+        let src_nvfp4 = tmp.path().join("src_nvfp4");
+        let bf16_dir = tmp.path().join("canonical_bf16");
+        let ad_dir = tmp.path().join("adapter");
+        let merged_dir = tmp.path().join("merged_bf16");
+        fs::create_dir_all(&src_nvfp4)?;
+        fs::create_dir_all(&bf16_dir)?;
+
+        // 1. Build a canonical 16-bit BF16 checkpoint matching
+        //    `dgx:/data/models/zen7-35b-a3b-v2g-hardortho-a085-bf16-clean`:
+        //    - `config.json` with `quantization_config: null`, NO `hf_quant_config.json`
+        //    - stacked BF16 `model.language_model.layers.{L}.mlp.experts.{gate_up_proj,down_proj}`
+        //    - unquantized BF16 PLE `ngram_embedding.shard_*.weight` (NO `weight_scale`)
+        //    - unquantized BF16 dense layers (NO `weight_scale_inv`)
+        let cfg = tiny_config();
+        let num_layers = cfg.text().num_hidden_layers;
+        let num_experts = cfg.text().num_experts;
+        let ff = cfg.text().moe_intermediate_size;
+        let h = cfg.text().hidden_size;
+
+        let nvfp4_files = tiny_checkpoint(&src_nvfp4)?;
+        let mut raw: HashMap<String, Tensor> = HashMap::new();
+        for f in &nvfp4_files {
+            raw.extend(hanzo_ml::safetensors::load(f, &dev)?);
+        }
+
+        let mut bf16_tensors: HashMap<String, Tensor> = HashMap::new();
+        // Pack per-expert NVFP4 into canonical stacked BF16 `gate_up_proj [E, 2*ff, h]`
+        // and `down_proj [E, h, ff]`.
+        for l in 0..num_layers {
+            let mut gate_up_rows = Vec::with_capacity(num_experts);
+            let mut down_rows = Vec::with_capacity(num_experts);
+            for e in 0..num_experts {
+                let deq = |proj: &str| -> Result<Tensor> {
+                    let p = format!("model.language_model.layers.{l}.mlp.experts.{e}.{proj}");
+                    let w = &raw[&format!("{p}.weight")];
+                    let s = &raw[&format!("{p}.weight_scale")];
+                    let s2 = raw.get(&format!("{p}.weight_scale_2"));
+                    Ok(nvfp4_dequantize(w, s, s2, DType::F32)?.to_dtype(DType::BF16)?)
+                };
+                let g = deq("gate_proj")?;
+                let u = deq("up_proj")?;
+                let d = deq("down_proj")?;
+                gate_up_rows.push(Tensor::cat(&[&g, &u], 0)?);
+                down_rows.push(d);
+            }
+            let gate_up = Tensor::stack(&gate_up_rows, 0)?.contiguous()?;
+            let down = Tensor::stack(&down_rows, 0)?.contiguous()?;
+            assert_eq!(gate_up.dims(), &[num_experts, 2 * ff, h]);
+            assert_eq!(down.dims(), &[num_experts, h, ff]);
+            bf16_tensors.insert(
+                format!("model.language_model.layers.{l}.mlp.experts.gate_up_proj"),
+                gate_up,
+            );
+            bf16_tensors.insert(
+                format!("model.language_model.layers.{l}.mlp.experts.down_proj"),
+                down,
+            );
+        }
+
+        // Convert FP8 PLE shards + FP8 blockwise dense weights to BF16; copy everything else.
+        for (name, t) in &raw {
+            if name.contains(".mlp.experts.") {
+                continue;
+            }
+            if name.ends_with(".weight_scale_inv")
+                || name.ends_with(".weight_scale")
+                || name.ends_with(".weight_scale_2")
+                || name.ends_with(".input_scale")
+            {
+                continue;
+            }
+            if name.contains(".ple.ple_embedding.ngram_embedding.shard_") {
+                let table_prefix = name.rsplit_once(".shard_").unwrap().0;
+                let sc = raw[&format!("{table_prefix}.weight_scale")]
+                    .to_dtype(DType::F32)?
+                    .flatten_all()?
+                    .to_vec1::<f32>()?[0];
+                let dense_shard = (t.to_dtype(DType::F32)? * f64::from(sc))?.to_dtype(DType::BF16)?;
+                bf16_tensors.insert(name.clone(), dense_shard);
+                continue;
+            }
+            if t.dtype() == DType::F8E4M3 {
+                if let Some(prefix) = name.strip_suffix(".weight") {
+                    if let Some(inv) = raw.get(&format!("{prefix}.weight_scale_inv")) {
+                        let dense = fp8_blockwise_dequantize(t, inv, vec![128, 128], DType::F32)?
+                            .to_dtype(DType::BF16)?;
+                        bf16_tensors.insert(name.clone(), dense);
+                        continue;
+                    }
+                }
+            }
+            bf16_tensors.insert(name.clone(), t.clone());
+        }
+
+        let shard_name = "model-00001-of-00001.safetensors";
+        hanzo_ml::safetensors::save(&bf16_tensors, bf16_dir.join(shard_name))?;
+        let weight_map: BTreeMap<String, String> = bf16_tensors
+            .keys()
+            .map(|k| (k.clone(), shard_name.to_string()))
+            .collect();
+        fs::write(
+            bf16_dir.join("model.safetensors.index.json"),
+            serde_json::to_vec_pretty(&json!({ "metadata": {}, "weight_map": weight_map }))?,
+        )?;
+        let mut cfg_val = serde_json::to_value(&cfg)?;
+        if let Some(obj) = cfg_val.as_object_mut() {
+            obj.insert("quantization_config".into(), serde_json::Value::Null);
+            obj.remove("quantization");
+        }
+        fs::write(
+            bf16_dir.join("config.json"),
+            serde_json::to_vec_pretty(&cfg_val)?,
+        )?;
+        assert!(!bf16_dir.join("hf_quant_config.json").exists());
+
+        // 2. Plain load & forward pass (no NVFP4 input_scale, no FP8 weight_scale).
+        let (plain_model, loaded_experts, _eos) =
+            load_zen7_model(&bf16_dir, None, &dev, DType::BF16)?;
+        assert_eq!(loaded_experts, num_experts);
+        let probe_ids = Tensor::new(&[[1u32, 2, 3, 4]], &dev)?;
+        let plain_logits = plain_model.forward_train(&probe_ids)?;
+        assert_eq!(plain_logits.dims(), &[1, 4, cfg.text().vocab_size]);
+        assert!(plain_logits
+            .to_dtype(DType::F32)?
+            .flatten_all()?
+            .to_vec1::<f32>()?
+            .iter()
+            .all(|v| v.is_finite()));
+        drop(plain_model);
+
+        // 3. Load with dense + routed LoRA (`routed_layers = 2..=3`, different routed rank/scale)
+        //    and run pure-SFT training steps with routed + dense base norms enabled.
+        let spec = LoraSpec {
+            rank: 2,
+            alpha: 4.0,
+            layers: 2..=3,
+            attention: true,
+            shared: true,
+            routed: true,
+        };
+        let train = Training::new(spec, num_experts, dev.clone())
+            .with_linear_attn_out(true)
+            .with_routed_layers(Some(2..=3))
+            .with_routed_rank(Some(2))
+            .with_routed_alpha(Some(8.0))
+            .with_base_norms(true)
+            .with_routed_base_norms(true);
+        let (student, _, _) =
+            train.load(|| load_zen7_model(&bf16_dir, None, &dev, DType::BF16))?;
+        let adapter = train.adapter();
+        let base_norms = train.base_norms();
+        let routed_base_norms = train.routed_base_norms();
+
+        let routed_count = adapter
+            .modules
+            .values()
+            .filter(|f| f.experts().is_some())
+            .count();
+        assert_eq!(routed_count, 6, "2 layers x 3 routed projections (gate/up/down)");
+        assert_eq!(routed_base_norms.len(), 6);
+        assert!(!base_norms.is_empty());
+
+        let ex = LoadedTeacherExample {
+            meta: CachedExampleMeta {
+                index: 0,
+                id: "bf16_sft_0".into(),
+                category: "sft".into(),
+                prompt: "p".into(),
+                completion: "c".into(),
+                ids: vec![1, 2, 3, 4, 5],
+                prompt_len: 2,
+                learned_len: 3,
+                top_k: 0,
+                topk_ids_key: String::new(),
+                topk_log_probs_key: String::new(),
+                use_kl: false,
+            },
+            example: Example {
+                ids: vec![1, 2, 3, 4, 5],
+                learn: vec![false, false, true, true, true],
+            },
+            target_positions: vec![1, 2, 3],
+            target_ids: vec![3, 4, 5],
+            topk_ids: Vec::new(),
+            topk_log_probs: Vec::new(),
+            top_k: 0,
+        };
+        let sched = Schedule {
+            peak: 2e-2,
+            floor: 5e-3,
+            warmup: 1,
+            total: 4,
+        };
+        let loop_cfg = QatLoopConfig {
+            steps: 4,
+            batch_size: 1,
+            dense_schedule: sched,
+            routed_schedule: sched,
+            weight_decay: 0.0,
+            clip: 1.0,
+            ce_weight: 1.0,
+            kl_beta: 0.0,
+            kl_temp: 1.5,
+            max_rel_frob: 0.5,
+            routed_max_rel_frob: 0.5,
+            kl_only_layers: None,
+            checkpoint: true,
+            seed: 7,
+        };
+        let metrics = run_qat_training_loop(
+            &student,
+            &adapter,
+            &base_norms,
+            &routed_base_norms,
+            &[ex],
+            &loop_cfg,
+        )?;
+        assert!(
+            metrics.final_ce_loss < metrics.initial_ce_loss,
+            "BF16 routed+dense SFT loss should drop: {:.4} -> {:.4}",
+            metrics.initial_ce_loss,
+            metrics.final_ce_loss
+        );
+        // Confirm routed LoRA weights actually moved.
+        let routed_b_max: f32 = adapter
+            .modules
+            .values()
+            .filter(|f| f.experts().is_some())
+            .map(|f| {
+                f.b.as_tensor()
+                    .abs()
+                    .unwrap()
+                    .max_all()
+                    .unwrap()
+                    .to_scalar::<f32>()
+                    .unwrap()
+            })
+            .fold(0.0f32, f32::max);
+        assert!(
+            routed_b_max > 1e-5,
+            "expected non-zero routed LoRA update, got max|B|={routed_b_max}"
+        );
+
+        let adapted_logits = student
+            .forward_train(&probe_ids)?
+            .to_dtype(DType::F32)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        adapter.save(&ad_dir, "canonical_bf16")?;
+
+        // 4. Merge trained routed + dense LoRA back into canonical 16-bit BF16 safetensors.
+        let merge_args = MergeGgufArgs {
+            gguf: None,
+            base: Some(bf16_dir.clone()),
+            adapter: ad_dir.join("adapters.safetensors"),
+            out: merged_dir.clone(),
+            experts: "bf16".to_string(),
+            routed_scale: None,
+            dense_scale: None,
+            bind: true,
+        };
+        run_merge_gguf(&merge_args)?;
+
+        let merged_tensors =
+            hanzo_ml::safetensors::load(merged_dir.join(shard_name), &dev)?;
+        // Untouched layer 0 experts must be bit-for-bit identical.
+        let l0_before = bf16_tensors["model.language_model.layers.0.mlp.experts.gate_up_proj"]
+            .to_dtype(DType::F32)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        let l0_after = merged_tensors["model.language_model.layers.0.mlp.experts.gate_up_proj"]
+            .to_dtype(DType::F32)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        assert_eq!(l0_before, l0_after, "untouched layer 0 gate_up_proj changed");
+
+        // Adapted layer 2 `gate_up_proj` & `down_proj` must preserve shape/dtype and match
+        // `W_base + scale * B @ A` within BF16 rounding.
+        let l2_gu = &merged_tensors["model.language_model.layers.2.mlp.experts.gate_up_proj"];
+        let l2_dn = &merged_tensors["model.language_model.layers.2.mlp.experts.down_proj"];
+        assert_eq!(l2_gu.dtype(), DType::BF16);
+        assert_eq!(l2_gu.dims(), &[num_experts, 2 * ff, h]);
+        assert_eq!(l2_dn.dtype(), DType::BF16);
+        assert_eq!(l2_dn.dims(), &[num_experts, h, ff]);
+
+        let saved_ad = Adapter::load(&ad_dir, &dev)?;
+        let f_down = &saved_ad.modules["layers.2.mlp.switch_mlp.down_proj"];
+        let expected_down = (bf16_tensors["model.language_model.layers.2.mlp.experts.down_proj"]
+            .to_dtype(DType::F32)?
+            + crate::models::zen7_lora::merged_delta(f_down, saved_ad.module_scale(f_down))?)?
+        .to_dtype(DType::BF16)?;
+        let max_w_diff = (l2_dn.to_dtype(DType::F32)? - expected_down.to_dtype(DType::F32)?)?
+            .abs()?
+            .max_all()?
+            .to_scalar::<f32>()?;
+        assert!(
+            max_w_diff <= 1e-4,
+            "merged BF16 down_proj mismatch vs W_base + scale*B@A: max_diff={max_w_diff}"
+        );
+
+        // 5. Reload merged canonical BF16 checkpoint and verify logits match live adapter model!
+        let (reloaded, _, _) = load_zen7_model(&merged_dir, None, &dev, DType::BF16)?;
+        let reloaded_logits = reloaded
+            .forward_train(&probe_ids)?
+            .to_dtype(DType::F32)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        let max_logit_diff = adapted_logits
+            .iter()
+            .zip(&reloaded_logits)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_logit_diff < 0.05,
+            "reloaded merged BF16 logits diverged from live LoRA model: max_diff={max_logit_diff}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_fuse_ternary_mlx_cross_shard_split_companions_zero_duplicates() -> Result<()> {
+        // Reproduces Wave Q2's real 12-shard `Zen7-35B-A3B-v2g-mlx-8bit` split where:
+        // - Shard 1 holds `switch_mlp.down_proj.{weight, scales}` (AFQ-8 packed U32) AND
+        //   `switch_mlp.up_proj.biases` (split in reverse order!)
+        // - Shard 2 holds `switch_mlp.down_proj.biases` AND `switch_mlp.up_proj.{weight, scales}`
+        let dev = Device::Cpu;
+        let tmp = tempfile::tempdir()?;
+        let base_dir = tmp.path().join("base_split");
+        let out_dir = tmp.path().join("out_split");
+        fs::create_dir_all(&base_dir)?;
+
+        let e_cnt = 2usize;
+        let out_dim = 8usize;
+        let in_dim = 64usize;
+        let gs = 64usize;
+
+        let make_afq8 = |seed: f32| -> Result<(Tensor, Tensor, Tensor)> {
+            let mut w = Vec::with_capacity(e_cnt * out_dim * in_dim);
+            for i in 0..(e_cnt * out_dim * in_dim) {
+                w.push(((i as f32 * 0.13 + seed).sin()) * 0.4);
+            }
+            let w_t = Tensor::from_vec(w, (e_cnt, out_dim, in_dim), &dev)?.to_dtype(DType::BF16)?;
+            let mut wqs = Vec::new();
+            let mut scs = Vec::new();
+            let mut bis = Vec::new();
+            for e in 0..e_cnt {
+                let (wq, sc, bi) = afq_quantize_op(
+                    &w_t.get(e)?.contiguous()?,
+                    AfqGroupSize::Med,
+                    AfqBits::Eight,
+                )?;
+                wqs.push(wq);
+                scs.push(sc);
+                bis.push(bi);
+            }
+            Ok((
+                Tensor::stack(&wqs, 0)?,
+                Tensor::stack(&scs, 0)?,
+                Tensor::stack(&bis, 0)?,
+            ))
+        };
+
+        let (dn_w, dn_s, dn_b) = make_afq8(1.0)?;
+        let (up_w, up_s, up_b) = make_afq8(2.5)?;
+        let anchor = Tensor::zeros((4, 4), DType::BF16, &dev)?;
+
+        let mut shard1: HashMap<String, Tensor> = HashMap::new();
+        shard1.insert(
+            "model.layers.8.mlp.switch_mlp.down_proj.weight".into(),
+            dn_w,
+        );
+        shard1.insert(
+            "model.layers.8.mlp.switch_mlp.down_proj.scales".into(),
+            dn_s,
+        );
+        // Reverse-order split: `.biases` appears in an EARLIER shard than `.weight`!
+        shard1.insert(
+            "model.layers.31.mlp.switch_mlp.up_proj.biases".into(),
+            up_b,
+        );
+        shard1.insert("model.norm.weight".into(), anchor);
+
+        let mut shard2: HashMap<String, Tensor> = HashMap::new();
+        shard2.insert(
+            "model.layers.8.mlp.switch_mlp.down_proj.biases".into(),
+            dn_b,
+        );
+        shard2.insert(
+            "model.layers.31.mlp.switch_mlp.up_proj.weight".into(),
+            up_w,
+        );
+        shard2.insert(
+            "model.layers.31.mlp.switch_mlp.up_proj.scales".into(),
+            up_s,
+        );
+
+        let s1_name = "model-00001-of-00002.safetensors";
+        let s2_name = "model-00002-of-00002.safetensors";
+        hanzo_ml::safetensors::save(&shard1, base_dir.join(s1_name))?;
+        hanzo_ml::safetensors::save(&shard2, base_dir.join(s2_name))?;
+
+        let mut wm = BTreeMap::new();
+        for k in shard1.keys() {
+            wm.insert(k.clone(), s1_name.to_string());
+        }
+        for k in shard2.keys() {
+            wm.insert(k.clone(), s2_name.to_string());
+        }
+        fs::write(
+            base_dir.join("model.safetensors.index.json"),
+            serde_json::to_vec_pretty(&json!({ "metadata": {}, "weight_map": wm }))?,
+        )?;
+        fs::write(
+            base_dir.join("config.json"),
+            serde_json::to_vec_pretty(&json!({
+                "model_type": "qwen4_moe",
+                "quantization": { "bits": 8, "group_size": gs }
+            }))?,
+        )?;
+
+        let fuse_args = FuseTernaryMlxArgs {
+            base: base_dir.clone(),
+            out: out_dir.clone(),
+            delta: None,
+            adapter: None,
+            group_size: gs,
+            routed_scale: None,
+            dense_scale: None,
+            repack_all_routed: false,
+        };
+        let rep = run_fuse_ternary_mlx(&fuse_args)?;
+        assert_eq!(rep.routed_repacked, 2);
+        assert_eq!(rep.q3_count, 0);
+        assert_eq!(rep.max_err_vs_ternary, 0.0);
+        assert_eq!(rep.non_finite_count, 0);
+
+        // Verify ZERO duplicate tensor keys across output shards, exact AFQ-2 shapes, and
+        // co-located `.weight`/`.scales`/`.biases` triplets!
+        let out_s1 = hanzo_ml::safetensors::load(out_dir.join(s1_name), &dev)?;
+        let out_s2 = hanzo_ml::safetensors::load(out_dir.join(s2_name), &dev)?;
+        for k in out_s1.keys() {
+            assert!(
+                !out_s2.contains_key(k),
+                "duplicate tensor '{k}' found across shard 1 and shard 2"
+            );
+        }
+        assert!(out_s1.contains_key("model.layers.8.mlp.switch_mlp.down_proj.weight"));
+        assert!(out_s1.contains_key("model.layers.8.mlp.switch_mlp.down_proj.scales"));
+        assert!(out_s1.contains_key("model.layers.8.mlp.switch_mlp.down_proj.biases"));
+        assert!(!out_s1.contains_key("model.layers.31.mlp.switch_mlp.up_proj.biases"));
+
+        assert!(out_s2.contains_key("model.layers.31.mlp.switch_mlp.up_proj.weight"));
+        assert!(out_s2.contains_key("model.layers.31.mlp.switch_mlp.up_proj.scales"));
+        assert!(out_s2.contains_key("model.layers.31.mlp.switch_mlp.up_proj.biases"));
+        assert!(!out_s2.contains_key("model.layers.8.mlp.switch_mlp.down_proj.biases"));
+
+        // Verify both repacked weights have AFQ-2 shape `[E, out_dim, in_dim / 16]` (NOT AFQ-8!)
+        assert_eq!(
+            out_s1["model.layers.8.mlp.switch_mlp.down_proj.weight"].dims(),
+            &[e_cnt, out_dim, in_dim / 16]
+        );
+        assert_eq!(
+            out_s2["model.layers.31.mlp.switch_mlp.up_proj.weight"].dims(),
+            &[e_cnt, out_dim, in_dim / 16]
         );
         Ok(())
     }

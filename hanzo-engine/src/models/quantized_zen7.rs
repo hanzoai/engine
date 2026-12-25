@@ -186,7 +186,7 @@ impl Layer {
         dtype: DType,
         allow_fused_nvfp4: bool,
     ) -> Result<Self> {
-        use crate::models::ngram::{AfqTable, Fp8Table, Table};
+        use crate::models::ngram::{AfqTable, DenseTable, Fp8Table, Table};
         let text = cfg.text();
         let props = cfg.props()?;
         let quant = cfg.quant()?;
@@ -249,8 +249,10 @@ impl Layer {
                     bits,
                     group_size,
                 )?)
-            } else {
+            } else if ple_emb_vb.contains_tensor("ngram_embedding.weight_scale") {
                 Table::Fp8(Fp8Table::open_shared(weights, &table_prefix)?)
+            } else {
+                Table::Dense(DenseTable::open_shared(weights, &table_prefix)?)
             };
             Some(Ngram::new_with_quant(
                 &ple_vb,

@@ -23,7 +23,7 @@ use std::sync::OnceLock;
 pub use hanzo_quant::resident_registry::{RegistryStats, ResidentRegistry};
 pub use hanzo_quant::{afq_expert_bank_registry_stats, gguf_expert_bank_registry_stats};
 
-use crate::models::ngram::{AfqTable, Fp8Table};
+use crate::models::ngram::{AfqTable, DenseTable, Fp8Table};
 
 /// Canonical file-identity key for host-mapped PLE tables (used for path-level single-flight).
 #[derive(Clone, Hash, PartialEq, Eq, Debug)]
@@ -50,6 +50,7 @@ pub struct CanonicalResidentStats {
     pub afq_packed: RegistryStats,
     pub gguf_experts: RegistryStats,
     pub fp8_ple: RegistryStats,
+    pub dense_ple: RegistryStats,
     pub afq_ple: RegistryStats,
 }
 
@@ -63,6 +64,18 @@ pub(crate) fn fp8_ple_open_flight() -> &'static ResidentRegistry<PleFileSetKey, 
 /// Content-addressed canonical registry for `Fp8Table` (shares 1-file merged & 5-file split layouts).
 pub(crate) fn fp8_ple_tables() -> &'static ResidentRegistry<[u8; 32], Fp8Table> {
     static REGISTRY: OnceLock<ResidentRegistry<[u8; 32], Fp8Table>> = OnceLock::new();
+    REGISTRY.get_or_init(ResidentRegistry::new)
+}
+
+/// Path-level single-flight gate for `DenseTable::open_shared` (BF16/F16/F32 PLE shards).
+pub(crate) fn dense_ple_open_flight() -> &'static ResidentRegistry<PleFileSetKey, DenseTable> {
+    static REGISTRY: OnceLock<ResidentRegistry<PleFileSetKey, DenseTable>> = OnceLock::new();
+    REGISTRY.get_or_init(ResidentRegistry::new)
+}
+
+/// Content-addressed canonical registry for `DenseTable` (BF16/F16/F32 host-mmap PLE tables).
+pub(crate) fn dense_ple_tables() -> &'static ResidentRegistry<[u8; 32], DenseTable> {
+    static REGISTRY: OnceLock<ResidentRegistry<[u8; 32], DenseTable>> = OnceLock::new();
     REGISTRY.get_or_init(ResidentRegistry::new)
 }
 
@@ -80,6 +93,7 @@ pub fn canonical_stats() -> CanonicalResidentStats {
         afq_packed: hanzo_quant::afq_expert_bank_registry_stats(),
         gguf_experts: hanzo_quant::gguf_expert_bank_registry_stats(),
         fp8_ple: fp8_ple_tables().stats(),
+        dense_ple: dense_ple_tables().stats(),
         afq_ple: afq_ple_tables().stats(),
     }
 }

@@ -146,70 +146,45 @@ impl QuantMethod for UnquantLinear {
     }
 
     fn gather_forward_raw(&self, a: &Tensor, indices: &Tensor) -> Result<Tensor> {
-        // Weights are [num_experts, out_features, in_features]
-        // For Metal path:
-        //   - a: (b_size, seq_len, 1, 1, hidden_dim) - 5D
-        //   - indices: (b_size, seq_len, num_experts_per_tok) - 3D
-        // For CUDA path:
-        //   - a: (num_tokens, 1, hidden_dim) - 3D
-        //   - indices: (num_tokens, num_experts_per_tok) - 2D
-
+        // Weights are [num_experts, out_features, in_features].
+        // Group active slots by expert and slice zero-copy `[out_features, in_features]` expert
+        // views instead of materializing `w.index_select(flat_indices, 0)` (which would allocate
+        // `[num_tokens * k, out, in]`, 4-16 GiB per call on 35B-A3B BF16).
         let w = &self.w;
         let (_num_experts, out_features, _in_features) = w.dims3()?;
+        let out_dtype = w.dtype();
 
-        match a.dims() {
+        let (a_2d, shared_per_token, flat_ids, out_shape): (
+            Tensor,
+            Option<usize>,
+            Tensor,
+            Vec<usize>,
+        ) = match a.dims() {
             // Metal path: 5D input (b_size, seq_len, 1, 1, hidden_dim)
             &[b_size, seq_len, 1, 1, hidden_dim] => {
                 let (_b, _s, num_experts_per_tok) = indices.dims3()?;
-                // Flatten indices to select experts
-                let flat_indices = indices.reshape((b_size * seq_len * num_experts_per_tok,))?;
-
-                // Select expert weights: [b*s*k, out_features, in_features]
-                let selected_w = w.index_select(&flat_indices, 0)?;
-
-                // Reshape input: [b*s, hidden_dim]
-                let a_flat = a.reshape((b_size * seq_len, hidden_dim))?;
-
-                // For each token, we need to compute with each selected expert
-                // Broadcast a to match: [b*s, 1, hidden_dim] -> [b*s, k, hidden_dim]
-                let a_expanded = a_flat
-                    .unsqueeze(1)?
-                    .broadcast_as((b_size * seq_len, num_experts_per_tok, hidden_dim))?
-                    .reshape((b_size * seq_len * num_experts_per_tok, hidden_dim))?;
-
-                // Matmul: [b*s*k, hidden_dim] @ [b*s*k, hidden_dim, out_features] -> [b*s*k, out_features]
-                let result = a_expanded
-                    .unsqueeze(1)?
-                    .matmul(&selected_w.transpose(1, 2)?)?
-                    .squeeze(1)?;
-
-                // Reshape back to [b, s, k, out_features]
-                result.reshape((b_size, seq_len, num_experts_per_tok, out_features))
+                let flat_ids = indices.reshape((b_size * seq_len * num_experts_per_tok,))?;
+                let a_flat = a.contiguous()?.reshape((b_size * seq_len, hidden_dim))?;
+                (
+                    a_flat,
+                    Some(num_experts_per_tok),
+                    flat_ids,
+                    vec![b_size, seq_len, num_experts_per_tok, out_features],
+                )
             }
-            // CUDA path: 3D input (num_tokens, 1, hidden_dim)
+            // 3D shared-input path: (num_tokens, 1, hidden_dim)
             &[num_tokens, 1, hidden_dim] => {
                 let (_, num_experts_per_tok) = indices.dims2()?;
-
-                // Flatten indices
-                let flat_indices = indices.reshape((num_tokens * num_experts_per_tok,))?;
-
-                // Select expert weights: [n*k, out_features, in_features]
-                let selected_w = w.index_select(&flat_indices, 0)?;
-
-                // Broadcast input: [n, 1, hidden] -> [n, k, hidden] -> [n*k, hidden]
-                let a_expanded = a
-                    .broadcast_as((num_tokens, num_experts_per_tok, hidden_dim))?
-                    .reshape((num_tokens * num_experts_per_tok, hidden_dim))?;
-
-                // Matmul: [n*k, hidden] @ [n*k, hidden, out] -> [n*k, out]
-                let result = a_expanded
-                    .unsqueeze(1)?
-                    .matmul(&selected_w.transpose(1, 2)?)?
-                    .squeeze(1)?;
-
-                // Reshape to [n, k, out]
-                result.reshape((num_tokens, num_experts_per_tok, out_features))
+                let flat_ids = indices.reshape((num_tokens * num_experts_per_tok,))?;
+                let a_flat = a.contiguous()?.reshape((num_tokens, hidden_dim))?;
+                (
+                    a_flat,
+                    Some(num_experts_per_tok),
+                    flat_ids,
+                    vec![num_tokens, num_experts_per_tok, out_features],
+                )
             }
+            // 3D per-route path: (num_tokens, num_experts_per_tok, hidden_dim)
             &[num_tokens, num_experts_per_tok, hidden_dim] => {
                 let (indices_num_tokens, indices_num_experts_per_tok) = indices.dims2()?;
                 if num_tokens != indices_num_tokens
@@ -221,17 +196,16 @@ impl QuantMethod for UnquantLinear {
                         indices.dims()
                     );
                 }
-
-                let flat_indices = indices.reshape((num_tokens * num_experts_per_tok,))?;
-                let selected_w = w.index_select(&flat_indices, 0)?;
-                let a_flat = a.reshape((num_tokens * num_experts_per_tok, hidden_dim))?;
-
-                let result = a_flat
-                    .unsqueeze(1)?
-                    .matmul(&selected_w.transpose(1, 2)?)?
-                    .squeeze(1)?;
-
-                result.reshape((num_tokens, num_experts_per_tok, out_features))
+                let flat_ids = indices.reshape((num_tokens * num_experts_per_tok,))?;
+                let a_flat = a
+                    .contiguous()?
+                    .reshape((num_tokens * num_experts_per_tok, hidden_dim))?;
+                (
+                    a_flat,
+                    None,
+                    flat_ids,
+                    vec![num_tokens, num_experts_per_tok, out_features],
+                )
             }
             dims => {
                 hanzo_ml::bail!(
@@ -239,7 +213,59 @@ impl QuantMethod for UnquantLinear {
                     dims
                 );
             }
+        };
+
+        let total_slots = flat_ids.elem_count();
+        if total_slots == 0 {
+            return Tensor::zeros(out_shape, out_dtype, a.device());
         }
+
+        let ids_vec = flat_ids
+            .to_dtype(DType::U32)?
+            .to_device(&Device::Cpu)?
+            .to_vec1::<u32>()?;
+        let mut by_expert: std::collections::BTreeMap<usize, Vec<u32>> =
+            std::collections::BTreeMap::new();
+        for (slot, &e) in ids_vec.iter().enumerate() {
+            by_expert.entry(e as usize).or_default().push(slot as u32);
+        }
+
+        let use_cpu_f32 = matches!(a_2d.device().location(), DeviceLocation::Cpu)
+            && (cfg!(feature = "accelerate") || matches!(out_dtype, DType::BF16 | DType::F16));
+        let work_dtype = if use_cpu_f32 { DType::F32 } else { out_dtype };
+        let a_work = if a_2d.dtype() == work_dtype {
+            a_2d
+        } else {
+            a_2d.to_dtype(work_dtype)?
+        };
+
+        let mut out = Tensor::zeros((total_slots, out_features), work_dtype, a.device())?;
+        for (e, slots) in by_expert {
+            let slot_idx = Tensor::new(slots.as_slice(), a.device())?;
+            let rows_e = match shared_per_token {
+                Some(k) => {
+                    let tok_ids: Vec<u32> = slots.iter().map(|&s| s / (k as u32)).collect();
+                    let tok_idx = Tensor::new(tok_ids.as_slice(), a.device())?;
+                    a_work.index_select(&tok_idx, 0)?
+                }
+                None => a_work.index_select(&slot_idx, 0)?,
+            };
+            let w_e = w.get(e)?;
+            let w_e_t = if w_e.dtype() == work_dtype {
+                w_e.t()?
+            } else {
+                w_e.to_dtype(work_dtype)?.t()?
+            };
+            let y_e = rows_e.matmul(&w_e_t)?;
+            out = out.index_add(&slot_idx, &y_e, 0)?;
+        }
+
+        let out = if out.dtype() == out_dtype {
+            out
+        } else {
+            out.to_dtype(out_dtype)?
+        };
+        out.reshape(out_shape)
     }
 
     fn quantized_act_type(&self) -> Option<DType> {
@@ -611,6 +637,35 @@ mod tests {
 
         assert_eq!(output.dims(), &[1, 2, 2]);
         assert_eq!(output.flatten_all()?.to_vec1::<f32>()?, &[1., 2., 6., 15.]);
+        Ok(())
+    }
+
+    #[test]
+    fn gather_forward_supports_bf16_weights_and_mixed_dtype_inputs() -> Result<()> {
+        let device = Device::Cpu;
+        let w_bf16 = Tensor::from_vec(
+            vec![1f32, 0., 0., 0., 1., 0., 0., 0., 1., 1., 1., 1.],
+            (2, 2, 3),
+            &device,
+        )?
+        .to_dtype(DType::BF16)?;
+        let layer =
+            <UnquantLinear as QuantMethod>::new(QuantMethodConfig::Unquantized(Linear::new(
+                w_bf16, None,
+            )))?;
+        assert!(layer.supports_single_expert_dequant());
+        assert_eq!(layer.dequantize_expert(1)?.dims(), &[2, 3]);
+
+        // Shared-route 3D input `[T, 1, H]` in F32 against BF16 expert bank
+        let x_f32 = Tensor::from_vec(vec![1f32, 2., 3., 4., 5., 6.], (2, 1, 3), &device)?;
+        let indices = Tensor::from_vec(vec![0u32, 1, 1, 0], (2, 2), &device)?;
+        let out = layer.gather_forward(&x_f32, &indices)?;
+        assert_eq!(out.dtype(), DType::BF16);
+        assert_eq!(out.dims(), &[2, 2, 2]);
+        assert_eq!(
+            out.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?,
+            &[1., 2., 3., 6., 6., 15., 4., 5.]
+        );
         Ok(())
     }
 

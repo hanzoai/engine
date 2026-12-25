@@ -649,6 +649,240 @@ impl Fp8Table {
     }
 }
 
+/// Unquantized BF16/F16/F32 n-gram table (`ngram_embedding.shard_{i}.weight`) memory-mapped on
+/// the host (0 GiB GPU VRAM), used by canonical 16-bit BF16 checkpoints.
+pub(crate) struct DenseTable {
+    shards: Vec<(Arc<memmap2::Mmap>, usize)>,
+    rows_per_shard: usize,
+    width: usize,
+    dtype: DType,
+}
+
+impl DenseTable {
+    pub(crate) fn open(weights: &[std::path::PathBuf], prefix: &str) -> Result<Self> {
+        use std::collections::{BTreeMap, HashMap};
+        use std::io::Read;
+
+        let shard_prefix = format!("{prefix}.shard_");
+        let mut found_shards: BTreeMap<usize, (usize, String, Vec<usize>, usize, usize)> =
+            BTreeMap::new();
+
+        for (file_idx, path) in weights.iter().enumerate() {
+            let mut f = std::fs::File::open(path).map_err(hanzo_ml::Error::wrap)?;
+            let mut len = [0u8; 8];
+            f.read_exact(&mut len).map_err(hanzo_ml::Error::wrap)?;
+            let n = u64::from_le_bytes(len) as usize;
+            let mut buf = vec![0u8; n];
+            f.read_exact(&mut buf).map_err(hanzo_ml::Error::wrap)?;
+            let header: HashMap<String, serde_json::Value> =
+                serde_json::from_slice(&buf).map_err(hanzo_ml::Error::wrap)?;
+            for (name, v) in &header {
+                let Some(rest) = name.strip_prefix(&shard_prefix) else {
+                    continue;
+                };
+                let Some(idx_str) = rest.strip_suffix(".weight") else {
+                    continue;
+                };
+                let Ok(shard_idx) = idx_str.parse::<usize>() else {
+                    continue;
+                };
+                let Some(off) = v["data_offsets"].as_array() else {
+                    continue;
+                };
+                let Some(dtype) = v["dtype"].as_str() else {
+                    continue;
+                };
+                let Some(shape_arr) = v["shape"].as_array() else {
+                    continue;
+                };
+                let shape: Vec<usize> = shape_arr
+                    .iter()
+                    .map(|d| d.as_u64().unwrap_or(0) as usize)
+                    .collect();
+                let Some(start_off) = off[0].as_u64() else {
+                    continue;
+                };
+                let Some(stop_off) = off[1].as_u64() else {
+                    continue;
+                };
+                found_shards.insert(
+                    shard_idx,
+                    (
+                        file_idx,
+                        dtype.to_string(),
+                        shape,
+                        8 + n + start_off as usize,
+                        8 + n + stop_off as usize,
+                    ),
+                );
+            }
+        }
+
+        let Some((_, dtype0, shape0, _, _)) = found_shards.get(&0) else {
+            bail!("no weight file holds {prefix}.shard_0.weight");
+        };
+        let table_dtype = match dtype0.as_str() {
+            "BF16" => DType::BF16,
+            "F16" => DType::F16,
+            "F32" => DType::F32,
+            other => bail!("{prefix}.shard_0 is {other} {shape0:?}, expected 2-D BF16/F16/F32"),
+        };
+        if shape0.len() != 2 {
+            bail!("{prefix}.shard_0 is {dtype0} {shape0:?}, expected 2-D");
+        }
+        let (rows_per_shard, width) = (shape0[0], shape0[1]);
+
+        let mut maps: HashMap<usize, Arc<memmap2::Mmap>> = HashMap::new();
+        let mut file_ranges: HashMap<usize, (usize, usize)> = HashMap::new();
+        let mut shards = Vec::with_capacity(found_shards.len());
+        for expected_idx in 0..found_shards.len() {
+            let Some((file_idx, dtype, shape, start, stop)) = found_shards.get(&expected_idx)
+            else {
+                bail!("{prefix}.shard_{expected_idx}.weight is missing (non-contiguous shards)");
+            };
+            if dtype != dtype0 || shape.as_slice() != [rows_per_shard, width] {
+                bail!("{prefix}.shard_{expected_idx} is {dtype} {shape:?}, expected {dtype0} [{rows_per_shard}, {width}]");
+            }
+            let map = match maps.get(file_idx) {
+                Some(m) => m.clone(),
+                None => {
+                    let f =
+                        std::fs::File::open(&weights[*file_idx]).map_err(hanzo_ml::Error::wrap)?;
+                    let m =
+                        Arc::new(unsafe { memmap2::Mmap::map(&f).map_err(hanzo_ml::Error::wrap)? });
+                    maps.insert(*file_idx, m.clone());
+                    m
+                }
+            };
+            file_ranges
+                .entry(*file_idx)
+                .and_modify(|(lo, hi)| {
+                    *lo = (*lo).min(*start);
+                    *hi = (*hi).max(*stop);
+                })
+                .or_insert((*start, *stop));
+            shards.push((map, *start));
+        }
+
+        for (file_idx, (first, end)) in &file_ranges {
+            let map = &maps[file_idx];
+            advise_ple_mmap_resident(map, *first, *end, prefix);
+        }
+
+        Ok(Self {
+            shards,
+            rows_per_shard,
+            width,
+            dtype: table_dtype,
+        })
+    }
+
+    fn content_fingerprint(&self) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(b"hanzo-ple-dense-v1");
+        h.update((self.shards.len() as u64).to_le_bytes());
+        h.update((self.rows_per_shard as u64).to_le_bytes());
+        h.update((self.width as u64).to_le_bytes());
+        h.update((self.dtype.size_in_bytes() as u64).to_le_bytes());
+        let shard_bytes = self
+            .rows_per_shard
+            .saturating_mul(self.width)
+            .saturating_mul(self.dtype.size_in_bytes());
+        let sample = shard_bytes.min(64);
+        for (map, base) in &self.shards {
+            let end = base.saturating_add(shard_bytes).min(map.len());
+            if *base < end {
+                let slice = &map[*base..end];
+                h.update(&slice[..sample.min(slice.len())]);
+                let mid = slice.len() / 2;
+                let mid_end = (mid + sample).min(slice.len());
+                h.update(&slice[mid..mid_end]);
+                let tail_start = slice.len().saturating_sub(sample);
+                h.update(&slice[tail_start..]);
+            }
+        }
+        h.finalize().into()
+    }
+
+    pub(crate) fn total_bytes(&self) -> usize {
+        self.shards
+            .len()
+            .saturating_mul(self.rows_per_shard)
+            .saturating_mul(self.width)
+            .saturating_mul(self.dtype.size_in_bytes())
+    }
+
+    pub(crate) fn open_shared(weights: &[std::path::PathBuf], prefix: &str) -> Result<Arc<Self>> {
+        use crate::resident_registry::{dense_ple_open_flight, dense_ple_tables, PleFileSetKey};
+
+        let path_key = PleFileSetKey {
+            prefix: prefix.to_string(),
+            files: canonical_ple_file_ids(weights),
+        };
+        let (table, path_hit) = dense_ple_open_flight().get_or_try_init_arc(path_key, || {
+            let opened = Self::open(weights, prefix)?;
+            let fp = opened.content_fingerprint();
+            let (arc, content_hit) = dense_ple_tables().get_or_insert_loaded(fp, opened);
+            if content_hit {
+                tracing::info!(
+                    prefix,
+                    shards = arc.shards.len(),
+                    saved_mib = arc.total_bytes() / (1024 * 1024),
+                    "PLE BF16/dense n-gram table dedup hit: sharing single host mmap across models"
+                );
+            }
+            Ok(arc)
+        })?;
+        if path_hit {
+            tracing::info!(
+                prefix,
+                shards = table.shards.len(),
+                saved_mib = table.total_bytes() / (1024 * 1024),
+                "PLE BF16/dense n-gram table single-flight hit: sharing single host mmap across models"
+            );
+        }
+        Ok(table)
+    }
+
+    pub(crate) fn bytes(&self, rows: &[u32]) -> Result<Vec<u8>> {
+        let row_bytes = self.width * self.dtype.size_in_bytes();
+        if rows.len() >= 1024 && row_bytes > 0 {
+            use rayon::prelude::*;
+            let rows_per_shard = self.rows_per_shard;
+            let shards = &self.shards;
+            let num_shards = shards.len();
+            if let Some(&bad) = rows
+                .iter()
+                .find(|&&r| (r as usize) / rows_per_shard >= num_shards)
+            {
+                bail!("n-gram row {bad} is past the table");
+            }
+            let mut out = vec![0u8; rows.len() * row_bytes];
+            out.par_chunks_exact_mut(row_bytes)
+                .zip(rows.par_iter())
+                .for_each(|(dst, &r)| {
+                    let r = r as usize;
+                    let (map, base) = &shards[r / rows_per_shard];
+                    let at = base + (r % rows_per_shard) * row_bytes;
+                    dst.copy_from_slice(&map[at..at + row_bytes]);
+                });
+            return Ok(out);
+        }
+        let mut out = Vec::with_capacity(rows.len() * row_bytes);
+        for &r in rows {
+            let r = r as usize;
+            let shard = r / self.rows_per_shard;
+            let Some((map, base)) = self.shards.get(shard) else {
+                bail!("n-gram row {r} is past the table");
+            };
+            let at = base + (r % self.rows_per_shard) * row_bytes;
+            out.extend_from_slice(&map[at..at + row_bytes]);
+        }
+        Ok(out)
+    }
+}
+
 /// Per-head AFQ-quantized n-gram tables (`ngram_embedding.{0..H-1}.{weight,scales,biases}`)
 /// memory-mapped on the host so only the queried rows are copied and dequantized per step.
 struct AfqHeadShard {
@@ -901,6 +1135,7 @@ pub(crate) enum Table {
     /// `per_layer_token_embd`, (rows, width), shared across models via `Weak<QTensor>`.
     Gguf(Arc<QTensor>),
     Fp8(Arc<Fp8Table>),
+    Dense(Arc<DenseTable>),
     Afq(Arc<AfqTable>),
 }
 
@@ -1116,6 +1351,7 @@ impl Ngram {
         let head_width = match &table {
             Table::Gguf(t) => t.shape().dims2()?.1,
             Table::Fp8(t) => t.width,
+            Table::Dense(t) => t.width,
             Table::Afq(t) => t.w_cols * (32 / t.bits as usize),
         };
         let overlay = load_env_memory_overlay(head_width, &hash);
@@ -1155,6 +1391,7 @@ impl Ngram {
         match &self.table {
             Table::Gguf(t) => Ok(t.shape().dims2()?.1),
             Table::Fp8(t) => Ok(t.width),
+            Table::Dense(t) => Ok(t.width),
             Table::Afq(t) => Ok(t.w_cols * (32 / t.bits as usize)),
         }
     }
@@ -1215,6 +1452,21 @@ impl Ngram {
                 .to_dtype(DType::F32)?
                 .affine(f64::from(table.scale), 0.0)?
                 .to_dtype(DType::BF16)?
+            }
+            Table::Dense(table) => {
+                let bytes = table.bytes(&rows)?;
+                let raw = Tensor::from_raw_buffer(
+                    &bytes,
+                    table.dtype,
+                    &[1, seq, self.hash.size.len() * table.width],
+                    &Device::Cpu,
+                )?
+                .to_device(dev)?;
+                if raw.dtype() == DType::BF16 {
+                    raw
+                } else {
+                    raw.to_dtype(DType::BF16)?
+                }
             }
             Table::Afq(table) => table.gather_dequant(&rows, &self.hash.offset, 1, seq, dev)?,
         };
@@ -1370,6 +1622,25 @@ impl Ngram {
                 wide.affine(f64::from(table.scale), 0.0)?
                     .to_dtype(DType::BF16)?
             }
+            Table::Dense(table) => {
+                let bytes = table.bytes(&rows)?;
+                let raw = Tensor::from_raw_buffer(
+                    &bytes,
+                    table.dtype,
+                    &[
+                        ids.len(),
+                        seq,
+                        rows.len() / ids.len().max(1) / seq.max(1) * table.width,
+                    ],
+                    &Device::Cpu,
+                )?
+                .to_device(dev)?;
+                if raw.dtype() == DType::BF16 {
+                    raw
+                } else {
+                    raw.to_dtype(DType::BF16)?
+                }
+            }
             Table::Afq(table) => {
                 table.gather_dequant(&rows, &self.hash.offset, ids.len(), seq, dev)?
             }
@@ -1447,7 +1718,8 @@ impl Ngram {
     pub(crate) fn row_bytes(&self, prior: &[u32], chunk: &[u32]) -> Result<Vec<u8>> {
         match &self.table {
             Table::Fp8(t) => t.bytes(&self.hash.rows(prior, chunk)),
-            Table::Gguf(_) | Table::Afq(_) => bail!("row bytes of a non-FP8 table"),
+            Table::Dense(t) => t.bytes(&self.hash.rows(prior, chunk)),
+            Table::Gguf(_) | Table::Afq(_) => bail!("row bytes of a non-FP8/dense table"),
         }
     }
 
