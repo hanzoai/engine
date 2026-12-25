@@ -1,5 +1,9 @@
 #[allow(unused_imports)]
 use super::*;
+#[cfg(any(feature = "cuda", feature = "rocm", feature = "metal"))]
+use crate::models::qsa::layout::union;
+#[cfg(any(feature = "cuda", feature = "rocm", feature = "metal"))]
+use crate::models::qsa::prefill::select_top_groups_gpu;
 
 /// Live GPU Zen7-geometry parity + latency check: compares the zero-sync GPU sparse decode
 /// pipeline (`scores -> try_qsa_topk_expand -> try_qsa_gather_paged_kv -> attend_single_sparse`)

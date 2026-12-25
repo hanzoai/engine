@@ -129,6 +129,13 @@ pub trait MultimodalModel: IsqModel + AnyMoeBaseModelMixin + SpeculativeTargetMi
     fn rocm_decode_graph_single_seq_only(&self) -> bool {
         false
     }
+    /// Whether this model is safe to run under the Metal decode-graph fast path.
+    /// Defaults to `false`; single-device text-decode VLMs vetted free of dynamic
+    /// host syncs opt in explicitly.
+    #[allow(dead_code)]
+    fn supports_metal_decode_graphs(&self) -> bool {
+        false
+    }
 }
 
 pub trait MultimodalModelLoader: IsqModelLoader + Send + Sync + DeviceMappedModelLoader {

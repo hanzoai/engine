@@ -1210,6 +1210,13 @@ impl Loader for NormalLoader {
             rocm_decode_graphs_enabled(),
             model.rocm_decode_graph_single_seq_only(),
         );
+        #[cfg(feature = "metal")]
+        info!(
+            "metal_decode_graph eligibility: model={} eligible={} enabled={}",
+            self.model_id,
+            model.supports_metal_decode_graphs(),
+            metal_decode_graphs_enabled(),
+        );
         admission_lease.commit();
         Ok(Arc::new(Mutex::new(NormalPipeline {
             model,
@@ -1856,14 +1863,20 @@ impl NormalPipeline {
     /// stream is identical to the warmed step, and the per-token CPU cost is the cheap
     /// re-encode plus the in-place buffer updates rather than rebuilding metadata
     /// tensors. See `metal_graph.rs` for the rationale and validation notes.
+    #[allow(clippy::too_many_arguments)]
     fn try_metal_decode_graph_forward(
         &self,
         input_ids: &Tensor,
+        prior: &[Vec<u32>],
         seqlen_offsets: &[usize],
         context_lens: &[(usize, usize)],
         position_ids: &[usize],
         paged_attn_meta: Option<(Vec<(Tensor, Tensor)>, &PagedAttentionInputMetadata)>,
         flash_meta: &FlashParams,
+        memory_snapshots: &[Option<Arc<crate::memory::OverlaySnapshot>>],
+        memory_scopes: &[crate::memory::RequestMemoryScope],
+        passes: &[usize],
+        adapter_skus: &[Option<String>],
     ) -> hanzo_ml::Result<Option<Tensor>> {
         if !metal_decode_graphs_enabled() || !self.model.supports_metal_decode_graphs() {
             return Ok(None);
@@ -1913,10 +1926,15 @@ impl NormalPipeline {
         }
 
         if let Some(pos) = state.entries.iter().position(|entry| entry.key == key) {
-            // Replay: refresh the stable buffers in place, then re-run the forward.
+            // Replay: refresh the stable device buffers + CPU mirror fields in place, then re-run.
             let mut entry = state.entries.remove(pos);
             entry.input_ids.set(input_ids)?;
-            entry.metadata_buffers.copy_from(metadata, seqlen_offsets)?;
+            entry.metadata_buffers.refresh_for_step(
+                &mut entry.metadata,
+                metadata,
+                seqlen_offsets,
+                None,
+            )?;
             let graph_input_ids = entry.input_ids.as_detached_tensor();
             let mut ctx = ModelForwardContext::new(
                 seqlen_offsets,
@@ -1924,8 +1942,13 @@ impl NormalPipeline {
                 position_ids,
                 Some((kv_cache.as_slice(), &entry.metadata)),
                 flash_meta,
-            );
+            )
+            .with_prior(prior)
+            .with_memory(memory_snapshots, memory_scopes)
+            .with_passes(passes)
+            .with_adapter_skus(adapter_skus);
             let logits = self.model.forward(&graph_input_ids, &mut ctx)?;
+            self.forward_telemetry.record_decode_replay();
             state.entries.push(entry);
             return Ok(Some(logits));
         }
@@ -1955,7 +1978,11 @@ impl NormalPipeline {
             position_ids,
             Some((kv_cache.as_slice(), &entry.metadata)),
             flash_meta,
-        );
+        )
+        .with_prior(prior)
+        .with_memory(memory_snapshots, memory_scopes)
+        .with_passes(passes)
+        .with_adapter_skus(adapter_skus);
         let warmup_logits = self.model.forward(&graph_input_ids, &mut ctx)?;
         input_ids.device().synchronize()?;
 
@@ -1963,6 +1990,7 @@ impl NormalPipeline {
             state.entries.remove(0);
         }
         state.entries.push(entry);
+        self.forward_telemetry.record_decode_capture();
         Ok(Some(warmup_logits))
     }
 
@@ -2229,14 +2257,22 @@ impl Pipeline for NormalPipeline {
                 }
 
                 #[cfg(feature = "metal")]
-                if !return_raw_logits && !overlay_active {
+                if !return_raw_logits
+                    && !overlay_active
+                    && !latent_edits.iter().any(Option::is_some)
+                {
                     match self.try_metal_decode_graph_forward(
                         &input_ids,
+                        &prior,
                         &seqlen_offsets,
                         &context_lens,
                         &position_ids,
                         paged_attn_meta.as_ref().map(|(a, b)| (a.clone(), b)),
                         &flash_meta,
+                        &memory_snapshots,
+                        &memory_scopes,
+                        &passes,
+                        &adapter_skus,
                     ) {
                         Ok(Some(logits)) => {
                             return Ok(ForwardInputsResult::CausalGeneration { logits })

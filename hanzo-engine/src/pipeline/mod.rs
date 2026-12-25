@@ -20,6 +20,10 @@ mod macros;
 pub mod measured;
 #[cfg(feature = "metal")]
 pub(crate) mod metal_graph;
+#[cfg(feature = "metal")]
+pub(crate) mod metal_graph_gguf;
+#[cfg(feature = "metal")]
+pub(crate) mod metal_graph_multimodal;
 mod multimodal;
 mod normal;
 mod paths;
@@ -1395,13 +1399,13 @@ impl AtomicForwardStepTelemetry {
     const PREFILL_CAPTURE: u8 = 1 << 2;
     const PREFILL_REPLAY: u8 = 1 << 3;
 
-    #[cfg(any(feature = "cuda", feature = "rocm"))]
+    #[cfg(any(feature = "cuda", feature = "rocm", feature = "metal"))]
     pub(crate) fn record_decode_capture(&self) {
         self.0
             .fetch_or(Self::DECODE_CAPTURE, std::sync::atomic::Ordering::Relaxed);
     }
 
-    #[cfg(any(feature = "cuda", feature = "rocm"))]
+    #[cfg(any(feature = "cuda", feature = "rocm", feature = "metal"))]
     pub(crate) fn record_decode_replay(&self) {
         self.0
             .fetch_or(Self::DECODE_REPLAY, std::sync::atomic::Ordering::Relaxed);

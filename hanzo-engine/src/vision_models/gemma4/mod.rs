@@ -623,6 +623,10 @@ impl MultimodalModel for Gemma4Model {
         true
     }
 
+    fn supports_metal_decode_graphs(&self) -> bool {
+        true
+    }
+
     fn default_model_specific_args(&self, _input_ids: &Tensor) -> Box<dyn std::any::Any> {
         Box::new(Gemma4SpecificArgs::default())
     }

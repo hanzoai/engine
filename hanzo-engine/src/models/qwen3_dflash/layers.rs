@@ -81,7 +81,7 @@ impl BlockConv {
         self.convolve(hidden, dynamic, 1, Some(residual))
     }
 
-    fn convolve(
+    pub(super) fn convolve(
         &self,
         hidden: &Tensor,
         dynamic: &Tensor,

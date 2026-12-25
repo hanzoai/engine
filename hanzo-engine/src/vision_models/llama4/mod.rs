@@ -222,7 +222,7 @@ impl NormalModel for Llama4Model {
     fn max_seq_len(&self) -> usize {
         self.language_model.max_seq_len()
     }
-    #[cfg(any(feature = "cuda", feature = "rocm", test))]
+    #[cfg(any(feature = "cuda", feature = "metal", feature = "rocm", test))]
     fn supports_cuda_decode_graphs(&self) -> bool {
         true
     }
@@ -262,6 +262,9 @@ impl MultimodalModel for Llama4Model {
         })
     }
     fn supports_cuda_decode_graphs(&self) -> bool {
+        true
+    }
+    fn supports_metal_decode_graphs(&self) -> bool {
         true
     }
     fn encoder_cache_counters(

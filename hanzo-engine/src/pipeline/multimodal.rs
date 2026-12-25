@@ -27,6 +27,14 @@ use crate::pipeline::cuda_graph::{
 use crate::pipeline::llg::build_llg_factory;
 use crate::pipeline::loaders::auto_device_map;
 use crate::pipeline::loaders::QuantizationConfigShim;
+#[cfg(feature = "metal")]
+use crate::pipeline::metal_graph::metal_decode_graphs_enabled;
+#[cfg(feature = "metal")]
+use crate::pipeline::metal_graph_multimodal::{
+    cleanup_multimodal_metal_decode_graph, disable_multimodal_metal_decode_graph,
+    multimodal_metal_decode_graph_eligible, try_multimodal_metal_decode_graph_forward,
+    MultimodalMetalDecodeGraphState,
+};
 #[cfg(feature = "rocm")]
 use crate::pipeline::rocm_graph::{
     multimodal::MultimodalRocmDecodeGraphState, rocm_decode_graphs_enabled,
@@ -71,7 +79,7 @@ use std::borrow::Cow;
 use std::env;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-#[cfg(any(feature = "cuda", feature = "rocm"))]
+#[cfg(any(feature = "cuda", feature = "metal", feature = "rocm"))]
 use std::sync::Mutex as StdMutex;
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
@@ -97,6 +105,8 @@ pub struct MultimodalPipeline {
     cuda_decode_graph: StdMutex<MultimodalCudaDecodeGraphState>,
     #[cfg(feature = "rocm")]
     rocm_decode_graph: StdMutex<MultimodalRocmDecodeGraphState>,
+    #[cfg(feature = "metal")]
+    metal_decode_graph: StdMutex<MultimodalMetalDecodeGraphState>,
 
     // For full UQFF serialization
     template_filename: Option<PathBuf>,
@@ -1001,6 +1011,16 @@ impl Loader for MultimodalLoader {
             model.rocm_decode_graph_single_seq_only(),
         );
         admission_lease.commit();
+        #[cfg(feature = "metal")]
+        info!(
+            "multimodal metal_decode_graph eligibility: model={} eligible={} enabled={}",
+            self.model_id,
+            multimodal_metal_decode_graph_eligible(
+                model.supports_metal_decode_graphs(),
+                pipeline_mapper.get_unique_devices().len(),
+            ),
+            metal_decode_graphs_enabled(),
+        );
         Ok(Arc::new(Mutex::new(MultimodalPipeline {
             model,
             tokenizer: tokenizer.into(),
@@ -1034,6 +1054,8 @@ impl Loader for MultimodalLoader {
             cuda_decode_graph: StdMutex::new(MultimodalCudaDecodeGraphState::default()),
             #[cfg(feature = "rocm")]
             rocm_decode_graph: StdMutex::new(MultimodalRocmDecodeGraphState::default()),
+            #[cfg(feature = "metal")]
+            metal_decode_graph: StdMutex::new(MultimodalMetalDecodeGraphState::default()),
             template_filename: paths.get_template_filename().clone(),
             generation_config: paths.get_gen_conf_filename().cloned(),
             generation_defaults,
@@ -1184,6 +1206,15 @@ impl MetadataMixin for MultimodalPipeline {
             &self.rocm_decode_graph,
             &self.model_id,
             self.model.as_ref(),
+        );
+        #[cfg(feature = "metal")]
+        cleanup_multimodal_metal_decode_graph(
+            &self.metal_decode_graph,
+            &self.model_id,
+            multimodal_metal_decode_graph_eligible(
+                self.model.supports_metal_decode_graphs(),
+                self.mapper.get_unique_devices().len(),
+            ),
         );
     }
     fn tokenizer(&self) -> Option<Arc<Tokenizer>> {
@@ -1478,6 +1509,32 @@ impl Pipeline for MultimodalPipeline {
         #[cfg(feature = "rocm")]
         if input_ids.dims().len() == 2 && input_ids.dims()[1] == 1 {
             crate::pipeline::rocm_graph::multimodal::record_eager_step(&self.rocm_decode_graph);
+        }
+        #[cfg(feature = "metal")]
+        if !return_raw_logits && pixel_values.is_none() {
+            match try_multimodal_metal_decode_graph_forward(
+                &self.metal_decode_graph,
+                &*self.model,
+                self.mapper.get_unique_devices().len(),
+                self.metadata.cache_config.as_ref().map(|c| c.block_size),
+                &input_ids,
+                &seqlen_offsets,
+                &context_lens,
+                &position_ids,
+                paged_attn_meta.as_ref().map(|(a, b)| (a.clone(), *b)),
+                &flash_meta,
+                &self.forward_telemetry,
+            ) {
+                Ok(Some(logits)) => return Ok(ForwardInputsResult::CausalGeneration { logits }),
+                Ok(None) => {}
+                Err(err) => disable_multimodal_metal_decode_graph(&self.metal_decode_graph, &err),
+            }
+        }
+        #[cfg(feature = "metal")]
+        if input_ids.dims().len() == 2 && input_ids.dims()[1] == 1 {
+            if let Ok(mut state) = self.metal_decode_graph.lock() {
+                state.eager_steps += 1;
+            }
         }
         let mut ctx = ModelForwardContext::new(
             &seqlen_offsets,

@@ -4819,7 +4819,11 @@ impl crate::pipeline::NormalModel for ModelWeights {
         {
             crate::pipeline::cuda_graph::zen6_cuda_decode_graphs_enabled()
         }
-        #[cfg(not(feature = "cuda"))]
+        #[cfg(all(not(feature = "cuda"), feature = "metal"))]
+        {
+            crate::pipeline::metal_graph::zen6_metal_decode_graphs_enabled()
+        }
+        #[cfg(not(any(feature = "cuda", feature = "metal")))]
         {
             false
         }

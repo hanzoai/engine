@@ -1,5 +1,12 @@
 use std::time::Instant;
 
+#[cfg(any(feature = "cuda", feature = "metal"))]
+use hanzo_ml::{DType, Device, Result, Tensor};
+#[cfg(any(feature = "cuda", feature = "metal"))]
+use hanzo_nn::Linear;
+
+#[cfg(any(feature = "cuda", feature = "metal"))]
+use super::layers::{BlockConv, CandidateSelector};
 use super::proposer::{
     adaptive_plain_decode_label, AdaptiveDFlashGate, AdaptiveDecision, ADAPTIVE_COOLDOWN_SKIP_SEQS,
     ADAPTIVE_COOLDOWN_TRIGGER, ADAPTIVE_PROBE_STEPS, ADAPTIVE_WARMUP_ROUNDS,
