@@ -16,7 +16,7 @@
 //! - Supports `forward_base()` (LoRA OFF, QAT OFF) for **zero-extra-VRAM self-teacher**
 //!   BF16 -> STE `PTQ1_0` / `AFQ2` / `Int4` QAT recovery!
 
-use hanzo_ml::{DType, Device, IndexOp, Module, Result, Tensor, D};
+use hanzo_ml::{DType, Device, Module, Result, Tensor, D};
 use hanzo_nn::{rotary_emb, Embedding, Init, Linear, RmsNorm, VarMap};
 
 use crate::config::ModelConfig;
@@ -110,7 +110,9 @@ fn causal_depthwise_conv1d_silu(x: &Tensor, conv_w: &Tensor, kernel: usize) -> R
     hanzo_nn::ops::silu(&conv_out)
 }
 
-/// Differentiable gated delta rule recurrence matching `hanzo_engine::models::gdn::recurrence_portable`.
+/// Differentiable gated delta rule recurrence backed by `hanzo_ml::gdn::gdn_scan` (single
+/// fused `Op::GdnScan` node with analytical reverse-mode adjoint instead of unrolling `L`
+/// separate autograd steps — eliminates ~50 GiB of unrolled GPU state graphs on Qwen3.5 9B/27B).
 /// Inputs: `q, k`: `(b, l, vh, dk)`, `v`: `(b, l, vh, dv)`, `g, beta`: `(b, l, vh)`.
 /// Returns: `(b, l, vh, dv)` in `F32`.
 fn gdn_recurrence_diff(
@@ -120,45 +122,17 @@ fn gdn_recurrence_diff(
     g: &Tensor,
     beta: &Tensor,
 ) -> Result<Tensor> {
-    let (b, l, vh, dk) = q.dims4()?;
+    let (b, _l, vh, dk) = q.dims4()?;
     let dv = v.dim(D::Minus1)?;
-    let scale = 1.0 / (dk as f64).sqrt();
-
-    let q = (q.transpose(1, 2)?.contiguous()?.to_dtype(DType::F32)? * scale)?; // (b, vh, l, dk)
-    let k = k.transpose(1, 2)?.contiguous()?.to_dtype(DType::F32)?;
-    let v = v.transpose(1, 2)?.contiguous()?.to_dtype(DType::F32)?;
-    let g = g.transpose(1, 2)?.contiguous()?.to_dtype(DType::F32)?; // (b, vh, l)
-    let beta = beta.transpose(1, 2)?.contiguous()?.to_dtype(DType::F32)?;
-
-    let mut s = Tensor::zeros((b, vh, dk, dv), DType::F32, q.device())?;
-    let mut outputs = Vec::with_capacity(l);
-
-    for i in 0..l {
-        let q_t = q.i((.., .., i, ..))?; // (b, vh, dk)
-        let k_t = k.i((.., .., i, ..))?; // (b, vh, dk)
-        let v_t = v.i((.., .., i, ..))?; // (b, vh, dv)
-        let g_t = g.i((.., .., i))?; // (b, vh)
-        let beta_t = beta.i((.., .., i))?; // (b, vh)
-
-        let decay = g_t.exp()?.unsqueeze(D::Minus1)?.unsqueeze(D::Minus1)?;
-        s = s.broadcast_mul(&decay)?;
-
-        let k_exp = k_t.unsqueeze(D::Minus1)?; // (b, vh, dk, 1)
-        let kv_mem = s.broadcast_mul(&k_exp)?.sum(2)?; // (b, vh, dv)
-
-        let beta_exp = beta_t.unsqueeze(D::Minus1)?;
-        let delta = (v_t - kv_mem)?.broadcast_mul(&beta_exp)?;
-
-        let outer = k_exp.broadcast_mul(&delta.unsqueeze(2)?)?;
-        s = (s + outer)?;
-
-        let q_exp = q_t.unsqueeze(D::Minus1)?;
-        let y_t = s.broadcast_mul(&q_exp)?.sum(2)?;
-        outputs.push(y_t);
-    }
-
-    let out = Tensor::stack(&outputs, 2)?; // (b, vh, l, dv)
-    out.transpose(1, 2)?.contiguous()
+    let q_f32 = q.to_dtype(DType::F32)?.contiguous()?;
+    let k_f32 = k.to_dtype(DType::F32)?.contiguous()?;
+    let v_f32 = v.to_dtype(DType::F32)?.contiguous()?;
+    let g_f32 = g.to_dtype(DType::F32)?.contiguous()?;
+    let beta_f32 = beta.to_dtype(DType::F32)?.contiguous()?;
+    let state0 = Tensor::zeros((b, vh, dk, dv), DType::F32, q.device())?.detach();
+    let (out, _final_state) =
+        hanzo_ml::gdn::gdn_scan(&q_f32, &k_f32, &v_f32, &g_f32, &beta_f32, &state0, true)?;
+    Ok(out)
 }
 
 /// Apply partial RoPE to the first `rot_dim` channels of `x` (`(b, heads, l, head_dim)`).
