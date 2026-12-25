@@ -66,6 +66,7 @@ pub(crate) mod smollm3;
 pub(crate) mod starcoder2;
 pub mod zen5;
 pub(crate) mod zen6;
+pub(crate) mod zen6_mtp;
 pub mod zen7;
 pub mod zen7_adapters;
 pub(crate) mod zen7_loop;

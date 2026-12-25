@@ -119,6 +119,7 @@ pub struct NormalPipeline {
     template_filename: Option<PathBuf>,
     generation_config: Option<PathBuf>,
     generation_defaults: Option<crate::ModelGenerationDefaults>,
+    weight_dir: Option<PathBuf>,
     config: String,
     imatrix: Option<PathBuf>,
     mapper: Box<dyn DeviceMapper + Send + Sync>,
@@ -1284,6 +1285,11 @@ impl Loader for NormalLoader {
             template_filename: paths.get_template_filename().clone(),
             generation_config: paths.get_gen_conf_filename().cloned(),
             generation_defaults,
+            weight_dir: paths
+                .get_weight_filenames()
+                .first()
+                .and_then(|p| p.parent())
+                .map(Path::to_path_buf),
             config,
             imatrix: self.config.imatrix.clone(),
             mapper: pipeline_mapper,
@@ -1492,7 +1498,10 @@ impl crate::speculative::driver::SpeculativePipelineExt for NormalPipeline {
         rows: &[(usize, usize)],
     ) -> hanzo_ml::Result<Option<Tensor>> {
         if self.draft_proposer.is_some() {
-            return Ok(None);
+            if !self.draft_needs_target_hiddens() || rows.is_empty() {
+                return Ok(None);
+            }
+            return self.model.speculative_target_hiddens(rows);
         }
         self.model.speculative_target_hiddens(rows)
     }
@@ -1543,18 +1552,34 @@ impl crate::speculative::driver::SpeculativePipelineExt for NormalPipeline {
     }
 }
 
-#[cfg(any(
-    feature = "cuda",
-    feature = "metal",
-    feature = "rocm",
-    feature = "vulkan"
-))]
 impl NormalPipeline {
     fn draft_needs_target_hiddens(&self) -> bool {
         self.draft_proposer
             .as_ref()
             .is_some_and(|p| p.needs_target_hiddens())
             && !self.model.is_speculative_capture_paused()
+    }
+
+    fn sync_model_spec_capture(&self) {
+        let capture = self.draft_needs_target_hiddens();
+        let is_mtp = self.drafter.as_ref().is_some_and(|d| {
+            matches!(
+                d.kind,
+                crate::speculative::SpeculativeAttachKind::Mtp { .. }
+            )
+        });
+        if is_mtp {
+            self.model.set_mtp_store_spec(capture);
+        }
+    }
+
+    pub fn detach_speculative(&mut self) {
+        self.model.detach_mtp();
+        self.model
+            .request_speculative_capture(crate::speculative::CaptureRequest::default());
+        self.model.set_speculative_capture_paused(false);
+        self.drafter = None;
+        self.draft_proposer = None;
     }
 }
 
@@ -1927,9 +1952,7 @@ impl NormalPipeline {
             return Ok(None);
         }
         let (batch, q_len) = input_ids.dims2()?;
-        if self.model.has_speculative_proposer()
-            || (batch == 1 && self.draft_needs_target_hiddens())
-        {
+        if self.model.has_speculative_proposer() || self.draft_needs_target_hiddens() {
             return Ok(None);
         }
         let Some((kv_cache, metadata)) = paged_attn_meta else {
@@ -2076,9 +2099,7 @@ impl NormalPipeline {
             return Ok(None);
         }
         let (batch, q_len) = input_ids.dims2()?;
-        if self.model.has_speculative_proposer()
-            || (batch == 1 && self.draft_needs_target_hiddens())
-        {
+        if self.model.has_speculative_proposer() || self.draft_needs_target_hiddens() {
             return Ok(None);
         }
         let Some((kv_cache, metadata)) = paged_attn_meta else {
@@ -2325,6 +2346,7 @@ impl Pipeline for NormalPipeline {
                 let paged_attn_meta = paged_attn_meta
                     .as_ref()
                     .map(|meta| (meta.0.get_kv_cache().clone(), meta.1.clone()));
+                self.sync_model_spec_capture();
 
                 #[cfg(feature = "cuda")]
                 if !return_raw_logits && !dynamic_memory {
@@ -2505,6 +2527,7 @@ impl Pipeline for NormalPipeline {
         self.measured
             .attach_drafter(&config)
             .map_err(|e| hanzo_ml::Error::msg(e.to_string()))?;
+        self.detach_speculative();
         if self.get_metadata().cache_engine.is_none()
             && !matches!(
                 config,
@@ -2517,6 +2540,39 @@ impl Pipeline for NormalPipeline {
             hanzo_ml::bail!(
                 "speculative decoding currently requires PagedAttention for this pipeline."
             );
+        }
+        if let crate::speculative::SpeculativeConfig::Mtp(mtp_config) = config {
+            let mtp_config = if mtp_config.model == "self" {
+                let own = self.weight_dir.as_ref().ok_or_else(|| {
+                    hanzo_ml::Error::msg(
+                        "`--mtp-model self` needs the checkpoint directory this model was read from, and none was recorded",
+                    )
+                })?;
+                crate::speculative::MtpConfig::new(
+                    own.to_string_lossy().into_owned(),
+                    mtp_config.n_predict,
+                )
+                .with_lookup(mtp_config.lookup)
+                .with_sa_bypass_threshold(mtp_config.sa_bypass_threshold)
+                .with_adaptive_guard(mtp_config.adaptive_guard)
+            } else {
+                mtp_config
+            };
+            let proposer = self
+                .model
+                .as_self_speculative()
+                .ok_or_else(|| {
+                    hanzo_ml::Error::msg("this model has no MTP head for self-speculative decoding")
+                })?
+                .mtp_proposer(&mtp_config)?;
+            let info = crate::speculative::SpeculativeAttachInfo::mtp(
+                mtp_config.model.clone(),
+                proposer.proposal_len(),
+            );
+            crate::speculative::logging::log_attach(&info);
+            self.drafter = Some(info);
+            self.draft_proposer = Some(proposer);
+            return Ok(());
         }
         if let crate::speculative::SpeculativeConfig::PromptLookup {
             ngram_min,

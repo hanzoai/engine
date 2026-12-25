@@ -323,6 +323,14 @@ pub trait NormalModel: IsqModel + AnyMoeBaseModelMixin + SpeculativeTargetMixin 
     fn is_speculative_capture_paused(&self) -> bool {
         false
     }
+    /// Self-speculative MTP capability for models carrying a native MTP draft head.
+    fn as_self_speculative(&self) -> Option<&dyn crate::speculative::SelfSpeculative> {
+        None
+    }
+    /// Enable or pause stashing target hidden states for an attached MTP draft head.
+    fn set_mtp_store_spec(&self, _store: bool) {}
+    /// Detach any attached MTP draft head so forwards stop feeding it.
+    fn detach_mtp(&self) {}
 }
 
 /// Metadata for loading a model with ISQ or device mapping.

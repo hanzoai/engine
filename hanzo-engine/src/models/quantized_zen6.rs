@@ -688,13 +688,19 @@ pub struct ModelWeights {
     meta: Option<crate::paged_attention::KvLayers<crate::paged_attention::ModelConfigMetadata>>,
     /// GGUF layer/cache metadata retained so [`Self::attach_loop_from_dir`] can expand `cache` and
     /// `meta` for a sibling `zen7_loop_weights.safetensors` sidecar after [`FromGGUF::from_gguf`].
-    gguf_props: Option<PropsGGUF>,
+    pub(crate) gguf_props: Option<PropsGGUF>,
+    /// Safetensors snapshot config retained so [`SelfSpeculative::attach_mtp`] can load embedded or
+    /// standalone safetensors MTP heads without re-reading the trunk config.
+    pub(crate) safetensors_cfg: Option<crate::models::zen6::Config>,
+    /// Whether the safetensors checkpoint pre-folded `+1.0` into Gemma-style RMSNorm weights.
+    pub(crate) mlx_folded: bool,
     /// Lazy LRU pool of per-expert SwitchLinear MoE LoRA adapters (`zen7-coder`, `zen7-cyber`, ...).
     switch_adapters: Option<Arc<crate::models::zen7_adapters::LazyAdapterPool>>,
     /// Lazy LRU pool of compact dense behavioral / null-space residual bundles (`CompressedDeltaBundle`).
     compressed_deltas: Option<Arc<crate::models::zen7_adapters::CompressedDeltaPool>>,
-    /// Base checkpoint directory used for fail-closed `parent_base_sha256` verification.
-    base_dir: Option<std::path::PathBuf>,
+    /// Base checkpoint directory used for fail-closed `parent_base_sha256` verification and
+    /// `--mtp-model self` safetensors resolution.
+    pub(crate) base_dir: Option<std::path::PathBuf>,
     /// The `canonical_base_sha256` of the files the loader opened, when the loader measured them.
     base_sha256: Option<String>,
     /// Default SwitchLinear adapter SKU activated when a request specifies no explicit adapter SKU
@@ -1148,6 +1154,8 @@ impl ModelWeights {
                 }
             }),
             gguf_props: None,
+            safetensors_cfg: Some(cfg.clone()),
+            mlx_folded: folded,
             switch_adapters: None,
             compressed_deltas: None,
             base_dir: weights
@@ -1383,6 +1391,8 @@ impl ModelConfig::FromGGUF for ModelWeights {
             cache_layers: props.block_count,
             meta: None,
             gguf_props: Some(props),
+            safetensors_cfg: None,
+            mlx_folded: false,
             switch_adapters: None,
             compressed_deltas: None,
             base_dir: None,
@@ -4640,6 +4650,16 @@ impl crate::speculative::SpeculativeTargetMixin for ModelWeights {
         Some(self.shared_heads())
     }
 
+    fn speculative_target_hiddens(&self, rows: &[(usize, usize)]) -> Result<Option<Tensor>> {
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        let Some((hidden, positions, anchors)) = self.last_spec() else {
+            return Ok(None);
+        };
+        crate::models::qwen3_5_mtp::anchor_rows(&hidden, &positions, rows, &anchors).map(Some)
+    }
+
     fn speculative_target_hidden_layers(
         &self,
         rows: &[(usize, usize)],
@@ -4776,6 +4796,15 @@ impl crate::pipeline::NormalModel for ModelWeights {
     }
     fn is_speculative_capture_paused(&self) -> bool {
         self.spec_capture.is_forward_paused()
+    }
+    fn as_self_speculative(&self) -> Option<&dyn crate::speculative::SelfSpeculative> {
+        Some(self)
+    }
+    fn set_mtp_store_spec(&self, store: bool) {
+        ModelWeights::set_store_spec(self, store);
+    }
+    fn detach_mtp(&self) {
+        ModelWeights::detach_mtp(self);
     }
     fn xlora_forward(
         &self,
