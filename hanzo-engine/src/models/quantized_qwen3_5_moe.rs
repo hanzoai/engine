@@ -916,14 +916,19 @@ impl FusedMoe {
                             2 * ff,
                         );
                     };
-                    let gate_up = if transposed {
-                        gate_up.transpose(1, 2)?.contiguous()?
+                    let (gate_w, up_w) = if transposed {
+                        // Slice directly along dim 2 before transposing so we never materialize
+                        // a redundant full `[E, 2*ff, h]` transposed temporary.
+                        let gate_w = gate_up.narrow(2, 0, ff)?.transpose(1, 2)?.contiguous()?;
+                        let up_w = gate_up.narrow(2, ff, ff)?.transpose(1, 2)?.contiguous()?;
+                        (gate_w, up_w)
                     } else {
-                        gate_up
+                        let gate_w = gate_up.narrow(1, 0, ff)?.contiguous()?;
+                        let up_w = gate_up.narrow(1, ff, ff)?.contiguous()?;
+                        (gate_w, up_w)
                     };
-                    let gate_w = gate_up.narrow(1, 0, ff)?.contiguous()?;
-                    let up_w = gate_up.narrow(1, ff, ff)?.contiguous()?;
-                    // Release [E, 2*ff, h] before loading down_proj to cut peak transient RAM.
+                    // Promptly drop `[E, 2*ff, h]` (1.00 GiB on Zen 7 BF16) BEFORE loading
+                    // `down_proj` so peak transient allocation per layer stays minimal.
                     drop(gate_up);
                     let down = experts.get_unchecked_dtype("down_proj", dtype)?;
                     let (de, d1, d2) = down.dims3()?;
@@ -943,7 +948,9 @@ impl FusedMoe {
                         );
                     }
                     let down_w = if transposed {
-                        down.transpose(1, 2)?.contiguous()?
+                        let t = down.transpose(1, 2)?.contiguous()?;
+                        drop(down);
+                        t
                     } else {
                         down
                     };
@@ -971,16 +978,20 @@ impl FusedMoe {
                             down.dims(),
                         );
                     };
-                    let gate_up = if transposed {
-                        gate_up.transpose(1, 2)?.contiguous()?
+                    let (gate_w, up_w) = if transposed {
+                        let gate_w = gate_up.narrow(2, 0, ff)?.transpose(1, 2)?.contiguous()?;
+                        let up_w = gate_up.narrow(2, ff, ff)?.transpose(1, 2)?.contiguous()?;
+                        (gate_w, up_w)
                     } else {
-                        gate_up
+                        let gate_w = gate_up.narrow(1, 0, ff)?.contiguous()?;
+                        let up_w = gate_up.narrow(1, ff, ff)?.contiguous()?;
+                        (gate_w, up_w)
                     };
-                    let gate_w = gate_up.narrow(1, 0, ff)?.contiguous()?;
-                    let up_w = gate_up.narrow(1, ff, ff)?.contiguous()?;
                     drop(gate_up);
                     let down_w = if transposed {
-                        down.transpose(1, 2)?.contiguous()?
+                        let t = down.transpose(1, 2)?.contiguous()?;
+                        drop(down);
+                        t
                     } else {
                         down
                     };

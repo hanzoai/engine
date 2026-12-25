@@ -816,6 +816,7 @@ impl ModelWeights {
             start_layer,
             None,
             true,
+            false,
         )
     }
 
@@ -847,11 +848,14 @@ impl ModelWeights {
             0,
             Some(end_layer_inclusive),
             false,
+            false,
         )
     }
 
     /// [`Self::new`] loading ONLY decoder layers in `layer_range` (`start..=end`), optionally
     /// loading the final `hyper_connection_mixer` + `lm_head` when `load_head` is `true`.
+    /// Supports arbitrary contiguous chunk boundaries (including chunks ending before or starting
+    /// at the PLE n-gram layer) for low-memory multi-chunk streaming teacher capture.
     #[allow(private_interfaces, clippy::too_many_arguments)]
     pub fn new_layer_range(
         cfg: &crate::models::zen7_config::Config,
@@ -865,8 +869,7 @@ impl ModelWeights {
     ) -> Result<Self> {
         let start_layer = *layer_range.start();
         let end_layer_inclusive = *layer_range.end();
-        let _ple_guard = (!load_head && start_layer == 0)
-            .then(crate::models::ngram::PleNoPrefaultGuard::enter);
+        let _ple_guard = (!load_head).then(crate::models::ngram::PleNoPrefaultGuard::enter);
         Self::with_limits_and_adapter_layers_range(
             cfg,
             vb,
@@ -879,6 +882,7 @@ impl ModelWeights {
             start_layer,
             Some(end_layer_inclusive),
             load_head,
+            true,
         )
     }
 
@@ -907,6 +911,7 @@ impl ModelWeights {
             0,
             None,
             true,
+            false,
         )
     }
 
@@ -933,6 +938,7 @@ impl ModelWeights {
             0,
             None,
             true,
+            false,
         )
     }
 
@@ -949,6 +955,7 @@ impl ModelWeights {
         start_layer: usize,
         end_layer_inclusive: Option<usize>,
         load_head: bool,
+        allow_ple_split: bool,
     ) -> Result<Self> {
         let text = cfg.text();
         let props = cfg.props()?;
@@ -967,36 +974,35 @@ impl ModelWeights {
         let eps = props.rms_norm_eps;
         let streams = text.hc_count;
         let ple_layer_opt = text.ple_layer()?;
-        if start_layer > 0 {
-            if let Some(ple_l) = ple_layer_opt {
-                if start_layer <= ple_l {
-                    hanzo_ml::bail!(
-                        "partial-layer start_layer={start_layer} must be strictly greater than PLE layer {ple_l} (use --from-hidden-layer >= {})",
-                        ple_l + 1
-                    );
+        if !allow_ple_split {
+            if start_layer > 0 {
+                if let Some(ple_l) = ple_layer_opt {
+                    if start_layer <= ple_l {
+                        hanzo_ml::bail!(
+                            "partial-layer start_layer={start_layer} must be strictly greater than PLE layer {ple_l} (use --from-hidden-layer >= {})",
+                            ple_l + 1
+                        );
+                    }
                 }
-            }
-        } else if !load_head {
-            if let Some(ple_l) = ple_layer_opt {
-                if end_layer < ple_l {
-                    hanzo_ml::bail!(
-                        "prefix end_layer_inclusive={end_layer} must be >= PLE layer {ple_l} so suffix starts past PLE"
-                    );
+            } else if !load_head {
+                if let Some(ple_l) = ple_layer_opt {
+                    if end_layer < ple_l {
+                        hanzo_ml::bail!(
+                            "prefix end_layer_inclusive={end_layer} must be >= PLE layer {ple_l} so suffix starts past PLE"
+                        );
+                    }
                 }
             }
         }
-        let ngram_layer = if start_layer == 0 {
-            ple_layer_opt
-        } else {
-            None
-        };
+        let ngram_layer = ple_layer_opt.filter(|&ple_l| ple_l >= start_layer && ple_l <= end_layer);
         let attention = |i: usize| text.attention(i);
-        let prefix = crate::models::zen7_config::Config::prefix(&vb);
+        let prefix = crate::models::zen7_config::Config::prefix_for_layer(&vb, start_layer);
         let folded = crate::models::zen7_config::Config::is_mlx_folded_for_range(
             &vb,
             prefix,
             weights,
             start_layer,
+            end_layer,
             text,
             &quant,
         );
@@ -1140,7 +1146,10 @@ impl ModelWeights {
             props.block_count,
         );
         let ngram = match ngram_layer {
-            Some(layer) => match layers.get(layer).and_then(|l| l.ngram.as_ref()) {
+            Some(layer) => match layers
+                .get(layer - start_layer)
+                .and_then(|l| l.ngram.as_ref())
+            {
                 Some(ngram) => Some(ngram),
                 None => hanzo_ml::bail!("layer {layer} has no n-gram block"),
             },
@@ -1306,6 +1315,7 @@ impl ModelWeights {
             start_layer,
             None,
             true,
+            false,
         )
     }
 
@@ -1329,6 +1339,33 @@ impl ModelWeights {
             0,
             Some(end_layer_inclusive),
             false,
+            false,
+        )
+    }
+
+    /// Load ONLY decoder layers `layer_range` (`start..=end`) from a GGUF Zen 7 checkpoint,
+    /// optionally loading `output_hc` + `output.weight` when `load_head` is `true`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_gguf_layer_range<R: std::io::Seek + std::io::Read>(
+        ct: Content<'_, R>,
+        device: &Device,
+        mapper: Box<dyn DeviceMapper + Send + Sync>,
+        attention_mechanism: AttentionImplementation,
+        dtype: DType,
+        layer_range: std::ops::RangeInclusive<usize>,
+        load_head: bool,
+    ) -> Result<Self> {
+        let _ple_guard = (!load_head).then(crate::models::ngram::PleNoPrefaultGuard::enter);
+        Self::from_gguf_range_inner(
+            ct,
+            device,
+            mapper,
+            attention_mechanism,
+            dtype,
+            *layer_range.start(),
+            Some(*layer_range.end()),
+            load_head,
+            true,
         )
     }
 
@@ -1342,6 +1379,7 @@ impl ModelWeights {
         start_layer: usize,
         end_layer_inclusive: Option<usize>,
         load_head: bool,
+        allow_ple_split: bool,
     ) -> Result<Self> {
         let meta = ct.get_metadata();
         verify_arch(meta, &[ARCH])?;
@@ -1413,29 +1451,27 @@ impl ModelWeights {
                 "zen7/zen6 checkpoint supports 0 (table-free) or 1 n-gram PLE layer, got invalid `ple.layers`: {err}"
             ),
         };
-        if start_layer > 0 {
-            if let Some(ple_l) = ple_layer_opt {
-                if start_layer <= ple_l {
-                    hanzo_ml::bail!(
-                        "partial-layer start_layer={start_layer} must be strictly greater than PLE layer {ple_l} (use --from-hidden-layer >= {})",
-                        ple_l + 1
-                    );
+        if !allow_ple_split {
+            if start_layer > 0 {
+                if let Some(ple_l) = ple_layer_opt {
+                    if start_layer <= ple_l {
+                        hanzo_ml::bail!(
+                            "partial-layer start_layer={start_layer} must be strictly greater than PLE layer {ple_l} (use --from-hidden-layer >= {})",
+                            ple_l + 1
+                        );
+                    }
                 }
-            }
-        } else if !load_head {
-            if let Some(ple_l) = ple_layer_opt {
-                if end_layer < ple_l {
-                    hanzo_ml::bail!(
-                        "prefix end_layer_inclusive={end_layer} must be >= PLE layer {ple_l} so suffix starts past PLE"
-                    );
+            } else if !load_head {
+                if let Some(ple_l) = ple_layer_opt {
+                    if end_layer < ple_l {
+                        hanzo_ml::bail!(
+                            "prefix end_layer_inclusive={end_layer} must be >= PLE layer {ple_l} so suffix starts past PLE"
+                        );
+                    }
                 }
             }
         }
-        let ngram_layer = if start_layer == 0 {
-            ple_layer_opt
-        } else {
-            None
-        };
+        let ngram_layer = ple_layer_opt.filter(|&ple_l| ple_l >= start_layer && ple_l <= end_layer);
         let hash = if ngram_layer.is_some() {
             Some(Hash::from_gguf(&md)?)
         } else {
@@ -1560,7 +1596,10 @@ impl ModelWeights {
         let layers_ms = t_layers.elapsed().as_secs_f64() * 1000.0;
 
         let ngram = match ngram_layer {
-            Some(layer) => match layers.get(layer).and_then(|l| l.ngram.as_ref()) {
+            Some(layer) => match layers
+                .get(layer - start_layer)
+                .and_then(|l| l.ngram.as_ref())
+            {
                 Some(ngram) => Some(ngram),
                 None => hanzo_ml::bail!("layer {layer} has no n-gram block"),
             },
@@ -2688,7 +2727,8 @@ impl ModelWeights {
 
     fn ngram_block(&self) -> Option<&Ngram> {
         self.ngram_layer
-            .and_then(|i| self.layers.get(i))
+            .and_then(|phys| phys.checked_sub(self.start_layer))
+            .and_then(|local| self.layers.get(local))
             .and_then(|l| l.ngram.as_ref())
     }
 
@@ -2696,7 +2736,13 @@ impl ModelWeights {
         let Some(layer) = self.ngram_layer else {
             hanzo_ml::bail!("table-free zen6/zen7 model has no PLE n-gram layer");
         };
-        let Some(ngram) = self.layers.get(layer).and_then(|l| l.ngram.as_ref()) else {
+        let local = layer.checked_sub(self.start_layer).ok_or_else(|| {
+            hanzo_ml::Error::msg(format!(
+                "layer {layer} not in loaded range starting at {}",
+                self.start_layer
+            ))
+        })?;
+        let Some(ngram) = self.layers.get(local).and_then(|l| l.ngram.as_ref()) else {
             hanzo_ml::bail!("layer {layer} has no n-gram block");
         };
         Ok((layer, ngram))
@@ -3151,6 +3197,80 @@ impl ModelWeights {
             | ChunkLogitOutput::Skipped
             | ChunkLogitOutput::PerBatch(_) => {
                 hanzo_ml::bail!("unexpected chunk logit mode in forward_prefix_to_hidden")
+            }
+        }
+    }
+
+    /// Run ONLY the loaded chunk layers (`self.start_layer..=self.end_layer()`) starting from
+    /// flushed 4-stream `hidden_states` (`[1, seq, streams, hidden]`, exact output of layer
+    /// `self.start_layer - 1`) and return the exact flushed post-layer residual streams
+    /// `H_{self.end_layer()}` without evaluating `hyper_connection_mixer` or `lm_head`.
+    ///
+    /// When this chunk contains the PLE n-gram layer (`self.has_ple_layer()`), `input_ids`
+    /// (`[1, seq]`) MUST be provided so the exact n-gram embeddings are gathered for that layer.
+    pub fn forward_hidden_to_hidden(
+        &self,
+        hidden_states: &Tensor,
+        input_ids: Option<&Tensor>,
+    ) -> Result<Tensor> {
+        let (b_sz, seq_len, streams, _) = hidden_states.dims4()?;
+        if b_sz != 1 {
+            hanzo_ml::bail!(
+                "forward_hidden_to_hidden expects batch size 1, got {b_sz}"
+            );
+        }
+        if streams != self.streams {
+            hanzo_ml::bail!(
+                "forward_hidden_to_hidden expects {} streams, got {streams}",
+                self.streams
+            );
+        }
+        if self.has_ple_layer() && input_ids.is_none() {
+            hanzo_ml::bail!(
+                "forward_hidden_to_hidden on chunk {}..={} containing PLE layer requires input_ids",
+                self.start_layer,
+                self.end_layer()
+            );
+        }
+        let dummy_ids;
+        let ids_t = match input_ids {
+            Some(ids) => {
+                let (ib, iseq) = ids.dims2()?;
+                if ib != b_sz || iseq != seq_len {
+                    hanzo_ml::bail!(
+                        "forward_hidden_to_hidden input_ids shape ({ib}, {iseq}) mismatches hidden ({b_sz}, {seq_len})"
+                    );
+                }
+                ids
+            }
+            None => {
+                dummy_ids = Tensor::zeros((b_sz, seq_len), DType::U32, &self.device)?;
+                &dummy_ids
+            }
+        };
+        self.reset_single_slot_cache()?;
+        match self.forward_single_chunk(
+            ids_t,
+            &[vec![]],
+            None,
+            Some(hidden_states),
+            None,
+            &[0],
+            None,
+            false,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            ChunkLogitRequest::HiddenOnly,
+        )? {
+            ChunkLogitOutput::Hidden(h) => Ok(h),
+            ChunkLogitOutput::Full(_)
+            | ChunkLogitOutput::Skipped
+            | ChunkLogitOutput::PerBatch(_) => {
+                hanzo_ml::bail!("unexpected chunk logit mode in forward_hidden_to_hidden")
             }
         }
     }
@@ -4513,7 +4633,45 @@ impl ModelWeights {
             }
             let x_init = h_in.to_device(&self.device)?.to_dtype(self.dtype)?;
             let dt = x_init.dtype();
-            (x_init, dt, None, None)
+            let overlay_selection = if graph_decode || session.is_some() {
+                None
+            } else if let Some(ngram) = self.ngram_block() {
+                let hw = ngram.head_width()?;
+                crate::memory::OverlaySelection::from_batch(
+                    ngram.overlay(),
+                    b_sz,
+                    seq_len,
+                    Some(hw),
+                    None,
+                    pinned_snapshots,
+                    scopes,
+                )?
+            } else {
+                None
+            };
+            let g: Option<&Tensor> = match precomputed_ngram {
+                Some(g) => Some(g),
+                None => match self.ngram_block() {
+                    Some(ngram) => {
+                        let owned_host_ids;
+                        let host_ids: &[Vec<u32>] = if let Some(pre) = host_ids_override {
+                            pre
+                        } else {
+                            owned_host_ids = input_ids.to_vec2::<u32>()?;
+                            &owned_host_ids
+                        };
+                        owned_g = ngram.embed_selected(
+                            prior,
+                            host_ids,
+                            &self.device,
+                            overlay_selection.as_ref(),
+                        )?;
+                        Some(&owned_g)
+                    }
+                    None => None,
+                },
+            };
+            (x_init, dt, overlay_selection, g)
         } else {
             let e = self.tok_embeddings.forward(input_ids)?;
             let overlay_selection = if graph_decode || session.is_some() {
