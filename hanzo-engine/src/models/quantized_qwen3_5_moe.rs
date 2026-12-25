@@ -3662,6 +3662,7 @@ impl QGatedDeltaNet {
         deltas: &[crate::models::zen7_adapters::RowDeltaStack],
     ) -> Result<Tensor> {
         let rd = x.dtype();
+        let device = x.device();
         let (batch_size, seq_len, _hidden) = x.dims3()?;
         if seq_len != 1 {
             hanzo_ml::bail!("forward_indexed_decode_with_deltas expects seq_len=1, got {seq_len}");
