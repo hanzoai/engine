@@ -1,22 +1,22 @@
 use crate::{
     distributed,
-    paged_attention::block_hash::compute_block_hashes,
+    paged_attention::PagedAttentionSchedulerOutput,
     pipeline::{
         llg::{constraint_from_llg_grammar, llg_grammar_from_constraint},
-        text_models_inputs_processor::PagedAttentionMeta,
         CacheBackendMetadata, CacheInstruction,
     },
     prefix_cacher::PrefixCacheManagerV2,
     response::CompletionChoice,
     scheduler::{Scheduler, SchedulerOutput},
     search::{self, rag::SearchPipeline},
-    sequence::{SeqStepType, StopReason},
     tools, CompletionResponse, SchedulerConfig, DEBUG,
 };
 use hanzo_quant::RingConfig;
 use interprocess::local_socket::{traits::Listener, ListenerOptions};
 use llguidance::ParserFactory;
 pub use logger::{Beat, IntervalLogger, Load, Phase, PrefixMode, PrefixStats};
+#[allow(unused_imports)]
+pub use overlap_scheduler::{OverlapStats, OverlapTelemetry};
 use rand::SeedableRng;
 use rand_isaac::Isaac64Rng;
 use serde::{Deserialize, Serialize};
@@ -28,10 +28,10 @@ use std::{
     ops::Deref,
     str::FromStr,
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
         Arc, LazyLock,
     },
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
     select,
@@ -47,18 +47,38 @@ use crate::{
     pipeline::{ModelCategory, Pipeline},
     request::Request,
     response::{ChatCompletionResponse, Choice, ResponseMessage},
-    sequence::{SequenceRecognizer, SequenceState},
+    sequence::SequenceRecognizer,
     Constraint,
 };
 
 mod add_request;
+mod add_request_helpers;
 pub(crate) mod agentic_loop;
 pub mod ledger;
 pub use agentic_loop::DEFAULT_MAX_TOOL_ROUNDS;
 pub(crate) mod agentic_session;
+pub mod async_detokenize;
+#[cfg(test)]
+mod async_detokenize_tests;
 mod file_tools;
+mod hybrid_prefix;
 mod logger;
+pub mod overlap_scheduler;
+#[cfg(test)]
+mod overlap_tests;
+mod paged_step;
 mod tool_dispatch;
+
+pub(crate) use paged_step::WarnRateLimiter;
+
+use async_detokenize::AsyncStreamRelay;
+use overlap_scheduler::{CommittedLookahead, InvalidationReason, OverlapScheduler};
+use paged_step::{
+    after_prompt_step, should_backoff_empty_step, PagedStepControl, EMPTY_STEP_BACKOFF,
+};
+
+/// Refresh logger load/occupancy every N continuous overlapped decode steps.
+const OVERLAP_PUBLISH_INTERVAL: u64 = 16;
 
 pub enum EngineInstruction {
     Terminate,
@@ -108,101 +128,7 @@ impl FromStr for SearchEmbeddingModel {
 }
 
 const SEED: u64 = 0;
-/// Minimum interval between repeated hot-loop backpressure warnings.
-const BACKPRESSURE_WARN_INTERVAL_SECS: u64 = 5;
-/// Brief yield duration when the engine loop makes zero forward progress (e.g. saturated
-/// recurrent pool with no active decode/prefill), preventing 100% CPU busy-spinning while
-/// keeping active decode/prefill completely untouched.
-const EMPTY_STEP_BACKOFF: Duration = Duration::from_millis(5);
 
-/// Monotonic process-local epoch for lock-free warning rate limiters.
-static WARN_RATE_LIMIT_EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
-
-/// Lock-free rate limiter for hot-loop warning logs.
-///
-/// Emits the first event immediately and suppresses subsequent events until at least
-/// `interval_ms` milliseconds have elapsed, returning the exact count of suppressed
-/// events on the next permitted emission.
-pub(crate) struct WarnRateLimiter {
-    /// Monotonic timestamp (ms since `WARN_RATE_LIMIT_EPOCH`, biased by +1 so `0` means never emitted).
-    last_emit_ms: AtomicU64,
-    /// Events suppressed since the previous permitted emission.
-    suppressed: AtomicU64,
-    interval_ms: u64,
-}
-
-impl WarnRateLimiter {
-    /// Create a rate limiter with an interval in seconds (const-constructible for `static`s).
-    pub(crate) const fn from_secs(secs: u64) -> Self {
-        Self {
-            last_emit_ms: AtomicU64::new(0),
-            suppressed: AtomicU64::new(0),
-            interval_ms: secs.saturating_mul(1000),
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn new(interval: Duration) -> Self {
-        Self {
-            last_emit_ms: AtomicU64::new(0),
-            suppressed: AtomicU64::new(0),
-            interval_ms: u64::try_from(interval.as_millis()).unwrap_or(u64::MAX),
-        }
-    }
-
-    /// Check whether a warning may be emitted now using the process-local monotonic clock.
-    /// Returns `Some(suppressed)` when allowed, or `None` when suppressed.
-    #[inline]
-    pub(crate) fn check(&self) -> Option<u64> {
-        let now_ms = u64::try_from(WARN_RATE_LIMIT_EPOCH.elapsed().as_millis()).unwrap_or(u64::MAX);
-        self.check_at(now_ms)
-    }
-
-    /// Deterministic timestamp-injected variant for lock-free checking and unit tests.
-    #[inline]
-    pub(crate) fn check_at(&self, now_ms: u64) -> Option<u64> {
-        let stamped = now_ms.saturating_add(1);
-        loop {
-            let last = self.last_emit_ms.load(Ordering::Relaxed);
-            if last != 0 && stamped.saturating_sub(last) < self.interval_ms {
-                self.suppressed.fetch_add(1, Ordering::Relaxed);
-                return None;
-            }
-            if self
-                .last_emit_ms
-                .compare_exchange(last, stamped, Ordering::AcqRel, Ordering::Relaxed)
-                .is_ok()
-            {
-                return Some(self.suppressed.swap(0, Ordering::AcqRel));
-            }
-        }
-    }
-
-    #[cfg(test)]
-    fn pending_suppressed(&self) -> u64 {
-        self.suppressed.load(Ordering::Relaxed)
-    }
-}
-
-static RECURRENT_POOL_WARN_LIMITER: WarnRateLimiter =
-    WarnRateLimiter::from_secs(BACKPRESSURE_WARN_INTERVAL_SECS);
-static RECURRENT_PREFIX_SNAPSHOT_WARN_LIMITER: WarnRateLimiter =
-    WarnRateLimiter::from_secs(BACKPRESSURE_WARN_INTERVAL_SECS);
-static KV_FALLBACK_REQUEUE_WARN_LIMITER: WarnRateLimiter =
-    WarnRateLimiter::from_secs(BACKPRESSURE_WARN_INTERVAL_SECS);
-
-/// Decide whether the engine loop should yield briefly after a zero-progress scheduling tick.
-///
-/// - Normal active forward steps reset `consecutive_empty_steps` to `0` and never call this.
-/// - When active sequences exist (`has_active == true`), the first requeue retries immediately
-///   (0 ms) so decode or in-progress prefill runs on the very next tick; backoff only kicks in
-///   if 2+ consecutive ticks produce zero forward work.
-/// - When no active sequences exist (`has_active == false`), backs off immediately so a
-///   saturated pool with requeued waiting prompts never busy-spins at 100% CPU.
-#[inline]
-fn should_backoff_empty_step(has_active: bool, consecutive_empty_steps: u32) -> bool {
-    !has_active || consecutive_empty_steps >= 2
-}
 /// Terminate all sequences on the next scheduling step. Be sure to reset this.
 /// This is a global flag for terminating all engines at once (e.g., Ctrl+C).
 pub static TERMINATE_ALL_NEXT_STEP: AtomicBool = AtomicBool::new(false);
@@ -224,11 +150,9 @@ pub fn get_engine_terminate_flag() -> Arc<AtomicBool> {
 
 /// Check if the current engine should terminate sequences.
 pub fn should_terminate_engine_sequences() -> bool {
-    // Check global flag first
     if TERMINATE_ALL_NEXT_STEP.load(Ordering::SeqCst) {
         return true;
     }
-    // Then check engine-specific flag
     let thread_id = std::thread::current().id();
     if let Ok(flags) = ENGINE_TERMINATE_FLAGS.lock() {
         if let Some(flag) = flags.get(&thread_id) {
@@ -255,9 +179,7 @@ pub static ENGINE_INSTRUCTIONS: LazyLock<
 
 /// FNV-1a fingerprint over the model's stable shape identity, folded into every
 /// spilled `.kv` payload so a cold start reading a foreign model's spill dir
-/// rejects the entry instead of restoring mismatched KV. Distinguishes models by
-/// layer count, max context, activation dtype, sliding window, and (when
-/// available) hidden size and attention head dims.
+/// rejects the entry instead of restoring mismatched KV.
 fn model_fingerprint(meta: &crate::pipeline::GeneralMetadata) -> u64 {
     fn mix(h: &mut u64, bytes: &[u8]) {
         for &b in bytes {
@@ -287,20 +209,6 @@ fn model_fingerprint(meta: &crate::pipeline::GeneralMetadata) -> u64 {
     h
 }
 
-/// Move a sequence on after its prompt step. A one-shot sequence (an image) is done. A sequence
-/// the prompt step itself finished (a one-token budget, or EOS first) stays finished; only a
-/// running one goes on to decode.
-fn after_prompt_step(seq: &crate::sequence::Sequence) {
-    match seq.sequence_stepping_type() {
-        SeqStepType::OneShot => seq.set_state(SequenceState::Done(StopReason::GeneratedImage)),
-        SeqStepType::PromptAndDecode => {
-            if seq.is_running() || matches!(seq.getstate(), SequenceState::RunningPrefillPrompt) {
-                seq.set_state(SequenceState::RunningCompletion)
-            }
-        }
-    }
-}
-
 pub struct Engine {
     tx: Sender<Request>,
     rx: Arc<Mutex<Receiver<Request>>>,
@@ -316,6 +224,8 @@ pub struct Engine {
     disable_eos_stop: bool,
     throughput_logging_enabled: bool,
     logger: Arc<IntervalLogger>,
+    overlap_scheduler: OverlapScheduler,
+    async_stream_relay: AsyncStreamRelay,
     handles: Arc<Mutex<Vec<JoinHandle<()>>>>,
     pending_notify: Arc<Notify>,
     pub(crate) session_store: Arc<std::sync::Mutex<agentic_session::AgenticSessionStore>>,
@@ -357,8 +267,6 @@ impl Engine {
             || pipeline_meta.no_prefix_cache
             || pipeline_meta.qsa_unlimited_window_active()
             || prefix_cache_n == 0
-            // PP workers are stateless across requests; a reused prefix on the head would leave
-            // the workers without the corresponding KV, desyncing offsets from cache lengths.
             || crate::pipeline_parallel::use_pipeline_parallel();
 
         let search_pipeline = match search_embedding_model {
@@ -372,8 +280,6 @@ impl Engine {
         let max_num_seqs = config.max_seqs();
         let scheduler = config.into_scheduler();
 
-        // Configure prefix caching on the scheduler based on the global no_prefix_cache flag
-        // This ensures PagedAttention prefix caching respects the same setting
         get_mut_arcmutex!(scheduler).set_prefix_caching_enabled(!no_prefix_cache);
         logger.set_prefix_mode(match get_mut_arcmutex!(scheduler).block_size() {
             _ if no_prefix_cache => PrefixMode::Off,
@@ -383,9 +289,6 @@ impl Engine {
 
         let has_paged_attention = get_mut_arcmutex!(scheduler).kv_cache_manager().is_some();
 
-        // Bound hybrid recurrent-state pool capacity to available VRAM headroom + `max_num_seqs`
-        // so concurrent bursts queue cleanly in `scheduler.waiting` instead of OOM-failing during
-        // unbounded pool doubling.
         if !no_kv_cache && has_paged_attention {
             let env_override = crate::engine_env_var(
                 "ENGINE_RECURRENT_POOL_MAX_SLOTS",
@@ -435,11 +338,6 @@ impl Engine {
             }
         }
 
-        // Build the prefix cacher, optionally attaching a disk-backed KV spill
-        // store. Opt in via ENGINE_KV_SPILL_DIR (budget via ENGINE_KV_SPILL_BUDGET_MB,
-        // default 4096). When unset the cacher is in-memory only and behaves exactly
-        // as before. On attach we repopulate the hottest prefixes from a prior run,
-        // so sessions and agent prefixes survive a process restart.
         let mut prefix_cacher =
             PrefixCacheManagerV2::new(prefix_cache_n, no_prefix_cache, has_paged_attention);
         if !no_prefix_cache {
@@ -456,8 +354,6 @@ impl Engine {
                             .unwrap_or(4096);
                     match crate::disk_kv_cache::DiskKvCache::new(dir, budget_mb) {
                         Ok(disk) => {
-                            // Validation context for untrusted `.kv` payloads: model
-                            // fingerprint + bounds (max layers/context, disk budget).
                             let (device, limits) = {
                                 let pipeline = get_mut_arcmutex!(pipeline);
                                 let meta = pipeline.get_metadata();
@@ -484,6 +380,10 @@ impl Engine {
             }
         }
 
+        let overlap_telemetry = logger.overlap_telemetry();
+        let overlap_scheduler = OverlapScheduler::from_perf_flags(Arc::clone(&overlap_telemetry));
+        let async_stream_relay = AsyncStreamRelay::from_perf_flags(overlap_telemetry);
+
         Ok(Self {
             tx,
             rx: Arc::new(Mutex::new(rx)),
@@ -499,6 +399,8 @@ impl Engine {
             disable_eos_stop,
             throughput_logging_enabled,
             logger,
+            overlap_scheduler,
+            async_stream_relay,
             handles: Arc::new(Mutex::new(Vec::new())),
             pending_notify: Arc::new(Notify::new()),
             session_store,
@@ -522,6 +424,24 @@ impl Engine {
         }
     }
 
+    /// Roll back any pre-allocated lookahead KV blocks when a committed lookahead batch is
+    /// superseded by a new arrival or termination before step `t+1` executes.
+    fn invalidate_pending_lookahead(
+        &self,
+        pending: &mut Option<CommittedLookahead>,
+        scheduler: &dyn Scheduler,
+        reason: InvalidationReason,
+    ) {
+        if let Some(mut committed) = pending.take() {
+            if let Some(kv_arc) = scheduler.kv_cache_manager() {
+                let mut kv_mgr = get_mut_arcmutex!(kv_arc);
+                let _ =
+                    self.overlap_scheduler
+                        .rollback_committed(&mut committed, &mut kv_mgr, reason);
+            }
+        }
+    }
+
     pub async fn run(self: Arc<Self>) {
         if self.throughput_logging_enabled {
             self.logger.enable_logging();
@@ -530,6 +450,9 @@ impl Engine {
         let rng = Arc::new(std::sync::Mutex::new(Isaac64Rng::seed_from_u64(SEED)));
         let mut last_completion_ids: Vec<usize> = vec![];
         let mut consecutive_empty_steps: u32 = 0;
+        let mut pending_lookahead: Option<CommittedLookahead> = None;
+        let mut overlapped_streak: u64 = 0;
+
         'lp: loop {
             self.logger.beat(Phase::Loop);
             let should_terminate = || {
@@ -543,11 +466,19 @@ impl Engine {
             };
 
             if should_terminate() {
+                let scheduler = get_mut_arcmutex!(self.scheduler);
+                self.invalidate_pending_lookahead(
+                    &mut pending_lookahead,
+                    &*scheduler,
+                    InvalidationReason::TerminateSignal,
+                );
+                drop(scheduler);
                 self.replicate_request_to_daemons(&Request::Terminate);
                 break 'lp;
             }
 
             let mut channel_disconnected = false;
+            let mut received_any_request = false;
             loop {
                 let next_request = {
                     let mut rx = self.rx.lock().await;
@@ -558,8 +489,15 @@ impl Engine {
                     Ok(request) => {
                         self.replicate_request_to_daemons(&request);
                         if matches!(request, Request::Terminate) {
+                            let scheduler = get_mut_arcmutex!(self.scheduler);
+                            self.invalidate_pending_lookahead(
+                                &mut pending_lookahead,
+                                &*scheduler,
+                                InvalidationReason::TerminateSignal,
+                            );
                             break 'lp;
                         }
+                        received_any_request = true;
                         self.clone().handle_request(request).await;
                     }
                     Err(TryRecvError::Empty) => break,
@@ -574,10 +512,67 @@ impl Engine {
                 break 'lp;
             }
 
+            let terminate_flagged = TERMINATE_ALL_NEXT_STEP.load(Ordering::SeqCst);
+            if received_any_request || terminate_flagged {
+                let reason = if terminate_flagged {
+                    InvalidationReason::TerminateSignal
+                } else {
+                    InvalidationReason::NewArrivalOrPrefill
+                };
+                let scheduler = get_mut_arcmutex!(self.scheduler);
+                self.invalidate_pending_lookahead(&mut pending_lookahead, &*scheduler, reason);
+            }
+
+            // Fast path: execute a validated step t+1 lookahead batch directly without redundant
+            // top-of-loop reaping or full scheduler rescan/token-buffer cloning.
+            if let Some(committed) = pending_lookahead.take() {
+                overlapped_streak = overlapped_streak.saturating_add(1);
+                let run_start = Instant::now();
+                let mut scheduler = get_mut_arcmutex!(self.scheduler);
+                if overlapped_streak % OVERLAP_PUBLISH_INTERVAL == 0 {
+                    self.publish(&*scheduler);
+                }
+                let output = PagedAttentionSchedulerOutput {
+                    scheduled: committed.scheduled,
+                    num_cached_tokens: Vec::new(),
+                };
+                match self
+                    .execute_paged_step(
+                        &mut *scheduler,
+                        output,
+                        &rng,
+                        run_start,
+                        &mut consecutive_empty_steps,
+                    )
+                    .await
+                {
+                    PagedStepControl::Executed { next_lookahead } => {
+                        pending_lookahead = next_lookahead;
+                        if pending_lookahead.is_none() {
+                            self.reap_finished_sequences(&mut *scheduler);
+                        }
+                    }
+                    PagedStepControl::ContinueLoop => {
+                        continue 'lp;
+                    }
+                    PagedStepControl::EmptyTick { has_active } => {
+                        drop(scheduler);
+                        if should_backoff_empty_step(has_active, consecutive_empty_steps) {
+                            select! {
+                                _ = tokio::time::sleep(EMPTY_STEP_BACKOFF) => {}
+                                _ = self.pending_notify.notified() => {}
+                            }
+                        }
+                        continue 'lp;
+                    }
+                }
+                continue 'lp;
+            }
+
+            overlapped_streak = 0;
+
             let scheduler_idle = {
                 let mut scheduler = get_mut_arcmutex!(self.scheduler);
-                // Reap any errored/finished sequences before checking idle or scheduling
-                // (covers early `continue 'lp` jumps from `handle_pipeline_forward_error!`).
                 self.reap_finished_sequences(&mut *scheduler);
                 self.publish(&*scheduler);
                 scheduler.waiting_len() == 0 && scheduler.running_len() == 0
@@ -617,9 +612,7 @@ impl Engine {
                         continue;
                     }
                     WaitEvent::Request(None) => break 'lp,
-                    WaitEvent::Wake => {
-                        continue;
-                    }
+                    WaitEvent::Wake => continue,
                 }
             }
 
@@ -689,16 +682,12 @@ impl Engine {
                             self.prefix_cacher
                         );
                         self.logger.beat(Phase::Loop);
-
                         self.logger.add_tokens_processed(scheduled.completion.len());
-
                         last_completion_ids = current_completion_ids;
                     }
 
                     if !scheduled.prompt.is_empty() {
                         consecutive_empty_steps = 0;
-                        // Mirror the paged-attn arm: prime timing fields before step()
-                        // so update_time_info called from inside sampling sees them.
                         let pre_step_now = SystemTime::now()
                             .duration_since(UNIX_EPOCH)
                             .expect("Time travel has occurred!")
@@ -711,8 +700,6 @@ impl Engine {
                         self.logger.beat(Phase::Prefill);
                         let prompt_exec_time = {
                             let mut pipeline = get_mut_arcmutex!(self.pipeline);
-
-                            // Run the prompt seqs
                             let post_op = if !self.no_kv_cache {
                                 CacheInstruction::Out
                             } else {
@@ -731,8 +718,6 @@ impl Engine {
                                 "All sequences must either return raw logits, or not."
                             );
 
-                            // This comes from prefix caching
-                            // The invariant where all token offsets are the same is handled by the scheduler
                             let pre_op = if scheduled.prompt[0].token_offset() != 0 {
                                 CacheInstruction::In
                             } else {
@@ -783,9 +768,6 @@ impl Engine {
                                 seq.len() as f32 / prompt_exec_time.as_secs_f32();
                             seq.prompt_tok_per_sec = prompt_tok_per_sec;
                             seq.prompt_timestamp = Some(now);
-                            // Fallback only: sampling records prefill time at the first
-                            // token (before response build). Set here only if a pipeline
-                            // never reached that path, so we don't clobber the real value.
                             if seq.total_prompt_time.is_none() {
                                 seq.total_prompt_time = Some(prompt_exec_time.as_millis());
                             }
@@ -804,14 +786,12 @@ impl Engine {
                                 .map(|seq| seq.len().to_string())
                                 .collect::<Vec<_>>()
                                 .join(", ");
-
                             let completion_lengths = scheduled
                                 .completion
                                 .iter()
                                 .map(|seq| seq.len().to_string())
                                 .collect::<Vec<_>>()
                                 .join(", ");
-
                             tracing::info!(
                                 "Prompt[{}] Completion[{}] - {}ms",
                                 prompt_lengths,
@@ -820,672 +800,47 @@ impl Engine {
                             );
                         }
                     }
+                    self.reap_finished_sequences(&mut *scheduler);
                 }
-                SchedulerOutput::PagedAttention { mut output } => {
-                    // Release any recurrent slots freed by preemptions during `schedule()`
-                    // immediately so newly admitted prompts can reuse them without growing.
+                SchedulerOutput::PagedAttention { output } => {
+                    match self
+                        .execute_paged_step(
+                            &mut *scheduler,
+                            output,
+                            &rng,
+                            run_start,
+                            &mut consecutive_empty_steps,
+                        )
+                        .await
                     {
-                        let preempted_slots = scheduler.take_preempted_recurrent_indices();
-                        if !preempted_slots.is_empty() {
-                            let pipeline = get_mut_arcmutex!(self.pipeline);
-                            if !pipeline.get_metadata().no_kv_cache && pipeline.has_hybrid_cache() {
-                                let mut hybrid_cache = pipeline.cache().hybrid();
-                                for idx in preempted_slots {
-                                    hybrid_cache.free_seq(idx);
-                                }
+                        PagedStepControl::Executed { next_lookahead } => {
+                            pending_lookahead = next_lookahead;
+                            if pending_lookahead.is_none() {
+                                self.reap_finished_sequences(&mut *scheduler);
                             }
                         }
-                    }
-
-                    if !output.scheduled.is_empty() {
-                        let is_prompt = get_mut_arcmutex!(output.scheduled[0]).is_prompt();
-
-                        // Allocate hybrid recurrent-state slots on admission (never eagerly on
-                        // arrival). If the pool has hit its VRAM/capacity ceiling, cleanly requeue
-                        // overflow prompts back into `scheduler.waiting` instead of OOM-failing.
-                        if is_prompt {
-                            let has_hybrid = {
-                                let pipeline = get_mut_arcmutex!(self.pipeline);
-                                !pipeline.get_metadata().no_kv_cache && pipeline.has_hybrid_cache()
-                            };
-                            if has_hybrid {
-                                let mut admitted = Vec::with_capacity(output.scheduled.len());
-                                let mut deferred_ids = Vec::new();
-                                let mut new_slot_cap = None;
-                                {
-                                    let pipeline = get_mut_arcmutex!(self.pipeline);
-                                    let mut hybrid_cache = pipeline.cache().hybrid();
-                                    for seq in output.scheduled.drain(..) {
-                                        let mut seq_guard = get_mut_arcmutex!(seq);
-                                        if seq_guard.recurrent_state_idx().is_none() {
-                                            if let Some(slot_idx) = hybrid_cache.allocate_seq() {
-                                                seq_guard.set_recurrent_state_idx(Some(slot_idx));
-                                                drop(seq_guard);
-                                                admitted.push(seq);
-                                            } else {
-                                                deferred_ids.push(*seq_guard.id());
-                                                new_slot_cap = Some(
-                                                    hybrid_cache
-                                                        .effective_recurrent_capacity()
-                                                        .max(1),
-                                                );
-                                                drop(seq_guard);
-                                            }
-                                        } else {
-                                            drop(seq_guard);
-                                            admitted.push(seq);
-                                        }
-                                    }
-                                }
-                                output.scheduled = admitted;
-                                if let Some(cap) = new_slot_cap {
-                                    scheduler.set_max_recurrent_slots(Some(cap));
-                                }
-                                if !deferred_ids.is_empty() {
-                                    let cap = new_slot_cap.unwrap_or(0);
-                                    if let Some(suppressed) = RECURRENT_POOL_WARN_LIMITER.check() {
-                                        tracing::warn!(
-                                            deferred = deferred_ids.len(),
-                                            cap,
-                                            suppressed,
-                                            "Recurrent state pool at capacity; requeueing excess prompt(s) cleanly to waiting queue"
-                                        );
-                                    } else {
-                                        tracing::debug!(
-                                            deferred = deferred_ids.len(),
-                                            cap,
-                                            "Recurrent state pool at capacity; requeueing excess prompt(s) cleanly to waiting queue"
-                                        );
-                                    }
-                                    scheduler.requeue_prefill_ids(&deferred_ids);
-                                }
-                                if output.scheduled.is_empty() {
-                                    let has_active = scheduler.running_len() > 0;
-                                    consecutive_empty_steps =
-                                        consecutive_empty_steps.saturating_add(1);
-                                    drop(scheduler);
-                                    if should_backoff_empty_step(
-                                        has_active,
-                                        consecutive_empty_steps,
-                                    ) {
-                                        select! {
-                                            _ = tokio::time::sleep(EMPTY_STEP_BACKOFF) => {}
-                                            _ = self.pending_notify.notified() => {}
-                                        }
-                                    }
-                                    continue 'lp;
-                                }
-                            }
+                        PagedStepControl::ContinueLoop => {
+                            continue 'lp;
                         }
-
-                        self.logger.beat(if is_prompt {
-                            Phase::Prefill
-                        } else {
-                            Phase::Decode
-                        });
-
-                        // Record prompt timing BEFORE step() on the first chunk so it's available
-                        // if a response is sent inside step(), and keep the original start instant
-                        // intact across subsequent yielded prefill chunks.
-                        if is_prompt {
-                            let now = SystemTime::now()
-                                .duration_since(UNIX_EPOCH)
-                                .expect("Time travel has occurred!")
-                                .as_millis();
-                            for seq in output.scheduled.iter() {
-                                let mut seq_guard = get_mut_arcmutex!(seq);
-                                if !seq_guard.prefill_started() {
-                                    seq_guard.prompt_timestamp = Some(now);
-                                    // Start the timer using Instant for accurate duration measurement
-                                    seq_guard.set_step_start_instant();
-                                }
-                            }
-                        }
-
-                        // For hybrid models under paged attention, restore recurrent state
-                        // from block-hash keyed prefix snapshots before prompt prefill.
-                        // Run before locking `guards` so any KV-pressure fallback requeueing
-                        // can safely return sequences to `scheduler.waiting` instead of
-                        // dropping them with `FinishedIgnored` (HTTP 500).
-                        if is_prompt {
-                            let mut fallback_requeue_ids = Vec::new();
-                            {
-                                let pipeline = get_mut_arcmutex!(self.pipeline);
-                                if pipeline.has_hybrid_cache() {
-                                    let block_size = scheduler.block_size().unwrap();
-                                    let mut hybrid_cache = pipeline.cache().hybrid();
-                                    let mut prefix_cacher = get_mut_arcmutex!(self.prefix_cacher);
-                                    let kv_cache_manager = scheduler.kv_cache_manager().unwrap();
-
-                                    for seq_arc in output.scheduled.iter() {
-                                        let mut seq = get_mut_arcmutex!(seq_arc);
-                                        // Continuing a yielded multi-chunk prefill: its recurrent slot
-                                        // already holds live state at `seq.prefill_chunk_offset()`.
-                                        if seq.prefill_started() {
-                                            continue;
-                                        }
-                                        let cached_prefix_len = seq.prefix_cache_len();
-                                        if cached_prefix_len == 0 {
-                                            // A preempted hybrid sequence re-entering full prefill
-                                            // still holds its pre-preemption recurrent state in its
-                                            // pool slot; reset it cleanly before position-0 prefill.
-                                            if let Some(slot_idx) = seq.recurrent_state_idx() {
-                                                if hybrid_cache.recurrent_offset(slot_idx)
-                                                    != Some(0)
-                                                {
-                                                    if let Err(e) = hybrid_cache.reset_seq(slot_idx)
-                                                    {
-                                                        tracing::warn!(
-                                                            "Failed resetting recurrent state for re-prefilled sequence {}: {e}",
-                                                            seq.id()
-                                                        );
-                                                    }
-                                                }
-                                            }
-                                            seq.set_prefill_chunk_offset(0);
-                                            continue;
-                                        }
-
-                                        let mut fallback_to_full_prompt = false;
-
-                                        let slot_idx = match seq.recurrent_state_idx() {
-                                            Some(idx) => idx,
-                                            None => {
-                                                tracing::warn!("Sequence {} has paged prefix hit but no recurrent_state_idx; recomputing full prompt.", seq.id());
-                                                fallback_to_full_prompt = true;
-                                                // Dummy value, unused in fallback path.
-                                                0usize
-                                            }
-                                        };
-
-                                        if !fallback_to_full_prompt {
-                                            if cached_prefix_len % block_size != 0 {
-                                                tracing::warn!(
-                                                    "Sequence {} has non-aligned paged prefix len {}; recomputing full prompt.",
-                                                    seq.id(),
-                                                    cached_prefix_len
-                                                );
-                                                fallback_to_full_prompt = true;
-                                            } else {
-                                                let num_prefix_blocks =
-                                                    cached_prefix_len / block_size;
-                                                let block_hashes = compute_block_hashes(
-                                                    seq.get_toks(),
-                                                    block_size,
-                                                    seq.mm_features(),
-                                                    &seq.prefix_hash_keys(),
-                                                );
-                                                let scope = crate::pipeline::recurrent_prefix_scope(
-                                                    &*pipeline, &seq,
-                                                );
-                                                let required_pools = pipeline
-                                                    .recurrence_required_recurrent_pools(
-                                                        seq.passes(),
-                                                    );
-                                                if block_hashes.len() < num_prefix_blocks {
-                                                    fallback_to_full_prompt = true;
-                                                } else if let Some((matched_blocks, snapshots)) =
-                                                    find_longest_recurrent_prefix_snapshot(
-                                                        num_prefix_blocks,
-                                                        block_size,
-                                                        |k, expected_len| {
-                                                            prefix_cacher
-                                                                .get_paged_recurrent_prefix_if_valid(
-                                                                    &scope,
-                                                                    &block_hashes[..k],
-                                                                    |snapshots| {
-                                                                        hybrid_cache
-                                                                            .recurrent_prefix_snapshots_valid(
-                                                                                snapshots,
-                                                                                expected_len,
-                                                                                required_pools,
-                                                                            )
-                                                                    },
-                                                                )
-                                                        },
-                                                    )
-                                                {
-                                                    let matched_len = matched_blocks * block_size;
-                                                    let mut kv_ready = true;
-                                                    if matched_blocks < num_prefix_blocks {
-                                                        let seq_id = *seq.id();
-                                                        let num_tokens = seq.get_toks().len();
-                                                        let mut kv_mgr =
-                                                            get_mut_arcmutex!(kv_cache_manager);
-                                                        kv_mgr.free(seq_id);
-                                                        let computed = kv_mgr.get_computed_blocks(
-                                                            &block_hashes[..matched_blocks],
-                                                            num_tokens,
-                                                        );
-                                                        let realloc_ok = computed
-                                                            .num_computed_tokens
-                                                            == matched_len
-                                                            && kv_mgr
-                                                                .allocate_slots(
-                                                                    seq_id,
-                                                                    num_tokens,
-                                                                    &computed.block_ids,
-                                                                )
-                                                                .is_some();
-                                                        drop(kv_mgr);
-                                                        if !realloc_ok {
-                                                            kv_ready = false;
-                                                        }
-                                                    }
-
-                                                    if !kv_ready {
-                                                        seq.set_recurrent_snapshot_target(Some(
-                                                            cached_prefix_len,
-                                                        ));
-                                                        fallback_to_full_prompt = true;
-                                                    } else if let Err(e) = hybrid_cache
-                                                        .restore_recurrent_state(
-                                                            slot_idx, &snapshots,
-                                                        )
-                                                    {
-                                                        tracing::warn!(
-                                                            "Failed restoring paged recurrent prefix state for sequence {}: {e}",
-                                                            seq.id()
-                                                        );
-                                                        seq.set_recurrent_snapshot_target(Some(
-                                                            cached_prefix_len,
-                                                        ));
-                                                        fallback_to_full_prompt = true;
-                                                    } else if matched_blocks < num_prefix_blocks {
-                                                        tracing::debug!(
-                                                            seq_id = seq.id(),
-                                                            cached_prefix_len,
-                                                            matched_len,
-                                                            delta_tokens = seq
-                                                                .get_toks()
-                                                                .len()
-                                                                .saturating_sub(matched_len),
-                                                            "Walked back paged recurrent prefix snapshot for sequence {} from {} to {} tokens.",
-                                                            seq.id(),
-                                                            cached_prefix_len,
-                                                            matched_len
-                                                        );
-                                                        seq.set_prefix_cache_len(matched_len);
-                                                        // Capture the full KV-cached prefix boundary
-                                                        // during this incremental prefill so future
-                                                        // requests reuse the full shared prefix.
-                                                        seq.set_recurrent_snapshot_target(Some(
-                                                            cached_prefix_len,
-                                                        ));
-                                                    } else {
-                                                        seq.set_recurrent_snapshot_target(None);
-                                                    }
-                                                } else {
-                                                    if let Some(suppressed) =
-                                                        RECURRENT_PREFIX_SNAPSHOT_WARN_LIMITER
-                                                            .check()
-                                                    {
-                                                        tracing::warn!(
-                                                            seq_id = seq.id(),
-                                                            cached_prefix_len,
-                                                            suppressed,
-                                                            "No recurrent prefix snapshot for sequence {} at cached prefix length {}; recomputing full prompt and capturing snapshot at {}.",
-                                                            seq.id(),
-                                                            cached_prefix_len,
-                                                            cached_prefix_len
-                                                        );
-                                                    } else {
-                                                        tracing::debug!(
-                                                            seq_id = seq.id(),
-                                                            cached_prefix_len,
-                                                            "No recurrent prefix snapshot for sequence {} at cached prefix length {}; recomputing full prompt and capturing snapshot at {}.",
-                                                            seq.id(),
-                                                            cached_prefix_len,
-                                                            cached_prefix_len
-                                                        );
-                                                    }
-                                                    seq.set_recurrent_snapshot_target(Some(
-                                                        cached_prefix_len,
-                                                    ));
-                                                    fallback_to_full_prompt = true;
-                                                }
-                                            }
-                                        }
-
-                                        if fallback_to_full_prompt {
-                                            let seq_id = *seq.id();
-                                            let num_tokens = seq.get_toks().len();
-                                            let mut kv_mgr = get_mut_arcmutex!(kv_cache_manager);
-                                            kv_mgr.free(seq_id);
-                                            let realloc_ok = kv_mgr
-                                                .allocate_slots(seq_id, num_tokens, &[])
-                                                .is_some();
-                                            drop(kv_mgr);
-
-                                            if !realloc_ok {
-                                                if let Some(suppressed) =
-                                                    KV_FALLBACK_REQUEUE_WARN_LIMITER.check()
-                                                {
-                                                    tracing::warn!(
-                                                        seq_id,
-                                                        suppressed,
-                                                        "KV cache temporarily full during recurrent-prefix fallback for sequence {}; requeueing to waiting queue.",
-                                                        seq_id
-                                                    );
-                                                } else {
-                                                    tracing::debug!(
-                                                        seq_id,
-                                                        "KV cache temporarily full during recurrent-prefix fallback for sequence {}; requeueing to waiting queue.",
-                                                        seq_id
-                                                    );
-                                                }
-                                                fallback_requeue_ids.push(seq_id);
-                                            } else if let Some(slot_idx) = seq.recurrent_state_idx()
-                                            {
-                                                if hybrid_cache.recurrent_offset(slot_idx)
-                                                    != Some(0)
-                                                {
-                                                    if let Err(e) = hybrid_cache.reset_seq(slot_idx)
-                                                    {
-                                                        tracing::warn!(
-                                                            "Failed resetting recurrent state for fallback sequence {}: {e}",
-                                                            seq_id
-                                                        );
-                                                    }
-                                                }
-                                            }
-                                            seq.set_prefix_cache_len(0);
-                                        }
-                                        let new_offset = seq.prefix_cache_len();
-                                        seq.set_prefill_chunk_offset(new_offset);
-                                    }
-                                }
-                            }
-                            if !fallback_requeue_ids.is_empty() {
-                                scheduler.requeue_prefill_ids(&fallback_requeue_ids);
-                                let preempted_slots = scheduler.take_preempted_recurrent_indices();
-                                if !preempted_slots.is_empty() {
-                                    let pipeline = get_mut_arcmutex!(self.pipeline);
-                                    if !pipeline.get_metadata().no_kv_cache
-                                        && pipeline.has_hybrid_cache()
-                                    {
-                                        let mut hybrid_cache = pipeline.cache().hybrid();
-                                        for idx in preempted_slots {
-                                            hybrid_cache.free_seq(idx);
-                                        }
-                                    }
-                                }
-                                output.scheduled.retain(|s| {
-                                    !fallback_requeue_ids.contains(get_mut_arcmutex!(s).id())
-                                });
-                                if output.scheduled.is_empty() {
-                                    let has_active = scheduler.running_len() > 0;
-                                    consecutive_empty_steps =
-                                        consecutive_empty_steps.saturating_add(1);
-                                    drop(scheduler);
-                                    if should_backoff_empty_step(
-                                        has_active,
-                                        consecutive_empty_steps,
-                                    ) {
-                                        select! {
-                                            _ = tokio::time::sleep(EMPTY_STEP_BACKOFF) => {}
-                                            _ = self.pending_notify.notified() => {}
-                                        }
-                                    }
-                                    continue 'lp;
-                                }
-                            }
-                        }
-
-                        consecutive_empty_steps = 0;
-
-                        let mut guards = output
-                            .scheduled
-                            .iter_mut()
-                            .map(|seq| seq.lock().unwrap())
-                            .collect::<Vec<_>>();
-
-                        let mut guards_mut =
-                            guards.iter_mut().map(|seq| &mut **seq).collect::<Vec<_>>();
-
-                        let pre_step_offsets: Vec<usize>;
-                        let res = {
-                            let mut pipeline = get_mut_arcmutex!(self.pipeline);
-
-                            let block_size = scheduler.block_size().unwrap();
-
-                            pre_step_offsets = guards_mut
-                                .iter()
-                                .map(|seq| seq.prefill_chunk_offset())
-                                .collect();
-
-                            if guards_mut.is_empty() {
-                                Ok(Duration::ZERO)
-                            } else {
-                                let metadata = PagedAttentionMeta {
-                                    block_size,
-                                    sliding_window: pipeline.get_metadata().sliding_window,
-                                    attention_backend: if matches!(
-                                        pipeline
-                                            .get_metadata()
-                                            .cache_config
-                                            .as_ref()
-                                            .map(|c| c.cache_type),
-                                        Some(
-                                            crate::paged_attention::PagedCacheType::F8E4M3
-                                                | crate::paged_attention::PagedCacheType::Int8
-                                                | crate::paged_attention::PagedCacheType::Q4
-                                                | crate::paged_attention::PagedCacheType::Q3
-                                        )
-                                    ) {
-                                        crate::paged_attention::AttentionBackendKind::Standard
-                                    } else {
-                                        pipeline
-                                            .get_metadata()
-                                            .model_metadata
-                                            .as_ref()
-                                            .map(|metadata| metadata.attention_backend_kind())
-                                            .unwrap_or(
-                                                crate::paged_attention::AttentionBackendKind::Standard,
-                                            )
-                                    },
-                                    kv_cache_manager: scheduler.kv_cache_manager().unwrap(),
-                                };
-
-                                let return_raw_logits = guards_mut[0].return_raw_logits;
-                                assert!(
-                                    guards_mut
-                                        .iter()
-                                        .all(|seq| seq.return_raw_logits == return_raw_logits),
-                                    "All sequences must either return raw logits, or not."
-                                );
-
-                                pipeline
-                                    .step(
-                                        &mut guards_mut,
-                                        is_prompt,
-                                        return_raw_logits,
-                                        &mut *get_mut_arcmutex!(self.prefix_cacher),
-                                        self.disable_eos_stop,
-                                        rng.clone(),
-                                        CacheBackendMetadata::PagedAttention { metadata },
-                                    )
-                                    .await
-                            }
-                        };
-
-                        let step_exec_time = handle_pipeline_forward_error!(
-                            "step",
-                            res,
-                            &mut guards_mut,
-                            self.pipeline,
-                            'lp,
-                            self.prefix_cacher
-                        );
-                        scheduler.record_step_duration(step_exec_time);
-                        self.logger.beat(Phase::Loop);
-
-                        let total_processed_tokens: usize = guards_mut
-                            .iter()
-                            .zip(pre_step_offsets.iter())
-                            .map(|(seq, &before)| {
-                                if is_prompt {
-                                    let delta = seq.prefill_chunk_offset().saturating_sub(before);
-                                    if delta > 0 {
-                                        delta
-                                    } else {
-                                        seq.get_toks().len().saturating_sub(seq.prefix_cache_len())
-                                    }
-                                } else {
-                                    1
-                                }
-                            })
-                            .sum();
-                        self.logger.add_tokens_processed(total_processed_tokens);
-
-                        // Capture recurrent states at full-block boundaries so hybrid models can
-                        // reuse recurrent prefix state when paged prefix caching hits. The step
-                        // has already appended its sampled token, which no layer has consumed,
-                        // so the boundary is where the state is, not where the sequence is.
-                        {
-                            let pipeline = get_mut_arcmutex!(self.pipeline);
-                            if pipeline.has_hybrid_cache() {
-                                let block_size = scheduler.block_size().unwrap();
-                                let hybrid_cache = pipeline.cache().hybrid();
-                                let mut prefix_cacher = get_mut_arcmutex!(self.prefix_cacher);
-
-                                for seq in guards_mut.iter() {
-                                    if seq.narrowed_from_budget() {
-                                        continue;
-                                    }
-                                    let Some(slot_idx) = seq.recurrent_state_idx() else {
-                                        continue;
-                                    };
-                                    let Some(seq_len) = hybrid_cache.recurrent_offset(slot_idx)
-                                    else {
-                                        continue;
-                                    };
-                                    if seq_len == 0
-                                        || seq_len % block_size != 0
-                                        || seq_len > seq.get_toks().len()
-                                    {
-                                        continue;
-                                    }
-
-                                    let snapshots = match hybrid_cache
-                                        .snapshot_recurrent_state(slot_idx)
-                                    {
-                                        Ok(snapshots) => snapshots,
-                                        Err(e) => {
-                                            tracing::warn!(
-                                                    "Failed snapshotting recurrent state for sequence {}: {e}",
-                                                    seq.id()
-                                                );
-                                            continue;
-                                        }
-                                    };
-                                    if snapshots.is_empty() {
-                                        continue;
-                                    }
-
-                                    let num_blocks = seq_len / block_size;
-                                    let block_hashes = compute_block_hashes(
-                                        seq.get_toks(),
-                                        block_size,
-                                        seq.mm_features(),
-                                        &seq.prefix_hash_keys(),
-                                    );
-                                    if block_hashes.len() < num_blocks {
-                                        continue;
-                                    }
-                                    let scope =
-                                        crate::pipeline::recurrent_prefix_scope(&*pipeline, seq);
-                                    prefix_cacher.add_paged_recurrent_prefix(
-                                        scope,
-                                        block_hashes[..num_blocks].to_vec(),
-                                        snapshots,
-                                    );
-                                }
-                            }
-                        }
-
-                        if self.is_debug {
-                            let ms_from_last_run = run_start.elapsed().as_secs_f64();
-                            let total_len = guards.len();
-                            if total_len > 0 {
-                                let lengths = guards
-                                    .iter()
-                                    .map(|seq| seq.len().to_string())
-                                    .collect::<Vec<_>>()
-                                    .join(", ");
-
-                                let (prompt_lengths, completion_lengths) = if is_prompt {
-                                    (lengths, "".to_string())
-                                } else {
-                                    ("".to_string(), lengths)
-                                };
-
-                                tracing::info!(
-                                    "Prompt[{}] Completion[{}] - {}ms",
-                                    prompt_lengths,
-                                    completion_lengths,
-                                    ms_from_last_run * 1000.,
-                                );
-                            }
-                        }
-
-                        if is_prompt {
-                            #[allow(clippy::cast_precision_loss)]
-                            for mut seq in guards {
-                                // Only finalize prompt timing and transition to decode once the
-                                // final prefill chunk completes; yielded mid-prefill sequences
-                                // stay in `RunningPrompt` with their original `step_start_instant`.
-                                if seq.is_prefill_in_progress() {
-                                    continue;
-                                }
-                                after_prompt_step(&seq);
-                                // Use Instant duration for accurate prompt timing
-                                if let Some(start) = seq.step_start_instant {
-                                    let duration = start.elapsed();
-                                    seq.prompt_tok_per_sec =
-                                        seq.len() as f32 / duration.as_secs_f32();
-                                    // Fallback only: sampling records prefill time at the
-                                    // first token (before response build). Keep the real
-                                    // value if it was already recorded there.
-                                    if seq.total_prompt_time.is_none() {
-                                        seq.total_prompt_time = Some(duration.as_millis());
-                                    }
-                                    seq.step_start_instant = None;
-                                }
-                                let now = SystemTime::now()
-                                    .duration_since(UNIX_EPOCH)
-                                    .expect("Time travel has occurred!")
-                                    .as_millis();
-                                seq.prompt_timestamp = Some(now);
-                            }
-                            // A prefill's large temporaries go back to the box; decode reuses small ones.
-                            get_mut_arcmutex!(self.pipeline).device().trim();
-                        }
-                    } else if scheduler.waiting_len() > 0 {
-                        let has_active = scheduler.running_len() > 0;
-                        consecutive_empty_steps = consecutive_empty_steps.saturating_add(1);
-                        if should_backoff_empty_step(has_active, consecutive_empty_steps) {
-                            self.reap_finished_sequences(&mut *scheduler);
+                        PagedStepControl::EmptyTick { has_active } => {
                             drop(scheduler);
-                            select! {
-                                _ = tokio::time::sleep(EMPTY_STEP_BACKOFF) => {}
-                                _ = self.pending_notify.notified() => {}
+                            if should_backoff_empty_step(has_active, consecutive_empty_steps) {
+                                select! {
+                                    _ = tokio::time::sleep(EMPTY_STEP_BACKOFF) => {}
+                                    _ = self.pending_notify.notified() => {}
+                                }
                             }
                             continue 'lp;
                         }
                     }
                 }
             }
-
-            self.reap_finished_sequences(&mut *scheduler);
         }
     }
 
     /// Reap finished and errored sequences from `scheduler`, freeing hybrid recurrent-state
-    /// slots, paged KV blocks, and speculative draft caches. Called both at the end of each
-    /// step and at the top of `'lp` so early `continue 'lp` jumps from
-    /// `handle_pipeline_forward_error!` never resurrect or infinitely retry failed sequences.
-    fn reap_finished_sequences(&self, scheduler: &mut dyn Scheduler) {
+    /// slots, paged KV blocks, and speculative draft caches.
+    pub(super) fn reap_finished_sequences(&self, scheduler: &mut dyn Scheduler) {
         {
             let pipeline = get_mut_arcmutex!(self.pipeline);
             if !pipeline.get_metadata().no_kv_cache && pipeline.has_hybrid_cache() {
@@ -1501,8 +856,6 @@ impl Engine {
         }
         scheduler.free_finished_sequence_groups();
 
-        // Release speculative draft-proposer per-seq KV caches for sequences reaped this step
-        // so a long-running server doesn't leak; no-op unless a draft proposer is attached.
         let live = scheduler.running_seq_ids();
         get_mut_arcmutex!(self.pipeline).retain_speculative_seqs(&live);
     }
@@ -1543,8 +896,6 @@ impl Engine {
     }
 
     fn replicate_request_to_daemons(&self, request: &Request) {
-        // Only replicate in an actual NCCL or ring tensor-parallel cluster. PP workers are driven
-        // by activations on the ring, and a single-node run has no daemons to replicate to.
         if crate::pipeline_parallel::use_pipeline_parallel()
             || (!hanzo_quant::distributed::use_nccl() && !hanzo_quant::distributed::use_ring())
         {
@@ -1576,302 +927,5 @@ impl Engine {
                 writer.write_all(req.as_bytes()).unwrap();
             }
         }
-    }
-}
-
-/// Walk backwards from `num_prefix_blocks` down to `1` to find the longest
-/// valid recurrent prefix snapshot whose `seqlen_offset == k * block_size`
-/// (along with any caller-supplied pool validity checks).
-///
-/// Continuing the walk-back when a longer candidate is absent or fails
-/// validation preserves partial prefix reuse instead of falling back to a
-/// full prompt recompute from token 0.
-pub(crate) fn find_longest_recurrent_prefix_snapshot<S, Lookup>(
-    num_prefix_blocks: usize,
-    block_size: usize,
-    mut lookup_valid: Lookup,
-) -> Option<(usize, S)>
-where
-    Lookup: FnMut(usize, usize) -> Option<S>,
-{
-    if block_size == 0 || num_prefix_blocks == 0 {
-        return None;
-    }
-    for matched_blocks in (1..=num_prefix_blocks).rev() {
-        let expected_len = matched_blocks * block_size;
-        if let Some(snapshots) = lookup_valid(matched_blocks, expected_len) {
-            return Some((matched_blocks, snapshots));
-        }
-    }
-    None
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{
-        after_prompt_step, find_longest_recurrent_prefix_snapshot, should_backoff_empty_step,
-        WarnRateLimiter, BACKPRESSURE_WARN_INTERVAL_SECS,
-    };
-    use crate::sequence::{test_sequence, SequenceState, StopReason};
-    use std::sync::Arc;
-    use std::time::Duration;
-
-    /// A running sequence goes on to decode; one its prompt step finished stays finished, so it is
-    /// never decoded again nor finished twice.
-    #[test]
-    fn a_prompt_step_finish_is_kept() {
-        let seq = test_sequence(vec![1, 2, 3], None);
-        seq.set_state(SequenceState::RunningPrompt);
-        after_prompt_step(&seq);
-        assert!(seq.is_completion());
-
-        let seq = test_sequence(vec![1, 2, 3], None);
-        seq.set_state(SequenceState::Done(StopReason::Length(1)));
-        after_prompt_step(&seq);
-        assert!(matches!(
-            seq.getstate(),
-            SequenceState::Done(StopReason::Length(1))
-        ));
-    }
-
-    /// 10,000 consecutive full-pool events within 100 ms emit <= 1 warning log, track the
-    /// exact suppressed count (9,999), and emit again with `suppressed = 9999` once the
-    /// 5-second rate-limit window elapses.
-    #[test]
-    fn warn_rate_limiter_suppresses_burst_and_reports_count_after_window() {
-        let limiter = WarnRateLimiter::new(Duration::from_secs(BACKPRESSURE_WARN_INTERVAL_SECS));
-        let mut emitted = Vec::new();
-        for i in 0..10_000u64 {
-            // Spread 10,000 events across a 100 ms burst (0..100 ms).
-            let now_ms = i / 100;
-            if let Some(suppressed) = limiter.check_at(now_ms) {
-                emitted.push((now_ms, suppressed));
-            }
-        }
-        assert_eq!(
-            emitted,
-            vec![(0, 0)],
-            "10,000 events within 100 ms must emit exactly once"
-        );
-        assert_eq!(limiter.pending_suppressed(), 9_999);
-
-        // Just before the 5,000 ms window closes: still suppressed.
-        assert_eq!(limiter.check_at(4_999), None);
-        assert_eq!(limiter.pending_suppressed(), 10_000);
-
-        // Exactly at 5,000 ms: emits again with the exact suppressed count and resets counter.
-        // Verify with a fresh 10,000-event burst that the post-window emission reports 9,999.
-        let limiter_exact =
-            WarnRateLimiter::new(Duration::from_secs(BACKPRESSURE_WARN_INTERVAL_SECS));
-        let mut burst_emits = 0u64;
-        for i in 0..10_000u64 {
-            if limiter_exact.check_at(i / 100).is_some() {
-                burst_emits += 1;
-            }
-        }
-        assert_eq!(burst_emits, 1);
-        assert_eq!(limiter_exact.check_at(5_000), Some(9_999));
-        assert_eq!(limiter_exact.pending_suppressed(), 0);
-        // Subsequent event inside the new window is suppressed again.
-        assert_eq!(limiter_exact.check_at(5_001), None);
-        assert_eq!(limiter_exact.pending_suppressed(), 1);
-        assert_eq!(limiter_exact.check_at(10_000), Some(1));
-    }
-
-    /// Real monotonic clock check: 10,000 back-to-back calls emit exactly 1 warning.
-    #[test]
-    fn warn_rate_limiter_real_clock_caps_rapid_burst() {
-        let limiter = WarnRateLimiter::from_secs(BACKPRESSURE_WARN_INTERVAL_SECS);
-        let mut emits = 0u64;
-        for _ in 0..10_000 {
-            if let Some(suppressed) = limiter.check() {
-                assert_eq!(suppressed, 0);
-                emits += 1;
-            }
-        }
-        assert_eq!(emits, 1);
-        assert_eq!(limiter.pending_suppressed(), 9_999);
-    }
-
-    /// Multi-threaded contention preserves exact event conservation.
-    #[test]
-    fn warn_rate_limiter_concurrent_conservation() {
-        let limiter = Arc::new(WarnRateLimiter::from_secs(BACKPRESSURE_WARN_INTERVAL_SECS));
-        let threads = 8;
-        let per_thread = 1_250u64;
-        let handles: Vec<_> = (0..threads)
-            .map(|_| {
-                let lim = Arc::clone(&limiter);
-                std::thread::spawn(move || {
-                    let mut emitted = 0u64;
-                    let mut reported_suppressed = 0u64;
-                    for _ in 0..per_thread {
-                        if let Some(sup) = lim.check() {
-                            emitted += 1;
-                            reported_suppressed += sup;
-                        }
-                    }
-                    (emitted, reported_suppressed)
-                })
-            })
-            .collect();
-
-        let (mut total_emitted, mut total_reported) = (0u64, 0u64);
-        for h in handles {
-            let (e, r) = h.join().unwrap();
-            total_emitted += e;
-            total_reported += r;
-        }
-        assert_eq!(total_emitted, 1);
-        assert_eq!(
-            total_emitted + total_reported + limiter.pending_suppressed(),
-            threads as u64 * per_thread
-        );
-    }
-
-    /// Backoff never fires on the first requeue when active decode/prefill exists,
-    /// immediately backs off when no active sequences exist, and breaks any multi-tick
-    /// zero-progress spin loop.
-    #[test]
-    fn empty_step_backoff_policy_preserves_active_latency_and_stops_spins() {
-        // Active decode/prefill present: first empty requeue retries immediately (0 ms).
-        assert!(!should_backoff_empty_step(true, 1));
-        // Repeated zero-progress ticks with active work still back off to prevent spin.
-        assert!(should_backoff_empty_step(true, 2));
-        assert!(should_backoff_empty_step(true, 10));
-        // No active decode/prefill: back off immediately so saturated pool never spins.
-        assert!(should_backoff_empty_step(false, 1));
-        assert!(should_backoff_empty_step(false, 2));
-    }
-
-    #[test]
-    fn find_longest_recurrent_prefix_snapshot_exact_partial_and_fallback() {
-        const BLOCK_SIZE: usize = 32;
-
-        // 1. Exact match at num_prefix_blocks=4 -> stops immediately at k=4.
-        let mut probed = Vec::new();
-        let exact = find_longest_recurrent_prefix_snapshot(4, BLOCK_SIZE, |k, expected_len| {
-            probed.push((k, expected_len));
-            (k == 4).then_some(expected_len)
-        });
-        assert_eq!(exact, Some((4, 128)));
-        assert_eq!(probed, vec![(4, 128)]);
-
-        // 2. Partial walk-back: missing at k=4,3 -> hits at k=2.
-        probed.clear();
-        let partial = find_longest_recurrent_prefix_snapshot(4, BLOCK_SIZE, |k, expected_len| {
-            probed.push((k, expected_len));
-            (k == 2 || k == 1).then_some(expected_len)
-        });
-        assert_eq!(partial, Some((2, 64)));
-        assert_eq!(probed, vec![(4, 128), (3, 96), (2, 64)]);
-
-        // 3. Validation-failure walk-back: snapshot exists at k=4 with mismatched seqlen_offset
-        //    (e.g. stale/insufficient pools), while valid snapshot exists at k=2 -> walks back
-        //    instead of falling back to 0.
-        let stored_offsets = [(4usize, 999usize), (2usize, 64usize)];
-        let validated = find_longest_recurrent_prefix_snapshot(4, BLOCK_SIZE, |k, expected_len| {
-            stored_offsets.iter().find_map(|&(blocks, offset)| {
-                (blocks == k && offset == expected_len).then_some(offset)
-            })
-        });
-        assert_eq!(validated, Some((2, 64)));
-
-        // 4. Zero-match fallback: no valid snapshot for any k >= 1 -> None.
-        probed.clear();
-        let none = find_longest_recurrent_prefix_snapshot(3, BLOCK_SIZE, |k, expected_len| {
-            probed.push((k, expected_len));
-            Option::<usize>::None
-        });
-        assert_eq!(none, None);
-        assert_eq!(probed, vec![(3, 96), (2, 64), (1, 32)]);
-
-        // 5. Degenerate inputs never panic or loop.
-        assert_eq!(
-            find_longest_recurrent_prefix_snapshot(0, BLOCK_SIZE, |_, _| Some(0usize)),
-            None
-        );
-        assert_eq!(
-            find_longest_recurrent_prefix_snapshot(4, 0, |_, _| Some(0usize)),
-            None
-        );
-    }
-
-    #[test]
-    fn recurrent_prefix_walkback_realigns_prefix_cacher_and_kv_blocks() -> hanzo_ml::Result<()> {
-        use crate::kv_cache::RecurrentStateSnapshot;
-        use crate::paged_attention::block_hash::compute_block_hashes;
-        use crate::paged_attention::kv_cache_manager::KVCacheManager;
-        use crate::prefix_cacher::{PrefixCacheManagerV2, RecurrentPrefixScope};
-        use hanzo_ml::{DType, Device, Tensor};
-
-        const BLOCK_SIZE: usize = 16;
-        let make_snap = |offset: usize| -> hanzo_ml::Result<RecurrentStateSnapshot> {
-            Ok(RecurrentStateSnapshot {
-                conv_state: Tensor::zeros((1, 2, 2), DType::F32, &Device::Cpu)?,
-                recurrent_state: Tensor::zeros((1, 1, 2, 2), DType::F32, &Device::Cpu)?,
-                seqlen_offset: offset,
-            })
-        };
-
-        let mut prefix_cacher = PrefixCacheManagerV2::new(8, false, true);
-        let mut kv_mgr = KVCacheManager::new(32, BLOCK_SIZE, true, vec![0]);
-        let scope = RecurrentPrefixScope::default();
-
-        // Prompt of 5 blocks (80 tokens); first 4 blocks (64 tokens) cached in PagedAttention.
-        let toks: Vec<u32> = (1..=80).collect();
-        let hashes = compute_block_hashes(&toks, BLOCK_SIZE, &[], &[]);
-        assert_eq!(hashes.len(), 5);
-
-        // Seed PagedAttention KV cache with the first 4 full blocks via an earlier request.
-        assert!(kv_mgr.allocate_slots(1, 64, &[]).is_some());
-        kv_mgr.cache_blocks(1, &hashes, 64);
-        kv_mgr.free(1);
-
-        // Seed recurrent prefix cache with:
-        // - an INVALID snapshot at k=4 (wrong seqlen_offset, e.g. incompatible pool state)
-        // - a VALID snapshot at k=2 (seqlen_offset == 32).
-        prefix_cacher.add_paged_recurrent_prefix(
-            scope.clone(),
-            hashes[..4].to_vec(),
-            vec![make_snap(0)?],
-        );
-        prefix_cacher.add_paged_recurrent_prefix(
-            scope.clone(),
-            hashes[..2].to_vec(),
-            vec![make_snap(2 * BLOCK_SIZE)?],
-        );
-
-        // Incoming sequence 2 matches 4 cached KV blocks (64 tokens).
-        let initial_computed = kv_mgr.get_computed_blocks(&hashes, toks.len());
-        assert_eq!(initial_computed.num_computed_tokens, 64);
-        assert!(kv_mgr
-            .allocate_slots(2, toks.len(), &initial_computed.block_ids)
-            .is_some());
-
-        // Walk back from k=4 -> skips invalid k=4, misses k=3, hits valid k=2!
-        let (matched_blocks, restored) =
-            find_longest_recurrent_prefix_snapshot(4, BLOCK_SIZE, |k, expected_len| {
-                prefix_cacher.get_paged_recurrent_prefix_if_valid(&scope, &hashes[..k], |snaps| {
-                    snaps.iter().all(|s| s.seqlen_offset == expected_len)
-                })
-            })
-            .expect("must walk back past invalid k=4 to valid k=2");
-        assert_eq!(matched_blocks, 2);
-        assert_eq!(restored[0].seqlen_offset, 32);
-
-        // Safely realign KV blocks for seq 2 to reuse only the first 2 cached blocks
-        // and allocate fresh unshared blocks for the delta tokens [32..80).
-        let matched_len = matched_blocks * BLOCK_SIZE;
-        kv_mgr.free(2);
-        let trimmed = kv_mgr.get_computed_blocks(&hashes[..matched_blocks], toks.len());
-        assert_eq!(trimmed.num_computed_tokens, matched_len);
-        assert_eq!(trimmed.block_ids.len(), matched_blocks);
-        assert!(kv_mgr
-            .allocate_slots(2, toks.len(), &trimmed.block_ids)
-            .is_some());
-        assert_eq!(kv_mgr.num_cached_blocks(2), matched_blocks);
-        assert_eq!(kv_mgr.num_blocks_for_request(2), 5);
-        Ok(())
     }
 }

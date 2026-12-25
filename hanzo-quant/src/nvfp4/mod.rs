@@ -11,6 +11,7 @@ use hanzo_nn::Linear;
 pub mod cutlass;
 #[cfg(feature = "cuda")]
 pub(crate) mod ffi;
+pub mod fused;
 pub mod ops;
 
 #[cfg(feature = "cuda")]
@@ -24,6 +25,11 @@ use crate::{
     ShardedVarBuilder, UnquantLinear,
 };
 
+pub use fused::{
+    matmul_prequantized, quantize_activations_nvfp4, quantize_activations_nvfp4_with_global,
+    rms_norm_quantize_nvfp4, rms_norm_quantize_nvfp4_with_norm, swiglu_quantize_nvfp4,
+    PreQuantizedNvfp4Input,
+};
 pub use ops::{nvfp4_dequantize, FP4_E2M1_LUT, NVFP4_BLOCK_SIZE};
 
 /// A packed row is read by the kernel two blocks at a time, one uint4 per load.
@@ -717,6 +723,7 @@ impl Nvfp4FusedExperts {
 pub struct NVFP4Layer {
     weight: Weight,
     bias: Option<Tensor>,
+    input_scale: Option<f32>,
 }
 
 #[cfg(feature = "cuda")]
@@ -775,9 +782,10 @@ impl QuantMethod for NVFP4Layer {
                 bias,
                 dequant_dtype,
             } => {
-                // Only the block-scaled path reads the activation scale.
-                #[cfg(not(has_nvfp4_cutlass_kernels))]
-                let _ = input_scale;
+                let activation = match input_scale.as_ref() {
+                    Some(s) => Some(s.flatten_all()?.to_dtype(DType::F32)?.to_vec1::<f32>()?[0]),
+                    None => None,
+                };
 
                 // Dequantizing at load inflates a 15 GB checkpoint past what the box holds, and
                 // decode then reads bf16 bytes it never needed, so CUDA keeps the weights packed.
@@ -789,12 +797,6 @@ impl QuantMethod for NVFP4Layer {
                     {
                         log_audit_once(cuda_dev, QuantOp::Nvfp4Dense);
                         let global = global_scale(weight_scale_2.as_ref())?;
-                        let activation = match input_scale.as_ref() {
-                            Some(s) => {
-                                Some(s.flatten_all()?.to_dtype(DType::F32)?.to_vec1::<f32>()?[0])
-                            }
-                            None => None,
-                        };
                         let w4a4_alpha = match activation {
                             Some(s) => Some(Tensor::new(&[s * global], weight.device())?),
                             None => None,
@@ -819,6 +821,7 @@ impl QuantMethod for NVFP4Layer {
                                 blockscaled,
                             },
                             bias,
+                            input_scale: activation,
                         };
                         log_nvfp4_backend_once("linear", layer.active_backend_name(), None);
                         return Ok(layer);
@@ -834,6 +837,7 @@ impl QuantMethod for NVFP4Layer {
                 let layer = Self {
                     weight: Weight::Dense(dense),
                     bias,
+                    input_scale: activation,
                 };
                 if matches!(weight.device(), Device::Cuda(_)) {
                     log_nvfp4_backend_once("linear", layer.active_backend_name(), None);
@@ -917,48 +921,15 @@ impl QuantMethod for NVFP4Layer {
     /// quantized per row with the bank's global scale, W4A4 in the scaled domain, alpha per
     /// expert, [T, topk, N] in the input's dtype.
     fn gather_forward_raw(&self, x: &Tensor, indices: &Tensor) -> Result<Tensor> {
-        let Weight::Stacked {
-            q,
-            scale,
-            alpha,
-            gs,
-            ..
-        } = &self.weight
-        else {
-            hanzo_ml::bail!("NVFP4 gather_forward needs a stacked expert bank");
-        };
+        let gs = self.stacked_activation_gs().ok_or_else(|| {
+            hanzo_ml::Error::Msg("NVFP4 gather_forward needs a stacked expert bank".into())
+        })?;
         let k = x.dim(hanzo_ml::D::Minus1)?;
         let tokens = indices.dim(0)?;
         let rows = x.elem_count() / k;
         let input_has_topk_dim = rows > tokens;
-        let (codes, scales) = crate::quantize::nvfp4(&x.reshape((rows, k))?, *gs)?;
-        let y = match x.device() {
-            #[cfg(feature = "cuda")]
-            Device::Cuda(_) => ops::nvfp4_moe_gemm(
-                &codes,
-                &scales,
-                q,
-                scale,
-                alpha,
-                indices,
-                input_has_topk_dim,
-                x.dtype(),
-            )?,
-            _ => ops::nvfp4_moe_reference(
-                &codes,
-                &scales,
-                q,
-                scale,
-                alpha,
-                indices,
-                input_has_topk_dim,
-                x.dtype(),
-            )?,
-        };
-        match &self.bias {
-            Some(bias) => y.broadcast_add(bias),
-            None => Ok(y),
-        }
+        let (codes, scales) = crate::quantize::nvfp4(&x.reshape((rows, k))?, gs)?;
+        self.gather_forward_prequantized(&codes, &scales, indices, input_has_topk_dim, x.dtype())
     }
 
     fn quantized_act_type(&self) -> Option<DType> {
@@ -987,6 +958,30 @@ impl QuantMethod for NVFP4Layer {
         _guard: QuantizeOntoGuard,
     ) -> Result<Arc<dyn QuantMethod>> {
         Ok(self)
+    }
+
+    fn as_nvfp4(&self) -> Option<&NVFP4Layer> {
+        Some(self)
+    }
+
+    fn nvfp4_input_scale(&self) -> Option<f32> {
+        NVFP4Layer::nvfp4_input_scale(self)
+    }
+
+    fn supports_nvfp4_prequant(&self, act_dtype: DType, k: usize) -> bool {
+        NVFP4Layer::supports_nvfp4_prequant(self, act_dtype, k)
+    }
+
+    fn can_nvfp4_prequant(&self, act_dtype: DType, k: usize) -> bool {
+        NVFP4Layer::can_nvfp4_prequant(self, act_dtype, k)
+    }
+
+    fn nvfp4_activation_global(&self) -> Option<&Tensor> {
+        NVFP4Layer::activation_global_tensor(self)
+    }
+
+    fn forward_prequantized(&self, input: &PreQuantizedNvfp4Input) -> Result<Tensor> {
+        NVFP4Layer::forward_prequantized(self, input)
     }
 }
 
@@ -1121,6 +1116,174 @@ impl NVFP4Layer {
         }
     }
 
+    /// Global activation quantization scale `gs = 1.0 / input_scale` for a stacked NVFP4 expert
+    /// bank (`Weight::Stacked`), or `None` for dense layers.
+    pub fn stacked_activation_gs(&self) -> Option<f32> {
+        match &self.weight {
+            Weight::Stacked { gs, .. } if gs.is_finite() && *gs > 0.0 => Some(*gs),
+            _ => None,
+        }
+    }
+
+    /// Run a stacked NVFP4 expert bank directly on pre-quantized linear `(codes, scales)` produced
+    /// by `crate::quantize::nvfp4`, sharing one activation quantization across sibling `gate`/`up`
+    /// routed banks on adapted `Banks::Quant` MoE layers.
+    pub fn gather_forward_prequantized(
+        &self,
+        codes: &Tensor,
+        scales: &Tensor,
+        indices: &Tensor,
+        input_has_topk_dim: bool,
+        out_dtype: DType,
+    ) -> Result<Tensor> {
+        let Weight::Stacked {
+            q, scale, alpha, ..
+        } = &self.weight
+        else {
+            hanzo_ml::bail!("NVFP4 gather_forward_prequantized needs a stacked expert bank");
+        };
+        let y = match codes.device() {
+            #[cfg(feature = "cuda")]
+            Device::Cuda(_) => ops::nvfp4_moe_gemm(
+                codes,
+                scales,
+                q,
+                scale,
+                alpha,
+                indices,
+                input_has_topk_dim,
+                out_dtype,
+            )?,
+            _ => ops::nvfp4_moe_reference(
+                codes,
+                scales,
+                q,
+                scale,
+                alpha,
+                indices,
+                input_has_topk_dim,
+                out_dtype,
+            )?,
+        };
+        match &self.bias {
+            Some(bias) => y.broadcast_add(bias),
+            None => Ok(y),
+        }
+    }
+
+    /// Calibrated positive finite activation `input_scale` for a dense NVFP4 projection.
+    pub fn nvfp4_input_scale(&self) -> Option<f32> {
+        if matches!(self.weight, Weight::Stacked { .. }) {
+            return None;
+        }
+        self.input_scale.filter(|s| s.is_finite() && *s > 0.0)
+    }
+
+    /// True when this dense NVFP4 layer executes [`Self::forward_prequantized`] on native
+    /// Blackwell SM12x block-scaled tensor cores with zero host syncs for `(act_dtype, k)`.
+    pub fn supports_nvfp4_prequant(&self, act_dtype: DType, k: usize) -> bool {
+        #[cfg(all(feature = "cuda", has_nvfp4_cutlass_kernels))]
+        {
+            if self.nvfp4_input_scale().is_none() || !matches!(act_dtype, DType::BF16 | DType::F16)
+            {
+                return false;
+            }
+            if let Weight::Packed {
+                blockscaled: Some(b),
+                ..
+            } = &self.weight
+            {
+                return b.dtype() == act_dtype && b.k() == k;
+            }
+            false
+        }
+        #[cfg(not(all(feature = "cuda", has_nvfp4_cutlass_kernels)))]
+        {
+            let _ = (act_dtype, k);
+            false
+        }
+    }
+
+    /// True when this dense NVFP4 layer can validly execute [`Self::forward_prequantized`]
+    /// (native Blackwell SM12x CUTLASS or exact CPU reference) for `(act_dtype, k)`.
+    pub fn can_nvfp4_prequant(&self, act_dtype: DType, k: usize) -> bool {
+        if self.nvfp4_input_scale().is_none()
+            || !matches!(act_dtype, DType::BF16 | DType::F16)
+            || k == 0
+            || k % 64 != 0
+        {
+            return false;
+        }
+        match &self.weight {
+            #[cfg(all(feature = "cuda", has_nvfp4_cutlass_kernels))]
+            Weight::Packed {
+                blockscaled: Some(b),
+                ..
+            } => b.dtype() == act_dtype && b.k() == k,
+            #[cfg(feature = "cuda")]
+            Weight::Packed { q, dtype, .. } => {
+                *dtype == act_dtype
+                    && q.dims2()
+                        .is_ok_and(|(n, hk)| n > 0 && n % 32 == 0 && hk * 2 == k)
+            }
+            Weight::Dense(w) => {
+                w.dtype() == act_dtype
+                    && w.dims2()
+                        .is_ok_and(|(n, wk)| n > 0 && n % 32 == 0 && wk == k)
+            }
+            Weight::Stacked { .. } => false,
+        }
+    }
+
+    /// Pre-uploaded `[1]` F32 device tensor holding `input_scale` when backed by SM12x CUTLASS.
+    pub fn activation_global_tensor(&self) -> Option<&Tensor> {
+        #[cfg(all(feature = "cuda", has_nvfp4_cutlass_kernels))]
+        if let Weight::Packed {
+            blockscaled: Some(b),
+            ..
+        } = &self.weight
+        {
+            return Some(b.activation_global());
+        }
+        None
+    }
+
+    /// Run this dense NVFP4 projection directly on a shared [`PreQuantizedNvfp4Input`] (e.g.
+    /// produced once by [`rms_norm_quantize_nvfp4`] and reused across Q/K/V or gate/up).
+    pub fn forward_prequantized(&self, input: &PreQuantizedNvfp4Input) -> Result<Tensor> {
+        let out = match &self.weight {
+            #[cfg(all(feature = "cuda", has_nvfp4_cutlass_kernels))]
+            Weight::Packed {
+                q,
+                blockscaled: Some(blockscaled),
+                ..
+            } => cutlass::matmul_prequantized(input, q, blockscaled)?,
+            #[cfg(feature = "cuda")]
+            Weight::Packed {
+                q, scale, global, ..
+            } => fused::matmul_prequantized(input, q, scale, *global, None)?,
+            Weight::Dense(w) => {
+                let a_scales = input.unswizzled_scales()?;
+                let a = ops::nvfp4_dequantize(
+                    input.packed(),
+                    &a_scales,
+                    Some(input.activation_global()),
+                    input.dtype(),
+                )?;
+                a.matmul(&w.t()?)?
+            }
+            Weight::Stacked { .. } => {
+                hanzo_ml::bail!(
+                    "NVFP4Layer::forward_prequantized is only supported on dense projections"
+                )
+            }
+        };
+        match &self.bias {
+            Some(bias) => out.broadcast_add(bias),
+            None => Ok(out),
+        }
+    }
+
     /// A stacked bank of `experts` NVFP4 experts, projection `proj` of `vb` = `...experts`:
     /// supports both ModelOpt (`{e}.{proj}.{weight, weight_scale, weight_scale_2, input_scale}`)
     /// and `compressed-tensors` (`{e}.{proj}.{weight_packed, weight_scale, weight_global_scale,
@@ -1217,6 +1380,7 @@ impl NVFP4Layer {
                 dtype,
             },
             bias: None,
+            input_scale: None,
         };
         log_nvfp4_backend_once("moe", layer.active_backend_name(), Some(layout));
         Ok(layer)
@@ -1321,6 +1485,7 @@ impl NVFP4Layer {
                     dtype,
                 },
                 bias: None,
+                input_scale: None,
             };
             log_nvfp4_backend_once("moe", layer.active_backend_name(), Some(layout));
             Ok(layer)
@@ -1427,6 +1592,7 @@ mod tests {
                 dtype: DType::BF16,
             },
             bias: None,
+            input_scale: None,
         })
     }
 

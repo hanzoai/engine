@@ -27,10 +27,30 @@ use crate::pipeline::cuda_graph::{
 use crate::pipeline::llg::build_llg_factory;
 use crate::pipeline::loaders::auto_device_map;
 use crate::pipeline::loaders::QuantizationConfigShim;
+#[cfg(feature = "metal")]
+use crate::pipeline::metal_graph::metal_decode_graphs_enabled;
+#[cfg(feature = "metal")]
+use crate::pipeline::metal_graph_multimodal::{
+    cleanup_multimodal_metal_decode_graph, disable_multimodal_metal_decode_graph,
+    multimodal_metal_decode_graph_eligible, try_multimodal_metal_decode_graph_forward,
+    MultimodalMetalDecodeGraphState,
+};
+#[cfg(feature = "rocm")]
+use crate::pipeline::rocm_graph::{
+    multimodal::MultimodalRocmDecodeGraphState, rocm_decode_graphs_enabled,
+};
 use crate::pipeline::sampling::sample_and_add_toks;
 use crate::pipeline::text_models_inputs_processor::{make_prompt_chunk, InputMetadata};
 #[cfg(feature = "cuda")]
 use crate::pipeline::text_models_inputs_processor::{FlashParams, PagedAttentionInputMetadata};
+#[cfg(feature = "vulkan")]
+use crate::pipeline::vulkan_graph::vulkan_decode_graphs_enabled;
+#[cfg(feature = "vulkan")]
+use crate::pipeline::vulkan_graph_multimodal::{
+    cleanup_multimodal_vulkan_decode_graph, disable_multimodal_vulkan_decode_graph,
+    multimodal_vulkan_decode_graph_eligible, try_multimodal_vulkan_decode_graph_forward,
+    MultimodalVulkanDecodeGraphState,
+};
 use crate::pipeline::{
     get_chat_template, ChatTemplate, IsqOrganization, LocalModelPaths, ModelForwardContext,
 };
@@ -67,7 +87,12 @@ use std::borrow::Cow;
 use std::env;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-#[cfg(feature = "cuda")]
+#[cfg(any(
+    feature = "cuda",
+    feature = "metal",
+    feature = "rocm",
+    feature = "vulkan"
+))]
 use std::sync::Mutex as StdMutex;
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
@@ -91,6 +116,12 @@ pub struct MultimodalPipeline {
     organization: IsqOrganization,
     #[cfg(feature = "cuda")]
     cuda_decode_graph: StdMutex<MultimodalCudaDecodeGraphState>,
+    #[cfg(feature = "rocm")]
+    rocm_decode_graph: StdMutex<MultimodalRocmDecodeGraphState>,
+    #[cfg(feature = "metal")]
+    metal_decode_graph: StdMutex<MultimodalMetalDecodeGraphState>,
+    #[cfg(feature = "vulkan")]
+    vulkan_decode_graph: StdMutex<MultimodalVulkanDecodeGraphState>,
 
     // For full UQFF serialization
     template_filename: Option<PathBuf>,
@@ -986,7 +1017,35 @@ impl Loader for MultimodalLoader {
         let eos = calculate_eos_tokens(&chat_template, gen_conf.as_ref(), &tokenizer);
         let llg_factory = build_llg_factory(tokenizer.clone(), eos.first().copied())?;
         let sliding_window = model.config().sliding_window;
+        #[cfg(feature = "rocm")]
+        info!(
+            "rocm_decode_graph eligibility: model={} eligible={} enabled={} single_seq_only={}",
+            self.model_id,
+            model.supports_rocm_decode_graphs(),
+            rocm_decode_graphs_enabled(),
+            model.rocm_decode_graph_single_seq_only(),
+        );
         admission_lease.commit();
+        #[cfg(feature = "metal")]
+        info!(
+            "multimodal metal_decode_graph eligibility: model={} eligible={} enabled={}",
+            self.model_id,
+            multimodal_metal_decode_graph_eligible(
+                model.supports_metal_decode_graphs(),
+                pipeline_mapper.get_unique_devices().len(),
+            ),
+            metal_decode_graphs_enabled(),
+        );
+        #[cfg(feature = "vulkan")]
+        info!(
+            "multimodal vulkan_decode_graph eligibility: model={} eligible={} enabled={}",
+            self.model_id,
+            multimodal_vulkan_decode_graph_eligible(
+                model.supports_vulkan_decode_graphs(),
+                pipeline_mapper.get_unique_devices().len(),
+            ),
+            vulkan_decode_graphs_enabled(),
+        );
         Ok(Arc::new(Mutex::new(MultimodalPipeline {
             model,
             tokenizer: tokenizer.into(),
@@ -1018,6 +1077,12 @@ impl Loader for MultimodalLoader {
             organization: self.config.organization,
             #[cfg(feature = "cuda")]
             cuda_decode_graph: StdMutex::new(MultimodalCudaDecodeGraphState::default()),
+            #[cfg(feature = "rocm")]
+            rocm_decode_graph: StdMutex::new(MultimodalRocmDecodeGraphState::default()),
+            #[cfg(feature = "metal")]
+            metal_decode_graph: StdMutex::new(MultimodalMetalDecodeGraphState::default()),
+            #[cfg(feature = "vulkan")]
+            vulkan_decode_graph: StdMutex::new(MultimodalVulkanDecodeGraphState::default()),
             template_filename: paths.get_template_filename().clone(),
             generation_config: paths.get_gen_conf_filename().cloned(),
             generation_defaults,
@@ -1163,6 +1228,30 @@ impl MetadataMixin for MultimodalPipeline {
                 .entries
                 .clear();
         }
+        #[cfg(feature = "rocm")]
+        crate::pipeline::rocm_graph::multimodal::cleanup(
+            &self.rocm_decode_graph,
+            &self.model_id,
+            self.model.as_ref(),
+        );
+        #[cfg(feature = "metal")]
+        cleanup_multimodal_metal_decode_graph(
+            &self.metal_decode_graph,
+            &self.model_id,
+            multimodal_metal_decode_graph_eligible(
+                self.model.supports_metal_decode_graphs(),
+                self.mapper.get_unique_devices().len(),
+            ),
+        );
+        #[cfg(feature = "vulkan")]
+        cleanup_multimodal_vulkan_decode_graph(
+            &self.vulkan_decode_graph,
+            &self.model_id,
+            multimodal_vulkan_decode_graph_eligible(
+                self.model.supports_vulkan_decode_graphs(),
+                self.mapper.get_unique_devices().len(),
+            ),
+        );
     }
     fn tokenizer(&self) -> Option<Arc<Tokenizer>> {
         Some(self.tokenizer.clone())
@@ -1430,6 +1519,83 @@ impl Pipeline for MultimodalPipeline {
                 Ok(Some(logits)) => return Ok(ForwardInputsResult::CausalGeneration { logits }),
                 Ok(None) => {}
                 Err(err) => self.disable_cuda_decode_graph(&err),
+            }
+        }
+        #[cfg(feature = "rocm")]
+        if !return_raw_logits && pixel_values.is_none() {
+            match crate::pipeline::rocm_graph::multimodal::try_forward(
+                &self.rocm_decode_graph,
+                self.model.as_ref(),
+                &self.metadata,
+                &self.forward_telemetry,
+                &input_ids,
+                &seqlen_offsets,
+                &context_lens,
+                &position_ids,
+                paged_attn_meta.as_ref().map(|(a, b)| (a.clone(), *b)),
+                &flash_meta,
+            ) {
+                Ok(Some(logits)) => return Ok(ForwardInputsResult::CausalGeneration { logits }),
+                Ok(None) => {}
+                Err(err) => {
+                    crate::pipeline::rocm_graph::multimodal::disable(&self.rocm_decode_graph, &err)
+                }
+            }
+        }
+        #[cfg(feature = "rocm")]
+        if input_ids.dims().len() == 2 && input_ids.dims()[1] == 1 {
+            crate::pipeline::rocm_graph::multimodal::record_eager_step(&self.rocm_decode_graph);
+        }
+        #[cfg(feature = "metal")]
+        if !return_raw_logits && pixel_values.is_none() {
+            match try_multimodal_metal_decode_graph_forward(
+                &self.metal_decode_graph,
+                &*self.model,
+                self.mapper.get_unique_devices().len(),
+                self.metadata.cache_config.as_ref().map(|c| c.block_size),
+                &input_ids,
+                &seqlen_offsets,
+                &context_lens,
+                &position_ids,
+                paged_attn_meta.as_ref().map(|(a, b)| (a.clone(), *b)),
+                &flash_meta,
+                &self.forward_telemetry,
+            ) {
+                Ok(Some(logits)) => return Ok(ForwardInputsResult::CausalGeneration { logits }),
+                Ok(None) => {}
+                Err(err) => disable_multimodal_metal_decode_graph(&self.metal_decode_graph, &err),
+            }
+        }
+        #[cfg(feature = "metal")]
+        if input_ids.dims().len() == 2 && input_ids.dims()[1] == 1 {
+            if let Ok(mut state) = self.metal_decode_graph.lock() {
+                state.eager_steps += 1;
+            }
+        }
+        #[cfg(feature = "vulkan")]
+        if !return_raw_logits && pixel_values.is_none() {
+            match try_multimodal_vulkan_decode_graph_forward(
+                &self.vulkan_decode_graph,
+                &*self.model,
+                self.mapper.get_unique_devices().len(),
+                self.metadata.cache_config.as_ref(),
+                &input_ids,
+                &seqlen_offsets,
+                &context_lens,
+                &position_ids,
+                paged_attn_meta.as_ref().map(|(a, b)| (a.clone(), *b)),
+                &flash_meta,
+                &self.forward_telemetry,
+            ) {
+                Ok(Some(logits)) => return Ok(ForwardInputsResult::CausalGeneration { logits }),
+                Ok(None) => {}
+                Err(err) => disable_multimodal_vulkan_decode_graph(&self.vulkan_decode_graph, &err),
+            }
+        }
+        #[cfg(feature = "vulkan")]
+        if input_ids.dims().len() == 2 && input_ids.dims()[1] == 1 {
+            if let Ok(mut state) = self.vulkan_decode_graph.lock() {
+                state.record_eager_step();
             }
         }
         let mut ctx = ModelForwardContext::new(

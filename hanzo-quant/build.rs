@@ -216,6 +216,7 @@ fn main() -> Result<(), String> {
     println!("cargo::rustc-check-cfg=cfg(has_mxfp4_wmma_kernels)");
     println!("cargo::rustc-check-cfg=cfg(has_nvfp4_kernels)");
     println!("cargo::rustc-check-cfg=cfg(has_nvfp4_wmma_kernels)");
+    println!("cargo::rustc-check-cfg=cfg(has_trellis_kernels)");
     println!("cargo::rustc-check-cfg=cfg(has_nvfp4_cutlass_kernels)");
     println!("cargo::rustc-check-cfg=cfg(has_nvfp4_cutlass_sm120)");
     println!("cargo::rustc-check-cfg=cfg(has_nvfp4_cutlass_sm121)");
@@ -231,6 +232,9 @@ fn main() -> Result<(), String> {
         const CUDA_NVCC_FLAGS: Option<&'static str> = option_env!("CUDA_NVCC_FLAGS");
 
         println!("cargo:rerun-if-changed=build.rs");
+        println!("cargo:rerun-if-changed=kernels/trellis/trellis.cu");
+        println!("cargo:rerun-if-changed=kernels/trellis/trellis_moe.cu");
+        println!("cargo:rerun-if-changed=kernels/trellis/trellis_common.cuh");
         println!("cargo:rerun-if-env-changed=CUDA_NVCC_FLAGS");
         ensure_real_nvcc();
         let build_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
@@ -280,9 +284,10 @@ fn main() -> Result<(), String> {
             println!("cargo:rustc-cfg=has_mxfp4_wmma_kernels");
             println!("cargo:rustc-cfg=has_nvfp4_wmma_kernels");
         }
-        // MXFP4 and NVFP4 are always enabled with CUDA (LUT-based dequantization in registers)
+        // MXFP4, NVFP4, and Hadamard-Trellis kernels are always enabled with CUDA.
         println!("cargo:rustc-cfg=has_mxfp4_kernels");
         println!("cargo:rustc-cfg=has_nvfp4_kernels");
+        println!("cargo:rustc-cfg=has_trellis_kernels");
 
         let mut excluded_files = if cc_over_80 {
             vec!["dummy_*.cu", "*_dummy.cu"]
@@ -292,6 +297,8 @@ fn main() -> Result<(), String> {
         // The block-scaled path needs CUTLASS headers and sm_120a/sm_121a, so it has its own builder.
         excluded_files.push("nvfp4_cutlass.cu");
         excluded_files.push("nvfp4_quantize.cu");
+        excluded_files.push("nvfp4_fused_rmsnorm.cu");
+        excluded_files.push("nvfp4_fused_swiglu.cu");
         // The activation quantizers must not take --use_fast_math: they have their own builder.
         excluded_files.push("quantize/*");
         excluded_files.push("blockwise_fp8_cutlass/*");
@@ -396,6 +403,8 @@ fn main() -> Result<(), String> {
                 let mut nvfp4_builder = cudaforge::KernelBuilder::new()
                     .source_files([
                         "kernels/nvfp4_cutlass/nvfp4_cutlass.cu",
+                        "kernels/nvfp4_cutlass/nvfp4_fused_rmsnorm.cu",
+                        "kernels/nvfp4_cutlass/nvfp4_fused_swiglu.cu",
                         "kernels/moe/nvfp4.cu",
                         "kernels/moe/fp8.cu",
                     ])
@@ -555,6 +564,7 @@ fn main() -> Result<(), String> {
             "copy",
             "topk_logits",
             "lowbit_residual",
+            "trellis",
         ];
         const HEADER_SOURCES: [&str; 5] = ["utils", "bf16", "scan_impl", "sort_impl", "copy_impl"];
         // Include-only headers (not compiled directly, just tracked for changes)

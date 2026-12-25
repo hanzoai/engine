@@ -619,8 +619,11 @@ impl MultimodalModel for Gemma4Model {
         )
     }
 
-    #[cfg(feature = "cuda")]
     fn supports_cuda_decode_graphs(&self) -> bool {
+        true
+    }
+
+    fn supports_metal_decode_graphs(&self) -> bool {
         true
     }
 

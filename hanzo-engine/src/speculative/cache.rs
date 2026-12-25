@@ -190,6 +190,47 @@ impl<'a> SpeculativeCacheAccess for PagedSpeculativeCacheAccess<'a> {
         Ok(())
     }
 
+    fn finish_verification_batch(
+        &self,
+        guards: &mut [Option<Self::Guard>],
+        seqs: &mut [&mut Sequence],
+        outcomes: &[Option<SpeculativeCacheOutcome>],
+    ) -> Result<()> {
+        if guards.len() != seqs.len() || outcomes.len() != seqs.len() {
+            hanzo_ml::bail!(
+                "speculative cache batch shape mismatch: guards={}, seqs={}, outcomes={}",
+                guards.len(),
+                seqs.len(),
+                outcomes.len()
+            );
+        }
+        // Fail closed on aliased recurrent slots across a concurrent verified batch before
+        // mutating any pool state so one sequence's rewind can never corrupt another.
+        if self.recurrent.is_some() && seqs.len() > 1 {
+            let mut seen_slots = std::collections::HashSet::with_capacity(seqs.len());
+            for (seq, outcome) in seqs.iter().zip(outcomes.iter()) {
+                if outcome.is_none() {
+                    continue;
+                }
+                if let Some(slot) = seq.recurrent_state_idx() {
+                    if !seen_slots.insert(slot) {
+                        hanzo_ml::bail!(
+                            "speculative hybrid batch invariant violation: duplicate recurrent slot {slot} on seq {}",
+                            seq.id()
+                        );
+                    }
+                }
+            }
+        }
+        for ((guard, seq), outcome) in guards.iter_mut().zip(seqs.iter_mut()).zip(outcomes) {
+            let (Some(guard), Some(outcome)) = (guard.as_mut(), outcome) else {
+                continue;
+            };
+            self.finish_verification(guard, seq, outcome.keep_len, outcome.accepted_all)?;
+        }
+        Ok(())
+    }
+
     fn begin(
         &self,
         seq_id: usize,

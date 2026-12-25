@@ -1,7 +1,7 @@
 // Copyright (C) 2026, Hanzo AI, Inc. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Hanzo IAM (`hanzo.id`) JWT verification for administrative engine surfaces
+//! Hanzo IAM (`hanzo.ai`) JWT verification for administrative engine surfaces
 //! (`/v1/lsa` mutations, `/v1/memory/banks/*` mutations, `/v1/learning/*`).
 //!
 //! Zero static shared secrets: every admin request must carry a `Bearer` JWT signed
@@ -31,9 +31,8 @@ use ring_crypto::signature::{
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-const DEFAULT_JWKS_URL: &str = "https://hanzo.id/.well-known/jwks";
+const DEFAULT_JWKS_URL: &str = "https://hanzo.ai/v1/iam/.well-known/jwks";
 const DEFAULT_ISSUERS: &[&str] = &[
-    "https://hanzo.id",
     "https://hanzo.ai",
     "https://lux.id",
     "https://zoolabs.id",
@@ -90,7 +89,7 @@ pub struct IamConfig {
 impl IamConfig {
     /// Reads IAM verification config from the environment:
     /// - `IAM_JWKS_URL` (explicit JWKS URI), else `{IAM_URL}/v1/iam/.well-known/jwks`,
-    ///   else `{IAM_ISSUER}/.well-known/jwks`, else `https://hanzo.id/.well-known/jwks`.
+    ///   else `{IAM_ISSUER}/.well-known/jwks`, else `https://hanzo.ai/v1/iam/.well-known/jwks`.
     /// - `IAM_ISSUERS` / `IAM_ISSUER` (comma-separated trusted issuers; defaults to the
     ///   canonical Hanzo IAM issuer set).
     /// - `ENGINE_ADMIN_APPS` (comma-separated IAM app subjects allowed as
@@ -136,17 +135,6 @@ impl IamConfig {
             .collect();
         if issuers.is_empty() {
             issuers = DEFAULT_ISSUERS.iter().map(|s| (*s).to_string()).collect();
-        } else {
-            let has_hanzo = issuers
-                .iter()
-                .any(|i| i == "https://hanzo.id" || i == "https://hanzo.ai");
-            if has_hanzo {
-                for alias in ["https://hanzo.id", "https://hanzo.ai"] {
-                    if !issuers.iter().any(|i| i == alias) {
-                        issuers.push(alias.to_string());
-                    }
-                }
-            }
         }
 
         let raw_apps = env("ENGINE_ADMIN_APPS");
@@ -675,7 +663,7 @@ fn bearer_header(headers: &HeaderMap) -> &str {
         .unwrap_or("")
 }
 
-/// Authorizes an admin request asynchronously using Hanzo IAM (`hanzo.id`) JWKS JWT verification.
+/// Authorizes an admin request asynchronously using Hanzo IAM (`hanzo.ai`) JWKS JWT verification.
 pub async fn authorize_admin(headers: &HeaderMap) -> Result<(), (StatusCode, Json<Value>)> {
     let verifier = active_verifier().map_err(AuthError::into_http)?;
     verifier
@@ -698,7 +686,7 @@ pub(crate) mod test_support {
     use ring_crypto::rand::SystemRandom;
     use ring_crypto::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
 
-    pub const TEST_ISSUER: &str = "https://hanzo.id";
+    pub const TEST_ISSUER: &str = "https://hanzo.ai";
     pub const TEST_KID: &str = "cert-admin-test";
 
     /// Installs an ephemeral ES256 JWKS verifier for the lifetime of the guard.
@@ -820,8 +808,9 @@ mod tests {
     #[test]
     fn iam_config_derives_jwks_and_issuers_from_env() {
         let c = IamConfig::from_lookup(|_| String::new());
-        assert_eq!(c.jwks_url, "https://hanzo.id/.well-known/jwks");
-        assert!(c.issuers.iter().any(|i| i == "https://hanzo.id"));
+        assert_eq!(c.jwks_url, "https://hanzo.ai/v1/iam/.well-known/jwks");
+        assert!(c.issuers.iter().any(|i| i == "https://hanzo.ai"));
+        assert!(!c.issuers.iter().any(|i| i == "https://hanzo.id"));
         assert_eq!(c.allowed_apps, vec!["admin/hanzo-cloud"]);
 
         let c = IamConfig::from_lookup(|k| match k {
@@ -831,8 +820,7 @@ mod tests {
             _ => String::new(),
         });
         assert_eq!(c.jwks_url, "http://iam.hanzo.svc/v1/iam/.well-known/jwks");
-        assert!(c.issuers.contains(&"https://hanzo.ai".to_string()));
-        assert!(c.issuers.contains(&"https://hanzo.id".to_string()));
+        assert_eq!(c.issuers, vec!["https://hanzo.ai"]);
         assert_eq!(c.allowed_apps, vec!["admin/hanzo-cloud", "admin/ops-bot"]);
     }
 
@@ -867,7 +855,7 @@ mod tests {
 
         let verifier = IamVerifier::from_config(IamConfig {
             jwks_url: format!("http://{addr}/v1/iam/.well-known/jwks"),
-            issuers: vec!["https://hanzo.id".into()],
+            issuers: vec!["https://hanzo.ai".into()],
             allowed_apps: vec!["admin/hanzo-cloud".into()],
         })
         .unwrap();
@@ -876,7 +864,7 @@ mod tests {
         let tok1 = sign_es256(
             &kp1,
             "k1",
-            &json!({"iss": "https://hanzo.id", "sub": "admin/z", "owner": "admin", "orgs": [{"org": "admin", "role": "owner"}], "exp": 1_790_860_000}),
+            &json!({"iss": "https://hanzo.ai", "sub": "admin/z", "owner": "admin", "orgs": [{"org": "admin", "role": "owner"}], "exp": 1_790_860_000}),
         );
         assert_eq!(
             verifier.verify(&format!("Bearer {tok1}"), now).await,
@@ -892,7 +880,7 @@ mod tests {
         let tok2 = sign_es256(
             &kp2,
             "k2",
-            &json!({"iss": "https://hanzo.id", "sub": "admin/hanzo-cloud", "type": "application", "owner": "hanzo", "exp": 1_790_860_000}),
+            &json!({"iss": "https://hanzo.ai", "sub": "admin/hanzo-cloud", "type": "application", "owner": "hanzo", "exp": 1_790_860_000}),
         );
         assert_eq!(
             verifier.verify(&format!("Bearer {tok2}"), now).await,
@@ -902,7 +890,7 @@ mod tests {
         let tok3 = sign_es256(
             &kp2,
             "k3-unknown",
-            &json!({"iss": "https://hanzo.id", "sub": "admin/hanzo-cloud", "type": "application", "owner": "hanzo", "exp": 1_790_860_000}),
+            &json!({"iss": "https://hanzo.ai", "sub": "admin/hanzo-cloud", "type": "application", "owner": "hanzo", "exp": 1_790_860_000}),
         );
         assert!(matches!(
             verifier.verify(&format!("Bearer {tok3}"), now).await,

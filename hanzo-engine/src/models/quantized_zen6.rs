@@ -234,15 +234,13 @@ impl Layer {
             };
             let table_prefix = format!("{prefix}.layers.{i}.ple.ple_embedding.ngram_embedding");
             let table = if ple_emb_vb.contains_tensor("ngram_embedding.0.scales") {
-                let Some(qcfg) = quant
-                    .as_ref()
-                    .filter(|q| matches!(q, hanzo_quant::QuantizedConfig::Afq { .. }))
-                else {
-                    hanzo_ml::bail!("AFQ n-gram table found without AFQ quantization config");
-                };
                 let head0 = format!("{table_prefix}.0");
-                let Some((bits, group_size)) = qcfg.afq_at(&head0) else {
-                    hanzo_ml::bail!("{head0} missing AFQ recipe");
+                let Some((bits, group_size)) =
+                    crate::models::zen6_trellis::resolve_affine_recipe(quant.as_ref(), &head0)
+                else {
+                    hanzo_ml::bail!(
+                        "AFQ n-gram table found at `{head0}` without AFQ/omlx_oqh affine recipe"
+                    );
                 };
                 Table::Afq(AfqTable::open_shared(
                     weights,
@@ -651,6 +649,7 @@ pub struct ModelWeights {
     layers: Vec<Layer>,
     head: Mixer,
     pub(crate) output: Arc<dyn QuantMethod>,
+    vocab_head: crate::vocab_prune::CachedVocabHead,
     pub(crate) rotary: Arc<Qwen3VLRotaryEmbedding>,
     /// The indexer shape every attention layer shares, when the layers carry indexers.
     qsa: Option<qsa::Config>,
@@ -687,13 +686,19 @@ pub struct ModelWeights {
     meta: Option<crate::paged_attention::KvLayers<crate::paged_attention::ModelConfigMetadata>>,
     /// GGUF layer/cache metadata retained so [`Self::attach_loop_from_dir`] can expand `cache` and
     /// `meta` for a sibling `zen7_loop_weights.safetensors` sidecar after [`FromGGUF::from_gguf`].
-    gguf_props: Option<PropsGGUF>,
+    pub(crate) gguf_props: Option<PropsGGUF>,
+    /// Safetensors snapshot config retained so [`SelfSpeculative::attach_mtp`] can load embedded or
+    /// standalone safetensors MTP heads without re-reading the trunk config.
+    pub(crate) safetensors_cfg: Option<crate::models::zen6::Config>,
+    /// Whether the safetensors checkpoint pre-folded `+1.0` into Gemma-style RMSNorm weights.
+    pub(crate) mlx_folded: bool,
     /// Lazy LRU pool of per-expert SwitchLinear MoE LoRA adapters (`zen7-coder`, `zen7-cyber`, ...).
     switch_adapters: Option<Arc<crate::models::zen7_adapters::LazyAdapterPool>>,
     /// Lazy LRU pool of compact dense behavioral / null-space residual bundles (`CompressedDeltaBundle`).
     compressed_deltas: Option<Arc<crate::models::zen7_adapters::CompressedDeltaPool>>,
-    /// Base checkpoint directory used for fail-closed `parent_base_sha256` verification.
-    base_dir: Option<std::path::PathBuf>,
+    /// Base checkpoint directory used for fail-closed `parent_base_sha256` verification and
+    /// `--mtp-model self` safetensors resolution.
+    pub(crate) base_dir: Option<std::path::PathBuf>,
     /// The `canonical_base_sha256` of the files the loader opened, when the loader measured them.
     base_sha256: Option<String>,
     /// Default SwitchLinear adapter SKU activated when a request specifies no explicit adapter SKU
@@ -912,29 +917,28 @@ impl ModelWeights {
 
         let t_load_start = std::time::Instant::now();
         let emb_vb = mapper.set_nm_device(lm.pp("embed_tokens"), false);
-        let tok_embeddings = match quant.as_ref() {
-            Some(q)
-                if matches!(q, hanzo_quant::QuantizedConfig::Afq { .. })
-                    && emb_vb.contains_tensor("scales") =>
-            {
-                hanzo_quant::AfqLayer::afq_embed(text.vocab_size, text.hidden_size, q, emb_vb)?
-                    .dequantize_w()?
-            }
-            _ => emb_vb.get((text.vocab_size, text.hidden_size), "weight")?,
-        };
-        let lm_head_vb = if vb.pp("lm_head").contains_tensor("weight") {
+        let tok_embeddings = crate::models::zen6_trellis::load_oqh_embed(
+            text.vocab_size,
+            text.hidden_size,
+            quant.as_ref(),
+            emb_vb,
+        )?;
+        let lm_head_vb = if vb.pp("lm_head").contains_tensor("weight")
+            || crate::models::zen6_trellis::has_oqh_quant_tensors(&vb.pp("lm_head"))
+        {
             vb.pp("lm_head")
         } else {
             vb.pp("language_model.lm_head")
         };
-        let lm_head_quant = if lm_head_vb.contains_tensor("scales") {
+        let lm_head_quant = if crate::models::zen6_trellis::has_oqh_quant_tensors(&lm_head_vb) {
             &quant
         } else {
             &None
         };
-        let output = hanzo_quant::linear_no_bias(
+        let output = crate::models::zen6_trellis::load_oqh_linear(
             text.hidden_size,
             text.vocab_size,
+            false,
             lm_head_quant,
             mapper.set_nm_device(lm_head_vb, false),
         )?;
@@ -1093,11 +1097,7 @@ impl ModelWeights {
             dtype,
             &device,
         )?;
-        let zen8_ttt_overlay = load_zen8_ttt_overlay_if_active(
-            &layers,
-            text.hidden_size,
-            &device,
-        )?;
+        let zen8_ttt_overlay = load_zen8_ttt_overlay_if_active(&layers, text.hidden_size, &device)?;
         Ok(Self {
             tok_embeddings: TokenEmbedding::dense(tok_embeddings, text.hidden_size),
             streams,
@@ -1105,6 +1105,7 @@ impl ModelWeights {
             layers,
             head,
             output,
+            vocab_head: crate::vocab_prune::CachedVocabHead::new(),
             rotary,
             qsa: Some(text.qsa()?),
             device,
@@ -1146,6 +1147,8 @@ impl ModelWeights {
                 }
             }),
             gguf_props: None,
+            safetensors_cfg: Some(cfg.clone()),
+            mlx_folded: folded,
             switch_adapters: None,
             compressed_deltas: None,
             base_dir: weights
@@ -1227,9 +1230,11 @@ impl ModelConfig::FromGGUF for ModelWeights {
             let cold_ids: Vec<u32> = (0..total_vocab as u32)
                 .filter(|&id| !is_hot[id as usize])
                 .collect();
-            Arc::new(crate::models::vocab_head::FrequencyBucketedHead::from_quantized_buckets(
-                hot_qt, cold_qt, hot_ids, cold_ids, device,
-            )?)
+            Arc::new(
+                crate::models::vocab_head::FrequencyBucketedHead::from_quantized_buckets(
+                    hot_qt, cold_qt, hot_ids, cold_ids, device,
+                )?,
+            )
         } else {
             let output_qt = ct.tensor("output.weight", device)?;
             let (output_out, output_in) = output_qt.shape().dims2()?;
@@ -1350,11 +1355,8 @@ impl ModelConfig::FromGGUF for ModelWeights {
             total_ms,
         );
 
-        let zen8_ttt_overlay = load_zen8_ttt_overlay_if_active(
-            &layers,
-            props.embedding_length,
-            device,
-        )?;
+        let zen8_ttt_overlay =
+            load_zen8_ttt_overlay_if_active(&layers, props.embedding_length, device)?;
         Ok(Self {
             tok_embeddings,
             streams,
@@ -1362,6 +1364,7 @@ impl ModelConfig::FromGGUF for ModelWeights {
             layers,
             head,
             output,
+            vocab_head: crate::vocab_prune::CachedVocabHead::new(),
             rotary,
             qsa: Some(qsa),
             device: device.clone(),
@@ -1380,6 +1383,8 @@ impl ModelConfig::FromGGUF for ModelWeights {
             cache_layers: props.block_count,
             meta: None,
             gguf_props: Some(props),
+            safetensors_cfg: None,
+            mlx_folded: false,
             switch_adapters: None,
             compressed_deltas: None,
             base_dir: None,
@@ -4050,7 +4055,14 @@ impl ModelWeights {
         let cos_sin = if eager_qsa_sliding_active && all_attn_indexed {
             // Each QSA layer computes exact bounded logical RoPE inside `forward_sliding_with_deltas`;
             // avoid evaluating OOD positions when `seqlen_offsets` exceeds `max_position_embeddings`.
-            text_mrope(&self.rotary, &self.device, &zero_offsets, 1, e.dtype(), None)?
+            text_mrope(
+                &self.rotary,
+                &self.device,
+                &zero_offsets,
+                1,
+                e.dtype(),
+                None,
+            )?
         } else {
             text_mrope(
                 &self.rotary,
@@ -4141,9 +4153,9 @@ impl ModelWeights {
         // When QSA handles attention in sparse mode (`batch.is_sparse()`) or via Unlimited QSA
         // Sliding Window, attention builds its own bounded mask and never reads `mask`, so skip
         // materializing the O(seq * kv_len) causal mask.
-        let skip_causal_mask =
-            (batch.as_ref().is_some_and(qsa::Batch::is_sparse) || eager_qsa_sliding_active)
-                && all_attn_indexed;
+        let skip_causal_mask = (batch.as_ref().is_some_and(qsa::Batch::is_sparse)
+            || eager_qsa_sliding_active)
+            && all_attn_indexed;
         let mask = if skip_causal_mask {
             crate::attention::AttentionMask::None
         } else {
@@ -4205,9 +4217,7 @@ impl ModelWeights {
             adapters: &row_adapters,
             deltas: &row_deltas,
             active_rows: None,
-            zen8_ttt: zen8_ttt_active
-                .as_ref()
-                .map(|(cfg, ov)| (cfg, ov.as_ref())),
+            zen8_ttt: zen8_ttt_active.as_ref().map(|(cfg, ov)| (cfg, ov.as_ref())),
         };
         // Hidden-state capture for DFlash/DSpark drafts is single-pass only; looped forwards
         // (`passes > 1`) bypass speculative drafting (`add_request` marks the sequence serial)
@@ -4553,7 +4563,9 @@ impl ModelWeights {
                     Some(memory) => memory.read(h)?,
                     None => h,
                 };
-                let logits = self.output.forward(&h.contiguous()?)?;
+                let logits = self
+                    .vocab_head
+                    .forward_or_fallback(self.output.as_ref(), &h.contiguous()?)?;
                 trace("logits", 0, &logits)?;
                 ChunkLogitOutput::Full(logits)
             }
@@ -4633,6 +4645,16 @@ impl crate::speculative::SpeculativeTargetMixin for ModelWeights {
 
     fn speculative_shared_heads(&self) -> Option<crate::speculative::SpeculativeSharedHeads> {
         Some(self.shared_heads())
+    }
+
+    fn speculative_target_hiddens(&self, rows: &[(usize, usize)]) -> Result<Option<Tensor>> {
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        let Some((hidden, positions, anchors)) = self.last_spec() else {
+            return Ok(None);
+        };
+        crate::models::qwen3_5_mtp::anchor_rows(&hidden, &positions, rows, &anchors).map(Some)
     }
 
     fn speculative_target_hidden_layers(
@@ -4772,6 +4794,15 @@ impl crate::pipeline::NormalModel for ModelWeights {
     fn is_speculative_capture_paused(&self) -> bool {
         self.spec_capture.is_forward_paused()
     }
+    fn as_self_speculative(&self) -> Option<&dyn crate::speculative::SelfSpeculative> {
+        Some(self)
+    }
+    fn set_mtp_store_spec(&self, store: bool) {
+        ModelWeights::set_store_spec(self, store);
+    }
+    fn detach_mtp(&self) {
+        ModelWeights::detach_mtp(self);
+    }
     fn xlora_forward(
         &self,
         _input_ids: &Tensor,
@@ -4808,46 +4839,58 @@ impl crate::pipeline::NormalModel for ModelWeights {
     fn supports_qsa_sliding_window(&self) -> bool {
         self.has_qsa()
     }
-    #[cfg(any(feature = "cuda", feature = "metal"))]
+    #[cfg(any(feature = "cuda", feature = "metal", feature = "rocm", test))]
     fn supports_cuda_decode_graphs(&self) -> bool {
         #[cfg(feature = "cuda")]
         {
             crate::pipeline::cuda_graph::zen6_cuda_decode_graphs_enabled()
         }
-        #[cfg(not(feature = "cuda"))]
+        #[cfg(all(not(feature = "cuda"), feature = "metal"))]
+        {
+            crate::pipeline::metal_graph::zen6_metal_decode_graphs_enabled()
+        }
+        #[cfg(not(any(feature = "cuda", feature = "metal")))]
         {
             false
         }
     }
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "rocm", test))]
+    fn supports_rocm_decode_graphs(&self) -> bool {
+        crate::pipeline::rocm_graph::zen6_rocm_decode_graphs_enabled()
+    }
+    #[cfg(feature = "vulkan")]
+    fn supports_vulkan_decode_graphs(&self) -> bool {
+        crate::pipeline::vulkan_graph::zen6_vulkan_decode_graphs_enabled()
+    }
+    #[cfg(any(feature = "cuda", feature = "rocm", feature = "vulkan", test))]
     fn can_use_cuda_decode_graph(&self, seqlen_offsets: &[usize]) -> bool {
         self.can_use_decode_graph(seqlen_offsets)
     }
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "rocm", feature = "vulkan", test))]
     fn cuda_decode_graph_single_seq_only(&self) -> bool {
         false
     }
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "rocm", feature = "vulkan"))]
     fn active_recurrent_slot(&self) -> Option<usize> {
         self.active_recurrent_slot()
     }
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "rocm", feature = "vulkan"))]
     fn active_recurrent_state_indices(&self) -> Option<Tensor> {
         self.active_recurrent_state_indices()
     }
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "rocm", feature = "vulkan"))]
     fn recurrent_pool_generation(&self) -> u64 {
         self.recurrent_pool_generation()
     }
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "rocm", feature = "vulkan", test))]
     fn effective_decode_passes(&self, passes: &[usize]) -> usize {
         self.effective_decode_passes(passes)
     }
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "rocm", feature = "vulkan", test))]
     fn qsa_decode_graph_config(&self) -> Option<crate::models::qsa::Config> {
         self.qsa_config()
     }
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "rocm", feature = "vulkan"))]
     fn compute_decode_ngram_embed(
         &self,
         prior: &[Vec<u32>],
@@ -4864,21 +4907,21 @@ impl crate::pipeline::NormalModel for ModelWeights {
             scope,
         )?))
     }
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "rocm", feature = "vulkan", test))]
     fn decode_graph_ineligible_reason(
         &self,
         seqlen_offsets: &[usize],
     ) -> Option<crate::models::zen7_telemetry::DecodeGraphFallbackReason> {
         self.decode_graph_ineligible_reason(seqlen_offsets)
     }
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "rocm", feature = "vulkan"))]
     fn pin_decode_personalization(
         &self,
         adapter_skus: &[Option<String>],
     ) -> Result<crate::models::zen7_adapters::Zen7PersonalizationPin> {
         self.pin_decode_personalization(adapter_skus)
     }
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "rocm", feature = "vulkan"))]
     fn forward_decode_graph(
         &self,
         input_ids: &Tensor,
@@ -4909,7 +4952,7 @@ impl crate::pipeline::NormalModel for ModelWeights {
             )
         }
     }
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "rocm", feature = "vulkan"))]
     fn advance_hybrid_seqlen_offset(&self, seqlen_offsets: &[usize], passes: usize) {
         self.advance_hybrid_seqlen_offset(seqlen_offsets, passes);
     }
@@ -14052,7 +14095,11 @@ pub(crate) mod tests {
         let logits2 = model
             .forward(&ids2, &[Vec::new()], &[0], vec![(15, 1)], None)?
             .to_dtype(DType::F32)?;
-        assert!(logits2.flatten_all()?.to_vec1::<f32>()?.iter().all(|v| v.is_finite()));
+        assert!(logits2
+            .flatten_all()?
+            .to_vec1::<f32>()?
+            .iter()
+            .all(|v| v.is_finite()));
         {
             let cache = model.cache.hybrid();
             let sliding = cache.qsa_sliding[0].as_ref().unwrap();
@@ -14350,7 +14397,8 @@ pub(crate) mod tests {
             .with_num_heads(2)
             .with_mem_head_dim(8)
             .with_mem_ff_dim(32);
-        let overlay = Zen8TttOverlay::new_orthogonal_for_layers(&[3], hidden, &ttt_cfg_build, &dev)?;
+        let overlay =
+            Zen8TttOverlay::new_orthogonal_for_layers(&[3], hidden, &ttt_cfg_build, &dev)?;
         let overlay_path = dir.path().join("zen8_overlay.safetensors");
         overlay.save_safetensors(&overlay_path, false)?;
 
@@ -14414,7 +14462,10 @@ pub(crate) mod tests {
                 let ttt = cache.zen8_ttt[0]
                     .as_ref()
                     .expect("zen8_ttt layer 0 state must be populated on QSA sliding forward");
-                assert!(ttt.evictions_seen > 0, "must have processed eviction boundaries");
+                assert!(
+                    ttt.evictions_seen > 0,
+                    "must have processed eviction boundaries"
+                );
                 cache.reset();
                 let ttt_after_reset = cache.zen8_ttt[0].as_ref().unwrap();
                 assert_eq!(ttt_after_reset.evictions_seen, 0);
