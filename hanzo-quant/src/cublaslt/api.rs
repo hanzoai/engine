@@ -55,6 +55,7 @@ impl CublasLt {
         if !x.device().is_cuda()
             || !Arc::ptr_eq(self.0.stream(), &x.device().as_cuda_device()?.cuda_stream())
             || !matches!(x.dtype(), DType::F32 | DType::BF16 | DType::F16)
+            || [weight, bias].iter().any(|t| t.dtype() != x.dtype())
             || [x, weight, bias]
                 .iter()
                 .any(|t| !t.is_contiguous() || t.track_op())
