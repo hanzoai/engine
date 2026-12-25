@@ -745,6 +745,8 @@ pub fn load_zen7_model_from_layer(
         }
     }
 
+    let _prefetch_guard = hanzo_quant::safetensors::MmapPrefetchSuppressGuard::enter();
+    let _ple_guard = crate::models::ngram::PleNoPrefaultGuard::enter();
     let shards = discover_safetensors_shards_for_start_layer(model_path, start_layer)?;
     let vb = unsafe {
         ShardedSafeTensors::sharded(&shards, dtype, device, None, Arc::new(|_| true))?
