@@ -193,6 +193,13 @@ pub fn apply_hadamard_rotation(
 ) -> Result<Tensor> {
     let last_dim = x.dim(D::Minus1)?;
     validate_hadamard_block(last_dim, block)?;
+    #[cfg(feature = "cuda")]
+    if matches!(x.device(), Device::Cuda(_))
+        && crate::trellis::cuda_ops::supports_cuda_fwht_block(block)
+        && matches!(x.dtype(), DType::F32 | DType::F16 | DType::BF16)
+    {
+        return crate::trellis::cuda_ops::fwht_cuda(x, Some(signs), block, inverse);
+    }
     if (2..=MAX_DEVICE_FWHT_BLOCK).contains(&block) {
         let xin = match x.dtype() {
             DType::F32 | DType::F16 | DType::BF16 => Cow::Borrowed(x),
@@ -488,6 +495,13 @@ pub fn trellis_matmul(x: &Tensor, qt: &TrellisQuantizedTensor) -> Result<Tensor>
     };
 
     let y_2d = match x_rot.device() {
+        #[cfg(feature = "cuda")]
+        Device::Cuda(_)
+            if m_rows <= crate::trellis::cuda_ops::CUDA_DECODE_MAX_M
+                && matches!(x_rot.dtype(), DType::F32 | DType::F16 | DType::BF16) =>
+        {
+            crate::trellis::cuda_ops::trellis_decode_mv_cuda(&x_rot, qt)?
+        }
         #[cfg(feature = "metal")]
         Device::Metal(_)
             if m_rows <= crate::trellis::metal_ops::METAL_DECODE_MAX_M

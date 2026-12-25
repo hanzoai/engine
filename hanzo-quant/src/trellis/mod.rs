@@ -16,6 +16,8 @@ use crate::{
 };
 
 pub mod codebook;
+#[cfg(feature = "cuda")]
+pub mod cuda_ops;
 #[cfg(feature = "metal")]
 pub mod metal_ops;
 pub mod ops;

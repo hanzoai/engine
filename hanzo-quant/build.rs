@@ -216,6 +216,7 @@ fn main() -> Result<(), String> {
     println!("cargo::rustc-check-cfg=cfg(has_mxfp4_wmma_kernels)");
     println!("cargo::rustc-check-cfg=cfg(has_nvfp4_kernels)");
     println!("cargo::rustc-check-cfg=cfg(has_nvfp4_wmma_kernels)");
+    println!("cargo::rustc-check-cfg=cfg(has_trellis_kernels)");
     println!("cargo::rustc-check-cfg=cfg(has_nvfp4_cutlass_kernels)");
     println!("cargo::rustc-check-cfg=cfg(has_nvfp4_cutlass_sm120)");
     println!("cargo::rustc-check-cfg=cfg(has_nvfp4_cutlass_sm121)");
@@ -231,6 +232,7 @@ fn main() -> Result<(), String> {
         const CUDA_NVCC_FLAGS: Option<&'static str> = option_env!("CUDA_NVCC_FLAGS");
 
         println!("cargo:rerun-if-changed=build.rs");
+        println!("cargo:rerun-if-changed=kernels/trellis/trellis.cu");
         println!("cargo:rerun-if-env-changed=CUDA_NVCC_FLAGS");
         ensure_real_nvcc();
         let build_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
@@ -280,9 +282,10 @@ fn main() -> Result<(), String> {
             println!("cargo:rustc-cfg=has_mxfp4_wmma_kernels");
             println!("cargo:rustc-cfg=has_nvfp4_wmma_kernels");
         }
-        // MXFP4 and NVFP4 are always enabled with CUDA (LUT-based dequantization in registers)
+        // MXFP4, NVFP4, and Hadamard-Trellis kernels are always enabled with CUDA.
         println!("cargo:rustc-cfg=has_mxfp4_kernels");
         println!("cargo:rustc-cfg=has_nvfp4_kernels");
+        println!("cargo:rustc-cfg=has_trellis_kernels");
 
         let mut excluded_files = if cc_over_80 {
             vec!["dummy_*.cu", "*_dummy.cu"]
