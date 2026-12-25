@@ -161,6 +161,9 @@ struct Step<'a> {
         &'a crate::kv_cache::Zen8TttConfig,
         &'a crate::kv_cache::Zen8TttOverlay,
     )>,
+    /// Whether MoE blocks should record Zen 8 growth observer & child-count telemetry (`false`
+    /// during checkpointed backward recomputation to prevent double-counting).
+    record_growth_telemetry: bool,
 }
 
 /// A QSA forward: its sequences, the eager index caches from `eager` on in the hybrid cache, and
@@ -292,7 +295,8 @@ impl Layer {
                 &quant,
                 dtype,
                 allow_fused_nvfp4,
-            )?,
+            )?
+            .with_layer(i),
             ngram,
         })
     }
@@ -558,14 +562,16 @@ impl Layer {
         let t_ffn = zen7_prof::begin(prof, x_mid.device())?;
         let bias = step.router_bias.clone();
         let adapters = step.adapters;
+        let record_growth_telemetry = step.record_growth_telemetry;
         let out = self.ffn.apply_deferred(x_mid, pending_mid, |v| {
             let t_moe = zen7_prof::begin(prof, v.device())?;
-            let r = self.moe.forward_biased_with_adapters_and_deltas(
+            let r = self.moe.forward_biased_with_adapters_and_deltas_ex(
                 v,
                 bias.as_ref(),
                 phys,
                 adapters,
                 deltas,
+                record_growth_telemetry,
             )?;
             zen7_prof::end(t_moe, r.device(), &zen7_prof::MOE_NS)?;
             Ok(r)
@@ -2860,6 +2866,98 @@ impl ModelWeights {
         self.head.is_some()
     }
 
+    /// Attach or clear an opt-in Zen 8 `[256][8]` descending-rank routing histogram observer
+    /// across all loaded decoder layers tracked by `observer`.
+    pub fn set_growth_observer(
+        &self,
+        observer: Option<
+            Arc<std::sync::Mutex<crate::models::growth_sidecar::RankHistogramCollector>>,
+        >,
+    ) {
+        match observer {
+            Some(obs) => {
+                let tracked: std::collections::BTreeSet<usize> = obs
+                    .lock()
+                    .expect("RankHistogramCollector")
+                    .layers()
+                    .iter()
+                    .copied()
+                    .collect();
+                for layer in &self.layers {
+                    if tracked.contains(&layer.phys_layer) {
+                        layer.moe.set_growth_observer(Some(Arc::clone(&obs)));
+                    } else {
+                        layer.moe.set_growth_observer(None);
+                    }
+                }
+            }
+            None => {
+                for layer in &self.layers {
+                    layer.moe.set_growth_observer(None);
+                }
+            }
+        }
+    }
+
+    /// Attach a validated Zen 8 single-layer `256 -> 264` growth pilot sidecar to `plan.layer`
+    /// after verifying bit-exact BF16 parity against the loaded base parent rows. Starts in
+    /// bypassed mode (`enabled == false`); call `sidecar.set_enabled(true)` only after step-0
+    /// parity verification passes.
+    pub fn attach_growth_pilot(
+        &self,
+        loaded: &crate::models::growth_sidecar::LoadedGrowthPilot,
+    ) -> Result<Arc<crate::models::growth_sidecar::GrowthSidecarRuntime>> {
+        let target_layer = loaded.pilot.plan.layer;
+        let layer = self
+            .layers
+            .iter()
+            .find(|l| l.phys_layer == target_layer)
+            .ok_or_else(|| {
+                hanzo_ml::Error::msg(format!(
+                    "growth pilot targets physical layer {target_layer}, but loaded model covers layers {}..={}",
+                    self.start_layer(),
+                    self.end_layer()
+                ))
+            })?;
+        let sidecar = Arc::new(
+            crate::models::growth_sidecar::GrowthSidecarRuntime::from_loaded_pilot(
+                loaded,
+                &self.device,
+            )
+            .map_err(hanzo_ml::Error::msg)?,
+        );
+        layer.moe.attach_growth_sidecar(Arc::clone(&sidecar))?;
+        Ok(sidecar)
+    }
+
+    /// Return the attached Zen 8 growth sidecar on physical layer `layer_idx`, if any.
+    pub fn growth_sidecar(
+        &self,
+        layer_idx: usize,
+    ) -> Option<Arc<crate::models::growth_sidecar::GrowthSidecarRuntime>> {
+        self.layers
+            .iter()
+            .find(|l| l.phys_layer == layer_idx)
+            .and_then(|l| l.moe.growth_sidecar())
+    }
+
+    /// Read-only access to the base routed expert banks `(gate, up, down)` on physical layer
+    /// `layer_idx` (used for auditing zero base weight mutation).
+    pub fn base_routed_expert_banks(&self, layer_idx: usize) -> Result<(Tensor, Tensor, Tensor)> {
+        let layer = self
+            .layers
+            .iter()
+            .find(|l| l.phys_layer == layer_idx)
+            .ok_or_else(|| {
+                hanzo_ml::Error::msg(format!(
+                    "layer {layer_idx} not loaded (loaded {}..={})",
+                    self.start_layer(),
+                    self.end_layer()
+                ))
+            })?;
+        layer.moe.base_routed_expert_banks()
+    }
+
     /// Reset the hybrid recurrent + KV cache and bind single-sequence slot `0` (for standalone
     /// evaluation and Stage-1 semantic memory compilation).
     pub fn reset_single_slot_cache(&self) -> Result<()> {
@@ -3012,6 +3110,7 @@ impl ModelWeights {
             deltas: &[],
             active_rows: None,
             zen8_ttt: None,
+            record_growth_telemetry: true,
         };
         let mut pending: Option<crate::models::hyper::PendingWrite> = None;
         for (i, layer) in self.layers.iter().enumerate().take(ngram_layer) {
@@ -3976,6 +4075,7 @@ impl ModelWeights {
             deltas: &[],
             active_rows: None,
             zen8_ttt: None,
+            record_growth_telemetry: true,
         };
         let mut pending: Option<crate::models::hyper::PendingWrite> = None;
         for (i, layer) in self.layers.iter().enumerate().take(ngram_layer) {
@@ -5165,6 +5265,7 @@ impl ModelWeights {
             deltas: &row_deltas,
             active_rows: None,
             zen8_ttt: zen8_ttt_active.as_ref().map(|(cfg, ov)| (cfg, ov.as_ref())),
+            record_growth_telemetry: true,
         };
         // Hidden-state capture for DFlash/DSpark drafts is single-pass only; looped forwards
         // (`passes > 1`) bypass speculative drafting (`add_request` marks the sequence serial)
@@ -5199,6 +5300,9 @@ impl ModelWeights {
             sink,
         }) = ckpt.as_mut()
         {
+            // Suppress growth observer & child-count telemetry during checkpointed backward
+            // recomputation so forward tokens are never double-counted.
+            step.record_growth_telemetry = false;
             // Every layer starts from a clean state, so each recomputes from the one the pool
             // was reset to; attention layers count only their own cache ordinal.
             let mut g = cotangent.clone();
@@ -9024,6 +9128,7 @@ pub(crate) mod tests {
                     deltas: &[],
                     active_rows: None,
                     zen8_ttt: None,
+                    record_growth_telemetry: false,
                 };
                 let (xi_out, pend) = layer.forward(i, xi, None, &mut step)?;
                 outs.push(crate::models::hyper::flush_pending(xi_out, pend)?);

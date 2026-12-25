@@ -10,6 +10,7 @@ pub(crate) mod gdn;
 pub(crate) mod gemma;
 pub(crate) mod gemma2;
 pub(crate) mod gguf_moe;
+pub mod growth_sidecar;
 pub(crate) mod glm4;
 pub(crate) mod glm4_moe;
 pub(crate) mod glm4_moe_lite;

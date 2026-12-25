@@ -24,7 +24,7 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use anyhow::{bail, Context, Result};
@@ -39,6 +39,11 @@ use tokenizers::Tokenizer;
 
 use crate::device_map::DummyDeviceMapper;
 use crate::gguf::Content;
+use crate::models::growth_sidecar::{
+    identify_checkpoint, load_growth_pilot, verify_trained_children, GrowthSidecarRuntime,
+    Observations, Plan, RankHistogramCollector, GROWTH_LAYER_END_EXCLUSIVE, GROWTH_LAYER_START,
+    GROWTH_TELEMETRY_SCHEMA, NUM_GROWTH_CHILDREN,
+};
 use crate::models::quantized_zen7::ModelWeights;
 use crate::models::zen7_config::Config as Zen7Config;
 use crate::models::zen7_lora::{
@@ -267,6 +272,24 @@ pub struct RecoverArgs {
     /// Optional key prefix for exported `delta_f32.safetensors` (`auto`, `model.`, `model.language_model.`).
     #[arg(long, default_value = "auto")]
     pub delta_prefix: String,
+    /// Optional path to write PR #92-compatible `windows.json` (`Observations`, L16..=39
+    /// `[256][8]` descending-rank routing histograms collected across forward passes).
+    #[arg(long)]
+    pub collect_growth_windows: Option<PathBuf>,
+    /// Optional Zen 8 growth pilot directory (`pilot.json` + `children.safetensors`) produced by
+    /// `hanzo-evo grow-experts step`. Freezes 100% of base checkpoint weights (0 base updates),
+    /// trains ONLY the 8 BF16 child expert rows on `plan.layer` after fail-closed step-0 parity
+    /// (`max_abs_logit_error == 0.0`), verifies exact rollback, and exports `trained.safetensors`.
+    #[arg(long)]
+    pub growth_pilot: Option<PathBuf>,
+    /// Output path for exported 8-child BF16 `trained.safetensors` (requires `--growth-pilot`;
+    /// defaults to `<out_dir>/trained.safetensors` when `--growth-pilot` is set).
+    #[arg(long)]
+    pub export_growth_children: Option<PathBuf>,
+    /// Optional output path for Zen 8 growth step-0 parity & child-token telemetry JSON
+    /// (defaults to `<out_dir>/growth_telemetry.json` when `--growth-pilot` is set).
+    #[arg(long)]
+    pub growth_telemetry_out: Option<PathBuf>,
     /// Deterministic shuffle seed.
     #[arg(long, default_value_t = 20261224)]
     pub seed: u64,
@@ -3126,7 +3149,696 @@ pub struct QatRunMetrics {
     pub elapsed_secs: f64,
 }
 
+/// Step-0 parity probe report proving `enabled == true` vs `enabled == false` produces
+/// bit-identical logits (`max_abs_logit_error == 0.0`) before optimizer step 1.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GrowthStep0ParityReport {
+    pub probe_example_id: String,
+    pub probe_tokens: usize,
+    pub max_abs_logit_error: f64,
+    pub probe_child_tokens: [u64; NUM_GROWTH_CHILDREN],
+}
+
+/// Complete telemetry & verification receipt for a pure-Rust Zen 8 single-layer `256 -> 264`
+/// growth child training run.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GrowthTrainingTelemetry {
+    pub schema_version: String,
+    pub organization: String,
+    pub url: String,
+    pub pilot_sha256: String,
+    pub base_sha256: String,
+    pub trained_sha256: String,
+    pub candidate_sha256: String,
+    pub plan: Plan,
+    pub step0_parity_tokens: usize,
+    pub step0_max_abs_logit_error: f64,
+    pub step0_probe_child_tokens: [u64; NUM_GROWTH_CHILDREN],
+    pub training_child_tokens: [u64; NUM_GROWTH_CHILDREN],
+    pub trained_vs_base_max_abs_logit_diff: f64,
+    pub rollback_max_abs_logit_error: f64,
+    pub rollback_exact: bool,
+    pub children_changed: [bool; NUM_GROWTH_CHILDREN],
+    pub all_children_changed: bool,
+    pub metrics: QatRunMetrics,
+}
+
+/// Run a clean forward pass for one [`LoadedTeacherExample`] on `model` (supporting both full
+/// `start_layer == 0` models and `H_{L-1}`-cached partial-layer models).
+pub fn forward_example_logits(
+    model: &ModelWeights,
+    ex: &LoadedTeacherExample,
+    dev: &Device,
+) -> Result<Tensor> {
+    if model.start_layer() > 0 {
+        let h_in = ex.load_hidden_state(dev).with_context(|| {
+            format!(
+                "FAIL-CLOSED: partial-layer model (start_layer={}) requires cached hidden state for example '{}'",
+                model.start_layer(),
+                ex.meta.id
+            )
+        })?;
+        Ok(model.forward_train_from_hidden(&h_in)?)
+    } else {
+        let ids_t = Tensor::new(ex.example.ids.as_slice(), dev)?.unsqueeze(0)?;
+        Ok(model.forward_train(&ids_t)?)
+    }
+}
+
+/// Compute exact maximum absolute difference between two logit tensors in F32, failing closed
+/// if shapes differ or any element is non-finite.
+pub fn max_abs_logit_diff(a: &Tensor, b: &Tensor) -> Result<f64> {
+    if a.dims() != b.dims() {
+        bail!(
+            "logit tensor shape mismatch: {:?} vs {:?}",
+            a.dims(),
+            b.dims()
+        );
+    }
+    let av = a
+        .detach()
+        .to_dtype(DType::F32)?
+        .to_device(&Device::Cpu)?
+        .flatten_all()?
+        .to_vec1::<f32>()?;
+    let bv = b
+        .detach()
+        .to_dtype(DType::F32)?
+        .to_device(&Device::Cpu)?
+        .flatten_all()?
+        .to_vec1::<f32>()?;
+    let mut max_err = 0.0f64;
+    for (idx, (&x, &y)) in av.iter().zip(bv.iter()).enumerate() {
+        if !x.is_finite() || !y.is_finite() {
+            bail!("FAIL-CLOSED: non-finite logit at index {idx} ({x}, {y})");
+        }
+        let d = (f64::from(x) - f64::from(y)).abs();
+        if d > max_err {
+            max_err = d;
+        }
+    }
+    Ok(max_err)
+}
+
+/// Fail-closed step-0 parity check: verifies `enabled == true` vs `enabled == false` produces
+/// `max_abs_logit_error == 0.0` while actually exercising at least one child expert slot.
+///
+/// Leaves `sidecar` disabled on any failure, and leaves `sidecar` enabled with zeroed
+/// `child_counts` on success (parity probes never pollute training traffic counts).
+pub fn verify_growth_step0_parity(
+    model: &ModelWeights,
+    sidecar: &GrowthSidecarRuntime,
+    examples: &[LoadedTeacherExample],
+    dev: &Device,
+) -> Result<(GrowthStep0ParityReport, usize, Tensor)> {
+    if examples.is_empty() {
+        bail!("FAIL-CLOSED: verify_growth_step0_parity requires at least 1 probe example");
+    }
+    sidecar.set_enabled(false);
+    sidecar.reset_child_counts();
+
+    let mut chosen: Option<(GrowthStep0ParityReport, usize, Tensor)> = None;
+    for (idx, ex) in examples.iter().enumerate() {
+        sidecar.set_enabled(false);
+        sidecar.reset_child_counts();
+        let logits_disabled = forward_example_logits(model, ex, dev)?;
+        if sidecar.child_counts() != [0u64; NUM_GROWTH_CHILDREN] {
+            sidecar.set_enabled(false);
+            bail!("FAIL-CLOSED: disabled growth sidecar recorded non-zero child dispatches");
+        }
+
+        sidecar.set_enabled(true);
+        let logits_enabled = forward_example_logits(model, ex, dev)?;
+        let probe_child_tokens = sidecar.child_counts();
+        let max_abs_err = max_abs_logit_diff(&logits_enabled, &logits_disabled)?;
+        if max_abs_err != 0.0 {
+            sidecar.set_enabled(false);
+            sidecar.reset_child_counts();
+            bail!(
+                "FAIL-CLOSED: step-0 growth parity failed on example '{}': max_abs_logit_error={max_abs_err:e} (expected exact 0.0)",
+                ex.meta.id
+            );
+        }
+
+        if probe_child_tokens.iter().sum::<u64>() > 0 {
+            chosen = Some((
+                GrowthStep0ParityReport {
+                    probe_example_id: ex.meta.id.clone(),
+                    probe_tokens: ex.example.ids.len(),
+                    max_abs_logit_error: max_abs_err,
+                    probe_child_tokens,
+                },
+                idx,
+                logits_disabled.detach(),
+            ));
+            break;
+        }
+    }
+
+    sidecar.reset_child_counts();
+    match chosen {
+        Some(found) => {
+            sidecar.set_enabled(true);
+            Ok(found)
+        }
+        None => {
+            sidecar.set_enabled(false);
+            bail!(
+                "FAIL-CLOSED: step-0 parity probes exercised 0 growth child slots across {} examples",
+                examples.len()
+            );
+        }
+    }
+}
+
+/// Collect PR #92-compatible 3-window `L16..=39` `[256][8]` descending-rank routing histograms
+/// over `examples` and write validated `windows.json` (`Observations`) to `out_path`.
+pub fn collect_growth_windows_over_examples(
+    model: &ModelWeights,
+    examples: &[LoadedTeacherExample],
+    base_sha256: String,
+    out_path: &Path,
+    dev: &Device,
+) -> Result<Observations> {
+    if examples.len() < 3 {
+        bail!(
+            "FAIL-CLOSED: --collect-growth-windows requires at least 3 disjoint examples to populate 3 consecutive windows, got {}",
+            examples.len()
+        );
+    }
+    let tracked_layers: Vec<usize> = (model.start_layer()..=model.end_layer())
+        .filter(|l| (GROWTH_LAYER_START..GROWTH_LAYER_END_EXCLUSIVE).contains(l))
+        .collect();
+    if tracked_layers.is_empty() {
+        bail!(
+            "FAIL-CLOSED: loaded model covers layers {}..={}, which has no routed growth layers in 16..=39",
+            model.start_layer(),
+            model.end_layer()
+        );
+    }
+
+    let collector = Arc::new(Mutex::new(RankHistogramCollector::new(tracked_layers)?));
+    model.set_growth_observer(Some(Arc::clone(&collector)));
+
+    let res = (|| -> Result<Observations> {
+        let total = examples.len();
+        for epoch in 0..3usize {
+            let start = epoch * total / 3;
+            let end = (epoch + 1) * total / 3;
+            let mut nll_sum = 0.0f64;
+            let mut nll_count = 0usize;
+            for ex in &examples[start..end] {
+                let logits = forward_example_logits(model, ex, dev)?;
+                let (_, ce_val, _) = qat_example_loss(&logits, ex, 1.0, 0.0, 1.0)?;
+                if ce_val.is_finite() && ce_val > 0.0 {
+                    nll_sum += ce_val;
+                    nll_count += 1;
+                }
+            }
+            let validation_nll = if nll_count > 0 {
+                (nll_sum / nll_count as f64).max(1e-6)
+            } else {
+                1.0
+            };
+            collector
+                .lock()
+                .expect("RankHistogramCollector")
+                .finish_window(epoch as u64, validation_nll)?;
+        }
+        let obs = collector
+            .lock()
+            .expect("RankHistogramCollector")
+            .write_windows_json(out_path, base_sha256)?;
+        Ok(obs)
+    })();
+
+    model.set_growth_observer(None);
+    res
+}
+
+/// Pure-Rust Zen 8 single-layer `256 -> 264` child-only training loop:
+/// 1. Fail-closed step-0 parity check (`max_abs_logit_error == 0.0`).
+/// 2. Trains ONLY the 16 child `Var`s (`8 * gate_up` + `8 * down`) with AdamW + KL-lock
+///    (ZERO base checkpoint parameter updates).
+/// 3. Fail-closed post-training exact rollback check (`rollback_max_abs_logit_error == 0.0`).
+/// 4. Exports BF16 `trained.safetensors` and audits against PR #92's exact `candidate` contract.
+#[allow(clippy::too_many_arguments)]
+pub fn run_growth_child_training_loop(
+    model: &ModelWeights,
+    sidecar: &GrowthSidecarRuntime,
+    pilot_dir: &Path,
+    trained_out_path: &Path,
+    examples: &[LoadedTeacherExample],
+    steps: usize,
+    batch_size: usize,
+    schedule: Schedule,
+    weight_decay: f64,
+    clip: f64,
+    ce_weight: f64,
+    kl_beta: f64,
+    kl_temp: f64,
+    checkpoint: bool,
+    head_chunk_tokens: usize,
+    seed: u64,
+) -> Result<GrowthTrainingTelemetry> {
+    let t_start = Instant::now();
+    let vars = sidecar.trainable_vars();
+    if vars.len() != NUM_GROWTH_CHILDREN * 2 {
+        bail!(
+            "FAIL-CLOSED: expected {} trainable child vars, got {}",
+            NUM_GROWTH_CHILDREN * 2,
+            vars.len()
+        );
+    }
+    let dev = vars[0].device().clone();
+
+    // 1. Fail-closed step-0 parity check before optimizer step 1.
+    let (parity, probe_idx, logits_disabled) =
+        verify_growth_step0_parity(model, sidecar, examples, &dev)?;
+    eprintln!(
+        "[zen7-qat growth] step-0 parity PASS: probe={} tokens={} max_abs_logit_error={:.1e} probe_child_tokens={:?}",
+        parity.probe_example_id,
+        parity.probe_tokens,
+        parity.max_abs_logit_error,
+        parity.probe_child_tokens
+    );
+
+    // 2. Child-only AdamW + KL-lock training loop (0 base weights trainable).
+    let mut m_buf: Vec<Var> = Vec::with_capacity(vars.len());
+    let mut v_buf: Vec<Var> = Vec::with_capacity(vars.len());
+    for var in &vars {
+        m_buf.push(Var::zeros(var.shape(), var.dtype(), var.device())?);
+        v_buf.push(Var::zeros(var.shape(), var.dtype(), var.device())?);
+    }
+    let adam_params = ParamsAdamW {
+        lr: schedule.rate(0),
+        weight_decay,
+        ..Default::default()
+    };
+
+    let n = examples.len();
+    let bs = batch_size.max(1).min(n);
+    let mut order: Vec<usize> = (0..n).collect();
+    let mut rng_state = seed ^ 0x9E37_79B9_7F4A_7C15;
+    let mut next_u64 = || -> u64 {
+        rng_state = rng_state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = rng_state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    };
+    let shuffle = |arr: &mut [usize], rng: &mut dyn FnMut() -> u64| {
+        for i in (1..arr.len()).rev() {
+            let j = (rng() as usize) % (i + 1);
+            arr.swap(i, j);
+        }
+    };
+    shuffle(&mut order, &mut next_u64);
+
+    let mut cursor = 0usize;
+    let mut initial_total_loss = 0.0f64;
+    let mut initial_ce_loss = 0.0f64;
+    let mut initial_kl_loss = 0.0f64;
+    let mut final_total_loss = 0.0f64;
+    let mut final_ce_loss = 0.0f64;
+    let mut final_kl_loss = 0.0f64;
+
+    for step in 0..steps {
+        let step_t0 = Instant::now();
+        let mut sums: Vec<Option<Tensor>> = vec![None; vars.len()];
+        let mut step_total = 0.0f64;
+        let mut step_ce = 0.0f64;
+        let mut step_kl = 0.0f64;
+
+        for _ in 0..bs {
+            if cursor >= n {
+                shuffle(&mut order, &mut next_u64);
+                cursor = 0;
+            }
+            let ex = &examples[order[cursor]];
+            cursor += 1;
+
+            let ce_cell = std::cell::Cell::new(0.0f64);
+            let kl_cell = std::cell::Cell::new(0.0f64);
+
+            let (loss_t, found): (Tensor, Vec<Option<Tensor>>) = if model.start_layer() > 0 {
+                let h_in = ex.load_hidden_state(&dev).with_context(|| {
+                    format!(
+                        "FAIL-CLOSED: partial-layer model (start_layer={}) requires cached hidden state for example '{}'",
+                        model.start_layer(),
+                        ex.meta.id
+                    )
+                })?;
+                let res = if checkpoint {
+                    model.checkpointed_grads_from_hidden_with_cotangent(
+                        &h_in,
+                        &vars,
+                        |m, x_last| {
+                            let (loss, cotangent, ce_v, kl_v) =
+                                qat_chunked_head_loss_and_cotangent(
+                                    m,
+                                    x_last,
+                                    ex,
+                                    ce_weight,
+                                    kl_beta,
+                                    kl_temp,
+                                    head_chunk_tokens,
+                                )?;
+                            ce_cell.set(ce_v);
+                            kl_cell.set(kl_v);
+                            Ok((loss, cotangent))
+                        },
+                    )?
+                } else {
+                    let logits = model.forward_train_from_hidden(&h_in)?;
+                    let (loss, ce_v, kl_v) =
+                        qat_example_loss(&logits, ex, ce_weight, kl_beta, kl_temp)?;
+                    ce_cell.set(ce_v);
+                    kl_cell.set(kl_v);
+                    let grads = loss.backward()?;
+                    let found = vars
+                        .iter()
+                        .map(|v| grads.get(v.as_tensor()).cloned())
+                        .collect();
+                    (loss, found)
+                };
+                drop(h_in);
+                res
+            } else {
+                let ids_t = Tensor::new(ex.example.ids.as_slice(), &dev)?.unsqueeze(0)?;
+                if checkpoint {
+                    model.checkpointed_grads_with_cotangent(&ids_t, &vars, |m, x_last| {
+                        let (loss, cotangent, ce_v, kl_v) = qat_chunked_head_loss_and_cotangent(
+                            m,
+                            x_last,
+                            ex,
+                            ce_weight,
+                            kl_beta,
+                            kl_temp,
+                            head_chunk_tokens,
+                        )?;
+                        ce_cell.set(ce_v);
+                        kl_cell.set(kl_v);
+                        Ok((loss, cotangent))
+                    })?
+                } else {
+                    let logits = model.forward_train(&ids_t)?;
+                    let (loss, ce_v, kl_v) =
+                        qat_example_loss(&logits, ex, ce_weight, kl_beta, kl_temp)?;
+                    ce_cell.set(ce_v);
+                    kl_cell.set(kl_v);
+                    let grads = loss.backward()?;
+                    let found = vars
+                        .iter()
+                        .map(|v| grads.get(v.as_tensor()).cloned())
+                        .collect();
+                    (loss, found)
+                }
+            };
+
+            let lv = loss_t.to_scalar::<f32>()? as f64;
+            if !lv.is_finite() {
+                sidecar.set_enabled(false);
+                bail!("FAIL-CLOSED: non-finite loss ({lv}) at growth step {step}");
+            }
+            step_total += lv;
+            step_ce += ce_cell.get();
+            step_kl += kl_cell.get();
+
+            for (dst, src) in sums.iter_mut().zip(found) {
+                if let Some(g) = src {
+                    let gf = g.to_dtype(DType::F32)?;
+                    *dst = Some(match dst.take() {
+                        Some(acc) => (acc + gf)?,
+                        None => gf,
+                    });
+                }
+            }
+            dev.synchronize()?;
+        }
+
+        let inv_bs = 1.0 / (bs as f64);
+        step_total *= inv_bs;
+        step_ce *= inv_bs;
+        step_kl *= inv_bs;
+
+        let mut grads: Vec<Tensor> = Vec::with_capacity(vars.len());
+        let mut sq_norm = 0.0f64;
+        for (sum, var) in sums.into_iter().zip(&vars) {
+            let g = match sum {
+                Some(s) => (s * inv_bs)?,
+                None => Tensor::zeros(var.shape(), DType::F32, var.device())?,
+            };
+            sq_norm += g.sqr()?.sum_all()?.to_scalar::<f32>()? as f64;
+            grads.push(g);
+        }
+        let grad_norm = sq_norm.sqrt();
+        if !grad_norm.is_finite() {
+            sidecar.set_enabled(false);
+            bail!("FAIL-CLOSED: non-finite grad_norm at growth step {step}");
+        }
+        let shrink = if clip > 0.0 && grad_norm > clip {
+            clip / grad_norm
+        } else {
+            1.0
+        };
+        let rate = schedule.rate(step);
+        let step_i32 = (step + 1) as i32;
+        let upd = Update {
+            lr: rate,
+            beta1: adam_params.beta1,
+            beta2: adam_params.beta2,
+            eps: adam_params.eps,
+            weight_decay: adam_params.weight_decay,
+            scale_m: 1.0 / (1.0 - adam_params.beta1.powi(step_i32)),
+            scale_v: 1.0 / (1.0 - adam_params.beta2.powi(step_i32)),
+            grad_scale: shrink,
+        };
+        for (((var, g), m), v) in vars.iter().zip(&grads).zip(&m_buf).zip(&v_buf) {
+            adamw(var, g, m, v, &upd)?;
+        }
+        dev.synchronize()?;
+
+        if step == 0 {
+            initial_total_loss = step_total;
+            initial_ce_loss = step_ce;
+            initial_kl_loss = step_kl;
+        }
+        final_total_loss = step_total;
+        final_ce_loss = step_ce;
+        final_kl_loss = step_kl;
+
+        if step == 0 || (step + 1) % 10 == 0 || step + 1 == steps {
+            eprintln!(
+                "[zen7-qat growth] step {:>4}/{} total={:.4} ce={:.4} kl={:.4} gnorm={:.3} lr={:.2e} ({:.2}s)",
+                step + 1,
+                steps,
+                step_total,
+                step_ce,
+                step_kl,
+                grad_norm,
+                rate,
+                step_t0.elapsed().as_secs_f64()
+            );
+        }
+    }
+
+    let training_child_tokens = sidecar.child_counts();
+
+    // 3. Measure post-training shift and verify exact rollback (`enabled == false`).
+    let probe_ex = &examples[probe_idx];
+    sidecar.set_enabled(true);
+    let logits_trained = forward_example_logits(model, probe_ex, &dev)?;
+    let trained_vs_base_max_abs_logit_diff =
+        max_abs_logit_diff(&logits_trained, &logits_disabled)?;
+
+    sidecar.set_enabled(false);
+    let logits_rollback = forward_example_logits(model, probe_ex, &dev)?;
+    let rollback_max_abs_logit_error = max_abs_logit_diff(&logits_rollback, &logits_disabled)?;
+    if rollback_max_abs_logit_error != 0.0 {
+        bail!(
+            "FAIL-CLOSED: growth rollback verification failed: rollback_max_abs_logit_error={rollback_max_abs_logit_error:e} (expected exact 0.0)"
+        );
+    }
+
+    // 4. Export trained 8-child BF16 sidecar and audit against PR #92's contract.
+    let trained_sha256 = sidecar.export_trained_children(trained_out_path)?;
+    let audit = verify_trained_children(pilot_dir, trained_out_path, false)?;
+    if audit.trained_sha256 != trained_sha256 {
+        bail!("FAIL-CLOSED: exported trained.safetensors digest mismatch during audit");
+    }
+
+    let metrics = QatRunMetrics {
+        steps,
+        initial_total_loss,
+        initial_ce_loss,
+        initial_kl_loss,
+        final_total_loss,
+        final_ce_loss,
+        final_kl_loss,
+        total_trust_region_clamps: 0,
+        elapsed_secs: t_start.elapsed().as_secs_f64(),
+    };
+
+    Ok(GrowthTrainingTelemetry {
+        schema_version: GROWTH_TELEMETRY_SCHEMA.to_string(),
+        organization: CANONICAL_ORGANIZATION.to_string(),
+        url: CANONICAL_URL.to_string(),
+        pilot_sha256: audit.pilot_sha256,
+        base_sha256: sidecar.pilot().base_sha256.clone(),
+        trained_sha256: audit.trained_sha256,
+        candidate_sha256: audit.candidate_sha256,
+        plan: sidecar.plan().clone(),
+        step0_parity_tokens: parity.probe_tokens,
+        step0_max_abs_logit_error: parity.max_abs_logit_error,
+        step0_probe_child_tokens: parity.probe_child_tokens,
+        training_child_tokens,
+        trained_vs_base_max_abs_logit_diff,
+        rollback_max_abs_logit_error,
+        rollback_exact: true,
+        children_changed: audit.children_changed,
+        all_children_changed: audit.all_children_changed,
+        metrics,
+    })
+}
+
+fn run_recover_growth_pilot(args: &RecoverArgs) -> Result<()> {
+    let t0 = Instant::now();
+    let pilot_dir = args
+        .growth_pilot
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("missing --growth-pilot"))?;
+    let device = select_device(&args.device)?;
+    let dtype = select_dtype(&args.dtype, &device)?;
+    let expected_base_sha = if args.student.is_dir() {
+        Some(identify_checkpoint(&args.student)?)
+    } else {
+        None
+    };
+    let loaded_pilot = load_growth_pilot(pilot_dir, expected_base_sha.as_deref(), &device)?;
+    let target_layer = loaded_pilot.pilot.plan.layer;
+
+    let start_layer = match args.from_hidden_layer {
+        Some(l) => {
+            if l == 0 {
+                bail!("--from-hidden-layer must be >= 1 (omit flag for full-model training)");
+            }
+            if l > target_layer {
+                bail!(
+                    "FAIL-CLOSED: --from-hidden-layer {l} > growth pilot target layer {target_layer}"
+                );
+            }
+            l
+        }
+        None => 0,
+    };
+
+    let examples = load_teacher_cache_for_start_layer(&args.teacher_cache, args.from_hidden_layer)?;
+    let num_experts = if args.student.is_dir() {
+        let cfg_raw = fs::read_to_string(args.student.join("config.json"))?;
+        let cfg: Zen7Config = serde_json::from_str(&cfg_raw)?;
+        cfg.text().num_experts
+    } else {
+        256usize
+    };
+
+    eprintln!(
+        "[zen7-qat growth] loading frozen student={} device={:?} dtype={:?} start_layer={start_layer} pilot={} target_layer={target_layer} examples={}",
+        args.student.display(),
+        device,
+        dtype,
+        pilot_dir.display(),
+        examples.len()
+    );
+
+    let train = Training::frozen_only(num_experts, device.clone());
+    let (model, _n_exp, _eos) = train.load(|| {
+        load_zen7_model_from_layer(
+            &args.student,
+            args.ple_gguf.as_deref(),
+            &device,
+            dtype,
+            start_layer,
+        )
+    })?;
+    if !train.adapter().modules.is_empty() {
+        bail!("FAIL-CLOSED: frozen_only growth load unexpectedly created base LoRA modules");
+    }
+
+    if let Some(ref windows_out) = args.collect_growth_windows {
+        let base_sha = expected_base_sha
+            .clone()
+            .unwrap_or_else(|| loaded_pilot.pilot.base_sha256.clone());
+        collect_growth_windows_over_examples(&model, &examples, base_sha, windows_out, &device)?;
+        eprintln!(
+            "[zen7-qat growth] wrote PR #92 rank-histogram windows to {}",
+            windows_out.display()
+        );
+    }
+
+    let sidecar = model.attach_growth_pilot(&loaded_pilot)?;
+    fs::create_dir_all(&args.out_dir)?;
+    let trained_path = args
+        .export_growth_children
+        .clone()
+        .unwrap_or_else(|| args.out_dir.join("trained.safetensors"));
+    let telemetry_path = args
+        .growth_telemetry_out
+        .clone()
+        .unwrap_or_else(|| args.out_dir.join("growth_telemetry.json"));
+
+    let schedule = Schedule {
+        peak: args.lr,
+        floor: args.lr * 0.1,
+        warmup: args.warmup_steps.min(args.steps.max(1)),
+        total: args.steps.max(1),
+    };
+
+    let telemetry = run_growth_child_training_loop(
+        &model,
+        &sidecar,
+        pilot_dir,
+        &trained_path,
+        &examples,
+        args.steps,
+        args.batch_size,
+        schedule,
+        args.weight_decay,
+        args.clip,
+        args.ce_weight,
+        args.kl_beta,
+        args.kl_temp,
+        args.checkpoint,
+        args.head_chunk_tokens,
+        args.seed,
+    )?;
+
+    let telemetry_json = serde_json::to_string_pretty(&telemetry)?;
+    validate_privacy_text(&telemetry_json)?;
+    if let Some(parent) = telemetry_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(&telemetry_path, &telemetry_json)?;
+    eprintln!(
+        "[zen7-qat growth] exported {} and {} in {:.1}s",
+        trained_path.display(),
+        telemetry_path.display(),
+        t0.elapsed().as_secs_f64()
+    );
+    println!("{telemetry_json}");
+    Ok(())
+}
+
 pub fn run_recover(args: &RecoverArgs) -> Result<()> {
+    if args.export_growth_children.is_some() && args.growth_pilot.is_none() {
+        bail!("FAIL-CLOSED: --export-growth-children requires --growth-pilot <PILOT_DIR>");
+    }
+    if args.growth_pilot.is_some() {
+        return run_recover_growth_pilot(args);
+    }
     let t0 = Instant::now();
     let device = select_device(&args.device)?;
     let dtype = select_dtype(&args.dtype, &device)?;
@@ -3196,6 +3908,19 @@ pub fn run_recover(args: &RecoverArgs) -> Result<()> {
         base_norms.len(),
         t0.elapsed().as_secs_f64()
     );
+
+    if let Some(ref windows_out) = args.collect_growth_windows {
+        let base_sha = if args.student.is_dir() {
+            identify_checkpoint(&args.student)?
+        } else {
+            crate::models::growth_sidecar::sha256_file_streaming(&args.student)?
+        };
+        collect_growth_windows_over_examples(&model, &examples, base_sha, windows_out, &device)?;
+        eprintln!(
+            "[zen7-qat recover] wrote PR #92 rank-histogram windows to {}",
+            windows_out.display()
+        );
+    }
 
     let schedule = Schedule {
         peak: args.lr,
@@ -5011,6 +5736,10 @@ mod tests {
             export_delta: None,
             export_compressed_delta: None,
             delta_prefix: "auto".to_string(),
+            collect_growth_windows: None,
+            growth_pilot: None,
+            export_growth_children: None,
+            growth_telemetry_out: None,
             seed: 20261225,
             device: "cpu".to_string(),
             dtype: "bf16".to_string(),
@@ -5726,6 +6455,753 @@ mod tests {
             "missing hidden key in teacher_hidden.safetensors must fail closed"
         );
 
+        Ok(())
+    }
+
+    /// Build a synthetic 40-layer, 256-expert, top-8 canonical 16-bit BF16 Zen 7 checkpoint
+    /// (persisting layers `38..=39` + `hyper_connection_mixer` + `lm_head` so `start_layer = 38`
+    /// runs on CPU in milliseconds while exercising PR #92's exact 40L / 256-expert / top-8
+    /// schema, `identify_checkpoint`, frozen Layer 39 backprop, and Layer 38 `256 -> 264` growth).
+    fn write_zen8_growth_bf16_fixture(
+        dir: &Path,
+        parents: &[usize; 8],
+    ) -> Result<(Zen7Config, Tensor, Tensor)> {
+        use crate::models::zen7_config::manifest;
+        use rand::{rngs::StdRng, Rng, SeedableRng};
+
+        let text: crate::models::zen7_config::TextConfig = serde_json::from_value(json!({
+            "hidden_size": 16,
+            "num_hidden_layers": 40,
+            "layer_types": vec!["full_attention"; 40],
+            "hc_count": 2,
+            "hc_lowrank": 4,
+            "head_dim": 8,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 1,
+            "linear_key_head_dim": 8,
+            "linear_value_head_dim": 8,
+            "linear_num_key_heads": 1,
+            "linear_num_value_heads": 2,
+            "linear_conv_kernel_dim": 4,
+            "num_experts": 256,
+            "num_experts_per_tok": 8,
+            "moe_intermediate_size": 4,
+            "shared_expert_intermediate_size": 4,
+            "vocab_size": 32,
+            "rms_norm_eps": 1e-6,
+            "max_position_embeddings": 256,
+            "indexer_budget": 64,
+            "indexer_n_heads": 1,
+            "indexer_head_dim": 8,
+            "indexer_kv_heads": 1,
+            "indexer_compress_ratio": 1,
+            "rope_parameters": {
+                "rope_theta": 10000.0,
+                "partial_rotary_factor": 1.0,
+                "mrope_section": [2, 1, 1],
+                "rope_type": "default"
+            },
+            "ple_layer_ids": [],
+            "ngram_size": 3,
+            "heads_per_ngram": 2,
+            "ple_embed_dim": 16,
+            "ple_conv_kernel_size": 4,
+            "split_ngram_parts": 4,
+            "ngram_vocab_size_base": 13,
+            "make_ngram_vocab_size_divisible_by": 16,
+            "eos_token_id": 9
+        }))?;
+
+        let cfg_json = json!({
+            "architectures": ["Qwen4MoeForConditionalGeneration"],
+            "model_type": "qwen4_moe",
+            "quantization_config": null,
+            "text_config": text,
+        });
+        fs::write(
+            dir.join("config.json"),
+            serde_json::to_string_pretty(&cfg_json)?,
+        )?;
+        let cfg: Zen7Config = serde_json::from_value(cfg_json)?;
+
+        let dev = Device::Cpu;
+        let mut rng = StdRng::seed_from_u64(0x2E08_6807);
+        let mut uniform = |n: usize, lo: f32, hi: f32| -> Vec<f32> {
+            (0..n).map(|_| rng.random_range(lo..hi)).collect()
+        };
+
+        let mut tensors: HashMap<String, Tensor> = HashMap::new();
+        for e in manifest(&text)? {
+            let name = e.name.as_str();
+            if name.ends_with(".weight_scale_inv")
+                || name.ends_with(".weight_scale")
+                || name.ends_with(".weight_scale_2")
+                || name.ends_with(".input_scale")
+                || name.contains(".mlp.experts.")
+                || name.contains("embed_tokens")
+            {
+                continue;
+            }
+            if let Some((_, rest)) = name.split_once("layers.") {
+                if let Some((l_str, _)) = rest.split_once('.') {
+                    if let Ok(l_idx) = l_str.parse::<usize>() {
+                        if l_idx < 38 {
+                            continue;
+                        }
+                    }
+                }
+            }
+            let n: usize = e.shape.iter().product();
+            let fan_in = *e.shape.last().unwrap_or(&1) as f32;
+            let t = if name == "model.language_model.layers.38.mlp.gate.weight" {
+                // Concentrate Layer-38 router logits strongly onto the 8 declared parents with
+                // distinct channel orientations so every parent appears across all 8 ranks.
+                let mut w = vec![0.0f32; 256 * 16];
+                for (j, &p) in parents.iter().enumerate() {
+                    for c in 0..16 {
+                        let phase = ((c + j * 2) % 8) as f32;
+                        w[p * 16 + c] = 8.0 - phase;
+                    }
+                }
+                Tensor::from_vec(w, (256, 16), &dev)?.to_dtype(DType::BF16)?
+            } else if e.shape.len() == 1 {
+                Tensor::from_vec(uniform(n, -0.1, 0.1), e.shape.as_slice(), &dev)?
+                    .to_dtype(DType::BF16)?
+            } else {
+                let a = 0.5 / fan_in.sqrt();
+                Tensor::from_vec(uniform(n, -a, a), e.shape.as_slice(), &dev)?
+                    .to_dtype(DType::BF16)?
+            };
+            tensors.insert(e.name, t);
+        }
+
+        let mut l38_gate_up_ret = None;
+        let mut l38_down_ret = None;
+        for l in 38..=39usize {
+            let gate_up = Tensor::from_vec(uniform(256 * 8 * 16, -0.25, 0.25), (256, 8, 16), &dev)?
+                .to_dtype(DType::BF16)?;
+            let down = Tensor::from_vec(uniform(256 * 16 * 4, -0.25, 0.25), (256, 16, 4), &dev)?
+                .to_dtype(DType::BF16)?;
+            if l == 38 {
+                l38_gate_up_ret = Some(gate_up.clone());
+                l38_down_ret = Some(down.clone());
+            }
+            tensors.insert(
+                format!("model.language_model.layers.{l}.mlp.experts.gate_up_proj"),
+                gate_up,
+            );
+            tensors.insert(
+                format!("model.language_model.layers.{l}.mlp.experts.down_proj"),
+                down,
+            );
+        }
+
+        let shard = "model-00001-of-00001.safetensors";
+        hanzo_ml::safetensors::save(&tensors, dir.join(shard))?;
+        let mut weight_map = serde_json::Map::new();
+        for k in tensors.keys() {
+            weight_map.insert(k.clone(), json!(shard));
+        }
+        fs::write(
+            dir.join("model.safetensors.index.json"),
+            serde_json::to_string_pretty(&json!({
+                "metadata": { "format": "pt" },
+                "weight_map": weight_map,
+            }))?,
+        )?;
+        Ok((
+            cfg,
+            l38_gate_up_ret.expect("L38 gate_up"),
+            l38_down_ret.expect("L38 down"),
+        ))
+    }
+
+    fn build_synthetic_growth_examples(
+        model: &ModelWeights,
+        count: usize,
+        seq_len: usize,
+        seed: u64,
+        dev: &Device,
+    ) -> Result<Vec<LoadedTeacherExample>> {
+        use rand::{rngs::StdRng, Rng, SeedableRng};
+
+        let mut rng = StdRng::seed_from_u64(seed);
+        let mut examples = Vec::with_capacity(count);
+        for idx in 0..count {
+            let mut h_vals = Vec::with_capacity(seq_len * 2 * 16);
+            for tok in 0..seq_len {
+                let hot = (tok + idx * 3) % 16;
+                for _stream in 0..2 {
+                    for c in 0..16 {
+                        let base = if c == hot { 2.5 } else { rng.random_range(-0.4..0.4) };
+                        h_vals.push(base);
+                    }
+                }
+            }
+            let h_in = Tensor::from_vec(h_vals, (1, seq_len, 2, 16), dev)?.to_dtype(DType::BF16)?;
+            let teacher_logits = model.forward_train_from_hidden(&h_in)?;
+            let ids: Vec<u32> = (0..seq_len)
+                .map(|t| ((t * 5 + idx * 7 + 1) % 32) as u32)
+                .collect();
+            let prompt_len = 2usize;
+            let mut learn = vec![false; seq_len];
+            for flag in learn.iter_mut().skip(prompt_len) {
+                *flag = true;
+            }
+            let target_positions: Vec<u32> =
+                (prompt_len..seq_len).map(|t| (t - 1) as u32).collect();
+            let target_ids: Vec<u32> = ids[prompt_len..].to_vec();
+            let pos_t = Tensor::new(target_positions.as_slice(), dev)?;
+            let picked = teacher_logits
+                .squeeze(0)?
+                .to_dtype(DType::F32)?
+                .index_select(&pos_t, 0)?;
+            let lp = hanzo_nn::ops::log_softmax(&picked, D::Minus1)?;
+            let (m, vocab) = lp.dims2()?;
+            let flat = lp.flatten_all()?.to_vec1::<f32>()?;
+            let k = 8.min(vocab);
+            let mut topk_ids = Vec::with_capacity(m * k);
+            let mut topk_log_probs = Vec::with_capacity(m * k);
+            for r in 0..m {
+                let (ti, tl) = extract_top_k_from_log_probs(&flat[r * vocab..(r + 1) * vocab], k);
+                topk_ids.extend_from_slice(&ti);
+                topk_log_probs.extend_from_slice(&tl);
+            }
+            examples.push(LoadedTeacherExample {
+                meta: CachedExampleMeta {
+                    index: idx,
+                    id: format!("growth_ex_{idx}"),
+                    category: "growth".into(),
+                    prompt: "p".into(),
+                    completion: "c".into(),
+                    ids: ids.clone(),
+                    prompt_len,
+                    learned_len: target_ids.len(),
+                    top_k: k,
+                    topk_ids_key: String::new(),
+                    topk_log_probs_key: String::new(),
+                    hidden_key: None,
+                    use_kl: true,
+                    kl_lock: idx % 3 == 2,
+                },
+                example: Example { ids, learn },
+                target_positions,
+                target_ids,
+                topk_ids,
+                topk_log_probs,
+                top_k: k,
+                hidden_state: Some(h_in),
+                hidden_mmap: None,
+                hidden_key: None,
+            });
+        }
+        Ok(examples)
+    }
+
+    fn stage_synthetic_pilot_dir(
+        pilot_dir: &Path,
+        base_sha256: &str,
+        plan: &Plan,
+        l38_gate_up: &Tensor,
+        l38_down: &Tensor,
+    ) -> Result<()> {
+        use crate::models::growth_sidecar::{
+            sha256_bytes, write_children_safetensors, Pilot, GROWTH_SCHEMA,
+        };
+
+        fs::create_dir_all(pilot_dir)?;
+        let gu_rows: Vec<Tensor> = plan
+            .parents
+            .iter()
+            .map(|&p| l38_gate_up.get(p))
+            .collect::<hanzo_ml::Result<Vec<_>>>()?;
+        let dn_rows: Vec<Tensor> = plan
+            .parents
+            .iter()
+            .map(|&p| l38_down.get(p))
+            .collect::<hanzo_ml::Result<Vec<_>>>()?;
+        let child_gu = Tensor::stack(&gu_rows, 0)?.contiguous()?;
+        let child_dn = Tensor::stack(&dn_rows, 0)?.contiguous()?;
+        let children_sha256 =
+            write_children_safetensors(&pilot_dir.join("children.safetensors"), &child_gu, &child_dn)?;
+
+        let pilot = Pilot {
+            schema: GROWTH_SCHEMA.to_string(),
+            base_sha256: base_sha256.to_string(),
+            observations_sha256: sha256_bytes(b"synthetic-observations"),
+            plan: plan.clone(),
+            children_sha256,
+        };
+        fs::write(
+            pilot_dir.join("pilot.json"),
+            serde_json::to_string_pretty(&pilot)?,
+        )?;
+        Ok(())
+    }
+
+    fn tensor_bf16_raw_bits(t: &Tensor) -> Result<Vec<u16>> {
+        let vals = t
+            .to_device(&Device::Cpu)?
+            .to_dtype(DType::BF16)?
+            .flatten_all()?
+            .to_vec1::<half::bf16>()?;
+        Ok(vals.into_iter().map(half::bf16::to_bits).collect())
+    }
+
+    #[test]
+    fn test_zen8_growth_bf16_step0_parity_child_only_updates_and_exact_rollback() -> Result<()> {
+        let dev = Device::Cpu;
+        let parents = [17usize, 0, 5, 244, 11, 4, 12, 255];
+        let child_from_rank = [1usize, 2, 3, 4, 5, 6, 7, 4];
+        let plan = Plan {
+            layer: 38,
+            parents,
+            child_from_rank,
+        };
+
+        let tmp = tempfile::tempdir()?;
+        let ckpt_dir = tmp.path().join("base_bf16");
+        let pilot_dir = tmp.path().join("pilot");
+        let windows_path = tmp.path().join("windows.json");
+        let trained_path = tmp.path().join("trained.safetensors");
+        fs::create_dir_all(&ckpt_dir)?;
+
+        let (_cfg, l38_gu, l38_dn) = write_zen8_growth_bf16_fixture(&ckpt_dir, &parents)?;
+        let base_sha = identify_checkpoint(&ckpt_dir)?;
+        stage_synthetic_pilot_dir(&pilot_dir, &base_sha, &plan, &l38_gu, &l38_dn)?;
+
+        // Load frozen-only BF16 model starting at Layer 38 (L38 growth + L39 frozen + head + lm_head).
+        let train = Training::frozen_only(256, dev.clone());
+        let (model, _, _) = train.load(|| {
+            load_zen7_model_from_layer(&ckpt_dir, None, &dev, DType::BF16, 38)
+        })?;
+        assert!(
+            train.adapter().modules.is_empty(),
+            "frozen_only must create 0 base LoRA modules"
+        );
+
+        let examples = build_synthetic_growth_examples(&model, 6, 32, 0x1729, &dev)?;
+
+        // 1. Collect PR #92 rank histograms across L38..=39 and verify windows.json contract.
+        let obs = collect_growth_windows_over_examples(
+            &model,
+            &examples,
+            base_sha.clone(),
+            &windows_path,
+            &dev,
+        )?;
+        let parsed_obs: Observations = serde_json::from_slice(&fs::read(&windows_path)?)?;
+        assert_eq!(parsed_obs.base_sha256, base_sha);
+        assert_eq!(parsed_obs.windows.len(), 3);
+        for (w_a, w_b) in obs.windows.iter().zip(parsed_obs.windows.iter()) {
+            assert_eq!(w_a.tokens, w_b.tokens);
+            assert!(w_b.tokens > 0);
+            for l in &w_b.layers {
+                for r in 0..8 {
+                    let col_sum: u64 = l.rank_counts.iter().map(|row| row[r]).sum();
+                    assert_eq!(col_sum, w_b.tokens);
+                }
+            }
+        }
+
+        // Snapshot untouched base expert banks on both L38 and L39 before attaching/training.
+        let (b38_g0, b38_u0, b38_d0) = model.base_routed_expert_banks(38)?;
+        let (b39_g0, b39_u0, b39_d0) = model.base_routed_expert_banks(39)?;
+        let snap38 = (
+            tensor_bf16_raw_bits(&b38_g0)?,
+            tensor_bf16_raw_bits(&b38_u0)?,
+            tensor_bf16_raw_bits(&b38_d0)?,
+        );
+        let snap39 = (
+            tensor_bf16_raw_bits(&b39_g0)?,
+            tensor_bf16_raw_bits(&b39_u0)?,
+            tensor_bf16_raw_bits(&b39_d0)?,
+        );
+        let base_probe_logits = forward_example_logits(&model, &examples[0], &dev)?;
+
+        // 2. Attach pilot, run step-0 parity + AdamW/KL-lock child-only training + rollback + export.
+        let loaded = load_growth_pilot(&pilot_dir, Some(&base_sha), &dev)?;
+        let sidecar = model.attach_growth_pilot(&loaded)?;
+
+        let schedule = Schedule {
+            peak: 0.05,
+            floor: 0.01,
+            warmup: 1,
+            total: 4,
+        };
+        let telemetry = run_growth_child_training_loop(
+            &model,
+            &sidecar,
+            &pilot_dir,
+            &trained_path,
+            &examples,
+            4,
+            2,
+            schedule,
+            0.0,
+            1.0,
+            1.0,
+            1.0,
+            1.0,
+            false,
+            DEFAULT_HEAD_CHUNK_TOKENS,
+            20261225,
+        )?;
+
+        // Step-0 parity MUST be exact 0.0.
+        assert_eq!(telemetry.step0_max_abs_logit_error, 0.0);
+        // Rollback MUST be exact 0.0 (disabled sidecar matches untouched base model bit-for-bit).
+        assert_eq!(telemetry.rollback_max_abs_logit_error, 0.0);
+        assert!(telemetry.rollback_exact);
+        let rollback_probe_logits = forward_example_logits(&model, &examples[0], &dev)?;
+        assert_eq!(max_abs_logit_diff(&rollback_probe_logits, &base_probe_logits)?, 0.0);
+
+        // Training genuinely moved logits and updated ALL 8 children.
+        assert!(
+            telemetry.trained_vs_base_max_abs_logit_diff > 0.0,
+            "trained child sidecar must change logits vs base"
+        );
+        assert!(
+            telemetry.training_child_tokens.iter().all(|&c| c > 0),
+            "expected all 8 children to receive training traffic: {:?}",
+            telemetry.training_child_tokens
+        );
+        assert!(
+            telemetry.all_children_changed,
+            "expected all 8 children to update: {:?}",
+            telemetry.children_changed
+        );
+
+        // ZERO base parameters changed on L38 or L39.
+        let (b38_g1, b38_u1, b38_d1) = model.base_routed_expert_banks(38)?;
+        let (b39_g1, b39_u1, b39_d1) = model.base_routed_expert_banks(39)?;
+        assert_eq!(snap38.0, tensor_bf16_raw_bits(&b38_g1)?);
+        assert_eq!(snap38.1, tensor_bf16_raw_bits(&b38_u1)?);
+        assert_eq!(snap38.2, tensor_bf16_raw_bits(&b38_d1)?);
+        assert_eq!(snap39.0, tensor_bf16_raw_bits(&b39_g1)?);
+        assert_eq!(snap39.1, tensor_bf16_raw_bits(&b39_u1)?);
+        assert_eq!(snap39.2, tensor_bf16_raw_bits(&b39_d1)?);
+
+        // Exported trained.safetensors passes PR #92's strict candidate contract (require_all_changed = true).
+        let audit = verify_trained_children(&pilot_dir, &trained_path, true)?;
+        assert_eq!(audit.trained_sha256, telemetry.trained_sha256);
+        assert_eq!(audit.candidate_sha256, telemetry.candidate_sha256);
+
+        // Reload trained.safetensors into a fresh model and verify bit-exact parity with trained logits.
+        sidecar.set_enabled(true);
+        let trained_probe_logits = forward_example_logits(&model, &examples[0], &dev)?;
+        let (replay_model, _, _) =
+            load_zen7_model_from_layer(&ckpt_dir, None, &dev, DType::BF16, 38)?;
+        let replay_sidecar = replay_model.attach_growth_pilot(&loaded)?;
+        replay_sidecar.load_trained_children(&trained_path, &audit.trained_sha256)?;
+        replay_sidecar.set_enabled(true);
+        let replay_probe_logits = forward_example_logits(&replay_model, &examples[0], &dev)?;
+        assert_eq!(
+            max_abs_logit_diff(&replay_probe_logits, &trained_probe_logits)?,
+            0.0,
+            "reloaded trained.safetensors must reproduce trained BF16 logits bit-for-bit"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_zen8_growth_step0_parity_fails_closed_on_perturbed_child() -> Result<()> {
+        let dev = Device::Cpu;
+        let parents = [17usize, 0, 5, 244, 11, 4, 12, 255];
+        let plan = Plan {
+            layer: 38,
+            parents,
+            child_from_rank: [1, 2, 3, 4, 5, 6, 7, 4],
+        };
+        let tmp = tempfile::tempdir()?;
+        let ckpt_dir = tmp.path().join("base_bf16");
+        let pilot_dir = tmp.path().join("pilot");
+        fs::create_dir_all(&ckpt_dir)?;
+
+        let (_cfg, l38_gu, l38_dn) = write_zen8_growth_bf16_fixture(&ckpt_dir, &parents)?;
+        let base_sha = identify_checkpoint(&ckpt_dir)?;
+        stage_synthetic_pilot_dir(&pilot_dir, &base_sha, &plan, &l38_gu, &l38_dn)?;
+
+        let (model, _, _) = load_zen7_model_from_layer(&ckpt_dir, None, &dev, DType::BF16, 38)?;
+        let examples = build_synthetic_growth_examples(&model, 1, 16, 0x2026, &dev)?;
+        let loaded = load_growth_pilot(&pilot_dir, Some(&base_sha), &dev)?;
+        let sidecar = model.attach_growth_pilot(&loaded)?;
+
+        // Perturb child 0's down_proj before step 0 -> parity check MUST fail closed and disable.
+        let vars = sidecar.trainable_vars();
+        let perturbed = (vars[8].as_tensor() + 1.0f64)?;
+        vars[8].set(&perturbed)?;
+        assert!(verify_growth_step0_parity(&model, &sidecar, &examples, &dev).is_err());
+        assert!(
+            !sidecar.is_enabled(),
+            "failed step-0 parity check must leave growth sidecar disabled"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_zen8_growth_bf16_checkpointed_backward_parity_and_no_double_count() -> Result<()> {
+        let dev = Device::Cpu;
+        let parents = [17usize, 0, 5, 244, 11, 4, 12, 255];
+        let plan = Plan {
+            layer: 38,
+            parents,
+            child_from_rank: [1, 2, 3, 4, 5, 6, 7, 4],
+        };
+        let tmp = tempfile::tempdir()?;
+        let ckpt_dir = tmp.path().join("base_bf16");
+        let pilot_dir = tmp.path().join("pilot");
+        let trained_path = tmp.path().join("trained_ckpt.safetensors");
+        let trained_eager_path = tmp.path().join("trained_eager.safetensors");
+        fs::create_dir_all(&ckpt_dir)?;
+
+        let (_cfg, l38_gu, l38_dn) = write_zen8_growth_bf16_fixture(&ckpt_dir, &parents)?;
+        let base_sha = identify_checkpoint(&ckpt_dir)?;
+        stage_synthetic_pilot_dir(&pilot_dir, &base_sha, &plan, &l38_gu, &l38_dn)?;
+
+        let train_ckpt = Training::frozen_only(256, dev.clone());
+        let (model_ckpt, _, _) = train_ckpt.load(|| {
+            load_zen7_model_from_layer(&ckpt_dir, None, &dev, DType::BF16, 38)
+        })?;
+        let train_eager = Training::frozen_only(256, dev.clone());
+        let (model_eager, _, _) = train_eager.load(|| {
+            load_zen7_model_from_layer(&ckpt_dir, None, &dev, DType::BF16, 38)
+        })?;
+
+        let examples = build_synthetic_growth_examples(&model_ckpt, 2, 24, 0xCAFE, &dev)?;
+        let loaded = load_growth_pilot(&pilot_dir, Some(&base_sha), &dev)?;
+        let sc_ckpt = model_ckpt.attach_growth_pilot(&loaded)?;
+        let sc_eager = model_eager.attach_growth_pilot(&loaded)?;
+
+        let sched = Schedule {
+            peak: 0.05,
+            floor: 0.01,
+            warmup: 1,
+            total: 2,
+        };
+        let tel_ckpt = run_growth_child_training_loop(
+            &model_ckpt,
+            &sc_ckpt,
+            &pilot_dir,
+            &trained_path,
+            &examples,
+            2,
+            2,
+            sched.clone(),
+            0.0,
+            1.0,
+            1.0,
+            1.0,
+            1.0,
+            true,
+            8,
+            42,
+        )?;
+        let tel_eager = run_growth_child_training_loop(
+            &model_eager,
+            &sc_eager,
+            &pilot_dir,
+            &trained_eager_path,
+            &examples,
+            2,
+            2,
+            sched,
+            0.0,
+            1.0,
+            1.0,
+            1.0,
+            1.0,
+            false,
+            8,
+            42,
+        )?;
+
+        assert_eq!(tel_ckpt.step0_max_abs_logit_error, 0.0);
+        assert_eq!(tel_ckpt.rollback_max_abs_logit_error, 0.0);
+        assert!(tel_ckpt.all_children_changed);
+        // Checkpointed backward recomputation MUST NOT double-count child_counts!
+        assert_eq!(
+            tel_ckpt.training_child_tokens, tel_eager.training_child_tokens,
+            "checkpointed backward must not double-count growth child tokens"
+        );
+        verify_trained_children(&pilot_dir, &trained_path, true)?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_zen8_growth_cli_flag_parsing() -> Result<()> {
+        let cli = Cli::try_parse_from([
+            "zen7-qat",
+            "recover",
+            "--student",
+            "/tmp/base",
+            "--teacher-cache",
+            "/tmp/teacher",
+            "--out-dir",
+            "/tmp/out",
+            "--collect-growth-windows",
+            "/tmp/windows.json",
+            "--growth-pilot",
+            "/tmp/pilot",
+            "--export-growth-children",
+            "/tmp/trained.safetensors",
+            "--growth-telemetry-out",
+            "/tmp/telemetry.json",
+        ])?;
+        let Commands::Recover(args) = cli.command else {
+            bail!("expected Recover command");
+        };
+        assert_eq!(
+            args.collect_growth_windows.as_deref(),
+            Some(Path::new("/tmp/windows.json"))
+        );
+        assert_eq!(args.growth_pilot.as_deref(), Some(Path::new("/tmp/pilot")));
+        assert_eq!(
+            args.export_growth_children.as_deref(),
+            Some(Path::new("/tmp/trained.safetensors"))
+        );
+        assert_eq!(
+            args.growth_telemetry_out.as_deref(),
+            Some(Path::new("/tmp/telemetry.json"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_zen8_growth_run_recover_cli_end_to_end() -> Result<()> {
+        let dev = Device::Cpu;
+        let parents = [17usize, 0, 5, 244, 11, 4, 12, 255];
+        let plan = Plan {
+            layer: 38,
+            parents,
+            child_from_rank: [1, 2, 3, 4, 5, 6, 7, 4],
+        };
+        let tmp = tempfile::tempdir()?;
+        let ckpt_dir = tmp.path().join("base_bf16");
+        let pilot_dir = tmp.path().join("pilot");
+        let cache_dir = tmp.path().join("teacher_cache");
+        let out_dir = tmp.path().join("growth_out");
+        let windows_out = tmp.path().join("collected_windows.json");
+        let trained_out = out_dir.join("trained_children.safetensors");
+        let telemetry_out = out_dir.join("telemetry.json");
+        fs::create_dir_all(&ckpt_dir)?;
+        fs::create_dir_all(&cache_dir)?;
+
+        let (_cfg, l38_gu, l38_dn) = write_zen8_growth_bf16_fixture(&ckpt_dir, &parents)?;
+        let base_sha = identify_checkpoint(&ckpt_dir)?;
+        stage_synthetic_pilot_dir(&pilot_dir, &base_sha, &plan, &l38_gu, &l38_dn)?;
+
+        // Write a real teacher cache on disk (manifest.json + teacher_logits.safetensors + teacher_hidden.safetensors).
+        let (base_model, _, _) =
+            load_zen7_model_from_layer(&ckpt_dir, None, &dev, DType::BF16, 38)?;
+        let examples = build_synthetic_growth_examples(&base_model, 3, 24, 0x9392, &dev)?;
+        let mut logits_map: HashMap<String, Tensor> = HashMap::new();
+        let mut hidden_map: HashMap<String, Tensor> = HashMap::new();
+        let mut meta_list: Vec<CachedExampleMeta> = Vec::with_capacity(examples.len());
+        let mut total_learned = 0usize;
+        for (i, ex) in examples.iter().enumerate() {
+            let m = ex.target_positions.len();
+            let k = ex.top_k;
+            let ids_key = format!("ex_{i}.topk_ids");
+            let lps_key = format!("ex_{i}.topk_log_probs");
+            let h_key = format!("h_start_{i}");
+            logits_map.insert(
+                ids_key.clone(),
+                Tensor::from_slice(&ex.topk_ids, (m, k), &dev)?,
+            );
+            logits_map.insert(
+                lps_key.clone(),
+                Tensor::from_slice(&ex.topk_log_probs, (m, k), &dev)?,
+            );
+            hidden_map.insert(
+                h_key.clone(),
+                ex.hidden_state.as_ref().expect("in-mem hidden").clone(),
+            );
+            total_learned += m;
+            let mut meta = ex.meta.clone();
+            meta.topk_ids_key = ids_key;
+            meta.topk_log_probs_key = lps_key;
+            meta.hidden_key = Some(h_key);
+            meta_list.push(meta);
+        }
+        hanzo_ml::safetensors::save(&logits_map, cache_dir.join("teacher_logits.safetensors"))?;
+        hanzo_ml::safetensors::save(&hidden_map, cache_dir.join(TEACHER_HIDDEN_FILE))?;
+        let manifest = TeacherCacheManifest {
+            schema_version: TEACHER_CACHE_SCHEMA.to_string(),
+            organization: CANONICAL_ORGANIZATION.to_string(),
+            url: CANONICAL_URL.to_string(),
+            top_k: 8,
+            num_examples: meta_list.len(),
+            total_learned_tokens: total_learned,
+            cached_hidden_layer: Some(37),
+            hidden_start_layer: Some(38),
+            hidden_file: Some(TEACHER_HIDDEN_FILE.to_string()),
+            examples: meta_list,
+        };
+        fs::write(
+            cache_dir.join("manifest.json"),
+            serde_json::to_string_pretty(&manifest)?,
+        )?;
+
+        // Fail-closed: --export-growth-children without --growth-pilot must error.
+        let mut bad_args = RecoverArgs {
+            student: ckpt_dir.clone(),
+            ple_gguf: None,
+            teacher_cache: cache_dir.clone(),
+            out_dir: out_dir.clone(),
+            layers: "38..=39".to_string(),
+            from_hidden_layer: Some(38),
+            rank: 2,
+            alpha: 4.0,
+            steps: 2,
+            batch_size: 2,
+            lr: 0.05,
+            warmup_steps: 1,
+            kl_beta: 1.0,
+            kl_temp: 1.0,
+            ce_weight: 1.0,
+            weight_decay: 0.0,
+            clip: 1.0,
+            max_rel_frob: 0.0,
+            attention: false,
+            shared: false,
+            linear_attn_out: false,
+            moe_gate: false,
+            routed: false,
+            checkpoint: true,
+            head_chunk_tokens: 8,
+            export_delta: None,
+            export_compressed_delta: None,
+            delta_prefix: "auto".to_string(),
+            collect_growth_windows: Some(windows_out.clone()),
+            growth_pilot: None,
+            export_growth_children: Some(trained_out.clone()),
+            growth_telemetry_out: Some(telemetry_out.clone()),
+            seed: 20261225,
+            device: "cpu".to_string(),
+            dtype: "bf16".to_string(),
+        };
+        assert!(run_recover(&bad_args).is_err());
+
+        // Full CLI run with --growth-pilot + --export-growth-children + --collect-growth-windows.
+        bad_args.growth_pilot = Some(pilot_dir.clone());
+        run_recover(&bad_args)?;
+
+        assert!(windows_out.is_file());
+        assert!(trained_out.is_file());
+        assert!(telemetry_out.is_file());
+
+        let parsed_obs: Observations = serde_json::from_slice(&fs::read(&windows_out)?)?;
+        assert_eq!(parsed_obs.base_sha256, base_sha);
+        assert_eq!(parsed_obs.windows.len(), 3);
+
+        let tel: GrowthTrainingTelemetry = serde_json::from_slice(&fs::read(&telemetry_out)?)?;
+        assert_eq!(tel.step0_max_abs_logit_error, 0.0);
+        assert_eq!(tel.rollback_max_abs_logit_error, 0.0);
+        assert!(tel.rollback_exact);
+        assert!(tel.all_children_changed);
+        assert!(tel.training_child_tokens.iter().all(|&c| c > 0));
+        verify_trained_children(&pilot_dir, &trained_out, true)?;
         Ok(())
     }
 }

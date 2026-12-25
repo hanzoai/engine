@@ -694,6 +694,17 @@ pub(crate) struct FusedMoe {
     shexp_gate_had: Option<Arc<DeviceHadamard>>,
     shexp_up_had: Option<Arc<DeviceHadamard>>,
     shexp_down_had: Option<Arc<DeviceHadamard>>,
+    /// Lock-free guard: `false` unless a Zen 8 growth sidecar or rank-histogram observer is
+    /// attached to this MoE block.
+    has_growth_hooks: std::sync::atomic::AtomicBool,
+    /// Opt-in Zen 8 single-layer `256 -> 264` child expert sidecar (`plan.layer` only).
+    growth_sidecar: std::sync::Mutex<
+        Option<Arc<crate::models::growth_sidecar::GrowthSidecarRuntime>>,
+    >,
+    /// Opt-in Zen 8 `[256][8]` descending-rank routing histogram collector (`L16..=39`).
+    growth_observer: std::sync::Mutex<
+        Option<Arc<std::sync::Mutex<crate::models::growth_sidecar::RankHistogramCollector>>>,
+    >,
 }
 
 /// `silu(g) · u` in f32 with one rounding to `dtype` (`triton_poi_fused_mul_silu_slice_0`, and
@@ -794,7 +805,92 @@ impl FusedMoe {
             shexp_gate_had: None,
             shexp_up_had: None,
             shexp_down_had: None,
+            has_growth_hooks: std::sync::atomic::AtomicBool::new(false),
+            growth_sidecar: std::sync::Mutex::new(None),
+            growth_observer: std::sync::Mutex::new(None),
         })
+    }
+
+    pub(crate) fn with_layer(mut self, layer: usize) -> Self {
+        self.layer = layer;
+        self
+    }
+
+    /// Extract the base routed expert weight banks `(gate, up, down)` as read-only tensors
+    /// (`[E, I, H]`, `[E, I, H]`, `[E, H, I]`) without mutating any base weights.
+    pub(crate) fn base_routed_expert_banks(&self) -> Result<(Tensor, Tensor, Tensor)> {
+        match &self.banks {
+            Banks::Quant([gate, up, down]) => Ok((
+                gate.dequantize_w()?,
+                up.dequantize_w()?,
+                down.dequantize_w()?,
+            )),
+            Banks::Gguf([gate_bank, up_bank, down_bank]) => Ok((
+                gate_bank.qmatmul().dequantize_f16()?,
+                up_bank.qmatmul().dequantize_f16()?,
+                down_bank.qmatmul().dequantize_f16()?,
+            )),
+            Banks::Nvfp4Fused(_) => {
+                hanzo_ml::bail!(
+                    "Zen 8 growth sidecar requires non-fused BF16/Quant expert banks, not Nvfp4Fused"
+                )
+            }
+        }
+    }
+
+    /// Attach or clear an opt-in Zen 8 `[256][8]` rank-histogram observer on this MoE block.
+    pub(crate) fn set_growth_observer(
+        &self,
+        observer: Option<
+            Arc<std::sync::Mutex<crate::models::growth_sidecar::RankHistogramCollector>>,
+        >,
+    ) {
+        let has_obs = observer.is_some();
+        *self.growth_observer.lock().expect("growth_observer") = observer;
+        let has_sc = self
+            .growth_sidecar
+            .lock()
+            .expect("growth_sidecar")
+            .is_some();
+        self.has_growth_hooks
+            .store(has_obs || has_sc, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Attach a validated Zen 8 growth sidecar to this MoE block after proving bit-exact BF16
+    /// parity between the 8 initial child rows and their declared base parent rows.
+    pub(crate) fn attach_growth_sidecar(
+        &self,
+        sidecar: Arc<crate::models::growth_sidecar::GrowthSidecarRuntime>,
+    ) -> Result<()> {
+        if sidecar.layer() != self.layer {
+            hanzo_ml::bail!(
+                "growth sidecar targets layer {}, but MoE block is layer {}",
+                sidecar.layer(),
+                self.layer
+            );
+        }
+        let mut guard = self.growth_sidecar.lock().expect("growth_sidecar");
+        if guard.is_some() {
+            hanzo_ml::bail!(
+                "layer {} already has an attached Zen 8 growth sidecar",
+                self.layer
+            );
+        }
+        let (base_g, base_u, base_d) = self.base_routed_expert_banks()?;
+        sidecar
+            .verify_matches_base_parents(&base_g, &base_u, &base_d)
+            .map_err(hanzo_ml::Error::msg)?;
+        *guard = Some(sidecar);
+        self.has_growth_hooks
+            .store(true, std::sync::atomic::Ordering::Release);
+        Ok(())
+    }
+
+    /// Return the attached Zen 8 growth sidecar, if any.
+    pub(crate) fn growth_sidecar(
+        &self,
+    ) -> Option<Arc<crate::models::growth_sidecar::GrowthSidecarRuntime>> {
+        self.growth_sidecar.lock().expect("growth_sidecar").clone()
     }
 
     pub(crate) fn with_hadamard(
@@ -1169,6 +1265,9 @@ impl FusedMoe {
             shexp_gate_had: None,
             shexp_up_had: None,
             shexp_down_had: None,
+            has_growth_hooks: std::sync::atomic::AtomicBool::new(false),
+            growth_sidecar: std::sync::Mutex::new(None),
+            growth_observer: std::sync::Mutex::new(None),
         })
     }
 
@@ -1212,9 +1311,10 @@ impl FusedMoe {
             Some(had) => Some(had.forward(xs)?),
             None => None,
         };
-        self.experts_with_rot(xs, xs_rot.as_ref(), ids, weights, None, None)
+        self.experts_with_rot(xs, xs_rot.as_ref(), ids, weights, None, None, None)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn experts_with_rot(
         &self,
         xs: &Tensor,
@@ -1225,6 +1325,11 @@ impl FusedMoe {
         adapter: Option<(
             usize,
             &crate::models::zen7_adapters::LoadedSwitchLinearAdapter,
+        )>,
+        growth: Option<(
+            &crate::models::growth_sidecar::GrowthSidecarRuntime,
+            usize,
+            bool,
         )>,
     ) -> Result<Tensor> {
         use crate::models::zen7_adapters::SwitchLinearProjection;
@@ -1238,6 +1343,7 @@ impl FusedMoe {
             _ => (None, None, None),
         };
         let has_adapter_delta = gate_delta.is_some() || up_delta.is_some() || down_delta.is_some();
+        let has_growth = growth.is_some();
 
         let (num_tokens, hidden_dim) = xs.dims2()?;
         let xs_e = xs.reshape((num_tokens, 1, hidden_dim))?;
@@ -1257,11 +1363,11 @@ impl FusedMoe {
         };
         let routed = match &self.banks {
             Banks::Nvfp4Fused(fused) => {
-                if has_adapter_delta {
+                if has_adapter_delta || has_growth {
                     let layer_idx = adapter.map_or(self.layer, |(l, _)| l);
                     hanzo_ml::bail!(
-                        "SwitchLinear MoE LoRA delta on layer {layer_idx} cannot execute on fused NVFP4 bank; \
-                         load base with switch_linear_adapter_layers covering layer {layer_idx}"
+                        "SwitchLinear MoE LoRA delta / Zen 8 growth sidecar on layer {layer_idx} cannot execute on fused NVFP4 bank; \
+                         load base with non-fused BF16/Quant banks covering layer {layer_idx}"
                     );
                 }
                 crate::models::zen7_telemetry::record_moe_nvfp4_fused();
@@ -1338,6 +1444,7 @@ impl FusedMoe {
                     None => act,
                 };
                 if down_delta.is_none()
+                    && !has_growth
                     && xs.device().is_cuda()
                     && num_tokens <= 16
                     && !act.track_op()
@@ -1370,6 +1477,7 @@ impl FusedMoe {
                 let ids = ids.to_dtype(DType::U32)?;
                 #[cfg(feature = "metal")]
                 if !has_adapter_delta
+                    && !has_growth
                     && xs.device().is_metal()
                     && num_tokens > 1
                     && self.gate_exps_had.is_none()
@@ -1511,6 +1619,7 @@ impl FusedMoe {
                     }
                 };
                 if !has_adapter_delta
+                    && !has_growth
                     && !xs.device().is_cpu()
                     && self.gate_exps_had.is_some() == self.up_exps_had.is_some()
                 {
@@ -1711,6 +1820,34 @@ impl FusedMoe {
                     out
                 }
             }
+        };
+        // Opt-in Zen 8 single-layer `256 -> 264` child expert slot substitution.
+        let routed = if let Some((sc, layer_idx, record_telemetry)) = growth {
+            let gate_2d = if self.gate_exps_had.is_some() {
+                xs_rot.unwrap()
+            } else {
+                xs
+            };
+            let up_2d = if self.up_exps_had.is_some() {
+                xs_rot.unwrap()
+            } else {
+                xs
+            };
+            sc.apply_child_substitution(
+                layer_idx,
+                gate_2d,
+                up_2d,
+                ids,
+                &routed,
+                xs.dtype(),
+                record_telemetry,
+                |act| match &self.down_exps_had {
+                    Some(had) => had.forward(&act),
+                    None => Ok(act),
+                },
+            )?
+        } else {
+            routed
         };
         // Weighted expert-combine (+ optional fused shared-expert residual):
         // out[t,:] = (shared[t,:]?) + sum_e scores[t,e] * routed[t,e,:], accumulated in f32 and
@@ -2008,7 +2145,7 @@ impl FusedMoe {
 
     /// [`Self::forward`] with `bias` `[experts]` f32 added to the router logits before the top k.
     pub(crate) fn forward_biased(&self, xs: &Tensor, bias: Option<&Tensor>) -> Result<Tensor> {
-        self.forward_biased_with_single_adapter(xs, bias, None, None)
+        self.forward_biased_with_single_adapter(xs, bias, None, None, self.layer, true)
     }
 
     /// [`Self::forward_biased`] with optional per-batch-row SwitchLinear MoE LoRA adapters
@@ -2035,6 +2172,20 @@ impl FusedMoe {
         adapters: &[Option<Arc<crate::models::zen7_adapters::LoadedSwitchLinearAdapter>>],
         deltas: &[crate::models::zen7_adapters::RowDeltaStack],
     ) -> Result<Tensor> {
+        self.forward_biased_with_adapters_and_deltas_ex(xs, bias, layer_idx, adapters, deltas, true)
+    }
+
+    /// Extended variant of [`Self::forward_biased_with_adapters_and_deltas`] allowing checkpointed
+    /// backward recomputation to suppress duplicate growth-observer / child-count telemetry.
+    pub(crate) fn forward_biased_with_adapters_and_deltas_ex(
+        &self,
+        xs: &Tensor,
+        bias: Option<&Tensor>,
+        layer_idx: usize,
+        adapters: &[Option<Arc<crate::models::zen7_adapters::LoadedSwitchLinearAdapter>>],
+        deltas: &[crate::models::zen7_adapters::RowDeltaStack],
+        record_growth_telemetry: bool,
+    ) -> Result<Tensor> {
         use hanzo_quant::CompressedDeltaTarget;
 
         let any_adapter = adapters
@@ -2055,7 +2206,14 @@ impl FusedMoe {
             })
         });
         if !any_adapter && !any_delta {
-            return self.forward_biased(xs, bias);
+            return self.forward_biased_with_single_adapter(
+                xs,
+                bias,
+                None,
+                None,
+                layer_idx,
+                record_growth_telemetry,
+            );
         }
         let batch = xs.dim(0)?;
         let adapters_uniform = adapters.is_empty()
@@ -2086,7 +2244,14 @@ impl FusedMoe {
                 .and_then(|o| o.as_deref())
                 .map(|ad| (layer_idx, ad));
             let batch_dl = any_delta.then_some((layer_idx, deltas));
-            return self.forward_biased_with_single_adapter(xs, bias, single_ad, batch_dl);
+            return self.forward_biased_with_single_adapter(
+                xs,
+                bias,
+                single_ad,
+                batch_dl,
+                layer_idx,
+                record_growth_telemetry,
+            );
         }
         let mut rows = Vec::with_capacity(batch);
         for b in 0..batch {
@@ -2104,7 +2269,14 @@ impl FusedMoe {
             } else {
                 None
             };
-            rows.push(self.forward_biased_with_single_adapter(&x_row, bias, single_ad, row_dl)?);
+            rows.push(self.forward_biased_with_single_adapter(
+                &x_row,
+                bias,
+                single_ad,
+                row_dl,
+                layer_idx,
+                record_growth_telemetry,
+            )?);
         }
         Tensor::cat(&rows, 0)
     }
@@ -2118,6 +2290,8 @@ impl FusedMoe {
             &crate::models::zen7_adapters::LoadedSwitchLinearAdapter,
         )>,
         deltas: Option<(usize, &[crate::models::zen7_adapters::RowDeltaStack])>,
+        layer_idx: usize,
+        record_growth_telemetry: bool,
     ) -> Result<Tensor> {
         #[cfg(feature = "metal")]
         let has_adapter = adapter.is_some_and(|(l, ad)| ad.has_layer(l))
@@ -2167,6 +2341,42 @@ impl FusedMoe {
             Some(b) => self.route(&logits.to_dtype(DType::F32)?.broadcast_add(b)?)?,
         };
 
+        let active_growth = if self
+            .has_growth_hooks
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            if record_growth_telemetry {
+                let observer = self
+                    .growth_observer
+                    .lock()
+                    .expect("growth_observer")
+                    .clone();
+                if let Some(obs) = observer {
+                    let ids_host = ids
+                        .to_device(&Device::Cpu)?
+                        .to_dtype(DType::U32)?
+                        .flatten_all()?
+                        .to_vec1::<u32>()?;
+                    obs.lock()
+                        .expect("RankHistogramCollector")
+                        .record_route(
+                            layer_idx,
+                            &ids_host,
+                            batch * seq_len,
+                            self.num_experts_per_tok,
+                        )
+                        .map_err(hanzo_ml::Error::msg)?;
+                }
+            }
+            self.growth_sidecar
+                .lock()
+                .expect("growth_sidecar")
+                .clone()
+                .filter(|sc| sc.is_enabled() && sc.layer() == layer_idx)
+        } else {
+            None
+        };
+
         // Metal fused zero-sort AFQ MoE fast path (no Hadamard, no active SwitchLinear LoRA):
         // 1) moe_qmv_fast_gate_up_silu (routed: reads xs once for gate+up+SiLU)
         // 2) moe_qmv_fast_gate_up_silu (shared: reads xs once for gate+up+SiLU)
@@ -2177,6 +2387,7 @@ impl FusedMoe {
         // 10.0x faster on M4 Max) and short prompts / small concurrent batches (avg <= 4 tok/expert).
         #[cfg(feature = "metal")]
         if !has_adapter
+            && active_growth.is_none()
             && xs.device().is_metal()
             && xs.dim(0)? <= 128
             && xs_rot.is_none()
@@ -2300,8 +2511,17 @@ impl FusedMoe {
         }
 
         let shared = self.shared_with_rot(&xs, xs_rot.as_ref(), batch, seq_len, deltas)?;
-        let out =
-            self.experts_with_rot(&xs, xs_rot.as_ref(), &ids, &weights, Some(&shared), adapter)?;
+        let out = self.experts_with_rot(
+            &xs,
+            xs_rot.as_ref(),
+            &ids,
+            &weights,
+            Some(&shared),
+            adapter,
+            active_growth
+                .as_deref()
+                .map(|sc| (sc, layer_idx, record_growth_telemetry)),
+        )?;
         out.reshape((batch, seq_len, hidden_dim))?
             .to_dtype(original_dtype)
     }
@@ -7053,6 +7273,9 @@ mod tests {
                 shexp_gate_had: None,
                 shexp_up_had: None,
                 shexp_down_had: None,
+                has_growth_hooks: std::sync::atomic::AtomicBool::new(false),
+                growth_sidecar: std::sync::Mutex::new(None),
+                growth_observer: std::sync::Mutex::new(None),
             })
         };
 
@@ -7087,7 +7310,7 @@ mod tests {
                 let ids_cpu = Tensor::from_vec(id_vals.clone(), (num_tokens, topk), &Device::Cpu)?;
                 let w_cpu = Tensor::from_vec(w_vals.clone(), (num_tokens, topk), &Device::Cpu)?;
                 let want = moe_cpu
-                    .experts_with_rot(&x_cpu, None, &ids_cpu, &w_cpu, Some(&sh_cpu), None)?
+                    .experts_with_rot(&x_cpu, None, &ids_cpu, &w_cpu, Some(&sh_cpu), None, None)?
                     .to_dtype(DType::F32)?
                     .flatten_all()?
                     .to_vec1::<f32>()?;
@@ -7097,7 +7320,7 @@ mod tests {
                 let ids_gpu = Tensor::from_vec(id_vals, (num_tokens, topk), &dev)?;
                 let w_gpu = Tensor::from_vec(w_vals, (num_tokens, topk), &dev)?;
                 let got = moe_gpu
-                    .experts_with_rot(&x_gpu, None, &ids_gpu, &w_gpu, Some(&sh_gpu), None)?
+                    .experts_with_rot(&x_gpu, None, &ids_gpu, &w_gpu, Some(&sh_gpu), None, None)?
                     .to_dtype(DType::F32)?
                     .flatten_all()?
                     .to_vec1::<f32>()?;
@@ -7207,6 +7430,9 @@ mod tests {
             shexp_gate_had: None,
             shexp_up_had: None,
             shexp_down_had: None,
+            has_growth_hooks: std::sync::atomic::AtomicBool::new(false),
+            growth_sidecar: std::sync::Mutex::new(None),
+            growth_observer: std::sync::Mutex::new(None),
         };
         let dsl_enabled = std::env::var("HANZO_ZEN6_DSL").unwrap_or_else(|_| "1".into());
         for &(num_tokens, iters) in &[(1usize, 30usize), (32usize, 15usize)] {
@@ -7223,12 +7449,12 @@ mod tests {
             let ids = Tensor::from_vec(id_vals, (num_tokens, topk), &dev)?;
             let w = Tensor::from_vec(w_vals, (num_tokens, topk), &dev)?;
             for _ in 0..5 {
-                let _ = moe.experts_with_rot(&x, None, &ids, &w, Some(&sh), None)?;
+                let _ = moe.experts_with_rot(&x, None, &ids, &w, Some(&sh), None, None)?;
             }
             dev.synchronize()?;
             let t0 = std::time::Instant::now();
             for _ in 0..iters {
-                let _ = moe.experts_with_rot(&x, None, &ids, &w, Some(&sh), None)?;
+                let _ = moe.experts_with_rot(&x, None, &ids, &w, Some(&sh), None, None)?;
             }
             dev.synchronize()?;
             let ms = t0.elapsed().as_secs_f64() * 1e3 / iters as f64;

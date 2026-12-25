@@ -374,6 +374,26 @@ impl Training {
         }
     }
 
+    /// Wrap every frozen quantized / 3D projection in [`LoraQuant::frozen`] with ZERO LoRA
+    /// modules so 100% of base checkpoint weights remain frozen while autograd gradients still
+    /// flow backward to opt-in sidecars (e.g. Zen 8 single-layer child growth).
+    pub fn frozen_only(experts: usize, device: Device) -> Self {
+        #[allow(clippy::reversed_empty_ranges)]
+        let empty_layers = 1..=0;
+        Self::new(
+            LoraSpec {
+                rank: 1,
+                alpha: 0.0,
+                layers: empty_layers,
+                attention: false,
+                shared: false,
+                routed: false,
+            },
+            experts,
+            device,
+        )
+    }
+
     /// Record exact Frobenius norms `||W_base||_F` for each adapted dense module during `load`
     /// without retaining any dequantized base tensor in memory (used for relative trust-region clipping).
     pub fn with_base_norms(mut self, enabled: bool) -> Self {
