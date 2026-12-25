@@ -112,6 +112,10 @@ Future targets: Qualcomm Hexagon, Apple ANE.
 
 Vectors from different numerics classes must never be mixed. The manifest `numerics` field records the class (for example `cix-zhouyi-v3-w8a8`); The server does not serve NPU models yet; when it does, it must report this class and refuse to mix classes in one response. CIX w8a8 is about 0.992 cosine against FP32; FP32/FP16 paths are 0.9999+.
 
+## CIX limits
+
+- With an NPU driver that does not flush output buffers when a job completes, the host can read cache lines from before the NPU wrote, so parts of a vector hold the previous job's values and no error is reported. The executor therefore runs one inference per graph at load to find its output buffer and drops the cached lines of that buffer before every read. If the buffer cannot be identified, load logs a warning and every read sweeps all NPU mappings, which is slow. `ENGINE_NPU_CIX_OUTPUT_SYNC=0` (legacy `HANZO_NPU_CIX_OUTPUT_SYNC`) turns this off, for measurement only.
+
 ## Hardware Tests
 
 CIX: `cargo test -p hanzo-engine --features cix-npu -- --ignored cix_hardware` on a Sky1 board with the NPU driver. Build the reference bucket graphs, set `HANZO_NPU_CIX_LIB` to the vendor `libnoe.so`, place `.cix` graph files in the model directory, and run `build_model_from_dir()`.
