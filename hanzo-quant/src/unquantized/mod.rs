@@ -138,71 +138,58 @@ impl QuantMethod for UnquantLinear {
     }
 
     fn gather_forward_raw(&self, a: &Tensor, indices: &Tensor) -> Result<Tensor> {
-        // Weights are [num_experts, out_features, in_features]
-        // For Metal path:
-        //   - a: (b_size, seq_len, 1, 1, hidden_dim) - 5D
-        //   - indices: (b_size, seq_len, num_experts_per_tok) - 3D
-        // For CUDA path:
-        //   - a: (num_tokens, 1, hidden_dim) - 3D
-        //   - indices: (num_tokens, num_experts_per_tok) - 2D
-
+        // Weights are [num_experts, out_features, in_features].
+        // Group token-route slots by active expert so peak temporary memory stays O(t*k*out)
+        // instead of materializing a [t*k, out, in] weight gather buffer (which exceeds 12 GiB
+        // for long prefill sequences on 35B MoE models).
         let w = &self.w;
-        let (_num_experts, out_features, _in_features) = w.dims3()?;
+        let (_num_experts, out_features, in_features) = w.dims3()?;
+        let dev = w.device();
 
-        match a.dims() {
+        let (num_tokens, k, in_slots, out_shape): (usize, usize, usize, Vec<usize>) = match a.dims()
+        {
             // Metal path: 5D input (b_size, seq_len, 1, 1, hidden_dim)
             &[b_size, seq_len, 1, 1, hidden_dim] => {
+                if hidden_dim != in_features {
+                    hanzo_ml::bail!(
+                        "UnquantLinear::gather_forward: input hidden_dim {hidden_dim} != weight in_features {in_features}"
+                    );
+                }
                 let (_b, _s, num_experts_per_tok) = indices.dims3()?;
-                // Flatten indices to select experts
-                let flat_indices = indices.reshape((b_size * seq_len * num_experts_per_tok,))?;
-
-                // Select expert weights: [b*s*k, out_features, in_features]
-                let selected_w = w.index_select(&flat_indices, 0)?;
-
-                // Reshape input: [b*s, hidden_dim]
-                let a_flat = a.reshape((b_size * seq_len, hidden_dim))?;
-
-                // For each token, we need to compute with each selected expert
-                // Broadcast a to match: [b*s, 1, hidden_dim] -> [b*s, k, hidden_dim]
-                let a_expanded = a_flat
-                    .unsqueeze(1)?
-                    .broadcast_as((b_size * seq_len, num_experts_per_tok, hidden_dim))?
-                    .reshape((b_size * seq_len * num_experts_per_tok, hidden_dim))?;
-
-                // Matmul: [b*s*k, hidden_dim] @ [b*s*k, hidden_dim, out_features] -> [b*s*k, out_features]
-                let result = a_expanded
-                    .unsqueeze(1)?
-                    .matmul(&selected_w.transpose(1, 2)?)?
-                    .squeeze(1)?;
-
-                // Reshape back to [b, s, k, out_features]
-                result.reshape((b_size, seq_len, num_experts_per_tok, out_features))
+                (
+                    b_size * seq_len,
+                    num_experts_per_tok,
+                    1,
+                    vec![b_size, seq_len, num_experts_per_tok, out_features],
+                )
             }
-            // CUDA path: 3D input (num_tokens, 1, hidden_dim)
+            // 3D shared-input path: (num_tokens, 1, hidden_dim)
             &[num_tokens, 1, hidden_dim] => {
-                let (_, num_experts_per_tok) = indices.dims2()?;
-
-                // Flatten indices
-                let flat_indices = indices.reshape((num_tokens * num_experts_per_tok,))?;
-
-                // Select expert weights: [n*k, out_features, in_features]
-                let selected_w = w.index_select(&flat_indices, 0)?;
-
-                // Broadcast input: [n, 1, hidden] -> [n, k, hidden] -> [n*k, hidden]
-                let a_expanded = a
-                    .broadcast_as((num_tokens, num_experts_per_tok, hidden_dim))?
-                    .reshape((num_tokens * num_experts_per_tok, hidden_dim))?;
-
-                // Matmul: [n*k, hidden] @ [n*k, hidden, out] -> [n*k, out]
-                let result = a_expanded
-                    .unsqueeze(1)?
-                    .matmul(&selected_w.transpose(1, 2)?)?
-                    .squeeze(1)?;
-
-                // Reshape to [n, k, out]
-                result.reshape((num_tokens, num_experts_per_tok, out_features))
+                if hidden_dim != in_features {
+                    hanzo_ml::bail!(
+                        "UnquantLinear::gather_forward: input hidden_dim {hidden_dim} != weight in_features {in_features}"
+                    );
+                }
+                let (idx_tokens, num_experts_per_tok) = indices.dims2()?;
+                if num_tokens != idx_tokens {
+                    hanzo_ml::bail!(
+                        "UnquantLinear::gather_forward: input tokens {num_tokens} != indices tokens {idx_tokens}"
+                    );
+                }
+                (
+                    num_tokens,
+                    num_experts_per_tok,
+                    1,
+                    vec![num_tokens, num_experts_per_tok, out_features],
+                )
             }
+            // 3D per-route path: (num_tokens, num_experts_per_tok, hidden_dim)
             &[num_tokens, num_experts_per_tok, hidden_dim] => {
+                if hidden_dim != in_features {
+                    hanzo_ml::bail!(
+                        "UnquantLinear::gather_forward: input hidden_dim {hidden_dim} != weight in_features {in_features}"
+                    );
+                }
                 let (indices_num_tokens, indices_num_experts_per_tok) = indices.dims2()?;
                 if num_tokens != indices_num_tokens
                     || num_experts_per_tok != indices_num_experts_per_tok
@@ -213,17 +200,12 @@ impl QuantMethod for UnquantLinear {
                         indices.dims()
                     );
                 }
-
-                let flat_indices = indices.reshape((num_tokens * num_experts_per_tok,))?;
-                let selected_w = w.index_select(&flat_indices, 0)?;
-                let a_flat = a.reshape((num_tokens * num_experts_per_tok, hidden_dim))?;
-
-                let result = a_flat
-                    .unsqueeze(1)?
-                    .matmul(&selected_w.transpose(1, 2)?)?
-                    .squeeze(1)?;
-
-                result.reshape((num_tokens, num_experts_per_tok, out_features))
+                (
+                    num_tokens,
+                    num_experts_per_tok,
+                    num_experts_per_tok,
+                    vec![num_tokens, num_experts_per_tok, out_features],
+                )
             }
             dims => {
                 hanzo_ml::bail!(
@@ -231,7 +213,68 @@ impl QuantMethod for UnquantLinear {
                     dims
                 );
             }
+        };
+
+        let out_dtype = w.dtype();
+        let total_slots = num_tokens * k;
+        if total_slots == 0 {
+            return Tensor::zeros(out_shape, out_dtype, dev);
         }
+
+        // Compute in F32 on CPU when Accelerate BLAS is active (matches `forward_raw` for BF16).
+        let use_cpu_f32 = matches!(dev.location(), DeviceLocation::Cpu)
+            && cfg!(feature = "accelerate")
+            && out_dtype != DType::F32;
+        let work_dtype = if use_cpu_f32 { DType::F32 } else { out_dtype };
+
+        let a_aligned = if a.dtype() != work_dtype {
+            a.to_dtype(work_dtype)?
+        } else {
+            a.clone()
+        };
+        let a_2d = if in_slots == 1 {
+            a_aligned.contiguous()?.reshape((num_tokens, in_features))?
+        } else {
+            a_aligned.contiguous()?.reshape((total_slots, in_features))?
+        };
+
+        let flat_ids = indices
+            .to_device(&Device::Cpu)?
+            .to_dtype(DType::U32)?
+            .flatten_all()?
+            .to_vec1::<u32>()?;
+        let mut by_expert: std::collections::BTreeMap<usize, Vec<u32>> =
+            std::collections::BTreeMap::new();
+        for (slot, &e) in flat_ids.iter().enumerate() {
+            by_expert.entry(e as usize).or_default().push(slot as u32);
+        }
+
+        let mut out = Tensor::zeros((total_slots, out_features), work_dtype, dev)?;
+        for (e, out_slots) in by_expert {
+            let out_pos = Tensor::new(out_slots.as_slice(), dev)?;
+            let rows_e = if in_slots == 1 {
+                let tok_slots: Vec<u32> = out_slots.iter().map(|&s| s / k as u32).collect();
+                let tok_pos = Tensor::new(tok_slots.as_slice(), dev)?;
+                a_2d.index_select(&tok_pos, 0)?
+            } else {
+                a_2d.index_select(&out_pos, 0)?
+            };
+            let w_e = w.get(e)?;
+            let w_e_t = if w_e.dtype() != work_dtype {
+                w_e.t()?.to_dtype(work_dtype)?
+            } else {
+                w_e.t()?
+            };
+            let y_e = rows_e.matmul(&w_e_t)?;
+            out = out.index_add(&out_pos, &y_e, 0)?;
+        }
+
+        let out = if out.dtype() != out_dtype {
+            out.to_dtype(out_dtype)?
+        } else {
+            out
+        };
+        out.reshape(out_shape)
     }
 
     fn quantized_act_type(&self) -> Option<DType> {

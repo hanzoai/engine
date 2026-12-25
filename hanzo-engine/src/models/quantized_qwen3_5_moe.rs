@@ -846,6 +846,10 @@ impl FusedMoe {
         let lin = |i: usize, o: usize, q: &Option<hanzo_quant::QuantizedConfig>, name: &str| {
             hanzo_quant::linear_no_bias(i, o, q, vb.pp(name))
         };
+        let mlp = vb.prefix();
+        let held = |proj: &str, layer: Arc<dyn QuantMethod>, i: usize, o: usize| {
+            hanzo_quant::projection::wrap(&format!("{mlp}.switch_mlp.{proj}"), i, o, layer)
+        };
         let load_nvfp4_banks = |experts: &hanzo_quant::ShardedVarBuilder| -> Result<Banks> {
             if allow_fused_nvfp4 && !hanzo_quant::projection::training() {
                 if let Some((fused, saved_bytes)) =
@@ -869,15 +873,159 @@ impl FusedMoe {
                     let _ = saved_bytes;
                     Ok(layer)
                 };
-            let mlp = vb.prefix();
-            let held = |proj: &str, layer: Arc<dyn QuantMethod>, i: usize, o: usize| {
-                hanzo_quant::projection::wrap(&format!("{mlp}.switch_mlp.{proj}"), i, o, layer)
-            };
             Ok(Banks::Quant([
                 held("gate_proj", bank("gate_proj", &["up_proj"], ff, h)?, h, ff),
                 held("up_proj", bank("up_proj", &["gate_proj"], ff, h)?, h, ff),
                 held("down_proj", bank("down_proj", &[], h, ff)?, ff, h),
             ]))
+        };
+        let load_dense_bank = |w: Tensor| -> Result<Arc<dyn QuantMethod>> {
+            Ok(Arc::new(hanzo_quant::UnquantLinear::new(
+                QuantMethodConfig::Unquantized(hanzo_nn::Linear::new(w, None)),
+            )?))
+        };
+        let load_experts = |experts: &hanzo_quant::ShardedVarBuilder| -> Result<Banks> {
+            // Canonical 16-bit BF16/F16/F32 stacked experts (`mlp.experts.{gate_up_proj,down_proj}`,
+            // no FP8/NVFP4 scale tensors): canonical ENK is gate_up_proj [E, 2*ff, h] (gate=0..ff,
+            // up=ff..2*ff) and down_proj [E, h, ff]; transposed conv-A [E, h, 2*ff] / [E, ff, h]
+            // is also detected unambiguously by dims and transposed into canonical [E, out, in].
+            if experts.contains_tensor("gate_up_proj")
+                && experts.contains_tensor("down_proj")
+                && !experts.contains_tensor("gate_up_proj.weight_scale_inv")
+                && !experts.contains_tensor("down_proj.weight_scale_inv")
+            {
+                let gate_up = experts.get_unchecked_dtype("gate_up_proj", dtype)?;
+                let (ge, g1, g2) = gate_up.dims3()?;
+                if ge != e {
+                    hanzo_ml::bail!(
+                        "{}: gate_up_proj expert count {ge} != expected {e}",
+                        experts.prefix()
+                    );
+                }
+                let (gate_w, up_w, down_w) = if 2 * ff != h {
+                    let transposed = if g1 == 2 * ff && g2 == h {
+                        false
+                    } else if g1 == h && g2 == 2 * ff {
+                        true
+                    } else {
+                        hanzo_ml::bail!(
+                            "{}: unexpected stacked gate_up_proj shape {:?}; expected [{e}, {}, {h}] or [{e}, {h}, {}]",
+                            experts.prefix(),
+                            gate_up.dims(),
+                            2 * ff,
+                            2 * ff,
+                        );
+                    };
+                    let gate_up = if transposed {
+                        gate_up.transpose(1, 2)?.contiguous()?
+                    } else {
+                        gate_up
+                    };
+                    let gate_w = gate_up.narrow(1, 0, ff)?.contiguous()?;
+                    let up_w = gate_up.narrow(1, ff, ff)?.contiguous()?;
+                    // Release [E, 2*ff, h] before loading down_proj to cut peak transient RAM.
+                    drop(gate_up);
+                    let down = experts.get_unchecked_dtype("down_proj", dtype)?;
+                    let (de, d1, d2) = down.dims3()?;
+                    let down_ok = de == e
+                        && if transposed {
+                            d1 == ff && d2 == h
+                        } else {
+                            d1 == h && d2 == ff
+                        };
+                    if !down_ok {
+                        hanzo_ml::bail!(
+                            "{}: unexpected stacked down_proj shape {:?} (transposed={transposed}); expected [{e}, {}, {}]",
+                            experts.prefix(),
+                            down.dims(),
+                            if transposed { ff } else { h },
+                            if transposed { h } else { ff },
+                        );
+                    }
+                    let down_w = if transposed {
+                        down.transpose(1, 2)?.contiguous()?
+                    } else {
+                        down
+                    };
+                    (gate_w, up_w, down_w)
+                } else {
+                    // Square gate_up_proj (2*ff == h => h != ff): disambiguate orientation via down_proj.
+                    let down = experts.get_unchecked_dtype("down_proj", dtype)?;
+                    let (de, d1, d2) = down.dims3()?;
+                    if de != e || g1 != h || g2 != h {
+                        hanzo_ml::bail!(
+                            "{}: unexpected stacked expert shapes gate_up_proj={:?}, down_proj={:?}",
+                            experts.prefix(),
+                            gate_up.dims(),
+                            down.dims(),
+                        );
+                    }
+                    let transposed = if d1 == h && d2 == ff {
+                        false
+                    } else if d1 == ff && d2 == h {
+                        true
+                    } else {
+                        hanzo_ml::bail!(
+                            "{}: unexpected stacked down_proj shape {:?}; expected [{e}, {h}, {ff}] or [{e}, {ff}, {h}]",
+                            experts.prefix(),
+                            down.dims(),
+                        );
+                    };
+                    let gate_up = if transposed {
+                        gate_up.transpose(1, 2)?.contiguous()?
+                    } else {
+                        gate_up
+                    };
+                    let gate_w = gate_up.narrow(1, 0, ff)?.contiguous()?;
+                    let up_w = gate_up.narrow(1, ff, ff)?.contiguous()?;
+                    drop(gate_up);
+                    let down_w = if transposed {
+                        down.transpose(1, 2)?.contiguous()?
+                    } else {
+                        down
+                    };
+                    (gate_w, up_w, down_w)
+                };
+                return Ok(Banks::Quant([
+                    held("gate_proj", load_dense_bank(gate_w)?, h, ff),
+                    held("up_proj", load_dense_bank(up_w)?, h, ff),
+                    held("down_proj", load_dense_bank(down_w)?, ff, h),
+                ]));
+            }
+            // Per-expert unquantized BF16/F16/F32 (`experts.{0..E-1}.{gate,up,down}_proj.weight`,
+            // no NVFP4/FP8 scale or packed tensors).
+            let e0_gate = experts.pp(0).pp("gate_proj");
+            if e > 0
+                && e0_gate.contains_tensor("weight")
+                && !e0_gate.contains_tensor("weight_scale")
+                && !e0_gate.contains_tensor("weight_scale_2")
+                && !e0_gate.contains_tensor("weight_scale_inv")
+                && !e0_gate.contains_tensor("weight_packed")
+                && !e0_gate.contains_tensor("weight_global_scale")
+            {
+                let stack_proj = |proj: &str, out_dim: usize, in_dim: usize| -> Result<Tensor> {
+                    let slabs = (0..e)
+                        .map(|idx| {
+                            experts.pp(idx).pp(proj).get_with_hints_dtype(
+                                (out_dim, in_dim),
+                                "weight",
+                                Default::default(),
+                                dtype,
+                            )
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    Tensor::stack(&slabs, 0)?.contiguous()
+                };
+                let gate_w = stack_proj("gate_proj", ff, h)?;
+                let up_w = stack_proj("up_proj", ff, h)?;
+                let down_w = stack_proj("down_proj", h, ff)?;
+                return Ok(Banks::Quant([
+                    held("gate_proj", load_dense_bank(gate_w)?, h, ff),
+                    held("up_proj", load_dense_bank(up_w)?, h, ff),
+                    held("down_proj", load_dense_bank(down_w)?, ff, h),
+                ]));
+            }
+            load_nvfp4_banks(experts)
         };
         let banks = if let Some(q) = quant
             .as_ref()
@@ -911,10 +1059,10 @@ impl FusedMoe {
                     )?,
                 ])
             } else {
-                load_nvfp4_banks(&vb.pp("experts"))?
+                load_experts(&vb.pp("experts"))?
             }
         } else {
-            load_nvfp4_banks(&vb.pp("experts"))?
+            load_experts(&vb.pp("experts"))?
         };
         // The shared expert runs inside the served MoE custom op, where the
         // standalone QuantFP8 kernel quantizes its inputs (amax div.full 448): a block-FP8
@@ -952,6 +1100,11 @@ impl FusedMoe {
         } else if host_vb.contains_tensor("shared_expert.gate_proj.scales") {
             host_vb
                 .get_unchecked_dtype("shared_expert.gate_proj.weight", DType::U32)
+                .and_then(|w| w.dim(0))
+                .unwrap_or(ff)
+        } else if host_vb.contains_tensor("shared_expert.gate_proj.weight") {
+            host_vb
+                .get_unchecked_dtype("shared_expert.gate_proj.weight", dtype)
                 .and_then(|w| w.dim(0))
                 .unwrap_or(ff)
         } else {

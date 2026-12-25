@@ -342,8 +342,10 @@ pub(crate) struct Fp8Table {
     shards: Vec<(Arc<memmap2::Mmap>, usize)>,
     rows_per_shard: usize,
     width: usize,
-    /// `ngram_embedding.weight_scale` (BF16 or F32), as f32.
+    /// `ngram_embedding.weight_scale` (BF16 or F32), as f32 (`1.0` for native BF16 shards).
     scale: f32,
+    /// On-disk shard element dtype (`DType::F8E4M3` or `DType::BF16`).
+    dtype: DType,
 }
 
 impl Fp8Table {
@@ -427,12 +429,21 @@ impl Fp8Table {
         let Some((_, dtype0, shape0, _, _)) = found_shards.get(&0) else {
             bail!("no weight file holds {prefix}.shard_0.weight");
         };
-        if dtype0 != "F8_E4M3" || shape0.len() != 2 {
-            bail!("{prefix}.shard_0 is {dtype0} {shape0:?}, expected 2-D F8_E4M3");
+        let table_dtype = match dtype0.as_str() {
+            "F8_E4M3" => DType::F8E4M3,
+            "BF16" => DType::BF16,
+            other => bail!(
+                "{prefix}.shard_0 is {other} {shape0:?}, expected 2-D F8_E4M3 or BF16"
+            ),
+        };
+        if shape0.len() != 2 {
+            bail!("{prefix}.shard_0 is {dtype0} {shape0:?}, expected 2-D {dtype0}");
         }
         let (rows_per_shard, width) = (shape0[0], shape0[1]);
 
-        let chosen_scale = if found_scales.len() > 1 {
+        let chosen_scale = if table_dtype == DType::BF16 {
+            None
+        } else if found_scales.len() > 1 {
             let owner_match = indexed_scale_owner.as_deref().and_then(|owner| {
                 found_scales.iter().find(|(idx, _, _, _)| {
                     weights[*idx].file_name().and_then(|n| n.to_str()) == Some(owner)
@@ -447,10 +458,11 @@ impl Fp8Table {
             );
             Some(selected)
         } else {
-            found_scales.into_iter().next()
-        };
-        let Some((scale_file_idx, sdtype, sstart, sstop)) = chosen_scale else {
-            bail!("{prefix}.weight_scale is missing from checkpoint weight files");
+            let s = found_scales.into_iter().next();
+            if s.is_none() {
+                bail!("{prefix}.weight_scale is missing from checkpoint weight files");
+            }
+            s
         };
 
         // Map each file that holds at least one shard (or the weight_scale), tracking shard byte
@@ -463,7 +475,7 @@ impl Fp8Table {
             else {
                 bail!("{prefix}.shard_{expected_idx}.weight is missing (non-contiguous shards)");
             };
-            if dtype != "F8_E4M3" || shape.as_slice() != [rows_per_shard, width] {
+            if dtype != dtype0 || shape.as_slice() != [rows_per_shard, width] {
                 bail!("{prefix}.shard_{expected_idx} is {dtype} {shape:?}");
             }
             let map = match maps.get(file_idx) {
@@ -492,33 +504,37 @@ impl Fp8Table {
             advise_ple_mmap_resident(map, *first, *end, prefix);
         }
 
-        let scale_map = match maps.get(&scale_file_idx) {
-            Some(m) => m.clone(),
-            None => {
-                let f =
-                    std::fs::File::open(&weights[scale_file_idx]).map_err(hanzo_ml::Error::wrap)?;
-                Arc::new(unsafe { memmap2::Mmap::map(&f).map_err(hanzo_ml::Error::wrap)? })
-            }
-        };
-        let scale = match sdtype.as_str() {
-            "BF16" => {
-                if sstop < sstart + 2 || sstart + 2 > scale_map.len() {
-                    bail!("{prefix}.weight_scale BF16 data truncated");
+        let scale = if let Some((scale_file_idx, sdtype, sstart, sstop)) = chosen_scale {
+            let scale_map = match maps.get(&scale_file_idx) {
+                Some(m) => m.clone(),
+                None => {
+                    let f = std::fs::File::open(&weights[scale_file_idx])
+                        .map_err(hanzo_ml::Error::wrap)?;
+                    Arc::new(unsafe { memmap2::Mmap::map(&f).map_err(hanzo_ml::Error::wrap)? })
                 }
-                half::bf16::from_le_bytes([scale_map[sstart], scale_map[sstart + 1]]).to_f32()
-            }
-            "F32" => {
-                if sstop < sstart + 4 || sstart + 4 > scale_map.len() {
-                    bail!("{prefix}.weight_scale F32 data truncated");
+            };
+            match sdtype.as_str() {
+                "BF16" => {
+                    if sstop < sstart + 2 || sstart + 2 > scale_map.len() {
+                        bail!("{prefix}.weight_scale BF16 data truncated");
+                    }
+                    half::bf16::from_le_bytes([scale_map[sstart], scale_map[sstart + 1]]).to_f32()
                 }
-                f32::from_le_bytes([
-                    scale_map[sstart],
-                    scale_map[sstart + 1],
-                    scale_map[sstart + 2],
-                    scale_map[sstart + 3],
-                ])
+                "F32" => {
+                    if sstop < sstart + 4 || sstart + 4 > scale_map.len() {
+                        bail!("{prefix}.weight_scale F32 data truncated");
+                    }
+                    f32::from_le_bytes([
+                        scale_map[sstart],
+                        scale_map[sstart + 1],
+                        scale_map[sstart + 2],
+                        scale_map[sstart + 3],
+                    ])
+                }
+                d => bail!("{prefix}.weight_scale is {d}, expected BF16 or F32"),
             }
-            d => bail!("{prefix}.weight_scale is {d}, expected BF16 or F32"),
+        } else {
+            1.0
         };
 
         Ok(Self {
@@ -526,20 +542,33 @@ impl Fp8Table {
             rows_per_shard,
             width,
             scale,
+            dtype: table_dtype,
         })
     }
 
-    /// Fast content fingerprint of this FP8 table (geometry + scale + head/middle/tail 64 bytes
-    /// of every shard via SHA-256), enabling zero-duplication sharing across both hardlinked AND
-    /// differently-sharded checkpoints (e.g. 1-file merged `zen7` vs 5-file split `zen7-mini`).
+    /// Bytes per stored element (`1` for `F8E4M3`, `2` for `BF16`).
+    #[inline]
+    fn elem_bytes(&self) -> usize {
+        self.dtype.size_in_bytes()
+    }
+
+    /// Fast content fingerprint of this FP8/BF16 table (geometry + dtype + scale + head/middle/tail
+    /// 64 bytes of every shard via SHA-256), enabling zero-duplication sharing across both
+    /// hardlinked AND differently-sharded checkpoints (e.g. 1-file merged `zen7` vs 5-file split
+    /// `zen7-mini`).
     fn content_fingerprint(&self) -> [u8; 32] {
         use sha2::{Digest, Sha256};
         let mut h = Sha256::new();
+        let elem_bytes = self.elem_bytes();
         h.update((self.shards.len() as u64).to_le_bytes());
         h.update((self.rows_per_shard as u64).to_le_bytes());
         h.update((self.width as u64).to_le_bytes());
+        h.update((elem_bytes as u64).to_le_bytes());
         h.update(self.scale.to_bits().to_le_bytes());
-        let shard_bytes = self.rows_per_shard.saturating_mul(self.width);
+        let shard_bytes = self
+            .rows_per_shard
+            .saturating_mul(self.width)
+            .saturating_mul(elem_bytes);
         let sample = shard_bytes.min(64);
         for (map, base) in &self.shards {
             let end = base.saturating_add(shard_bytes).min(map.len());
@@ -556,12 +585,13 @@ impl Fp8Table {
         h.finalize().into()
     }
 
-    /// Total mapped byte footprint of all FP8 PLE shards.
+    /// Total mapped byte footprint of all PLE shards.
     pub(crate) fn total_bytes(&self) -> usize {
         self.shards
             .len()
             .saturating_mul(self.rows_per_shard)
             .saturating_mul(self.width)
+            .saturating_mul(self.elem_bytes())
     }
 
     /// Open or reuse an already-mapped `Fp8Table` in the same process whenever the table content
@@ -603,12 +633,12 @@ impl Fp8Table {
         Ok(table)
     }
 
-    /// The raw E4M3 bytes of `rows`, `width` each.
+    /// The raw bytes of `rows`, `width * elem_bytes` each.
     /// Parallelizes across CPU cores for prefill batches (`rows.len() >= 1024`, e.g. 65,536 rows
     /// for a 4,096-token Zen 7 chunk) while keeping single-token decode zero-overhead.
     pub(crate) fn bytes(&self, rows: &[u32]) -> Result<Vec<u8>> {
-        let width = self.width;
-        if rows.len() >= 1024 && width > 0 {
+        let row_bytes = self.width * self.elem_bytes();
+        if rows.len() >= 1024 && row_bytes > 0 {
             use rayon::prelude::*;
             let rows_per_shard = self.rows_per_shard;
             let shards = &self.shards;
@@ -619,26 +649,26 @@ impl Fp8Table {
             {
                 bail!("n-gram row {bad} is past the table");
             }
-            let mut out = vec![0u8; rows.len() * width];
-            out.par_chunks_exact_mut(width)
+            let mut out = vec![0u8; rows.len() * row_bytes];
+            out.par_chunks_exact_mut(row_bytes)
                 .zip(rows.par_iter())
                 .for_each(|(dst, &r)| {
                     let r = r as usize;
                     let (map, base) = &shards[r / rows_per_shard];
-                    let at = base + (r % rows_per_shard) * width;
-                    dst.copy_from_slice(&map[at..at + width]);
+                    let at = base + (r % rows_per_shard) * row_bytes;
+                    dst.copy_from_slice(&map[at..at + row_bytes]);
                 });
             return Ok(out);
         }
-        let mut out = Vec::with_capacity(rows.len() * width);
+        let mut out = Vec::with_capacity(rows.len() * row_bytes);
         for &r in rows {
             let r = r as usize;
             let shard = r / self.rows_per_shard;
             let Some((map, base)) = self.shards.get(shard) else {
                 bail!("n-gram row {r} is past the table");
             };
-            let at = base + (r % self.rows_per_shard) * width;
-            out.extend_from_slice(&map[at..at + width]);
+            let at = base + (r % self.rows_per_shard) * row_bytes;
+            out.extend_from_slice(&map[at..at + row_bytes]);
         }
         Ok(out)
     }
@@ -1175,16 +1205,17 @@ impl Ngram {
             }
             Table::Fp8(table) => {
                 let bytes = table.bytes(&rows)?;
-                Tensor::from_raw_buffer(
-                    &bytes,
-                    DType::F8E4M3,
-                    &[1, seq, self.hash.size.len() * table.width],
-                    &Device::Cpu,
-                )?
-                .to_device(dev)?
-                .to_dtype(DType::F32)?
-                .affine(f64::from(table.scale), 0.0)?
-                .to_dtype(DType::BF16)?
+                let shape = [1, seq, self.hash.size.len() * table.width];
+                if table.dtype == DType::BF16 {
+                    Tensor::from_raw_buffer(&bytes, DType::BF16, &shape, &Device::Cpu)?
+                        .to_device(dev)?
+                } else {
+                    Tensor::from_raw_buffer(&bytes, DType::F8E4M3, &shape, &Device::Cpu)?
+                        .to_device(dev)?
+                        .to_dtype(DType::F32)?
+                        .affine(f64::from(table.scale), 0.0)?
+                        .to_dtype(DType::BF16)?
+                }
             }
             Table::Afq(table) => table.gather_dequant(&rows, &self.hash.offset, 1, seq, dev)?,
         };
@@ -1302,29 +1333,31 @@ impl Ngram {
                     .reshape((ids.len(), seq, ()))?
                     .to_device(dev)?
             }
-            // 16 x 160 bytes of E4M3 per token go up; the device dequantizes and rounds once to
-            // bf16, as the served dequant kernel stores f32(fp8) · f32(scale).
+            // 16 x 160 elements per token go up; native BF16 shards upload directly, while
+            // E4M3 shards dequantize and round once to bf16 (f32(fp8) * f32(scale)).
             Table::Fp8(table) => {
                 let bytes = table.bytes(&rows)?;
-                let raw = Tensor::from_raw_buffer(
-                    &bytes,
-                    DType::F8E4M3,
-                    &[
-                        ids.len(),
-                        seq,
-                        rows.len() / ids.len().max(1) / seq.max(1) * table.width,
-                    ],
-                    &Device::Cpu,
-                )?;
-                // Metal has no E4M3 cast kernel: widen on the host there. Every other device
-                // casts after the upload.
-                let wide = if dev.is_metal() {
-                    raw.to_dtype(DType::F32)?.to_device(dev)?
+                let shape = [
+                    ids.len(),
+                    seq,
+                    rows.len() / ids.len().max(1) / seq.max(1) * table.width,
+                ];
+                if table.dtype == DType::BF16 {
+                    Tensor::from_raw_buffer(&bytes, DType::BF16, &shape, &Device::Cpu)?
+                        .to_device(dev)?
                 } else {
-                    raw.to_device(dev)?.to_dtype(DType::F32)?
-                };
-                wide.affine(f64::from(table.scale), 0.0)?
-                    .to_dtype(DType::BF16)?
+                    let raw =
+                        Tensor::from_raw_buffer(&bytes, DType::F8E4M3, &shape, &Device::Cpu)?;
+                    // Metal has no E4M3 cast kernel: widen on the host there. Every other device
+                    // casts after the upload.
+                    let wide = if dev.is_metal() {
+                        raw.to_dtype(DType::F32)?.to_device(dev)?
+                    } else {
+                        raw.to_device(dev)?.to_dtype(DType::F32)?
+                    };
+                    wide.affine(f64::from(table.scale), 0.0)?
+                        .to_dtype(DType::BF16)?
+                }
             }
             Table::Afq(table) => {
                 table.gather_dequant(&rows, &self.hash.offset, ids.len(), seq, dev)?
@@ -2687,6 +2720,7 @@ mod tests {
             rows_per_shard,
             width,
             scale: 1.0,
+            dtype: DType::F8E4M3,
         };
         let total_rows = rows_per_shard * num_shards;
         // 2048 >= 1024 exercises the Rayon parallel gather path.

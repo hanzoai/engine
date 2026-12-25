@@ -90,8 +90,24 @@ impl CustomOp1 for DenseBwd {
         hanzo_ml::bail!("the frozen base forward runs outside autograd")
     }
     fn bwd(&self, _arg: &Tensor, _res: &Tensor, grad: &Tensor) -> Result<Option<Tensor>> {
-        let w = self.0.dequantize_w()?.to_dtype(grad.dtype())?;
-        Ok(Some(grad.broadcast_matmul(&w)?))
+        let orig_dtype = grad.dtype();
+        let compute_dtype = if grad.device().is_cpu() && orig_dtype != DType::F32 {
+            DType::F32
+        } else {
+            orig_dtype
+        };
+        let w = self.0.dequantize_w()?.to_dtype(compute_dtype)?;
+        let g = if orig_dtype != compute_dtype {
+            grad.to_dtype(compute_dtype)?
+        } else {
+            grad.clone()
+        };
+        let dx = g.broadcast_matmul(&w)?;
+        Ok(Some(if dx.dtype() != orig_dtype {
+            dx.to_dtype(orig_dtype)?
+        } else {
+            dx
+        }))
     }
 }
 
@@ -111,14 +127,25 @@ impl CustomOp1 for GatherBwd {
     fn bwd(&self, arg: &Tensor, _res: &Tensor, grad: &Tensor) -> Result<Option<Tensor>> {
         let (t, k, _) = grad.dims3()?;
         let in_dim = arg.dim(2)?;
-        let w = self.base.dequantize_w()?.to_dtype(grad.dtype())?;
+        let orig_dtype = grad.dtype();
+        let compute_dtype = if grad.device().is_cpu() && orig_dtype != DType::F32 {
+            DType::F32
+        } else {
+            orig_dtype
+        };
+        let w = self.base.dequantize_w()?.to_dtype(compute_dtype)?;
         let rows = by_expert(&self.ids)?;
-        let g = grad.reshape((t * k, ()))?;
-        let mut dx = Tensor::zeros((t * k, in_dim), grad.dtype(), grad.device())?;
+        let g = grad.reshape((t * k, ()))?.to_dtype(compute_dtype)?;
+        let mut dx = Tensor::zeros((t * k, in_dim), compute_dtype, grad.device())?;
         for (e, pos) in &rows {
             let rows_e = g.index_select(pos, 0)?.matmul(&w.get(*e)?)?;
             dx = dx.index_add(pos, &rows_e, 0)?;
         }
+        let dx = if dx.dtype() != orig_dtype {
+            dx.to_dtype(orig_dtype)?
+        } else {
+            dx
+        };
         let dx = dx.reshape((t, k, in_dim))?;
         Ok(Some(if arg.dim(1)? == 1 {
             dx.sum_keepdim(1)?
@@ -167,9 +194,19 @@ impl LoraQuant {
 
     /// scale * (x A^T) B^T, dense shape.
     fn delta(&self, f: &Factors, x: &Tensor) -> Result<Tensor> {
-        let a = f.a.as_tensor().to_dtype(x.dtype())?;
-        let b = f.b.as_tensor().to_dtype(x.dtype())?;
-        x.broadcast_matmul(&a.t()?)?.broadcast_matmul(&b.t()?)? * self.scale
+        let compute_dtype = if x.device().is_cpu() && x.dtype() != DType::F32 {
+            DType::F32
+        } else {
+            x.dtype()
+        };
+        let x_in = if x.dtype() != compute_dtype {
+            x.to_dtype(compute_dtype)?
+        } else {
+            x.clone()
+        };
+        let a = f.a.as_tensor().to_dtype(compute_dtype)?;
+        let b = f.b.as_tensor().to_dtype(compute_dtype)?;
+        x_in.broadcast_matmul(&a.t()?)?.broadcast_matmul(&b.t()?)? * self.scale
     }
 }
 
@@ -198,7 +235,12 @@ impl QuantMethod for LoraQuant {
         }
         let y = if x.track_op() {
             let y = self.base.forward(&x.detach())?;
-            x.with_bwd(&y, Arc::new(Box::new(DenseBwd(self.base.clone()))))?
+            let x_bwd = if x.dtype() == y.dtype() {
+                x.clone()
+            } else {
+                x.to_dtype(y.dtype())?
+            };
+            x_bwd.with_bwd(&y, Arc::new(Box::new(DenseBwd(self.base.clone()))))?
         } else {
             self.base.forward(x)?
         };
@@ -225,7 +267,12 @@ impl QuantMethod for LoraQuant {
                 base: self.base.clone(),
                 ids: ids.clone(),
             };
-            x.with_bwd(&y, Arc::new(Box::new(bwd)))?
+            let x_bwd = if x.dtype() == y.dtype() {
+                x.clone()
+            } else {
+                x.to_dtype(y.dtype())?
+            };
+            x_bwd.with_bwd(&y, Arc::new(Box::new(bwd)))?
         } else {
             self.base.gather_forward(x, ids)?
         };
@@ -447,7 +494,7 @@ impl Training {
                     );
                     LoraQuant::new(base, f, spec.scale())
                 }
-                None if base.unquant_weight_bias().is_some() => base,
+                None if base.unquant_weight_bias().is_some_and(|(w, _)| w.rank() == 2) => base,
                 None => LoraQuant::frozen(base),
             }
         });

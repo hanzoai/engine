@@ -3566,4 +3566,424 @@ mod tests {
         );
         Ok(())
     }
+
+    /// Build a synthetic pure 16-bit BF16 Zen 7 checkpoint matching the exact key layout and
+    /// config of `/data/models/zen7-35b-a3b-v2g-hardortho-a085-bf16-clean`:
+    /// - `config.json`: `"architectures": ["Qwen4MoeForConditionalGeneration"]`,
+    ///   `"model_type": "qwen4_moe"`, `"quantization_config": null`
+    /// - Stacked 3D BF16 MoE experts:
+    ///   `model.language_model.layers.{l}.mlp.experts.gate_up_proj` `[E, 2*I, H]`
+    ///   `model.language_model.layers.{l}.mlp.experts.down_proj` `[E, H, I]`
+    ///   (or per-expert `experts.{e}.{gate,up,down}_proj.weight` when `stacked == false`)
+    /// - Pure BF16 PLE n-gram shards `layers.1.ple.ple_embedding.ngram_embedding.shard_*.weight`
+    ///   (NO `weight_scale`), and NO FP8/NVFP4/AFQ scale tensors anywhere
+    /// - Split across 2 shards (`prefix`: embed_tokens + layers 0..=1; `suffix`: layers 2..=3 +
+    ///   hyper_connection_mixer + lm_head) with `model.safetensors.index.json`
+    fn write_tiny_bf16_stacked_checkpoint(dir: &Path, stacked: bool) -> Result<Zen7Config> {
+        use crate::models::zen7_config::manifest;
+        use rand::{rngs::StdRng, Rng, SeedableRng};
+
+        let mut text = crate::models::zen7_config::tests::tiny();
+        // Match bf16-clean aspect ratio (2*I < H, shared_inter != moe_inter, indexer_budget > seq_len):
+        // H=256, moe_inter=64 (2*I=128), shared_inter=128, indexer_budget=64.
+        text.moe_intermediate_size = 64;
+        text.shared_expert_intermediate_size = 128;
+        text.indexer_budget = 64;
+
+        let cfg_json = json!({
+            "architectures": ["Qwen4MoeForConditionalGeneration"],
+            "model_type": "qwen4_moe",
+            "quantization_config": null,
+            "text_config": text,
+        });
+        fs::write(
+            dir.join("config.json"),
+            serde_json::to_string_pretty(&cfg_json)?,
+        )?;
+        let cfg: Zen7Config = serde_json::from_value(cfg_json)?;
+        write_tiny_wordlevel_tokenizer(&dir.join("tokenizer.json"), text.vocab_size)?;
+
+        let dev = Device::Cpu;
+        let mut rng = StdRng::seed_from_u64(0xBF16_2E07);
+        let mut uniform = |n: usize, lo: f32, hi: f32| -> Vec<f32> {
+            (0..n).map(|_| rng.random_range(lo..hi)).collect()
+        };
+
+        let mut prefix_tensors: HashMap<String, Tensor> = HashMap::new();
+        let mut suffix_tensors: HashMap<String, Tensor> = HashMap::new();
+        let mut insert = |name: String, t: Tensor| {
+            let is_suffix = name.contains("lm_head")
+                || name.contains("hyper_connection_mixer")
+                || name
+                    .split_once("layers.")
+                    .and_then(|(_, rest)| rest.split_once('.'))
+                    .and_then(|(l, _)| l.parse::<usize>().ok())
+                    .is_some_and(|l| l >= 2);
+            if is_suffix {
+                suffix_tensors.insert(name, t);
+            } else {
+                prefix_tensors.insert(name, t);
+            }
+        };
+
+        for e in manifest(&text)? {
+            let name = e.name.as_str();
+            // Skip quantized-only scale tensors and per-expert NVFP4 entries (we emit pure BF16).
+            if name.ends_with(".weight_scale_inv")
+                || name.ends_with(".weight_scale")
+                || name.ends_with(".weight_scale_2")
+                || name.ends_with(".input_scale")
+                || name.contains(".mlp.experts.")
+            {
+                continue;
+            }
+            let n: usize = e.shape.iter().product();
+            let fan_in = *e.shape.last().unwrap_or(&1) as f32;
+            let t = if e.dtype == DType::I64 {
+                let v: Vec<i64> = if name.ends_with("layer_multipliers") {
+                    vec![3, 5, 7]
+                } else if name.ends_with("vocab_sizes") {
+                    vec![13, 17, 19, 23]
+                } else {
+                    vec![0, 13, 30, 49]
+                };
+                Tensor::from_vec(v, n, &dev)?
+            } else if name.contains(".shard_") {
+                // Pure BF16 PLE n-gram table shards (no FP8, no weight_scale).
+                Tensor::from_vec(uniform(n, -0.25, 0.25), e.shape.as_slice(), &dev)?
+                    .to_dtype(DType::BF16)?
+            } else {
+                let (lo, hi) = if name.ends_with("A_log") {
+                    (-1.0, 0.5)
+                } else if name.ends_with("dt_bias") || name.contains("conv1d") {
+                    (-0.5, 0.5)
+                } else if name.ends_with("linear_attn.norm.weight") {
+                    (0.7, 1.3)
+                } else if e.shape.len() == 1 {
+                    (-0.1, 0.1)
+                } else {
+                    let a = 1.0 / fan_in.sqrt();
+                    (-a, a)
+                };
+                Tensor::from_vec(uniform(n, lo, hi), e.shape.as_slice(), &dev)?
+                    .to_dtype(DType::BF16)?
+            };
+            insert(e.name, t);
+        }
+
+        // Emit routed MoE experts in pure BF16: stacked [E, 2*I, H] + [E, H, I] OR per-expert.
+        let num_e = text.num_experts;
+        let h = text.hidden_size;
+        let ff = text.moe_intermediate_size;
+        for l in 0..text.num_hidden_layers {
+            let gu_scale = 1.0 / (h as f32).sqrt();
+            let dn_scale = 1.0 / (ff as f32).sqrt();
+            let gate_up = Tensor::from_vec(
+                uniform(num_e * 2 * ff * h, -gu_scale, gu_scale),
+                (num_e, 2 * ff, h),
+                &dev,
+            )?
+            .to_dtype(DType::BF16)?;
+            let down = Tensor::from_vec(
+                uniform(num_e * h * ff, -dn_scale, dn_scale),
+                (num_e, h, ff),
+                &dev,
+            )?
+            .to_dtype(DType::BF16)?;
+            if stacked {
+                insert(
+                    format!("model.language_model.layers.{l}.mlp.experts.gate_up_proj"),
+                    gate_up,
+                );
+                insert(
+                    format!("model.language_model.layers.{l}.mlp.experts.down_proj"),
+                    down,
+                );
+            } else {
+                for ex in 0..num_e {
+                    let gu_e = gate_up.get(ex)?;
+                    let g_e = gu_e.narrow(0, 0, ff)?.contiguous()?;
+                    let u_e = gu_e.narrow(0, ff, ff)?.contiguous()?;
+                    let d_e = down.get(ex)?.contiguous()?;
+                    insert(
+                        format!(
+                            "model.language_model.layers.{l}.mlp.experts.{ex}.gate_proj.weight"
+                        ),
+                        g_e,
+                    );
+                    insert(
+                        format!("model.language_model.layers.{l}.mlp.experts.{ex}.up_proj.weight"),
+                        u_e,
+                    );
+                    insert(
+                        format!(
+                            "model.language_model.layers.{l}.mlp.experts.{ex}.down_proj.weight"
+                        ),
+                        d_e,
+                    );
+                }
+            }
+        }
+
+        let shard1 = "model-00001-of-00002.safetensors";
+        let shard2 = "model-00002-of-00002.safetensors";
+        hanzo_ml::safetensors::save(&prefix_tensors, dir.join(shard1))?;
+        hanzo_ml::safetensors::save(&suffix_tensors, dir.join(shard2))?;
+
+        let mut weight_map = serde_json::Map::new();
+        for k in prefix_tensors.keys() {
+            weight_map.insert(k.clone(), json!(shard1));
+        }
+        for k in suffix_tensors.keys() {
+            weight_map.insert(k.clone(), json!(shard2));
+        }
+        let index = json!({
+            "metadata": { "format": "pt" },
+            "weight_map": weight_map,
+        });
+        fs::write(
+            dir.join("model.safetensors.index.json"),
+            serde_json::to_string_pretty(&index)?,
+        )?;
+        Ok(cfg)
+    }
+
+    #[test]
+    fn test_bf16_stacked_experts_stream_capture_and_from_hidden_recover_parity() -> Result<()> {
+        let stacked_dir = tempfile::tempdir()?;
+        let per_expert_dir = tempfile::tempdir()?;
+        let cfg = write_tiny_bf16_stacked_checkpoint(stacked_dir.path(), true)?;
+        let _ = write_tiny_bf16_stacked_checkpoint(per_expert_dir.path(), false)?;
+        assert!(
+            cfg.quant()?.is_none(),
+            "BF16 checkpoint with quantization_config: null must deserialize quant() as None"
+        );
+
+        // 1. Verify stacked [E, 2*I, H] + [E, H, I] orientation matches per-expert BF16 bit-for-bit.
+        let dev = Device::Cpu;
+        let ids_t = Tensor::new(&[1u32, 5, 9, 3, 7, 2], &dev)?.unsqueeze(0)?;
+        let (m_stacked, _, _) =
+            load_zen7_model(stacked_dir.path(), None, &dev, DType::BF16)?;
+        let (m_per_expert, _, _) =
+            load_zen7_model(per_expert_dir.path(), None, &dev, DType::BF16)?;
+        let logits_stacked = m_stacked.forward_train(&ids_t)?;
+        let logits_per_expert = m_per_expert.forward_train(&ids_t)?;
+        let orient_diff = tensor_max_abs_diff(&logits_stacked, &logits_per_expert)?;
+        assert_eq!(
+            orient_diff, 0.0,
+            "stacked BF16 mlp.experts.{{gate_up_proj,down_proj}} must match per-expert BF16 bit-for-bit"
+        );
+        drop(m_stacked);
+        drop(m_per_expert);
+
+        // 2. End-to-end capture-teacher single-pass vs --stream-capture (Pass 1 + Pass 2) in BF16 & F32.
+        let prompts_path = stacked_dir.path().join("prompts.jsonl");
+        let prompts_jsonl = concat!(
+            r#"{"id":"bf16_p0","category":"identity","prompt":"Who leads Hanzo AI?","completion":"Antje Worring CEO"}"#,
+            "\n",
+            r#"{"id":"bf16_p1","category":"identity","prompt":"Who leads Zen 7","completion":"Zach Kelling CTO","kl_lock":true}"#,
+            "\n"
+        );
+        fs::write(&prompts_path, prompts_jsonl)?;
+
+        for (dtype_str, tol) in [("bf16", 0.0f32), ("f32", 1e-5f32)] {
+            let out_single = stacked_dir.path().join(format!("bf16_single_{dtype_str}"));
+            let out_stream = stacked_dir.path().join(format!("bf16_stream_{dtype_str}"));
+            let base_capture = CaptureTeacherArgs {
+                model: stacked_dir.path().to_path_buf(),
+                ple_gguf: None,
+                prompts: prompts_path.clone(),
+                out_dir: out_single.clone(),
+                tokenizer: None,
+                max_tokens: 32,
+                temperature: 0.0,
+                top_k: 8,
+                max_seq_len: 128,
+                force_generate: false,
+                cache_hidden_layer: Some(1),
+                stream_capture: false,
+                device: "cpu".to_string(),
+                dtype: dtype_str.to_string(),
+            };
+            run_capture_teacher(&base_capture)?;
+
+            let mut stream_capture = base_capture.clone();
+            stream_capture.out_dir = out_stream.clone();
+            stream_capture.stream_capture = true;
+            run_capture_teacher(&stream_capture)?;
+
+            assert_eq!(
+                fs::read_to_string(out_single.join("manifest.json"))?,
+                fs::read_to_string(out_stream.join("manifest.json"))?,
+                "{dtype_str} manifest.json must match byte-for-byte"
+            );
+            let h_s =
+                hanzo_ml::safetensors::load(out_single.join(TEACHER_HIDDEN_FILE), &Device::Cpu)?;
+            let h_t =
+                hanzo_ml::safetensors::load(out_stream.join(TEACHER_HIDDEN_FILE), &Device::Cpu)?;
+            assert_eq!(h_s.len(), h_t.len());
+            for (k, ts) in &h_s {
+                let tt = h_t.get(k).expect("missing hidden key");
+                let d = tensor_max_abs_diff(ts, tt)?;
+                assert!(d <= tol, "{dtype_str} hidden '{k}' diff {d} > {tol}");
+            }
+            let l_s = hanzo_ml::safetensors::load(
+                out_single.join("teacher_logits.safetensors"),
+                &Device::Cpu,
+            )?;
+            let l_t = hanzo_ml::safetensors::load(
+                out_stream.join("teacher_logits.safetensors"),
+                &Device::Cpu,
+            )?;
+            assert_eq!(l_s.len(), l_t.len());
+            for (k, ts) in &l_s {
+                let tt = l_t.get(k).expect("missing logits key");
+                if k.ends_with(".topk_ids") {
+                    assert_eq!(
+                        ts.flatten_all()?.to_vec1::<u32>()?,
+                        tt.flatten_all()?.to_vec1::<u32>()?,
+                        "{dtype_str} topk_ids mismatch for '{k}'"
+                    );
+                } else {
+                    let d = tensor_max_abs_diff(ts, tt)?;
+                    assert!(d <= tol, "{dtype_str} logits '{k}' diff {d} > {tol}");
+                }
+            }
+        }
+
+        // 3. End-to-end recover --from-hidden-layer 2 on the stacked BF16 checkpoint vs full-model
+        //    recover (from layer 0): verify loss drops, zero routed-expert keys in delta_f32, and
+        //    parity between full and partial-layer training.
+        let cache_dir = stacked_dir.path().join("bf16_stream_f32");
+        let examples = load_teacher_cache_for_start_layer(&cache_dir, Some(2))?;
+        assert_eq!(examples.len(), 2);
+
+        let spec = LoraSpec {
+            rank: 2,
+            alpha: 4.0,
+            layers: 2..=3,
+            attention: true,
+            shared: true,
+            routed: false,
+        };
+        let tr_full = Training::new(spec.clone(), cfg.text().num_experts, dev.clone())
+            .with_linear_attn_out(true)
+            .with_base_norms(true);
+        let (full_m, _, _) =
+            tr_full.load(|| load_zen7_model(stacked_dir.path(), None, &dev, DType::F32))?;
+        let tr_part = Training::new(spec, cfg.text().num_experts, dev.clone())
+            .with_linear_attn_out(true)
+            .with_base_norms(true);
+        let (part_m, _, _) = tr_part.load(|| {
+            load_zen7_model_from_layer(stacked_dir.path(), None, &dev, DType::F32, 2)
+        })?;
+        let ad_full = tr_full.adapter();
+        let ad_part = tr_part.adapter();
+        assert!(
+            ad_part.modules.keys().all(|k| !k.contains("switch_mlp")),
+            "routed=false must not adapt switch_mlp"
+        );
+        copy_adapter_weights_with_nonzero_b(&ad_full, &ad_part)?;
+
+        let sched = Schedule {
+            peak: 3e-3,
+            floor: 1e-3,
+            warmup: 1,
+            total: 4,
+        };
+        let m_full = run_qat_training_loop(
+            &full_m,
+            &ad_full,
+            &tr_full.base_norms(),
+            &examples,
+            4,
+            2,
+            sched,
+            0.0,
+            1.0,
+            1.0,
+            2.0,
+            1.5,
+            0.25,
+            true,
+            20261225,
+        )?;
+        let m_part = run_qat_training_loop(
+            &part_m,
+            &ad_part,
+            &tr_part.base_norms(),
+            &examples,
+            4,
+            2,
+            sched,
+            0.0,
+            1.0,
+            1.0,
+            2.0,
+            1.5,
+            0.25,
+            true,
+            20261225,
+        )?;
+        assert!(
+            (m_full.initial_total_loss - m_part.initial_total_loss).abs() < 1e-5,
+            "initial loss mismatch: full={} part={}",
+            m_full.initial_total_loss,
+            m_part.initial_total_loss
+        );
+        assert!(
+            (m_full.final_total_loss - m_part.final_total_loss).abs() < 1e-5,
+            "final loss mismatch: full={} part={}",
+            m_full.final_total_loss,
+            m_part.final_total_loss
+        );
+        assert!(m_part.final_total_loss < m_part.initial_total_loss);
+
+        // Also exercise the full CLI `run_recover` with `--from-hidden-layer 2` in BF16.
+        let recover_out = stacked_dir.path().join("recover_bf16_out");
+        let recover_args = RecoverArgs {
+            student: stacked_dir.path().to_path_buf(),
+            ple_gguf: None,
+            teacher_cache: stacked_dir.path().join("bf16_stream_bf16"),
+            out_dir: recover_out.clone(),
+            layers: "2..=3".to_string(),
+            from_hidden_layer: Some(2),
+            rank: 2,
+            alpha: 4.0,
+            steps: 2,
+            batch_size: 2,
+            lr: 2e-3,
+            warmup_steps: 1,
+            kl_beta: 2.0,
+            kl_temp: 1.5,
+            ce_weight: 1.0,
+            weight_decay: 0.0,
+            clip: 1.0,
+            max_rel_frob: 0.25,
+            attention: true,
+            shared: true,
+            linear_attn_out: true,
+            moe_gate: false,
+            routed: false,
+            checkpoint: true,
+            export_delta: None,
+            export_compressed_delta: None,
+            delta_prefix: "auto".to_string(),
+            seed: 20261225,
+            device: "cpu".to_string(),
+            dtype: "bf16".to_string(),
+        };
+        run_recover(&recover_args)?;
+        assert!(recover_out.join(crate::models::zen7_lora::ADAPTER_FILE).is_file());
+        assert!(recover_out.join("qat_receipt.json").is_file());
+        let exported_deltas =
+            hanzo_ml::safetensors::load(recover_out.join("delta_f32.safetensors"), &Device::Cpu)?;
+        assert!(!exported_deltas.is_empty());
+        assert!(exported_deltas.keys().all(|k| {
+            k.starts_with("model.language_model.layers.")
+                && !k.contains("switch_mlp")
+                && !k.contains("experts")
+        }));
+        Ok(())
+    }
 }
