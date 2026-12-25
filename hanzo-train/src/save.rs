@@ -67,8 +67,16 @@ pub fn write_dense_delta(
     }
     let mut tensors: HashMap<String, Tensor> = HashMap::with_capacity(adapters.len());
     for delta in adapters {
-        let a = delta.a.detach().to_dtype(hanzo_ml::DType::F32)?;
-        let b = delta.b.detach().to_dtype(hanzo_ml::DType::F32)?;
+        let a = delta
+            .a
+            .detach()
+            .to_device(&hanzo_ml::Device::Cpu)?
+            .to_dtype(hanzo_ml::DType::F32)?;
+        let b = delta
+            .b
+            .detach()
+            .to_device(&hanzo_ml::Device::Cpu)?
+            .to_dtype(hanzo_ml::DType::F32)?;
         let merged = (b.matmul(&a)? * delta.scale)?.contiguous()?;
         tensors.insert(format!("{}.weight", delta.name), merged);
     }
