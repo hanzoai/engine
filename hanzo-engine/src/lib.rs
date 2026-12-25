@@ -306,6 +306,8 @@ mod request;
 mod response;
 pub mod run_record;
 mod sampler;
+#[cfg(feature = "metal")]
+pub(crate) mod sampler_metal;
 mod scheduler;
 mod sequence;
 pub mod speculative;
