@@ -1763,6 +1763,19 @@ impl FusedMoe {
                 gu.narrow(D::Minus1, 0, half)?.contiguous()?,
                 gu.narrow(D::Minus1, half, half)?.contiguous()?,
             )
+        } else if self.shexp_gate_had.is_none() && self.shexp_up_had.is_none() {
+            if let Some(gu) = crate::models::zen6_nvfp4_fused::try_shared_nvfp4_pair(
+                xs,
+                &*self.shared_gate_proj,
+                &*self.shared_up_proj,
+            )? {
+                gu
+            } else {
+                (
+                    self.shared_gate_proj.forward(gate_in)?,
+                    self.shared_up_proj.forward(up_in)?,
+                )
+            }
         } else {
             (
                 self.shared_gate_proj.forward(gate_in)?,
@@ -2316,6 +2329,30 @@ impl DenseMlp {
         prof::timed(y.device(), &prof::QPROJ_MLP_NS, || self.down.forward(&y))
     }
 
+    pub(crate) fn forward_with_nvfp4_norm(
+        &self,
+        x: &Tensor,
+        residual: Option<&Tensor>,
+        norm: crate::models::zen6_nvfp4_fused::NormSpec<'_>,
+    ) -> Result<Option<(Option<Tensor>, Tensor)>> {
+        if self.gate_had.is_some() || self.up_had.is_some() {
+            return Ok(None);
+        }
+        let Some((res_out, gate, up)) = crate::models::zen6_nvfp4_fused::try_fused_rms_norm_pair(
+            x,
+            residual,
+            norm,
+            &*self.gate,
+            &*self.up,
+        )?
+        else {
+            return Ok(None);
+        };
+        let out_dtype = res_out.as_ref().map_or(x.dtype(), Tensor::dtype);
+        let y = self.finish_down(gate, up, out_dtype)?;
+        Ok(Some((res_out, y)))
+    }
+
     fn forward(&self, xs: &Tensor) -> Result<Tensor> {
         if let (Some(ref g_had), true, true) = (
             &self.gate_had,
@@ -2325,6 +2362,13 @@ impl DenseMlp {
             if can_fuse_single_row_iq_q8(xs, g_had.block_size()) {
                 let q8 = g_had.forward_iq_q8(xs, self.presigned_input)?;
                 return self.forward_iq_q8(&q8, xs.dtype());
+            }
+        }
+        if self.gate_had.is_none() && self.up_had.is_none() {
+            if let Some((gate, up)) = prof::timed(xs.device(), &prof::QPROJ_MLP_NS, || {
+                crate::models::zen6_nvfp4_fused::try_shared_nvfp4_pair(xs, &*self.gate, &*self.up)
+            })? {
+                return self.finish_down(gate, up, xs.dtype());
             }
         }
         let xs_rot = match self.gate_had.as_ref().or(self.up_had.as_ref()) {
@@ -2676,6 +2720,40 @@ impl GatedFullAttention {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_with_nvfp4_norm(
+        &self,
+        x: &Tensor,
+        norm: crate::models::zen6_nvfp4_fused::NormSpec<'_>,
+        mask: &AttentionMask,
+        cos_sin: &(Tensor, Tensor),
+        kv_cache: &mut KvCache,
+        paged: Option<((Tensor, Tensor), &PagedAttentionInputMetadata)>,
+    ) -> Result<Option<Tensor>> {
+        if self.q_had.is_some() || self.k_had.is_some() || self.v_had.is_some() {
+            return Ok(None);
+        }
+        let (b_sz, seq_len, _) = x.dims3()?;
+        let Some((q_gate, k, v)) = prof::timed(x.device(), &prof::QPROJ_ATTN_NS, || {
+            crate::models::zen6_nvfp4_fused::try_fused_rms_norm_qkv(
+                x,
+                norm,
+                &*self.attn_q,
+                &*self.attn_k,
+                &*self.attn_v,
+            )
+        })?
+        else {
+            return Ok(None);
+        };
+        let (q, k, v, gate) =
+            self.split_norm_rope_qkv(q_gate, k, v, b_sz, seq_len, x.device(), cos_sin)?;
+        let y = prof::timed(x.device(), &prof::FULL_ATTN_NS, || {
+            self.attend(&q, &k, &v, mask, kv_cache, paged)
+        })?;
+        Ok(Some(self.output(&y, &gate, x.dtype())?))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn forward_with_q8(
         &self,
         q8: &hanzo_ml::quantized::IqQ8Activation,
@@ -2857,6 +2935,19 @@ impl GatedFullAttention {
         } else {
             x
         };
+
+        if self.q_had.is_none() && self.k_had.is_none() && self.v_had.is_none() {
+            if let Some(qkv) = prof::timed(x.device(), &prof::QPROJ_ATTN_NS, || {
+                crate::models::zen6_nvfp4_fused::try_shared_nvfp4_qkv(
+                    x,
+                    &*self.attn_q,
+                    &*self.attn_k,
+                    &*self.attn_v,
+                )
+            })? {
+                return Ok(qkv);
+            }
+        }
 
         prof::timed(x.device(), &prof::QPROJ_ATTN_NS, || {
             let q_gate = self.attn_q.forward(q_in)?;
@@ -3709,7 +3800,7 @@ impl QGatedDeltaNet {
             layer_idx,
             deltas,
             prof_gdn_t0,
-            x.device(),
+            device,
         )
     }
 
@@ -3801,6 +3892,51 @@ impl QGatedDeltaNet {
                 x
             };
             prof::timed(x.device(), &prof::QPROJ_GDN_NS, || {
+                let no_had = self.qkv_had.is_none()
+                    && self.z_had.is_none()
+                    && self.b_had.is_none()
+                    && self.a_had.is_none();
+                if no_had {
+                    if let (QkvGateProj::Split { qkv, z }, BetaAlphaProj::Split { b, a }) =
+                        (&self.qkv_gate, &self.beta_alpha)
+                    {
+                        if let Some((qkv_o, z_o, b_o, a_o)) =
+                            crate::models::zen6_nvfp4_fused::try_shared_nvfp4_quad(
+                                x, &**qkv, &**z, &**b, &**a,
+                            )?
+                        {
+                            return Ok((store(qkv_o)?, store(z_o)?, store(b_o)?, store(a_o)?));
+                        }
+                        if let Some((qkv_o, z_o)) =
+                            crate::models::zen6_nvfp4_fused::try_shared_nvfp4_pair(x, &**qkv, &**z)?
+                        {
+                            return Ok((
+                                store(qkv_o)?,
+                                store(z_o)?,
+                                store(b.forward(b_in)?)?,
+                                store(a.forward(a_in)?)?,
+                            ));
+                        }
+                    } else if let (QkvGateProj::Merged(mq), BetaAlphaProj::Merged(mba)) =
+                        (&self.qkv_gate, &self.beta_alpha)
+                    {
+                        if let Some((qkv_z, ba)) =
+                            crate::models::zen6_nvfp4_fused::try_shared_nvfp4_pair(
+                                x, &**mq, &**mba,
+                            )?
+                        {
+                            let qkv_z = store(qkv_z)?;
+                            let ba = store(ba)?;
+                            let mixed_qkv = qkv_z.narrow(2, 0, conv_dim)?.contiguous()?;
+                            let z = qkv_z.narrow(2, conv_dim, self.value_dim)?.contiguous()?;
+                            let b = ba.narrow(2, 0, self.num_v_heads)?.contiguous()?;
+                            let a = ba
+                                .narrow(2, self.num_v_heads, self.num_v_heads)?
+                                .contiguous()?;
+                            return Ok((mixed_qkv, z, b, a));
+                        }
+                    }
+                }
                 let (mixed_qkv, z) = match &self.qkv_gate {
                     QkvGateProj::Split { qkv, z } => {
                         (store(qkv.forward(qkv_in)?)?, store(z.forward(z_in)?)?)
@@ -3939,24 +4075,22 @@ impl QGatedDeltaNet {
         )
     }
 
-    fn forward_probed_with_deltas(
+    fn try_project_inputs_fused_norm(
         &self,
         x: &Tensor,
-        cache: &mut GdnLayerCache,
-        mut probe: Option<&mut Vec<(&'static str, Tensor)>>,
-        layer_idx: usize,
-        deltas: &[crate::models::zen7_adapters::RowDeltaStack],
-    ) -> Result<Tensor> {
-        let is_probed = probe.is_some();
-        let mut note = |name: &'static str, t: &Tensor| {
-            if let Some(p) = probe.as_mut() {
-                p.push((name, t.clone()));
-            }
-        };
-        let rd = x.dtype();
-        let fast_gpu = !is_probed
-            && !x.track_op()
-            && (x.device().is_cuda() || x.device().is_metal() || x.device().is_rocm());
+        norm: crate::models::zen6_nvfp4_fused::NormSpec<'_>,
+        fast_gpu: bool,
+        rd: DType,
+    ) -> Result<Option<(Tensor, Tensor, Tensor, Tensor, Option<std::time::Instant>)>> {
+        if self.qkv_had.is_some()
+            || self.z_had.is_some()
+            || self.b_had.is_some()
+            || self.a_had.is_some()
+        {
+            return Ok(None);
+        }
+        let (batch_size, seq_len, _) = x.dims3()?;
+        let conv_dim = 2 * self.key_dim + self.value_dim;
         let store = |t: Tensor| -> Result<Tensor> {
             if fast_gpu {
                 if t.dtype() == DType::F32 {
@@ -3968,6 +4102,101 @@ impl QGatedDeltaNet {
                 t.to_dtype(rd)?.to_dtype(DType::F32)
             }
         };
+        let projected = prof::timed(x.device(), &prof::QPROJ_GDN_NS, || {
+            match (&self.qkv_gate, &self.beta_alpha) {
+                (QkvGateProj::Split { qkv, z }, BetaAlphaProj::Split { b, a }) => {
+                    let Some((qkv_o, z_o, b_o, a_o)) =
+                        crate::models::zen6_nvfp4_fused::try_fused_rms_norm_quad(
+                            x, norm, &**qkv, &**z, &**b, &**a,
+                        )?
+                    else {
+                        return Ok(None);
+                    };
+                    Ok(Some((store(qkv_o)?, store(z_o)?, store(b_o)?, store(a_o)?)))
+                }
+                (QkvGateProj::Merged(mq), BetaAlphaProj::Merged(mba)) => {
+                    let Some((_, qkv_z, ba)) =
+                        crate::models::zen6_nvfp4_fused::try_fused_rms_norm_pair(
+                            x, None, norm, &**mq, &**mba,
+                        )?
+                    else {
+                        return Ok(None);
+                    };
+                    let qkv_z = store(qkv_z)?;
+                    let ba = store(ba)?;
+                    let mixed_qkv = qkv_z.narrow(2, 0, conv_dim)?.contiguous()?;
+                    let z = qkv_z.narrow(2, conv_dim, self.value_dim)?.contiguous()?;
+                    let b = ba.narrow(2, 0, self.num_v_heads)?.contiguous()?;
+                    let a = ba
+                        .narrow(2, self.num_v_heads, self.num_v_heads)?
+                        .contiguous()?;
+                    Ok(Some((mixed_qkv, z, b, a)))
+                }
+                _ => Ok(None),
+            }
+        })?;
+        let Some((mixed_qkv, z, b, a)) = projected else {
+            return Ok(None);
+        };
+        let prof_gdn_t0 = if prof::enabled() {
+            x.device().synchronize()?;
+            Some(std::time::Instant::now())
+        } else {
+            None
+        };
+        let z = z.reshape((batch_size, seq_len, self.num_v_heads, self.head_v_dim))?;
+        let b = b.reshape((batch_size, seq_len, self.num_v_heads))?;
+        let a = a.reshape((batch_size, seq_len, self.num_v_heads))?;
+        Ok(Some((mixed_qkv, z, b, a, prof_gdn_t0)))
+    }
+
+    pub(crate) fn forward_with_fused_norm(
+        &self,
+        x: &Tensor,
+        norm: crate::models::zen6_nvfp4_fused::NormSpec<'_>,
+        cache: &mut GdnLayerCache,
+    ) -> Result<Option<Tensor>> {
+        let rd = x.dtype();
+        let fast_gpu = !x.track_op()
+            && (x.device().is_cuda() || x.device().is_metal() || x.device().is_rocm());
+        let Some((mixed_qkv, z, b, a, prof_gdn_t0)) =
+            self.try_project_inputs_fused_norm(x, norm, fast_gpu, rd)?
+        else {
+            return Ok(None);
+        };
+        let (batch_size, seq_len, _) = x.dims3()?;
+        self.forward_from_projected(
+            mixed_qkv,
+            z,
+            b,
+            a,
+            prof_gdn_t0,
+            batch_size,
+            seq_len,
+            rd,
+            fast_gpu,
+            x.device(),
+            cache,
+            None,
+            0,
+            &[],
+        )
+        .map(Some)
+    }
+
+    fn forward_probed_with_deltas(
+        &self,
+        x: &Tensor,
+        cache: &mut GdnLayerCache,
+        probe: Option<&mut Vec<(&'static str, Tensor)>>,
+        layer_idx: usize,
+        deltas: &[crate::models::zen7_adapters::RowDeltaStack],
+    ) -> Result<Tensor> {
+        let is_probed = probe.is_some();
+        let rd = x.dtype();
+        let fast_gpu = !is_probed
+            && !x.track_op()
+            && (x.device().is_cuda() || x.device().is_metal() || x.device().is_rocm());
         let x_f32_buf;
         let x: &Tensor = if fast_gpu {
             x
@@ -3976,10 +4205,63 @@ impl QGatedDeltaNet {
             &x_f32_buf
         };
         let (batch_size, seq_len, _hidden) = x.dims3()?;
-        let v_per_group = self.num_v_heads / self.num_k_heads;
 
         // 1-2. Projections: qkv is merged [q | k | v]; z is the gate; b and a are bf16 GEMMs.
         let (mixed_qkv, z, b, a, prof_gdn_t0) = self.project_inputs(x, fast_gpu, rd)?;
+        self.forward_from_projected(
+            mixed_qkv,
+            z,
+            b,
+            a,
+            prof_gdn_t0,
+            batch_size,
+            seq_len,
+            rd,
+            fast_gpu,
+            x.device(),
+            cache,
+            probe,
+            layer_idx,
+            deltas,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_from_projected(
+        &self,
+        mixed_qkv: Tensor,
+        z: Tensor,
+        b: Tensor,
+        a: Tensor,
+        prof_gdn_t0: Option<std::time::Instant>,
+        batch_size: usize,
+        seq_len: usize,
+        rd: DType,
+        fast_gpu: bool,
+        device: &Device,
+        cache: &mut GdnLayerCache,
+        mut probe: Option<&mut Vec<(&'static str, Tensor)>>,
+        layer_idx: usize,
+        deltas: &[crate::models::zen7_adapters::RowDeltaStack],
+    ) -> Result<Tensor> {
+        let is_probed = probe.is_some();
+        let mut note = |name: &'static str, t: &Tensor| {
+            if let Some(p) = probe.as_mut() {
+                p.push((name, t.clone()));
+            }
+        };
+        let store = |t: Tensor| -> Result<Tensor> {
+            if fast_gpu {
+                if t.dtype() == DType::F32 {
+                    Ok(t)
+                } else {
+                    t.to_dtype(DType::F32)
+                }
+            } else {
+                t.to_dtype(rd)?.to_dtype(DType::F32)
+            }
+        };
+        let v_per_group = self.num_v_heads / self.num_k_heads;
 
         cache.trail_conv(&mixed_qkv)?;
 
@@ -4299,7 +4581,7 @@ impl QGatedDeltaNet {
             layer_idx,
             deltas,
             prof_gdn_t0,
-            x.device(),
+            device,
         )
     }
 
@@ -4654,6 +4936,15 @@ impl DecoderLayer {
                 kv_cache,
                 None,
             )?
+        } else if let Some(out) = attn.forward_with_nvfp4_norm(
+            x,
+            crate::models::zen6_nvfp4_fused::NormSpec::from_qrms(&self.input_layernorm),
+            mask,
+            cos_sin,
+            kv_cache,
+            None,
+        )? {
+            out
         } else {
             let normed = self.input_layernorm.forward(x)?;
             attn.forward(&normed, mask, cos_sin, kv_cache, None)?
@@ -4674,6 +4965,15 @@ impl DecoderLayer {
                     )
                 })?;
                 return dense.forward_iq_q8(&q8, x_mid.dtype())? + x_mid;
+            }
+            if let Some((Some(x_mid), ffn_out)) = dense.forward_with_nvfp4_norm(
+                &attn_out,
+                Some(&residual),
+                crate::models::zen6_nvfp4_fused::NormSpec::from_qrms(
+                    &self.post_attention_layernorm,
+                ),
+            )? {
+                return ffn_out + x_mid;
             }
         }
         let (x_mid, normed) = self
@@ -5294,6 +5594,17 @@ impl ModelWeights {
                             kv_cache,
                             paged,
                         )?
+                    } else if let Some(out) = attn.forward_with_nvfp4_norm(
+                        &x,
+                        crate::models::zen6_nvfp4_fused::NormSpec::from_qrms(
+                            &layer.input_layernorm,
+                        ),
+                        &mask.get(x.device()),
+                        &cos_sin,
+                        kv_cache,
+                        paged.as_ref().map(|(kv, meta)| (kv.clone(), *meta)),
+                    )? {
+                        out
                     } else {
                         let normed = layer.input_layernorm.forward(&x)?;
                         attn.forward(
@@ -5306,7 +5617,6 @@ impl ModelWeights {
                     }
                 }
                 LayerImpl::LinearAttention(gdn) => {
-                    let normed = layer.input_layernorm.forward(&x)?;
                     let Some(HybridLayerCache::Recurrent(pool)) = hybrid_cache.get_mut(layer_idx)
                     else {
                         hanzo_ml::bail!("Hybrid cache layer {layer_idx} not recurrent.");
@@ -5327,10 +5637,18 @@ impl ModelWeights {
                             slot,
                             offset: seqlen_offsets.first().copied().unwrap_or(0),
                         };
+                        let norm = crate::models::zen6_nvfp4_fused::NormSpec::from_qrms(
+                            &layer.input_layernorm,
+                        );
                         forward_pooled(pool, slots, layer_idx, trail, |cache| {
+                            if let Some(out) = gdn.forward_with_fused_norm(&x, norm, cache)? {
+                                return Ok(out);
+                            }
+                            let normed = layer.input_layernorm.forward(&x)?;
                             gdn.forward(&normed, cache)
                         })?
                     } else {
+                        let normed = layer.input_layernorm.forward(&x)?;
                         let slots =
                             PoolSlots::many(state_indices.as_ref(), state_indices_host.as_deref())?;
                         #[cfg(any(feature = "cuda", feature = "rocm"))]
@@ -5401,6 +5719,17 @@ impl ModelWeights {
                     )
                 })?;
                 let ffn_out = dense.forward_iq_q8(&q8, x_mid.dtype())?;
+                (ffn_out + &x_mid)?
+            } else if let Some((Some(x_mid), ffn_out)) = match &layer.mlp {
+                MoeOrMlp::Mlp(dense) => dense.forward_with_nvfp4_norm(
+                    &attn_out,
+                    Some(&residual),
+                    crate::models::zen6_nvfp4_fused::NormSpec::from_qrms(
+                        &layer.post_attention_layernorm,
+                    ),
+                )?,
+                MoeOrMlp::FusedMoe(_) => None,
+            } {
                 (ffn_out + &x_mid)?
             } else {
                 let (x_mid, normed) = layer

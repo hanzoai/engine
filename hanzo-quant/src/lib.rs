@@ -129,8 +129,8 @@ pub use lowbit_residual::{
 };
 pub use mxfp4::MXFP4Layer;
 pub use nvfp4::{
-    matmul_prequantized, rms_norm_quantize_nvfp4, NVFP4Layer, Nvfp4FusedExperts, Nvfp4Layout,
-    PreQuantizedNvfp4Input,
+    matmul_prequantized, quantize_activations_nvfp4, quantize_activations_nvfp4_with_global,
+    rms_norm_quantize_nvfp4, NVFP4Layer, Nvfp4FusedExperts, Nvfp4Layout, PreQuantizedNvfp4Input,
 };
 pub use pending_layer::PendingIsqLayer;
 pub use pertensor_fp8::PerTensorFP8Linear;
@@ -1761,6 +1761,41 @@ pub trait QuantMethod: Send + Sync + Debug + QuantizedSerde {
         _out_dtype: DType,
     ) -> Result<Tensor> {
         hanzo_ml::bail!("{} does not support shared IqQ8Activation", self.name())
+    }
+
+    /// Underlying [`NVFP4Layer`] when this layer is backed directly by one.
+    fn as_nvfp4(&self) -> Option<&NVFP4Layer> {
+        None
+    }
+
+    /// Calibrated positive finite activation `input_scale` when backed by a dense [`NVFP4Layer`].
+    fn nvfp4_input_scale(&self) -> Option<f32> {
+        None
+    }
+
+    /// True when [`Self::forward_prequantized`] executes on native Blackwell SM12x block-scaled
+    /// tensor cores with zero host syncs for `(act_dtype, k)`.
+    fn supports_nvfp4_prequant(&self, _act_dtype: DType, _k: usize) -> bool {
+        false
+    }
+
+    /// True when [`Self::forward_prequantized`] can validly execute (native SM12x or CPU reference)
+    /// for `(act_dtype, k)`.
+    fn can_nvfp4_prequant(&self, _act_dtype: DType, _k: usize) -> bool {
+        false
+    }
+
+    /// Pre-uploaded `[1]` F32 device tensor holding `input_scale` when backed by SM12x CUTLASS.
+    fn nvfp4_activation_global(&self) -> Option<&Tensor> {
+        None
+    }
+
+    /// Run this dense NVFP4 projection directly on a shared [`PreQuantizedNvfp4Input`].
+    fn forward_prequantized(&self, _input: &PreQuantizedNvfp4Input) -> Result<Tensor> {
+        hanzo_ml::bail!(
+            "{} does not support NVFP4 forward_prequantized",
+            self.name()
+        )
     }
 
     /// If a quantized method, return the activation dtype.

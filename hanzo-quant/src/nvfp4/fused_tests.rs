@@ -303,3 +303,37 @@ fn nvfp4_layer_forward_prequantized_matches_matmul_prequantized() -> Result<()> 
     }
     Ok(())
 }
+
+#[test]
+fn nvfp4_standalone_quantize_activations_bit_exact() -> Result<()> {
+    let input_scale = 0.375f32;
+    for dtype in [DType::BF16, DType::F16] {
+        for (m, k) in [(1usize, 64usize), (5, 128), (129, 64)] {
+            let x = Tensor::from_vec(make_pattern(m * k, 73 + m as u32), (m, k), &Device::Cpu)?
+                .to_dtype(dtype)?;
+            let pre = quantize_activations_nvfp4(&x, input_scale)?;
+            assert!(pre.residual_out().is_none());
+            assert_eq!((pre.m(), pre.k(), pre.dtype()), (m, k, dtype));
+            assert_eq!(pre.input_scale(), input_scale);
+
+            let (want_codes, want_scales) = quantize_nvfp4_linear(&x, 1.0 / input_scale)?;
+            let want_bits: Vec<u8> = want_scales
+                .flatten_all()?
+                .to_vec1::<F8E4M3>()?
+                .into_iter()
+                .map(|v| v.to_bits())
+                .collect();
+            let want_swizzled = swizzle_scales_host(&want_bits, m, k)?;
+
+            assert_eq!(
+                pre.packed().flatten_all()?.to_vec1::<u8>()?,
+                want_codes.flatten_all()?.to_vec1::<u8>()?,
+            );
+            assert_eq!(
+                pre.scale_swizzled().flatten_all()?.to_vec1::<u8>()?,
+                want_swizzled,
+            );
+        }
+    }
+    Ok(())
+}

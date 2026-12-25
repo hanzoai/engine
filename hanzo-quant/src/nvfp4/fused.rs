@@ -341,6 +341,75 @@ fn rms_norm_quantize_nvfp4_cpu(
     ))
 }
 
+/// Standalone NVFP4 activation quantization into a swizzled [`PreQuantizedNvfp4Input`] for
+/// already-normalized activations shared across sibling projections (e.g. Zen 7 Hyper-Connections
+/// `u -> Q/K/V`, GDN `in_proj_qkv`/`in_proj_z`, shared expert `gate`/`up`).
+pub fn quantize_activations_nvfp4(x: &Tensor, input_scale: f32) -> Result<PreQuantizedNvfp4Input> {
+    quantize_activations_nvfp4_with_global(x, input_scale, None)
+}
+
+/// [`quantize_activations_nvfp4`] reusing a pre-uploaded `[1]` F32 `activation_global` device
+/// tensor when supplied (avoids HtoD copy during CUDA-graph capture).
+pub fn quantize_activations_nvfp4_with_global(
+    x: &Tensor,
+    input_scale: f32,
+    activation_global_hint: Option<&Tensor>,
+) -> Result<PreQuantizedNvfp4Input> {
+    let (m, k) = x.dims2()?;
+    if m == 0 || k == 0 || k % NVFP4_BLOCK_SIZE != 0 {
+        hanzo_ml::bail!(
+            "quantize_activations_nvfp4 requires M > 0 and K > 0 divisible by {NVFP4_BLOCK_SIZE}, got ({m}, {k})"
+        );
+    }
+    let dtype = x.dtype();
+    if !matches!(dtype, DType::BF16 | DType::F16) {
+        hanzo_ml::bail!("quantize_activations_nvfp4 supports BF16/F16, got {dtype:?}");
+    }
+    if !input_scale.is_finite() || input_scale <= 0.0 {
+        hanzo_ml::bail!(
+            "quantize_activations_nvfp4 requires finite input_scale > 0, got {input_scale}"
+        );
+    }
+
+    #[cfg(all(feature = "cuda", has_nvfp4_cutlass_kernels))]
+    if let Device::Cuda(dev) = x.device() {
+        if super::cutlass::device_supported(dev) {
+            return super::cutlass::quantize_activations_cuda(
+                x,
+                input_scale,
+                activation_global_hint,
+            );
+        }
+    }
+
+    let dev = x.device().clone();
+    let (codes, scales_lin) = crate::quantize::nvfp4(x, 1.0 / input_scale)?;
+    let scale_bits: Vec<u8> = scales_lin
+        .to_device(&Device::Cpu)?
+        .flatten_all()?
+        .to_vec1::<F8E4M3>()?
+        .into_iter()
+        .map(|v| v.to_bits())
+        .collect();
+    let swizzled = swizzle_scales_host(&scale_bits, m, k)?;
+    let scale_bytes = swizzled.len();
+    let activation_global = match activation_global_hint {
+        Some(t) if t.device().same_device(&dev) && t.dtype() == DType::F32 => t.clone(),
+        _ => Tensor::from_vec(vec![input_scale], 1, &Device::Cpu)?.to_device(&dev)?,
+    };
+
+    Ok(PreQuantizedNvfp4Input::from_parts(
+        codes.to_device(&dev)?,
+        Tensor::from_vec(swizzled, scale_bytes, &Device::Cpu)?.to_device(&dev)?,
+        activation_global,
+        None,
+        m,
+        k,
+        input_scale,
+        dtype,
+    ))
+}
+
 /// NVFP4 GEMM consuming a [`PreQuantizedNvfp4Input`] directly without re-quantizing activations.
 ///
 /// On Blackwell (`sm_120a` / `sm_121a`) CUDA devices, dispatches to

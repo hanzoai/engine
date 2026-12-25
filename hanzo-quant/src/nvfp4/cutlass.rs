@@ -382,6 +382,16 @@ pub struct Weights {
 }
 
 impl Weights {
+    pub(crate) fn activation_global(&self) -> &Tensor {
+        &self.activation_global
+    }
+    pub(crate) fn k(&self) -> usize {
+        self.k
+    }
+    pub(crate) fn dtype(&self) -> DType {
+        self.dtype
+    }
+
     /// `scale` is the checkpoint's E4M3 block scale [N, K/16], `weight_global`
     /// its `weight_scale_2`, `activation_scale` its calibrated `input_scale`.
     pub fn new(
@@ -718,6 +728,94 @@ pub(crate) fn rms_norm_quantize_cuda(
             Shape::from(1),
         )),
         residual.map(|_| x_contig),
+        m,
+        k,
+        input_scale,
+        dtype,
+    ))
+}
+
+/// Standalone Blackwell NVFP4 activation quantization into a [`PreQuantizedNvfp4Input`] so
+/// sibling projections sharing already-normalized inputs (e.g. Zen 7 Hyper-Connections `u` ->
+/// `Q/K/V`, GDN `in_proj_qkv`/`in_proj_z`, shared expert `gate`/`up`) quantize once.
+pub(crate) fn quantize_activations_cuda(
+    x: &Tensor,
+    input_scale: f32,
+    activation_global_hint: Option<&Tensor>,
+) -> Result<PreQuantizedNvfp4Input> {
+    let Device::Cuda(dev) = x.device().clone() else {
+        hanzo_ml::bail!("NVFP4 activation quantization needs a CUDA tensor");
+    };
+    let _ = require_target(&dev)?;
+    let (m, k) = x.dims2()?;
+    let dtype = x.dtype();
+    let cu_stream = dev.cuda_stream().cu_stream() as *mut c_void;
+
+    let a_packed = unsafe { dev.alloc::<u8>(m * k / 2) }?;
+    let a_scale_bytes = unsafe { nvfp4_quantize_scale_bytes(m as i32, k as i32) };
+    let a_scale = dev.alloc_zeros::<u8>(a_scale_bytes)?;
+
+    let x_contig = x.contiguous()?;
+    let x_storage = x_contig.storage_and_layout().0;
+    let (a_ptr, _a_guard) = slice_ptr(&a_packed, 0);
+    let (as_ptr, _as_guard) = slice_ptr(&a_scale, 0);
+
+    match dtype {
+        DType::BF16 => {
+            let s = match &*x_storage {
+                Storage::Cuda(s) => s.as_cuda_slice::<bf16>()?,
+                _ => hanzo_ml::bail!("Expected CUDA storage for NVFP4 activations"),
+            };
+            let (x_ptr, _x_guard) = slice_ptr(s, x_contig.layout().start_offset());
+            unsafe {
+                nvfp4_quantize_activations_bf16(
+                    x_ptr as *const bf16,
+                    a_ptr as *mut u8,
+                    as_ptr as *mut u8,
+                    m as i32,
+                    k as i32,
+                    input_scale,
+                    cu_stream,
+                )
+            };
+        }
+        DType::F16 => {
+            let s = match &*x_storage {
+                Storage::Cuda(s) => s.as_cuda_slice::<f16>()?,
+                _ => hanzo_ml::bail!("Expected CUDA storage for NVFP4 activations"),
+            };
+            let (x_ptr, _x_guard) = slice_ptr(s, x_contig.layout().start_offset());
+            unsafe {
+                nvfp4_quantize_activations_f16(
+                    x_ptr as *const f16,
+                    a_ptr as *mut u8,
+                    as_ptr as *mut u8,
+                    m as i32,
+                    k as i32,
+                    input_scale,
+                    cu_stream,
+                )
+            };
+        }
+        other => hanzo_ml::bail!("quantize_activations_cuda supports BF16/F16, got {other:?}"),
+    }
+
+    let activation_global = match activation_global_hint {
+        Some(t) if t.device().same_device(x.device()) && t.dtype() == DType::F32 => t.clone(),
+        _ => Tensor::from_vec(vec![input_scale], 1, x.device())?,
+    };
+
+    Ok(PreQuantizedNvfp4Input::from_parts(
+        Tensor::from((
+            Storage::Cuda(CudaStorage::wrap_cuda_slice(a_packed, dev.clone())),
+            Shape::from((m, k / 2)),
+        )),
+        Tensor::from((
+            Storage::Cuda(CudaStorage::wrap_cuda_slice(a_scale, dev.clone())),
+            Shape::from(a_scale_bytes),
+        )),
+        activation_global,
+        None,
         m,
         k,
         input_scale,

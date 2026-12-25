@@ -1352,26 +1352,74 @@ impl GatedDeltaNet {
                 ])
             }
             GdnInProj::Split { qkv, z, b, a } => {
-                let qkv = qkv.forward(x)?;
+                let (qkv, z, b, a) = if let Some(outs) =
+                    crate::models::zen6_nvfp4_fused::try_shared_nvfp4_quad(
+                        x, &**qkv, &**z, &**b, &**a,
+                    )? {
+                    outs
+                } else if let Some((qkv_o, z_o)) =
+                    crate::models::zen6_nvfp4_fused::try_shared_nvfp4_pair(x, &**qkv, &**z)?
+                {
+                    (qkv_o, z_o, b.forward(x)?, a.forward(x)?)
+                } else {
+                    (qkv.forward(x)?, z.forward(x)?, b.forward(x)?, a.forward(x)?)
+                };
                 Ok([
                     qkv.narrow(D::Minus1, 0, self.key_dim)?,
                     qkv.narrow(D::Minus1, self.key_dim, self.key_dim)?,
                     qkv.narrow(D::Minus1, 2 * self.key_dim, self.value_dim)?,
-                    z.forward(x)?.reshape((
-                        batch_size,
-                        seq_len,
-                        self.num_v_heads,
-                        self.head_v_dim,
-                    ))?,
-                    b.forward(x)?,
-                    a.forward(x)?,
+                    z.reshape((batch_size, seq_len, self.num_v_heads, self.head_v_dim))?,
+                    b,
+                    a,
                 ])
             }
         }
     }
 
+    fn try_project_in_fused_norm(
+        &self,
+        x: &Tensor,
+        norm: crate::models::zen6_nvfp4_fused::NormSpec<'_>,
+    ) -> Result<Option<[Tensor; 6]>> {
+        let GdnInProj::Split { qkv, z, b, a } = &self.in_proj else {
+            return Ok(None);
+        };
+        let Some((qkv, z, b, a)) = crate::models::zen6_nvfp4_fused::try_fused_rms_norm_quad(
+            x, norm, &**qkv, &**z, &**b, &**a,
+        )?
+        else {
+            return Ok(None);
+        };
+        let (batch_size, seq_len, _) = x.dims3()?;
+        Ok(Some([
+            qkv.narrow(D::Minus1, 0, self.key_dim)?,
+            qkv.narrow(D::Minus1, self.key_dim, self.key_dim)?,
+            qkv.narrow(D::Minus1, 2 * self.key_dim, self.value_dim)?,
+            z.reshape((batch_size, seq_len, self.num_v_heads, self.head_v_dim))?,
+            b,
+            a,
+        ]))
+    }
+
     pub fn forward(&self, x: &Tensor, cache: &mut GdnLayerCache) -> Result<Tensor> {
         self.forward_with_zen8_hook(x, cache, None)
+    }
+
+    /// Fused `input_layernorm -> NVFP4 -> GDN` when all split projections are SM12x NVFP4 with
+    /// identical `input_scale`, falling back transparently to `norm.forward` + [`Self::forward_with_zen8_hook`].
+    pub(crate) fn forward_with_fused_norm_and_zen8_hook(
+        &self,
+        x: &Tensor,
+        norm: crate::models::zen6_nvfp4_fused::NormSpec<'_>,
+        cache: &mut GdnLayerCache,
+        zen8_hook: Option<(&mut crate::zen8::Zen8GdnForwardHook, usize)>,
+    ) -> Result<Option<Tensor>> {
+        let Some(projected) = self.try_project_in_fused_norm(x, norm)? else {
+            return Ok(None);
+        };
+        let (batch_size, seq_len, _) = x.dims3()?;
+        self.forward_from_projected(projected, batch_size, seq_len, x.dtype(), cache, zen8_hook)
+            .map(Some)
     }
 
     /// Forward pass with an optional Zen 8 [`crate::zen8::Zen8GdnForwardHook`].
@@ -1386,9 +1434,20 @@ impl GatedDeltaNet {
     ) -> Result<Tensor> {
         let (batch_size, seq_len, _hidden) = x.dims3()?;
         let dtype = x.dtype();
-        let v_per_group = self.num_v_heads / self.num_k_heads;
+        let projected = self.project_in(x)?;
+        self.forward_from_projected(projected, batch_size, seq_len, dtype, cache, zen8_hook)
+    }
 
-        let [q, k, v_flat, z, b, a] = self.project_in(x)?;
+    fn forward_from_projected(
+        &self,
+        [q, k, v_flat, z, b, a]: [Tensor; 6],
+        batch_size: usize,
+        seq_len: usize,
+        dtype: DType,
+        cache: &mut GdnLayerCache,
+        zen8_hook: Option<(&mut crate::zen8::Zen8GdnForwardHook, usize)>,
+    ) -> Result<Tensor> {
+        let v_per_group = self.num_v_heads / self.num_k_heads;
 
         // 1. Concatenate q, k, v for conv1d
         let mixed_qkv = Tensor::cat(&[&q, &k, &v_flat], D::Minus1)?;

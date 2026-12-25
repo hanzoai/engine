@@ -4069,6 +4069,12 @@ pub(crate) fn qkv_projections(
         return Ok(qkv);
     }
 
+    if let Some(qkv) =
+        crate::models::zen6_nvfp4_fused::try_shared_nvfp4_qkv(xs, q_proj, k_proj, v_proj)?
+    {
+        return Ok(qkv);
+    }
+
     Ok((
         q_proj.forward(xs)?,
         k_proj.forward(xs)?,

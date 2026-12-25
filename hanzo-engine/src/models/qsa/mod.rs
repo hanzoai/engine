@@ -654,9 +654,14 @@ impl Indexer {
         cos_sin: &(Tensor, Tensor),
     ) -> Result<(Tensor, Tensor)> {
         let (b, s, _) = u.dims3()?;
-        let q = self
-            .q
-            .forward(u)?
+        let (q_raw, k_raw) = if let Some((q_raw, k_raw)) =
+            crate::models::zen6_nvfp4_fused::try_shared_nvfp4_pair(u, &*self.q, &*self.k)?
+        {
+            (q_raw, k_raw)
+        } else {
+            (self.q.forward(u)?, self.k.forward(u)?)
+        };
+        let q = q_raw
             .reshape((b, s, self.cfg.heads, self.cfg.dim))?
             .transpose(1, 2)?;
         let normed = self
@@ -664,7 +669,7 @@ impl Indexer {
             .forward(&q.to_dtype(DType::F32)?)?
             .to_dtype(q.dtype())?;
         let q = rope(&normed, cos_sin)?.transpose(1, 2)?;
-        Ok((q, self.k.forward(u)?))
+        Ok((q, k_raw))
     }
 
     /// Compressed keys `[G, dim]` of raw keys `[G·ratio, dim]` taken group by group: the f32

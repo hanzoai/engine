@@ -1,0 +1,431 @@
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+use half::{bf16, f16};
+use hanzo_ml::{DType, Device, Module, Result, Tensor, Var};
+use hanzo_quant::{
+    quantize_activations_nvfp4, ColumnParallelLayer, Comm, Id, NVFP4Layer, QuantMethod,
+    QuantMethodConfig, QuantizedConfig, ShardedSafeTensors, ShardedVarBuilder, UnquantLinear,
+};
+
+use super::*;
+
+fn round_rn(v: f32, dtype: DType) -> f32 {
+    match dtype {
+        DType::BF16 => bf16::from_f32(v).to_f32(),
+        DType::F16 => f16::from_f32(v).to_f32(),
+        _ => v,
+    }
+}
+
+fn ref_rms_norm_rn(x: &Tensor, weight: &Tensor, eps: f32) -> Result<Tensor> {
+    let dtype = x.dtype();
+    let dims = x.dims().to_vec();
+    let k = *dims.last().unwrap();
+    let m = x.elem_count() / k;
+    let xv = to_f32(x)?;
+    let wv = to_f32(weight)?;
+    let inv_k = 1.0f32 / (k as f32);
+    let mut out = vec![0.0f32; m * k];
+    for r in 0..m {
+        let off = r * k;
+        let sum_sq: f32 = xv[off..off + k].iter().map(|v| v * v).sum();
+        let inv_rms = 1.0f32 / (sum_sq * inv_k + eps).sqrt();
+        for j in 0..k {
+            out[off + j] = round_rn((xv[off + j] * inv_rms) * wv[j], dtype);
+        }
+    }
+    Tensor::from_vec(out, dims, &Device::Cpu)?.to_dtype(dtype)
+}
+
+fn ref_add_rn(a: &Tensor, b: &Tensor) -> Result<Tensor> {
+    let dtype = a.dtype();
+    let av = to_f32(a)?;
+    let bv = to_f32(b)?;
+    let sum: Vec<f32> = av
+        .iter()
+        .zip(&bv)
+        .map(|(&x, &y)| round_rn(x + y, dtype))
+        .collect();
+    Tensor::from_vec(sum, a.dims(), &Device::Cpu)?.to_dtype(dtype)
+}
+
+fn vb_from_tensors(
+    tensors: HashMap<String, Tensor>,
+    dtype: DType,
+    dev: &Device,
+) -> Result<ShardedVarBuilder> {
+    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+    let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!(
+        "hanzo-zen6-nvfp4-fused-{}-{seq}.safetensors",
+        std::process::id()
+    ));
+    hanzo_ml::safetensors::save(&tensors, &path)?;
+    let vb =
+        unsafe { ShardedSafeTensors::sharded(&[&path], dtype, dev, None, Arc::new(|_| true))? };
+    let _ = std::fs::remove_file(&path);
+    Ok(vb)
+}
+
+fn pattern(len: usize, seed: u32) -> Vec<f32> {
+    let mut s = seed;
+    (0..len)
+        .map(|_| {
+            s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+            ((s >> 8) as f32 / 8_388_608.0 - 1.0) * 1.5
+        })
+        .collect()
+}
+
+fn nvfp4_tensors(n: usize, k: usize, seed: usize) -> Result<(Tensor, Tensor)> {
+    let packed: Vec<u8> = (0..n * k / 2)
+        .map(|i| ((i * 37 + seed * 13 + 11) % 256) as u8)
+        .collect();
+    let scales: Vec<f32> = (0..n * (k / 16))
+        .map(|i| [0.5f32, 1.0, 2.0, 0.25, 1.5][(i + seed) % 5])
+        .collect();
+    Ok((
+        Tensor::from_vec(packed, (n, k / 2), &Device::Cpu)?,
+        Tensor::from_vec(scales, (n, k / 16), &Device::Cpu)?.to_dtype(DType::F8E4M3)?,
+    ))
+}
+
+fn nvfp4_layer(
+    n: usize,
+    k: usize,
+    input_scale: Option<f32>,
+    dtype: DType,
+    seed: usize,
+) -> Result<Arc<dyn QuantMethod>> {
+    let (weight, weight_scale) = nvfp4_tensors(n, k, seed)?;
+    let layer = NVFP4Layer::new(QuantMethodConfig::NVFP4 {
+        weight,
+        weight_scale,
+        weight_scale_2: Some(Tensor::new(0.75f32, &Device::Cpu)?),
+        input_scale: input_scale
+            .map(|s| Tensor::new(s, &Device::Cpu))
+            .transpose()?,
+        bias: None,
+        dequant_dtype: dtype,
+    })?;
+    Ok(Arc::new(layer))
+}
+
+fn column_parallel_nvfp4(
+    n: usize,
+    k: usize,
+    input_scale: f32,
+    dtype: DType,
+    seed: usize,
+) -> Result<Arc<dyn QuantMethod>> {
+    let (weight, weight_scale) = nvfp4_tensors(n, k, seed)?;
+    let mut tensors = HashMap::new();
+    tensors.insert("weight".to_string(), weight);
+    tensors.insert("weight_scale".to_string(), weight_scale);
+    tensors.insert(
+        "weight_scale_2".to_string(),
+        Tensor::new(0.75f32, &Device::Cpu)?,
+    );
+    tensors.insert(
+        "input_scale".to_string(),
+        Tensor::new(input_scale, &Device::Cpu)?,
+    );
+    let vb = vb_from_tensors(tensors, dtype, &Device::Cpu)?;
+    let qcfg = Some(QuantizedConfig::ModelOpt {
+        quant_algo: Some("NVFP4".to_string()),
+        ignore: vec![],
+        quantized_layers: HashMap::new(),
+        config_groups: HashMap::new(),
+    });
+    let comm = Arc::new(Comm::from_device(Id::new(), &Device::Cpu, 0, 1)?);
+    ColumnParallelLayer::new(k, n, &qcfg, false, &comm, vb)
+}
+
+fn unquant_layer(n: usize, k: usize, dtype: DType) -> Result<Arc<dyn QuantMethod>> {
+    let w = Tensor::from_vec(pattern(n * k, 91), (n, k), &Device::Cpu)?.to_dtype(dtype)?;
+    Ok(Arc::new(UnquantLinear::new(
+        QuantMethodConfig::Unquantized(hanzo_nn::Linear::new(w, None)),
+    )?))
+}
+
+fn to_f32(t: &Tensor) -> Result<Vec<f32>> {
+    t.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()
+}
+
+fn cosine_sim(a: &[f32], b: &[f32]) -> f64 {
+    let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+    for (&x, &y) in a.iter().zip(b) {
+        dot += (x as f64) * (y as f64);
+        na += (x as f64) * (x as f64);
+        nb += (y as f64) * (y as f64);
+    }
+    dot / (na.sqrt() * nb.sqrt())
+}
+
+fn gemma_norm(raw_w: Tensor, eps: f64, add_unit_offset: bool) -> Result<GemmaRmsNorm> {
+    let mut map = HashMap::new();
+    map.insert("weight".to_string(), raw_w.clone());
+    let vb = vb_from_tensors(map, raw_w.dtype(), raw_w.device())?;
+    GemmaRmsNorm::new_with_offset(raw_w.dim(0)?, eps, add_unit_offset, vb)
+}
+
+#[test]
+fn fused_qkv_and_gdn_quad_match_unfused_bit_exact() -> Result<()> {
+    let eps = 1e-6f64;
+    let scale = 0.015f32;
+    for dtype in [DType::BF16, DType::F16] {
+        for (b, s, k) in [(1usize, 1usize, 128usize), (2, 5, 128)] {
+            let x = Tensor::from_vec(pattern(b * s * k, 17 + s as u32), (b, s, k), &Device::Cpu)?
+                .to_dtype(dtype)?;
+            let w = Tensor::from_vec(pattern(k, 29), k, &Device::Cpu)?.to_dtype(dtype)?;
+            let norm = RmsNorm::from_w(w.clone(), eps)?;
+
+            let q = nvfp4_layer(64, k, Some(scale), dtype, 1)?;
+            let kp = nvfp4_layer(32, k, Some(scale), dtype, 2)?;
+            let v = nvfp4_layer(32, k, Some(scale), dtype, 3)?;
+            let z = nvfp4_layer(64, k, Some(scale), dtype, 4)?;
+
+            let (_, fused_qkv) = try_fused_rms_norm_project_with_policy(
+                &x,
+                None,
+                NormSpec::from_rms(&norm),
+                &[&*q, &*kp, &*v],
+                false,
+            )?
+            .expect("CPU reference fusion must engage");
+            let (_, fused_quad) = try_fused_rms_norm_project_with_policy(
+                &x,
+                None,
+                NormSpec::from_rms(&norm),
+                &[&*q, &*kp, &*v, &*z],
+                false,
+            )?
+            .expect("GDN quad fusion must engage");
+            let (_, fused_single) = try_fused_rms_norm_project_with_policy(
+                &x,
+                None,
+                NormSpec::from_rms(&norm),
+                &[&*q],
+                false,
+            )?
+            .expect("single-projection fusion must engage");
+
+            let normed_rn = ref_rms_norm_rn(&x, &w, eps as f32)?;
+            let normed_ops = norm.forward(&x)?;
+            let pre = quantize_activations_nvfp4(&normed_rn.reshape((b * s, k))?, scale)?;
+            for (idx, (got, layer)) in fused_qkv.iter().zip([&q, &kp, &v]).enumerate() {
+                let want = layer.forward_prequantized(&pre)?.reshape((b, s, ()))?;
+                assert_eq!(got.dims(), want.dims());
+                assert_eq!(to_f32(got)?, to_f32(&want)?, "QKV idx={idx} {dtype:?}");
+                let unfused_dense = layer.forward(&normed_ops)?;
+                let cos = cosine_sim(&to_f32(got)?, &to_f32(&unfused_dense)?);
+                assert!(
+                    cos > 0.96,
+                    "QKV idx={idx} {dtype:?} cosine={cos} drift vs unfused RmsNorm+forward"
+                );
+            }
+            assert_eq!(to_f32(&fused_single[0])?, to_f32(&fused_qkv[0])?);
+            let want_z = z.forward_prequantized(&pre)?.reshape((b, s, ()))?;
+            assert_eq!(to_f32(&fused_quad[3])?, to_f32(&want_z)?);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn gemma_plus_one_vs_prefolded_and_qrms_norm_parity() -> Result<()> {
+    let (b, s, k) = (2usize, 3usize, 128usize);
+    let eps = 1e-6f64;
+    let scale = 0.015f32;
+    let x =
+        Tensor::from_vec(pattern(b * s * k, 41), (b, s, k), &Device::Cpu)?.to_dtype(DType::BF16)?;
+    let raw_w = Tensor::from_vec(pattern(k, 53), k, &Device::Cpu)?.to_dtype(DType::BF16)?;
+    let prefolded_w = (&raw_w + 1.0)?;
+
+    let gemma_plus1 = gemma_norm(raw_w.clone(), eps, true)?;
+    let gemma_folded = gemma_norm(prefolded_w.clone(), eps, false)?;
+    let qrms = QRmsNorm::from_weight(prefolded_w, eps);
+
+    let q = nvfp4_layer(64, k, Some(scale), DType::BF16, 5)?;
+    let kp = nvfp4_layer(32, k, Some(scale), DType::BF16, 6)?;
+
+    let (_, out_plus1) = try_fused_rms_norm_project_with_policy(
+        &x,
+        None,
+        NormSpec::from_gemma(&gemma_plus1),
+        &[&*q, &*kp],
+        false,
+    )?
+    .unwrap();
+    let (_, out_folded) = try_fused_rms_norm_project_with_policy(
+        &x,
+        None,
+        NormSpec::from_gemma(&gemma_folded),
+        &[&*q, &*kp],
+        false,
+    )?
+    .unwrap();
+    let (_, out_qrms) = try_fused_rms_norm_project_with_policy(
+        &x,
+        None,
+        NormSpec::from_qrms(&qrms),
+        &[&*q, &*kp],
+        false,
+    )?
+    .unwrap();
+
+    let normed_rn = ref_rms_norm_rn(&x, gemma_plus1.weight(), eps as f32)?;
+    let normed_ops = gemma_plus1.forward(&x)?;
+    let pre = quantize_activations_nvfp4(&normed_rn.reshape((b * s, k))?, scale)?;
+    for (i, layer) in [&q, &kp].into_iter().enumerate() {
+        let want = to_f32(&layer.forward_prequantized(&pre)?.reshape((b, s, ()))?)?;
+        assert_eq!(to_f32(&out_plus1[i])?, want, "Gemma +1 mismatch idx={i}");
+        assert_eq!(
+            to_f32(&out_folded[i])?,
+            want,
+            "Gemma folded mismatch idx={i}"
+        );
+        assert_eq!(to_f32(&out_qrms[i])?, want, "QRmsNorm mismatch idx={i}");
+        let unfused_dense = layer.forward(&normed_ops)?;
+        assert!(
+            cosine_sim(&to_f32(&out_plus1[i])?, &to_f32(&unfused_dense)?) > 0.985,
+            "Gemma +1 cosine drift vs unfused GemmaRmsNorm+forward"
+        );
+    }
+
+    let unoffset = gemma_norm(raw_w, eps, false)?;
+    let (_, out_wrong) = try_fused_rms_norm_project_with_policy(
+        &x,
+        None,
+        NormSpec::from_gemma(&unoffset),
+        &[&*q],
+        false,
+    )?
+    .unwrap();
+    assert_ne!(to_f32(&out_wrong[0])?, to_f32(&out_plus1[0])?);
+    Ok(())
+}
+
+#[test]
+fn fused_residual_add_and_column_parallel_shared_parity() -> Result<()> {
+    let (b, s, k) = (2usize, 4usize, 128usize);
+    let eps = 1e-5f64;
+    let scale = 0.015f32;
+    let x =
+        Tensor::from_vec(pattern(b * s * k, 61), (b, s, k), &Device::Cpu)?.to_dtype(DType::BF16)?;
+    let res =
+        Tensor::from_vec(pattern(b * s * k, 71), (b, s, k), &Device::Cpu)?.to_dtype(DType::BF16)?;
+    let w = Tensor::from_vec(pattern(k, 83), k, &Device::Cpu)?.to_dtype(DType::BF16)?;
+    let norm = QRmsNorm::from_weight(w, eps);
+
+    let gate = column_parallel_nvfp4(64, k, scale, DType::BF16, 7)?;
+    let up = column_parallel_nvfp4(64, k, scale, DType::BF16, 8)?;
+    assert_eq!(gate.nvfp4_input_scale(), Some(scale));
+    assert!(gate.as_nvfp4().is_some());
+
+    let (res_out, outs) = try_fused_rms_norm_project_with_policy(
+        &x,
+        Some(&res),
+        NormSpec::from_qrms(&norm),
+        &[&*gate, &*up],
+        false,
+    )?
+    .unwrap();
+    let res_out = res_out.expect("residual_out must be present");
+    let want_sum_rn = ref_add_rn(&x, &res)?;
+    assert_eq!(to_f32(&res_out)?, to_f32(&want_sum_rn)?);
+    let (want_sum_ops, want_normed_ops) = norm.forward_of_sum(&x, &res)?;
+    for (a, b) in to_f32(&res_out)?.iter().zip(to_f32(&want_sum_ops)?) {
+        let bf16_ulp = f32::from_bits(b.abs().to_bits() & 0x7f80_0000) / 128.0 + 1e-4;
+        assert!((a - b).abs() <= bf16_ulp, "residual ULP drift: {a} vs {b}");
+    }
+
+    let want_normed_rn = ref_rms_norm_rn(&want_sum_rn, norm.weight(), eps as f32)?;
+    let shared =
+        try_shared_nvfp4_project_with_policy(&want_normed_rn, &[&*gate, &*up], false)?.unwrap();
+    assert_eq!(to_f32(&outs[0])?, to_f32(&shared[0])?);
+    assert_eq!(to_f32(&outs[1])?, to_f32(&shared[1])?);
+    assert!(
+        cosine_sim(
+            &to_f32(&outs[0])?,
+            &to_f32(&gate.forward(&want_normed_ops)?)?
+        ) > 0.985
+    );
+    assert!(cosine_sim(&to_f32(&outs[1])?, &to_f32(&up.forward(&want_normed_ops)?)?) > 0.985);
+    Ok(())
+}
+
+#[test]
+fn fail_closed_on_mismatched_scale_non_nvfp4_dtype_or_autograd() -> Result<()> {
+    let (b, s, k) = (1usize, 2usize, 128usize);
+    let x =
+        Tensor::from_vec(pattern(b * s * k, 97), (b, s, k), &Device::Cpu)?.to_dtype(DType::BF16)?;
+    let w = Tensor::ones(k, DType::BF16, &Device::Cpu)?;
+    let norm = QRmsNorm::from_weight(w, 1e-6);
+
+    let q = nvfp4_layer(64, k, Some(0.5), DType::BF16, 1)?;
+    let k_same = nvfp4_layer(32, k, Some(0.5), DType::BF16, 2)?;
+    let k_diff = nvfp4_layer(32, k, Some(0.25), DType::BF16, 3)?;
+    let k_noscale = nvfp4_layer(32, k, None, DType::BF16, 4)?;
+    let v_unquant = unquant_layer(32, k, DType::BF16)?;
+
+    // Production default on CPU (non-SM12x) fails closed to unfused path.
+    assert!(
+        try_fused_rms_norm_qkv(&x, NormSpec::from_qrms(&norm), &*q, &*k_same, &*k_same)?.is_none()
+    );
+    assert!(try_shared_nvfp4_qkv(&x, &*q, &*k_same, &*k_same)?.is_none());
+
+    // Differing input_scale across siblings fails closed.
+    assert!(try_fused_rms_norm_project_with_policy(
+        &x,
+        None,
+        NormSpec::from_qrms(&norm),
+        &[&*q, &*k_diff],
+        false
+    )?
+    .is_none());
+    assert!(try_shared_nvfp4_project_with_policy(&x, &[&*q, &*k_diff], false)?.is_none());
+
+    // Non-NVFP4 or uncalibrated sibling fails closed.
+    assert!(try_fused_rms_norm_project_with_policy(
+        &x,
+        None,
+        NormSpec::from_qrms(&norm),
+        &[&*q, &*v_unquant],
+        false
+    )?
+    .is_none());
+    assert!(try_fused_rms_norm_project_with_policy(
+        &x,
+        None,
+        NormSpec::from_qrms(&norm),
+        &[&*q, &*k_noscale],
+        false
+    )?
+    .is_none());
+
+    // Norm weight dtype mismatch (F32 weight with BF16 input) fails closed.
+    let norm_f32 = QRmsNorm::from_weight(Tensor::ones(k, DType::F32, &Device::Cpu)?, 1e-6);
+    assert!(try_fused_rms_norm_project_with_policy(
+        &x,
+        None,
+        NormSpec::from_qrms(&norm_f32),
+        &[&*q, &*k_same],
+        false
+    )?
+    .is_none());
+
+    // Training/autograd Var input fails closed.
+    let x_var = Var::from_tensor(&x)?;
+    assert!(try_fused_rms_norm_project_with_policy(
+        x_var.as_tensor(),
+        None,
+        NormSpec::from_qrms(&norm),
+        &[&*q, &*k_same],
+        false
+    )?
+    .is_none());
+    Ok(())
+}

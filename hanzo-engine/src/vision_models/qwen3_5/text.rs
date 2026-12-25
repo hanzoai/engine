@@ -207,6 +207,71 @@ impl FullAttention {
         let (b_sz, seq_len, _) = x.dims3()?;
         let (q_gate, k, v) =
             crate::ops::qkv_projections(x, &*self.q_proj, &*self.k_proj, &*self.v_proj)?;
+        self.forward_from_qkv(
+            q_gate,
+            k,
+            v,
+            b_sz,
+            seq_len,
+            attention_mask,
+            cos_sin,
+            kv_cache,
+            metadata,
+            flash_params,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_with_fused_norm(
+        &self,
+        x: &Tensor,
+        norm: crate::models::zen6_nvfp4_fused::NormSpec<'_>,
+        attention_mask: &AttentionMask,
+        cos_sin: &(Tensor, Tensor),
+        kv_cache: &mut KvCache,
+        metadata: Option<((Tensor, Tensor), &PagedAttentionInputMetadata)>,
+        flash_params: &FlashParams,
+    ) -> Result<Option<Tensor>> {
+        let (b_sz, seq_len, _) = x.dims3()?;
+        let Some((q_gate, k, v)) = crate::models::zen6_nvfp4_fused::try_fused_rms_norm_qkv(
+            x,
+            norm,
+            &*self.q_proj,
+            &*self.k_proj,
+            &*self.v_proj,
+        )?
+        else {
+            return Ok(None);
+        };
+        self.forward_from_qkv(
+            q_gate,
+            k,
+            v,
+            b_sz,
+            seq_len,
+            attention_mask,
+            cos_sin,
+            kv_cache,
+            metadata,
+            flash_params,
+        )
+        .map(Some)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_from_qkv(
+        &self,
+        q_gate: Tensor,
+        k: Tensor,
+        v: Tensor,
+        b_sz: usize,
+        seq_len: usize,
+        attention_mask: &AttentionMask,
+        cos_sin: &(Tensor, Tensor),
+        kv_cache: &mut KvCache,
+        metadata: Option<((Tensor, Tensor), &PagedAttentionInputMetadata)>,
+        flash_params: &FlashParams,
+    ) -> Result<Tensor> {
         // Split q_gate into q and gate
         let q_gate = q_gate.reshape((b_sz, seq_len, self.num_heads, self.head_dim * 2))?;
         let q = q_gate.narrow(D::Minus1, 0, self.head_dim)?;
@@ -349,11 +414,40 @@ impl Mlp {
     }
 
     fn forward(&self, xs: &Tensor) -> Result<Tensor> {
-        let gate = self.gate_proj.forward(xs)?;
-        let up = self.up_proj.forward(xs)?;
+        let (gate, up) = if let Some(gu) = crate::models::zen6_nvfp4_fused::try_shared_nvfp4_pair(
+            xs,
+            &*self.gate_proj,
+            &*self.up_proj,
+        )? {
+            gu
+        } else {
+            (self.gate_proj.forward(xs)?, self.up_proj.forward(xs)?)
+        };
         let activated = crate::ops::mul_and_act(&gate, &up, self.act_fn)?;
         let res = self.down_proj.forward(&activated)?;
         Ok(res)
+    }
+
+    fn forward_with_fused_norm(
+        &self,
+        x: &Tensor,
+        residual: &Tensor,
+        norm: crate::models::zen6_nvfp4_fused::NormSpec<'_>,
+    ) -> Result<Option<(Tensor, Tensor)>> {
+        let Some((Some(x_mid), gate, up)) =
+            crate::models::zen6_nvfp4_fused::try_fused_rms_norm_pair(
+                x,
+                Some(residual),
+                norm,
+                &*self.gate_proj,
+                &*self.up_proj,
+            )?
+        else {
+            return Ok(None);
+        };
+        let activated = crate::ops::mul_and_act(&gate, &up, self.act_fn)?;
+        let ffn_out = self.down_proj.forward(&activated)?;
+        Ok(Some((x_mid, ffn_out)))
     }
 
     fn get_isq_layers(&mut self) -> Vec<&mut Arc<dyn QuantMethod>> {
@@ -443,15 +537,34 @@ impl DecoderLayer {
             _ => hanzo_ml::bail!("Expected full attention layer"),
         };
         let residual = x;
-        let x = self.input_layernorm.forward(x)?;
-        let attn_out = attn.forward(
-            &x,
+        let attn_out = if let Some(out) = attn.forward_with_fused_norm(
+            x,
+            crate::models::zen6_nvfp4_fused::NormSpec::from_gemma(&self.input_layernorm),
             attention_mask,
             cos_sin,
             kv_cache,
-            metadata,
+            metadata.as_ref().map(|(kv, meta)| (kv.clone(), *meta)),
             flash_params,
-        )?;
+        )? {
+            out
+        } else {
+            let x = self.input_layernorm.forward(x)?;
+            attn.forward(
+                &x,
+                attention_mask,
+                cos_sin,
+                kv_cache,
+                metadata,
+                flash_params,
+            )?
+        };
+        if let Some((x_mid, ffn_out)) = self.mlp.forward_with_fused_norm(
+            &attn_out,
+            residual,
+            crate::models::zen6_nvfp4_fused::NormSpec::from_gemma(&self.post_attention_layernorm),
+        )? {
+            return ffn_out + x_mid;
+        }
         let x = (attn_out + residual)?;
         let residual = &x;
         let normed = self.post_attention_layernorm.forward(&x)?;
@@ -465,8 +578,24 @@ impl DecoderLayer {
             _ => hanzo_ml::bail!("Expected linear attention layer"),
         };
         let residual = x;
-        let x = self.input_layernorm.forward(x)?;
-        let gdn_out = gdn.forward(&x, cache)?;
+        let gdn_out = if let Some(out) = gdn.forward_with_fused_norm_and_zen8_hook(
+            x,
+            crate::models::zen6_nvfp4_fused::NormSpec::from_gemma(&self.input_layernorm),
+            cache,
+            None,
+        )? {
+            out
+        } else {
+            let x = self.input_layernorm.forward(x)?;
+            gdn.forward(&x, cache)?
+        };
+        if let Some((x_mid, ffn_out)) = self.mlp.forward_with_fused_norm(
+            &gdn_out,
+            residual,
+            crate::models::zen6_nvfp4_fused::NormSpec::from_gemma(&self.post_attention_layernorm),
+        )? {
+            return ffn_out + x_mid;
+        }
         let x = (gdn_out + residual)?;
         let residual = &x;
         let normed = self.post_attention_layernorm.forward(&x)?;
