@@ -263,3 +263,373 @@ inline void trellis_decode_mv_impl(
       m_rows, n_out, k_in, tiles_k, mode_id,
       tg_id, tid_in_tg, simd_gid, simd_lid);
 }
+
+// ============================================================================
+// Single-launch Fast Walsh-Hadamard Transform (`trellis_fwht_{f32,f16,bf16}`)
+// ============================================================================
+// Computes normalized block-wise Walsh-Hadamard rotation with optional fused
+// per-channel Rademacher sign multiplication in one Metal dispatch:
+//   forward (inverse == 0): y = (1/sqrt(B)) * H_B * (x * signs)
+//   inverse (inverse == 1): y = ((1/sqrt(B)) * H_B * x) * signs
+// Supports block_size in {16, 32, 64, 128, 256} with grid = (M, K / B, 1) and
+// threadgroup = (B, 1, 1). Uses zero-barrier simd_shuffle_xor for strides < 32
+// and ping-pong threadgroup float shared memory for strides 32, 64, 128.
+
+template <typename T>
+inline void trellis_fwht_impl(
+    const device T *x,
+    const device float *signs,
+    device T *y,
+    threadgroup float *smem,
+    uint m_rows,
+    uint k_in,
+    uint block_size,
+    float scale,
+    uint has_signs,
+    uint inverse,
+    uint3 tg_id,
+    uint tid) {
+  uint m = tg_id.x;
+  uint blk = tg_id.y;
+  uint k_base = blk * block_size;
+  if (m >= m_rows || k_base + tid >= k_in) {
+    return;
+  }
+
+  uint k_idx = k_base + tid;
+  uint offset = m * k_in + k_idx;
+  float v = float(x[offset]);
+  if (has_signs != 0u && inverse == 0u) {
+    v *= signs[k_idx];
+  }
+
+  // Intra-simdgroup butterfly stages (strides 1, 2, 4, 8, 16).
+  uint simd_limit = min(block_size, 32u);
+  for (uint stride = 1u; stride < simd_limit; stride <<= 1u) {
+    float other = simd_shuffle_xor(v, ushort(stride));
+    v = ((tid & stride) == 0u) ? (v + other) : (other - v);
+  }
+
+  // Cross-simdgroup butterfly stages (strides 32, 64, 128) via ping-pong smem.
+  uint bank = 0u;
+  for (uint stride = 32u; stride < block_size; stride <<= 1u) {
+    threadgroup float *buf = smem + bank * 256u;
+    buf[tid] = v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float other = buf[tid ^ stride];
+    v = ((tid & stride) == 0u) ? (v + other) : (other - v);
+    bank ^= 1u;
+  }
+
+  v *= scale;
+  if (has_signs != 0u && inverse != 0u) {
+    v *= signs[k_idx];
+  }
+  y[offset] = T(v);
+}
+
+[[kernel]] void trellis_fwht_f32(
+    const device float *x [[buffer(0)]],
+    const device float *signs [[buffer(1)]],
+    device float *y [[buffer(2)]],
+    constant uint &m_rows [[buffer(3)]],
+    constant uint &k_in [[buffer(4)]],
+    constant uint &block_size [[buffer(5)]],
+    constant float &scale [[buffer(6)]],
+    constant uint &has_signs [[buffer(7)]],
+    constant uint &inverse [[buffer(8)]],
+    uint3 tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+  threadgroup float smem[512];
+  trellis_fwht_impl<float>(
+      x, signs, y, smem, m_rows, k_in, block_size, scale, has_signs, inverse, tg_id, tid);
+}
+
+[[kernel]] void trellis_fwht_f16(
+    const device half *x [[buffer(0)]],
+    const device float *signs [[buffer(1)]],
+    device half *y [[buffer(2)]],
+    constant uint &m_rows [[buffer(3)]],
+    constant uint &k_in [[buffer(4)]],
+    constant uint &block_size [[buffer(5)]],
+    constant float &scale [[buffer(6)]],
+    constant uint &has_signs [[buffer(7)]],
+    constant uint &inverse [[buffer(8)]],
+    uint3 tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+  threadgroup float smem[512];
+  trellis_fwht_impl<half>(
+      x, signs, y, smem, m_rows, k_in, block_size, scale, has_signs, inverse, tg_id, tid);
+}
+
+[[kernel]] void trellis_fwht_bf16(
+    const device bfloat16_t *x [[buffer(0)]],
+    const device float *signs [[buffer(1)]],
+    device bfloat16_t *y [[buffer(2)]],
+    constant uint &m_rows [[buffer(3)]],
+    constant uint &k_in [[buffer(4)]],
+    constant uint &block_size [[buffer(5)]],
+    constant float &scale [[buffer(6)]],
+    constant uint &has_signs [[buffer(7)]],
+    constant uint &inverse [[buffer(8)]],
+    uint3 tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+  threadgroup float smem[512];
+  trellis_fwht_impl<bfloat16_t>(
+      x, signs, y, smem, m_rows, k_in, block_size, scale, has_signs, inverse, tg_id, tid);
+}
+
+// ============================================================================
+// Zero-materialization tiled prefill GEMM (`trellis_prefill_mm_{f32,f16,bf16}`)
+// ============================================================================
+// Tiles M (TILE_M = 16), N (TILE_N = 32 = 2 trellis tiles), and K (TILE_K = 64 = 4
+// trellis tiles) using 4 simdgroups (128 threads) and hardware simdgroup_float8x8
+// MMA. Each 16x16 trellis tile is decoded ONCE into threadgroup memory and reused
+// across all 16 activation rows with zero [N, K] weight materialization in HBM.
+
+inline void trellis_decode_tile_row(
+    const device uchar *tile_row_ptr,
+    threadgroup const float *cb,
+    threadgroup float *dst,
+    uint k_base,
+    uint k_in,
+    uint mode_id) {
+  uint state = 0u;
+  bool full_tile = (k_base + 16u <= k_in);
+
+  if (mode_id == 0u) {
+    ulong word = load_le_bytes(tile_row_ptr, 6u);
+    for (uint c = 0u; c < 16u; ++c) {
+      uint sym = uint((word >> (3u * c)) & 7ul);
+      uint b = sym & 1u;
+      uint q = sym >> 1u;
+      uint coset = trellis_coset(state, b);
+      state = trellis_next_state(state, b);
+      dst[c] = (full_tile || (k_base + c < k_in)) ? cb[q * 4u + coset] : 0.0f;
+    }
+  } else if (mode_id == 1u) {
+    ulong word = load_le_bytes(tile_row_ptr, 7u);
+    for (uint p = 0u; p < 8u; ++p) {
+      uint sym = uint((word >> (7u * p)) & 0x7Ful);
+      uint b = sym & 1u;
+      uint q0 = (sym >> 1u) & 7u;
+      uint q1 = (sym >> 4u) & 7u;
+      uint coset = trellis_coset(state, b);
+      state = trellis_next_state(state, b);
+      uint ci = (coset >> 1u) & 1u;
+      uint cj = ((coset >> 1u) ^ (coset & 1u)) & 1u;
+      uint c0 = 2u * p;
+      uint c1 = c0 + 1u;
+      dst[c0] = (full_tile || (k_base + c0 < k_in)) ? cb[q0 * 2u + ci] : 0.0f;
+      dst[c1] = (full_tile || (k_base + c1 < k_in)) ? cb[q1 * 2u + cj] : 0.0f;
+    }
+  } else if (mode_id == 2u) {
+    ulong word = load_le_bytes(tile_row_ptr, 8u);
+    for (uint c = 0u; c < 16u; ++c) {
+      uint sym = uint((word >> (4u * c)) & 0xFul);
+      uint b = sym & 1u;
+      uint q = sym >> 1u;
+      uint coset = trellis_coset(state, b);
+      state = trellis_next_state(state, b);
+      dst[c] = (full_tile || (k_base + c < k_in)) ? cb[q * 4u + coset] : 0.0f;
+    }
+  } else {
+    for (uint g = 0u; g < 4u; ++g) {
+      uint chunk = uint(tile_row_ptr[g * 3u]) |
+                   (uint(tile_row_ptr[g * 3u + 1u]) << 8u) |
+                   (uint(tile_row_ptr[g * 3u + 2u]) << 16u);
+      for (uint j = 0u; j < 4u; ++j) {
+        uint c = g * 4u + j;
+        uint sym = (chunk >> (6u * j)) & 0x3Fu;
+        uint b = sym & 1u;
+        uint q = sym >> 1u;
+        uint coset = trellis_coset(state, b);
+        state = trellis_next_state(state, b);
+        dst[c] = (full_tile || (k_base + c < k_in)) ? cb[q * 4u + coset] : 0.0f;
+      }
+    }
+  }
+}
+
+template <typename T>
+inline void trellis_prefill_mm_impl(
+    const device T *x,
+    const device uchar *packed_tiles,
+    const device float *row_scales,
+    const device float *codebook,
+    device T *y,
+    threadgroup float *cb_shared,
+    threadgroup float *x_shared,
+    threadgroup float *w_shared,
+    uint m_rows,
+    uint n_out,
+    uint k_in,
+    uint tiles_k,
+    uint mode_id,
+    uint3 tg_id,
+    uint tid_in_tg,
+    uint simd_gid) {
+  constexpr uint W_STRIDE = 68u;
+
+  cb_shared[tid_in_tg] = codebook[tid_in_tg];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  uint n_base = tg_id.x * 32u;
+  uint tn_base = tg_id.x * 2u;
+  uint m_base = tg_id.y * 16u;
+
+  uint row_bytes = (mode_id == 0u) ? 6u : (mode_id == 1u) ? 7u : (mode_id == 2u) ? 8u : 12u;
+  uint tile_bytes = 16u * row_bytes;
+
+  uint sg_m = simd_gid >> 1u;
+  uint sg_n = simd_gid & 1u;
+  uint m_off = sg_m * 8u;
+  uint n_off = sg_n * 16u;
+
+  simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8>(0.0f);
+  simdgroup_float8x8 acc1 = make_filled_simdgroup_matrix<float, 8>(0.0f);
+
+  uint local_n = tid_in_tg & 31u;
+  uint local_tk = tid_in_tg >> 5u;
+  uint gn_decode = n_base + local_n;
+  uint tn_decode = tn_base + (local_n >> 4u);
+  uint r_decode = local_n & 15u;
+  threadgroup float *w_dst = w_shared + local_n * W_STRIDE + (local_tk << 4u);
+
+  for (uint tk_base = 0u; tk_base < tiles_k; tk_base += 4u) {
+    uint k_tile_base = tk_base << 4u;
+
+    // Cooperative load of X tile [16 x 64] (8 loads per thread, coalesced along K).
+    for (uint i = 0u; i < 8u; ++i) {
+      uint idx = tid_in_tg + i * 128u;
+      uint lm = idx >> 6u;
+      uint lk = idx & 63u;
+      uint gm = m_base + lm;
+      uint gk = k_tile_base + lk;
+      x_shared[lm * 64u + lk] = (gm < m_rows && gk < k_in) ? float(x[gm * k_in + gk]) : 0.0f;
+    }
+
+    // Cooperative decode of 2 x 4 trellis tiles (128 tile rows = 1 per thread).
+    uint tk = tk_base + local_tk;
+    if (gn_decode < n_out && tk < tiles_k) {
+      uint tile_offset = (tn_decode * tiles_k + tk) * tile_bytes + r_decode * row_bytes;
+      trellis_decode_tile_row(
+          packed_tiles + tile_offset,
+          cb_shared,
+          w_dst,
+          tk << 4u,
+          k_in,
+          mode_id);
+    } else {
+      for (uint c = 0u; c < 16u; ++c) {
+        w_dst[c] = 0.0f;
+      }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Accumulate 8x8 tiles across K = 64 using hardware simdgroup MMA.
+    #pragma unroll
+    for (uint k_sub = 0u; k_sub < 64u; k_sub += 8u) {
+      simdgroup_float8x8 ma;
+      simdgroup_float8x8 mb0;
+      simdgroup_float8x8 mb1;
+      simdgroup_load(ma, x_shared + m_off * 64u + k_sub, 64u, ulong2(0, 0), false);
+      simdgroup_load(mb0, w_shared + n_off * W_STRIDE + k_sub, W_STRIDE, ulong2(0, 0), true);
+      simdgroup_load(
+          mb1, w_shared + (n_off + 8u) * W_STRIDE + k_sub, W_STRIDE, ulong2(0, 0), true);
+      simdgroup_multiply_accumulate(acc0, ma, mb0, acc0);
+      simdgroup_multiply_accumulate(acc1, ma, mb1, acc1);
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  // Stage [16 x 32] accumulators into x_shared, apply row_scales, and store coalesced.
+  simdgroup_store(acc0, x_shared + m_off * 32u + n_off, 32u, ulong2(0, 0), false);
+  simdgroup_store(acc1, x_shared + m_off * 32u + n_off + 8u, 32u, ulong2(0, 0), false);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  uint ln = tid_in_tg & 31u;
+  uint gn = n_base + ln;
+  float sc = (gn < n_out) ? row_scales[gn] : 0.0f;
+  for (uint i = 0u; i < 4u; ++i) {
+    uint lm = (tid_in_tg >> 5u) + i * 4u;
+    uint gm = m_base + lm;
+    if (gm < m_rows && gn < n_out) {
+      y[gm * n_out + gn] = T(x_shared[lm * 32u + ln] * sc);
+    }
+  }
+}
+
+[[kernel]] void trellis_prefill_mm_f32(
+    const device float *x [[buffer(0)]],
+    const device uchar *packed_tiles [[buffer(1)]],
+    const device float *row_scales [[buffer(2)]],
+    const device float *codebook [[buffer(3)]],
+    device float *y [[buffer(4)]],
+    constant uint &m_rows [[buffer(5)]],
+    constant uint &n_out [[buffer(6)]],
+    constant uint &k_in [[buffer(7)]],
+    constant uint &tiles_k [[buffer(8)]],
+    constant uint &mode_id [[buffer(9)]],
+    uint3 tg_id [[threadgroup_position_in_grid]],
+    uint tid_in_tg [[thread_index_in_threadgroup]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float cb_shared[128];
+  threadgroup float x_shared[16 * 64];
+  threadgroup float w_shared[32 * 68];
+  trellis_prefill_mm_impl<float>(
+      x, packed_tiles, row_scales, codebook, y,
+      cb_shared, x_shared, w_shared,
+      m_rows, n_out, k_in, tiles_k, mode_id,
+      tg_id, tid_in_tg, simd_gid);
+}
+
+[[kernel]] void trellis_prefill_mm_f16(
+    const device half *x [[buffer(0)]],
+    const device uchar *packed_tiles [[buffer(1)]],
+    const device float *row_scales [[buffer(2)]],
+    const device float *codebook [[buffer(3)]],
+    device half *y [[buffer(4)]],
+    constant uint &m_rows [[buffer(5)]],
+    constant uint &n_out [[buffer(6)]],
+    constant uint &k_in [[buffer(7)]],
+    constant uint &tiles_k [[buffer(8)]],
+    constant uint &mode_id [[buffer(9)]],
+    uint3 tg_id [[threadgroup_position_in_grid]],
+    uint tid_in_tg [[thread_index_in_threadgroup]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float cb_shared[128];
+  threadgroup float x_shared[16 * 64];
+  threadgroup float w_shared[32 * 68];
+  trellis_prefill_mm_impl<half>(
+      x, packed_tiles, row_scales, codebook, y,
+      cb_shared, x_shared, w_shared,
+      m_rows, n_out, k_in, tiles_k, mode_id,
+      tg_id, tid_in_tg, simd_gid);
+}
+
+[[kernel]] void trellis_prefill_mm_bf16(
+    const device bfloat16_t *x [[buffer(0)]],
+    const device uchar *packed_tiles [[buffer(1)]],
+    const device float *row_scales [[buffer(2)]],
+    const device float *codebook [[buffer(3)]],
+    device bfloat16_t *y [[buffer(4)]],
+    constant uint &m_rows [[buffer(5)]],
+    constant uint &n_out [[buffer(6)]],
+    constant uint &k_in [[buffer(7)]],
+    constant uint &tiles_k [[buffer(8)]],
+    constant uint &mode_id [[buffer(9)]],
+    uint3 tg_id [[threadgroup_position_in_grid]],
+    uint tid_in_tg [[thread_index_in_threadgroup]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float cb_shared[128];
+  threadgroup float x_shared[16 * 64];
+  threadgroup float w_shared[32 * 68];
+  trellis_prefill_mm_impl<bfloat16_t>(
+      x, packed_tiles, row_scales, codebook, y,
+      cb_shared, x_shared, w_shared,
+      m_rows, n_out, k_in, tiles_k, mode_id,
+      tg_id, tid_in_tg, simd_gid);
+}

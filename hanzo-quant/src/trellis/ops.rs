@@ -184,7 +184,8 @@ fn cpu_fwht_blocks(data: &mut [f32], width: usize, block: usize, signs: &[f32], 
     }
 }
 
-/// Apply device-accelerated normalized block-Hadamard rotation (`hadamard_fwht`).
+/// Apply device-accelerated normalized block-Hadamard rotation (`trellis_fwht` on Metal
+/// for block sizes `{16, 32, 64, 128, 256}`, falling back to `hadamard_fwht` / CPU).
 pub fn apply_hadamard_rotation(
     x: &Tensor,
     signs: &Tensor,
@@ -199,6 +200,13 @@ pub fn apply_hadamard_rotation(
         && matches!(x.dtype(), DType::F32 | DType::F16 | DType::BF16)
     {
         return crate::trellis::cuda_ops::fwht_cuda(x, Some(signs), block, inverse);
+    }
+    #[cfg(feature = "metal")]
+    if x.device().is_metal()
+        && crate::trellis::metal_ops::is_metal_fwht_supported(block)
+        && matches!(x.dtype(), DType::F32 | DType::F16 | DType::BF16)
+    {
+        return crate::trellis::metal_ops::trellis_fwht_metal(x, Some(signs), block, inverse);
     }
     if (2..=MAX_DEVICE_FWHT_BLOCK).contains(&block) {
         let xin = match x.dtype() {
@@ -466,10 +474,11 @@ fn trellis_decode_mv_cpu(x_2d: &Tensor, qt: &TrellisQuantizedTensor) -> Result<T
 }
 
 /// Fused Hadamard-rotated trellis matmul `y = (x H) @ W_rot_hat^T`:
-/// - Applies device-accelerated `hadamard_fwht` on activations `x` when rotated.
+/// - Applies single-launch Metal `trellis_fwht` (or device `hadamard_fwht`) on activations `x`.
 /// - Dispatches fused Metal decode matvec kernel for `M <= 4` on Apple Silicon Metal.
+/// - Dispatches zero-materialization Metal tiled prefill GEMM for `M > 4` on Apple Silicon Metal.
 /// - Dispatches fused CPU decode matvec for `M <= 4` on CPU.
-/// - Falls back to rotated dequant + dense matmul for prefill (`M > 4`).
+/// - Falls back to rotated dequant + dense matmul on unsupported devices/dtypes.
 pub fn trellis_matmul(x: &Tensor, qt: &TrellisQuantizedTensor) -> Result<Tensor> {
     let orig_dtype = x.dtype();
     let k_in = x.dim(D::Minus1)?;
@@ -508,6 +517,10 @@ pub fn trellis_matmul(x: &Tensor, qt: &TrellisQuantizedTensor) -> Result<Tensor>
                 && matches!(x_rot.dtype(), DType::F32 | DType::F16 | DType::BF16) =>
         {
             crate::trellis::metal_ops::trellis_decode_mv_metal(&x_rot, qt)?
+        }
+        #[cfg(feature = "metal")]
+        Device::Metal(_) if matches!(x_rot.dtype(), DType::F32 | DType::F16 | DType::BF16) => {
+            crate::trellis::metal_ops::trellis_prefill_mm_metal(&x_rot, qt)?
         }
         Device::Cpu if m_rows <= 4 => trellis_decode_mv_cpu(&x_rot, qt)?,
         _ => {

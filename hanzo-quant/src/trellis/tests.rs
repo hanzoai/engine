@@ -536,3 +536,386 @@ fn test_metal_gpu_parity_all_rates() -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(feature = "metal")]
+fn reference_fwht_cpu(
+    data: &[f32],
+    m_rows: usize,
+    k_in: usize,
+    block: usize,
+    signs: Option<&[f32]>,
+    inverse: bool,
+) -> Vec<f32> {
+    let mut out = data.to_vec();
+    let scale = 1.0f32 / (block as f32).sqrt();
+    for m in 0..m_rows {
+        let row = &mut out[m * k_in..(m + 1) * k_in];
+        if !inverse {
+            if let Some(sv) = signs {
+                for (v, &s) in row.iter_mut().zip(sv.iter()) {
+                    *v *= s;
+                }
+            }
+        }
+        for blk in row.chunks_exact_mut(block) {
+            let mut stride = 1usize;
+            while stride < block {
+                let step = stride * 2;
+                let mut base = 0usize;
+                while base < block {
+                    for j in 0..stride {
+                        let a = blk[base + j];
+                        let b = blk[base + j + stride];
+                        blk[base + j] = a + b;
+                        blk[base + j + stride] = a - b;
+                    }
+                    base += step;
+                }
+                stride = step;
+            }
+            for v in blk.iter_mut() {
+                *v *= scale;
+            }
+        }
+        if inverse {
+            if let Some(sv) = signs {
+                for (v, &s) in row.iter_mut().zip(sv.iter()) {
+                    *v *= s;
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(feature = "metal")]
+#[test]
+fn test_metal_fwht_parity_all_blocks_dtypes_and_signs() -> Result<()> {
+    use crate::trellis::{
+        metal_ops::trellis_fwht_metal,
+        ops::{apply_hadamard_rotation, deterministic_hadamard_signs},
+    };
+
+    let metal_dev = match Device::new_metal(0) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("Skipping Metal FWHT parity test (no Metal device: {e})");
+            return Ok(());
+        }
+    };
+
+    let k_in = 512usize; // Divisible by all {16, 32, 64, 128, 256}
+    let signs_cpu = deterministic_hadamard_signs(k_in, 0xC0FFEE, &Device::Cpu)?;
+    let signs_vec = signs_cpu.to_vec1::<f32>()?;
+    let signs_metal = signs_cpu.to_device(&metal_dev)?;
+
+    let mut worst_f32 = 0.0f32;
+    let mut worst_f16 = 0.0f32;
+    let mut worst_bf16 = 0.0f32;
+
+    for block_size in [16usize, 32, 64, 128, 256] {
+        for m in [1usize, 4, 17, 64] {
+            let x_data = deterministic_gaussian(m * k_in, 10_000 + (block_size * m) as u64);
+            let x_cpu_f32 = Tensor::from_slice(&x_data, (m, k_in), &Device::Cpu)?;
+
+            for with_signs in [false, true] {
+                for inverse in [false, true] {
+                    let s_slice = with_signs.then_some(signs_vec.as_slice());
+                    let s_metal_opt = with_signs.then_some(&signs_metal);
+                    let ref_f32 =
+                        reference_fwht_cpu(&x_data, m, k_in, block_size, s_slice, inverse);
+
+                    for (dtype, tol) in [
+                        (DType::F32, 1e-5f32),
+                        (DType::F16, 1e-2f32),
+                        (DType::BF16, 1e-2f32),
+                    ] {
+                        let x_typed_cpu = if dtype == DType::F32 {
+                            x_cpu_f32.clone()
+                        } else {
+                            x_cpu_f32.to_dtype(dtype)?
+                        };
+                        let x_metal = x_typed_cpu.to_device(&metal_dev)?;
+
+                        let y_metal = if with_signs && m == 17 && !inverse {
+                            // Exercise wired apply_hadamard_rotation path as well.
+                            apply_hadamard_rotation(&x_metal, &signs_metal, block_size, inverse)?
+                        } else {
+                            trellis_fwht_metal(&x_metal, s_metal_opt, block_size, inverse)?
+                        };
+                        assert_eq!(y_metal.dtype(), dtype);
+                        assert_eq!(y_metal.dims(), &[m, k_in]);
+
+                        let y_got = y_metal
+                            .to_device(&Device::Cpu)?
+                            .to_dtype(DType::F32)?
+                            .flatten_all()?
+                            .to_vec1::<f32>()?;
+                        // For F16/BF16 compare against reference computed on quantized input
+                        // and cast to output dtype (matching apply_hadamard_rotation semantics).
+                        let ref_vec = if dtype == DType::F32 {
+                            ref_f32.clone()
+                        } else {
+                            let x_q = x_typed_cpu
+                                .to_dtype(DType::F32)?
+                                .flatten_all()?
+                                .to_vec1::<f32>()?;
+                            let ref_q =
+                                reference_fwht_cpu(&x_q, m, k_in, block_size, s_slice, inverse);
+                            Tensor::from_vec(ref_q, (m * k_in,), &Device::Cpu)?
+                                .to_dtype(dtype)?
+                                .to_dtype(DType::F32)?
+                                .to_vec1::<f32>()?
+                        };
+                        let diff = max_abs_diff(&y_got, &ref_vec);
+                        match dtype {
+                            DType::F32 => worst_f32 = worst_f32.max(diff),
+                            DType::F16 => worst_f16 = worst_f16.max(diff),
+                            DType::BF16 => worst_bf16 = worst_bf16.max(diff),
+                            _ => {}
+                        }
+                        assert!(
+                            diff < tol,
+                            "Metal FWHT parity failed: block={block_size} M={m} signs={with_signs} inv={inverse} dtype={dtype:?} diff={diff} (tol={tol})"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // Verify 3D shape preservation [2, 3, 512] -> [2, 3, 512] and exact roundtrip H^-1(H(x)) == x.
+    let x3_data = deterministic_gaussian(2 * 3 * k_in, 7777);
+    let x3 = Tensor::from_slice(&x3_data, (2, 3, k_in), &Device::Cpu)?.to_device(&metal_dev)?;
+    let fwd = apply_hadamard_rotation(&x3, &signs_metal, 128, false)?;
+    let inv = apply_hadamard_rotation(&fwd, &signs_metal, 128, true)?;
+    assert_eq!(inv.dims(), &[2, 3, k_in]);
+    let inv_vec = inv
+        .to_device(&Device::Cpu)?
+        .flatten_all()?
+        .to_vec1::<f32>()?;
+    let rt_diff = max_abs_diff(&x3_data, &inv_vec);
+    assert!(rt_diff < 1e-5, "Metal FWHT 3D roundtrip diff={rt_diff}");
+
+    eprintln!(
+        "[metal fwht parity] PASS across blocks={{16,32,64,128,256}} M={{1,4,17,64}} signs={{false,true}} inv={{false,true}} | max_diff F32={worst_f32:.2e} F16={worst_f16:.2e} BF16={worst_bf16:.2e} roundtrip={rt_diff:.2e}"
+    );
+    Ok(())
+}
+
+#[cfg(feature = "metal")]
+#[test]
+fn test_metal_prefill_mm_parity_all_rates_dtypes_and_shapes() -> Result<()> {
+    use crate::trellis::{
+        metal_ops::trellis_prefill_mm_metal,
+        ops::{trellis_dequantize_rotated, trellis_matmul},
+    };
+
+    let metal_dev = match Device::new_metal(0) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("Skipping Metal prefill MM parity test (no Metal device: {e})");
+            return Ok(());
+        }
+    };
+
+    // Exercise non-multiple-of-32 N (70) and non-multiple-of-64 K (144, plus unaligned K=138 unrotated).
+    let mut worst_f32 = 0.0f32;
+    let mut worst_f16 = 0.0f32;
+    let mut worst_bf16 = 0.0f32;
+
+    for (n_out, k_in, hadamard_block) in [(70usize, 144usize, 0usize), (70, 128, 64), (50, 138, 0)]
+    {
+        let w_data = deterministic_gaussian(n_out * k_in, 20_000 + (n_out * k_in) as u64);
+        let w_metal =
+            Tensor::from_slice(&w_data, (n_out, k_in), &Device::Cpu)?.to_device(&metal_dev)?;
+
+        for bits in [
+            TrellisBits::B3,
+            TrellisBits::B3_5,
+            TrellisBits::B4,
+            TrellisBits::B6,
+        ] {
+            let cfg = TrellisConfig::new(bits).with_hadamard(hadamard_block, 31);
+            let qt = trellis_quantize(&w_metal, &cfg)?;
+            let w_rot_f32 = trellis_dequantize_rotated(&qt)?;
+            let w_rot_t = w_rot_f32.t()?.contiguous()?;
+
+            for m in [5usize, 8, 16, 33, 64] {
+                let x_data = deterministic_gaussian(m * k_in, 30_000 + (m * 97 + k_in) as u64);
+                let x_cpu_f32 = Tensor::from_slice(&x_data, (m, k_in), &Device::Cpu)?;
+
+                for (dtype, tol) in [
+                    (DType::F32, 1e-4f32),
+                    (DType::F16, 2e-2f32),
+                    (DType::BF16, 1.5e-1f32),
+                ] {
+                    let x_metal = if dtype == DType::F32 {
+                        x_cpu_f32.to_device(&metal_dev)?
+                    } else {
+                        x_cpu_f32.to_dtype(dtype)?.to_device(&metal_dev)?
+                    };
+
+                    // Reference: dequantize_rotated + F32 matmul (after rotation if enabled).
+                    let x_for_ref = if let Some(ref signs) = qt.signs {
+                        crate::trellis::ops::apply_hadamard_rotation(
+                            &x_metal.to_dtype(DType::F32)?,
+                            signs,
+                            qt.hadamard_block,
+                            false,
+                        )?
+                    } else {
+                        x_metal.to_dtype(DType::F32)?
+                    };
+                    let y_ref = x_for_ref
+                        .matmul(&w_rot_t)?
+                        .to_device(&Device::Cpu)?
+                        .flatten_all()?
+                        .to_vec1::<f32>()?;
+
+                    // Test wired trellis_matmul (M > 4 dispatches trellis_prefill_mm_metal)
+                    // and direct trellis_prefill_mm_metal when unrotated.
+                    let y_got_t = if hadamard_block == 0 && m == 33 {
+                        trellis_prefill_mm_metal(&x_metal, &qt)?
+                    } else {
+                        trellis_matmul(&x_metal, &qt)?
+                    };
+                    assert_eq!(y_got_t.dtype(), dtype);
+                    assert_eq!(y_got_t.dims(), &[m, n_out]);
+
+                    let y_got = y_got_t
+                        .to_device(&Device::Cpu)?
+                        .to_dtype(DType::F32)?
+                        .flatten_all()?
+                        .to_vec1::<f32>()?;
+
+                    let diff = max_abs_diff(&y_got, &y_ref);
+                    match dtype {
+                        DType::F32 => worst_f32 = worst_f32.max(diff),
+                        DType::F16 => worst_f16 = worst_f16.max(diff),
+                        DType::BF16 => worst_bf16 = worst_bf16.max(diff),
+                        _ => {}
+                    }
+                    assert!(
+                        diff < tol,
+                        "Metal prefill MM parity failed: shape=({n_out},{k_in}) had={hadamard_block} bits={bits:?} M={m} dtype={dtype:?} diff={diff} (tol={tol})"
+                    );
+                }
+            }
+        }
+    }
+
+    eprintln!(
+        "[metal prefill mm parity] PASS across B3/B3_5/B4/B6 M={{5,8,16,33,64}} N={{70,50}} K={{144,128,138}} | max_diff F32={worst_f32:.2e} F16={worst_f16:.2e} BF16={worst_bf16:.2e}"
+    );
+    Ok(())
+}
+
+#[cfg(feature = "metal")]
+#[test]
+fn test_metal_fwht_and_prefill_timing() -> Result<()> {
+    use std::time::Instant;
+
+    use crate::trellis::{
+        metal_ops::{trellis_fwht_metal, trellis_prefill_mm_metal},
+        ops::{deterministic_hadamard_signs, trellis_dequantize_rotated, trellis_matmul},
+    };
+
+    let metal_dev = match Device::new_metal(0) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("Skipping Metal trellis timing test (no Metal device: {e})");
+            return Ok(());
+        }
+    };
+
+    let (m_rows, n_out, k_in, block_size) = (64usize, 1024usize, 1024usize, 128usize);
+    let x_f16 = Tensor::from_slice(
+        &deterministic_gaussian(m_rows * k_in, 42_001),
+        (m_rows, k_in),
+        &Device::Cpu,
+    )?
+    .to_dtype(DType::F16)?
+    .to_device(&metal_dev)?;
+    let signs = deterministic_hadamard_signs(k_in, 42_002, &metal_dev)?;
+    let w_f32 = Tensor::from_slice(
+        &deterministic_gaussian(n_out * k_in, 42_003),
+        (n_out, k_in),
+        &Device::Cpu,
+    )?
+    .to_device(&metal_dev)?;
+    let qt = trellis_quantize(
+        &w_f32,
+        &TrellisConfig::new(TrellisBits::B3_5).with_hadamard(block_size, 42_002),
+    )?;
+
+    // Multi-op tensor FWHT reference (log2(block_size) separate Metal tensor launches).
+    let tensor_fwht_ref = |x: &Tensor| -> Result<Tensor> {
+        let mut h = x.to_dtype(DType::F32)?.broadcast_mul(&signs)?.reshape((
+            m_rows,
+            k_in / block_size,
+            block_size,
+        ))?;
+        let mut stride = 1usize;
+        while stride < block_size {
+            let pairs = block_size / (2 * stride);
+            let r = h.reshape((m_rows, k_in / block_size, pairs, 2, stride))?;
+            let a = r.narrow(3, 0, 1)?;
+            let b = r.narrow(3, 1, 1)?;
+            let sum = (&a + &b)?;
+            let diff = (&a - &b)?;
+            h = Tensor::cat(&[&sum, &diff], 3)?.reshape((m_rows, k_in / block_size, block_size))?;
+            stride *= 2;
+        }
+        let scale = 1.0f64 / (block_size as f64).sqrt();
+        (h.reshape((m_rows, k_in))? * scale)?.to_dtype(DType::F16)
+    };
+
+    // Warm up Metal pipelines.
+    let _ = trellis_fwht_metal(&x_f16, Some(&signs), block_size, false)?;
+    let _ = tensor_fwht_ref(&x_f16)?;
+    let _ = trellis_matmul(&x_f16, &qt)?;
+    let _ = trellis_prefill_mm_metal(&x_f16, &qt)?;
+    let _ = trellis_dequantize_rotated(&qt)?.to_dtype(DType::F16)?.t()?;
+    metal_dev.synchronize()?;
+
+    let iters = 20usize;
+
+    let t0 = Instant::now();
+    for _ in 0..iters {
+        let _ = trellis_fwht_metal(&x_f16, Some(&signs), block_size, false)?;
+    }
+    metal_dev.synchronize()?;
+    let fwht_metal_ms = t0.elapsed().as_secs_f64() * 1e3 / iters as f64;
+
+    let t1 = Instant::now();
+    for _ in 0..iters {
+        let _ = tensor_fwht_ref(&x_f16)?;
+    }
+    metal_dev.synchronize()?;
+    let fwht_tensor_ms = t1.elapsed().as_secs_f64() * 1e3 / iters as f64;
+
+    let t2 = Instant::now();
+    for _ in 0..iters {
+        let _ = trellis_matmul(&x_f16, &qt)?;
+    }
+    metal_dev.synchronize()?;
+    let prefill_fused_ms = t2.elapsed().as_secs_f64() * 1e3 / iters as f64;
+
+    let deq_iters = 5usize;
+    let t3 = Instant::now();
+    for _ in 0..deq_iters {
+        let xr = tensor_fwht_ref(&x_f16)?;
+        let wr = trellis_dequantize_rotated(&qt)?.to_dtype(DType::F16)?;
+        let _ = xr.matmul(&wr.t()?)?;
+    }
+    metal_dev.synchronize()?;
+    let prefill_fallback_ms = t3.elapsed().as_secs_f64() * 1e3 / deq_iters as f64;
+
+    eprintln!(
+        "[metal trellis timing M={m_rows} N={n_out} K={k_in} B={block_size} B3_5 F16] FWHT: single-launch={fwht_metal_ms:.3}ms vs multi-op-tensor={fwht_tensor_ms:.3}ms ({:.2}x) | Prefill end-to-end: zero-mat={prefill_fused_ms:.3}ms vs dequant+GEMM={prefill_fallback_ms:.3}ms ({:.2}x)",
+        fwht_tensor_ms / fwht_metal_ms.max(1e-6),
+        prefill_fallback_ms / prefill_fused_ms.max(1e-6),
+    );
+    Ok(())
+}
