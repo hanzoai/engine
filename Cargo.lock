@@ -3388,6 +3388,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "hanzo-duoattn"
+version = "1.7.121"
+
+[[package]]
 name = "hanzo-engine"
 version = "1.7.121"
 dependencies = [
