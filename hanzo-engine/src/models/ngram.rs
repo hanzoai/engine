@@ -225,9 +225,17 @@ fn ple_mlock_requested() -> bool {
         .unwrap_or(false)
 }
 
+fn ple_no_prefault_requested() -> bool {
+    std::env::var("HANZO_PLE_NO_PREFAULT")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false)
+}
+
 /// Advise the OS kernel to keep a host-mapped PLE byte range resident in page cache
 /// (`MADV_RANDOM` + `MADV_WILLNEED`), and optionally attempt a non-fatal `mlock` when
 /// `HANZO_PLE_MLOCK=1` is set so random-row PLE lookups do not thrash NVMe under swap pressure.
+/// Set `HANZO_PLE_NO_PREFAULT=1` to keep `MADV_RANDOM` only (on-demand page faults, avoiding
+/// prefaulting the full 41 GB table into unified memory during offline teacher capture).
 #[cfg(unix)]
 fn advise_ple_mmap_resident(map: &memmap2::Mmap, first: usize, end: usize, label: &str) {
     let hi = end.min(map.len());
@@ -255,6 +263,14 @@ fn advise_ple_mmap_resident(map: &memmap2::Mmap, first: usize, end: usize, label
         // builds. Keep MADV_RANDOM only so pages fault on demand and remain evictable.
         #[cfg(not(target_os = "ios"))]
         {
+            if ple_no_prefault_requested() {
+                tracing::info!(
+                    label,
+                    bytes_mib = len / (1024 * 1024),
+                    "PLE mmap using MADV_RANDOM on-demand paging (HANZO_PLE_NO_PREFAULT=1)"
+                );
+                return;
+            }
             let rc = libc::madvise(ptr as *mut libc::c_void, len, libc::MADV_WILLNEED);
             if rc != 0 {
                 tracing::debug!(

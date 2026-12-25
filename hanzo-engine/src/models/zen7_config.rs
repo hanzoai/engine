@@ -117,10 +117,16 @@ impl Config {
 
     /// Detect the language-model tensor prefix in a safetensors snapshot:
     /// `model.language_model` (HF/ModelOpt), `language_model.model` (mlx-vlm), or `model` (mlx-lm text).
+    /// Also checks `hyper_connection_mixer.hc_norm.weight` so partial-layer loads that skip
+    /// `embed_tokens` still resolve the exact prefix.
     pub(crate) fn prefix(vb: &hanzo_quant::ShardedVarBuilder) -> &'static str {
-        if vb.contains_tensor("model.language_model.embed_tokens.weight") {
+        if vb.contains_tensor("model.language_model.embed_tokens.weight")
+            || vb.contains_tensor("model.language_model.hyper_connection_mixer.hc_norm.weight")
+        {
             "model.language_model"
-        } else if vb.contains_tensor("language_model.model.embed_tokens.weight") {
+        } else if vb.contains_tensor("language_model.model.embed_tokens.weight")
+            || vb.contains_tensor("language_model.model.hyper_connection_mixer.hc_norm.weight")
+        {
             "language_model.model"
         } else {
             "model"
@@ -136,6 +142,62 @@ impl Config {
         let lm = vb.pp(prefix);
         !lm.contains_tensor("layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight")
             && !lm.contains_tensor("layers.1.ple.ple_embedding.ngram_embedding.shards.0.weight")
+    }
+
+    /// Variant of [`Self::is_mlx_folded`] that works accurately even during partial-layer loading
+    /// (`start_layer > 0`) when the shard containing `layers.1.ple.*` is intentionally omitted.
+    pub(crate) fn is_mlx_folded_for_range(
+        vb: &hanzo_quant::ShardedVarBuilder,
+        prefix: &str,
+        weights: &[std::path::PathBuf],
+        start_layer: usize,
+        text: &TextConfig,
+        quant: &Option<hanzo_quant::QuantizedConfig>,
+    ) -> bool {
+        if start_layer == 0 {
+            return Self::is_mlx_folded(vb, prefix);
+        }
+        if prefix == "model.language_model" {
+            return false;
+        }
+        let lm = vb.pp(prefix);
+        if lm.contains_tensor("layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight")
+            || lm.contains_tensor("layers.1.ple.ple_embedding.ngram_embedding.shards.0.weight")
+        {
+            return false;
+        }
+        // Check model.safetensors.index.json when present (O(1), zero shard reads).
+        if let Some(dir) = weights.first().and_then(|w| w.parent()) {
+            if let Ok(raw) = std::fs::read_to_string(dir.join("model.safetensors.index.json")) {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    if let Some(wm) = val.get("weight_map").and_then(|v| v.as_object()) {
+                        let k0 = format!("{prefix}.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight");
+                        let k1 = format!("{prefix}.layers.1.ple.ple_embedding.ngram_embedding.shards.0.weight");
+                        if wm.contains_key(&k0) || wm.contains_key(&k1) {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        if matches!(quant, Some(hanzo_quant::QuantizedConfig::Afq { .. })) {
+            return true;
+        }
+        // Fallback: inspect conv1d.weight shape of the first loaded linear-attention layer
+        // (`(C, K, 1)` = MLX-folded vs `(C, 1, K)` = HF/BF16).
+        let host = lm.clone().set_device(hanzo_ml::Device::Cpu);
+        for l in start_layer..text.num_hidden_layers {
+            if !text.attention(l) {
+                let la = host.pp(format!("layers.{l}.linear_attn"));
+                if let Ok(t) = la.get_unchecked_dtype("conv1d.weight", DType::F32) {
+                    if let Ok((_, d1, d2)) = t.dims3() {
+                        return d2 == 1 && d1 > 1;
+                    }
+                }
+                break;
+            }
+        }
+        false
     }
 
     /// The checkpoint's quantization config (ModelOpt or MLX AFQ), which routes by the tensors present.

@@ -47,9 +47,9 @@ use crate::models::zen7_lora::{
 use crate::models::zen7_merge::{merge_out, Experts};
 use crate::models::zen7_train::{sft_loss, Example, Schedule};
 use crate::paged_attention::AttentionImplementation;
-use crate::utils::model_config::FromGGUF;
 
 pub const TEACHER_CACHE_SCHEMA: &str = "zen7-qat-teacher-cache/v1";
+pub const TEACHER_HIDDEN_FILE: &str = "teacher_hidden.safetensors";
 pub const QAT_RECEIPT_SCHEMA: &str = "zen7-qat-recovery-receipt/v1";
 pub const CANONICAL_ORGANIZATION: &str = "Hanzo AI, Inc. · San Francisco, CA";
 pub const CANONICAL_URL: &str = "https://hanzo.ai";
@@ -145,6 +145,11 @@ pub struct CaptureTeacherArgs {
     /// Force regenerating completions from the teacher even when `completion` is already present.
     #[arg(long, default_value_t = false)]
     pub force_generate: bool,
+    /// Optional 0-indexed layer `L` (e.g. `23`) whose flushed post-layer residual streams `H_L`
+    /// (`[1, seq_len, streams, hidden_size]`, exact input to layer `L + 1`) are saved as
+    /// `h_start_{idx}` in `teacher_hidden.safetensors` alongside `teacher_logits.safetensors`.
+    #[arg(long)]
+    pub cache_hidden_layer: Option<usize>,
     /// Compute device (`auto`, `metal`, `cuda`, `cpu`).
     #[arg(long, default_value = "auto")]
     pub device: String,
@@ -170,6 +175,11 @@ pub struct RecoverArgs {
     /// Layer range to adapt (e.g. `0..=39` or `16..=39`).
     #[arg(long, default_value = "0..=39")]
     pub layers: String,
+    /// Optional 0-indexed start layer `L` (e.g. `24`) for `H_{L-1}`-cached partial-layer training.
+    /// Loads ONLY layers `L..num_layers` + final hyper-connection mixer + `lm_head`, skipping
+    /// `embed_tokens`, the 41 GB PLE table, and frozen layers `0..L`.
+    #[arg(long)]
+    pub from_hidden_layer: Option<usize>,
     /// LoRA rank.
     #[arg(long, default_value_t = 16)]
     pub rank: usize,
@@ -302,6 +312,8 @@ pub struct CachedExampleMeta {
     pub top_k: usize,
     pub topk_ids_key: String,
     pub topk_log_probs_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hidden_key: Option<String>,
     #[serde(default = "default_true")]
     pub use_kl: bool,
 }
@@ -314,6 +326,12 @@ pub struct TeacherCacheManifest {
     pub top_k: usize,
     pub num_examples: usize,
     pub total_learned_tokens: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_hidden_layer: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hidden_start_layer: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hidden_file: Option<String>,
     pub examples: Vec<CachedExampleMeta>,
 }
 
@@ -328,6 +346,9 @@ pub struct LoadedTeacherExample {
     /// `[M, K]` F32 raw teacher log-probabilities (`log_softmax(teacher_logits)`).
     pub topk_log_probs: Vec<f32>,
     pub top_k: usize,
+    /// Optional cached post-layer residual streams `H_{L-1}` (`[1, seq_len, streams, hidden]`)
+    /// kept on CPU in native BF16/F32 until moved to device for the active micro-step.
+    pub hidden_state: Option<Tensor>,
 }
 
 /// Format a user prompt with Zen 7 / Qwen4 canonical `enable_thinking=false` chat template.
@@ -479,6 +500,68 @@ pub fn discover_safetensors_shards(dir: &Path) -> Result<Vec<PathBuf>> {
     Ok(shards)
 }
 
+/// Discover only the safetensors shards required when loading layers `start_layer..num_layers`
+/// plus final `hyper_connection_mixer` and `lm_head`. When `model.safetensors.index.json` is
+/// present and `start_layer > 0`, shards containing only `embed_tokens`, the 41 GB PLE table,
+/// or frozen layers `0..start_layer` are NEVER opened or mmap'd.
+pub fn discover_safetensors_shards_for_start_layer(
+    dir: &Path,
+    start_layer: usize,
+) -> Result<Vec<PathBuf>> {
+    if start_layer == 0 {
+        return discover_safetensors_shards(dir);
+    }
+    let idx_path = dir.join("model.safetensors.index.json");
+    if idx_path.is_file() {
+        let raw = fs::read_to_string(&idx_path)
+            .with_context(|| format!("read {}", idx_path.display()))?;
+        let val: serde_json::Value = serde_json::from_str(&raw)?;
+        if let Some(wm) = val.get("weight_map").and_then(|v| v.as_object()) {
+            let mut unique: BTreeSet<String> = BTreeSet::new();
+            for (key, shard_val) in wm {
+                let Some(shard_name) = shard_val.as_str() else {
+                    continue;
+                };
+                let needed = key.contains("lm_head")
+                    || key.contains("hyper_connection_mixer")
+                    || key
+                        .split_once("layers.")
+                        .and_then(|(_, rest)| rest.split_once('.'))
+                        .and_then(|(l_str, _)| l_str.parse::<usize>().ok())
+                        .is_some_and(|l| l >= start_layer);
+                if needed {
+                    unique.insert(shard_name.to_string());
+                }
+            }
+            let paths: Vec<PathBuf> = unique.into_iter().map(|s| dir.join(s)).collect();
+            if !paths.is_empty() {
+                return Ok(paths);
+            }
+        }
+    }
+    discover_safetensors_shards(dir)
+}
+
+/// Validate `--from-hidden-layer` against the requested `--layers` range.
+pub fn validate_from_hidden_layer_vs_range(
+    from_hidden_layer: Option<usize>,
+    layers: &RangeInclusive<usize>,
+) -> Result<usize> {
+    let Some(start) = from_hidden_layer else {
+        return Ok(0);
+    };
+    if start == 0 {
+        bail!("--from-hidden-layer must be >= 1 (omit flag for full-model training from layer 0)");
+    }
+    if start > *layers.start() {
+        bail!(
+            "FAIL-CLOSED: --from-hidden-layer {start} > --layers start {} (cannot adapt unloaded layers below {start})",
+            layers.start()
+        );
+    }
+    Ok(start)
+}
+
 /// Detect the weight key prefix in a safetensors checkpoint (`model.` vs `model.language_model.`).
 pub fn detect_checkpoint_prefix(dir: &Path) -> String {
     let idx_path = dir.join("model.safetensors.index.json");
@@ -509,6 +592,19 @@ pub fn load_zen7_model(
     device: &Device,
     dtype: DType,
 ) -> Result<(ModelWeights, usize, Vec<u32>)> {
+    load_zen7_model_from_layer(model_path, ple_gguf, device, dtype, 0)
+}
+
+/// Load a Zen 7 `ModelWeights` starting at physical decoder layer `start_layer`.
+/// When `start_layer > 0`, skips `embed_tokens`, the 41 GB PLE table, sibling `--ple-gguf`,
+/// and frozen layers `0..start_layer`, loading ONLY layers `start_layer..num_layers` + `head` + `lm_head`.
+pub fn load_zen7_model_from_layer(
+    model_path: &Path,
+    ple_gguf: Option<&Path>,
+    device: &Device,
+    dtype: DType,
+    start_layer: usize,
+) -> Result<(ModelWeights, usize, Vec<u32>)> {
     if model_path.is_file()
         && model_path
             .extension()
@@ -517,10 +613,12 @@ pub fn load_zen7_model(
     {
         let mut files = vec![File::open(model_path)
             .with_context(|| format!("open GGUF {}", model_path.display()))?];
-        if let Some(ple) = ple_gguf {
-            files.push(
-                File::open(ple).with_context(|| format!("open PLE GGUF {}", ple.display()))?,
-            );
+        if start_layer == 0 {
+            if let Some(ple) = ple_gguf {
+                files.push(
+                    File::open(ple).with_context(|| format!("open PLE GGUF {}", ple.display()))?,
+                );
+            }
         }
         let mut refs: Vec<&mut File> = files.iter_mut().collect();
         let ct = Content::from_readers(&mut refs)?;
@@ -535,7 +633,7 @@ pub fn load_zen7_model(
             .get("tokenizer.ggml.eos_token_id")
             .and_then(|v| v.to_u32().ok())
             .unwrap_or(248044);
-        let model = ModelWeights::from_gguf(
+        let model = ModelWeights::from_gguf_from_layer(
             ct,
             device,
             Box::new(DummyDeviceMapper {
@@ -543,6 +641,7 @@ pub fn load_zen7_model(
             }),
             AttentionImplementation::Eager,
             dtype,
+            start_layer,
         )?;
         model.reset_single_slot_cache()?;
         return Ok((model, num_experts, vec![eos_id]));
@@ -569,11 +668,11 @@ pub fn load_zen7_model(
         }
     }
 
-    let shards = discover_safetensors_shards(model_path)?;
+    let shards = discover_safetensors_shards_for_start_layer(model_path, start_layer)?;
     let vb = unsafe {
         ShardedSafeTensors::sharded(&shards, dtype, device, None, Arc::new(|_| true))?
     };
-    let model = ModelWeights::new(
+    let model = ModelWeights::new_from_layer(
         &cfg,
         vb,
         &shards,
@@ -582,6 +681,7 @@ pub fn load_zen7_model(
         }),
         AttentionImplementation::Eager,
         dtype,
+        start_layer,
     )?;
     model.reset_single_slot_cache()?;
     Ok((model, num_experts, eos_ids.into_iter().collect()))
@@ -891,6 +991,23 @@ pub fn run_capture_teacher(args: &CaptureTeacherArgs) -> Result<()> {
     let items = load_prompt_items(&args.prompts)?;
     let (model, _num_experts, mut eos_ids) =
         load_zen7_model(&args.model, args.ple_gguf.as_deref(), &device, dtype)?;
+    if let Some(cache_l) = args.cache_hidden_layer {
+        if cache_l + 1 >= model.num_layers() {
+            bail!(
+                "--cache-hidden-layer {cache_l} must be < num_layers - 1 ({}) so layer {}..{} can consume H_{cache_l}",
+                model.num_layers().saturating_sub(1),
+                cache_l + 1,
+                model.num_layers().saturating_sub(1),
+            );
+        }
+        if let Ok(ple_l) = model.ple_layer_index() {
+            if cache_l < ple_l {
+                bail!(
+                    "--cache-hidden-layer {cache_l} must be >= PLE layer {ple_l} so partial-layer recovery starts past PLE"
+                );
+            }
+        }
+    }
     if let Some(id) = im_end_id {
         if !eos_ids.contains(&id) {
             eos_ids.push(id);
@@ -898,14 +1015,16 @@ pub fn run_capture_teacher(args: &CaptureTeacherArgs) -> Result<()> {
     }
     let stop_tok = im_end_id.unwrap_or(eos_ids[0]);
     eprintln!(
-        "[zen7-qat capture-teacher] model loaded in {:.1}s ({} prompts, eos={:?})",
+        "[zen7-qat capture-teacher] model loaded in {:.1}s ({} prompts, eos={:?}, cache_hidden_layer={:?})",
         t0.elapsed().as_secs_f64(),
         items.len(),
-        eos_ids
+        eos_ids,
+        args.cache_hidden_layer
     );
 
     fs::create_dir_all(&args.out_dir)?;
     let mut logits_tensors: HashMap<String, Tensor> = HashMap::new();
+    let mut hidden_tensors: HashMap<String, Tensor> = HashMap::new();
     let mut cached_meta: Vec<CachedExampleMeta> = Vec::with_capacity(items.len());
     let mut total_learned = 0usize;
 
@@ -962,8 +1081,19 @@ pub fn run_capture_teacher(args: &CaptureTeacherArgs) -> Result<()> {
             .collect();
 
         // Single forward_train pass to capture exact full-sequence teacher log-probs
+        // (and optional post-layer H_L hidden states for partial-layer BF16/QAT training).
         let ids_t = Tensor::new(full_ids.as_slice(), &device)?.unsqueeze(0)?;
-        let logits = model.forward_train(&ids_t)?;
+        let (logits, hidden_key) = if let Some(cache_l) = args.cache_hidden_layer {
+            let (logits, h_cap) = model.forward_train_capturing_hidden(&ids_t, cache_l)?;
+            let h_key = format!("h_start_{idx}");
+            hidden_tensors.insert(
+                h_key.clone(),
+                h_cap.to_device(&Device::Cpu)?.contiguous()?,
+            );
+            (logits, Some(h_key))
+        } else {
+            (model.forward_train(&ids_t)?, None)
+        };
         let pos_t = Tensor::new(target_positions.as_slice(), &device)?;
         let picked = logits
             .squeeze(0)?
@@ -1016,6 +1146,7 @@ pub fn run_capture_teacher(args: &CaptureTeacherArgs) -> Result<()> {
             top_k: k,
             topk_ids_key: ids_key,
             topk_log_probs_key: lps_key,
+            hidden_key,
             use_kl: item.use_kl,
         });
 
@@ -1035,6 +1166,19 @@ pub fn run_capture_teacher(args: &CaptureTeacherArgs) -> Result<()> {
     let logits_path = args.out_dir.join("teacher_logits.safetensors");
     hanzo_ml::safetensors::save(&logits_tensors, &logits_path)?;
 
+    let (cached_hidden_layer, hidden_start_layer, hidden_file) =
+        if let Some(cache_l) = args.cache_hidden_layer {
+            let hidden_path = args.out_dir.join(TEACHER_HIDDEN_FILE);
+            hanzo_ml::safetensors::save(&hidden_tensors, &hidden_path)?;
+            (
+                Some(cache_l),
+                Some(cache_l + 1),
+                Some(TEACHER_HIDDEN_FILE.to_string()),
+            )
+        } else {
+            (None, None, None)
+        };
+
     let manifest = TeacherCacheManifest {
         schema_version: TEACHER_CACHE_SCHEMA.to_string(),
         organization: CANONICAL_ORGANIZATION.to_string(),
@@ -1042,6 +1186,9 @@ pub fn run_capture_teacher(args: &CaptureTeacherArgs) -> Result<()> {
         top_k: args.top_k,
         num_examples: cached_meta.len(),
         total_learned_tokens: total_learned,
+        cached_hidden_layer,
+        hidden_start_layer,
+        hidden_file,
         examples: cached_meta,
     };
     let manifest_json = serde_json::to_string_pretty(&manifest)?;
@@ -1055,6 +1202,9 @@ pub fn run_capture_teacher(args: &CaptureTeacherArgs) -> Result<()> {
         "num_examples": manifest.num_examples,
         "total_learned_tokens": manifest.total_learned_tokens,
         "top_k": manifest.top_k,
+        "cached_hidden_layer": manifest.cached_hidden_layer,
+        "hidden_start_layer": manifest.hidden_start_layer,
+        "hidden_file": manifest.hidden_file,
         "elapsed_secs": t0.elapsed().as_secs_f64(),
     });
     println!("{}", serde_json::to_string_pretty(&summary)?);
@@ -1062,6 +1212,15 @@ pub fn run_capture_teacher(args: &CaptureTeacherArgs) -> Result<()> {
 }
 
 pub fn load_teacher_cache(cache_dir: &Path) -> Result<Vec<LoadedTeacherExample>> {
+    load_teacher_cache_for_start_layer(cache_dir, None)
+}
+
+/// Load a teacher cache directory, optionally loading cached `H_{start-1}` hidden states when
+/// `from_hidden_layer` is `Some(start)` (fail-closed if cache layer metadata or shapes mismatch).
+pub fn load_teacher_cache_for_start_layer(
+    cache_dir: &Path,
+    from_hidden_layer: Option<usize>,
+) -> Result<Vec<LoadedTeacherExample>> {
     let manifest_path = cache_dir.join("manifest.json");
     let raw = fs::read_to_string(&manifest_path)
         .with_context(|| format!("read {}", manifest_path.display()))?;
@@ -1070,6 +1229,36 @@ pub fn load_teacher_cache(cache_dir: &Path) -> Result<Vec<LoadedTeacherExample>>
         cache_dir.join("teacher_logits.safetensors"),
         &Device::Cpu,
     )?;
+
+    let mut hidden_tensors: Option<HashMap<String, Tensor>> = if let Some(want_start) =
+        from_hidden_layer
+    {
+        if want_start == 0 {
+            bail!("--from-hidden-layer must be >= 1 (omit flag for full-model training)");
+        }
+        let expected_cached = want_start - 1;
+        let cache_start = manifest
+            .hidden_start_layer
+            .or_else(|| manifest.cached_hidden_layer.map(|l| l + 1));
+        if cache_start != Some(want_start) {
+            bail!(
+                "FAIL-CLOSED: --from-hidden-layer {want_start} requires teacher cache with cached H_{expected_cached} (hidden_start_layer={want_start}), but {} has cached_hidden_layer={:?}, hidden_start_layer={:?}",
+                manifest_path.display(),
+                manifest.cached_hidden_layer,
+                manifest.hidden_start_layer,
+            );
+        }
+        let hidden_filename = manifest
+            .hidden_file
+            .as_deref()
+            .unwrap_or(TEACHER_HIDDEN_FILE);
+        let hidden_path = cache_dir.join(hidden_filename);
+        let loaded = hanzo_ml::safetensors::load(&hidden_path, &Device::Cpu)
+            .with_context(|| format!("load cached hidden states {}", hidden_path.display()))?;
+        Some(loaded)
+    } else {
+        None
+    };
 
     let mut out = Vec::with_capacity(manifest.examples.len());
     for meta in manifest.examples {
@@ -1104,6 +1293,28 @@ pub fn load_teacher_cache(cache_dir: &Path) -> Result<Vec<LoadedTeacherExample>>
             );
         }
 
+        let hidden_state = if let Some(ref mut hmap) = hidden_tensors {
+            let h_key = meta
+                .hidden_key
+                .clone()
+                .unwrap_or_else(|| format!("h_start_{}", meta.index));
+            let h_t = hmap
+                .remove(&h_key)
+                .ok_or_else(|| anyhow::anyhow!("missing cached hidden tensor '{h_key}'"))?;
+            let (hb, hs, _, _) = h_t.dims4().with_context(|| {
+                format!("cached hidden tensor '{h_key}' must be 4-D [1, seq, streams, hidden]")
+            })?;
+            if hb != 1 || hs != meta.ids.len() {
+                bail!(
+                    "cached hidden tensor '{h_key}' shape mismatch: got ({hb}, {hs}, _, _), expected (1, {}, _, _)",
+                    meta.ids.len()
+                );
+            }
+            Some(h_t)
+        } else {
+            None
+        };
+
         out.push(LoadedTeacherExample {
             example: Example {
                 ids: meta.ids.clone(),
@@ -1115,6 +1326,7 @@ pub fn load_teacher_cache(cache_dir: &Path) -> Result<Vec<LoadedTeacherExample>>
             topk_ids,
             topk_log_probs,
             top_k,
+            hidden_state,
         });
     }
     if out.is_empty() {
@@ -1203,30 +1415,62 @@ pub fn run_qat_training_loop(
             let ex = &examples[order[cursor]];
             cursor += 1;
 
-            let ids_t = Tensor::new(ex.example.ids.as_slice(), &dev)?.unsqueeze(0)?;
             let ce_cell = std::cell::Cell::new(0.0f64);
             let kl_cell = std::cell::Cell::new(0.0f64);
 
-            let (loss_t, found): (Tensor, Vec<Option<Tensor>>) = if checkpoint {
-                model.checkpointed_grads(&ids_t, &vars, |logits| {
+            let (loss_t, found): (Tensor, Vec<Option<Tensor>>) = if model.start_layer() > 0 {
+                let h_cpu = ex.hidden_state.as_ref().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "FAIL-CLOSED: partial-layer model (start_layer={}) requires cached hidden_state for example '{}'",
+                        model.start_layer(),
+                        ex.meta.id
+                    )
+                })?;
+                let h_in = h_cpu.to_device(&dev)?;
+                if checkpoint {
+                    model.checkpointed_grads_from_hidden(&h_in, &vars, |logits| {
+                        let (loss, ce_v, kl_v) =
+                            qat_example_loss(logits, ex, ce_weight, kl_beta, kl_temp)?;
+                        ce_cell.set(ce_v);
+                        kl_cell.set(kl_v);
+                        Ok(loss)
+                    })?
+                } else {
+                    let logits = model.forward_train_from_hidden(&h_in)?;
                     let (loss, ce_v, kl_v) =
-                        qat_example_loss(logits, ex, ce_weight, kl_beta, kl_temp)?;
+                        qat_example_loss(&logits, ex, ce_weight, kl_beta, kl_temp)?;
                     ce_cell.set(ce_v);
                     kl_cell.set(kl_v);
-                    Ok(loss)
-                })?
+                    let grads = loss.backward()?;
+                    let found = vars
+                        .iter()
+                        .map(|v| grads.get(v.as_tensor()).cloned())
+                        .collect();
+                    (loss, found)
+                }
             } else {
-                let logits = model.forward_train(&ids_t)?;
-                let (loss, ce_v, kl_v) =
-                    qat_example_loss(&logits, ex, ce_weight, kl_beta, kl_temp)?;
-                ce_cell.set(ce_v);
-                kl_cell.set(kl_v);
-                let grads = loss.backward()?;
-                let found = vars
-                    .iter()
-                    .map(|v| grads.get(v.as_tensor()).cloned())
-                    .collect();
-                (loss, found)
+                let ids_t = Tensor::new(ex.example.ids.as_slice(), &dev)?.unsqueeze(0)?;
+                if checkpoint {
+                    model.checkpointed_grads(&ids_t, &vars, |logits| {
+                        let (loss, ce_v, kl_v) =
+                            qat_example_loss(logits, ex, ce_weight, kl_beta, kl_temp)?;
+                        ce_cell.set(ce_v);
+                        kl_cell.set(kl_v);
+                        Ok(loss)
+                    })?
+                } else {
+                    let logits = model.forward_train(&ids_t)?;
+                    let (loss, ce_v, kl_v) =
+                        qat_example_loss(&logits, ex, ce_weight, kl_beta, kl_temp)?;
+                    ce_cell.set(ce_v);
+                    kl_cell.set(kl_v);
+                    let grads = loss.backward()?;
+                    let found = vars
+                        .iter()
+                        .map(|v| grads.get(v.as_tensor()).cloned())
+                        .collect();
+                    (loss, found)
+                }
             };
 
             let lv = loss_t.to_scalar::<f32>()? as f64;
@@ -1350,7 +1594,8 @@ pub fn run_recover(args: &RecoverArgs) -> Result<()> {
     let device = select_device(&args.device)?;
     let dtype = select_dtype(&args.dtype, &device)?;
     let layers = parse_layer_range(&args.layers)?;
-    let examples = load_teacher_cache(&args.teacher_cache)?;
+    let start_layer = validate_from_hidden_layer_vs_range(args.from_hidden_layer, &layers)?;
+    let examples = load_teacher_cache_for_start_layer(&args.teacher_cache, args.from_hidden_layer)?;
 
     // Determine num_experts before building Training hook
     let num_experts = if args.student.is_dir() {
@@ -1371,11 +1616,12 @@ pub fn run_recover(args: &RecoverArgs) -> Result<()> {
     };
 
     eprintln!(
-        "[zen7-qat recover] loading student={} device={:?} dtype={:?} layers={:?} rank={} alpha={} attn={} shared={} linear_attn_out={} moe_gate={} routed={}",
+        "[zen7-qat recover] loading student={} device={:?} dtype={:?} layers={:?} from_hidden_layer={:?} rank={} alpha={} attn={} shared={} linear_attn_out={} moe_gate={} routed={}",
         args.student.display(),
         device,
         dtype,
         layers,
+        args.from_hidden_layer,
         args.rank,
         args.alpha,
         args.attention,
@@ -1391,12 +1637,20 @@ pub fn run_recover(args: &RecoverArgs) -> Result<()> {
         .with_base_norms(args.max_rel_frob > 0.0);
 
     let (model, _n_exp, _eos) = train.load(|| {
-        load_zen7_model(&args.student, args.ple_gguf.as_deref(), &device, dtype)
+        load_zen7_model_from_layer(
+            &args.student,
+            args.ple_gguf.as_deref(),
+            &device,
+            dtype,
+            start_layer,
+        )
     })?;
     let adapter = train.adapter();
     let base_norms = train.base_norms();
     eprintln!(
-        "[zen7-qat recover] wrapped {} modules ({} trainable params, {} base norms) in {:.1}s",
+        "[zen7-qat recover] loaded {} decoder layers (start_layer={}), wrapped {} modules ({} trainable params, {} base norms) in {:.1}s",
+        model.num_layers(),
+        model.start_layer(),
         adapter.modules.len(),
         adapter.trainable_params(),
         base_norms.len(),
@@ -1473,6 +1727,8 @@ pub fn run_recover(args: &RecoverArgs) -> Result<()> {
         "adapted_modules": adapter.modules.len(),
         "trainable_params": adapter.trainable_params(),
         "layers": args.layers,
+        "from_hidden_layer": args.from_hidden_layer,
+        "loaded_layers": model.num_layers(),
         "rank": args.rank,
         "alpha": args.alpha,
         "routed_experts_touched": args.routed,
@@ -1587,6 +1843,7 @@ mod tests {
                 top_k: 4,
                 topk_ids_key: String::new(),
                 topk_log_probs_key: String::new(),
+                hidden_key: None,
                 use_kl: true,
             },
             example: Example {
@@ -1598,6 +1855,7 @@ mod tests {
             topk_ids: ids,
             topk_log_probs: lps,
             top_k: 4,
+            hidden_state: None,
         };
 
         // Self-KL on full support (K = vocab = 6) must be ~0.0; on top-4 is tiny and strictly smaller than perturbed!
@@ -1656,6 +1914,7 @@ mod tests {
                     top_k: k,
                     topk_ids_key: format!("ex_{idx}.topk_ids"),
                     topk_log_probs_key: format!("ex_{idx}.topk_log_probs"),
+                    hidden_key: None,
                     use_kl: true,
                 },
                 example: Example { ids: full, learn },
@@ -1664,6 +1923,7 @@ mod tests {
                 topk_ids: top_ids,
                 topk_log_probs: top_lps,
                 top_k: k,
+                hidden_state: None,
             });
         }
 
@@ -1735,6 +1995,542 @@ mod tests {
         adapter.save(tmp.path(), "zen7-tiny")?;
         let reloaded = Adapter::load(tmp.path(), &dev)?;
         assert_eq!(reloaded.modules.len(), adapter.modules.len());
+        Ok(())
+    }
+
+    fn copy_adapter_weights_with_nonzero_b(src: &Adapter, dst: &Adapter) -> Result<()> {
+        assert_eq!(src.modules.len(), dst.modules.len());
+        for (idx, (key, sf)) in src.modules.iter().enumerate() {
+            let df = dst
+                .modules
+                .get(key)
+                .ok_or_else(|| anyhow::anyhow!("missing module '{key}' in dst adapter"))?;
+            let a = sf.a.as_tensor().clone();
+            // Non-zero deterministic B so gradients flow non-trivially through both A and B.
+            let b_elems = sf.b.elem_count();
+            let b_vals: Vec<f32> = (0..b_elems)
+                .map(|j| {
+                    let v = (((idx * 131 + j * 17) % 97) as f32 - 48.0) * 1e-3;
+                    if v == 0.0 { 1e-3 } else { v }
+                })
+                .collect();
+            let b = Tensor::from_vec(b_vals, sf.b.shape(), sf.b.device())?;
+            sf.b.set(&b)?;
+            df.a.set(&a)?;
+            df.b.set(&b)?;
+        }
+        Ok(())
+    }
+
+    fn tensor_max_abs_diff(a: &Tensor, b: &Tensor) -> Result<f32> {
+        let av = a.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+        let bv = b.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+        assert_eq!(av.len(), bv.len(), "tensor length mismatch");
+        Ok(av
+            .iter()
+            .zip(&bv)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max))
+    }
+
+    #[test]
+    fn test_partial_layer_hidden_cache_exact_parity_f32_and_bf16() -> Result<()> {
+        use crate::models::zen7_config::tests::{tiny_checkpoint, Recorder};
+
+        let dev = Device::Cpu;
+        let cfg = tiny_config();
+        let dir = tempfile::tempdir()?;
+        let files = tiny_checkpoint(dir.path())?;
+
+        let tokens: Vec<u32> = vec![1, 5, 9, 3, 7, 2];
+        let ids_t = Tensor::new(tokens.as_slice(), &dev)?.unsqueeze(0)?;
+
+        for dtype in [DType::F32, DType::BF16] {
+            let tol = if dtype == DType::BF16 { 0.0f32 } else { 1e-5f32 };
+
+            // 1. Load full 4-layer model and capture H_1 (post-layer 1 = input to layer 2).
+            let (vb_full, _) = Recorder::over(&files, dtype, &dev)?;
+            let full_base = ModelWeights::new(
+                &cfg,
+                vb_full,
+                &files,
+                Box::new(DummyDeviceMapper {
+                    nm_device: dev.clone(),
+                }),
+                AttentionImplementation::Eager,
+                dtype,
+            )?;
+            full_base.reset_single_slot_cache()?;
+            let (full_logits_cap, h_1) = full_base.forward_train_capturing_hidden(&ids_t, 1)?;
+            assert_eq!(
+                h_1.dims4()?,
+                (1, tokens.len(), cfg.text().hc_count, cfg.text().hidden_size),
+                "H_1 shape mismatch for {dtype:?}"
+            );
+            assert_eq!(h_1.dtype(), dtype, "H_1 dtype mismatch");
+
+            // 2. Fail-closed: start_layer = 1 is <= PLE layer (layer 1) -> must error.
+            let (vb_bad, _) = Recorder::over(&files, dtype, &dev)?;
+            assert!(
+                ModelWeights::new_from_layer(
+                    &cfg,
+                    vb_bad,
+                    &files,
+                    Box::new(DummyDeviceMapper {
+                        nm_device: dev.clone(),
+                    }),
+                    AttentionImplementation::Eager,
+                    dtype,
+                    1,
+                )
+                .is_err(),
+                "start_layer <= ple_layer must fail closed"
+            );
+
+            // 3. Load partial-layer model (start_layer = 2: ONLY layers 2..=3 + head + lm_head).
+            let (vb_part, read_part) = Recorder::over(&files, dtype, &dev)?;
+            let part_base = ModelWeights::new_from_layer(
+                &cfg,
+                vb_part,
+                &files,
+                Box::new(DummyDeviceMapper {
+                    nm_device: dev.clone(),
+                }),
+                AttentionImplementation::Eager,
+                dtype,
+                2,
+            )?;
+            part_base.reset_single_slot_cache()?;
+            assert_eq!(part_base.start_layer(), 2);
+            assert_eq!(part_base.num_layers(), 2);
+
+            // Prove frozen layers 0..=1, embed_tokens, and PLE were NEVER read from disk!
+            let read_names = read_part.lock().unwrap().clone();
+            assert!(
+                !read_names.iter().any(|n| n.contains("embed_tokens")),
+                "partial load must skip embed_tokens: {read_names:?}"
+            );
+            assert!(
+                !read_names.iter().any(|n| n.contains("layers.0.") || n.contains("layers.1.")),
+                "partial load must skip layers 0..=1: {read_names:?}"
+            );
+            assert!(
+                !read_names.iter().any(|n| n.contains(".ple.")),
+                "partial load must skip PLE tensors: {read_names:?}"
+            );
+            assert!(
+                read_names.iter().any(|n| n.contains("layers.2.")),
+                "partial load must load layer 2"
+            );
+            assert!(
+                read_names.iter().any(|n| n.contains("layers.3.")),
+                "partial load must load layer 3"
+            );
+
+            // Fail-closed: partial model must reject token-ID forward_train.
+            assert!(
+                part_base.forward_train(&ids_t).is_err(),
+                "partial-layer model must reject forward_train(&ids)"
+            );
+
+            // 4. Prove forward logits equivalence: full forward_train vs partial forward_train_from_hidden(H_1).
+            let part_logits = part_base.forward_train_from_hidden(&h_1)?;
+            let fwd_diff = tensor_max_abs_diff(&full_logits_cap, &part_logits)?;
+            assert!(
+                fwd_diff <= tol,
+                "{dtype:?} forward logits diff {fwd_diff} > {tol}"
+            );
+
+            // 5. Wrap BOTH full and partial models with identical LoRA adapters on layers 2..=3
+            //    and prove exact backward gradient equivalence (both non-checkpointed and checkpointed).
+            let spec = LoraSpec {
+                rank: 2,
+                alpha: 4.0,
+                layers: 2..=3,
+                attention: true,
+                shared: true,
+                routed: false,
+            };
+            let tr_full = Training::new(spec.clone(), cfg.text().num_experts, dev.clone())
+                .with_linear_attn_out(true);
+            let full_m = tr_full.load(|| -> Result<ModelWeights> {
+                let (vb, _) = Recorder::over(&files, dtype, &dev)?;
+                let m = ModelWeights::new(
+                    &cfg,
+                    vb,
+                    &files,
+                    Box::new(DummyDeviceMapper {
+                        nm_device: dev.clone(),
+                    }),
+                    AttentionImplementation::Eager,
+                    dtype,
+                )?;
+                m.reset_single_slot_cache()?;
+                Ok(m)
+            })?;
+            let tr_part = Training::new(spec, cfg.text().num_experts, dev.clone())
+                .with_linear_attn_out(true);
+            let part_m = tr_part.load(|| -> Result<ModelWeights> {
+                let (vb, _) = Recorder::over(&files, dtype, &dev)?;
+                let m = ModelWeights::new_from_layer(
+                    &cfg,
+                    vb,
+                    &files,
+                    Box::new(DummyDeviceMapper {
+                        nm_device: dev.clone(),
+                    }),
+                    AttentionImplementation::Eager,
+                    dtype,
+                    2,
+                )?;
+                m.reset_single_slot_cache()?;
+                Ok(m)
+            })?;
+
+            let ad_full = tr_full.adapter();
+            let ad_part = tr_part.adapter();
+            assert!(!ad_full.modules.is_empty());
+            assert_eq!(ad_full.modules.len(), ad_part.modules.len());
+            copy_adapter_weights_with_nonzero_b(&ad_full, &ad_part)?;
+
+            let target_positions: Vec<u32> = vec![2, 3, 4];
+            let target_ids: Vec<u32> = vec![3, 7, 2];
+            let pos_t = Tensor::new(target_positions.as_slice(), &dev)?;
+            let want_t = Tensor::new(target_ids.as_slice(), &dev)?;
+            let ce_fn = |logits: &Tensor| -> hanzo_ml::Result<Tensor> {
+                let picked = logits
+                    .squeeze(0)?
+                    .to_dtype(DType::F32)?
+                    .index_select(&pos_t, 0)?;
+                hanzo_nn::loss::cross_entropy(&picked, &want_t)
+            };
+
+            let vars_full = ad_full.params();
+            let vars_part = ad_part.params();
+
+            // 5a. Non-checkpointed forward + backward parity
+            let l_full = ce_fn(&full_m.forward_train(&ids_t)?)?;
+            let l_part = ce_fn(&part_m.forward_train_from_hidden(&h_1)?)?;
+            let loss_diff =
+                (l_full.to_scalar::<f32>()? - l_part.to_scalar::<f32>()?).abs();
+            assert!(
+                loss_diff <= tol,
+                "{dtype:?} non-ckpt loss diff {loss_diff} > {tol}"
+            );
+            let g_full = l_full.backward()?;
+            let g_part = l_part.backward()?;
+            let mut max_grad_diff = 0.0f32;
+            let mut max_grad_mag = 0.0f32;
+            for (vf, vp) in vars_full.iter().zip(&vars_part) {
+                let gf = g_full
+                    .get(vf.as_tensor())
+                    .expect("full model var must have grad");
+                let gp = g_part
+                    .get(vp.as_tensor())
+                    .expect("partial model var must have grad");
+                let mag = gf
+                    .to_dtype(DType::F32)?
+                    .abs()?
+                    .max_all()?
+                    .to_scalar::<f32>()?;
+                max_grad_mag = max_grad_mag.max(mag);
+                max_grad_diff = max_grad_diff.max(tensor_max_abs_diff(gf, gp)?);
+            }
+            assert!(
+                max_grad_mag > 1e-6,
+                "{dtype:?} expected non-trivial gradients, got max={max_grad_mag}"
+            );
+            assert!(
+                max_grad_diff <= tol,
+                "{dtype:?} non-ckpt grad max_abs_diff {max_grad_diff} > {tol}"
+            );
+
+            // 5b. Checkpointed forward + backward parity
+            let (cl_full, cg_full) = full_m.checkpointed_grads(&ids_t, &vars_full, &ce_fn)?;
+            let (cl_part, cg_part) =
+                part_m.checkpointed_grads_from_hidden(&h_1, &vars_part, &ce_fn)?;
+            let closs_diff =
+                (cl_full.to_scalar::<f32>()? - cl_part.to_scalar::<f32>()?).abs();
+            assert!(
+                closs_diff <= tol,
+                "{dtype:?} ckpt loss diff {closs_diff} > {tol}"
+            );
+            let mut max_ckpt_grad_diff = 0.0f32;
+            for (gf_opt, gp_opt) in cg_full.iter().zip(&cg_part) {
+                let gf = gf_opt.as_ref().expect("full ckpt grad missing");
+                let gp = gp_opt.as_ref().expect("partial ckpt grad missing");
+                max_ckpt_grad_diff = max_ckpt_grad_diff.max(tensor_max_abs_diff(gf, gp)?);
+            }
+            assert!(
+                max_ckpt_grad_diff <= tol,
+                "{dtype:?} ckpt grad max_abs_diff {max_ckpt_grad_diff} > {tol}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_hidden_cached_teacher_cache_roundtrip_and_training_parity() -> Result<()> {
+        use crate::models::zen7_config::tests::{tiny_checkpoint, Recorder};
+
+        let dev = Device::Cpu;
+        let cfg = tiny_config();
+        let ckpt_dir = tempfile::tempdir()?;
+        let files = tiny_checkpoint(ckpt_dir.path())?;
+
+        // Test shard filtering on a synthetic Zen 7 40-layer model.safetensors.index.json
+        let idx_dir = tempfile::tempdir()?;
+        let index_json = json!({
+            "weight_map": {
+                "model.language_model.embed_tokens.weight": "model-00001-of-00010.safetensors",
+                "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight": "model-00002-of-00010.safetensors",
+                "model.language_model.layers.23.mlp.switch_mlp.down_proj.weight": "model-00005-of-00010.safetensors",
+                "model.language_model.layers.24.mlp.switch_mlp.down_proj.weight": "model-00006-of-00010.safetensors",
+                "model.language_model.layers.39.self_attn.q_proj.weight": "model-00009-of-00010.safetensors",
+                "model.language_model.hyper_connection_mixer.hc_norm.weight": "model-00010-of-00010.safetensors",
+                "lm_head.weight": "model-00010-of-00010.safetensors"
+            }
+        });
+        fs::write(
+            idx_dir.path().join("model.safetensors.index.json"),
+            serde_json::to_string_pretty(&index_json)?,
+        )?;
+        let filtered = discover_safetensors_shards_for_start_layer(idx_dir.path(), 24)?;
+        let filtered_names: Vec<String> = filtered
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            filtered_names,
+            vec![
+                "model-00006-of-00010.safetensors",
+                "model-00009-of-00010.safetensors",
+                "model-00010-of-00010.safetensors",
+            ],
+            "must skip embed_tokens, PLE, and layers 0..=23 shards"
+        );
+
+        // Capture teacher logits + H_1 into a real on-disk cache directory
+        let (vb_t, _) = Recorder::over(&files, DType::F32, &dev)?;
+        let teacher = ModelWeights::new(
+            &cfg,
+            vb_t,
+            &files,
+            Box::new(DummyDeviceMapper {
+                nm_device: dev.clone(),
+            }),
+            AttentionImplementation::Eager,
+            DType::F32,
+        )?;
+        teacher.reset_single_slot_cache()?;
+
+        let cache_dir = tempfile::tempdir()?;
+        let seqs: Vec<(Vec<u32>, Vec<u32>)> = vec![
+            (vec![1, 5, 9], vec![3, 7, 2]),
+            (vec![2, 6, 4], vec![8, 1, 5]),
+        ];
+        let mut logits_tensors: HashMap<String, Tensor> = HashMap::new();
+        let mut hidden_tensors: HashMap<String, Tensor> = HashMap::new();
+        let mut metas = Vec::new();
+        for (idx, (p, c)) in seqs.iter().enumerate() {
+            let mut full = p.clone();
+            full.extend_from_slice(c);
+            let target_positions: Vec<u32> =
+                (p.len()..full.len()).map(|t| (t - 1) as u32).collect();
+            let ids_t = Tensor::new(full.as_slice(), &dev)?.unsqueeze(0)?;
+            let (logits, h_1) = teacher.forward_train_capturing_hidden(&ids_t, 1)?;
+            let pos_t = Tensor::new(target_positions.as_slice(), &dev)?;
+            let picked = logits
+                .squeeze(0)?
+                .to_dtype(DType::F32)?
+                .index_select(&pos_t, 0)?;
+            let lp = hanzo_nn::ops::log_softmax(&picked, D::Minus1)?;
+            let (m, vocab) = lp.dims2()?;
+            let flat = lp.flatten_all()?.to_vec1::<f32>()?;
+            let k = 8.min(vocab);
+            let mut top_ids = Vec::with_capacity(m * k);
+            let mut top_lps = Vec::with_capacity(m * k);
+            for r in 0..m {
+                let (ti, tl) = extract_top_k_from_log_probs(&flat[r * vocab..(r + 1) * vocab], k);
+                top_ids.extend_from_slice(&ti);
+                top_lps.extend_from_slice(&tl);
+            }
+            let ids_key = format!("ex_{idx}.topk_ids");
+            let lps_key = format!("ex_{idx}.topk_log_probs");
+            let h_key = format!("h_start_{idx}");
+            logits_tensors.insert(ids_key.clone(), Tensor::from_vec(top_ids, (m, k), &dev)?);
+            logits_tensors.insert(lps_key.clone(), Tensor::from_vec(top_lps, (m, k), &dev)?);
+            hidden_tensors.insert(h_key.clone(), h_1.to_device(&Device::Cpu)?.contiguous()?);
+            metas.push(CachedExampleMeta {
+                index: idx,
+                id: format!("ex_{idx}"),
+                category: "unit".into(),
+                prompt: "p".into(),
+                completion: "c".into(),
+                ids: full,
+                prompt_len: p.len(),
+                learned_len: c.len(),
+                top_k: k,
+                topk_ids_key: ids_key,
+                topk_log_probs_key: lps_key,
+                hidden_key: Some(h_key),
+                use_kl: true,
+            });
+        }
+        hanzo_ml::safetensors::save(
+            &logits_tensors,
+            cache_dir.path().join("teacher_logits.safetensors"),
+        )?;
+        hanzo_ml::safetensors::save(
+            &hidden_tensors,
+            cache_dir.path().join(TEACHER_HIDDEN_FILE),
+        )?;
+        let manifest = TeacherCacheManifest {
+            schema_version: TEACHER_CACHE_SCHEMA.to_string(),
+            organization: CANONICAL_ORGANIZATION.to_string(),
+            url: CANONICAL_URL.to_string(),
+            top_k: 8,
+            num_examples: metas.len(),
+            total_learned_tokens: 6,
+            cached_hidden_layer: Some(1),
+            hidden_start_layer: Some(2),
+            hidden_file: Some(TEACHER_HIDDEN_FILE.to_string()),
+            examples: metas,
+        };
+        fs::write(
+            cache_dir.path().join("manifest.json"),
+            serde_json::to_string_pretty(&manifest)?,
+        )?;
+
+        // Fail-closed validation checks
+        assert!(validate_from_hidden_layer_vs_range(Some(0), &(2..=3)).is_err());
+        assert!(validate_from_hidden_layer_vs_range(Some(2), &(1..=3)).is_err());
+        assert_eq!(validate_from_hidden_layer_vs_range(Some(2), &(2..=3))?, 2);
+        assert!(load_teacher_cache_for_start_layer(cache_dir.path(), Some(3)).is_err());
+
+        let examples = load_teacher_cache_for_start_layer(cache_dir.path(), Some(2))?;
+        assert_eq!(examples.len(), 2);
+        assert!(examples.iter().all(|e| e.hidden_state.is_some()));
+
+        // Run identical 4-step checkpointed QAT training on full 4-layer vs partial 2-layer models
+        let spec = LoraSpec {
+            rank: 2,
+            alpha: 4.0,
+            layers: 2..=3,
+            attention: true,
+            shared: true,
+            routed: false,
+        };
+        let tr_full = Training::new(spec.clone(), cfg.text().num_experts, dev.clone())
+            .with_linear_attn_out(true)
+            .with_base_norms(true);
+        let full_m = tr_full.load(|| -> Result<ModelWeights> {
+            let (vb, _) = Recorder::over(&files, DType::F32, &dev)?;
+            let m = ModelWeights::new(
+                &cfg,
+                vb,
+                &files,
+                Box::new(DummyDeviceMapper {
+                    nm_device: dev.clone(),
+                }),
+                AttentionImplementation::Eager,
+                DType::F32,
+            )?;
+            m.reset_single_slot_cache()?;
+            Ok(m)
+        })?;
+        let tr_part = Training::new(spec, cfg.text().num_experts, dev.clone())
+            .with_linear_attn_out(true)
+            .with_base_norms(true);
+        let part_m = tr_part.load(|| -> Result<ModelWeights> {
+            let (vb, _) = Recorder::over(&files, DType::F32, &dev)?;
+            let m = ModelWeights::new_from_layer(
+                &cfg,
+                vb,
+                &files,
+                Box::new(DummyDeviceMapper {
+                    nm_device: dev.clone(),
+                }),
+                AttentionImplementation::Eager,
+                DType::F32,
+                2,
+            )?;
+            m.reset_single_slot_cache()?;
+            Ok(m)
+        })?;
+        let ad_full = tr_full.adapter();
+        let ad_part = tr_part.adapter();
+        copy_adapter_weights_with_nonzero_b(&ad_full, &ad_part)?;
+
+        let sched = Schedule {
+            peak: 3e-3,
+            floor: 1e-3,
+            warmup: 1,
+            total: 4,
+        };
+        let m_full = run_qat_training_loop(
+            &full_m,
+            &ad_full,
+            &tr_full.base_norms(),
+            &examples,
+            4,
+            2,
+            sched,
+            0.0,
+            1.0,
+            1.0,
+            2.0,
+            1.5,
+            0.25,
+            true,
+            12345,
+        )?;
+        let m_part = run_qat_training_loop(
+            &part_m,
+            &ad_part,
+            &tr_part.base_norms(),
+            &examples,
+            4,
+            2,
+            sched,
+            0.0,
+            1.0,
+            1.0,
+            2.0,
+            1.5,
+            0.25,
+            true,
+            12345,
+        )?;
+
+        assert!(
+            (m_full.initial_total_loss - m_part.initial_total_loss).abs() < 1e-5,
+            "initial loss mismatch: full={} part={}",
+            m_full.initial_total_loss,
+            m_part.initial_total_loss
+        );
+        assert!(
+            (m_full.final_total_loss - m_part.final_total_loss).abs() < 1e-5,
+            "final loss mismatch: full={} part={}",
+            m_full.final_total_loss,
+            m_part.final_total_loss
+        );
+        assert!(m_part.final_total_loss < m_part.initial_total_loss);
+
+        // Compare final merged deltas module-by-module
+        let out_tmp = tempfile::tempdir()?;
+        let p_full = out_tmp.path().join("delta_full.safetensors");
+        let p_part = out_tmp.path().join("delta_part.safetensors");
+        export_adapter_delta_f32(&ad_full, &p_full, "model.", false)?;
+        export_adapter_delta_f32(&ad_part, &p_part, "model.", false)?;
+        let d_full = hanzo_ml::safetensors::load(&p_full, &Device::Cpu)?;
+        let d_part = hanzo_ml::safetensors::load(&p_part, &Device::Cpu)?;
+        assert_eq!(d_full.len(), d_part.len());
+        for (k, tf) in &d_full {
+            let tp = d_part.get(k).expect("missing delta key in partial export");
+            let diff = tensor_max_abs_diff(tf, tp)?;
+            assert!(diff < 1e-5, "delta '{k}' diff {diff} >= 1e-5");
+        }
         Ok(())
     }
 }
