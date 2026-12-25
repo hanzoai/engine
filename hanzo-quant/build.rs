@@ -292,6 +292,7 @@ fn main() -> Result<(), String> {
         // The block-scaled path needs CUTLASS headers and sm_120a/sm_121a, so it has its own builder.
         excluded_files.push("nvfp4_cutlass.cu");
         excluded_files.push("nvfp4_quantize.cu");
+        excluded_files.push("nvfp4_fused_rmsnorm.cu");
         // The activation quantizers must not take --use_fast_math: they have their own builder.
         excluded_files.push("quantize/*");
         excluded_files.push("blockwise_fp8_cutlass/*");
@@ -396,6 +397,7 @@ fn main() -> Result<(), String> {
                 let mut nvfp4_builder = cudaforge::KernelBuilder::new()
                     .source_files([
                         "kernels/nvfp4_cutlass/nvfp4_cutlass.cu",
+                        "kernels/nvfp4_cutlass/nvfp4_fused_rmsnorm.cu",
                         "kernels/moe/nvfp4.cu",
                         "kernels/moe/fp8.cu",
                     ])

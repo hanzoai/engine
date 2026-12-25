@@ -11,6 +11,7 @@ use hanzo_nn::Linear;
 pub mod cutlass;
 #[cfg(feature = "cuda")]
 pub(crate) mod ffi;
+pub mod fused;
 pub mod ops;
 
 #[cfg(feature = "cuda")]
@@ -24,6 +25,7 @@ use crate::{
     ShardedVarBuilder, UnquantLinear,
 };
 
+pub use fused::{matmul_prequantized, rms_norm_quantize_nvfp4, PreQuantizedNvfp4Input};
 pub use ops::{nvfp4_dequantize, FP4_E2M1_LUT, NVFP4_BLOCK_SIZE};
 
 /// A packed row is read by the kernel two blocks at a time, one uint4 per load.
@@ -1115,6 +1117,42 @@ impl NVFP4Layer {
             x.dtype(),
         )?
         .squeeze(1)?;
+        match &self.bias {
+            Some(bias) => out.broadcast_add(bias),
+            None => Ok(out),
+        }
+    }
+
+    /// Run this dense NVFP4 projection directly on a shared [`PreQuantizedNvfp4Input`] (e.g.
+    /// produced once by [`rms_norm_quantize_nvfp4`] and reused across Q/K/V or gate/up).
+    pub fn forward_prequantized(&self, input: &PreQuantizedNvfp4Input) -> Result<Tensor> {
+        let out = match &self.weight {
+            #[cfg(all(feature = "cuda", has_nvfp4_cutlass_kernels))]
+            Weight::Packed {
+                q,
+                blockscaled: Some(blockscaled),
+                ..
+            } => cutlass::matmul_prequantized(input, q, blockscaled)?,
+            #[cfg(feature = "cuda")]
+            Weight::Packed {
+                q, scale, global, ..
+            } => fused::matmul_prequantized(input, q, scale, *global, None)?,
+            Weight::Dense(w) => {
+                let a_scales = input.unswizzled_scales()?;
+                let a = ops::nvfp4_dequantize(
+                    input.packed(),
+                    &a_scales,
+                    Some(input.activation_global()),
+                    input.dtype(),
+                )?;
+                a.matmul(&w.t()?)?
+            }
+            Weight::Stacked { .. } => {
+                hanzo_ml::bail!(
+                    "NVFP4Layer::forward_prequantized is only supported on dense projections"
+                )
+            }
+        };
         match &self.bias {
             Some(bias) => out.broadcast_add(bias),
             None => Ok(out),

@@ -66,6 +66,22 @@ typedef struct hanzo_nvfp4_resources {
   size_t local_bytes;
 } hanzo_nvfp4_resources;
 
+typedef struct hanzo_nvfp4_rms_norm_quant_launch {
+  int32_t m;
+  int32_t k;
+  int32_t dtype;
+  float eps;
+  float input_scale;
+  void *x;
+  const void *residual;
+  const void *weight;
+  void *a_packed;
+  void *a_scale_swizzled;
+  size_t a_scale_bytes;
+  float *activation_global_out;
+  void *stream;
+} hanzo_nvfp4_rms_norm_quant_launch;
+
 /* Success is zero, CUDA errors are negative, CUTLASS errors are positive. */
 const char *HANZO_NVFP4_SYM(hanzo_nvfp4_error_string)(int status);
 
@@ -83,6 +99,20 @@ int HANZO_NVFP4_SYM(hanzo_nvfp4_workspace_size)(
 // Output is RN_dtype((FP32_acc * weight_global[n]) * activation_global[0]).
 // Bias is applied separately.
 int HANZO_NVFP4_SYM(hanzo_nvfp4_gemm)(const hanzo_nvfp4_launch *launch);
+
+// Pre-quantized NVFP4 GEMM entrypoint: consumes pre-quantized E2M1 A bytes and
+// swizzled E4M3 A scales directly without re-quantizing activations, allowing
+// sibling projections (Q/K/V, gate/up) to share one PreQuantizedNvfp4Input.
+int HANZO_NVFP4_SYM(hanzo_nvfp4_gemm_prequant)(
+    const hanzo_nvfp4_launch *launch);
+
+// Fused RMSNorm (+ optional in-place residual add x += residual) -> NVFP4 E2M1
+// activation quantization with swizzled E4M3 block-16 scales (exact e2m1.cuh
+// formula). Zero host syncs, CUDA-graph safe, zeroes padded scale slots.
+// Align a_packed/a_scale_swizzled to 16 bytes; optional activation_global_out
+// receives input_scale on-device without a host-to-device memcpy.
+int HANZO_NVFP4_SYM(hanzo_nvfp4_rms_norm_quant)(
+    const hanzo_nvfp4_rms_norm_quant_launch *launch);
 
 // Swizzling preserves bytes and zeroes padding; the buffers must not overlap.
 int HANZO_NVFP4_SYM(hanzo_nvfp4_scale_bytes)(int32_t rows, int32_t k,

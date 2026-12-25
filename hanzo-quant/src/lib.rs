@@ -128,7 +128,10 @@ pub use lowbit_residual::{
     SparseCsrResidual,
 };
 pub use mxfp4::MXFP4Layer;
-pub use nvfp4::{NVFP4Layer, Nvfp4FusedExperts, Nvfp4Layout};
+pub use nvfp4::{
+    matmul_prequantized, rms_norm_quantize_nvfp4, NVFP4Layer, Nvfp4FusedExperts, Nvfp4Layout,
+    PreQuantizedNvfp4Input,
+};
 pub use pending_layer::PendingIsqLayer;
 pub use pertensor_fp8::PerTensorFP8Linear;
 pub use resident_registry::{RegistryStats, ResidentRegistry};
