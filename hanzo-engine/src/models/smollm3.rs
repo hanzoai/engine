@@ -625,6 +625,10 @@ impl NormalModel for SmolLm3 {
     fn supports_cuda_decode_graphs(&self) -> bool {
         true
     }
+    #[cfg(feature = "vulkan")]
+    fn supports_vulkan_decode_graphs(&self) -> bool {
+        true
+    }
 }
 
 impl AnyMoeBaseModelMixin for SmolLm3 {

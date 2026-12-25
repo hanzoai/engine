@@ -736,6 +736,10 @@ impl NormalModel for Model {
     fn supports_cuda_decode_graphs(&self) -> bool {
         true
     }
+    #[cfg(feature = "vulkan")]
+    fn supports_vulkan_decode_graphs(&self) -> bool {
+        true
+    }
     fn set_speculative_capture_paused(&self, paused: bool) {
         self.spec_capture.set_forward_paused(paused);
     }

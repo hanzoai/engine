@@ -43,8 +43,13 @@ use crate::pipeline::metal_graph::{
 use crate::pipeline::rocm_graph::{normal::NormalRocmDecodeGraphState, rocm_decode_graphs_enabled};
 use crate::pipeline::sampling::sample_and_add_toks;
 use crate::pipeline::text_models_inputs_processor::{make_prompt_chunk, InputMetadata};
-#[cfg(any(feature = "cuda", feature = "metal"))]
+#[cfg(any(feature = "cuda", feature = "metal", feature = "vulkan"))]
 use crate::pipeline::text_models_inputs_processor::{FlashParams, PagedAttentionInputMetadata};
+#[cfg(feature = "vulkan")]
+use crate::pipeline::vulkan_graph::{
+    execute_vulkan_decode_graph, is_vulkan_decode_graph_cache_supported,
+    vulkan_decode_graphs_enabled, VulkanDecodeGraphState, VULKAN_DECODE_GRAPH_MAX_HEAD_DIM,
+};
 use crate::pipeline::{get_chat_template, Modalities, ModelForwardContext, SupportedModality};
 use crate::pipeline::{ChatTemplate, LocalModelPaths};
 use crate::prefix_cacher::PrefixCacheManagerV2;
@@ -77,7 +82,12 @@ use std::borrow::Cow;
 use std::env;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-#[cfg(any(feature = "cuda", feature = "metal", feature = "rocm"))]
+#[cfg(any(
+    feature = "cuda",
+    feature = "metal",
+    feature = "rocm",
+    feature = "vulkan"
+))]
 use std::sync::Mutex as StdMutex;
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
@@ -103,6 +113,8 @@ pub struct NormalPipeline {
     metal_decode_graph: StdMutex<MetalDecodeGraphState>,
     #[cfg(feature = "rocm")]
     rocm_decode_graph: StdMutex<NormalRocmDecodeGraphState>,
+    #[cfg(feature = "vulkan")]
+    vulkan_decode_graph: StdMutex<VulkanDecodeGraphState>,
     // For full UQFF serialization
     template_filename: Option<PathBuf>,
     generation_config: Option<PathBuf>,
@@ -1217,6 +1229,13 @@ impl Loader for NormalLoader {
             model.supports_metal_decode_graphs(),
             metal_decode_graphs_enabled(),
         );
+        #[cfg(feature = "vulkan")]
+        info!(
+            "vulkan_decode_graph eligibility: model={} eligible={} enabled={}",
+            self.model_id,
+            model.supports_vulkan_decode_graphs(),
+            vulkan_decode_graphs_enabled(),
+        );
         admission_lease.commit();
         Ok(Arc::new(Mutex::new(NormalPipeline {
             model,
@@ -1260,6 +1279,8 @@ impl Loader for NormalLoader {
             metal_decode_graph: StdMutex::new(MetalDecodeGraphState::default()),
             #[cfg(feature = "rocm")]
             rocm_decode_graph: StdMutex::new(NormalRocmDecodeGraphState::default()),
+            #[cfg(feature = "vulkan")]
+            vulkan_decode_graph: StdMutex::new(VulkanDecodeGraphState::default()),
             template_filename: paths.get_template_filename().clone(),
             generation_config: paths.get_gen_conf_filename().cloned(),
             generation_defaults,
@@ -1423,6 +1444,25 @@ impl MetadataMixin for NormalPipeline {
             &self.model_id,
             self.model.as_ref(),
         );
+        #[cfg(feature = "vulkan")]
+        {
+            let mut state = self
+                .vulkan_decode_graph
+                .lock()
+                .expect("Vulkan graph mutex poisoned");
+            let stats = state.clear();
+            info!(
+                "vulkan_decode_graph summary: model={} eligible={} enabled={} captures={} replays={} evictions={} eager_steps={} disabled={}",
+                self.model_id,
+                self.model.supports_vulkan_decode_graphs(),
+                vulkan_decode_graphs_enabled(),
+                stats.captures,
+                stats.replays,
+                stats.evictions,
+                stats.eager_steps,
+                stats.disabled,
+            );
+        }
     }
     fn get_metadata(&self) -> Arc<GeneralMetadata> {
         self.metadata.clone()
@@ -1503,7 +1543,12 @@ impl crate::speculative::driver::SpeculativePipelineExt for NormalPipeline {
     }
 }
 
-#[cfg(any(feature = "cuda", feature = "metal", feature = "rocm"))]
+#[cfg(any(
+    feature = "cuda",
+    feature = "metal",
+    feature = "rocm",
+    feature = "vulkan"
+))]
 impl NormalPipeline {
     fn draft_needs_target_hiddens(&self) -> bool {
         self.draft_proposer
@@ -2007,6 +2052,98 @@ impl NormalPipeline {
     }
 }
 
+#[cfg(feature = "vulkan")]
+impl NormalPipeline {
+    /// Thin delegate to [`crate::pipeline::vulkan_graph::execute_vulkan_decode_graph`] for
+    /// single-token paged decode on Vulkan GPUs (`VK_GRAPHS`).
+    fn try_vulkan_decode_graph_forward(
+        &self,
+        input_ids: &Tensor,
+        seqlen_offsets: &[usize],
+        context_lens: &[(usize, usize)],
+        position_ids: &[usize],
+        paged_attn_meta: Option<(Vec<(Tensor, Tensor)>, &PagedAttentionInputMetadata)>,
+        flash_meta: &FlashParams,
+    ) -> hanzo_ml::Result<Option<Tensor>> {
+        if !vulkan_decode_graphs_enabled()
+            || !self.model.supports_vulkan_decode_graphs()
+            || self.mapper.get_unique_devices().len() > 1
+        {
+            return Ok(None);
+        }
+        let (batch, q_len) = input_ids.dims2()?;
+        if self.model.has_speculative_proposer()
+            || (batch == 1 && self.draft_needs_target_hiddens())
+        {
+            return Ok(None);
+        }
+        let Some((kv_cache, metadata)) = paged_attn_meta else {
+            return Ok(None);
+        };
+        let max_kv_len = metadata
+            .max_context_len
+            .unwrap_or_else(|| seqlen_offsets.iter().copied().max().unwrap_or(0) + 1);
+        if crate::attention::LsaConfig::global()
+            .is_some_and(|lsa_cfg| lsa_cfg.active_for_seq_len(max_kv_len))
+        {
+            return Ok(None);
+        }
+        if metadata.is_first_prompt_chunk
+            || metadata.disable_cuda_graphs
+            || metadata.num_cached_tokens.is_some()
+            || q_len != 1
+            || seqlen_offsets.len() != batch
+            || context_lens.len() != batch
+            || position_ids.len() != batch
+            || !input_ids.device().is_vulkan()
+        {
+            return Ok(None);
+        }
+        let Some(cache_config) = self.metadata.cache_config.as_ref() else {
+            return Ok(None);
+        };
+        let cfg = self.model.config();
+        if !is_vulkan_decode_graph_cache_supported(cache_config.cache_type)
+            || cfg.k_head_dim > VULKAN_DECODE_GRAPH_MAX_HEAD_DIM
+            || cfg.v_head_dim > VULKAN_DECODE_GRAPH_MAX_HEAD_DIM
+        {
+            return Ok(None);
+        }
+        let mut state = self
+            .vulkan_decode_graph
+            .lock()
+            .expect("Vulkan graph mutex poisoned");
+        execute_vulkan_decode_graph(
+            &mut state,
+            input_ids,
+            metadata,
+            seqlen_offsets,
+            cache_config.block_size,
+            |ids, meta| {
+                let mut ctx = ModelForwardContext::new(
+                    seqlen_offsets,
+                    context_lens,
+                    position_ids,
+                    Some((kv_cache.as_slice(), meta)),
+                    flash_meta,
+                );
+                self.model.forward(ids, &mut ctx)
+            },
+        )
+    }
+
+    fn disable_vulkan_decode_graph(&self, err: &hanzo_ml::Error) {
+        let mut state = self
+            .vulkan_decode_graph
+            .lock()
+            .expect("Vulkan graph mutex poisoned");
+        if !state.is_disabled() {
+            warn!("Vulkan decode graphs disabled after capture/replay error: {err}");
+        }
+        state.disable();
+    }
+}
+
 #[async_trait::async_trait]
 impl Pipeline for NormalPipeline {
     fn recurrence(&self) -> Option<crate::recurrence::Limits> {
@@ -2129,10 +2266,15 @@ impl Pipeline for NormalPipeline {
             latent_edits,
             latent_edit_recorders,
         } = *inputs.downcast().expect("Downcast failed.");
-        #[cfg(any(feature = "cuda", feature = "metal", feature = "rocm"))]
+        #[cfg(any(
+            feature = "cuda",
+            feature = "metal",
+            feature = "rocm",
+            feature = "vulkan"
+        ))]
         let dynamic_memory = latent_edits.iter().any(Option::is_some)
             || memory_scopes.iter().any(|s| s.session.is_some());
-        #[cfg(feature = "metal")]
+        #[cfg(any(feature = "metal", feature = "vulkan"))]
         let adapter_active = dynamic_memory
             || self.model.has_default_switch_linear_adapter()
             || self.model.has_default_compressed_delta_bundle()
@@ -2142,7 +2284,7 @@ impl Pipeline for NormalPipeline {
                         || self.model.has_compressed_delta_bundle(sku)
                 })
             });
-        #[cfg(feature = "metal")]
+        #[cfg(any(feature = "metal", feature = "vulkan"))]
         let overlay_active = adapter_active
             || memory_snapshots
                 .iter()
@@ -2279,6 +2421,31 @@ impl Pipeline for NormalPipeline {
                         }
                         Ok(None) => {}
                         Err(err) => self.disable_metal_decode_graph(&err),
+                    }
+                }
+
+                #[cfg(feature = "vulkan")]
+                if !return_raw_logits && !overlay_active {
+                    match self.try_vulkan_decode_graph_forward(
+                        &input_ids,
+                        &seqlen_offsets,
+                        &context_lens,
+                        &position_ids,
+                        paged_attn_meta.as_ref().map(|(a, b)| (a.clone(), b)),
+                        &flash_meta,
+                    ) {
+                        Ok(Some(logits)) => {
+                            return Ok(ForwardInputsResult::CausalGeneration { logits })
+                        }
+                        Ok(None) => {}
+                        Err(err) => self.disable_vulkan_decode_graph(&err),
+                    }
+                }
+
+                #[cfg(feature = "vulkan")]
+                if input_ids.dims().len() == 2 && input_ids.dims()[1] == 1 {
+                    if let Ok(mut state) = self.vulkan_decode_graph.lock() {
+                        state.record_eager_step();
                     }
                 }
 

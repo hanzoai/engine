@@ -33,6 +33,7 @@ mod response;
 pub(crate) mod rocm_graph;
 pub(crate) mod sampling;
 mod speech;
+pub(crate) mod vulkan_graph;
 
 pub use super::diffusion_models::DiffusionGenerationParams;
 use crate::amoe::{AnyMoeConfig, AnyMoeExpertType, AnyMoeTrainingInputs, AnyMoeTrainingResult};

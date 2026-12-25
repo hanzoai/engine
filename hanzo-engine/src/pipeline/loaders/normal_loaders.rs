@@ -97,6 +97,12 @@ pub trait NormalModel: IsqModel + AnyMoeBaseModelMixin + SpeculativeTargetMixin 
     fn supports_rocm_decode_graphs(&self) -> bool {
         self.supports_cuda_decode_graphs()
     }
+    /// Vulkan-backend decode command-graph gate (`VK_GRAPHS`). Opt-in per dense,
+    /// 100% GPU-resident model (zero host readbacks during single-token paged decode).
+    #[cfg(feature = "vulkan")]
+    fn supports_vulkan_decode_graphs(&self) -> bool {
+        false
+    }
     /// The pass counts of a looped model; `None` when it runs once.
     fn recurrence(&self) -> Option<crate::recurrence::Limits> {
         None

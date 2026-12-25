@@ -729,6 +729,10 @@ impl NormalModel for Model {
         // ALiBi builds a host-shaped mask each step, so keep it off the position-invariant fast path.
         self.alibi_slopes.is_none()
     }
+    #[cfg(feature = "vulkan")]
+    fn supports_vulkan_decode_graphs(&self) -> bool {
+        self.alibi_slopes.is_none()
+    }
 }
 
 impl AnyMoeBaseModelMixin for Model {}

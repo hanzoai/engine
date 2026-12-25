@@ -59,6 +59,7 @@ static FLASHINFER_FP8_KV_ENABLED: OnceLock<bool> = OnceLock::new();
 static FLASHINFER_PREFILL_ENABLED: OnceLock<bool> = OnceLock::new();
 static MLA_ABSORB_ENABLED: OnceLock<bool> = OnceLock::new();
 static OVERLAP_SCHED_ENABLED: OnceLock<bool> = OnceLock::new();
+static COMPILED_GRAPH_ENABLED: OnceLock<bool> = OnceLock::new();
 #[cfg(feature = "vulkan")]
 static VULKAN_FUSED_ATTN_ENABLED: OnceLock<bool> = OnceLock::new();
 #[cfg(feature = "vulkan")]
@@ -72,7 +73,12 @@ pub(crate) fn cuda_graphs_enabled() -> bool {
 // bmm + softmax + ·V bmm chain. Default on; VK_FUSED_ATTN=0 (or FUSED_ATTN=0) A/Bs the naive path.
 #[cfg(feature = "vulkan")]
 pub(crate) fn vulkan_fused_attn_enabled() -> bool {
-    *VULKAN_FUSED_ATTN_ENABLED.get_or_init(|| resolve("VK_FUSED_ATTN", Some("FUSED_ATTN"), true))
+    *VULKAN_FUSED_ATTN_ENABLED.get_or_init(resolve_vulkan_fused_attn_env)
+}
+
+#[allow(dead_code)]
+pub(crate) fn resolve_vulkan_fused_attn_env() -> bool {
+    resolve("VK_FUSED_ATTN", Some("FUSED_ATTN"), true)
 }
 
 // Vulkan decode command-graph: capture the single-token decode forward once and replay it per token,
@@ -84,7 +90,12 @@ pub(crate) fn vulkan_fused_attn_enabled() -> bool {
 // (or GRAPHS=0) forces eager.
 #[cfg(feature = "vulkan")]
 pub(crate) fn vulkan_graphs_enabled() -> bool {
-    *VULKAN_GRAPHS_ENABLED.get_or_init(|| resolve("VK_GRAPHS", Some("GRAPHS"), true))
+    *VULKAN_GRAPHS_ENABLED.get_or_init(resolve_vulkan_graphs_env)
+}
+
+#[allow(dead_code)]
+pub(crate) fn resolve_vulkan_graphs_env() -> bool {
+    resolve("VK_GRAPHS", Some("GRAPHS"), true)
 }
 
 // Dense fixed-shape prefill graph capture (single-sequence, offset-0 first prompt chunk). Default off,
@@ -189,6 +200,16 @@ pub(crate) fn mla_absorb_enabled() -> bool {
 // schedule + inline dispatch path for A/B benchmarking.
 pub(crate) fn overlap_sched_enabled() -> bool {
     *OVERLAP_SCHED_ENABLED.get_or_init(|| resolve("OVERLAP_SCHED", None, true))
+}
+
+// Compiled Graph Runtime + Physical Scratch Buffer Arena (`models/compiled_graph.rs`).
+// Default on; honours `ENGINE_COMPILED_GRAPH` > `COMPILED_GRAPH` > `HANZO_COMPILED_GRAPH` > `PERF`.
+pub(crate) fn compiled_graph_enabled() -> bool {
+    *COMPILED_GRAPH_ENABLED.get_or_init(resolve_compiled_graph_env)
+}
+
+pub(crate) fn resolve_compiled_graph_env() -> bool {
+    resolve("COMPILED_GRAPH", None, true)
 }
 
 /// Sentinel stored in [`VOCAB_PRUNE_EPS_BITS`] when frequency-bucketed vocabulary head pruning
@@ -367,6 +388,104 @@ mod tests {
         assert!(resolve("ROCM_GRAPHS", Some("GRAPHS"), true));
         std::env::set_var("ENGINE_ROCM_GRAPHS", "0");
         assert!(!resolve("ROCM_GRAPHS", Some("GRAPHS"), true));
+
+        for k in keys {
+            std::env::remove_var(k);
+        }
+    }
+
+    #[test]
+    fn cross_backend_perf_flags_defaults_and_master_parity() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let keys = [
+            "ENGINE_CUDA_GRAPHS",
+            "CUDA_GRAPHS",
+            "HANZO_CUDA_GRAPHS",
+            "ENGINE_ROCM_GRAPHS",
+            "ROCM_GRAPHS",
+            "HANZO_ROCM_GRAPHS",
+            "ENGINE_METAL_GRAPHS",
+            "METAL_GRAPHS",
+            "HANZO_METAL_GRAPHS",
+            "ENGINE_VK_GRAPHS",
+            "VK_GRAPHS",
+            "HANZO_VK_GRAPHS",
+            "ENGINE_VK_FUSED_ATTN",
+            "VK_FUSED_ATTN",
+            "HANZO_VK_FUSED_ATTN",
+            "ENGINE_CUDA_PREFILL_GRAPHS",
+            "CUDA_PREFILL_GRAPHS",
+            "HANZO_CUDA_PREFILL_GRAPHS",
+            "ENGINE_PREFILL_GRAPHS",
+            "PREFILL_GRAPHS",
+            "HANZO_PREFILL_GRAPHS",
+            "ENGINE_FLASHINFER_DECODE",
+            "FLASHINFER_DECODE",
+            "HANZO_FLASHINFER_DECODE",
+            "ENGINE_FLASHINFER_PREFILL",
+            "FLASHINFER_PREFILL",
+            "HANZO_FLASHINFER_PREFILL",
+            "ENGINE_FLASHINFER_FP8_KV",
+            "FLASHINFER_FP8_KV",
+            "HANZO_FLASHINFER_FP8_KV",
+            "ENGINE_MLA_ABSORB",
+            "MLA_ABSORB",
+            "HANZO_MLA_ABSORB",
+            "ENGINE_COMPILED_GRAPH",
+            "COMPILED_GRAPH",
+            "HANZO_COMPILED_GRAPH",
+            "ENGINE_GRAPHS",
+            "GRAPHS",
+            "HANZO_GRAPHS",
+            "ENGINE_FUSED_ATTN",
+            "FUSED_ATTN",
+            "HANZO_FUSED_ATTN",
+            "ENGINE_PERF",
+            "PERF",
+            "HANZO_PERF",
+        ];
+        for k in keys {
+            std::env::remove_var(k);
+        }
+
+        // Safe bit-exact optimizations default ON across every backend.
+        assert!(resolve("CUDA_GRAPHS", Some("GRAPHS"), true));
+        assert!(resolve("ROCM_GRAPHS", Some("GRAPHS"), true));
+        assert!(resolve("METAL_GRAPHS", Some("GRAPHS"), true));
+        assert!(super::resolve_vulkan_graphs_env());
+        assert!(super::resolve_vulkan_fused_attn_env());
+        assert!(resolve("FLASHINFER_DECODE", None, true));
+        assert!(resolve("FLASHINFER_PREFILL", None, true));
+        assert!(super::resolve_flashinfer_fp8_kv_env());
+        assert!(super::resolve_compiled_graph_env());
+
+        // Non-bit-exact / shape-changing opts remain safely opt-in.
+        assert!(!resolve(
+            "CUDA_PREFILL_GRAPHS",
+            Some("PREFILL_GRAPHS"),
+            false
+        ));
+        assert!(!resolve("MLA_ABSORB", None, false));
+
+        // Concept-level `GRAPHS=0` disables all four backend graph flags uniformly.
+        std::env::set_var("GRAPHS", "0");
+        assert!(!resolve("CUDA_GRAPHS", Some("GRAPHS"), true));
+        assert!(!resolve("ROCM_GRAPHS", Some("GRAPHS"), true));
+        assert!(!resolve("METAL_GRAPHS", Some("GRAPHS"), true));
+        assert!(!super::resolve_vulkan_graphs_env());
+        assert!(super::resolve_vulkan_fused_attn_env());
+
+        // Per-backend `VK_GRAPHS=1` overrides concept `GRAPHS=0`.
+        std::env::set_var("VK_GRAPHS", "1");
+        assert!(super::resolve_vulkan_graphs_env());
+        std::env::remove_var("GRAPHS");
+        std::env::remove_var("VK_GRAPHS");
+
+        // Legacy `HANZO_COMPILED_GRAPH=0` still disables compiled graphs; `ENGINE_COMPILED_GRAPH=1` wins.
+        std::env::set_var("HANZO_COMPILED_GRAPH", "0");
+        assert!(!super::resolve_compiled_graph_env());
+        std::env::set_var("ENGINE_COMPILED_GRAPH", "1");
+        assert!(super::resolve_compiled_graph_env());
 
         for k in keys {
             std::env::remove_var(k);

@@ -49,17 +49,34 @@ pub(crate) fn mul_sigmoid(y: &Tensor, gate: &Tensor) -> Result<Tensor> {
 #[inline]
 pub(crate) fn ggml_dtype_to_quant_format(dt: GgmlDType) -> QuantFormat {
     match dt {
-        GgmlDType::F32 => QuantFormat::Fp32,
+        GgmlDType::F32 | GgmlDType::I32 => QuantFormat::Fp32,
         GgmlDType::F16 => QuantFormat::Fp16,
         GgmlDType::BF16 => QuantFormat::Bf16,
-        GgmlDType::PQ2_0 => QuantFormat::Pq2_0,
-        GgmlDType::PTQ1_0 => QuantFormat::Ptq1_0,
-        GgmlDType::MXFP4 => QuantFormat::MxFp4,
-        GgmlDType::Q6K => QuantFormat::Q6K,
-        GgmlDType::Q4K | GgmlDType::Q4_0 | GgmlDType::Q4_1 => QuantFormat::Q4K,
-        // Remaining integer/k-quant formats use Q4K roofline as conservative fallback until
-        // dedicated QuantFormat variants are added in hanzo-kernel.
-        _ => QuantFormat::Q4K,
+        GgmlDType::Q8_0 | GgmlDType::Q8_1 | GgmlDType::Q8K => QuantFormat::Fp8E4M3,
+        GgmlDType::Q6K | GgmlDType::Q5K | GgmlDType::Q5_0 | GgmlDType::Q5_1 => QuantFormat::Q6K,
+        GgmlDType::MXFP4 | GgmlDType::NVFP4 | GgmlDType::ROCMFP4 | GgmlDType::ROCMFP4_FAST => {
+            QuantFormat::MxFp4
+        }
+        GgmlDType::Q4K
+        | GgmlDType::Q4_0
+        | GgmlDType::Q4_1
+        | GgmlDType::IQ4_NL
+        | GgmlDType::IQ4_XS
+        | GgmlDType::Q3K
+        | GgmlDType::IQ3_S
+        | GgmlDType::IQ3_XXS => QuantFormat::Q4K,
+        GgmlDType::PQ2_0
+        | GgmlDType::Q2K
+        | GgmlDType::Q2_0
+        | GgmlDType::TQ2_0
+        | GgmlDType::IQ2_XXS
+        | GgmlDType::IQ2_XS
+        | GgmlDType::IQ2_S => QuantFormat::Pq2_0,
+        GgmlDType::PTQ1_0
+        | GgmlDType::TQ1_0
+        | GgmlDType::Q1_0
+        | GgmlDType::IQ1_S
+        | GgmlDType::IQ1_M => QuantFormat::Ptq1_0,
     }
 }
 
@@ -180,15 +197,32 @@ mod tests {
             QuantFormat::Pq2_0
         );
         assert_eq!(
+            ggml_dtype_to_quant_format(GgmlDType::Q2K),
+            QuantFormat::Pq2_0
+        );
+        assert_eq!(
             ggml_dtype_to_quant_format(GgmlDType::PTQ1_0),
+            QuantFormat::Ptq1_0
+        );
+        assert_eq!(
+            ggml_dtype_to_quant_format(GgmlDType::TQ1_0),
             QuantFormat::Ptq1_0
         );
         assert_eq!(
             ggml_dtype_to_quant_format(GgmlDType::MXFP4),
             QuantFormat::MxFp4
         );
+        assert_eq!(
+            ggml_dtype_to_quant_format(GgmlDType::NVFP4),
+            QuantFormat::MxFp4
+        );
         assert_eq!(ggml_dtype_to_quant_format(GgmlDType::Q4K), QuantFormat::Q4K);
+        assert_eq!(ggml_dtype_to_quant_format(GgmlDType::Q5K), QuantFormat::Q6K);
         assert_eq!(ggml_dtype_to_quant_format(GgmlDType::Q6K), QuantFormat::Q6K);
+        assert_eq!(
+            ggml_dtype_to_quant_format(GgmlDType::Q8_0),
+            QuantFormat::Fp8E4M3
+        );
         assert_eq!(
             ggml_dtype_to_quant_format(GgmlDType::BF16),
             QuantFormat::Bf16

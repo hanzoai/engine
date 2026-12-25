@@ -20,16 +20,19 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use hanzo_kernel::compiler::{
-    CompileError, CompiledPlan, ExecPhase, GraphCompiler, GraphIr, HwProfile, MoeSchedule, OpKind,
+    CompileError, CompiledPlan, ExecPhase, GraphCompiler, GraphIr, MoeSchedule, OpKind,
     PlanCacheStats, QuantFormat, StateEffect, StateKind,
 };
 use hanzo_ml::{DType, Device, DeviceLocation, Result, Tensor};
 use serde::{Deserialize, Serialize};
 
+#[path = "hw_profile.rs"]
+mod hw_profile;
+pub use hw_profile::*;
+
 pub const ENV_HANZO_COMPILED_GRAPH: &str = "HANZO_COMPILED_GRAPH";
 
 static COMPILED_GRAPH_OVERRIDE: OnceLock<Mutex<Option<bool>>> = OnceLock::new();
-static COMPILED_GRAPH_ENV_DEFAULT: OnceLock<bool> = OnceLock::new();
 
 /// Override compiled-graph execution in tests/benchmarks (`None` restores env/default).
 pub fn set_compiled_graph_override(enabled: Option<bool>) {
@@ -45,100 +48,7 @@ pub fn compiled_graph_enabled() -> bool {
             return v;
         }
     }
-    *COMPILED_GRAPH_ENV_DEFAULT.get_or_init(|| {
-        match std::env::var(ENV_HANZO_COMPILED_GRAPH).ok().as_deref() {
-            Some("0" | "false" | "FALSE" | "no" | "off") => false,
-            Some("1" | "true" | "TRUE" | "yes" | "on") => true,
-            _ => true,
-        }
-    })
-}
-
-/// Map a probed [`crate::VulkanDeviceInfo`] to its compiler [`HwProfile`] and plan-cache tag.
-pub fn detect_hw_profile_for_vulkan_info(
-    info: &crate::VulkanDeviceInfo,
-) -> (HwProfile, &'static str) {
-    let profile = if info.is_amd_gfx1013() {
-        HwProfile::AmdRdna2Console
-    } else if info.is_amd_rdna35_handheld() {
-        HwProfile::AmdRdna35Handheld
-    } else if info.is_amd_strix_halo() {
-        HwProfile::AmdRadeon8060S
-    } else if info.subgroup_size == 64 {
-        HwProfile::VulkanWave64
-    } else {
-        HwProfile::VulkanWave32
-    };
-    (profile, info.compiled_graph_driver_tag())
-}
-
-/// Map a probed [`crate::RocmDeviceInfo`] to its compiler [`HwProfile`] and plan-cache tag.
-pub fn detect_hw_profile_for_rocm_info(info: &crate::RocmDeviceInfo) -> (HwProfile, &'static str) {
-    let profile = if info.is_instinct() {
-        HwProfile::AmdInstinct
-    } else {
-        HwProfile::AmdRadeon8060S
-    };
-    (profile, info.compiled_graph_driver_tag())
-}
-
-/// Map a runtime CUDA compute capability (`major * 10 + minor`, e.g. `80`..`121`) to its
-/// compiler [`HwProfile`] and distinct SM driver capability tag so compiled plans never collide
-/// or hardcode a single SM across Ampere (`sm_80`/`sm_86`), Ada (`sm_89`), Hopper (`sm_90`),
-/// and Blackwell (`sm_100`/`sm_120`/`sm_121`).
-pub fn cuda_hw_profile_for_sm(sm: Option<u32>) -> (HwProfile, &'static str) {
-    match sm {
-        Some(121) => (HwProfile::NvidiaGb10, "cuda-sm121"),
-        Some(120) => (HwProfile::NvidiaDatacenter, "cuda-sm120"),
-        Some(100) => (HwProfile::NvidiaDatacenter, "cuda-sm100"),
-        Some(90) => (HwProfile::NvidiaDatacenter, "cuda-sm90"),
-        Some(89) => (HwProfile::NvidiaDatacenter, "cuda-sm89"),
-        Some(86) => (HwProfile::NvidiaDatacenter, "cuda-sm86"),
-        Some(80) => (HwProfile::NvidiaDatacenter, "cuda-sm80"),
-        Some(cap) if cap >= 121 => (HwProfile::NvidiaGb10, "cuda-sm12x-plus"),
-        Some(cap) if cap >= 100 => (HwProfile::NvidiaDatacenter, "cuda-sm10x-plus"),
-        Some(cap) if cap >= 90 => (HwProfile::NvidiaDatacenter, "cuda-sm9x"),
-        Some(_) => (HwProfile::NvidiaDatacenter, "cuda-sm8x-or-older"),
-        None => (HwProfile::NvidiaDatacenter, "cuda-generic"),
-    }
-}
-
-/// Detect the compiler [`HwProfile`] and static driver capability tag for a live runtime [`Device`].
-pub fn detect_hw_profile(device: &Device) -> (HwProfile, &'static str) {
-    if device.is_cuda() {
-        cuda_hw_profile_for_sm(crate::utils::normal::cuda_device_compute_cap(device))
-    } else if device.is_metal() {
-        (HwProfile::AppleM1Max, "metal-apple-silicon")
-    } else if device.is_rocm() {
-        if let Some(info) = crate::rocm_device_info(device) {
-            detect_hw_profile_for_rocm_info(&info)
-        } else {
-            (HwProfile::AmdRadeon8060S, "rocm-hip-w64")
-        }
-    } else if device.is_vulkan() {
-        if let Some(info) = crate::vulkan_device_info(device) {
-            detect_hw_profile_for_vulkan_info(&info)
-        } else {
-            #[cfg(feature = "vulkan")]
-            if let Device::Vulkan(vk) = device {
-                if vk.subgroup_size() == 64 {
-                    return (HwProfile::VulkanWave64, "vulkan-spirv-w64");
-                }
-            }
-            (HwProfile::VulkanWave32, "vulkan-spirv-w32")
-        }
-    } else if device.is_cpu() {
-        #[cfg(target_arch = "aarch64")]
-        {
-            (HwProfile::Arm64Neon, "cpu-arm64-neon")
-        }
-        #[cfg(not(target_arch = "aarch64"))]
-        {
-            (HwProfile::X86Avx512, "cpu-x86_64-avx512")
-        }
-    } else {
-        (HwProfile::VulkanWave32, "generic-gpu")
-    }
+    crate::perf_flags::compiled_graph_enabled()
 }
 
 /// Convert a runtime activation [`DType`] to the compiler's [`QuantFormat`].
@@ -778,86 +688,5 @@ mod tests {
         assert_eq!(st.compiled_moe_dispatches, 40);
         assert_eq!(st.scratch.physical_alloc_calls, 0);
         Ok(())
-    }
-
-    #[test]
-    fn detect_hw_profile_for_rocm_distinguishes_instinct_and_rdna_generations() {
-        const GIB: u64 = 1024 * 1024 * 1024;
-        let cases = [
-            (
-                "AMD Instinct MI355X",
-                "gfx950",
-                288 * GIB,
-                HwProfile::AmdInstinct,
-                "rocm-cdna4-w64",
-            ),
-            (
-                "AMD Instinct MI300X",
-                "gfx942:sramecc+:xnack-",
-                192 * GIB,
-                HwProfile::AmdInstinct,
-                "rocm-cdna3-w64",
-            ),
-            (
-                "AMD Instinct MI250X",
-                "gfx90a",
-                64 * GIB,
-                HwProfile::AmdInstinct,
-                "rocm-cdna2-w64",
-            ),
-            (
-                "AMD Radeon RX 9070 XT",
-                "gfx1201",
-                16 * GIB,
-                HwProfile::AmdRadeon8060S,
-                "rocm-rdna4-w32",
-            ),
-            (
-                "AMD Radeon 8060S Graphics",
-                "gfx1151",
-                128 * GIB,
-                HwProfile::AmdRadeon8060S,
-                "rocm-rdna35-w32",
-            ),
-            (
-                "AMD Radeon RX 7900 XTX",
-                "gfx1100",
-                24 * GIB,
-                HwProfile::AmdRadeon8060S,
-                "rocm-rdna3-w32",
-            ),
-        ];
-        for (name, arch, vram, expected_hw, expected_tag) in cases {
-            let info = crate::classify_rocm_device(
-                0, name, arch, vram, None, None, None, None, None, None,
-            );
-            let (hw, tag) = detect_hw_profile_for_rocm_info(&info);
-            assert_eq!(hw, expected_hw, "hw profile mismatch for {name}");
-            assert_eq!(tag, expected_tag, "driver tag mismatch for {name}");
-        }
-    }
-
-    #[test]
-    fn cuda_hw_profile_distinguishes_all_supported_sms() {
-        let cases = [
-            (Some(80), HwProfile::NvidiaDatacenter, "cuda-sm80"),
-            (Some(86), HwProfile::NvidiaDatacenter, "cuda-sm86"),
-            (Some(89), HwProfile::NvidiaDatacenter, "cuda-sm89"),
-            (Some(90), HwProfile::NvidiaDatacenter, "cuda-sm90"),
-            (Some(100), HwProfile::NvidiaDatacenter, "cuda-sm100"),
-            (Some(120), HwProfile::NvidiaDatacenter, "cuda-sm120"),
-            (Some(121), HwProfile::NvidiaGb10, "cuda-sm121"),
-            (None, HwProfile::NvidiaDatacenter, "cuda-generic"),
-        ];
-        let mut seen_tags = std::collections::HashSet::new();
-        for (sm, expected_hw, expected_tag) in cases {
-            let (hw, tag) = cuda_hw_profile_for_sm(sm);
-            assert_eq!(hw, expected_hw, "SM {sm:?} HwProfile mismatch");
-            assert_eq!(tag, expected_tag, "SM {sm:?} driver tag mismatch");
-            assert!(
-                seen_tags.insert(tag),
-                "duplicate driver tag {tag} for SM {sm:?}"
-            );
-        }
     }
 }
