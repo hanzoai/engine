@@ -8,8 +8,8 @@
 
 use hanzo_ml::{DType, Result, Tensor};
 use hanzo_quant::{
-    quantize_activations_nvfp4_with_global, rms_norm_quantize_nvfp4, PreQuantizedNvfp4Input,
-    QuantMethod,
+    quantize_activations_nvfp4_with_global, rms_norm_quantize_nvfp4, swiglu_quantize_nvfp4,
+    PreQuantizedNvfp4Input, QuantMethod,
 };
 
 use crate::layers::{GemmaRmsNorm, QRmsNorm, RmsNorm};
@@ -306,6 +306,60 @@ pub(crate) fn try_shared_nvfp4_quad(
     let o1 = outs.pop().unwrap();
     let o0 = outs.pop().unwrap();
     Ok(Some((o0, o1, o2, o3)))
+}
+
+fn flatten_2d_preserving_row_stride(t: &Tensor, m: usize, k: usize) -> Result<Tensor> {
+    if t.rank() == 2 {
+        return Ok(t.clone());
+    }
+    if t.is_contiguous() {
+        return t.reshape((m, k));
+    }
+    if t.rank() == 3 && t.dim(0)? == 1 {
+        return t.squeeze(0);
+    }
+    t.contiguous()?.reshape((m, k))
+}
+
+pub(crate) fn try_fused_swiglu_nvfp4_down_with_policy(
+    gate: &Tensor,
+    up: &Tensor,
+    down_proj: &dyn QuantMethod,
+    require_native: bool,
+) -> Result<Option<Tensor>> {
+    if gate.track_op() || up.track_op() {
+        return Ok(None);
+    }
+    if gate.dims() != up.dims()
+        || gate.dtype() != up.dtype()
+        || !gate.device().same_device(up.device())
+    {
+        return Ok(None);
+    }
+    let Some((m, k, leading)) = flatten_last_dim(gate)? else {
+        return Ok(None);
+    };
+    let Some(scale) = shared_nvfp4_input_scale(&[down_proj], gate.dtype(), k, require_native)
+    else {
+        return Ok(None);
+    };
+    let gate_2d = flatten_2d_preserving_row_stride(gate, m, k)?;
+    let up_2d = flatten_2d_preserving_row_stride(up, m, k)?;
+    let pre = swiglu_quantize_nvfp4(&gate_2d, &up_2d, scale, down_proj.nvfp4_activation_global())?;
+    let y = down_proj.forward_prequantized(&pre)?;
+    Ok(Some(reshape_with_leading(y, &leading)?))
+}
+
+/// Fused `SwiGLU (RN_dtype(silu_f32(gate) * up_f32)) -> NVFP4 activation quantization -> down_proj`
+/// on Blackwell SM12x. Eliminates all 8 `swiglu_rounded` elementwise kernels and the intermediate
+/// BF16/FP16 HBM round-trip before `down_proj`. Fails closed (`Ok(None)`) on non-SM12x,
+/// non-NVFP4, uncalibrated, autograd, or unaligned (`K % 64 != 0`) inputs.
+pub(crate) fn try_fused_swiglu_nvfp4_down(
+    gate: &Tensor,
+    up: &Tensor,
+    down_proj: &dyn QuantMethod,
+) -> Result<Option<Tensor>> {
+    try_fused_swiglu_nvfp4_down_with_policy(gate, up, down_proj, true)
 }
 
 #[cfg(test)]

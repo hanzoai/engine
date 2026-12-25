@@ -27,7 +27,7 @@ use crate::{
 
 pub use fused::{
     matmul_prequantized, quantize_activations_nvfp4, quantize_activations_nvfp4_with_global,
-    rms_norm_quantize_nvfp4, PreQuantizedNvfp4Input,
+    rms_norm_quantize_nvfp4, swiglu_quantize_nvfp4, PreQuantizedNvfp4Input,
 };
 pub use ops::{nvfp4_dequantize, FP4_E2M1_LUT, NVFP4_BLOCK_SIZE};
 

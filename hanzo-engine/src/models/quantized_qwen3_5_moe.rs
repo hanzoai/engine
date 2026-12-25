@@ -1753,16 +1753,30 @@ impl FusedMoe {
         } else {
             xs
         };
+        let has_gate_up_delta = deltas.is_some_and(|(layer_idx, bundles)| {
+            crate::models::zen7_adapters::any_compressed_delta_target(
+                bundles,
+                layer_idx,
+                CompressedDeltaTarget::SharedExpertGate,
+            ) || crate::models::zen7_adapters::any_compressed_delta_target(
+                bundles,
+                layer_idx,
+                CompressedDeltaTarget::SharedExpertUp,
+            )
+        });
         let (g, u) = if let (Some(ref gate_up), true) = (
             &self.shared_gate_up_proj,
             self.shexp_gate_had.is_none() && self.shexp_up_had.is_none(),
         ) {
             let gu = gate_up.forward(xs)?;
             let half = gu.dim(D::Minus1)? / 2;
-            (
-                gu.narrow(D::Minus1, 0, half)?.contiguous()?,
-                gu.narrow(D::Minus1, half, half)?.contiguous()?,
-            )
+            let g_view = gu.narrow(D::Minus1, 0, half)?;
+            let u_view = gu.narrow(D::Minus1, half, half)?;
+            if has_gate_up_delta {
+                (g_view.contiguous()?, u_view.contiguous()?)
+            } else {
+                (g_view, u_view)
+            }
         } else if self.shexp_gate_had.is_none() && self.shexp_up_had.is_none() {
             if let Some(gu) = crate::models::zen6_nvfp4_fused::try_shared_nvfp4_pair(
                 xs,
@@ -1800,6 +1814,8 @@ impl FusedMoe {
         )?;
         if self.router_dtype == DType::F32 {
             // GGUF: matching qwen3_next SparseMoeBlock.
+            let g = g.contiguous()?;
+            let u = u.contiguous()?;
             let act_unrot = crate::ops::mul_and_act(&g, &u, crate::layers::Activation::Silu)?;
             let act = match &self.shexp_down_had {
                 Some(had) => had.forward(&act_unrot)?,
@@ -1821,28 +1837,62 @@ impl FusedMoe {
         // Served: SiluAndMul in f32 with one rounding; `sigmoid(gate)` and its product with the
         // expert each rounded, as the eager module inside moe_forward_shared computes them.
         let dtype = xs.dtype();
-        let act_unrot = if xs.device().is_metal() {
-            crate::ops::mul_and_act(
-                &g.to_dtype(dtype)?,
-                &u.to_dtype(dtype)?,
-                crate::layers::Activation::Silu,
-            )?
+        let has_down_delta = deltas.is_some_and(|(layer_idx, bundles)| {
+            crate::models::zen7_adapters::any_compressed_delta_target(
+                bundles,
+                layer_idx,
+                CompressedDeltaTarget::SharedExpertDown,
+            )
+        });
+        let out = if self.shexp_down_had.is_none() && !has_down_delta {
+            let g_dt = if g.dtype() == dtype {
+                g
+            } else {
+                g.to_dtype(dtype)?
+            };
+            let u_dt = if u.dtype() == dtype {
+                u
+            } else {
+                u.to_dtype(dtype)?
+            };
+            if let Some(fused_out) = crate::models::zen6_nvfp4_fused::try_fused_swiglu_nvfp4_down(
+                &g_dt,
+                &u_dt,
+                &*self.shared_down_proj,
+            )? {
+                fused_out.to_dtype(dtype)?
+            } else {
+                let g_c = g_dt.contiguous()?;
+                let u_c = u_dt.contiguous()?;
+                let act_unrot = if xs.device().is_metal() {
+                    crate::ops::mul_and_act(&g_c, &u_c, crate::layers::Activation::Silu)?
+                } else {
+                    swiglu_rounded(&g_c, &u_c, dtype)?
+                };
+                self.shared_down_proj.forward(&act_unrot)?.to_dtype(dtype)?
+            }
         } else {
-            swiglu_rounded(&g.to_dtype(dtype)?, &u.to_dtype(dtype)?, dtype)?
+            let g_c = g.to_dtype(dtype)?.contiguous()?;
+            let u_c = u.to_dtype(dtype)?.contiguous()?;
+            let act_unrot = if xs.device().is_metal() {
+                crate::ops::mul_and_act(&g_c, &u_c, crate::layers::Activation::Silu)?
+            } else {
+                swiglu_rounded(&g_c, &u_c, dtype)?
+            };
+            let act = match &self.shexp_down_had {
+                Some(had) => had.forward(&act_unrot)?,
+                None => act_unrot.clone(),
+            };
+            let out = self.shared_down_proj.forward(&act)?.to_dtype(dtype)?;
+            Self::apply_2d_batch_compressed_delta(
+                &act_unrot,
+                out,
+                batch,
+                seq_len,
+                deltas,
+                CompressedDeltaTarget::SharedExpertDown,
+            )?
         };
-        let act = match &self.shexp_down_had {
-            Some(had) => had.forward(&act_unrot)?,
-            None => act_unrot.clone(),
-        };
-        let out = self.shared_down_proj.forward(&act)?.to_dtype(dtype)?;
-        let out = Self::apply_2d_batch_compressed_delta(
-            &act_unrot,
-            out,
-            batch,
-            seq_len,
-            deltas,
-            CompressedDeltaTarget::SharedExpertDown,
-        )?;
         let gate = sigmoid(
             &self
                 .shared_gate_batched(xs, batch, seq_len, false)?
@@ -2312,6 +2362,17 @@ impl DenseMlp {
     }
 
     fn finish_down(&self, gate: Tensor, up: Tensor, out_dtype: DType) -> Result<Tensor> {
+        if self.down_had.is_none() {
+            if let Some(out) = prof::timed(gate.device(), &prof::QPROJ_MLP_NS, || {
+                crate::models::zen6_nvfp4_fused::try_fused_swiglu_nvfp4_down(
+                    &gate,
+                    &up,
+                    &*self.down,
+                )
+            })? {
+                return Ok(out);
+            }
+        }
         let y = crate::ops::mul_and_act(&gate, &up, crate::layers::Activation::Silu)?;
         if let Some(ref had) = self.down_had {
             if self.down.supports_shared_iq_q8() && can_fuse_single_row_iq_q8(&y, had.block_size())

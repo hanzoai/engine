@@ -337,3 +337,95 @@ fn nvfp4_standalone_quantize_activations_bit_exact() -> Result<()> {
     }
     Ok(())
 }
+
+fn ref_swiglu_rounded(g: &Tensor, u: &Tensor, dtype: DType) -> Result<Tensor> {
+    let g = g.to_dtype(DType::F32)?;
+    let u = u.to_dtype(DType::F32)?;
+    ((g.clone() / (g.neg()?.exp()? + 1.0)?)? * u)?.to_dtype(dtype)
+}
+
+#[test]
+fn nvfp4_fused_swiglu_bit_exact_vs_swiglu_rounded_and_quantize() -> Result<()> {
+    let input_scale = 0.375f32;
+    let hint = Tensor::from_vec(vec![input_scale], 1, &Device::Cpu)?;
+    for dtype in [DType::BF16, DType::F16] {
+        for (m, k) in [
+            (1usize, 64usize),
+            (4, 128),
+            (17, 256),
+            (128, 64),
+            (129, 128),
+        ] {
+            let gate = Tensor::from_vec(make_pattern(m * k, 401 + m as u32), (m, k), &Device::Cpu)?
+                .to_dtype(dtype)?;
+            let up = Tensor::from_vec(make_pattern(m * k, 809 + k as u32), (m, k), &Device::Cpu)?
+                .to_dtype(dtype)?;
+
+            let fused = swiglu_quantize_nvfp4(&gate, &up, input_scale, Some(&hint))?;
+            assert!(fused.residual_out().is_none());
+            assert_eq!((fused.m(), fused.k(), fused.dtype()), (m, k, dtype));
+            assert_eq!(fused.input_scale(), input_scale);
+
+            // Merged [M, 2*K] zero-copy strided views (row stride = 2*K).
+            let merged = Tensor::cat(&[&gate, &up], 1)?;
+            let g_view = merged.narrow(1, 0, k)?;
+            let u_view = merged.narrow(1, k, k)?;
+            let fused_strided = swiglu_quantize_nvfp4(&g_view, &u_view, input_scale, None)?;
+
+            let act = ref_swiglu_rounded(&gate, &up, dtype)?;
+            let separate = quantize_activations_nvfp4(&act, input_scale)?;
+
+            let want_packed = separate.packed().flatten_all()?.to_vec1::<u8>()?;
+            let want_scales = separate.scale_swizzled().flatten_all()?.to_vec1::<u8>()?;
+            assert_eq!(
+                fused.packed().flatten_all()?.to_vec1::<u8>()?,
+                want_packed,
+                "packed FP4 mismatch dtype={dtype:?} m={m} k={k}"
+            );
+            assert_eq!(
+                fused.scale_swizzled().flatten_all()?.to_vec1::<u8>()?,
+                want_scales,
+                "swizzled FP8 scales (incl. zeroed padding) mismatch dtype={dtype:?} m={m} k={k}"
+            );
+            assert_eq!(
+                fused_strided.packed().flatten_all()?.to_vec1::<u8>()?,
+                want_packed,
+                "strided merged packed FP4 mismatch dtype={dtype:?} m={m} k={k}"
+            );
+            assert_eq!(
+                fused_strided
+                    .scale_swizzled()
+                    .flatten_all()?
+                    .to_vec1::<u8>()?,
+                want_scales,
+                "strided merged swizzled FP8 scales mismatch dtype={dtype:?} m={m} k={k}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn nvfp4_fused_swiglu_error_and_alignment_guards() -> Result<()> {
+    let g64 = Tensor::zeros((2, 64), DType::BF16, &Device::Cpu)?;
+    let u64 = Tensor::zeros((2, 64), DType::BF16, &Device::Cpu)?;
+    let g24 = Tensor::zeros((2, 24), DType::BF16, &Device::Cpu)?;
+    let u24 = Tensor::zeros((2, 24), DType::BF16, &Device::Cpu)?;
+    assert!(swiglu_quantize_nvfp4(&g24, &u24, 1.0, None).is_err());
+
+    let gf32 = Tensor::zeros((2, 64), DType::F32, &Device::Cpu)?;
+    let uf32 = Tensor::zeros((2, 64), DType::F32, &Device::Cpu)?;
+    assert!(swiglu_quantize_nvfp4(&gf32, &uf32, 1.0, None).is_err());
+
+    let u_f16 = Tensor::zeros((2, 64), DType::F16, &Device::Cpu)?;
+    assert!(swiglu_quantize_nvfp4(&g64, &u_f16, 1.0, None).is_err());
+
+    let u_bad_shape = Tensor::zeros((3, 64), DType::BF16, &Device::Cpu)?;
+    assert!(swiglu_quantize_nvfp4(&g64, &u_bad_shape, 1.0, None).is_err());
+
+    assert!(swiglu_quantize_nvfp4(&g64, &u64, 0.0, None).is_err());
+    assert!(swiglu_quantize_nvfp4(&g64, &u64, -0.5, None).is_err());
+    assert!(swiglu_quantize_nvfp4(&g64, &u64, f32::NAN, None).is_err());
+    assert!(swiglu_quantize_nvfp4(&g64, &u64, f32::INFINITY, None).is_err());
+    Ok(())
+}

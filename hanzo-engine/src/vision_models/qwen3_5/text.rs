@@ -413,6 +413,20 @@ impl Mlp {
         })
     }
 
+    fn finish_down(&self, gate: Tensor, up: Tensor) -> Result<Tensor> {
+        if matches!(self.act_fn, crate::layers::Activation::Silu) {
+            if let Some(out) = crate::models::zen6_nvfp4_fused::try_fused_swiglu_nvfp4_down(
+                &gate,
+                &up,
+                &*self.down_proj,
+            )? {
+                return Ok(out);
+            }
+        }
+        let activated = crate::ops::mul_and_act(&gate, &up, self.act_fn)?;
+        self.down_proj.forward(&activated)
+    }
+
     fn forward(&self, xs: &Tensor) -> Result<Tensor> {
         let (gate, up) = if let Some(gu) = crate::models::zen6_nvfp4_fused::try_shared_nvfp4_pair(
             xs,
@@ -423,9 +437,7 @@ impl Mlp {
         } else {
             (self.gate_proj.forward(xs)?, self.up_proj.forward(xs)?)
         };
-        let activated = crate::ops::mul_and_act(&gate, &up, self.act_fn)?;
-        let res = self.down_proj.forward(&activated)?;
-        Ok(res)
+        self.finish_down(gate, up)
     }
 
     fn forward_with_fused_norm(
@@ -445,8 +457,7 @@ impl Mlp {
         else {
             return Ok(None);
         };
-        let activated = crate::ops::mul_and_act(&gate, &up, self.act_fn)?;
-        let ffn_out = self.down_proj.forward(&activated)?;
+        let ffn_out = self.finish_down(gate, up)?;
         Ok(Some((x_mid, ffn_out)))
     }
 

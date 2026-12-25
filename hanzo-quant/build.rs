@@ -293,6 +293,7 @@ fn main() -> Result<(), String> {
         excluded_files.push("nvfp4_cutlass.cu");
         excluded_files.push("nvfp4_quantize.cu");
         excluded_files.push("nvfp4_fused_rmsnorm.cu");
+        excluded_files.push("nvfp4_fused_swiglu.cu");
         // The activation quantizers must not take --use_fast_math: they have their own builder.
         excluded_files.push("quantize/*");
         excluded_files.push("blockwise_fp8_cutlass/*");
@@ -398,6 +399,7 @@ fn main() -> Result<(), String> {
                     .source_files([
                         "kernels/nvfp4_cutlass/nvfp4_cutlass.cu",
                         "kernels/nvfp4_cutlass/nvfp4_fused_rmsnorm.cu",
+                        "kernels/nvfp4_cutlass/nvfp4_fused_swiglu.cu",
                         "kernels/moe/nvfp4.cu",
                         "kernels/moe/fp8.cu",
                     ])

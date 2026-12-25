@@ -6,7 +6,8 @@ use half::{bf16, f16};
 use hanzo_ml::{DType, Device, Module, Result, Tensor, Var};
 use hanzo_quant::{
     quantize_activations_nvfp4, ColumnParallelLayer, Comm, Id, NVFP4Layer, QuantMethod,
-    QuantMethodConfig, QuantizedConfig, ShardedSafeTensors, ShardedVarBuilder, UnquantLinear,
+    QuantMethodConfig, QuantizedConfig, RowParallelLayer, ShardedSafeTensors, ShardedVarBuilder,
+    UnquantLinear,
 };
 
 use super::*;
@@ -424,6 +425,142 @@ fn fail_closed_on_mismatched_scale_non_nvfp4_dtype_or_autograd() -> Result<()> {
         None,
         NormSpec::from_qrms(&norm),
         &[&*q, &*k_same],
+        false
+    )?
+    .is_none());
+    Ok(())
+}
+
+fn row_parallel_nvfp4(
+    n: usize,
+    k: usize,
+    input_scale: f32,
+    dtype: DType,
+    seed: usize,
+) -> Result<Arc<dyn QuantMethod>> {
+    let (weight, weight_scale) = nvfp4_tensors(n, k, seed)?;
+    let mut tensors = HashMap::new();
+    tensors.insert("weight".to_string(), weight);
+    tensors.insert("weight_scale".to_string(), weight_scale);
+    tensors.insert(
+        "weight_scale_2".to_string(),
+        Tensor::new(0.75f32, &Device::Cpu)?,
+    );
+    tensors.insert(
+        "input_scale".to_string(),
+        Tensor::new(input_scale, &Device::Cpu)?,
+    );
+    let vb = vb_from_tensors(tensors, dtype, &Device::Cpu)?;
+    let qcfg = Some(QuantizedConfig::ModelOpt {
+        quant_algo: Some("NVFP4".to_string()),
+        ignore: vec![],
+        quantized_layers: HashMap::new(),
+        config_groups: HashMap::new(),
+    });
+    let comm = Arc::new(Comm::from_device(Id::new(), &Device::Cpu, 0, 1)?);
+    RowParallelLayer::new(k, n, &qcfg, false, &comm, vb)
+}
+
+fn ref_swiglu_rounded(g: &Tensor, u: &Tensor, dtype: DType) -> Result<Tensor> {
+    let g = g.to_dtype(DType::F32)?;
+    let u = u.to_dtype(DType::F32)?;
+    ((g.clone() / (g.neg()?.exp()? + 1.0)?)? * u)?.to_dtype(dtype)
+}
+
+#[test]
+fn fused_swiglu_nvfp4_down_parity_separate_and_merged_views() -> Result<()> {
+    let scale = 0.015f32;
+    for dtype in [DType::BF16, DType::F16] {
+        for (b, s, k, n) in [(1usize, 1usize, 128usize, 64usize), (2, 5, 256, 64)] {
+            let gate =
+                Tensor::from_vec(pattern(b * s * k, 131 + s as u32), (b, s, k), &Device::Cpu)?
+                    .to_dtype(dtype)?;
+            let up = Tensor::from_vec(pattern(b * s * k, 257 + k as u32), (b, s, k), &Device::Cpu)?
+                .to_dtype(dtype)?;
+            let down = row_parallel_nvfp4(n, k, scale, dtype, 11)?;
+
+            let got_3d = try_fused_swiglu_nvfp4_down_with_policy(&gate, &up, &*down, false)?
+                .expect("CPU reference fused SwiGLU down_proj must engage");
+            assert_eq!(got_3d.dims(), &[b, s, n]);
+
+            // Merged 2D [M, 2*K] zero-copy strided views (shared_gate_up_proj pattern).
+            let m = b * s;
+            let gate_2d = gate.reshape((m, k))?;
+            let up_2d = up.reshape((m, k))?;
+            let merged_2d = Tensor::cat(&[&gate_2d, &up_2d], 1)?;
+            let g_view = merged_2d.narrow(1, 0, k)?;
+            let u_view = merged_2d.narrow(1, k, k)?;
+            let got_merged =
+                try_fused_swiglu_nvfp4_down_with_policy(&g_view, &u_view, &*down, false)?
+                    .expect("merged strided view must engage");
+            assert_eq!(got_merged.dims(), &[m, n]);
+            assert_eq!(to_f32(&got_merged)?, to_f32(&got_3d)?);
+
+            // Bit-exact against ref_swiglu_rounded -> quantize_activations_nvfp4 -> forward_prequantized.
+            let act_rn = ref_swiglu_rounded(&gate_2d, &up_2d, dtype)?;
+            let pre = quantize_activations_nvfp4(&act_rn, scale)?;
+            let want_prequant = down.forward_prequantized(&pre)?;
+            assert_eq!(
+                to_f32(&got_3d)?,
+                to_f32(&want_prequant)?,
+                "fused SwiGLU down_proj mismatch {dtype:?} b={b} s={s} k={k}"
+            );
+
+            // High cosine agreement vs unfused dense forward.
+            let unfused = down.forward(&act_rn)?;
+            let cos = cosine_sim(&to_f32(&got_3d)?, &to_f32(&unfused)?);
+            assert!(
+                cos > 0.96,
+                "fused SwiGLU down_proj {dtype:?} cosine={cos} drift vs unfused forward"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn fused_swiglu_nvfp4_down_fail_closed_guards() -> Result<()> {
+    let (m, k, n) = (2usize, 128usize, 64usize);
+    let gate =
+        Tensor::from_vec(pattern(m * k, 311), (m, k), &Device::Cpu)?.to_dtype(DType::BF16)?;
+    let up = Tensor::from_vec(pattern(m * k, 419), (m, k), &Device::Cpu)?.to_dtype(DType::BF16)?;
+    let down_nvfp4 = nvfp4_layer(n, k, Some(0.5), DType::BF16, 12)?;
+    let down_noscale = nvfp4_layer(n, k, None, DType::BF16, 13)?;
+    let down_unquant = unquant_layer(n, k, DType::BF16)?;
+
+    // Production default on CPU (non-SM12x) fails closed.
+    assert!(try_fused_swiglu_nvfp4_down(&gate, &up, &*down_nvfp4)?.is_none());
+
+    // Non-NVFP4 or uncalibrated down_proj fails closed.
+    assert!(try_fused_swiglu_nvfp4_down_with_policy(&gate, &up, &*down_unquant, false)?.is_none());
+    assert!(try_fused_swiglu_nvfp4_down_with_policy(&gate, &up, &*down_noscale, false)?.is_none());
+
+    // Unaligned K % 64 != 0 fails closed.
+    let g48 = Tensor::zeros((m, 48), DType::BF16, &Device::Cpu)?;
+    let u48 = Tensor::zeros((m, 48), DType::BF16, &Device::Cpu)?;
+    let down48 = nvfp4_layer(n, 48, Some(0.5), DType::BF16, 14)?;
+    assert!(try_fused_swiglu_nvfp4_down_with_policy(&g48, &u48, &*down48, false)?.is_none());
+
+    // Shape/dtype mismatch fails closed.
+    let u_f16 = up.to_dtype(DType::F16)?;
+    assert!(try_fused_swiglu_nvfp4_down_with_policy(&gate, &u_f16, &*down_nvfp4, false)?.is_none());
+    let u_bad = Tensor::zeros((m + 1, k), DType::BF16, &Device::Cpu)?;
+    assert!(try_fused_swiglu_nvfp4_down_with_policy(&gate, &u_bad, &*down_nvfp4, false)?.is_none());
+
+    // Training/autograd Var inputs fail closed.
+    let gate_var = Var::from_tensor(&gate)?;
+    let up_var = Var::from_tensor(&up)?;
+    assert!(try_fused_swiglu_nvfp4_down_with_policy(
+        gate_var.as_tensor(),
+        &up,
+        &*down_nvfp4,
+        false
+    )?
+    .is_none());
+    assert!(try_fused_swiglu_nvfp4_down_with_policy(
+        &gate,
+        up_var.as_tensor(),
+        &*down_nvfp4,
         false
     )?
     .is_none());

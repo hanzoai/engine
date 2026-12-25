@@ -493,6 +493,15 @@ impl Mlp {
         } else {
             (self.gate_proj.forward(xs)?, self.up_proj.forward(xs)?)
         };
+        if matches!(self.act_fn, crate::layers::Activation::Silu) {
+            if let Some(out) = crate::models::zen6_nvfp4_fused::try_fused_swiglu_nvfp4_down(
+                &gate,
+                &up,
+                &*self.down_proj,
+            )? {
+                return Ok(out);
+            }
+        }
         let activated = crate::ops::mul_and_act(&gate, &up, self.act_fn)?;
         let res = self.down_proj.forward(&activated)?;
         Ok(res)

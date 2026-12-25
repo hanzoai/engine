@@ -16,7 +16,7 @@ use hanzo_ml::{CudaDevice, CudaStorage, DType, Device, Result, Shape, Storage, T
 use crate::dispatch::{gpu_caps, CompiledKernelSet, CutlassSm12x, Nvfp4CutlassTile};
 use crate::utils::slice_ptr;
 
-pub use super::fused::{rms_norm_quantize_nvfp4, PreQuantizedNvfp4Input};
+pub use super::fused::{rms_norm_quantize_nvfp4, swiglu_quantize_nvfp4, PreQuantizedNvfp4Input};
 
 /// The block-scaled collective reads K in groups this wide.
 const K_GRANULE: usize = 64;
@@ -88,6 +88,24 @@ struct RmsNormQuantLaunch {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
+struct SwigluQuantLaunch {
+    m: i32,
+    k: i32,
+    gate_row_stride: i32,
+    up_row_stride: i32,
+    dtype: i32,
+    input_scale: f32,
+    gate: *const c_void,
+    up: *const c_void,
+    a_packed: *mut c_void,
+    a_scale_swizzled: *mut c_void,
+    a_scale_bytes: usize,
+    activation_global_out: *mut f32,
+    stream: *mut c_void,
+}
+
+#[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct Resources {
     context: Context,
@@ -116,6 +134,7 @@ extern "C" {
     fn hanzo_nvfp4_gemm_sm120a(launch: *const Launch) -> i32;
     fn hanzo_nvfp4_gemm_prequant_sm120a(launch: *const Launch) -> i32;
     fn hanzo_nvfp4_rms_norm_quant_sm120a(launch: *const RmsNormQuantLaunch) -> i32;
+    fn hanzo_nvfp4_swiglu_quant_sm120a(launch: *const SwigluQuantLaunch) -> i32;
     fn hanzo_nvfp4_swizzle_cuda_sm120a(
         source: *const c_void,
         dest: *mut c_void,
@@ -143,6 +162,7 @@ extern "C" {
     fn hanzo_nvfp4_gemm_sm121a(launch: *const Launch) -> i32;
     fn hanzo_nvfp4_gemm_prequant_sm121a(launch: *const Launch) -> i32;
     fn hanzo_nvfp4_rms_norm_quant_sm121a(launch: *const RmsNormQuantLaunch) -> i32;
+    fn hanzo_nvfp4_swiglu_quant_sm121a(launch: *const SwigluQuantLaunch) -> i32;
     fn hanzo_nvfp4_swizzle_cuda_sm121a(
         source: *const c_void,
         dest: *mut c_void,
@@ -265,6 +285,20 @@ unsafe fn ffi_rms_norm_quant(target: CutlassSm12x, launch: *const RmsNormQuantLa
         CutlassSm12x::Sm120a => unreachable!("sm_120a CUTLASS NVFP4 cubin not compiled"),
         #[cfg(has_nvfp4_cutlass_sm121)]
         CutlassSm12x::Sm121a => hanzo_nvfp4_rms_norm_quant_sm121a(launch),
+        #[cfg(not(has_nvfp4_cutlass_sm121))]
+        CutlassSm12x::Sm121a => unreachable!("sm_121a CUTLASS NVFP4 cubin not compiled"),
+    }
+}
+
+#[inline]
+unsafe fn ffi_swiglu_quant(target: CutlassSm12x, launch: *const SwigluQuantLaunch) -> i32 {
+    match target {
+        #[cfg(has_nvfp4_cutlass_sm120)]
+        CutlassSm12x::Sm120a => hanzo_nvfp4_swiglu_quant_sm120a(launch),
+        #[cfg(not(has_nvfp4_cutlass_sm120))]
+        CutlassSm12x::Sm120a => unreachable!("sm_120a CUTLASS NVFP4 cubin not compiled"),
+        #[cfg(has_nvfp4_cutlass_sm121)]
+        CutlassSm12x::Sm121a => hanzo_nvfp4_swiglu_quant_sm121a(launch),
         #[cfg(not(has_nvfp4_cutlass_sm121))]
         CutlassSm12x::Sm121a => unreachable!("sm_121a CUTLASS NVFP4 cubin not compiled"),
     }
@@ -732,6 +766,135 @@ pub(crate) fn rms_norm_quantize_cuda(
     ))
 }
 
+fn resolve_2d_strided(t: &Tensor) -> Result<(Tensor, usize)> {
+    let (m, k) = t.dims2()?;
+    let stride = t.layout().stride();
+    if stride.len() == 2 && stride[1] == 1 {
+        let row_stride = if m == 1 { k } else { stride[0] };
+        if row_stride >= k && row_stride <= i32::MAX as usize {
+            return Ok((t.clone(), row_stride));
+        }
+    }
+    Ok((t.contiguous()?, k))
+}
+
+/// Fused Blackwell `SwiGLU (RN_dtype(silu_f32(gate) * up_f32)) -> NVFP4` activation
+/// quantization producing a [`PreQuantizedNvfp4Input`] with zero host syncs and zero
+/// intermediate BF16/FP16 HBM round-trips. Supports both contiguous `[M, K]` inputs and
+/// zero-copy views into merged `[M, 2*K]` gate_up outputs via explicit row strides.
+pub(crate) fn swiglu_quantize_cuda(
+    gate: &Tensor,
+    up: &Tensor,
+    input_scale: f32,
+    activation_global_hint: Option<&Tensor>,
+) -> Result<PreQuantizedNvfp4Input> {
+    let Device::Cuda(dev) = gate.device().clone() else {
+        hanzo_ml::bail!("NVFP4 fused SwiGLU quantize needs a CUDA tensor");
+    };
+    let target = require_target(&dev)?;
+    let (m, k) = gate.dims2()?;
+    let dtype = gate.dtype();
+    let code = dtype_code(dtype)?;
+    let cu_stream = dev.cuda_stream().cu_stream() as *mut c_void;
+
+    let (gate_view, gate_row_stride) = resolve_2d_strided(gate)?;
+    let (up_view, up_row_stride) = resolve_2d_strided(up)?;
+
+    let a_scale_bytes = unsafe { nvfp4_quantize_scale_bytes(m as i32, k as i32) };
+    // Kernel overwrites every byte of a_packed, zeroes all padded scale slots, and writes
+    // activation_global on-device when no hint is provided: zero cuMemset, zero HtoD memcpy.
+    let a_packed = unsafe { dev.alloc::<u8>(m * k / 2) }?;
+    let a_scale = unsafe { dev.alloc::<u8>(a_scale_bytes) }?;
+
+    let reuse_global = activation_global_hint.filter(|t| {
+        t.device().same_device(gate.device()) && t.dtype() == DType::F32 && t.elem_count() == 1
+    });
+    let activation_global_alloc = if reuse_global.is_some() {
+        None
+    } else {
+        Some(unsafe { dev.alloc::<f32>(1) }?)
+    };
+
+    {
+        let g_storage = gate_view.storage_and_layout().0;
+        let u_storage = up_view.storage_and_layout().0;
+
+        let (a_ptr, _a_guard) = slice_ptr(&a_packed, 0);
+        let (as_ptr, _as_guard) = slice_ptr(&a_scale, 0);
+        let ag_binding = activation_global_alloc.as_ref().map(|ag| slice_ptr(ag, 0));
+        let ag_ptr = ag_binding
+            .as_ref()
+            .map_or(std::ptr::null_mut(), |(ptr, _)| *ptr as *mut f32);
+
+        macro_rules! launch_swiglu {
+            ($ty:ty) => {{
+                let g_slice = match &*g_storage {
+                    Storage::Cuda(s) => s.as_cuda_slice::<$ty>()?,
+                    _ => hanzo_ml::bail!("Expected CUDA storage for NVFP4 fused SwiGLU gate"),
+                };
+                let u_slice = match &*u_storage {
+                    Storage::Cuda(s) => s.as_cuda_slice::<$ty>()?,
+                    _ => hanzo_ml::bail!("Expected CUDA storage for NVFP4 fused SwiGLU up"),
+                };
+                let (g_ptr, _g_guard) = slice_ptr(g_slice, gate_view.layout().start_offset());
+                let (u_ptr, _u_guard) = slice_ptr(u_slice, up_view.layout().start_offset());
+
+                let launch = SwigluQuantLaunch {
+                    m: m as i32,
+                    k: k as i32,
+                    gate_row_stride: gate_row_stride as i32,
+                    up_row_stride: up_row_stride as i32,
+                    dtype: code,
+                    input_scale,
+                    gate: g_ptr as *const c_void,
+                    up: u_ptr as *const c_void,
+                    a_packed: a_ptr as *mut c_void,
+                    a_scale_swizzled: as_ptr as *mut c_void,
+                    a_scale_bytes,
+                    activation_global_out: ag_ptr,
+                    stream: cu_stream,
+                };
+                check(
+                    target,
+                    unsafe { ffi_swiglu_quant(target, &launch) },
+                    "swiglu_quant",
+                )?;
+            }};
+        }
+
+        match dtype {
+            DType::BF16 => launch_swiglu!(bf16),
+            _ => launch_swiglu!(f16),
+        }
+    }
+
+    let activation_global = match (reuse_global, activation_global_alloc) {
+        (Some(t), _) => t.clone(),
+        (None, Some(ag)) => Tensor::from((
+            Storage::Cuda(CudaStorage::wrap_cuda_slice(ag, dev.clone())),
+            Shape::from(1),
+        )),
+        (None, None) => unreachable!(),
+    };
+
+    Ok(PreQuantizedNvfp4Input::from_parts(
+        Tensor::from((
+            Storage::Cuda(CudaStorage::wrap_cuda_slice(a_packed, dev.clone())),
+            Shape::from((m, k / 2)),
+        )),
+        Tensor::from((
+            Storage::Cuda(CudaStorage::wrap_cuda_slice(a_scale, dev.clone())),
+            Shape::from(a_scale_bytes),
+        )),
+        activation_global,
+        None,
+        m,
+        k,
+        input_scale,
+        dtype,
+    ))
+}
+
 /// Standalone Blackwell NVFP4 activation quantization into a [`PreQuantizedNvfp4Input`] so
 /// sibling projections sharing already-normalized inputs (e.g. Zen 7 Hyper-Connections `u` ->
 /// `Q/K/V`, GDN `in_proj_qkv`/`in_proj_z`, shared expert `gate`/`up`) quantize once.
@@ -1185,6 +1348,76 @@ mod tests {
                 .broadcast_mul(&nw_cpu.to_dtype(DType::F32)?)?
                 .to_dtype(DType::BF16)?;
             let want = matmul(&normed_cpu.to_device(&dev)?, &q, &weights)?
+                .to_dtype(DType::F32)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+
+            for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+                assert!(
+                    (g - w).abs() <= 0.02 * w.abs().max(1.0),
+                    "m={m} n={n} k={k} i={i}: prequant={g}, separate={w}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn fused_swiglu_quant_and_prequant_matmul_match_unfused_on_blackwell() -> Result<()> {
+        let dev = Device::new_cuda(0)?;
+        let Device::Cuda(cuda) = &dev else {
+            unreachable!()
+        };
+        if !device_supported(cuda) {
+            return Ok(());
+        }
+        let input_scale = 0.5f32;
+        for (m, n, k) in [(1usize, 64usize, 128usize), (17, 128, 256), (4, 64, 2048)] {
+            let g_data: Vec<f32> = (0..m * k)
+                .map(|i| ((i * 19 + 5) % 31) as f32 * 0.1 - 1.5)
+                .collect();
+            let u_data: Vec<f32> = (0..m * k)
+                .map(|i| ((i * 11 + 3) % 23) as f32 * 0.05 - 0.5)
+                .collect();
+            let g_cpu = Tensor::from_vec(g_data, (m, k), &Device::Cpu)?.to_dtype(DType::BF16)?;
+            let u_cpu = Tensor::from_vec(u_data, (m, k), &Device::Cpu)?.to_dtype(DType::BF16)?;
+
+            let g_gpu = g_cpu.to_device(&dev)?;
+            let u_gpu = u_cpu.to_device(&dev)?;
+            let (q, s, _dense) = packed_weights(n, k, &dev)?;
+            let weights = Weights::new(&s, GLOBAL, input_scale, n, k, DType::BF16)?;
+
+            // Contiguous separate gate/up.
+            let pre = swiglu_quantize_nvfp4(
+                &g_gpu,
+                &u_gpu,
+                input_scale,
+                Some(weights.activation_global()),
+            )?;
+            let got = matmul_prequantized(&pre, &q, &weights)?
+                .to_dtype(DType::F32)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+
+            // Merged [M, 2*K] zero-copy strided views.
+            let gu_gpu = Tensor::cat(&[&g_gpu, &u_gpu], 1)?;
+            let g_view = gu_gpu.narrow(1, 0, k)?;
+            let u_view = gu_gpu.narrow(1, k, k)?;
+            let pre_strided = swiglu_quantize_nvfp4(&g_view, &u_view, input_scale, None)?;
+            let got_strided = matmul_prequantized(&pre_strided, &q, &weights)?
+                .to_dtype(DType::F32)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            assert_eq!(
+                got, got_strided,
+                "strided merged gate_up mismatch m={m} k={k}"
+            );
+
+            let g_f32 = g_cpu.to_dtype(DType::F32)?;
+            let u_f32 = u_cpu.to_dtype(DType::F32)?;
+            let act_cpu =
+                ((g_f32.clone() / (g_f32.neg()?.exp()? + 1.0)?)? * u_f32)?.to_dtype(DType::BF16)?;
+            let want = matmul(&act_cpu.to_device(&dev)?, &q, &weights)?
                 .to_dtype(DType::F32)?
                 .flatten_all()?
                 .to_vec1::<f32>()?;

@@ -341,6 +341,139 @@ fn rms_norm_quantize_nvfp4_cpu(
     ))
 }
 
+/// Fused `SwiGLU (RN_dtype(silu_f32(gate) * up_f32)) -> NVFP4 activation quantization`.
+///
+/// On Blackwell (`sm_120a` / `sm_121a`) CUDA devices, dispatches to
+/// `hanzo_nvfp4_swiglu_quant_sm12{0,1}a` with zero host syncs and zero BF16/FP16 HBM round-trips,
+/// supporting both contiguous `[M, K]` tensors and zero-copy views into merged `[M, 2*K]` gate_up
+/// outputs via explicit row strides. On CPU (or non-SM12x devices), executes an exact reference
+/// producing bit-identical packed E2M1 bytes and swizzled E4M3 scales.
+pub fn swiglu_quantize_nvfp4(
+    gate: &Tensor,
+    up: &Tensor,
+    input_scale: f32,
+    activation_global_hint: Option<&Tensor>,
+) -> Result<PreQuantizedNvfp4Input> {
+    let (m, k, dtype) = validate_swiglu_quant_args(gate, up, input_scale)?;
+
+    #[cfg(all(feature = "cuda", has_nvfp4_cutlass_kernels))]
+    if let Device::Cuda(dev) = gate.device() {
+        if super::cutlass::device_supported(dev) {
+            return super::cutlass::swiglu_quantize_cuda(
+                gate,
+                up,
+                input_scale,
+                activation_global_hint,
+            );
+        }
+    }
+
+    swiglu_quantize_nvfp4_cpu(gate, up, m, k, dtype, input_scale, activation_global_hint)
+}
+
+fn validate_swiglu_quant_args(
+    gate: &Tensor,
+    up: &Tensor,
+    input_scale: f32,
+) -> Result<(usize, usize, DType)> {
+    let (m, k) = gate.dims2()?;
+    if m == 0 || k == 0 || k % NVFP4_BLOCK_SIZE != 0 {
+        hanzo_ml::bail!(
+            "swiglu_quantize_nvfp4 requires M > 0 and K > 0 divisible by {NVFP4_BLOCK_SIZE}, got ({m}, {k})"
+        );
+    }
+    let dtype = gate.dtype();
+    if !matches!(dtype, DType::BF16 | DType::F16) {
+        hanzo_ml::bail!("swiglu_quantize_nvfp4 supports BF16/F16, got {dtype:?}");
+    }
+    if up.dims() != [m, k] || up.dtype() != dtype || !up.device().same_device(gate.device()) {
+        hanzo_ml::bail!(
+            "swiglu_quantize_nvfp4 up mismatch: expected {dtype:?} [{m}, {k}], got {:?} {:?}",
+            up.dtype(),
+            up.dims()
+        );
+    }
+    if !input_scale.is_finite() || input_scale <= 0.0 {
+        hanzo_ml::bail!("swiglu_quantize_nvfp4 requires finite input_scale > 0, got {input_scale}");
+    }
+    Ok((m, k, dtype))
+}
+
+#[inline]
+fn swiglu_rounded_scalar(g: f32, u: f32, dtype: DType) -> f32 {
+    let silu_g = g / ((-g).exp() + 1.0f32);
+    round_to_dtype(silu_g * u, dtype)
+}
+
+fn swiglu_quantize_nvfp4_cpu(
+    gate: &Tensor,
+    up: &Tensor,
+    m: usize,
+    k: usize,
+    dtype: DType,
+    input_scale: f32,
+    activation_global_hint: Option<&Tensor>,
+) -> Result<PreQuantizedNvfp4Input> {
+    let dev = gate.device().clone();
+    let to_f32_vec = |t: &Tensor| -> Result<Vec<f32>> {
+        t.to_device(&Device::Cpu)?
+            .to_dtype(DType::F32)?
+            .flatten_all()?
+            .to_vec1::<f32>()
+    };
+    let g_f32 = to_f32_vec(gate)?;
+    let u_f32 = to_f32_vec(up)?;
+
+    let cols = k / NVFP4_BLOCK_SIZE;
+    let padded_cols = cols.div_ceil(SCALE_COL_TILE) * SCALE_COL_TILE;
+    let scale_bytes = swizzled_scale_bytes(m, k)?;
+    let gs = 1.0f32 / input_scale;
+
+    let mut packed = vec![0u8; m * k / 2];
+    let mut scale_swizzled = vec![0u8; scale_bytes];
+
+    for row in 0..m {
+        let row_off = row * k;
+        for col in 0..cols {
+            let base = row_off + col * NVFP4_BLOCK_SIZE;
+            let mut vals = [0.0f32; NVFP4_BLOCK_SIZE];
+            let mut amax = 0.0f32;
+            for j in 0..NVFP4_BLOCK_SIZE {
+                let y_q = swiglu_rounded_scalar(g_f32[base + j], u_f32[base + j], dtype);
+                vals[j] = y_q;
+                amax = amax.max(y_q.abs());
+            }
+            let (sf8, out) = nvfp4_block(amax, gs);
+            scale_swizzled[swizzled_scale_offset(row, col, padded_cols)] = sf8;
+            let p_off = (row * cols + col) * (NVFP4_BLOCK_SIZE / 2);
+            for j in 0..(NVFP4_BLOCK_SIZE / 2) {
+                packed[p_off + j] =
+                    e2m1_encode(vals[j * 2] * out) | (e2m1_encode(vals[j * 2 + 1] * out) << 4);
+            }
+        }
+    }
+
+    let activation_global = match activation_global_hint {
+        Some(t)
+            if t.device().same_device(&dev) && t.dtype() == DType::F32 && t.elem_count() == 1 =>
+        {
+            t.clone()
+        }
+        _ => Tensor::from_vec(vec![input_scale], 1, &Device::Cpu)?.to_device(&dev)?,
+    };
+
+    Ok(PreQuantizedNvfp4Input::from_parts(
+        Tensor::from_vec(packed, (m, k / 2), &Device::Cpu)?.to_device(&dev)?,
+        Tensor::from_vec(scale_swizzled, scale_bytes, &Device::Cpu)?.to_device(&dev)?,
+        activation_global,
+        None,
+        m,
+        k,
+        input_scale,
+        dtype,
+    ))
+}
+
 /// Standalone NVFP4 activation quantization into a swizzled [`PreQuantizedNvfp4Input`] for
 /// already-normalized activations shared across sibling projections (e.g. Zen 7 Hyper-Connections
 /// `u -> Q/K/V`, GDN `in_proj_qkv`/`in_proj_z`, shared expert `gate`/`up`).
