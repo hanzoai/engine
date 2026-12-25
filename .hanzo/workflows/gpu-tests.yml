@@ -1,6 +1,6 @@
 name: gpu-tests
 
-# Native (Hanzo Git) copy of .github/workflows/gpu-tests.yml. The fork scans
+# Native (Hanzo Git) workflow for GPU build smoke tests. The fork scans
 # .hanzo/workflows FIRST; GitHub.com ignores .hanzo/, so this is inert on GitHub.
 #
 # One native adaptation: the runner label drops the GitHub `self-hosted` prefix
@@ -45,7 +45,7 @@ jobs:
       - name: Provision the Metal toolchain
         if: matrix.backend == 'metal'
         run: xcrun -sdk macosx metal --version >/dev/null 2>&1 || xcodebuild -downloadComponent MetalToolchain
-      - uses: ./.github/actions/gpu-guard
+      - uses: ./.hanzo/actions/gpu-guard
       - uses: dtolnay/rust-toolchain@stable
       - name: Check (${{ matrix.backend }})
         run: cargo check -p hanzo-engine --features ${{ matrix.backend }}

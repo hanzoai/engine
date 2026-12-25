@@ -34,6 +34,9 @@ Set `HF_HUB_OFFLINE=1` to guarantee no network calls are made to the Hugging Fac
 |---|---|
 | `NO_MMAP` | `NO_MMAP=1` loads safetensors without mmap. |
 | `ISQ_SINGLETHREAD` | If set, runs ISQ quantization single-threaded. |
+| `HANZO_NO_MMAP_PREFETCH` | `HANZO_NO_MMAP_PREFETCH=1` (or `true`/`yes`) disables background `MADV_WILLNEED` OS page-in prefetching for memory-mapped safetensors and GGUF weight shards on Unix platforms (macOS/Linux). |
+| `HANZO_PARALLEL_LOAD` | `HANZO_PARALLEL_LOAD=0` (or `false`/`no`) disables parallel multi-threaded layer loading on Metal and CPU backends (enabled by default during inference for faster cold starts). |
+| `HANZO_RESIDENT_CONTENT_DEDUP` | `HANZO_RESIDENT_CONTENT_DEDUP=1` (or `true`/`yes`) enables BLAKE3 content-addressed resident weight deduplication across memory-mapped safetensors shards when file identities differ. |
 
 ## Sandbox
 
@@ -79,7 +82,7 @@ Set `HF_HUB_OFFLINE=1` to guarantee no network calls are made to the Hugging Fac
 | `ENGINE_HYBRID_KV_ZERO_COPY` | Single-sequence zero-copy KV transfer (`=0` or `legacy` forces copy+clamp). |
 | `ENGINE_KV_SPILL_DIR` / `ENGINE_KV_SPILL_BUDGET_MB` | Disk-backed KV prefix spill directory and MB budget. |
 | `ENGINE_LSA` / `ENGINE_LSA_MIN_SEQ_LEN` / `ENGINE_LSA_TOP_P` / `ENGINE_LSA_TOP_K` | Latent Sparse Attention runtime configuration. |
-| `IAM_JWKS_URL` / `IAM_URL` / `IAM_ISSUER` / `ENGINE_ADMIN_APPS` | Hanzo IAM (`hanzo.id`) JWKS verification and allowed IAM apps (default `admin/hanzo-cloud`) for live `/v1/lsa`, `/v1/memory/banks/*`, and `/v1/learning/*` admin routes. |
+| `IAM_JWKS_URL` / `IAM_URL` / `IAM_ISSUER` / `ENGINE_ADMIN_APPS` | Hanzo IAM (`hanzo.ai`) JWKS verification (default `https://hanzo.ai/v1/iam/.well-known/jwks`) and allowed IAM apps (default `admin/hanzo-cloud`) for live `/v1/lsa`, `/v1/memory/banks/*`, and `/v1/learning/*` admin routes. |
 | `ENGINE_DFLASH_ADAPTIVE` / `ENGINE_DFLASH_PROFILE` | DFlash speculative block sizing and profiling toggles. |
 | `ENGINE_ALLOW_LOCAL_MEDIA` | `=1` permits `file://` and local server media paths in multimodal requests. |
 | `ENGINE_ROUTER_HEADS` / `ENGINE_ROUTER_FIELD` / `ENGINE_ROUTER_DEBUG` | Router learned-head path, congestion field gamma, and debug tracing. |

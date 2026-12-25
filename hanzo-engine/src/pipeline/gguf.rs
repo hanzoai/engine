@@ -1016,7 +1016,7 @@ impl Loader for GGUFLoader {
             .iter()
             .map(|f| {
                 let mm = unsafe { memmap2::Mmap::map(f) }?;
-                #[cfg(target_os = "linux")]
+                #[cfg(unix)]
                 let _ = mm.advise(if streaming_experts {
                     memmap2::Advice::Random
                 } else {
@@ -1025,6 +1025,10 @@ impl Loader for GGUFLoader {
                 Ok(std::sync::Arc::new(mm))
             })
             .collect::<std::io::Result<_>>()?;
+        #[cfg(unix)]
+        if !streaming_experts && !hanzo_ml::quantized::expert_stream::no_page_cache() {
+            spawn_gguf_mmap_prefetch(&mmaps);
+        }
         let mut readers = files.iter_mut().collect::<Vec<_>>();
         let mut model = Content::from_readers_with_mmaps(&mut readers, mmaps)?;
         if let Some(factor) = self.config.rope_yarn_factor {
@@ -4376,3 +4380,49 @@ impl crate::speculative::driver::SpeculativePipelineExt for GGUFPipeline {
 
 // TODO
 impl AnyMoePipelineMixin for GGUFPipeline {}
+
+/// Kick off bounded, cancellation-safe background OS page-in (`MADV_WILLNEED`) for GGUF
+/// weight mappings on Unix (macOS/Linux) so NVMe DMA overlaps with metadata parsing and
+/// parallel layer construction. Disabled when `HANZO_NO_MMAP_PREFETCH=1`, when streaming
+/// experts from SSD, or when `no_page_cache` is active.
+#[cfg(unix)]
+fn spawn_gguf_mmap_prefetch(mmaps: &[std::sync::Arc<memmap2::Mmap>]) {
+    const MIN_PREFETCH_BYTES: usize = 4 * 1024 * 1024;
+    const PREFETCH_CHUNK_BYTES: usize = 64 * 1024 * 1024;
+
+    if matches!(
+        env::var("HANZO_NO_MMAP_PREFETCH").as_deref(),
+        Ok("1" | "true" | "TRUE" | "yes" | "YES")
+    ) {
+        return;
+    }
+    let total_bytes: usize = mmaps
+        .iter()
+        .map(|m| m.len())
+        .fold(0usize, usize::saturating_add);
+    if total_bytes < MIN_PREFETCH_BYTES {
+        return;
+    }
+    let weak_mmaps: Vec<std::sync::Weak<memmap2::Mmap>> =
+        mmaps.iter().map(std::sync::Arc::downgrade).collect();
+    let _ = std::thread::Builder::new()
+        .name("gguf-prefetch".into())
+        .spawn(move || {
+            for weak in weak_mmaps {
+                let len = match weak.upgrade() {
+                    Some(mm) => mm.len(),
+                    None => return,
+                };
+                let mut offset = 0usize;
+                while offset < len {
+                    let Some(mm) = weak.upgrade() else {
+                        return;
+                    };
+                    let chunk = (len - offset).min(PREFETCH_CHUNK_BYTES);
+                    let _ = mm.advise_range(memmap2::Advice::WillNeed, offset, chunk);
+                    drop(mm);
+                    offset += chunk;
+                }
+            }
+        });
+}

@@ -6,7 +6,7 @@ on:
       - "campaigns/**"
       - "bench_lineage.json"
       - "scripts/engine_research_executor.py"
-      - ".github/workflows/autonomous-research.yml"
+      - ".hanzo/workflows/autonomous-research.yml"
   workflow_dispatch:
   schedule:
     - cron: "37 */4 * * *"

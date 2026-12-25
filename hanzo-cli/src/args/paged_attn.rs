@@ -10,6 +10,7 @@ use serde::Deserialize;
 #[derive(Args, Clone, Deserialize, Default)]
 pub struct CacheOptions {
     #[command(flatten)]
+    #[serde(default)]
     pub paged_attn: PagedAttentionOptions,
 
     /// Device / memory preset (`auto`, `nano` [256M SSD], `mobile` [1G SSD], `mini` [2G SSD],
@@ -22,7 +23,7 @@ pub struct CacheOptions {
     /// Explicit expert-cache RAM budget for extreme low-memory MoE streaming (e.g. `256M`, `512M`, `2G`).
     /// Setting this automatically enables disk-streaming routed experts under a bounded LRU cache.
     #[arg(long = "mem-budget", value_parser = parse_byte_size)]
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_byte_size")]
     pub mem_budget: Option<u64>,
 
     /// Stream routed MoE expert banks from disk through a bounded LRU cache (auto-enabled by `--mem-budget`).
@@ -95,9 +96,12 @@ pub fn parse_vocab_prune_eps(raw: &str) -> Result<f32, String> {
 pub enum LowMemPreset {
     #[default]
     Auto,
+    #[serde(alias = "nano")]
     Ultra,
     Mobile,
+    #[serde(alias = "mini")]
     Laptop,
+    #[serde(alias = "pro")]
     Workstation,
     Console,
     Handheld,
@@ -158,6 +162,24 @@ pub fn parse_byte_size(raw: &str) -> Result<u64, String> {
         return Err(format!("byte size `{raw}` must be > 0"));
     }
     Ok((val * mult) as u64)
+}
+
+fn deserialize_opt_byte_size<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum ByteSizeInput {
+        Num(u64),
+        Text(String),
+    }
+
+    match Option::<ByteSizeInput>::deserialize(deserializer)? {
+        None => Ok(None),
+        Some(ByteSizeInput::Num(v)) => Ok(Some(v)),
+        Some(ByteSizeInput::Text(s)) => parse_byte_size(&s).map(Some).map_err(serde::de::Error::custom),
+    }
 }
 
 /// PagedAttention configuration
