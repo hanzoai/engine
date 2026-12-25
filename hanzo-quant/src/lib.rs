@@ -130,8 +130,8 @@ pub use lowbit_residual::{
 pub use mxfp4::MXFP4Layer;
 pub use nvfp4::{
     matmul_prequantized, quantize_activations_nvfp4, quantize_activations_nvfp4_with_global,
-    rms_norm_quantize_nvfp4, swiglu_quantize_nvfp4, NVFP4Layer, Nvfp4FusedExperts, Nvfp4Layout,
-    PreQuantizedNvfp4Input,
+    rms_norm_quantize_nvfp4, rms_norm_quantize_nvfp4_with_norm, swiglu_quantize_nvfp4, NVFP4Layer,
+    Nvfp4FusedExperts, Nvfp4Layout, PreQuantizedNvfp4Input,
 };
 pub use pending_layer::PendingIsqLayer;
 pub use pertensor_fp8::PerTensorFP8Linear;

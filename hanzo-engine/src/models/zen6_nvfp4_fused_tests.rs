@@ -566,3 +566,263 @@ fn fused_swiglu_nvfp4_down_fail_closed_guards() -> Result<()> {
     .is_none());
     Ok(())
 }
+
+#[test]
+fn fused_rms_norm_pair_with_norm_parity_and_offset() -> Result<()> {
+    let eps = 1e-6f64;
+    let scale = 0.015f32;
+    for dtype in [DType::BF16, DType::F16] {
+        for add_unit_offset in [false, true] {
+            for (b, s, k) in [(1usize, 1usize, 128usize), (2, 4, 128)] {
+                let x =
+                    Tensor::from_vec(pattern(b * s * k, 521 + s as u32), (b, s, k), &Device::Cpu)?
+                        .to_dtype(dtype)?;
+                let res =
+                    Tensor::from_vec(pattern(b * s * k, 613 + b as u32), (b, s, k), &Device::Cpu)?
+                        .to_dtype(dtype)?;
+                let raw_w = Tensor::from_vec(pattern(k, 719), k, &Device::Cpu)?.to_dtype(dtype)?;
+                let gemma = gemma_norm(raw_w, eps, add_unit_offset)?;
+                let qrms = QRmsNorm::from_weight(gemma.weight().clone(), eps);
+
+                let a = column_parallel_nvfp4(64, k, scale, dtype, 21)?;
+                let b_proj = column_parallel_nvfp4(64, k, scale, dtype, 22)?;
+                let merged = column_parallel_nvfp4(128, k, scale, dtype, 23)?;
+
+                let (res_out, normed, a_out, b_out) = try_fused_rms_norm_pair_with_norm_and_policy(
+                    &x,
+                    Some(&res),
+                    NormSpec::from_gemma(&gemma),
+                    &*a,
+                    &*b_proj,
+                    false,
+                )?
+                .expect("CPU reference fused pair_with_norm must engage");
+                let res_out = res_out.expect("residual_out must be present");
+
+                let (res_s, normed_s, merged_out) = try_fused_rms_norm_single_with_norm_and_policy(
+                    &x,
+                    Some(&res),
+                    NormSpec::from_qrms(&qrms),
+                    &*merged,
+                    false,
+                )?
+                .expect("CPU reference fused single_with_norm must engage");
+                let res_s = res_s.expect("single residual_out must be present");
+
+                let want_sum_rn = ref_add_rn(&x, &res)?;
+                let want_normed_rn = ref_rms_norm_rn(&want_sum_rn, gemma.weight(), eps as f32)?;
+                assert_eq!(to_f32(&res_out)?, to_f32(&want_sum_rn)?);
+                assert_eq!(to_f32(&res_s)?, to_f32(&want_sum_rn)?);
+                assert_eq!(normed.dims(), &[b, s, k]);
+                assert_eq!(normed.dtype(), dtype);
+                assert_eq!(to_f32(&normed)?, to_f32(&want_normed_rn)?);
+                assert_eq!(to_f32(&normed_s)?, to_f32(&want_normed_rn)?);
+
+                let shared =
+                    try_shared_nvfp4_project_with_policy(&want_normed_rn, &[&*a, &*b_proj], false)?
+                        .unwrap();
+                assert_eq!(to_f32(&a_out)?, to_f32(&shared[0])?);
+                assert_eq!(to_f32(&b_out)?, to_f32(&shared[1])?);
+
+                // Verify close parity against unfused QRmsNorm::forward_of_sum + dense forward.
+                let (want_sum_ops, want_normed_ops) = qrms.forward_of_sum(&x, &res)?;
+                assert!(cosine_sim(&to_f32(&res_out)?, &to_f32(&want_sum_ops)?) > 0.9999);
+                assert!(cosine_sim(&to_f32(&normed)?, &to_f32(&want_normed_ops)?) > 0.9999);
+                assert!(
+                    cosine_sim(&to_f32(&a_out)?, &to_f32(&a.forward(&want_normed_ops)?)?) > 0.96,
+                    "a_out drift dtype={dtype:?} offset={add_unit_offset}"
+                );
+                assert!(
+                    cosine_sim(
+                        &to_f32(&b_out)?,
+                        &to_f32(&b_proj.forward(&want_normed_ops)?)?
+                    ) > 0.96,
+                    "b_out drift dtype={dtype:?} offset={add_unit_offset}"
+                );
+                assert!(
+                    cosine_sim(
+                        &to_f32(&merged_out)?,
+                        &to_f32(&merged.forward(&want_normed_ops)?)?
+                    ) > 0.96,
+                    "merged_out drift dtype={dtype:?} offset={add_unit_offset}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn fused_rms_norm_pair_with_norm_fail_closed_guards() -> Result<()> {
+    let (b, s, k) = (1usize, 3usize, 128usize);
+    let x = Tensor::from_vec(pattern(b * s * k, 811), (b, s, k), &Device::Cpu)?
+        .to_dtype(DType::BF16)?;
+    let res = Tensor::from_vec(pattern(b * s * k, 823), (b, s, k), &Device::Cpu)?
+        .to_dtype(DType::BF16)?;
+    let norm = QRmsNorm::from_weight(Tensor::ones(k, DType::BF16, &Device::Cpu)?, 1e-6);
+
+    let a = nvfp4_layer(64, k, Some(0.5), DType::BF16, 31)?;
+    let b_same = nvfp4_layer(64, k, Some(0.5), DType::BF16, 32)?;
+    let b_diff = nvfp4_layer(64, k, Some(0.25), DType::BF16, 33)?;
+    let b_unquant = unquant_layer(64, k, DType::BF16)?;
+
+    // Production default on CPU (non-SM12x) fails closed.
+    assert!(try_fused_rms_norm_pair_with_norm(
+        &x,
+        Some(&res),
+        NormSpec::from_qrms(&norm),
+        &*a,
+        &*b_same
+    )?
+    .is_none());
+
+    // Mismatched input_scale, non-NVFP4 sibling, mismatched residual shape, or autograd fail closed.
+    assert!(try_fused_rms_norm_pair_with_norm_and_policy(
+        &x,
+        Some(&res),
+        NormSpec::from_qrms(&norm),
+        &*a,
+        &*b_diff,
+        false
+    )?
+    .is_none());
+    assert!(try_fused_rms_norm_pair_with_norm_and_policy(
+        &x,
+        Some(&res),
+        NormSpec::from_qrms(&norm),
+        &*a,
+        &*b_unquant,
+        false
+    )?
+    .is_none());
+    let bad_res = Tensor::zeros((b, s + 1, k), DType::BF16, &Device::Cpu)?;
+    assert!(try_fused_rms_norm_pair_with_norm_and_policy(
+        &x,
+        Some(&bad_res),
+        NormSpec::from_qrms(&norm),
+        &*a,
+        &*b_same,
+        false
+    )?
+    .is_none());
+    let x_var = Var::from_tensor(&x)?;
+    assert!(try_fused_rms_norm_pair_with_norm_and_policy(
+        x_var.as_tensor(),
+        Some(&res),
+        NormSpec::from_qrms(&norm),
+        &*a,
+        &*b_same,
+        false
+    )?
+    .is_none());
+    Ok(())
+}
+
+#[test]
+fn fused_moe_forward_with_nvfp4_norm_matches_unfused_end_to_end() -> Result<()> {
+    use crate::models::quantized_qwen3_5_moe::{Banks, FusedMoe};
+
+    let (b, s, h, inter, experts, topk) = (2usize, 3usize, 128usize, 64usize, 4usize, 2usize);
+    let eps = 1e-6f64;
+    let scale = 0.015f32;
+    let dtype = DType::BF16;
+
+    let x = Tensor::from_vec(pattern(b * s * h, 901), (b, s, h), &Device::Cpu)?.to_dtype(dtype)?;
+    let res =
+        Tensor::from_vec(pattern(b * s * h, 907), (b, s, h), &Device::Cpu)?.to_dtype(dtype)?;
+    let raw_w = Tensor::from_vec(pattern(h, 919), h, &Device::Cpu)?.to_dtype(dtype)?;
+    let norm = QRmsNorm::from_weight((&raw_w + 1.0)?, eps);
+
+    let router = unquant_layer(experts, h, dtype)?;
+    let shared_gate = unquant_layer(1, h, dtype)?;
+
+    // Build stacked NVFP4 routed expert banks (Banks::Quant) with shared gate/up gs.
+    let mut exp_tensors = HashMap::new();
+    for e in 0..experts {
+        for (proj, n, k, seed, in_s) in [
+            ("gate_proj", inter, h, 40 + e, 0.5f32),
+            ("up_proj", inter, h, 50 + e, 0.25f32),
+            ("down_proj", h, inter, 60 + e, 0.5f32),
+        ] {
+            let (wq, ws) = nvfp4_tensors(n, k, seed)?;
+            exp_tensors.insert(format!("{e}.{proj}.weight"), wq);
+            exp_tensors.insert(format!("{e}.{proj}.weight_scale"), ws);
+            exp_tensors.insert(
+                format!("{e}.{proj}.weight_scale_2"),
+                Tensor::new(0.75f32, &Device::Cpu)?,
+            );
+            exp_tensors.insert(
+                format!("{e}.{proj}.input_scale"),
+                Tensor::new(in_s, &Device::Cpu)?,
+            );
+        }
+    }
+    let exp_vb = vb_from_tensors(exp_tensors, dtype, &Device::Cpu)?;
+    let banks_gate = NVFP4Layer::experts(
+        exp_vb.clone(),
+        "gate_proj",
+        &["up_proj"],
+        experts,
+        inter,
+        h,
+        dtype,
+    )?;
+    let banks_up = NVFP4Layer::experts(
+        exp_vb.clone(),
+        "up_proj",
+        &["gate_proj"],
+        experts,
+        inter,
+        h,
+        dtype,
+    )?;
+    let banks_down = NVFP4Layer::experts(exp_vb, "down_proj", &[], experts, h, inter, dtype)?;
+
+    let sh_gate = column_parallel_nvfp4(inter, h, scale, dtype, 71)?;
+    let sh_up = column_parallel_nvfp4(inter, h, scale, dtype, 72)?;
+    let sh_down = row_parallel_nvfp4(h, inter, scale, dtype, 73)?;
+
+    let moe = FusedMoe::from_test_parts(
+        router,
+        Banks::Quant([
+            Arc::new(banks_gate),
+            Arc::new(banks_up),
+            Arc::new(banks_down),
+        ]),
+        shared_gate,
+        sh_gate,
+        sh_up,
+        None,
+        sh_down,
+        topk,
+        dtype,
+    );
+
+    // Production default on CPU fails closed cleanly.
+    assert!(moe
+        .forward_with_nvfp4_norm(&x, Some(&res), NormSpec::from_qrms(&norm), None)?
+        .is_none());
+
+    // CPU reference policy executes fused RMSNorm+residual -> NVFP4 shared expert + router/routed.
+    let (res_out, ffn_fused) = moe
+        .forward_with_nvfp4_norm_with_policy(
+            &x,
+            Some(&res),
+            NormSpec::from_qrms(&norm),
+            None,
+            false,
+        )?
+        .expect("CPU reference FusedMoe::forward_with_nvfp4_norm must engage");
+    let res_out = res_out.expect("residual_out must be present");
+
+    let (want_mid, want_normed) = norm.forward_of_sum(&x, &res)?;
+    let ffn_unfused = moe.forward(&want_normed)?;
+
+    assert!(cosine_sim(&to_f32(&res_out)?, &to_f32(&want_mid)?) > 0.9999);
+    let cos = cosine_sim(&to_f32(&ffn_fused)?, &to_f32(&ffn_unfused)?);
+    assert!(
+        cos > 0.985,
+        "FusedMoe::forward_with_nvfp4_norm cosine={cos} drift vs unfused forward_of_sum+forward"
+    );
+    Ok(())
+}

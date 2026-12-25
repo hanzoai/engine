@@ -429,3 +429,198 @@ fn nvfp4_fused_swiglu_error_and_alignment_guards() -> Result<()> {
     assert!(swiglu_quantize_nvfp4(&g64, &u64, f32::INFINITY, None).is_err());
     Ok(())
 }
+
+#[test]
+fn nvfp4_fused_rmsnorm_with_norm_bit_exact_vs_separate() -> Result<()> {
+    let eps = 1e-6f32;
+    let input_scale = 0.375f32;
+    for dtype in [DType::BF16, DType::F16] {
+        for add_unit_offset in [false, true] {
+            for with_residual in [false, true] {
+                for (m, k) in [(1usize, 64usize), (7, 128), (129, 64)] {
+                    let x = Tensor::from_vec(
+                        make_pattern(m * k, 501 + m as u32),
+                        (m, k),
+                        &Device::Cpu,
+                    )?
+                    .to_dtype(dtype)?;
+                    let res = with_residual
+                        .then(|| {
+                            Tensor::from_vec(
+                                make_pattern(m * k, 607 + k as u32),
+                                (m, k),
+                                &Device::Cpu,
+                            )?
+                            .to_dtype(dtype)
+                        })
+                        .transpose()?;
+                    let raw_w = Tensor::from_vec(make_pattern(k, 709 + k as u32), k, &Device::Cpu)?
+                        .to_dtype(dtype)?;
+                    let eff_w = if add_unit_offset {
+                        (&raw_w + 1.0)?
+                    } else {
+                        raw_w
+                    };
+
+                    let (res_out, normed, pre) = rms_norm_quantize_nvfp4_with_norm(
+                        &x,
+                        res.as_ref(),
+                        &eff_w,
+                        eps,
+                        input_scale,
+                    )?;
+                    assert_eq!(res_out.is_some(), with_residual);
+                    assert_eq!(normed.dims(), &[m, k]);
+                    assert_eq!(normed.dtype(), dtype);
+                    assert_eq!((pre.m(), pre.k(), pre.dtype()), (m, k, dtype));
+                    assert_eq!(pre.input_scale(), input_scale);
+
+                    let x_eff = match &res {
+                        Some(r) => {
+                            let xf = x.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+                            let rf = r.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+                            let sum_rn: Vec<f32> = xf
+                                .iter()
+                                .zip(&rf)
+                                .map(|(a, b)| round_to_dtype(a + b, dtype))
+                                .collect();
+                            let want_res =
+                                Tensor::from_vec(sum_rn, (m, k), &Device::Cpu)?.to_dtype(dtype)?;
+                            assert_eq!(
+                                res_out
+                                    .as_ref()
+                                    .unwrap()
+                                    .to_dtype(DType::F32)?
+                                    .flatten_all()?
+                                    .to_vec1::<f32>()?,
+                                want_res
+                                    .to_dtype(DType::F32)?
+                                    .flatten_all()?
+                                    .to_vec1::<f32>()?,
+                                "residual_out mismatch dtype={dtype:?} offset={add_unit_offset}"
+                            );
+                            want_res
+                        }
+                        None => x.clone(),
+                    };
+
+                    let want_normed = ref_rms_norm(&x_eff, &eff_w, eps)?;
+                    assert_eq!(
+                        normed.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?,
+                        want_normed
+                            .to_dtype(DType::F32)?
+                            .flatten_all()?
+                            .to_vec1::<f32>()?,
+                        "normed mismatch dtype={dtype:?} offset={add_unit_offset} res={with_residual} m={m} k={k}"
+                    );
+
+                    let want_pre = quantize_activations_nvfp4(&want_normed, input_scale)?;
+                    assert_eq!(
+                        pre.packed().flatten_all()?.to_vec1::<u8>()?,
+                        want_pre.packed().flatten_all()?.to_vec1::<u8>()?,
+                        "prequant packed mismatch dtype={dtype:?} offset={add_unit_offset} res={with_residual}"
+                    );
+                    assert_eq!(
+                        pre.scale_swizzled().flatten_all()?.to_vec1::<u8>()?,
+                        want_pre.scale_swizzled().flatten_all()?.to_vec1::<u8>()?,
+                        "prequant swizzled scale mismatch dtype={dtype:?} offset={add_unit_offset} res={with_residual}"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn nvfp4_stacked_gather_forward_prequantized_matches_gather_forward() -> Result<()> {
+    use crate::{NVFP4Layer, QuantMethod};
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    let (experts, n, k, tokens, topk) = (4usize, 32usize, 64usize, 3usize, 2usize);
+    let mut tensors = HashMap::new();
+    for e in 0..experts {
+        for (proj, seed, in_scale) in [("gate_proj", 10 + e, 0.5f32), ("up_proj", 30 + e, 0.25f32)]
+        {
+            let (wq, ws) = make_nvfp4_weight(n, k, seed)?;
+            tensors.insert(format!("{e}.{proj}.weight"), wq);
+            tensors.insert(format!("{e}.{proj}.weight_scale"), ws);
+            tensors.insert(
+                format!("{e}.{proj}.weight_scale_2"),
+                Tensor::new(0.75f32, &Device::Cpu)?,
+            );
+            tensors.insert(
+                format!("{e}.{proj}.input_scale"),
+                Tensor::new(in_scale, &Device::Cpu)?,
+            );
+        }
+    }
+    let path = std::env::temp_dir().join(format!(
+        "hanzo-nvfp4-stacked-prequant-{}.safetensors",
+        std::process::id()
+    ));
+    hanzo_ml::safetensors::save(&tensors, &path)?;
+    let vb = unsafe {
+        crate::ShardedSafeTensors::sharded(
+            &[&path],
+            DType::BF16,
+            &Device::Cpu,
+            None,
+            Arc::new(|_| true),
+        )?
+    };
+    let _ = std::fs::remove_file(&path);
+
+    let gate = NVFP4Layer::experts(
+        vb.clone(),
+        "gate_proj",
+        &["up_proj"],
+        experts,
+        n,
+        k,
+        DType::BF16,
+    )?;
+    let up = NVFP4Layer::experts(vb, "up_proj", &["gate_proj"], experts, n, k, DType::BF16)?;
+    let g_nv = gate
+        .as_nvfp4()
+        .expect("stacked gate must expose NVFP4Layer");
+    let u_nv = up.as_nvfp4().expect("stacked up must expose NVFP4Layer");
+    let gs = g_nv.stacked_activation_gs().expect("stacked gs must exist");
+    assert_eq!(
+        Some(gs.to_bits()),
+        u_nv.stacked_activation_gs().map(f32::to_bits)
+    );
+
+    let x = Tensor::from_vec(make_pattern(tokens * k, 911), (tokens, k), &Device::Cpu)?
+        .to_dtype(DType::BF16)?;
+    let ids = Tensor::from_vec(vec![0u32, 2, 1, 3, 2, 0], (tokens, topk), &Device::Cpu)?;
+
+    let (codes, scales) = crate::quantize::nvfp4(&x, gs)?;
+    let g_pre = g_nv.gather_forward_prequantized(&codes, &scales, &ids, false, DType::BF16)?;
+    let u_pre = u_nv.gather_forward_prequantized(&codes, &scales, &ids, false, DType::BF16)?;
+    let g_ref = gate.gather_forward(&x, &ids)?;
+    let u_ref = up.gather_forward(&x, &ids)?;
+
+    assert_eq!(
+        g_pre
+            .to_dtype(DType::F32)?
+            .flatten_all()?
+            .to_vec1::<f32>()?,
+        g_ref
+            .to_dtype(DType::F32)?
+            .flatten_all()?
+            .to_vec1::<f32>()?,
+    );
+    assert_eq!(
+        u_pre
+            .to_dtype(DType::F32)?
+            .flatten_all()?
+            .to_vec1::<f32>()?,
+        u_ref
+            .to_dtype(DType::F32)?
+            .flatten_all()?
+            .to_vec1::<f32>()?,
+    );
+    Ok(())
+}

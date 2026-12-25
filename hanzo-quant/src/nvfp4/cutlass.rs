@@ -16,7 +16,10 @@ use hanzo_ml::{CudaDevice, CudaStorage, DType, Device, Result, Shape, Storage, T
 use crate::dispatch::{gpu_caps, CompiledKernelSet, CutlassSm12x, Nvfp4CutlassTile};
 use crate::utils::slice_ptr;
 
-pub use super::fused::{rms_norm_quantize_nvfp4, swiglu_quantize_nvfp4, PreQuantizedNvfp4Input};
+pub use super::fused::{
+    rms_norm_quantize_nvfp4, rms_norm_quantize_nvfp4_with_norm, swiglu_quantize_nvfp4,
+    PreQuantizedNvfp4Input,
+};
 
 /// The block-scaled collective reads K in groups this wide.
 const K_GRANULE: usize = 64;
@@ -80,6 +83,7 @@ struct RmsNormQuantLaunch {
     x: *mut c_void,
     residual: *const c_void,
     weight: *const c_void,
+    norm_out: *mut c_void,
     a_packed: *mut c_void,
     a_scale_swizzled: *mut c_void,
     a_scale_bytes: usize,
@@ -651,6 +655,36 @@ pub(crate) fn rms_norm_quantize_cuda(
     eps: f32,
     input_scale: f32,
 ) -> Result<PreQuantizedNvfp4Input> {
+    let (_, pre) = rms_norm_quantize_cuda_inner(x, residual, weight, eps, input_scale, false)?;
+    Ok(pre)
+}
+
+/// Variant of [`rms_norm_quantize_cuda`] that also writes the exact `RN_dtype` normalized
+/// activation tensor in the same register pass (for MoE router + routed expert reuse).
+pub(crate) fn rms_norm_quantize_with_norm_cuda(
+    x: &Tensor,
+    residual: Option<&Tensor>,
+    weight: &Tensor,
+    eps: f32,
+    input_scale: f32,
+) -> Result<(Option<Tensor>, Tensor, PreQuantizedNvfp4Input)> {
+    let (normed, pre) = rms_norm_quantize_cuda_inner(x, residual, weight, eps, input_scale, true)?;
+    let res_out = pre.residual_out().cloned();
+    Ok((
+        res_out,
+        normed.expect("rms_norm_quantize_with_norm_cuda must produce norm_out"),
+        pre,
+    ))
+}
+
+fn rms_norm_quantize_cuda_inner(
+    x: &Tensor,
+    residual: Option<&Tensor>,
+    weight: &Tensor,
+    eps: f32,
+    input_scale: f32,
+    write_norm: bool,
+) -> Result<(Option<Tensor>, PreQuantizedNvfp4Input)> {
     let Device::Cuda(dev) = x.device().clone() else {
         hanzo_ml::bail!("NVFP4 fused RMSNorm quantize needs a CUDA tensor");
     };
@@ -673,13 +707,13 @@ pub(crate) fn rms_norm_quantize_cuda(
     let weight_contig = weight.contiguous()?;
 
     let a_scale_bytes = unsafe { nvfp4_quantize_scale_bytes(m as i32, k as i32) };
-    // Kernel overwrites every byte of a_packed, zeroes all padded scale slots, and writes
-    // activation_global on-device: zero cuMemset, zero HtoD memcpy, 100% CUDA-graph safe.
+    // Kernel overwrites every byte of a_packed (and optional norm_out), zeroes all padded scale
+    // slots, and writes activation_global on-device: zero cuMemset, zero HtoD, CUDA-graph safe.
     let a_packed = unsafe { dev.alloc::<u8>(m * k / 2) }?;
     let a_scale = unsafe { dev.alloc::<u8>(a_scale_bytes) }?;
     let activation_global = unsafe { dev.alloc::<f32>(1) }?;
 
-    {
+    let norm_tensor = {
         let x_storage = x_contig.storage_and_layout().0;
         let w_storage = weight_contig.storage_and_layout().0;
         let r_storage = residual_contig.as_ref().map(|r| r.storage_and_layout().0);
@@ -715,27 +749,44 @@ pub(crate) fn rms_norm_quantize_cuda(
                 let r_ptr = r_binding
                     .as_ref()
                     .map_or(std::ptr::null(), |(ptr, _)| *ptr as *const c_void);
-
-                let launch = RmsNormQuantLaunch {
-                    m: m as i32,
-                    k: k as i32,
-                    dtype: code,
-                    eps,
-                    input_scale,
-                    x: x_ptr as *mut c_void,
-                    residual: r_ptr,
-                    weight: w_ptr as *const c_void,
-                    a_packed: a_ptr as *mut c_void,
-                    a_scale_swizzled: as_ptr as *mut c_void,
-                    a_scale_bytes,
-                    activation_global_out: ag_ptr as *mut f32,
-                    stream: cu_stream,
+                let norm_buf = if write_norm {
+                    Some(unsafe { dev.alloc::<$ty>(m * k) }?)
+                } else {
+                    None
                 };
-                check(
-                    target,
-                    unsafe { ffi_rms_norm_quant(target, &launch) },
-                    "rms_norm_quant",
-                )?;
+                {
+                    let norm_binding = norm_buf.as_ref().map(|b| slice_ptr(b, 0));
+                    let norm_ptr = norm_binding
+                        .as_ref()
+                        .map_or(std::ptr::null_mut(), |(ptr, _)| *ptr as *mut c_void);
+                    let launch = RmsNormQuantLaunch {
+                        m: m as i32,
+                        k: k as i32,
+                        dtype: code,
+                        eps,
+                        input_scale,
+                        x: x_ptr as *mut c_void,
+                        residual: r_ptr,
+                        weight: w_ptr as *const c_void,
+                        norm_out: norm_ptr,
+                        a_packed: a_ptr as *mut c_void,
+                        a_scale_swizzled: as_ptr as *mut c_void,
+                        a_scale_bytes,
+                        activation_global_out: ag_ptr as *mut f32,
+                        stream: cu_stream,
+                    };
+                    check(
+                        target,
+                        unsafe { ffi_rms_norm_quant(target, &launch) },
+                        "rms_norm_quant",
+                    )?;
+                }
+                norm_buf.map(|buf| {
+                    Tensor::from((
+                        Storage::Cuda(CudaStorage::wrap_cuda_slice(buf, dev.clone())),
+                        Shape::from((m, k)),
+                    ))
+                })
             }};
         }
 
@@ -743,26 +794,29 @@ pub(crate) fn rms_norm_quantize_cuda(
             DType::BF16 => launch_fused!(bf16),
             _ => launch_fused!(f16),
         }
-    }
+    };
 
-    Ok(PreQuantizedNvfp4Input::from_parts(
-        Tensor::from((
-            Storage::Cuda(CudaStorage::wrap_cuda_slice(a_packed, dev.clone())),
-            Shape::from((m, k / 2)),
-        )),
-        Tensor::from((
-            Storage::Cuda(CudaStorage::wrap_cuda_slice(a_scale, dev.clone())),
-            Shape::from(a_scale_bytes),
-        )),
-        Tensor::from((
-            Storage::Cuda(CudaStorage::wrap_cuda_slice(activation_global, dev.clone())),
-            Shape::from(1),
-        )),
-        residual.map(|_| x_contig),
-        m,
-        k,
-        input_scale,
-        dtype,
+    Ok((
+        norm_tensor,
+        PreQuantizedNvfp4Input::from_parts(
+            Tensor::from((
+                Storage::Cuda(CudaStorage::wrap_cuda_slice(a_packed, dev.clone())),
+                Shape::from((m, k / 2)),
+            )),
+            Tensor::from((
+                Storage::Cuda(CudaStorage::wrap_cuda_slice(a_scale, dev.clone())),
+                Shape::from(a_scale_bytes),
+            )),
+            Tensor::from((
+                Storage::Cuda(CudaStorage::wrap_cuda_slice(activation_global, dev.clone())),
+                Shape::from(1),
+            )),
+            residual.map(|_| x_contig),
+            m,
+            k,
+            input_scale,
+            dtype,
+        ),
     ))
 }
 

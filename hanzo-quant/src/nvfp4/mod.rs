@@ -27,7 +27,8 @@ use crate::{
 
 pub use fused::{
     matmul_prequantized, quantize_activations_nvfp4, quantize_activations_nvfp4_with_global,
-    rms_norm_quantize_nvfp4, swiglu_quantize_nvfp4, PreQuantizedNvfp4Input,
+    rms_norm_quantize_nvfp4, rms_norm_quantize_nvfp4_with_norm, swiglu_quantize_nvfp4,
+    PreQuantizedNvfp4Input,
 };
 pub use ops::{nvfp4_dequantize, FP4_E2M1_LUT, NVFP4_BLOCK_SIZE};
 
@@ -920,48 +921,15 @@ impl QuantMethod for NVFP4Layer {
     /// quantized per row with the bank's global scale, W4A4 in the scaled domain, alpha per
     /// expert, [T, topk, N] in the input's dtype.
     fn gather_forward_raw(&self, x: &Tensor, indices: &Tensor) -> Result<Tensor> {
-        let Weight::Stacked {
-            q,
-            scale,
-            alpha,
-            gs,
-            ..
-        } = &self.weight
-        else {
-            hanzo_ml::bail!("NVFP4 gather_forward needs a stacked expert bank");
-        };
+        let gs = self.stacked_activation_gs().ok_or_else(|| {
+            hanzo_ml::Error::Msg("NVFP4 gather_forward needs a stacked expert bank".into())
+        })?;
         let k = x.dim(hanzo_ml::D::Minus1)?;
         let tokens = indices.dim(0)?;
         let rows = x.elem_count() / k;
         let input_has_topk_dim = rows > tokens;
-        let (codes, scales) = crate::quantize::nvfp4(&x.reshape((rows, k))?, *gs)?;
-        let y = match x.device() {
-            #[cfg(feature = "cuda")]
-            Device::Cuda(_) => ops::nvfp4_moe_gemm(
-                &codes,
-                &scales,
-                q,
-                scale,
-                alpha,
-                indices,
-                input_has_topk_dim,
-                x.dtype(),
-            )?,
-            _ => ops::nvfp4_moe_reference(
-                &codes,
-                &scales,
-                q,
-                scale,
-                alpha,
-                indices,
-                input_has_topk_dim,
-                x.dtype(),
-            )?,
-        };
-        match &self.bias {
-            Some(bias) => y.broadcast_add(bias),
-            None => Ok(y),
-        }
+        let (codes, scales) = crate::quantize::nvfp4(&x.reshape((rows, k))?, gs)?;
+        self.gather_forward_prequantized(&codes, &scales, indices, input_has_topk_dim, x.dtype())
     }
 
     fn quantized_act_type(&self) -> Option<DType> {
@@ -1145,6 +1113,61 @@ impl NVFP4Layer {
         match &self.bias {
             Some(bias) => out.broadcast_add(bias),
             None => Ok(out),
+        }
+    }
+
+    /// Global activation quantization scale `gs = 1.0 / input_scale` for a stacked NVFP4 expert
+    /// bank (`Weight::Stacked`), or `None` for dense layers.
+    pub fn stacked_activation_gs(&self) -> Option<f32> {
+        match &self.weight {
+            Weight::Stacked { gs, .. } if gs.is_finite() && *gs > 0.0 => Some(*gs),
+            _ => None,
+        }
+    }
+
+    /// Run a stacked NVFP4 expert bank directly on pre-quantized linear `(codes, scales)` produced
+    /// by `crate::quantize::nvfp4`, sharing one activation quantization across sibling `gate`/`up`
+    /// routed banks on adapted `Banks::Quant` MoE layers.
+    pub fn gather_forward_prequantized(
+        &self,
+        codes: &Tensor,
+        scales: &Tensor,
+        indices: &Tensor,
+        input_has_topk_dim: bool,
+        out_dtype: DType,
+    ) -> Result<Tensor> {
+        let Weight::Stacked {
+            q, scale, alpha, ..
+        } = &self.weight
+        else {
+            hanzo_ml::bail!("NVFP4 gather_forward_prequantized needs a stacked expert bank");
+        };
+        let y = match codes.device() {
+            #[cfg(feature = "cuda")]
+            Device::Cuda(_) => ops::nvfp4_moe_gemm(
+                codes,
+                scales,
+                q,
+                scale,
+                alpha,
+                indices,
+                input_has_topk_dim,
+                out_dtype,
+            )?,
+            _ => ops::nvfp4_moe_reference(
+                codes,
+                scales,
+                q,
+                scale,
+                alpha,
+                indices,
+                input_has_topk_dim,
+                out_dtype,
+            )?,
+        };
+        match &self.bias {
+            Some(bias) => y.broadcast_add(bias),
+            None => Ok(y),
         }
     }
 

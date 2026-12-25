@@ -8,8 +8,8 @@
 
 use hanzo_ml::{DType, Result, Tensor};
 use hanzo_quant::{
-    quantize_activations_nvfp4_with_global, rms_norm_quantize_nvfp4, swiglu_quantize_nvfp4,
-    PreQuantizedNvfp4Input, QuantMethod,
+    quantize_activations_nvfp4_with_global, rms_norm_quantize_nvfp4,
+    rms_norm_quantize_nvfp4_with_norm, swiglu_quantize_nvfp4, PreQuantizedNvfp4Input, QuantMethod,
 };
 
 use crate::layers::{GemmaRmsNorm, QRmsNorm, RmsNorm};
@@ -124,13 +124,13 @@ fn run_prequant_projs(
     Ok(outs)
 }
 
-pub(crate) fn try_fused_rms_norm_project_with_policy(
+fn validate_fused_rms_norm_inputs(
     x: &Tensor,
     residual: Option<&Tensor>,
     norm: NormSpec<'_>,
     projs: &[&dyn QuantMethod],
     require_native: bool,
-) -> Result<Option<(Option<Tensor>, Vec<Tensor>)>> {
+) -> Result<Option<(usize, usize, Vec<usize>, f32)>> {
     if x.track_op() || residual.is_some_and(Tensor::track_op) {
         return Ok(None);
     }
@@ -154,7 +154,21 @@ pub(crate) fn try_fused_rms_norm_project_with_policy(
             return Ok(None);
         }
     }
+    Ok(Some((m, k, leading, scale)))
+}
 
+pub(crate) fn try_fused_rms_norm_project_with_policy(
+    x: &Tensor,
+    residual: Option<&Tensor>,
+    norm: NormSpec<'_>,
+    projs: &[&dyn QuantMethod],
+    require_native: bool,
+) -> Result<Option<(Option<Tensor>, Vec<Tensor>)>> {
+    let Some((m, k, leading, scale)) =
+        validate_fused_rms_norm_inputs(x, residual, norm, projs, require_native)?
+    else {
+        return Ok(None);
+    };
     let x_2d = x.contiguous()?.reshape((m, k))?;
     let res_2d = match residual {
         Some(res) => Some(res.contiguous()?.reshape((m, k))?),
@@ -167,6 +181,34 @@ pub(crate) fn try_fused_rms_norm_project_with_policy(
         None => None,
     };
     Ok(Some((residual_out, outs)))
+}
+
+pub(crate) fn try_fused_rms_norm_project_with_norm_and_policy(
+    x: &Tensor,
+    residual: Option<&Tensor>,
+    norm: NormSpec<'_>,
+    projs: &[&dyn QuantMethod],
+    require_native: bool,
+) -> Result<Option<(Option<Tensor>, Tensor, Vec<Tensor>)>> {
+    let Some((m, k, leading, scale)) =
+        validate_fused_rms_norm_inputs(x, residual, norm, projs, require_native)?
+    else {
+        return Ok(None);
+    };
+    let x_2d = x.contiguous()?.reshape((m, k))?;
+    let res_2d = match residual {
+        Some(res) => Some(res.contiguous()?.reshape((m, k))?),
+        None => None,
+    };
+    let (res_out_2d, normed_2d, pre) =
+        rms_norm_quantize_nvfp4_with_norm(&x_2d, res_2d.as_ref(), norm.weight, norm.eps, scale)?;
+    let outs = run_prequant_projs(&pre, projs, &leading)?;
+    let residual_out = match res_out_2d {
+        Some(r) => Some(r.reshape(x.dims())?),
+        None => None,
+    };
+    let normed = normed_2d.reshape(x.dims())?;
+    Ok(Some((residual_out, normed, outs)))
 }
 
 pub(crate) fn try_shared_nvfp4_project_with_policy(
@@ -237,6 +279,66 @@ pub(crate) fn try_fused_rms_norm_pair(
     let b_out = outs.pop().unwrap();
     let a_out = outs.pop().unwrap();
     Ok(Some((res_out, a_out, b_out)))
+}
+
+pub(crate) fn try_fused_rms_norm_pair_with_norm_and_policy(
+    x: &Tensor,
+    residual: Option<&Tensor>,
+    norm: NormSpec<'_>,
+    a: &dyn QuantMethod,
+    b: &dyn QuantMethod,
+    require_native: bool,
+) -> Result<Option<(Option<Tensor>, Tensor, Tensor, Tensor)>> {
+    let Some((res_out, normed, mut outs)) = try_fused_rms_norm_project_with_norm_and_policy(
+        x,
+        residual,
+        norm,
+        &[a, b],
+        require_native,
+    )?
+    else {
+        return Ok(None);
+    };
+    let b_out = outs.pop().unwrap();
+    let a_out = outs.pop().unwrap();
+    Ok(Some((res_out, normed, a_out, b_out)))
+}
+
+/// Fused `RMSNorm (+ residual) -> (normed, NVFP4) -> (a_out, b_out)` on SM12x.
+///
+/// Produces BOTH the exact `RN_dtype` `normed` activation (for MoE router + routed experts) AND
+/// two pre-quantized NVFP4 projections (e.g. `shared_gate_proj`, `shared_up_proj`) in ONE fused
+/// RMSNorm launch + 2 pre-quantized GEMMs.
+#[allow(dead_code)]
+pub(crate) fn try_fused_rms_norm_pair_with_norm(
+    x: &Tensor,
+    residual: Option<&Tensor>,
+    norm: NormSpec<'_>,
+    a: &dyn QuantMethod,
+    b: &dyn QuantMethod,
+) -> Result<Option<(Option<Tensor>, Tensor, Tensor, Tensor)>> {
+    try_fused_rms_norm_pair_with_norm_and_policy(x, residual, norm, a, b, true)
+}
+
+pub(crate) fn try_fused_rms_norm_single_with_norm_and_policy(
+    x: &Tensor,
+    residual: Option<&Tensor>,
+    norm: NormSpec<'_>,
+    proj: &dyn QuantMethod,
+    require_native: bool,
+) -> Result<Option<(Option<Tensor>, Tensor, Tensor)>> {
+    let Some((res_out, normed, mut outs)) = try_fused_rms_norm_project_with_norm_and_policy(
+        x,
+        residual,
+        norm,
+        &[proj],
+        require_native,
+    )?
+    else {
+        return Ok(None);
+    };
+    let out = outs.pop().unwrap();
+    Ok(Some((res_out, normed, out)))
 }
 
 pub(crate) fn try_fused_rms_norm_quad(

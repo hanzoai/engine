@@ -246,11 +246,69 @@ pub fn rms_norm_quantize_nvfp4(
         }
     }
 
-    rms_norm_quantize_nvfp4_cpu(x, residual, weight, m, k, dtype, eps, input_scale)
+    let (_, pre) = rms_norm_quantize_nvfp4_cpu_inner(
+        x,
+        residual,
+        weight,
+        m,
+        k,
+        dtype,
+        eps,
+        input_scale,
+        false,
+    )?;
+    Ok(pre)
+}
+
+/// Fused `RMSNorm (+ optional in-place residual add x += residual) -> (norm_out, NVFP4 prequant)`.
+///
+/// Emits BOTH the exact `RN_dtype` normalized BF16/FP16 activation `normed` AND the swizzled
+/// [`PreQuantizedNvfp4Input`] in a single register pass, returning `(res_out, normed, prequant)`.
+/// Used by MoE blocks where the router/routed experts consume `normed` while the shared expert
+/// consumes `prequant` without re-reading or re-quantizing activations.
+pub fn rms_norm_quantize_nvfp4_with_norm(
+    x: &Tensor,
+    residual: Option<&Tensor>,
+    weight: &Tensor,
+    eps: f32,
+    input_scale: f32,
+) -> Result<(Option<Tensor>, Tensor, PreQuantizedNvfp4Input)> {
+    let (m, k, dtype) = validate_rms_norm_quant_args(x, residual, weight, eps, input_scale)?;
+
+    #[cfg(all(feature = "cuda", has_nvfp4_cutlass_kernels))]
+    if let Device::Cuda(dev) = x.device() {
+        if super::cutlass::device_supported(dev) {
+            return super::cutlass::rms_norm_quantize_with_norm_cuda(
+                x,
+                residual,
+                weight,
+                eps,
+                input_scale,
+            );
+        }
+    }
+
+    let (normed, pre) = rms_norm_quantize_nvfp4_cpu_inner(
+        x,
+        residual,
+        weight,
+        m,
+        k,
+        dtype,
+        eps,
+        input_scale,
+        true,
+    )?;
+    let res_out = pre.residual_out().cloned();
+    Ok((
+        res_out,
+        normed.expect("rms_norm_quantize_nvfp4_with_norm must produce normed tensor"),
+        pre,
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
-fn rms_norm_quantize_nvfp4_cpu(
+fn rms_norm_quantize_nvfp4_cpu_inner(
     x: &Tensor,
     residual: Option<&Tensor>,
     weight: &Tensor,
@@ -259,7 +317,8 @@ fn rms_norm_quantize_nvfp4_cpu(
     dtype: DType,
     eps: f32,
     input_scale: f32,
-) -> Result<PreQuantizedNvfp4Input> {
+    write_norm: bool,
+) -> Result<(Option<Tensor>, PreQuantizedNvfp4Input)> {
     let dev = x.device().clone();
     let to_f32_vec = |t: &Tensor| -> Result<Vec<f32>> {
         t.to_device(&Device::Cpu)?
@@ -280,6 +339,7 @@ fn rms_norm_quantize_nvfp4_cpu(
     let mut packed = vec![0u8; m * k / 2];
     let mut scale_swizzled = vec![0u8; scale_bytes];
     let mut updated_x_f32 = res_f32.as_ref().map(|_| vec![0.0f32; m * k]);
+    let mut norm_out_f32 = write_norm.then(|| vec![0.0f32; m * k]);
     let mut row_buf = vec![0.0f32; k];
 
     for row in 0..m {
@@ -307,6 +367,9 @@ fn rms_norm_quantize_nvfp4_cpu(
             let mut amax = 0.0f32;
             for j in 0..NVFP4_BLOCK_SIZE {
                 let y_q = round_to_dtype((row_buf[base + j] * inv_rms) * w_f32[base + j], dtype);
+                if let Some(out) = norm_out_f32.as_deref_mut() {
+                    out[row_off + base + j] = y_q;
+                }
                 normed[j] = y_q;
                 amax = amax.max(y_q.abs());
             }
@@ -328,16 +391,27 @@ fn rms_norm_quantize_nvfp4_cpu(
         ),
         None => None,
     };
+    let norm_out = match norm_out_f32 {
+        Some(vals) => Some(
+            Tensor::from_vec(vals, (m, k), &Device::Cpu)?
+                .to_dtype(dtype)?
+                .to_device(&dev)?,
+        ),
+        None => None,
+    };
 
-    Ok(PreQuantizedNvfp4Input::from_parts(
-        Tensor::from_vec(packed, (m, k / 2), &Device::Cpu)?.to_device(&dev)?,
-        Tensor::from_vec(scale_swizzled, scale_bytes, &Device::Cpu)?.to_device(&dev)?,
-        Tensor::from_vec(vec![input_scale], 1, &Device::Cpu)?.to_device(&dev)?,
-        residual_out,
-        m,
-        k,
-        input_scale,
-        dtype,
+    Ok((
+        norm_out,
+        PreQuantizedNvfp4Input::from_parts(
+            Tensor::from_vec(packed, (m, k / 2), &Device::Cpu)?.to_device(&dev)?,
+            Tensor::from_vec(scale_swizzled, scale_bytes, &Device::Cpu)?.to_device(&dev)?,
+            Tensor::from_vec(vec![input_scale], 1, &Device::Cpu)?.to_device(&dev)?,
+            residual_out,
+            m,
+            k,
+            input_scale,
+            dtype,
+        ),
     ))
 }
 

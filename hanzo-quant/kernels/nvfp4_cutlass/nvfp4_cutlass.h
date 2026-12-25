@@ -75,6 +75,7 @@ typedef struct hanzo_nvfp4_rms_norm_quant_launch {
   void *x;
   const void *residual;
   const void *weight;
+  void *norm_out;
   void *a_packed;
   void *a_scale_swizzled;
   size_t a_scale_bytes;
@@ -124,9 +125,11 @@ int HANZO_NVFP4_SYM(hanzo_nvfp4_gemm_prequant)(
 
 // Fused RMSNorm (+ optional in-place residual add x += residual) -> NVFP4 E2M1
 // activation quantization with swizzled E4M3 block-16 scales (exact e2m1.cuh
-// formula). Zero host syncs, CUDA-graph safe, zeroes padded scale slots.
-// Align a_packed/a_scale_swizzled to 16 bytes; optional activation_global_out
-// receives input_scale on-device without a host-to-device memcpy.
+// formula). Optional norm_out (16-byte aligned, distinct from x/residual/weight)
+// receives the exact RN_dtype normalized activation in the same register pass
+// (null = skipped with zero overhead). Zero host syncs, CUDA-graph safe, zeroes
+// padded scale slots. Align a_packed/a_scale_swizzled to 16 bytes; optional
+// activation_global_out receives input_scale on-device without HtoD memcpy.
 int HANZO_NVFP4_SYM(hanzo_nvfp4_rms_norm_quant)(
     const hanzo_nvfp4_rms_norm_quant_launch *launch);
 

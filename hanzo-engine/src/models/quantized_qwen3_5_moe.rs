@@ -1623,11 +1623,53 @@ impl FusedMoe {
                     }
                     out
                 } else {
-                    let mut g = gate.gather_forward(gate_in, &ids)?;
+                    let (mut g, mut u) =
+                        if let (Some(g_nv), Some(u_nv)) = (gate.as_nvfp4(), up.as_nvfp4()) {
+                            let shared_gs = (!gate_in.track_op()
+                                && self.gate_exps_had.is_some() == self.up_exps_had.is_some())
+                            .then(|| {
+                                let gs_g = g_nv.stacked_activation_gs()?;
+                                let gs_u = u_nv.stacked_activation_gs()?;
+                                (gs_g.to_bits() == gs_u.to_bits()).then_some(gs_g)
+                            })
+                            .flatten();
+                            if let Some(gs) = shared_gs {
+                                let k = gate_in.dim(D::Minus1)?;
+                                let rows = gate_in.elem_count() / k;
+                                let input_has_topk_dim = rows > ids.dim(0)?;
+                                let (codes, scales) =
+                                    hanzo_quant::quantize::nvfp4(&gate_in.reshape((rows, k))?, gs)?;
+                                (
+                                    g_nv.gather_forward_prequantized(
+                                        &codes,
+                                        &scales,
+                                        &ids,
+                                        input_has_topk_dim,
+                                        gate_in.dtype(),
+                                    )?,
+                                    u_nv.gather_forward_prequantized(
+                                        &codes,
+                                        &scales,
+                                        &ids,
+                                        input_has_topk_dim,
+                                        up_in.dtype(),
+                                    )?,
+                                )
+                            } else {
+                                (
+                                    gate.gather_forward(gate_in, &ids)?,
+                                    up.gather_forward(up_in, &ids)?,
+                                )
+                            }
+                        } else {
+                            (
+                                gate.gather_forward(gate_in, &ids)?,
+                                up.gather_forward(up_in, &ids)?,
+                            )
+                        };
                     if let Some(d) = gate_delta {
                         g = (g + d.apply_routed(gate_in, &ids)?)?;
                     }
-                    let mut u = up.gather_forward(up_in, &ids)?;
                     if let Some(d) = up_delta {
                         u = (u + d.apply_routed(up_in, &ids)?)?;
                     }
@@ -1817,6 +1859,20 @@ impl FusedMoe {
                 self.shared_up_proj.forward(up_in)?,
             )
         };
+        self.finish_shared_from_gu(xs, g, u, batch, seq_len, deltas)
+    }
+
+    fn finish_shared_from_gu(
+        &self,
+        xs: &Tensor,
+        g: Tensor,
+        u: Tensor,
+        batch: usize,
+        seq_len: usize,
+        deltas: Option<(usize, &[crate::models::zen7_adapters::RowDeltaStack])>,
+    ) -> Result<Tensor> {
+        use hanzo_quant::CompressedDeltaTarget;
+
         let g = Self::apply_2d_batch_compressed_delta(
             xs,
             g,
@@ -1921,6 +1977,138 @@ impl FusedMoe {
         )?
         .to_dtype(dtype)?;
         out.broadcast_mul(&gate)
+    }
+
+    /// Fused `post_attention_layernorm (+ residual) -> NVFP4` for MoE blocks on Blackwell SM12x.
+    ///
+    /// Computes `(res_out, normed, shared_gate_out, shared_up_out)` in ONE fused
+    /// `RMSNorm (+ residual) -> NVFP4` launch + shared-expert pre-quantized GEMM(s), completes
+    /// the shared expert via `try_fused_swiglu_nvfp4_down` when eligible, and runs router +
+    /// routed experts on `normed` passing the pre-computed `shared` tensor. Fails closed
+    /// (`Ok(None)`) without mutating `attn_out` whenever any guard is unmet.
+    pub(crate) fn forward_with_nvfp4_norm(
+        &self,
+        attn_out: &Tensor,
+        residual: Option<&Tensor>,
+        norm: crate::models::zen6_nvfp4_fused::NormSpec<'_>,
+        adapter: Option<(
+            usize,
+            &crate::models::zen7_adapters::LoadedSwitchLinearAdapter,
+        )>,
+    ) -> Result<Option<(Option<Tensor>, Tensor)>> {
+        self.forward_with_nvfp4_norm_with_policy(attn_out, residual, norm, adapter, true)
+    }
+
+    pub(crate) fn forward_with_nvfp4_norm_with_policy(
+        &self,
+        attn_out: &Tensor,
+        residual: Option<&Tensor>,
+        norm: crate::models::zen6_nvfp4_fused::NormSpec<'_>,
+        adapter: Option<(
+            usize,
+            &crate::models::zen7_adapters::LoadedSwitchLinearAdapter,
+        )>,
+        require_native: bool,
+    ) -> Result<Option<(Option<Tensor>, Tensor)>> {
+        if self.shexp_gate_had.is_some() || self.shexp_up_had.is_some() {
+            return Ok(None);
+        }
+        let Ok((batch, seq_len, hidden_dim)) = attn_out.dims3() else {
+            return Ok(None);
+        };
+        let original_dtype = attn_out.dtype();
+        let (res_out, normed, g_2d, u_2d) = if let Some(ref gate_up) = self.shared_gate_up_proj {
+            let Some((res_out, normed, gu)) =
+                crate::models::zen6_nvfp4_fused::try_fused_rms_norm_single_with_norm_and_policy(
+                    attn_out,
+                    residual,
+                    norm,
+                    &**gate_up,
+                    require_native,
+                )?
+            else {
+                return Ok(None);
+            };
+            let gu_2d = gu.reshape((batch * seq_len, gu.dim(D::Minus1)?))?;
+            let half = gu_2d.dim(1)? / 2;
+            (
+                res_out,
+                normed,
+                gu_2d.narrow(1, 0, half)?,
+                gu_2d.narrow(1, half, half)?,
+            )
+        } else {
+            let Some((res_out, normed, g, u)) =
+                crate::models::zen6_nvfp4_fused::try_fused_rms_norm_pair_with_norm_and_policy(
+                    attn_out,
+                    residual,
+                    norm,
+                    &*self.shared_gate_proj,
+                    &*self.shared_up_proj,
+                    require_native,
+                )?
+            else {
+                return Ok(None);
+            };
+            let g_2d = g.reshape((batch * seq_len, g.dim(D::Minus1)?))?;
+            let u_2d = u.reshape((batch * seq_len, u.dim(D::Minus1)?))?;
+            (res_out, normed, g_2d, u_2d)
+        };
+
+        let normed_2d = normed.reshape((batch * seq_len, hidden_dim))?;
+        let shared = self.finish_shared_from_gu(&normed_2d, g_2d, u_2d, batch, seq_len, None)?;
+        let xs_rot = match self.gate_exps_had.as_ref().or(self.up_exps_had.as_ref()) {
+            Some(had) => Some(had.forward(&normed_2d)?),
+            None => None,
+        };
+        let logits = self.logits_batched(&normed_2d, batch, seq_len)?;
+        let (ids, weights) = self.route(&logits)?;
+        let out = self.experts_with_rot(
+            &normed_2d,
+            xs_rot.as_ref(),
+            &ids,
+            &weights,
+            Some(&shared),
+            adapter,
+        )?;
+        let ffn_out = out
+            .reshape((batch, seq_len, hidden_dim))?
+            .to_dtype(original_dtype)?;
+        Ok(Some((res_out, ffn_out)))
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_test_parts(
+        gate: Arc<dyn QuantMethod>,
+        banks: Banks,
+        shared_gate: Arc<dyn QuantMethod>,
+        shared_gate_proj: Arc<dyn QuantMethod>,
+        shared_up_proj: Arc<dyn QuantMethod>,
+        shared_gate_up_proj: Option<Arc<dyn QuantMethod>>,
+        shared_down_proj: Arc<dyn QuantMethod>,
+        num_experts_per_tok: usize,
+        router_dtype: DType,
+    ) -> Self {
+        Self {
+            gate: Gemm::Quant(gate),
+            banks,
+            shared_gate: Gemm::Quant(shared_gate),
+            shared_gate_proj,
+            shared_up_proj,
+            shared_gate_up_proj,
+            shared_down_proj,
+            norm_topk_prob: true,
+            num_experts_per_tok,
+            layer: 0,
+            router_dtype,
+            gate_exps_had: None,
+            up_exps_had: None,
+            down_exps_had: None,
+            shexp_gate_had: None,
+            shexp_up_had: None,
+            shexp_down_had: None,
+        }
     }
 
     pub(crate) fn forward(&self, xs: &Tensor) -> Result<Tensor> {
@@ -5068,6 +5256,17 @@ impl DecoderLayer {
             )? {
                 return ffn_out + x_mid;
             }
+        } else if let MoeOrMlp::FusedMoe(ref moe) = self.mlp {
+            if let Some((Some(x_mid), ffn_out)) = moe.forward_with_nvfp4_norm(
+                &attn_out,
+                Some(&residual),
+                crate::models::zen6_nvfp4_fused::NormSpec::from_qrms(
+                    &self.post_attention_layernorm,
+                ),
+                None,
+            )? {
+                return ffn_out + x_mid;
+            }
         }
         let (x_mid, normed) = self
             .post_attention_layernorm
@@ -5821,7 +6020,14 @@ impl ModelWeights {
                         &layer.post_attention_layernorm,
                     ),
                 )?,
-                MoeOrMlp::FusedMoe(_) => None,
+                MoeOrMlp::FusedMoe(moe) => moe.forward_with_nvfp4_norm(
+                    &attn_out,
+                    Some(&residual),
+                    crate::models::zen6_nvfp4_fused::NormSpec::from_qrms(
+                        &layer.post_attention_layernorm,
+                    ),
+                    None,
+                )?,
             } {
                 (ffn_out + &x_mid)?
             } else {

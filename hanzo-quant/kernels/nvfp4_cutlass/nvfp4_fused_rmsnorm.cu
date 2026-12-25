@@ -148,14 +148,44 @@ finish_scale_padding_and_global(uint8_t *__restrict__ a_scale_swizzled,
   }
 }
 
+template <typename T, bool WRITE_NORM>
+__device__ __forceinline__ void normalize_and_quantize_block(
+    const float (&x_vals)[kBlockSize], float inv_rms,
+    const T *__restrict__ weight, T *__restrict__ norm_out, size_t base,
+    size_t w_base, float gs, size_t row, size_t col, size_t blocks_per_row,
+    size_t padded_cols, uint8_t *__restrict__ a_packed,
+    uint8_t *__restrict__ a_scale_swizzled) {
+  float normed[kBlockSize];
+  [[maybe_unused]] alignas(16) T norm_t[kBlockSize];
+  float amax = 0.0f;
+#pragma unroll
+  for (int j = 0; j < kBlockSize; ++j) {
+    const T y_t =
+        from_float<T>((x_vals[j] * inv_rms) * to_float<T>(weight[w_base + j]));
+    if constexpr (WRITE_NORM) norm_t[j] = y_t;
+    const float y_q = to_float<T>(y_t);
+    normed[j] = y_q;
+    amax = fmaxf(amax, fabsf(y_q));
+  }
+  if constexpr (WRITE_NORM) {
+    *reinterpret_cast<uint4 *>(&norm_out[base]) =
+        *reinterpret_cast<const uint4 *>(&norm_t[0]);
+    *reinterpret_cast<uint4 *>(&norm_out[base + 8]) =
+        *reinterpret_cast<const uint4 *>(&norm_t[8]);
+  }
+  quantize_and_store_block(normed, amax, gs, row, col, blocks_per_row,
+                           padded_cols, a_packed, a_scale_swizzled);
+}
+
 /// Single-pass register-cached kernel for K <= BLOCK_THREADS * 16 (up to 8192):
-/// reads `x` (and `residual`) from HBM exactly once, keeps the 16-element block
-/// in registers across the RMS reduction, then normalizes and quantizes into
-/// packed E2M1 + swizzled E4M3 scales without touching HBM for BF16/FP16 norm.
-template <typename T, bool HAS_RESIDUAL, int BLOCK_THREADS>
+/// reads `x` (and `residual`) once, keeps the 16-element block in registers
+/// across RMS reduction, optionally emits RN_dtype `norm_out`, and quantizes
+/// into packed E2M1 + swizzled E4M3 scales.
+template <typename T, bool HAS_RESIDUAL, bool WRITE_NORM, int BLOCK_THREADS>
 __global__ void rms_norm_quant_single_pass(
     T *x, const T *residual, const T *__restrict__ weight,
-    uint8_t *__restrict__ a_packed, uint8_t *__restrict__ a_scale_swizzled,
+    T *__restrict__ norm_out, uint8_t *__restrict__ a_packed,
+    uint8_t *__restrict__ a_scale_swizzled,
     float *__restrict__ activation_global_out, int m, int k, float eps,
     float input_scale, float gs, size_t padded_rows, size_t padded_cols) {
   static_assert(BLOCK_THREADS % kWarpSize == 0);
@@ -169,9 +199,9 @@ __global__ void rms_norm_quant_single_pass(
   for (size_t row = blockIdx.x; row < static_cast<size_t>(m); row += gridDim.x) {
     float x_vals[kBlockSize];
     float local_sum = 0.0f;
+    const size_t base = row * static_cast<size_t>(k) + col * kBlockSize;
 
     if (col < blocks_per_row) {
-      const size_t base = row * static_cast<size_t>(k) + col * kBlockSize;
 #pragma unroll
       for (int j = 0; j < kBlockSize; ++j) {
         if constexpr (HAS_RESIDUAL) {
@@ -191,19 +221,9 @@ __global__ void rms_norm_quant_single_pass(
     const float inv_rms = 1.0f / sqrtf(total_sum * inv_k + eps);
 
     if (col < blocks_per_row) {
-      const size_t w_base = col * kBlockSize;
-      float normed[kBlockSize];
-      float amax = 0.0f;
-#pragma unroll
-      for (int j = 0; j < kBlockSize; ++j) {
-        const float y_f =
-            (x_vals[j] * inv_rms) * to_float<T>(weight[w_base + j]);
-        const float y_q = to_float<T>(from_float<T>(y_f));
-        normed[j] = y_q;
-        amax = fmaxf(amax, fabsf(y_q));
-      }
-      quantize_and_store_block(normed, amax, gs, row, col, blocks_per_row,
-                               padded_cols, a_packed, a_scale_swizzled);
+      normalize_and_quantize_block<T, WRITE_NORM>(
+          x_vals, inv_rms, weight, norm_out, base, col * kBlockSize, gs, row,
+          col, blocks_per_row, padded_cols, a_packed, a_scale_swizzled);
     }
 
     for (size_t c = blocks_per_row + col; c < padded_cols; c += BLOCK_THREADS) {
@@ -218,13 +238,13 @@ __global__ void rms_norm_quant_single_pass(
 }
 
 /// Two-pass kernel for arbitrarily large K (> 8192): pass 1 computes optional
-/// in-place `x += residual` and accumulates sum-of-squares; pass 2 reads the
-/// L2-hot updated `x`, normalizes, and quantizes into packed E2M1 + swizzled
-/// E4M3 scales.
-template <typename T, bool HAS_RESIDUAL, int BLOCK_THREADS>
+/// in-place `x += residual` and sum-of-squares; pass 2 normalizes, optionally
+/// writes RN_dtype `norm_out`, and quantizes into packed E2M1 + swizzled E4M3.
+template <typename T, bool HAS_RESIDUAL, bool WRITE_NORM, int BLOCK_THREADS>
 __global__ void rms_norm_quant_two_pass(
     T *x, const T *residual, const T *__restrict__ weight,
-    uint8_t *__restrict__ a_packed, uint8_t *__restrict__ a_scale_swizzled,
+    T *__restrict__ norm_out, uint8_t *__restrict__ a_packed,
+    uint8_t *__restrict__ a_scale_swizzled,
     float *__restrict__ activation_global_out, int m, int k, float eps,
     float input_scale, float gs, size_t padded_rows, size_t padded_cols) {
   static_assert(BLOCK_THREADS % kWarpSize == 0);
@@ -259,19 +279,14 @@ __global__ void rms_norm_quant_two_pass(
 
     for (size_t col = threadIdx.x; col < blocks_per_row; col += BLOCK_THREADS) {
       const size_t base = row * static_cast<size_t>(k) + col * kBlockSize;
-      const size_t w_base = col * kBlockSize;
-      float normed[kBlockSize];
-      float amax = 0.0f;
+      float x_vals[kBlockSize];
 #pragma unroll
       for (int j = 0; j < kBlockSize; ++j) {
-        const float v = to_float<T>(x[base + j]);
-        const float y_f = (v * inv_rms) * to_float<T>(weight[w_base + j]);
-        const float y_q = to_float<T>(from_float<T>(y_f));
-        normed[j] = y_q;
-        amax = fmaxf(amax, fabsf(y_q));
+        x_vals[j] = to_float<T>(x[base + j]);
       }
-      quantize_and_store_block(normed, amax, gs, row, col, blocks_per_row,
-                               padded_cols, a_packed, a_scale_swizzled);
+      normalize_and_quantize_block<T, WRITE_NORM>(
+          x_vals, inv_rms, weight, norm_out, base, col * kBlockSize, gs, row,
+          col, blocks_per_row, padded_cols, a_packed, a_scale_swizzled);
     }
 
     for (size_t c = blocks_per_row + threadIdx.x; c < padded_cols;
@@ -290,7 +305,7 @@ bool aligned(const void *pointer, uintptr_t alignment = kPointerAlignment) {
   return pointer && reinterpret_cast<uintptr_t>(pointer) % alignment == 0;
 }
 
-template <typename T, bool HAS_RESIDUAL>
+template <typename T, bool HAS_RESIDUAL, bool WRITE_NORM>
 int dispatch_for_type(const hanzo_nvfp4_rms_norm_quant_launch &launch,
                       size_t padded_rows, size_t padded_cols) {
   const size_t blocks_per_row = static_cast<size_t>(launch.k) / kBlockSize;
@@ -303,25 +318,26 @@ int dispatch_for_type(const hanzo_nvfp4_rms_norm_quant_launch &launch,
   auto *x = static_cast<T *>(launch.x);
   const auto *residual = static_cast<const T *>(launch.residual);
   const auto *weight = static_cast<const T *>(launch.weight);
+  auto *norm_out = static_cast<T *>(launch.norm_out);
   auto *a_packed = static_cast<uint8_t *>(launch.a_packed);
   auto *a_scale_swizzled = static_cast<uint8_t *>(launch.a_scale_swizzled);
 
   if (blocks_per_row <= kSinglePassThreads256) {
-    rms_norm_quant_single_pass<T, HAS_RESIDUAL, kSinglePassThreads256>
+    rms_norm_quant_single_pass<T, HAS_RESIDUAL, WRITE_NORM, kSinglePassThreads256>
         <<<grid, kSinglePassThreads256, 0, stream>>>(
-            x, residual, weight, a_packed, a_scale_swizzled,
+            x, residual, weight, norm_out, a_packed, a_scale_swizzled,
             launch.activation_global_out, launch.m, launch.k, launch.eps,
             launch.input_scale, gs, padded_rows, padded_cols);
   } else if (blocks_per_row <= kSinglePassThreads512) {
-    rms_norm_quant_single_pass<T, HAS_RESIDUAL, kSinglePassThreads512>
+    rms_norm_quant_single_pass<T, HAS_RESIDUAL, WRITE_NORM, kSinglePassThreads512>
         <<<grid, kSinglePassThreads512, 0, stream>>>(
-            x, residual, weight, a_packed, a_scale_swizzled,
+            x, residual, weight, norm_out, a_packed, a_scale_swizzled,
             launch.activation_global_out, launch.m, launch.k, launch.eps,
             launch.input_scale, gs, padded_rows, padded_cols);
   } else {
-    rms_norm_quant_two_pass<T, HAS_RESIDUAL, kTwoPassThreads>
+    rms_norm_quant_two_pass<T, HAS_RESIDUAL, WRITE_NORM, kTwoPassThreads>
         <<<grid, kTwoPassThreads, 0, stream>>>(
-            x, residual, weight, a_packed, a_scale_swizzled,
+            x, residual, weight, norm_out, a_packed, a_scale_swizzled,
             launch.activation_global_out, launch.m, launch.k, launch.eps,
             launch.input_scale, gs, padded_rows, padded_cols);
   }
@@ -329,11 +345,16 @@ int dispatch_for_type(const hanzo_nvfp4_rms_norm_quant_launch &launch,
 }
 
 template <typename T>
-int dispatch_residual(const hanzo_nvfp4_rms_norm_quant_launch &launch,
-                      size_t padded_rows, size_t padded_cols) {
-  return launch.residual != nullptr
-             ? dispatch_for_type<T, true>(launch, padded_rows, padded_cols)
-             : dispatch_for_type<T, false>(launch, padded_rows, padded_cols);
+int dispatch_flags(const hanzo_nvfp4_rms_norm_quant_launch &launch,
+                   size_t padded_rows, size_t padded_cols) {
+  if (launch.residual != nullptr) {
+    return launch.norm_out
+               ? dispatch_for_type<T, true, true>(launch, padded_rows, padded_cols)
+               : dispatch_for_type<T, true, false>(launch, padded_rows, padded_cols);
+  }
+  return launch.norm_out
+             ? dispatch_for_type<T, false, true>(launch, padded_rows, padded_cols)
+             : dispatch_for_type<T, false, false>(launch, padded_rows, padded_cols);
 }
 
 } // namespace fused_rmsnorm
@@ -352,6 +373,11 @@ extern "C" int HANZO_NVFP4_SYM(hanzo_nvfp4_rms_norm_quant)(
       !aligned(launch->a_scale_swizzled)) {
     return -static_cast<int>(cudaErrorInvalidValue);
   }
+  if (launch->norm_out &&
+      (!aligned(launch->norm_out) || launch->norm_out == launch->x ||
+       launch->norm_out == launch->residual || launch->norm_out == launch->weight)) {
+    return -static_cast<int>(cudaErrorInvalidValue);
+  }
   if (launch->activation_global_out &&
       !aligned(launch->activation_global_out, sizeof(float))) {
     return -static_cast<int>(cudaErrorInvalidValue);
@@ -361,18 +387,13 @@ extern "C" int HANZO_NVFP4_SYM(hanzo_nvfp4_rms_norm_quant)(
   const size_t padded_cols =
       (cols + kScaleColTile - 1) / kScaleColTile * kScaleColTile;
   const size_t padded_rows =
-      (static_cast<size_t>(launch->m) + kScaleRowTile - 1) / kScaleRowTile *
-      kScaleRowTile;
-  if (padded_cols > std::numeric_limits<size_t>::max() / padded_rows) {
-    return -static_cast<int>(cudaErrorInvalidValue);
-  }
-  const size_t required_scale_bytes = padded_rows * padded_cols;
-  if (launch->a_scale_bytes < required_scale_bytes) {
+      (static_cast<size_t>(launch->m) + kScaleRowTile - 1) / kScaleRowTile * kScaleRowTile;
+  if (padded_cols > std::numeric_limits<size_t>::max() / padded_rows ||
+      launch->a_scale_bytes < padded_rows * padded_cols) {
     return -static_cast<int>(cudaErrorInvalidValue);
   }
 
   return launch->dtype == HANZO_NVFP4_BF16
-             ? dispatch_residual<__nv_bfloat16>(*launch, padded_rows,
-                                                padded_cols)
-             : dispatch_residual<__half>(*launch, padded_rows, padded_cols);
+             ? dispatch_flags<__nv_bfloat16>(*launch, padded_rows, padded_cols)
+             : dispatch_flags<__half>(*launch, padded_rows, padded_cols);
 }
