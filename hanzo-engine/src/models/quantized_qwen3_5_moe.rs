@@ -884,31 +884,50 @@ impl FusedMoe {
             .filter(|q| matches!(q, hanzo_quant::QuantizedConfig::Afq { .. }))
         {
             if vb.pp("switch_mlp.gate_proj").contains_tensor("scales") {
+                let mlp = vb.prefix();
+                let held = |proj: &str, layer: Arc<dyn QuantMethod>, i: usize, o: usize| {
+                    hanzo_quant::projection::wrap(&format!("{mlp}.switch_mlp.{proj}"), i, o, layer)
+                };
                 Banks::Quant([
-                    hanzo_quant::AfqLayer::afq_packed_linear_b(
-                        e,
+                    held(
+                        "gate_proj",
+                        hanzo_quant::AfqLayer::afq_packed_linear_b(
+                            e,
+                            h,
+                            ff,
+                            q,
+                            false,
+                            vb.pp("switch_mlp.gate_proj"),
+                        )?,
                         h,
                         ff,
-                        q,
-                        false,
-                        vb.pp("switch_mlp.gate_proj"),
-                    )?,
-                    hanzo_quant::AfqLayer::afq_packed_linear_b(
-                        e,
+                    ),
+                    held(
+                        "up_proj",
+                        hanzo_quant::AfqLayer::afq_packed_linear_b(
+                            e,
+                            h,
+                            ff,
+                            q,
+                            false,
+                            vb.pp("switch_mlp.up_proj"),
+                        )?,
                         h,
                         ff,
-                        q,
-                        false,
-                        vb.pp("switch_mlp.up_proj"),
-                    )?,
-                    hanzo_quant::AfqLayer::afq_packed_linear_b(
-                        e,
+                    ),
+                    held(
+                        "down_proj",
+                        hanzo_quant::AfqLayer::afq_packed_linear_b(
+                            e,
+                            ff,
+                            h,
+                            q,
+                            false,
+                            vb.pp("switch_mlp.down_proj"),
+                        )?,
                         ff,
                         h,
-                        q,
-                        false,
-                        vb.pp("switch_mlp.down_proj"),
-                    )?,
+                    ),
                 ])
             } else {
                 load_nvfp4_banks(&vb.pp("experts"))?
@@ -1206,6 +1225,7 @@ impl FusedMoe {
                 let ids = ids.to_dtype(DType::U32)?;
                 #[cfg(feature = "metal")]
                 if !has_adapter_delta
+                    && !xs.track_op()
                     && xs.device().is_metal()
                     && num_tokens > 1
                     && self.gate_exps_had.is_none()
@@ -2013,6 +2033,7 @@ impl FusedMoe {
         // 10.0x faster on M4 Max) and short prompts / small concurrent batches (avg <= 4 tok/expert).
         #[cfg(feature = "metal")]
         if !has_adapter
+            && !xs.track_op()
             && xs.device().is_metal()
             && xs.dim(0)? <= 128
             && xs_rot.is_none()

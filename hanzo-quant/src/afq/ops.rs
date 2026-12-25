@@ -17,7 +17,7 @@ use super::{AfqBits, AfqGroupSize};
 use crate::utils::get_cuda_device;
 
 /// Returns (w_q, scales, biases)
-pub(crate) fn afq_quantize_op(
+pub fn afq_quantize_op(
     w: &Tensor,
     group_size: AfqGroupSize,
     bits: AfqBits,

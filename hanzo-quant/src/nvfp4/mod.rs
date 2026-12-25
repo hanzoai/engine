@@ -1047,6 +1047,31 @@ impl QuantMethod for NVFP4Layer {
         }
     }
 
+    fn supports_single_expert_dequant(&self) -> bool {
+        matches!(&self.weight, Weight::Stacked { .. })
+    }
+
+    fn dequantize_expert(&self, expert: usize) -> Result<Tensor> {
+        match &self.weight {
+            Weight::Stacked {
+                q,
+                scale,
+                global,
+                dtype,
+                ..
+            } => {
+                let idx = Tensor::new(&[expert as u32], q.device())?;
+                let q_e = q.index_select(&idx, 0)?.squeeze(0)?;
+                let s_e = scale.index_select(&idx, 0)?.squeeze(0)?;
+                let g_e = global.get(expert)?;
+                ops::nvfp4_dequantize(&q_e, &s_e, None, DType::F32)?
+                    .broadcast_mul(&g_e.reshape((1, 1))?)?
+                    .to_dtype(*dtype)
+            }
+            _ => self.dequantize_w()?.get(expert),
+        }
+    }
+
     fn forward_raw(&self, x: &Tensor) -> Result<Tensor> {
         match &self.weight {
             Weight::Stacked { .. } => {
