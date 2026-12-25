@@ -279,6 +279,12 @@ impl Engine {
 
         let max_num_seqs = config.max_seqs();
         let scheduler = config.into_scheduler();
+        let pad_token = get_mut_arcmutex!(pipeline)
+            .get_processor()
+            .embedding_pad_token();
+        if let Some(pad_token) = pad_token {
+            get_mut_arcmutex!(scheduler).enable_embedding_padding(pad_token);
+        }
 
         get_mut_arcmutex!(scheduler).set_prefix_caching_enabled(!no_prefix_cache);
         logger.set_prefix_mode(match get_mut_arcmutex!(scheduler).block_size() {
