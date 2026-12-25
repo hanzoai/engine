@@ -2752,53 +2752,23 @@ impl GGUFPipeline {
         passes: &[usize],
         adapter_skus: &[Option<String>],
     ) -> Result<RocmDecodeGraphEntry, hanzo_ml::Error> {
-        use crate::pipeline::rocm_graph::{
-            begin_rocm_capture, end_rocm_capture_discard, rocm_device,
-        };
-
         let input_ids_var = Var::from_tensor(input_ids)?;
         let ngram_embed_var = ngram_embed.map(Var::from_tensor).transpose()?;
         let graph_input_ids = input_ids_var.as_detached_tensor();
         let graph_ngram_embed = ngram_embed_var.as_ref().map(Var::as_detached_tensor);
-        let device = rocm_device(graph_input_ids.device())?;
 
-        device.begin_graph_capture_scope();
-        let _gdn_capture_guard = crate::models::gdn::enter_graph_capture();
-
-        begin_rocm_capture(&device)?;
-        let logits = match self.run_decode_forward(
-            &graph_input_ids,
-            graph_ngram_embed.as_ref(),
-            seqlen_offsets,
-            context_lens.to_vec(),
-            Some((kv_cache.to_vec(), &rebound_metadata)),
-            passes,
-            adapter_skus,
-        ) {
-            Ok(logits) => logits,
-            Err(err) => {
-                end_rocm_capture_discard(&device);
-                device.end_graph_capture_scope();
-                return Err(err);
-            }
-        };
-
-        let graph = match RocmGraphHandle::end_capture(&device) {
-            Ok(Some(graph)) => graph,
-            Ok(None) => {
-                let _ = device.synchronize();
-                device.end_graph_capture_scope();
-                return Err(hanzo_ml::Error::msg("ROCm graph capture returned no graph"));
-            }
-            Err(err) => {
-                end_rocm_capture_discard(&device);
-                device.end_graph_capture_scope();
-                return Err(err);
-            }
-        };
-        device.end_graph_capture_scope();
-
-        graph.upload()?;
+        let (graph, logits) =
+            crate::pipeline::rocm_graph::capture_rocm_graph(graph_input_ids.device(), || {
+                self.run_decode_forward(
+                    &graph_input_ids,
+                    graph_ngram_embed.as_ref(),
+                    seqlen_offsets,
+                    context_lens.to_vec(),
+                    Some((kv_cache.to_vec(), &rebound_metadata)),
+                    passes,
+                    adapter_skus,
+                )
+            })?;
 
         Ok(RocmDecodeGraphEntry {
             key,
