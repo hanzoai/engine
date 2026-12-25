@@ -221,6 +221,16 @@ fn canonical_ple_file_ids(
 
 /// Advise the OS kernel for pure demand-paged random access (`MADV_RANDOM`) on a host-mapped PLE
 /// byte range so the multi-GB table never triggers sequential OS read-ahead stalls or eager faults.
+#[allow(dead_code)]
+pub(crate) struct PleNoPrefaultGuard;
+
+impl PleNoPrefaultGuard {
+    #[allow(dead_code)]
+    pub(crate) fn enter() -> Self {
+        Self
+    }
+}
+
 #[cfg(unix)]
 fn advise_ple_mmap_resident(map: &memmap2::Mmap, first: usize, end: usize, label: &str) {
     let hi = end.min(map.len());
