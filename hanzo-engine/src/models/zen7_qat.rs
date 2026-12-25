@@ -51,6 +51,7 @@ use crate::paged_attention::AttentionImplementation;
 pub const TEACHER_CACHE_SCHEMA: &str = "zen7-qat-teacher-cache/v1";
 pub const TEACHER_HIDDEN_FILE: &str = "teacher_hidden.safetensors";
 pub const QAT_RECEIPT_SCHEMA: &str = "zen7-qat-recovery-receipt/v1";
+pub const DEFAULT_HEAD_CHUNK_TOKENS: usize = 64;
 pub const CANONICAL_ORGANIZATION: &str = "Hanzo AI, Inc. · San Francisco, CA";
 pub const CANONICAL_URL: &str = "https://hanzo.ai";
 
@@ -251,6 +252,11 @@ pub struct RecoverArgs {
     /// Enable layer-by-layer activation checkpointing during backward pass.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     pub checkpoint: bool,
+    /// Number of learned tokens processed per micro-chunk through `head` + `lm_head` + loss
+    /// during activation-checkpointed QAT recovery (avoids materializing full-sequence
+    /// `[1, seq_len, vocab]` logits in VRAM).
+    #[arg(long, default_value_t = DEFAULT_HEAD_CHUNK_TOKENS)]
+    pub head_chunk_tokens: usize,
     /// Optional explicit output path for `delta_f32.safetensors` (for `hanzo-packager fuse-delta`).
     /// Defaults to `<out_dir>/delta_f32.safetensors`.
     #[arg(long)]
@@ -358,7 +364,7 @@ pub struct TeacherCacheManifest {
     pub examples: Vec<CachedExampleMeta>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct LoadedTeacherExample {
     pub meta: CachedExampleMeta,
     pub example: Example,
@@ -369,9 +375,53 @@ pub struct LoadedTeacherExample {
     /// `[M, K]` F32 raw teacher log-probabilities (`log_softmax(teacher_logits)`).
     pub topk_log_probs: Vec<f32>,
     pub top_k: usize,
-    /// Optional cached post-layer residual streams `H_{L-1}` (`[1, seq_len, streams, hidden]`)
-    /// kept on CPU in native BF16/F32 until moved to device for the active micro-step.
+    /// Optional in-memory cached post-layer residual streams `H_{L-1}`
+    /// (`[1, seq_len, streams, hidden]`) used by synthetic unit tests.
     pub hidden_state: Option<Tensor>,
+    /// Optional lazy memory-mapped `teacher_hidden.safetensors` handle so `recover` streams
+    /// a single example's `H_{L-1}` (~8 MiB) on demand instead of pinning the entire file
+    /// (~2 GiB) in host RAM.
+    pub hidden_mmap: Option<Arc<hanzo_ml::safetensors::MmapedSafetensors>>,
+    /// Tensor key (`h_start_{idx}`) inside `hidden_mmap`.
+    pub hidden_key: Option<String>,
+}
+
+impl std::fmt::Debug for LoadedTeacherExample {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LoadedTeacherExample")
+            .field("meta", &self.meta)
+            .field("example", &self.example)
+            .field("target_positions_len", &self.target_positions.len())
+            .field("target_ids_len", &self.target_ids.len())
+            .field("top_k", &self.top_k)
+            .field("has_hidden_state", &self.hidden_state.is_some())
+            .field("has_hidden_mmap", &self.hidden_mmap.is_some())
+            .field("hidden_key", &self.hidden_key)
+            .finish()
+    }
+}
+
+impl LoadedTeacherExample {
+    /// Load this example's cached post-layer residual streams `H_{L-1}` onto `dev`.
+    /// Returns `self.hidden_state` moved to `dev` if present; otherwise streams `self.hidden_key`
+    /// lazily from `self.hidden_mmap` straight onto `dev`.
+    pub fn load_hidden_state(&self, dev: &Device) -> Result<Tensor> {
+        if let Some(ref h) = self.hidden_state {
+            return Ok(h.to_device(dev)?);
+        }
+        if let (Some(ref mmap), Some(ref key)) = (&self.hidden_mmap, &self.hidden_key) {
+            return mmap.load(key, dev).with_context(|| {
+                format!(
+                    "lazy-load cached hidden tensor '{key}' for example '{}'",
+                    self.meta.id
+                )
+            });
+        }
+        bail!(
+            "FAIL-CLOSED: cached hidden state missing for example '{}' (neither in-memory hidden_state nor lazy hidden_mmap present)",
+            self.meta.id
+        )
+    }
 }
 
 /// Format a user prompt with Zen 7 / Qwen4 canonical `enable_thinking=false` chat template.
@@ -1277,6 +1327,148 @@ pub fn qat_example_loss(
     };
 
     Ok((loss, ce_val, kl_val))
+}
+
+/// Micro-chunked head (`head.norm` + `head.mix` + `lm_head`) + CE/KL loss + exact cotangent
+/// (`dL/d(x_last)`) over learned positions in chunks of at most `chunk_tokens` tokens.
+///
+/// Materializes only `[1, c_len, vocab]` logits per chunk (e.g. `64 * 248320 * 2B = 31 MiB`
+/// instead of full-sequence `763 MiB` + `F32` softmax/KL intermediates) while accumulating the
+/// mathematically identical scalar loss and cotangent `[1, seq_len, streams, hidden]` in
+/// `x_last.dtype()`.
+pub fn qat_chunked_head_loss_and_cotangent(
+    model: &ModelWeights,
+    x_last: &Tensor,
+    ex: &LoadedTeacherExample,
+    ce_weight: f64,
+    kl_beta: f64,
+    kl_temp: f64,
+    chunk_tokens: usize,
+) -> hanzo_ml::Result<(Tensor, Tensor, f64, f64)> {
+    let (b_sz, seq_len, streams, hidden) = x_last.dims4()?;
+    if b_sz != 1 {
+        hanzo_ml::bail!(
+            "qat_chunked_head_loss_and_cotangent expects batch size 1, got {b_sz}"
+        );
+    }
+    let m = ex.target_positions.len();
+    if m == 0 {
+        hanzo_ml::bail!("LoadedTeacherExample has zero learned tokens");
+    }
+
+    let dev = x_last.device();
+    let x_dtype = x_last.dtype();
+    let x_flat = x_last.squeeze(0)?; // [seq_len, streams, hidden]
+    let chunk_size = chunk_tokens.max(1);
+
+    let eff_ce_weight = effective_ce_weight(ce_weight, ex.meta.kl_lock);
+    let use_kl = kl_beta > 0.0 && ex.meta.use_kl;
+    // Exact fallback parity with `qat_example_loss`: unweighted CE when both weights are 0.
+    let active_ce_weight = if eff_ce_weight > 0.0 {
+        eff_ce_weight
+    } else if !use_kl {
+        1.0
+    } else {
+        0.0
+    };
+
+    let mut cotangent_flat = Tensor::zeros((seq_len, streams, hidden), DType::F32, dev)?;
+    let mut total_val = 0.0f64;
+    let mut ce_val = 0.0f64;
+    let mut kl_val = 0.0f64;
+    let t = kl_temp.max(1e-4);
+    let k = ex.top_k;
+
+    for start in (0..m).step_by(chunk_size) {
+        let end = (start + chunk_size).min(m);
+        let c_len = end - start;
+        let weight = (c_len as f64) / (m as f64);
+
+        let pos_t = Tensor::new(&ex.target_positions[start..end], dev)?;
+        let x_chunk = x_flat.index_select(&pos_t, 0)?.unsqueeze(0)?.contiguous()?;
+        let x_chunk_var = Var::from_tensor(&x_chunk)?;
+        let logits_chunk = model.forward_head_and_lm(x_chunk_var.as_tensor())?;
+        let picked = logits_chunk.squeeze(0)?.to_dtype(DType::F32)?; // [c_len, vocab]
+
+        let mut chunk_total: Option<Tensor> = None;
+
+        if active_ce_weight > 0.0 {
+            let want_t = Tensor::new(&ex.target_ids[start..end], dev)?;
+            let ce = hanzo_nn::loss::cross_entropy(&picked, &want_t)?;
+            ce_val += weight * (ce.to_scalar::<f32>()? as f64);
+            let scaled = if (active_ce_weight - 1.0).abs() > 1e-12 {
+                (ce * active_ce_weight)?
+            } else {
+                ce
+            };
+            chunk_total = Some(scaled);
+        }
+
+        if use_kl {
+            let scaled_logits = if (t - 1.0).abs() > 1e-9 {
+                (&picked / t)?
+            } else {
+                picked.clone()
+            };
+            let student_log_probs = hanzo_nn::ops::log_softmax(&scaled_logits, D::Minus1)?;
+
+            let topk_ids_t =
+                Tensor::from_slice(&ex.topk_ids[start * k..end * k], (c_len, k), dev)?;
+            let student_topk_lp = student_log_probs.gather(&topk_ids_t, 1)?;
+
+            let raw_teacher_lp =
+                Tensor::from_slice(&ex.topk_log_probs[start * k..end * k], (c_len, k), dev)?;
+            let scaled_teacher = if (t - 1.0).abs() > 1e-9 {
+                (&raw_teacher_lp / t)?
+            } else {
+                raw_teacher_lp
+            };
+            let teacher_lp = hanzo_nn::ops::log_softmax(&scaled_teacher, D::Minus1)?.detach();
+            let teacher_p = teacher_lp.exp()?.detach();
+
+            let kl = ((&teacher_p * (&teacher_lp - &student_topk_lp)?)?
+                .sum(D::Minus1)?
+                .mean_all()?
+                * (t * t))?;
+            kl_val += weight * (kl.to_scalar::<f32>()? as f64);
+            let kl_scaled = (kl * kl_beta)?;
+            chunk_total = Some(match chunk_total {
+                Some(acc) => (acc + kl_scaled)?,
+                None => kl_scaled,
+            });
+        }
+
+        let chunk_loss = chunk_total.expect("at least CE or KL loss must be active");
+        let weighted_loss = (chunk_loss * weight)?;
+        total_val += weighted_loss.to_scalar::<f32>()? as f64;
+
+        let grads = weighted_loss.backward()?;
+        let gx = grads
+            .get(x_chunk_var.as_tensor())
+            .ok_or_else(|| {
+                hanzo_ml::Error::msg("chunked head has no gradient to the last layer hidden chunk")
+            })?
+            .squeeze(0)?
+            .to_dtype(DType::F32)?
+            .contiguous()?;
+        cotangent_flat = cotangent_flat.index_add(&pos_t, &gx, 0)?;
+
+        drop(gx);
+        drop(grads);
+        drop(weighted_loss);
+        drop(picked);
+        drop(logits_chunk);
+        drop(x_chunk_var);
+        drop(x_chunk);
+        drop(pos_t);
+        if dev.is_metal() {
+            dev.synchronize()?;
+        }
+    }
+
+    let cotangent = cotangent_flat.unsqueeze(0)?.to_dtype(x_dtype)?.detach();
+    let loss_t = Tensor::new(total_val as f32, dev)?;
+    Ok((loss_t, cotangent, ce_val, kl_val))
 }
 
 /// Apply exact zero-materialization Frobenius trust-region projection to every dense module:
@@ -2505,35 +2697,34 @@ pub fn load_teacher_cache_for_start_layer(
         &Device::Cpu,
     )?;
 
-    let mut hidden_tensors: Option<HashMap<String, Tensor>> = if let Some(want_start) =
-        from_hidden_layer
-    {
-        if want_start == 0 {
-            bail!("--from-hidden-layer must be >= 1 (omit flag for full-model training)");
-        }
-        let expected_cached = want_start - 1;
-        let cache_start = manifest
-            .hidden_start_layer
-            .or_else(|| manifest.cached_hidden_layer.map(|l| l + 1));
-        if cache_start != Some(want_start) {
-            bail!(
-                "FAIL-CLOSED: --from-hidden-layer {want_start} requires teacher cache with cached H_{expected_cached} (hidden_start_layer={want_start}), but {} has cached_hidden_layer={:?}, hidden_start_layer={:?}",
-                manifest_path.display(),
-                manifest.cached_hidden_layer,
-                manifest.hidden_start_layer,
-            );
-        }
-        let hidden_filename = manifest
-            .hidden_file
-            .as_deref()
-            .unwrap_or(TEACHER_HIDDEN_FILE);
-        let hidden_path = cache_dir.join(hidden_filename);
-        let loaded = hanzo_ml::safetensors::load(&hidden_path, &Device::Cpu)
-            .with_context(|| format!("load cached hidden states {}", hidden_path.display()))?;
-        Some(loaded)
-    } else {
-        None
-    };
+    let hidden_mmap: Option<Arc<hanzo_ml::safetensors::MmapedSafetensors>> =
+        if let Some(want_start) = from_hidden_layer {
+            if want_start == 0 {
+                bail!("--from-hidden-layer must be >= 1 (omit flag for full-model training)");
+            }
+            let expected_cached = want_start - 1;
+            let cache_start = manifest
+                .hidden_start_layer
+                .or_else(|| manifest.cached_hidden_layer.map(|l| l + 1));
+            if cache_start != Some(want_start) {
+                bail!(
+                    "FAIL-CLOSED: --from-hidden-layer {want_start} requires teacher cache with cached H_{expected_cached} (hidden_start_layer={want_start}), but {} has cached_hidden_layer={:?}, hidden_start_layer={:?}",
+                    manifest_path.display(),
+                    manifest.cached_hidden_layer,
+                    manifest.hidden_start_layer,
+                );
+            }
+            let hidden_filename = manifest
+                .hidden_file
+                .as_deref()
+                .unwrap_or(TEACHER_HIDDEN_FILE);
+            let hidden_path = cache_dir.join(hidden_filename);
+            let mmap = unsafe { hanzo_ml::safetensors::MmapedSafetensors::new(&hidden_path) }
+                .with_context(|| format!("mmap cached hidden states {}", hidden_path.display()))?;
+            Some(Arc::new(mmap))
+        } else {
+            None
+        };
 
     let mut out = Vec::with_capacity(manifest.examples.len());
     for meta in manifest.examples {
@@ -2568,26 +2759,33 @@ pub fn load_teacher_cache_for_start_layer(
             );
         }
 
-        let hidden_state = if let Some(ref mut hmap) = hidden_tensors {
+        let (ex_hidden_mmap, ex_hidden_key) = if let Some(ref mmap) = hidden_mmap {
             let h_key = meta
                 .hidden_key
                 .clone()
                 .unwrap_or_else(|| format!("h_start_{}", meta.index));
-            let h_t = hmap
-                .remove(&h_key)
-                .ok_or_else(|| anyhow::anyhow!("missing cached hidden tensor '{h_key}'"))?;
-            let (hb, hs, _, _) = h_t.dims4().with_context(|| {
-                format!("cached hidden tensor '{h_key}' must be 4-D [1, seq, streams, hidden]")
-            })?;
-            if hb != 1 || hs != meta.ids.len() {
+            // Metadata-only header validation (zero tensor data paged/allocated into RAM).
+            let view = mmap
+                .get(&h_key)
+                .with_context(|| format!("missing cached hidden tensor '{h_key}'"))?;
+            let shape = view.shape();
+            if shape.len() != 4 {
                 bail!(
-                    "cached hidden tensor '{h_key}' shape mismatch: got ({hb}, {hs}, _, _), expected (1, {}, _, _)",
+                    "cached hidden tensor '{h_key}' must be 4-D [1, seq, streams, hidden], got {:?}",
+                    shape
+                );
+            }
+            if shape[0] != 1 || shape[1] != meta.ids.len() {
+                bail!(
+                    "cached hidden tensor '{h_key}' shape mismatch: got ({}, {}, _, _), expected (1, {}, _, _)",
+                    shape[0],
+                    shape[1],
                     meta.ids.len()
                 );
             }
-            Some(h_t)
+            (Some(Arc::clone(mmap)), Some(h_key))
         } else {
-            None
+            (None, None)
         };
 
         out.push(LoadedTeacherExample {
@@ -2601,7 +2799,9 @@ pub fn load_teacher_cache_for_start_layer(
             topk_ids,
             topk_log_probs,
             top_k,
-            hidden_state,
+            hidden_state: None,
+            hidden_mmap: ex_hidden_mmap,
+            hidden_key: ex_hidden_key,
         });
     }
     if out.is_empty() {
@@ -2611,6 +2811,7 @@ pub fn load_teacher_cache_for_start_layer(
 }
 
 /// Core reusable QAT training step runner (used by both CLI `recover` and unit tests).
+/// Defaults to [`DEFAULT_HEAD_CHUNK_TOKENS`] micro-chunking for activation-checkpointed head loss.
 #[allow(clippy::too_many_arguments)]
 pub fn run_qat_training_loop(
     model: &ModelWeights,
@@ -2627,6 +2828,47 @@ pub fn run_qat_training_loop(
     kl_temp: f64,
     max_rel_frob: f64,
     checkpoint: bool,
+    seed: u64,
+) -> Result<QatRunMetrics> {
+    run_qat_training_loop_with_head_chunk(
+        model,
+        adapter,
+        base_norms,
+        examples,
+        steps,
+        batch_size,
+        schedule,
+        weight_decay,
+        clip,
+        ce_weight,
+        kl_beta,
+        kl_temp,
+        max_rel_frob,
+        checkpoint,
+        DEFAULT_HEAD_CHUNK_TOKENS,
+        seed,
+    )
+}
+
+/// Core reusable QAT training step runner with explicit `head_chunk_tokens` micro-chunking for
+/// `head` + `lm_head` + loss backprop when `checkpoint == true`.
+#[allow(clippy::too_many_arguments)]
+pub fn run_qat_training_loop_with_head_chunk(
+    model: &ModelWeights,
+    adapter: &Adapter,
+    base_norms: &BTreeMap<String, f64>,
+    examples: &[LoadedTeacherExample],
+    steps: usize,
+    batch_size: usize,
+    schedule: Schedule,
+    weight_decay: f64,
+    clip: f64,
+    ce_weight: f64,
+    kl_beta: f64,
+    kl_temp: f64,
+    max_rel_frob: f64,
+    checkpoint: bool,
+    head_chunk_tokens: usize,
     seed: u64,
 ) -> Result<QatRunMetrics> {
     let vars = adapter.params();
@@ -2694,22 +2936,33 @@ pub fn run_qat_training_loop(
             let kl_cell = std::cell::Cell::new(0.0f64);
 
             let (loss_t, found): (Tensor, Vec<Option<Tensor>>) = if model.start_layer() > 0 {
-                let h_cpu = ex.hidden_state.as_ref().ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "FAIL-CLOSED: partial-layer model (start_layer={}) requires cached hidden_state for example '{}'",
+                let h_in = ex.load_hidden_state(&dev).with_context(|| {
+                    format!(
+                        "FAIL-CLOSED: partial-layer model (start_layer={}) requires cached hidden state for example '{}'",
                         model.start_layer(),
                         ex.meta.id
                     )
                 })?;
-                let h_in = h_cpu.to_device(&dev)?;
-                if checkpoint {
-                    model.checkpointed_grads_from_hidden(&h_in, &vars, |logits| {
-                        let (loss, ce_v, kl_v) =
-                            qat_example_loss(logits, ex, ce_weight, kl_beta, kl_temp)?;
-                        ce_cell.set(ce_v);
-                        kl_cell.set(kl_v);
-                        Ok(loss)
-                    })?
+                let res = if checkpoint {
+                    model.checkpointed_grads_from_hidden_with_cotangent(
+                        &h_in,
+                        &vars,
+                        |m, x_last| {
+                            let (loss, cotangent, ce_v, kl_v) =
+                                qat_chunked_head_loss_and_cotangent(
+                                    m,
+                                    x_last,
+                                    ex,
+                                    ce_weight,
+                                    kl_beta,
+                                    kl_temp,
+                                    head_chunk_tokens,
+                                )?;
+                            ce_cell.set(ce_v);
+                            kl_cell.set(kl_v);
+                            Ok((loss, cotangent))
+                        },
+                    )?
                 } else {
                     let logits = model.forward_train_from_hidden(&h_in)?;
                     let (loss, ce_v, kl_v) =
@@ -2722,16 +2975,25 @@ pub fn run_qat_training_loop(
                         .map(|v| grads.get(v.as_tensor()).cloned())
                         .collect();
                     (loss, found)
-                }
+                };
+                drop(h_in);
+                res
             } else {
                 let ids_t = Tensor::new(ex.example.ids.as_slice(), &dev)?.unsqueeze(0)?;
                 if checkpoint {
-                    model.checkpointed_grads(&ids_t, &vars, |logits| {
-                        let (loss, ce_v, kl_v) =
-                            qat_example_loss(logits, ex, ce_weight, kl_beta, kl_temp)?;
+                    model.checkpointed_grads_with_cotangent(&ids_t, &vars, |m, x_last| {
+                        let (loss, cotangent, ce_v, kl_v) = qat_chunked_head_loss_and_cotangent(
+                            m,
+                            x_last,
+                            ex,
+                            ce_weight,
+                            kl_beta,
+                            kl_temp,
+                            head_chunk_tokens,
+                        )?;
                         ce_cell.set(ce_v);
                         kl_cell.set(kl_v);
-                        Ok(loss)
+                        Ok((loss, cotangent))
                     })?
                 } else {
                     let logits = model.forward_train(&ids_t)?;
@@ -2942,7 +3204,7 @@ pub fn run_recover(args: &RecoverArgs) -> Result<()> {
         total: args.steps.max(1),
     };
 
-    let metrics = run_qat_training_loop(
+    let metrics = run_qat_training_loop_with_head_chunk(
         &model,
         &adapter,
         &base_norms,
@@ -2957,6 +3219,7 @@ pub fn run_recover(args: &RecoverArgs) -> Result<()> {
         args.kl_temp,
         args.max_rel_frob,
         args.checkpoint,
+        args.head_chunk_tokens,
         args.seed,
     )?;
 
@@ -3010,6 +3273,7 @@ pub fn run_recover(args: &RecoverArgs) -> Result<()> {
         "rank": args.rank,
         "alpha": args.alpha,
         "routed_experts_touched": args.routed,
+        "head_chunk_tokens": args.head_chunk_tokens,
         "num_examples": examples.len(),
         "kl_lock_examples": kl_lock_examples,
         "deltas_exported": deltas_exported,
@@ -3137,6 +3401,8 @@ mod tests {
             topk_log_probs: lps,
             top_k: 4,
             hidden_state: None,
+            hidden_mmap: None,
+            hidden_key: None,
         };
 
         // Self-KL on full support (K = vocab = 6) must be ~0.0; on top-4 is tiny and strictly smaller than perturbed!
@@ -3206,6 +3472,8 @@ mod tests {
                 topk_log_probs: top_lps,
                 top_k: k,
                 hidden_state: None,
+                hidden_mmap: None,
+                hidden_key: None,
             });
         }
 
@@ -3693,7 +3961,9 @@ mod tests {
 
         let examples = load_teacher_cache_for_start_layer(cache_dir.path(), Some(2))?;
         assert_eq!(examples.len(), 2);
-        assert!(examples.iter().all(|e| e.hidden_state.is_some()));
+        assert!(examples.iter().all(|e| e.hidden_state.is_none()
+            && e.hidden_mmap.is_some()
+            && e.hidden_key.is_some()));
 
         // Run identical 4-step checkpointed QAT training on full 4-layer vs partial 2-layer models
         let spec = LoraSpec {
@@ -4301,6 +4571,8 @@ mod tests {
             topk_log_probs: lps.clone(),
             top_k: 4,
             hidden_state: None,
+            hidden_mmap: None,
+            hidden_key: None,
         };
 
         let student_logits =
@@ -4735,6 +5007,7 @@ mod tests {
             moe_gate: false,
             routed: false,
             checkpoint: true,
+            head_chunk_tokens: 2,
             export_delta: None,
             export_compressed_delta: None,
             delta_prefix: "auto".to_string(),
@@ -5040,6 +5313,419 @@ mod tests {
         eprintln!(
             "[chunked parity BF16 4x1L] max_hidden_diff={max_hidden_diff:.3e} max_lp_diff={max_lp_diff:.3e}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_chunked_head_loss_matches_full_logits_grads_exactly() -> Result<()> {
+        use crate::models::zen7_config::tests::Recorder;
+
+        let dev = Device::Cpu;
+        for (dtype, tol) in [(DType::F32, 1e-5f64), (DType::BF16, 1e-4f64)] {
+            let cfg = tiny_config();
+            let (base_model, _, dir) = tiny_model(&dev, dtype)?;
+            let files = discover_safetensors_shards(dir.path())?;
+
+            // Sequence with 3 prompt tokens + 5 learned tokens so chunk_tokens=2 exercises
+            // 3 micro-chunks of sizes [2, 2, 1] (including an uneven tail chunk).
+            let prompt = vec![1u32, 4, 7];
+            let completion = vec![2u32, 5, 8, 3, 6];
+            let mut full_ids = prompt.clone();
+            full_ids.extend_from_slice(&completion);
+            let target_positions: Vec<u32> =
+                (prompt.len()..full_ids.len()).map(|t| (t - 1) as u32).collect();
+            let mut learn = vec![false; full_ids.len()];
+            for flag in learn.iter_mut().skip(prompt.len()) {
+                *flag = true;
+            }
+
+            let ids_t = Tensor::new(full_ids.as_slice(), &dev)?.unsqueeze(0)?;
+            let (teacher_logits, h_1) = base_model.forward_train_capturing_hidden(&ids_t, 1)?;
+            let (top_ids_t, top_lps_t, k) =
+                extract_topk_tensors_for_logits(&teacher_logits, &target_positions, 8, &dev)?;
+            let topk_ids = top_ids_t.flatten_all()?.to_vec1::<u32>()?;
+            let topk_log_probs = top_lps_t.flatten_all()?.to_vec1::<f32>()?;
+
+            let make_example = |kl_lock: bool| LoadedTeacherExample {
+                meta: CachedExampleMeta {
+                    index: 0,
+                    id: format!("chunk_parity_{kl_lock}"),
+                    category: "unit".into(),
+                    prompt: "p".into(),
+                    completion: "c".into(),
+                    ids: full_ids.clone(),
+                    prompt_len: prompt.len(),
+                    learned_len: completion.len(),
+                    top_k: k,
+                    topk_ids_key: "ex_0.topk_ids".into(),
+                    topk_log_probs_key: "ex_0.topk_log_probs".into(),
+                    hidden_key: Some("h_start_0".into()),
+                    use_kl: true,
+                    kl_lock,
+                },
+                example: Example {
+                    ids: full_ids.clone(),
+                    learn: learn.clone(),
+                },
+                target_positions: target_positions.clone(),
+                target_ids: completion.clone(),
+                topk_ids: topk_ids.clone(),
+                topk_log_probs: topk_log_probs.clone(),
+                top_k: k,
+                hidden_state: Some(h_1.clone()),
+                hidden_mmap: None,
+                hidden_key: None,
+            };
+
+            // Load BOTH partial-layer (start_layer=2) and full-layer (start_layer=0) models
+            // wrapped with identical non-zero LoRA adapters on layers 2..=3.
+            let spec = LoraSpec {
+                rank: 2,
+                alpha: 4.0,
+                layers: 2..=3,
+                attention: true,
+                shared: true,
+                routed: false,
+            };
+            let tr_part = Training::new(spec.clone(), cfg.text().num_experts, dev.clone())
+                .with_linear_attn_out(true);
+            let part_m = tr_part.load(|| -> Result<ModelWeights> {
+                let (vb, _) = Recorder::over(&files, dtype, &dev)?;
+                let m = ModelWeights::new_from_layer(
+                    &cfg,
+                    vb,
+                    &files,
+                    Box::new(DummyDeviceMapper {
+                        nm_device: dev.clone(),
+                    }),
+                    AttentionImplementation::Eager,
+                    dtype,
+                    2,
+                )?;
+                m.reset_single_slot_cache()?;
+                Ok(m)
+            })?;
+            let tr_full = Training::new(spec, cfg.text().num_experts, dev.clone())
+                .with_linear_attn_out(true);
+            let full_m = tr_full.load(|| -> Result<ModelWeights> {
+                let (vb, _) = Recorder::over(&files, dtype, &dev)?;
+                let m = ModelWeights::new(
+                    &cfg,
+                    vb,
+                    &files,
+                    Box::new(DummyDeviceMapper {
+                        nm_device: dev.clone(),
+                    }),
+                    AttentionImplementation::Eager,
+                    dtype,
+                )?;
+                m.reset_single_slot_cache()?;
+                Ok(m)
+            })?;
+
+            let ad_part = tr_part.adapter();
+            let ad_full = tr_full.adapter();
+            copy_adapter_weights_with_nonzero_b(&ad_part, &ad_full)?;
+            let vars_part = ad_part.params();
+            let vars_full = ad_full.params();
+            assert!(!vars_part.is_empty());
+
+            // Test BOTH kl_lock=false (CE + KL) and kl_lock=true (pure KL), plus fallback (0, 0).
+            for (kl_lock, ce_w, kl_b, kl_t) in [
+                (false, 1.0, 2.0, 1.5),
+                (true, 1.0, 2.0, 1.5),
+                (false, 0.0, 0.0, 1.0),
+            ] {
+                let ex = make_example(kl_lock);
+
+                // --- 1. Partial-layer (start_layer=2): legacy vs chunked cotangent ---
+                let leg_ce = std::cell::Cell::new(0.0f64);
+                let leg_kl = std::cell::Cell::new(0.0f64);
+                let (leg_loss, leg_grads) =
+                    part_m.checkpointed_grads_from_hidden(&h_1, &vars_part, |logits| {
+                        let (loss, cv, kv) = qat_example_loss(logits, &ex, ce_w, kl_b, kl_t)?;
+                        leg_ce.set(cv);
+                        leg_kl.set(kv);
+                        Ok(loss)
+                    })?;
+
+                let chk_ce = std::cell::Cell::new(0.0f64);
+                let chk_kl = std::cell::Cell::new(0.0f64);
+                let (chk_loss, chk_grads) = part_m
+                    .checkpointed_grads_from_hidden_with_cotangent(
+                        &h_1,
+                        &vars_part,
+                        |m, x_last| {
+                            let (loss, cotangent, cv, kv) = qat_chunked_head_loss_and_cotangent(
+                                m, x_last, &ex, ce_w, kl_b, kl_t, 2,
+                            )?;
+                            chk_ce.set(cv);
+                            chk_kl.set(kv);
+                            Ok((loss, cotangent))
+                        },
+                    )?;
+
+                let leg_total = leg_loss.to_scalar::<f32>()? as f64;
+                let chk_total = chk_loss.to_scalar::<f32>()? as f64;
+                assert!(
+                    (leg_total - chk_total).abs() < tol,
+                    "{dtype:?} partial kl_lock={kl_lock} total_loss mismatch: leg={leg_total} chk={chk_total}"
+                );
+                assert!(
+                    (leg_ce.get() - chk_ce.get()).abs() < tol,
+                    "{dtype:?} partial kl_lock={kl_lock} ce mismatch: leg={} chk={}",
+                    leg_ce.get(),
+                    chk_ce.get()
+                );
+                assert!(
+                    (leg_kl.get() - chk_kl.get()).abs() < tol,
+                    "{dtype:?} partial kl_lock={kl_lock} kl mismatch: leg={} chk={}",
+                    leg_kl.get(),
+                    chk_kl.get()
+                );
+
+                assert_eq!(leg_grads.len(), chk_grads.len());
+                let mut non_zero_grads = 0usize;
+                for (i, (gl, gc)) in leg_grads.iter().zip(chk_grads.iter()).enumerate() {
+                    let gl = gl.as_ref().ok_or_else(|| {
+                        anyhow::anyhow!("missing legacy grad for param {i}")
+                    })?;
+                    let gc = gc.as_ref().ok_or_else(|| {
+                        anyhow::anyhow!("missing chunked grad for param {i}")
+                    })?;
+                    let diff = tensor_max_abs_diff(gl, gc)? as f64;
+                    assert!(
+                        diff < tol,
+                        "{dtype:?} partial kl_lock={kl_lock} param {i} grad max abs diff {diff} >= {tol}"
+                    );
+                    let norm = gl.sqr()?.sum_all()?.to_scalar::<f32>()?;
+                    if norm > 0.0 {
+                        non_zero_grads += 1;
+                    }
+                }
+                assert!(
+                    non_zero_grads > 0,
+                    "expected non-zero gradients across LoRA parameters"
+                );
+
+                // --- 2. Full-layer (start_layer=0): legacy vs chunked cotangent ---
+                let f_leg_ce = std::cell::Cell::new(0.0f64);
+                let f_leg_kl = std::cell::Cell::new(0.0f64);
+                let (f_leg_loss, f_leg_grads) =
+                    full_m.checkpointed_grads(&ids_t, &vars_full, |logits| {
+                        let (loss, cv, kv) = qat_example_loss(logits, &ex, ce_w, kl_b, kl_t)?;
+                        f_leg_ce.set(cv);
+                        f_leg_kl.set(kv);
+                        Ok(loss)
+                    })?;
+
+                let f_chk_ce = std::cell::Cell::new(0.0f64);
+                let f_chk_kl = std::cell::Cell::new(0.0f64);
+                let (f_chk_loss, f_chk_grads) =
+                    full_m.checkpointed_grads_with_cotangent(&ids_t, &vars_full, |m, x_last| {
+                        let (loss, cotangent, cv, kv) = qat_chunked_head_loss_and_cotangent(
+                            m, x_last, &ex, ce_w, kl_b, kl_t, 2,
+                        )?;
+                        f_chk_ce.set(cv);
+                        f_chk_kl.set(kv);
+                        Ok((loss, cotangent))
+                    })?;
+
+                let f_leg_total = f_leg_loss.to_scalar::<f32>()? as f64;
+                let f_chk_total = f_chk_loss.to_scalar::<f32>()? as f64;
+                assert!(
+                    (f_leg_total - f_chk_total).abs() < tol,
+                    "{dtype:?} full kl_lock={kl_lock} total_loss mismatch: leg={f_leg_total} chk={f_chk_total}"
+                );
+                assert!(
+                    (f_leg_ce.get() - f_chk_ce.get()).abs() < tol,
+                    "{dtype:?} full kl_lock={kl_lock} ce mismatch"
+                );
+                assert!(
+                    (f_leg_kl.get() - f_chk_kl.get()).abs() < tol,
+                    "{dtype:?} full kl_lock={kl_lock} kl mismatch"
+                );
+                for (i, (gl, gc)) in f_leg_grads.iter().zip(f_chk_grads.iter()).enumerate() {
+                    let gl = gl.as_ref().ok_or_else(|| {
+                        anyhow::anyhow!("missing full legacy grad for param {i}")
+                    })?;
+                    let gc = gc.as_ref().ok_or_else(|| {
+                        anyhow::anyhow!("missing full chunked grad for param {i}")
+                    })?;
+                    let diff = tensor_max_abs_diff(gl, gc)? as f64;
+                    assert!(
+                        diff < tol,
+                        "{dtype:?} full kl_lock={kl_lock} param {i} grad max abs diff {diff} >= {tol}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_lazy_mmap_teacher_hidden_streaming() -> Result<()> {
+        let dev = Device::Cpu;
+        let cache_dir = tempfile::tempdir()?;
+
+        // Construct 2 synthetic examples with distinct sequence lengths (5 and 7).
+        let seqs: [(usize, Vec<u32>, Vec<u32>); 2] = [
+            (0, vec![1, 2], vec![3, 4, 5]),
+            (1, vec![6, 7, 8], vec![9, 10, 11, 12]),
+        ];
+        let streams = 4usize;
+        let hidden = 8usize;
+        let k = 4usize;
+
+        let mut logits_map: HashMap<String, Tensor> = HashMap::new();
+        let mut hidden_map: HashMap<String, Tensor> = HashMap::new();
+        let mut metas: Vec<CachedExampleMeta> = Vec::new();
+
+        for (idx, p, c) in &seqs {
+            let mut full = p.clone();
+            full.extend_from_slice(c);
+            let m = c.len();
+            let ids_key = format!("ex_{idx}.topk_ids");
+            let lps_key = format!("ex_{idx}.topk_log_probs");
+            let h_key = format!("h_start_{idx}");
+
+            logits_map.insert(
+                ids_key.clone(),
+                Tensor::from_vec((0..(m * k) as u32).map(|v| v % 16).collect(), (m, k), &dev)?,
+            );
+            logits_map.insert(
+                lps_key.clone(),
+                Tensor::from_vec(vec![-1.3862944f32; m * k], (m, k), &dev)?,
+            );
+            let n_el = full.len() * streams * hidden;
+            let vals: Vec<f32> = (0..n_el)
+                .map(|i| ((idx * 1000 + i) as f32) * 0.0125 - 0.5)
+                .collect();
+            hidden_map.insert(
+                h_key.clone(),
+                Tensor::from_vec(vals, (1, full.len(), streams, hidden), &dev)?,
+            );
+
+            metas.push(CachedExampleMeta {
+                index: *idx,
+                id: format!("lazy_{idx}"),
+                category: "unit".into(),
+                prompt: "p".into(),
+                completion: "c".into(),
+                ids: full,
+                prompt_len: p.len(),
+                learned_len: m,
+                top_k: k,
+                topk_ids_key: ids_key,
+                topk_log_probs_key: lps_key,
+                hidden_key: Some(h_key),
+                use_kl: true,
+                kl_lock: false,
+            });
+        }
+
+        hanzo_ml::safetensors::save(
+            &logits_map,
+            cache_dir.path().join("teacher_logits.safetensors"),
+        )?;
+        hanzo_ml::safetensors::save(
+            &hidden_map,
+            cache_dir.path().join(TEACHER_HIDDEN_FILE),
+        )?;
+        let manifest = TeacherCacheManifest {
+            schema_version: TEACHER_CACHE_SCHEMA.to_string(),
+            organization: CANONICAL_ORGANIZATION.to_string(),
+            url: CANONICAL_URL.to_string(),
+            top_k: k,
+            num_examples: metas.len(),
+            total_learned_tokens: 7,
+            cached_hidden_layer: Some(27),
+            hidden_start_layer: Some(28),
+            hidden_file: Some(TEACHER_HIDDEN_FILE.to_string()),
+            examples: metas.clone(),
+        };
+        fs::write(
+            cache_dir.path().join("manifest.json"),
+            serde_json::to_string_pretty(&manifest)?,
+        )?;
+
+        // 1. Happy path: lazy mmap populates hidden_mmap/hidden_key and keeps hidden_state == None.
+        let loaded = load_teacher_cache_for_start_layer(cache_dir.path(), Some(28))?;
+        assert_eq!(loaded.len(), 2);
+        for (idx, ex) in loaded.iter().enumerate() {
+            assert!(
+                ex.hidden_state.is_none(),
+                "lazy mmap must NOT eagerly materialize hidden_state in RAM"
+            );
+            assert!(ex.hidden_mmap.is_some());
+            assert_eq!(ex.hidden_key.as_deref(), Some(format!("h_start_{idx}").as_str()));
+
+            let streamed = ex.load_hidden_state(&dev)?;
+            let expected = hidden_map.get(&format!("h_start_{idx}")).unwrap();
+            assert_eq!(streamed.dims(), expected.dims());
+            assert_eq!(streamed.dtype(), expected.dtype());
+            assert_eq!(
+                tensor_max_abs_diff(&streamed, expected)?,
+                0.0,
+                "lazy-streamed hidden tensor must match saved tensor bit-for-bit"
+            );
+        }
+
+        // 2. Loading with from_hidden_layer=None keeps both hidden_state and hidden_mmap None,
+        //    and load_hidden_state fails closed.
+        let no_hidden = load_teacher_cache_for_start_layer(cache_dir.path(), None)?;
+        assert!(no_hidden.iter().all(|e| e.hidden_state.is_none() && e.hidden_mmap.is_none()));
+        assert!(no_hidden[0].load_hidden_state(&dev).is_err());
+
+        // 3. In-memory hidden_state fallback still works cleanly.
+        let mut in_mem = no_hidden[0].clone();
+        let expected0 = hidden_map.get("h_start_0").unwrap();
+        in_mem.hidden_state = Some(expected0.clone());
+        assert_eq!(
+            tensor_max_abs_diff(&in_mem.load_hidden_state(&dev)?, expected0)?,
+            0.0
+        );
+
+        // 4. Fail-closed on wrong hidden_start_layer or 0.
+        assert!(load_teacher_cache_for_start_layer(cache_dir.path(), Some(0)).is_err());
+        assert!(load_teacher_cache_for_start_layer(cache_dir.path(), Some(24)).is_err());
+
+        // 5. Fail-closed on seq_len shape mismatch in teacher_hidden.safetensors.
+        let bad_shape_dir = tempfile::tempdir()?;
+        fs::copy(
+            cache_dir.path().join("manifest.json"),
+            bad_shape_dir.path().join("manifest.json"),
+        )?;
+        fs::copy(
+            cache_dir.path().join("teacher_logits.safetensors"),
+            bad_shape_dir.path().join("teacher_logits.safetensors"),
+        )?;
+        let mut bad_hidden = hidden_map.clone();
+        bad_hidden.insert(
+            "h_start_0".to_string(),
+            Tensor::zeros((1, 99, streams, hidden), DType::F32, &dev)?,
+        );
+        hanzo_ml::safetensors::save(
+            &bad_hidden,
+            bad_shape_dir.path().join(TEACHER_HIDDEN_FILE),
+        )?;
+        assert!(
+            load_teacher_cache_for_start_layer(bad_shape_dir.path(), Some(28)).is_err(),
+            "shape mismatch in teacher_hidden.safetensors must fail closed"
+        );
+
+        // 6. Fail-closed on missing tensor key in teacher_hidden.safetensors.
+        let mut missing_hidden = hidden_map;
+        missing_hidden.remove("h_start_1");
+        hanzo_ml::safetensors::save(
+            &missing_hidden,
+            bad_shape_dir.path().join(TEACHER_HIDDEN_FILE),
+        )?;
+        assert!(
+            load_teacher_cache_for_start_layer(bad_shape_dir.path(), Some(28)).is_err(),
+            "missing hidden key in teacher_hidden.safetensors must fail closed"
+        );
+
         Ok(())
     }
 }
