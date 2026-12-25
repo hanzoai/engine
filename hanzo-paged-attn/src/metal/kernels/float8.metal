@@ -1,3 +1,6 @@
+#ifndef HANZO_PAGED_ATTN_FLOAT8_METAL
+#define HANZO_PAGED_ATTN_FLOAT8_METAL
+
 #include <metal_stdlib>
 using namespace metal;
 
@@ -188,3 +191,5 @@ inline uchar float_to_fp8_e4m3(float f) {
 inline uchar float_to_fp8_e5m2(float f) {
   return detail::fp32_to_fp8<5, 2, 15>(f);
 }
+
+#endif // HANZO_PAGED_ATTN_FLOAT8_METAL
