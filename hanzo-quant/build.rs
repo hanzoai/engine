@@ -555,6 +555,7 @@ fn main() -> Result<(), String> {
             "copy",
             "topk_logits",
             "lowbit_residual",
+            "trellis",
         ];
         const HEADER_SOURCES: [&str; 5] = ["utils", "bf16", "scan_impl", "sort_impl", "copy_impl"];
         // Include-only headers (not compiled directly, just tracked for changes)

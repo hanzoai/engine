@@ -54,6 +54,7 @@ pub mod rocm_dispatch;
 pub mod rotary;
 pub mod safetensors;
 mod scalar_fp8;
+pub mod trellis;
 mod unquantized;
 mod utils;
 mod vector_fp8;
@@ -134,6 +135,10 @@ pub use resident_registry::{RegistryStats, ResidentRegistry};
 pub use rocm_dispatch::{
     select_rocm_plan, select_rocm_plan_current, RocmArch, RocmCompiledKernels, RocmGpuCaps,
     RocmKernelPlan, RocmQuantOp,
+};
+pub use trellis::{
+    OqhModuleRecipe, OqhResolvedModule, TrellisBits, TrellisConfig, TrellisLayer,
+    TrellisQuantizedTensor,
 };
 pub use unquantized::UnquantLinear;
 pub use utils::flash_attn_sinks_metal;
@@ -394,6 +399,17 @@ pub enum QuantizedConfig {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         ignore: Vec<String>,
     },
+    #[serde(rename = "omlx_oqh")]
+    OqhTrellis {
+        bits: TrellisBits,
+        group_size: usize,
+        hadamard_block: usize,
+        hadamard_seed: u64,
+        row_scale: bool,
+        omlx_oqh_version: u32,
+        #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
+        modules: std::collections::HashMap<String, OqhModuleRecipe>,
+    },
 }
 
 /// Per-module quantization scheme resolved from a mixed-precision config (`modelopt` or
@@ -599,6 +615,30 @@ impl QuantizedConfig {
                 hadamard_blocks.insert(spec.path.clone(), spec.block);
             }
         }
+    }
+
+    /// Resolve the per-module quantization plan for `prefix` under an `omlx_oqh` v2 config.
+    pub fn oqh_at(&self, prefix: &str) -> Option<OqhResolvedModule> {
+        let QuantizedConfig::OqhTrellis {
+            bits,
+            hadamard_block,
+            hadamard_seed,
+            row_scale,
+            omlx_oqh_version,
+            modules,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        let defaults = TrellisConfig {
+            bits: *bits,
+            hadamard_block: *hadamard_block,
+            hadamard_seed: *hadamard_seed,
+            row_scale: *row_scale,
+            omlx_oqh_version: *omlx_oqh_version,
+        };
+        trellis::resolve_oqh_module(&defaults, modules, prefix)
     }
 
     /// Returns true if `module_path` is excluded by a mixed-precision `ignore` list (`modelopt`
@@ -832,7 +872,7 @@ struct RawConfig {
     config_groups: Option<std::collections::HashMap<String, CompressedTensorsGroup>>,
     #[serde(alias = "exclude_modules")]
     ignore: Option<Vec<String>>,
-    bits: Option<usize>,
+    bits: Option<serde_json::Value>,
     group_size: Option<usize>,
     checkpoint_format: Option<String>,
     weight_block_size: Option<Vec<usize>>,
@@ -849,11 +889,27 @@ impl<'de> Deserialize<'de> for QuantizedConfig {
     {
         let raw = RawConfig::deserialize(deserializer)?;
 
+        let parse_bits_usize =
+            |raw_bits: &Option<serde_json::Value>| -> std::result::Result<usize, D::Error> {
+                let v = raw_bits
+                    .as_ref()
+                    .ok_or_else(|| serde::de::Error::missing_field("bits"))?;
+                v.as_u64().map(|n| n as usize).ok_or_else(|| {
+                    serde::de::Error::custom(format!("Expected integer `bits`, got {v}"))
+                })
+            };
+
+        let is_oqh_implicit = raw.quant_method.is_none()
+            && (raw.rest.contains_key("omlx_oqh_version")
+                || raw
+                    .rest
+                    .get("mode")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|m| m.eq_ignore_ascii_case("trellis")));
+
         match &raw.quant_method {
             Some(m) if m == "gptq" || m == "awq" => {
-                let bits = raw
-                    .bits
-                    .ok_or_else(|| serde::de::Error::missing_field("bits"))?;
+                let bits = parse_bits_usize(&raw.bits)?;
                 let group_size = raw
                     .group_size
                     .ok_or_else(|| serde::de::Error::missing_field("group_size"))?;
@@ -874,9 +930,7 @@ impl<'de> Deserialize<'de> for QuantizedConfig {
                 bnb_4bit_quant_type: raw.bnb_4bit_quant_type,
             }),
             Some(m) if m == "afq" => {
-                let bits = raw
-                    .bits
-                    .ok_or_else(|| serde::de::Error::missing_field("bits"))?;
+                let bits = parse_bits_usize(&raw.bits)?;
                 let group_size = raw
                     .group_size
                     .ok_or_else(|| serde::de::Error::missing_field("group_size"))?;
@@ -908,10 +962,42 @@ impl<'de> Deserialize<'de> for QuantizedConfig {
                     ignore: raw.ignore.unwrap_or_default(),
                 })
             }
+            Some(m) if m == "omlx_oqh" || m == "oqh_trellis" || m == "trellis" => {
+                let bits = match &raw.bits {
+                    Some(v) => TrellisBits::from_json_value(v).map_err(serde::de::Error::custom)?,
+                    None => TrellisBits::B3_5,
+                };
+                let group_size = raw.group_size.unwrap_or(64);
+                let parsed = trellis::parse_oqh_rest(raw.rest, group_size)?;
+                Ok(QuantizedConfig::OqhTrellis {
+                    bits,
+                    group_size,
+                    hadamard_block: parsed.hadamard_block,
+                    hadamard_seed: parsed.hadamard_seed,
+                    row_scale: parsed.row_scale,
+                    omlx_oqh_version: parsed.omlx_oqh_version,
+                    modules: parsed.modules,
+                })
+            }
+            None if is_oqh_implicit => {
+                let bits = match &raw.bits {
+                    Some(v) => TrellisBits::from_json_value(v).map_err(serde::de::Error::custom)?,
+                    None => TrellisBits::B3_5,
+                };
+                let group_size = raw.group_size.unwrap_or(64);
+                let parsed = trellis::parse_oqh_rest(raw.rest, group_size)?;
+                Ok(QuantizedConfig::OqhTrellis {
+                    bits,
+                    group_size,
+                    hadamard_block: parsed.hadamard_block,
+                    hadamard_seed: parsed.hadamard_seed,
+                    row_scale: parsed.row_scale,
+                    omlx_oqh_version: parsed.omlx_oqh_version,
+                    modules: parsed.modules,
+                })
+            }
             None => {
-                let bits = raw
-                    .bits
-                    .ok_or_else(|| serde::de::Error::missing_field("bits"))?;
+                let bits = parse_bits_usize(&raw.bits)?;
                 let group_size = raw
                     .group_size
                     .ok_or_else(|| serde::de::Error::missing_field("group_size"))?;
@@ -926,7 +1012,7 @@ impl<'de> Deserialize<'de> for QuantizedConfig {
             }
             Some(unknown_method) => {
                 Err(serde::de::Error::custom(format!(
-                    "Unknown quantization method: {unknown_method}. Expected one of: gptq, fp8, bitsandbytes, afq, mxfp4, modelopt, compressed-tensors, or not specified"
+                    "Unknown quantization method: {unknown_method}. Expected one of: gptq, fp8, bitsandbytes, afq, mxfp4, modelopt, compressed-tensors, omlx_oqh, or not specified"
                 )))
             },
         }
@@ -943,6 +1029,7 @@ impl QuantizedConfig {
             Self::MXFP4 { .. } => "mxfp4",
             Self::ModelOpt { .. } => "modelopt",
             Self::CompressedTensors { .. } => "compressed-tensors",
+            Self::OqhTrellis { .. } => "omlx_oqh",
         }
     }
 
@@ -966,6 +1053,13 @@ impl QuantizedConfig {
                     Some(ModuleQuantScheme::Unquantized) | None => "16 bits".to_string(),
                 }
             }
+            Self::OqhTrellis { .. } => match self.oqh_at(&vb.prefix()) {
+                Some(OqhResolvedModule::Trellis(cfg)) => {
+                    format!("{} bits (trellis)", cfg.bits.label())
+                }
+                Some(OqhResolvedModule::Affine { bits, .. }) => format!("{bits} bits (affine)"),
+                None => "16 bits".to_string(),
+            },
         }
     }
 
@@ -996,6 +1090,10 @@ impl QuantizedConfig {
                 } else {
                     IsqType::Q8_0.pack_factor(dtype)
                 }
+            }
+            Self::OqhTrellis { bits, .. } => {
+                let dtype_bits = dtype.size_in_bytes() * 8;
+                ((dtype_bits * 2) / bits.bits_x2()).max(1)
             }
         }
     }
@@ -2225,6 +2323,9 @@ pub fn linear_no_bias(
                     in_dim, out_dim, false, quant_conf, &vb,
                 )?
             }
+            QuantizedConfig::OqhTrellis { .. } => {
+                TrellisLayer::trellis_linear_b(in_dim, out_dim, quant_conf, false, vb)?
+            }
         }
     } else {
         if !vb.contains_tensor("weight") {
@@ -2308,6 +2409,9 @@ pub fn linear(
                 distributed::layers::load_compressed_tensors_linear(
                     in_dim, out_dim, true, quant_conf, &vb,
                 )?
+            }
+            QuantizedConfig::OqhTrellis { .. } => {
+                TrellisLayer::trellis_linear_b(in_dim, out_dim, quant_conf, true, vb)?
             }
         }
     } else {

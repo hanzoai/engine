@@ -284,6 +284,13 @@ impl RowParallelLayer {
                 QuantizedConfig::CompressedTensors { .. } => {
                     load_compressed_tensors_linear(in_dim, out_dim, bias, quant_conf, &vb)?
                 }
+                QuantizedConfig::OqhTrellis { .. } => crate::TrellisLayer::trellis_linear_b(
+                    in_dim,
+                    out_dim,
+                    quant_conf,
+                    bias,
+                    vb.clone(),
+                )?,
             }
         } else {
             if !vb.contains_tensor("weight") {
@@ -594,6 +601,13 @@ impl ColumnParallelLayer {
                 QuantizedConfig::CompressedTensors { .. } => {
                     load_compressed_tensors_linear(in_dim, out_dim, bias, quant_conf, &vb)?
                 }
+                QuantizedConfig::OqhTrellis { .. } => crate::TrellisLayer::trellis_linear_b(
+                    in_dim,
+                    out_dim,
+                    quant_conf,
+                    bias,
+                    vb.clone(),
+                )?,
             }
         } else {
             if !vb.contains_tensor("weight") {
@@ -963,6 +977,13 @@ impl ReplicatedLayer {
                 QuantizedConfig::CompressedTensors { .. } => {
                     load_compressed_tensors_linear(in_dim, out_dim, bias, quant_conf, &vb)?
                 }
+                QuantizedConfig::OqhTrellis { .. } => crate::TrellisLayer::trellis_linear_b(
+                    in_dim,
+                    out_dim,
+                    quant_conf,
+                    bias,
+                    vb.clone(),
+                )?,
             }
         } else {
             if !vb.contains_tensor("weight") {
@@ -1052,6 +1073,13 @@ impl ReplicatedLayer {
                 QuantizedConfig::CompressedTensors { .. } => {
                     load_compressed_tensors_linear(in_dim, out_dim, bias, quant_conf, &vb)?
                 }
+                QuantizedConfig::OqhTrellis { .. } => crate::TrellisLayer::trellis_linear_b(
+                    in_dim,
+                    out_dim,
+                    quant_conf,
+                    bias,
+                    vb.clone(),
+                )?,
             }
         } else {
             if !vb.contains_tensor("weight") {
