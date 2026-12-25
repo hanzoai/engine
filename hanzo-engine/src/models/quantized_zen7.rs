@@ -652,7 +652,7 @@ pub struct ModelWeights {
     /// The layer whose input the n-gram delta joins, or `None` for table-free checkpoints.
     ngram_layer: Option<usize>,
     layers: Vec<Layer>,
-    head: Mixer,
+    head: Option<Mixer>,
     pub(crate) output: Arc<dyn QuantMethod>,
     vocab_head: crate::vocab_prune::CachedVocabHead,
     pub(crate) rotary: Arc<Qwen3VLRotaryEmbedding>,
@@ -878,7 +878,7 @@ impl ModelWeights {
         } else {
             Limits { default: 1, max: 1 }
         };
-        Self::with_limits_and_adapter_layers_from_layer(
+        Self::with_limits_and_adapter_layers_range(
             cfg,
             vb,
             weights,
@@ -888,6 +888,71 @@ impl ModelWeights {
             limits,
             &[],
             start_layer,
+            None,
+            true,
+        )
+    }
+
+    /// [`Self::new`] loading ONLY `embed_tokens` + on-demand PLE (`HANZO_PLE_NO_PREFAULT=1`
+    /// semantics via [`crate::models::ngram::PleNoPrefaultGuard`]) + prefix decoder layers
+    /// `0..=end_layer_inclusive`. Suffix layers `(end_layer_inclusive + 1)..num_hidden_layers`,
+    /// `hyper_connection_mixer`, and `lm_head` are NEVER read or allocated.
+    /// Forward runs via [`Self::forward_prefix_to_hidden`] returning exact flushed 4-stream `H_L`.
+    #[allow(private_interfaces)]
+    pub fn new_prefix_layers(
+        cfg: &crate::models::zen7_config::Config,
+        vb: ShardedVarBuilder,
+        weights: &[std::path::PathBuf],
+        mapper: Box<dyn DeviceMapper + Send + Sync>,
+        attention_mechanism: AttentionImplementation,
+        dtype: DType,
+        end_layer_inclusive: usize,
+    ) -> Result<Self> {
+        let _ple_guard = crate::models::ngram::PleNoPrefaultGuard::enter();
+        Self::with_limits_and_adapter_layers_range(
+            cfg,
+            vb,
+            weights,
+            mapper,
+            attention_mechanism,
+            dtype,
+            Limits { default: 1, max: 1 },
+            &[],
+            0,
+            Some(end_layer_inclusive),
+            false,
+        )
+    }
+
+    /// [`Self::new`] loading ONLY decoder layers in `layer_range` (`start..=end`), optionally
+    /// loading the final `hyper_connection_mixer` + `lm_head` when `load_head` is `true`.
+    #[allow(private_interfaces, clippy::too_many_arguments)]
+    pub fn new_layer_range(
+        cfg: &crate::models::zen7_config::Config,
+        vb: ShardedVarBuilder,
+        weights: &[std::path::PathBuf],
+        mapper: Box<dyn DeviceMapper + Send + Sync>,
+        attention_mechanism: AttentionImplementation,
+        dtype: DType,
+        layer_range: std::ops::RangeInclusive<usize>,
+        load_head: bool,
+    ) -> Result<Self> {
+        let start_layer = *layer_range.start();
+        let end_layer_inclusive = *layer_range.end();
+        let _ple_guard = (!load_head && start_layer == 0)
+            .then(crate::models::ngram::PleNoPrefaultGuard::enter);
+        Self::with_limits_and_adapter_layers_range(
+            cfg,
+            vb,
+            weights,
+            mapper,
+            attention_mechanism,
+            dtype,
+            Limits { default: 1, max: 1 },
+            &[],
+            start_layer,
+            Some(end_layer_inclusive),
+            load_head,
         )
     }
 
@@ -904,7 +969,7 @@ impl ModelWeights {
         dtype: DType,
         adapter_layers: &[std::ops::RangeInclusive<usize>],
     ) -> Result<Self> {
-        Self::with_limits_and_adapter_layers_from_layer(
+        Self::with_limits_and_adapter_layers_range(
             cfg,
             vb,
             weights,
@@ -914,6 +979,8 @@ impl ModelWeights {
             resolve_pass_limits(has_loop_weights(cfg, weights))?,
             adapter_layers,
             0,
+            None,
+            true,
         )
     }
 
@@ -928,7 +995,7 @@ impl ModelWeights {
         dtype: DType,
         limits: Limits,
     ) -> Result<Self> {
-        Self::with_limits_and_adapter_layers_from_layer(
+        Self::with_limits_and_adapter_layers_range(
             cfg,
             vb,
             weights,
@@ -938,11 +1005,13 @@ impl ModelWeights {
             limits,
             &[],
             0,
+            None,
+            true,
         )
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn with_limits_and_adapter_layers_from_layer(
+    fn with_limits_and_adapter_layers_range(
         cfg: &crate::models::zen7_config::Config,
         vb: ShardedVarBuilder,
         weights: &[std::path::PathBuf],
@@ -952,12 +1021,18 @@ impl ModelWeights {
         limits: Limits,
         adapter_layers: &[std::ops::RangeInclusive<usize>],
         start_layer: usize,
+        end_layer_inclusive: Option<usize>,
+        load_head: bool,
     ) -> Result<Self> {
         let text = cfg.text();
         let props = cfg.props()?;
-        if start_layer >= props.block_count {
+        if props.block_count == 0 {
+            hanzo_ml::bail!("Zen 7 checkpoint has 0 layers");
+        }
+        let end_layer = end_layer_inclusive.unwrap_or(props.block_count - 1);
+        if start_layer > end_layer || end_layer >= props.block_count {
             hanzo_ml::bail!(
-                "partial-layer start_layer={start_layer} out of range for {} layers",
+                "partial-layer range {start_layer}..={end_layer} out of range for {} layers",
                 props.block_count
             );
         }
@@ -972,6 +1047,14 @@ impl ModelWeights {
                     hanzo_ml::bail!(
                         "partial-layer start_layer={start_layer} must be strictly greater than PLE layer {ple_l} (use --from-hidden-layer >= {})",
                         ple_l + 1
+                    );
+                }
+            }
+        } else if !load_head {
+            if let Some(ple_l) = ple_layer_opt {
+                if end_layer < ple_l {
+                    hanzo_ml::bail!(
+                        "prefix end_layer_inclusive={end_layer} must be >= PLE layer {ple_l} so suffix starts past PLE"
                     );
                 }
             }
@@ -1010,32 +1093,44 @@ impl ModelWeights {
                 text.hidden_size,
             )
         };
-        let lm_head_vb = if vb.pp("lm_head").contains_tensor("weight")
-            || crate::models::zen6_trellis::has_oqh_quant_tensors(&vb.pp("lm_head"))
-        {
-            vb.pp("lm_head")
+        let (output, head): (Arc<dyn QuantMethod>, Option<Mixer>) = if load_head {
+            let lm_head_vb = if vb.pp("lm_head").contains_tensor("weight")
+                || crate::models::zen6_trellis::has_oqh_quant_tensors(&vb.pp("lm_head"))
+            {
+                vb.pp("lm_head")
+            } else {
+                vb.pp("language_model.lm_head")
+            };
+            let lm_head_quant =
+                if crate::models::zen6_trellis::has_oqh_quant_tensors(&lm_head_vb) {
+                    &quant
+                } else {
+                    &None
+                };
+            let output = crate::models::zen6_trellis::load_oqh_linear(
+                text.hidden_size,
+                text.vocab_size,
+                false,
+                lm_head_quant,
+                mapper.set_nm_device(lm_head_vb, false),
+            )?;
+            let head = Mixer::new_with_quant(
+                &mapper.set_nm_device(lm.pp("hyper_connection_mixer"), false),
+                streams,
+                eps,
+                &quant,
+                folded,
+            )?;
+            (output, Some(head))
         } else {
-            vb.pp("language_model.lm_head")
+            // Prefix-only mode (`new_prefix_layers`): skip reading `hyper_connection_mixer` and
+            // `lm_head` completely; keep a 1x1 dummy linear placeholder with `head = None`.
+            let dummy_w = Tensor::zeros((1, 1), dtype, &device)?;
+            let output: Arc<dyn QuantMethod> = Arc::new(hanzo_quant::UnquantLinear::new(
+                hanzo_quant::QuantMethodConfig::Unquantized(hanzo_nn::Linear::new(dummy_w, None)),
+            )?);
+            (output, None)
         };
-        let lm_head_quant = if crate::models::zen6_trellis::has_oqh_quant_tensors(&lm_head_vb) {
-            &quant
-        } else {
-            &None
-        };
-        let output = crate::models::zen6_trellis::load_oqh_linear(
-            text.hidden_size,
-            text.vocab_size,
-            false,
-            lm_head_quant,
-            mapper.set_nm_device(lm_head_vb, false),
-        )?;
-        let head = Mixer::new_with_quant(
-            &mapper.set_nm_device(lm.pp("hyper_connection_mixer"), false),
-            streams,
-            eps,
-            &quant,
-            folded,
-        )?;
         let yarn = text.yarn()?;
         let rotary = Arc::new(Qwen3VLRotaryEmbedding::new_yarn(
             props.rope_freq_base,
@@ -1047,7 +1142,7 @@ impl ModelWeights {
         let embed_ms = t_load_start.elapsed().as_secs_f64() * 1000.0;
 
         let t_layers = std::time::Instant::now();
-        let loaded_count = props.block_count - start_layer;
+        let loaded_count = end_layer - start_layer + 1;
         // `hanzo_quant::projection::training()` is thread-local, so keep sequential layer
         // loading during training so every LoRA projection wrapper observes the active context.
         let allow_parallel = !hanzo_quant::projection::training()
@@ -1055,7 +1150,7 @@ impl ModelWeights {
                 std::env::var("HANZO_PARALLEL_LOAD").as_deref(),
                 Ok("0" | "false" | "FALSE" | "no" | "NO")
             )
-            && (start_layer..props.block_count).all(|i| {
+            && (start_layer..=end_layer).all(|i| {
                 let d = mapper.device_for(i, false).unwrap_or(&device);
                 d.is_metal() || d.is_cpu()
             });
@@ -1095,12 +1190,12 @@ impl ModelWeights {
                 .clamp(2, 8);
             match rayon::ThreadPoolBuilder::new().num_threads(threads).build() {
                 Ok(pool) => pool.install(|| {
-                    (start_layer..props.block_count)
+                    (start_layer..=end_layer)
                         .into_par_iter()
                         .map(&load_layer)
                         .collect::<Result<Vec<_>>>()
                 })?,
-                Err(_) => (start_layer..props.block_count)
+                Err(_) => (start_layer..=end_layer)
                     .into_par_iter()
                     .map(&load_layer)
                     .collect::<Result<Vec<_>>>()?,
@@ -1108,7 +1203,7 @@ impl ModelWeights {
         } else {
             let mut layers = Vec::with_capacity(loaded_count);
             for i in NiceProgressBar::<_, 'b'>(
-                start_layer..props.block_count,
+                start_layer..(end_layer + 1),
                 "Loading repeating layers",
                 &new_multi_progress(),
             ) {
@@ -1118,7 +1213,7 @@ impl ModelWeights {
         };
         let layers_ms = t_layers.elapsed().as_secs_f64() * 1000.0;
         tracing::info!(
-            "zen7 safetensors load: start_layer={start_layer} loaded={loaded_count}/{} embed+head={embed_ms:.0}ms layers(parallel={allow_parallel})={layers_ms:.0}ms",
+            "zen7 safetensors load: layers={start_layer}..={end_layer} ({loaded_count}/{}) has_head={load_head} embed+head={embed_ms:.0}ms layers(parallel={allow_parallel})={layers_ms:.0}ms",
             props.block_count,
         );
         let ngram = match ngram_layer {
@@ -1128,7 +1223,7 @@ impl ModelWeights {
             },
             None => None,
         };
-        let looped = if start_layer > 0 {
+        let looped = if start_layer > 0 || !load_head || loaded_count != props.block_count {
             None
         } else {
             match (&cfg.zen7_loop, limits.max) {
@@ -1275,12 +1370,58 @@ impl ModelWeights {
     /// Load a GGUF Zen 7 model starting at physical layer `start_layer` (`0` = full model;
     /// `L > 0` skips `token_embd.weight`, `per_layer_token_embd.weight` / PLE, and `blk.0..L`).
     pub fn from_gguf_from_layer<R: std::io::Seek + std::io::Read>(
+        ct: Content<'_, R>,
+        device: &Device,
+        mapper: Box<dyn DeviceMapper + Send + Sync>,
+        attention_mechanism: AttentionImplementation,
+        dtype: DType,
+        start_layer: usize,
+    ) -> Result<Self> {
+        Self::from_gguf_range_inner(
+            ct,
+            device,
+            mapper,
+            attention_mechanism,
+            dtype,
+            start_layer,
+            None,
+            true,
+        )
+    }
+
+    /// Load ONLY `token_embd.weight` + PLE + prefix layers `blk.0..=end_layer_inclusive` from a
+    /// GGUF Zen 7 checkpoint, skipping suffix layers, `output_hc`, and `output.weight`.
+    pub fn from_gguf_prefix_layers<R: std::io::Seek + std::io::Read>(
+        ct: Content<'_, R>,
+        device: &Device,
+        mapper: Box<dyn DeviceMapper + Send + Sync>,
+        attention_mechanism: AttentionImplementation,
+        dtype: DType,
+        end_layer_inclusive: usize,
+    ) -> Result<Self> {
+        let _ple_guard = crate::models::ngram::PleNoPrefaultGuard::enter();
+        Self::from_gguf_range_inner(
+            ct,
+            device,
+            mapper,
+            attention_mechanism,
+            dtype,
+            0,
+            Some(end_layer_inclusive),
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn from_gguf_range_inner<R: std::io::Seek + std::io::Read>(
         mut ct: Content<'_, R>,
         device: &Device,
         mapper: Box<dyn DeviceMapper + Send + Sync>,
         attention_mechanism: AttentionImplementation,
         dtype: DType,
         start_layer: usize,
+        end_layer_inclusive: Option<usize>,
+        load_head: bool,
     ) -> Result<Self> {
         let meta = ct.get_metadata();
         verify_arch(meta, &[ARCH])?;
@@ -1294,9 +1435,13 @@ impl ModelWeights {
                 .map_err(|e| hanzo_ml::Error::Msg(format!("{e}")))
         };
         let mut props = PropsGGUF::try_from(&md, true)?;
-        if start_layer >= props.block_count {
+        if props.block_count == 0 {
+            hanzo_ml::bail!("Zen 7 GGUF has 0 blocks");
+        }
+        let end_layer = end_layer_inclusive.unwrap_or(props.block_count - 1);
+        if start_layer > end_layer || end_layer >= props.block_count {
             hanzo_ml::bail!(
-                "partial-layer start_layer={start_layer} out of range for {} GGUF blocks",
+                "partial-layer range {start_layer}..={end_layer} out of range for {} GGUF blocks",
                 props.block_count
             );
         }
@@ -1357,6 +1502,14 @@ impl ModelWeights {
                     );
                 }
             }
+        } else if !load_head {
+            if let Some(ple_l) = ple_layer_opt {
+                if end_layer < ple_l {
+                    hanzo_ml::bail!(
+                        "prefix end_layer_inclusive={end_layer} must be >= PLE layer {ple_l} so suffix starts past PLE"
+                    );
+                }
+            }
         }
         let ngram_layer = if start_layer == 0 {
             ple_layer_opt
@@ -1381,46 +1534,55 @@ impl ModelWeights {
                 props.embedding_length,
             )
         };
-        let output: Arc<dyn QuantMethod> = if ct.has_tensor("output_hot.weight")
-            && ct.has_tensor("output_cold.weight")
-            && ct.has_tensor("output_hot.indices")
-        {
-            let hot_qt = ct.tensor("output_hot.weight", device)?;
-            let cold_qt = ct.tensor("output_cold.weight", device)?;
-            let hot_ids = ct
-                .tensor("output_hot.indices", &Device::Cpu)?
-                .dequantize(&Device::Cpu)?
-                .to_dtype(DType::U32)?
-                .flatten_all()?
-                .to_vec1::<u32>()?;
-            let (hot_rows, _) = hot_qt.shape().dims2()?;
-            let (cold_rows, _) = cold_qt.shape().dims2()?;
-            let total_vocab = hot_rows + cold_rows;
-            let mut is_hot = vec![false; total_vocab];
-            for &id in &hot_ids {
-                if (id as usize) < total_vocab {
-                    is_hot[id as usize] = true;
+        let (output, head): (Arc<dyn QuantMethod>, Option<Mixer>) = if load_head {
+            let output: Arc<dyn QuantMethod> = if ct.has_tensor("output_hot.weight")
+                && ct.has_tensor("output_cold.weight")
+                && ct.has_tensor("output_hot.indices")
+            {
+                let hot_qt = ct.tensor("output_hot.weight", device)?;
+                let cold_qt = ct.tensor("output_cold.weight", device)?;
+                let hot_ids = ct
+                    .tensor("output_hot.indices", &Device::Cpu)?
+                    .dequantize(&Device::Cpu)?
+                    .to_dtype(DType::U32)?
+                    .flatten_all()?
+                    .to_vec1::<u32>()?;
+                let (hot_rows, _) = hot_qt.shape().dims2()?;
+                let (cold_rows, _) = cold_qt.shape().dims2()?;
+                let total_vocab = hot_rows + cold_rows;
+                let mut is_hot = vec![false; total_vocab];
+                for &id in &hot_ids {
+                    if (id as usize) < total_vocab {
+                        is_hot[id as usize] = true;
+                    }
                 }
-            }
-            let cold_ids: Vec<u32> = (0..total_vocab as u32)
-                .filter(|&id| !is_hot[id as usize])
-                .collect();
-            Arc::new(
-                crate::models::vocab_head::FrequencyBucketedHead::from_quantized_buckets(
-                    hot_qt, cold_qt, hot_ids, cold_ids, device,
-                )?,
-            )
-        } else {
-            let output_qt = ct.tensor("output.weight", device)?;
-            let (output_out, output_in) = output_qt.shape().dims2()?;
-            let qmm: Arc<dyn QuantMethod> = gguf_qmm(output_qt)?;
-            if hanzo_quant::projection::training() {
-                hanzo_quant::projection::wrap("lm_head", output_in, output_out, qmm)
+                let cold_ids: Vec<u32> = (0..total_vocab as u32)
+                    .filter(|&id| !is_hot[id as usize])
+                    .collect();
+                Arc::new(
+                    crate::models::vocab_head::FrequencyBucketedHead::from_quantized_buckets(
+                        hot_qt, cold_qt, hot_ids, cold_ids, device,
+                    )?,
+                )
             } else {
-                qmm
-            }
+                let output_qt = ct.tensor("output.weight", device)?;
+                let (output_out, output_in) = output_qt.shape().dims2()?;
+                let qmm: Arc<dyn QuantMethod> = gguf_qmm(output_qt)?;
+                if hanzo_quant::projection::training() {
+                    hanzo_quant::projection::wrap("lm_head", output_in, output_out, qmm)
+                } else {
+                    qmm
+                }
+            };
+            let head = Mixer::from_gguf(&mut ct, "output_hc", streams, eps, device)?;
+            (output, Some(head))
+        } else {
+            let dummy_w = Tensor::zeros((1, 1), dtype, device)?;
+            let output: Arc<dyn QuantMethod> = Arc::new(hanzo_quant::UnquantLinear::new(
+                hanzo_quant::QuantMethodConfig::Unquantized(hanzo_nn::Linear::new(dummy_w, None)),
+            )?);
+            (output, None)
         };
-        let head = Mixer::from_gguf(&mut ct, "output_hc", streams, eps, device)?;
         let embed_ms = t_load_start.elapsed().as_secs_f64() * 1000.0;
 
         let t_ple = std::time::Instant::now();
@@ -1449,10 +1611,10 @@ impl ModelWeights {
         let mut shape = None;
 
         let t_layers = std::time::Instant::now();
-        let loaded_count = props.block_count - start_layer;
+        let loaded_count = end_layer - start_layer + 1;
         let mut layers = Vec::with_capacity(loaded_count);
         for i in NiceProgressBar::<_, 'b'>(
-            start_layer..props.block_count,
+            start_layer..(end_layer + 1),
             "Loading repeating layers",
             &new_multi_progress(),
         ) {
@@ -1516,7 +1678,7 @@ impl ModelWeights {
             },
             None => None,
         };
-        let qsa = if start_layer == 0 {
+        let qsa = if start_layer == 0 && load_head {
             Some(shape.ok_or_else(|| hanzo_ml::Error::msg("zen6 without attention"))?)
         } else {
             shape
@@ -1538,10 +1700,12 @@ impl ModelWeights {
         let kv_ms = t_kv.elapsed().as_secs_f64() * 1000.0;
         let total_ms = t_load_start.elapsed().as_secs_f64() * 1000.0;
         tracing::info!(
-            "zen6 startup_prof: start_layer={} layers={}/{} embed_ms={:.1} ple_ms={:.1} layers_ms={:.1} kv_ms={:.1} total_ms={:.1}",
+            "zen6 startup_prof: layers={}..={} ({}/{}) has_head={} embed_ms={:.1} ple_ms={:.1} layers_ms={:.1} kv_ms={:.1} total_ms={:.1}",
             start_layer,
+            end_layer,
             loaded_count,
             props.block_count,
+            load_head,
             embed_ms,
             ple_ms,
             layers_ms,
@@ -2748,10 +2912,21 @@ impl ModelWeights {
         self.layers.len()
     }
 
-    /// First physical decoder layer loaded in this instance (`0` for a full model; `L > 0` for
-    /// `H_{L-1}`-cached partial-layer training).
+    /// First physical decoder layer loaded in this instance (`0` for a full model or prefix model;
+    /// `L > 0` for `H_{L-1}`-cached partial-layer training / streaming Pass 2).
     pub fn start_layer(&self) -> usize {
         self.start_layer
+    }
+
+    /// Last physical decoder layer loaded in this instance (inclusive).
+    pub fn end_layer(&self) -> usize {
+        self.start_layer + self.layers.len().saturating_sub(1)
+    }
+
+    /// Whether the final `hyper_connection_mixer` and `lm_head` were loaded (`false` for prefix-only
+    /// instances created by [`Self::new_prefix_layers`]).
+    pub fn has_head(&self) -> bool {
+        self.head.is_some()
     }
 
     /// Reset the hybrid recurrent + KV cache and bind single-sequence slot `0` (for standalone
@@ -3048,6 +3223,53 @@ impl ModelWeights {
         Ok((logits, hidden))
     }
 
+    /// Run ONLY the loaded prefix layers (`0..=self.end_layer()`) from token IDs `[1, seq]` and
+    /// return the exact flushed post-layer residual streams `H_L` (`[1, seq, streams, hidden]`)
+    /// without evaluating `hyper_connection_mixer` or `lm_head`.
+    ///
+    /// Bit-exact with the `H_L` captured by [`Self::forward_train_capturing_hidden`], enabling
+    /// 2-stage low-memory streaming teacher capture (`~37 GiB` Pass 1 + `~26 GiB` Pass 2 on 40L
+    /// BF16 Zen 7 with `L=23`).
+    pub fn forward_prefix_to_hidden(&self, input_ids: &Tensor) -> Result<Tensor> {
+        if self.start_layer != 0 {
+            hanzo_ml::bail!(
+                "forward_prefix_to_hidden requires a prefix/full model starting at layer 0 (got start_layer={})",
+                self.start_layer
+            );
+        }
+        let (b_sz, _) = input_ids.dims2()?;
+        if b_sz != 1 {
+            hanzo_ml::bail!(
+                "forward_prefix_to_hidden expects batch size 1, got {b_sz}"
+            );
+        }
+        self.reset_single_slot_cache()?;
+        match self.forward_single_chunk(
+            input_ids,
+            &[vec![]],
+            None,
+            None,
+            None,
+            &[0],
+            None,
+            false,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            ChunkLogitRequest::HiddenOnly,
+        )? {
+            ChunkLogitOutput::Hidden(h) => Ok(h),
+            ChunkLogitOutput::Full(_)
+            | ChunkLogitOutput::Skipped
+            | ChunkLogitOutput::PerBatch(_) => {
+                hanzo_ml::bail!("unexpected chunk logit mode in forward_prefix_to_hidden")
+            }
+        }
+    }
+
     /// Differentiable training forward starting from cached post-layer residual streams
     /// `hidden_states` (`[1, seq, streams, hidden]`, the exact input to `self.start_layer`),
     /// executing ONLY `self.layers` (`self.start_layer..num_hidden_layers`) + `head` + `lm_head`.
@@ -3084,7 +3306,9 @@ impl ModelWeights {
             ChunkLogitRequest::Full(vec![(0, seq_len)]),
         )? {
             ChunkLogitOutput::Full(logits) => Ok(logits),
-            ChunkLogitOutput::Skipped | ChunkLogitOutput::PerBatch(_) => {
+            ChunkLogitOutput::Skipped
+            | ChunkLogitOutput::Hidden(_)
+            | ChunkLogitOutput::PerBatch(_) => {
                 hanzo_ml::bail!("unexpected chunk logit mode in forward_train_from_hidden")
             }
         }
@@ -3132,7 +3356,9 @@ impl ModelWeights {
                 ChunkLogitRequest::Full(vec![(0, seq_len)]),
             )? {
                 ChunkLogitOutput::Full(logits) => Ok(logits),
-                ChunkLogitOutput::Skipped | ChunkLogitOutput::PerBatch(_) => {
+                ChunkLogitOutput::Skipped
+                | ChunkLogitOutput::Hidden(_)
+                | ChunkLogitOutput::PerBatch(_) => {
                     hanzo_ml::bail!("unexpected chunk logit mode in checkpointed_grads_from_hidden")
                 }
             }
@@ -3390,6 +3616,13 @@ impl ModelWeights {
     /// Dequantizes `lm_head` (`self.output`) once into `[vocab, hidden]` of `dtype` for fast,
     /// differentiable Tier 2 target-vector optimization on quantized GGUF/NVFP4/FP8 checkpoints.
     pub fn dequantize_output_weight(&self, dtype: DType) -> Result<Tensor> {
+        if self.head.is_none() {
+            hanzo_ml::bail!(
+                "prefix-only Zen 7 model (layers {}..={}) has no lm_head loaded",
+                self.start_layer,
+                self.end_layer(),
+            );
+        }
         self.output.dequantize_w()?.to_dtype(dtype)
     }
 
@@ -3440,7 +3673,10 @@ impl ModelWeights {
         } else {
             x_final
         };
-        let h = self.head.mix_differentiable(&self.head.norm(&x_final)?)?;
+        let head = self.head.as_ref().ok_or_else(|| {
+            hanzo_ml::Error::msg("prefix-only Zen 7 model has no final hyper_connection_mixer")
+        })?;
+        let h = head.mix_differentiable(&head.norm(&x_final)?)?;
         let h_c = h.contiguous()?;
         if let Some(wt) = w_out_t {
             h_c.to_dtype(wt.dtype())?.broadcast_matmul(wt)
@@ -4097,7 +4333,9 @@ impl ModelWeights {
             ChunkLogitRequest::Full(context_lens),
         )? {
             ChunkLogitOutput::Full(logits) => Ok(logits),
-            ChunkLogitOutput::Skipped | ChunkLogitOutput::PerBatch(_) => {
+            ChunkLogitOutput::Skipped
+            | ChunkLogitOutput::Hidden(_)
+            | ChunkLogitOutput::PerBatch(_) => {
                 hanzo_ml::bail!("unexpected chunk logit mode in unchunked forward_inner")
             }
         }
@@ -4215,7 +4453,7 @@ impl ModelWeights {
                 ChunkLogitOutput::Full(logits) => {
                     full_result = Some(logits);
                 }
-                ChunkLogitOutput::Skipped => {}
+                ChunkLogitOutput::Skipped | ChunkLogitOutput::Hidden(_) => {}
                 ChunkLogitOutput::PerBatch(parts) => {
                     for (b, part) in parts.into_iter().enumerate() {
                         if let Some(t) = part {
@@ -4276,6 +4514,18 @@ impl ModelWeights {
             hanzo_ml::bail!(
                 "partial-layer Zen 7 model (start_layer={}) requires forward_train_from_hidden / checkpointed_grads_from_hidden",
                 self.start_layer
+            );
+        }
+        if self.head.is_none()
+            && !matches!(
+                logit_req,
+                ChunkLogitRequest::Skip | ChunkLogitRequest::HiddenOnly
+            )
+        {
+            hanzo_ml::bail!(
+                "prefix-only Zen 7 model (layers {}..={}, head not loaded) cannot compute logits; use forward_prefix_to_hidden",
+                self.start_layer,
+                self.end_layer(),
             );
         }
         let (b_sz, seq_len) = input_ids.dims2()?;
@@ -4946,6 +5196,12 @@ impl ModelWeights {
             }
         }
 
+        if matches!(logit_req, ChunkLogitRequest::HiddenOnly) {
+            let x = crate::models::hyper::flush_pending(x, pending.take())?;
+            zen7_prof::end(t_total, &self.device, &zen7_prof::TOTAL_NS)?;
+            return Ok(ChunkLogitOutput::Hidden(x.detach()));
+        }
+
         if matches!(logit_req, ChunkLogitRequest::Skip) {
             drop(x);
             drop(pending);
@@ -4979,12 +5235,15 @@ impl ModelWeights {
         if ckpt.is_some() {
             *self.ckpt.lock().expect("ckpt") = ckpt.take();
         }
+        let head = self.head.as_ref().ok_or_else(|| {
+            hanzo_ml::Error::msg("prefix-only Zen 7 model has no final hyper_connection_mixer")
+        })?;
         let (h, x_final) = if x.track_op() {
             let x_flushed = crate::models::hyper::flush_pending(x, pending)?;
-            let h = self.head.mix(&self.head.norm(&x_flushed)?)?;
+            let h = head.mix(&head.norm(&x_flushed)?)?;
             (h, x_flushed)
         } else {
-            self.head.mix_from_x_deferred(x, pending)?
+            head.mix_from_x_deferred(x, pending)?
         };
         if precomputed_hidden.is_none() {
             if let ChunkLogitRequest::Full(ref context_lens) = logit_req {
@@ -5061,7 +5320,9 @@ impl ModelWeights {
                 }
                 ChunkLogitOutput::PerBatch(parts)
             }
-            ChunkLogitRequest::Skip => unreachable!("Skip handled before head"),
+            ChunkLogitRequest::Skip | ChunkLogitRequest::HiddenOnly => {
+                unreachable!("Skip/HiddenOnly handled before head")
+            }
         };
         zen7_prof::end(t_qprof_head, &self.device, &zen7_prof::HEAD_NS)?;
         zen7_prof::end(t_total, &self.device, &zen7_prof::TOTAL_NS)?;
@@ -5086,12 +5347,14 @@ impl ModelWeights {
 enum ChunkLogitRequest {
     Full(Vec<(usize, usize)>),
     Skip,
+    HiddenOnly,
     PerBatch(Vec<Option<(usize, usize)>>),
 }
 
 enum ChunkLogitOutput {
     Full(Tensor),
     Skipped,
+    Hidden(Tensor),
     PerBatch(Vec<Option<Tensor>>),
 }
 

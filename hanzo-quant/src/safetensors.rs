@@ -287,11 +287,40 @@ fn content_dedup_enabled() -> bool {
 }
 
 #[cfg(unix)]
+static MMAP_PREFETCH_SUPPRESS_DEPTH: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Scoped RAII guard suppressing background `MADV_WILLNEED` mmap prefetching across all threads
+/// (used by low-memory streaming prefix loading so multi-GB PLE shards stay on-demand paged).
+pub struct MmapPrefetchSuppressGuard;
+
+impl MmapPrefetchSuppressGuard {
+    pub fn enter() -> Self {
+        #[cfg(unix)]
+        MMAP_PREFETCH_SUPPRESS_DEPTH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for MmapPrefetchSuppressGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        MMAP_PREFETCH_SUPPRESS_DEPTH.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[cfg(unix)]
 fn mmap_prefetch_disabled() -> bool {
+    if MMAP_PREFETCH_SUPPRESS_DEPTH.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+        return true;
+    }
     static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *DISABLED.get_or_init(|| {
         matches!(
             std::env::var("HANZO_NO_MMAP_PREFETCH").as_deref(),
+            Ok("1" | "true" | "TRUE" | "yes" | "YES")
+        ) || matches!(
+            std::env::var("HANZO_PLE_NO_PREFAULT").as_deref(),
             Ok("1" | "true" | "TRUE" | "yes" | "YES")
         )
     })

@@ -231,6 +231,8 @@ impl PleNoPrefaultGuard {
     }
 }
 
+/// Advise the OS kernel for pure demand-paged random access (`MADV_RANDOM`) on a host-mapped PLE
+/// byte range so the multi-GB table never triggers sequential OS read-ahead stalls or eager faults.
 #[cfg(unix)]
 fn advise_ple_mmap_resident(map: &memmap2::Mmap, first: usize, end: usize, label: &str) {
     let hi = end.min(map.len());
