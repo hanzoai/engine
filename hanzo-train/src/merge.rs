@@ -404,9 +404,14 @@ impl Base {
 
     fn weight(&mut self, module: &str) -> Result<(Tensor, DType)> {
         let suffix = format!(".{module}.weight");
-        let mut keys = self.map.keys().filter(|k| k.ends_with(&suffix));
+        let mut keys = self.map.keys().filter(|k| {
+            k.ends_with(&suffix)
+                && !k.starts_with("mtp.")
+                && !k.starts_with("model.visual.")
+                && !k.starts_with("visual.")
+        });
         let (Some(key), None) = (keys.next(), keys.next()) else {
-            bail!("the base needs exactly one weight ending {suffix}");
+            bail!("the base needs exactly one decoder weight ending {suffix}");
         };
         let shard = self.map[key].as_str().context("shard name")?.to_string();
         if !self.shards.contains_key(&shard) {
