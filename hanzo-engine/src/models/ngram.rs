@@ -225,7 +225,31 @@ fn ple_mlock_requested() -> bool {
         .unwrap_or(false)
 }
 
+static PLE_NO_PREFAULT_DEPTH: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Scoped RAII guard forcing on-demand `MADV_RANDOM` PLE mmap paging (equivalent to
+/// `HANZO_PLE_NO_PREFAULT=1`) across all threads, including rayon parallel layer loading,
+/// without mutating process environment variables.
+pub(crate) struct PleNoPrefaultGuard;
+
+impl PleNoPrefaultGuard {
+    pub(crate) fn enter() -> Self {
+        PLE_NO_PREFAULT_DEPTH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for PleNoPrefaultGuard {
+    fn drop(&mut self) {
+        PLE_NO_PREFAULT_DEPTH.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 fn ple_no_prefault_requested() -> bool {
+    if PLE_NO_PREFAULT_DEPTH.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+        return true;
+    }
     std::env::var("HANZO_PLE_NO_PREFAULT")
         .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
         .unwrap_or(false)

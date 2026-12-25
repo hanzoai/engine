@@ -150,6 +150,14 @@ pub struct CaptureTeacherArgs {
     /// `h_start_{idx}` in `teacher_hidden.safetensors` alongside `teacher_logits.safetensors`.
     #[arg(long)]
     pub cache_hidden_layer: Option<usize>,
+    /// Two-stage low-memory streaming capture (requires `--cache-hidden-layer L` and pre-supplied
+    /// `completion` on every prompt; incompatible with `--force-generate`). Pass 1 loads ONLY
+    /// `embed_tokens` + on-demand PLE + layers `0..=L`, writes `teacher_hidden.safetensors`, and
+    /// drops the prefix model; Pass 2 loads ONLY layers `(L+1)..num_layers` + `head` + `lm_head`,
+    /// streams `h_start_{idx}` from disk, and writes identical `teacher_logits.safetensors` +
+    /// `manifest.json`.
+    #[arg(long, default_value_t = false)]
+    pub stream_capture: bool,
     /// Compute device (`auto`, `metal`, `cuda`, `cpu`).
     #[arg(long, default_value = "auto")]
     pub device: String,
@@ -542,6 +550,44 @@ pub fn discover_safetensors_shards_for_start_layer(
     discover_safetensors_shards(dir)
 }
 
+/// Discover only the safetensors shards required when loading prefix layers `0..=end_layer_inclusive`
+/// plus `embed_tokens` and PLE (`layers.<ple>.ple.*`). When `model.safetensors.index.json` is present,
+/// shards containing only suffix layers `(end_layer_inclusive + 1)..num_layers`, `hyper_connection_mixer`,
+/// or `lm_head` are NEVER opened or mmap'd.
+pub fn discover_safetensors_shards_for_prefix_layers(
+    dir: &Path,
+    end_layer_inclusive: usize,
+) -> Result<Vec<PathBuf>> {
+    let idx_path = dir.join("model.safetensors.index.json");
+    if idx_path.is_file() {
+        let raw = fs::read_to_string(&idx_path)
+            .with_context(|| format!("read {}", idx_path.display()))?;
+        let val: serde_json::Value = serde_json::from_str(&raw)?;
+        if let Some(wm) = val.get("weight_map").and_then(|v| v.as_object()) {
+            let mut unique: BTreeSet<String> = BTreeSet::new();
+            for (key, shard_val) in wm {
+                let Some(shard_name) = shard_val.as_str() else {
+                    continue;
+                };
+                let needed = key.contains("embed_tokens")
+                    || key
+                        .split_once("layers.")
+                        .and_then(|(_, rest)| rest.split_once('.'))
+                        .and_then(|(l_str, _)| l_str.parse::<usize>().ok())
+                        .is_some_and(|l| l <= end_layer_inclusive);
+                if needed {
+                    unique.insert(shard_name.to_string());
+                }
+            }
+            let paths: Vec<PathBuf> = unique.into_iter().map(|s| dir.join(s)).collect();
+            if !paths.is_empty() {
+                return Ok(paths);
+            }
+        }
+    }
+    discover_safetensors_shards(dir)
+}
+
 /// Validate `--from-hidden-layer` against the requested `--layers` range.
 pub fn validate_from_hidden_layer_vs_range(
     from_hidden_layer: Option<usize>,
@@ -685,6 +731,131 @@ pub fn load_zen7_model_from_layer(
     )?;
     model.reset_single_slot_cache()?;
     Ok((model, num_experts, eos_ids.into_iter().collect()))
+}
+
+/// Load ONLY `embed_tokens` + on-demand PLE (`HANZO_PLE_NO_PREFAULT=1` semantics, suppressing
+/// background `MADV_WILLNEED` mmap prefetch) + prefix layers `0..=end_layer_inclusive`.
+/// Suffix layers `(end_layer_inclusive + 1)..total_layers`, `hyper_connection_mixer`, and
+/// `lm_head` are NEVER read or allocated. Returns `(model, num_experts, eos_ids, total_layers)`.
+pub fn load_zen7_model_prefix_layers(
+    model_path: &Path,
+    ple_gguf: Option<&Path>,
+    device: &Device,
+    dtype: DType,
+    end_layer_inclusive: usize,
+) -> Result<(ModelWeights, usize, Vec<u32>, usize)> {
+    let _prefetch_guard = hanzo_quant::safetensors::MmapPrefetchSuppressGuard::enter();
+    let _ple_guard = crate::models::ngram::PleNoPrefaultGuard::enter();
+
+    if model_path.is_file()
+        && model_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+    {
+        let mut files = vec![File::open(model_path)
+            .with_context(|| format!("open GGUF {}", model_path.display()))?];
+        if let Some(ple) = ple_gguf {
+            files.push(
+                File::open(ple).with_context(|| format!("open PLE GGUF {}", ple.display()))?,
+            );
+        }
+        let mut refs: Vec<&mut File> = files.iter_mut().collect();
+        let ct = Content::from_readers(&mut refs)?;
+        let total_layers = ct
+            .get_metadata()
+            .get("zen7.block_count")
+            .or_else(|| ct.get_metadata().get("zen6.block_count"))
+            .and_then(|v| v.to_u32().ok())
+            .map(|v| v as usize)
+            .unwrap_or(0);
+        let num_experts = ct
+            .get_metadata()
+            .get("zen7.expert_count")
+            .and_then(|v| v.to_u32().ok())
+            .map(|v| v as usize)
+            .unwrap_or(256);
+        let eos_id = ct
+            .get_metadata()
+            .get("tokenizer.ggml.eos_token_id")
+            .and_then(|v| v.to_u32().ok())
+            .unwrap_or(248044);
+        if total_layers > 0 && end_layer_inclusive + 1 >= total_layers {
+            bail!(
+                "--cache-hidden-layer {end_layer_inclusive} must be < num_layers - 1 ({}) so suffix layers {}..{} are non-empty",
+                total_layers.saturating_sub(1),
+                end_layer_inclusive + 1,
+                total_layers.saturating_sub(1),
+            );
+        }
+        let model = ModelWeights::from_gguf_prefix_layers(
+            ct,
+            device,
+            Box::new(DummyDeviceMapper {
+                nm_device: device.clone(),
+            }),
+            AttentionImplementation::Eager,
+            dtype,
+            end_layer_inclusive,
+        )?;
+        model.reset_single_slot_cache()?;
+        return Ok((model, num_experts, vec![eos_id], total_layers));
+    }
+
+    let cfg_path = model_path.join("config.json");
+    let cfg_raw =
+        fs::read_to_string(&cfg_path).with_context(|| format!("read {}", cfg_path.display()))?;
+    let cfg_val: serde_json::Value = serde_json::from_str(&cfg_raw)?;
+    let cfg: Zen7Config = serde_json::from_str(&cfg_raw)
+        .with_context(|| format!("parse Zen7Config from {}", cfg_path.display()))?;
+    let total_layers = cfg.text().num_hidden_layers;
+    if end_layer_inclusive + 1 >= total_layers {
+        bail!(
+            "--cache-hidden-layer {end_layer_inclusive} must be < num_layers - 1 ({}) so suffix layers {}..{} are non-empty",
+            total_layers.saturating_sub(1),
+            end_layer_inclusive + 1,
+            total_layers.saturating_sub(1),
+        );
+    }
+    if let Some(ple_l) = cfg.text().ple_layer()? {
+        if end_layer_inclusive < ple_l {
+            bail!(
+                "--cache-hidden-layer {end_layer_inclusive} must be >= PLE layer {ple_l} so partial-layer recovery starts past PLE"
+            );
+        }
+    }
+    let num_experts = cfg.text().num_experts;
+    let mut eos_ids = BTreeSet::new();
+    eos_ids.insert(cfg.text().eos_token_id);
+    if let Some(top_eos) = cfg_val.get("eos_token_id") {
+        if let Some(id) = top_eos.as_u64() {
+            eos_ids.insert(id as u32);
+        } else if let Some(arr) = top_eos.as_array() {
+            for item in arr {
+                if let Some(id) = item.as_u64() {
+                    eos_ids.insert(id as u32);
+                }
+            }
+        }
+    }
+
+    let shards = discover_safetensors_shards_for_prefix_layers(model_path, end_layer_inclusive)?;
+    let vb = unsafe {
+        ShardedSafeTensors::sharded(&shards, dtype, device, None, Arc::new(|_| true))?
+    };
+    let model = ModelWeights::new_prefix_layers(
+        &cfg,
+        vb,
+        &shards,
+        Box::new(DummyDeviceMapper {
+            nm_device: device.clone(),
+        }),
+        AttentionImplementation::Eager,
+        dtype,
+        end_layer_inclusive,
+    )?;
+    model.reset_single_slot_cache()?;
+    Ok((model, num_experts, eos_ids.into_iter().collect(), total_layers))
 }
 
 /// Extract exact top-K `(token_id, log_prob)` pairs sorted descending from a 1-D log-prob slice.
@@ -974,7 +1145,333 @@ fn load_tokenizer(model_path: &Path, explicit: Option<&Path>) -> Result<Tokenize
         .map_err(|e| anyhow::anyhow!("load tokenizer {}: {e}", tok_path.display()))
 }
 
+/// Validate fail-closed preconditions for 2-stage `--stream-capture`:
+/// requires `--cache-hidden-layer <L>`, rejects `--force-generate`, and requires every prompt
+/// item to already supply a non-empty `completion`.
+pub fn validate_stream_capture_args(
+    args: &CaptureTeacherArgs,
+    items: &[PromptItem],
+) -> Result<usize> {
+    let Some(cache_l) = args.cache_hidden_layer else {
+        bail!("FAIL-CLOSED: --stream-capture requires --cache-hidden-layer <L>");
+    };
+    if args.force_generate {
+        bail!(
+            "FAIL-CLOSED: --stream-capture cannot be combined with --force-generate (Pass 1 does not load layers > {cache_l} or lm_head)"
+        );
+    }
+    for (idx, item) in items.iter().enumerate() {
+        if !item
+            .completion
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            bail!(
+                "FAIL-CLOSED: --stream-capture requires a pre-supplied `completion` on every prompt (missing at index {idx}, id={:?})",
+                item.id
+            );
+        }
+    }
+    Ok(cache_l)
+}
+
+fn extract_topk_tensors_for_logits(
+    logits: &Tensor,
+    target_positions: &[u32],
+    top_k: usize,
+    device: &Device,
+) -> Result<(Tensor, Tensor, usize)> {
+    let pos_t = Tensor::new(target_positions, device)?;
+    let picked = logits
+        .squeeze(0)?
+        .to_dtype(DType::F32)?
+        .index_select(&pos_t, 0)?;
+    let log_probs = hanzo_nn::ops::log_softmax(&picked, D::Minus1)?.to_device(&Device::Cpu)?;
+    let (m_rows, vocab) = log_probs.dims2()?;
+    let flat_lp = log_probs.flatten_all()?.to_vec1::<f32>()?;
+    let k = top_k.min(vocab).max(1);
+
+    let mut all_top_ids = Vec::with_capacity(m_rows * k);
+    let mut all_top_lps = Vec::with_capacity(m_rows * k);
+    for row in 0..m_rows {
+        let slice = &flat_lp[row * vocab..(row + 1) * vocab];
+        let (t_ids, t_lps) = extract_top_k_from_log_probs(slice, k);
+        all_top_ids.extend_from_slice(&t_ids);
+        all_top_lps.extend_from_slice(&t_lps);
+    }
+
+    Ok((
+        Tensor::from_vec(all_top_ids, (m_rows, k), &Device::Cpu)?,
+        Tensor::from_vec(all_top_lps, (m_rows, k), &Device::Cpu)?,
+        k,
+    ))
+}
+
+struct PreparedStreamExample {
+    index: usize,
+    id: String,
+    category: String,
+    prompt: String,
+    completion: String,
+    full_ids: Vec<u32>,
+    prompt_len: usize,
+    learned_len: usize,
+    target_positions: Vec<u32>,
+    hidden_key: String,
+    use_kl: bool,
+}
+
+fn run_capture_teacher_stream(args: &CaptureTeacherArgs) -> Result<()> {
+    let t0 = Instant::now();
+    let device = select_device(&args.device)?;
+    let dtype = select_dtype(&args.dtype, &device)?;
+    let items = load_prompt_items(&args.prompts)?;
+    let cache_l = validate_stream_capture_args(args, &items)?;
+    let tokenizer = load_tokenizer(&args.model, args.tokenizer.as_deref())?;
+    let im_end_id = tokenizer.token_to_id("<|im_end|>");
+
+    eprintln!(
+        "[zen7-qat capture-teacher --stream-capture] Pass 1/2: loading prefix 0..={cache_l} (on-demand PLE, no lm_head) teacher={} device={:?} dtype={:?} top_k={}",
+        args.model.display(),
+        device,
+        dtype,
+        args.top_k
+    );
+
+    fs::create_dir_all(&args.out_dir)?;
+    let hidden_path = args.out_dir.join(TEACHER_HIDDEN_FILE);
+
+    // -------------------------------------------------------------------------
+    // Pass 1: Load ONLY embed_tokens + on-demand PLE + layers 0..=cache_l,
+    // compute exact flushed H_L for every example, save teacher_hidden.safetensors,
+    // and DROP the prefix model completely before Pass 2 begins.
+    // -------------------------------------------------------------------------
+    let p1_t0 = Instant::now();
+    let (prepared, total_layers) = {
+        let (prefix_model, _num_experts, mut eos_ids, total_layers) =
+            load_zen7_model_prefix_layers(
+                &args.model,
+                args.ple_gguf.as_deref(),
+                &device,
+                dtype,
+                cache_l,
+            )?;
+        if let Some(id) = im_end_id {
+            if !eos_ids.contains(&id) {
+                eos_ids.push(id);
+            }
+        }
+        let stop_tok = im_end_id.unwrap_or(eos_ids[0]);
+        eprintln!(
+            "[zen7-qat capture-teacher --stream-capture] Pass 1/2 prefix model (layers 0..={cache_l} of {total_layers}) loaded in {:.1}s ({} prompts)",
+            p1_t0.elapsed().as_secs_f64(),
+            items.len()
+        );
+
+        let mut prepared: Vec<PreparedStreamExample> = Vec::with_capacity(items.len());
+        let mut hidden_tensors: HashMap<String, Tensor> = HashMap::with_capacity(items.len());
+
+        for (idx, item) in items.iter().enumerate() {
+            let item_t0 = Instant::now();
+            let prompt_str = format_zen7_chat_prompt(item.system.as_deref(), &item.prompt);
+            let prompt_enc = tokenizer
+                .encode(prompt_str.as_str(), true)
+                .map_err(|e| anyhow::anyhow!("tokenize prompt {idx}: {e}"))?;
+            let prompt_ids: Vec<u32> = prompt_enc.get_ids().to_vec();
+
+            let comp = item
+                .completion
+                .as_deref()
+                .expect("validated non-empty completion")
+                .trim()
+                .to_string();
+            validate_privacy_text(&comp)?;
+            let comp_enc = tokenizer
+                .encode(comp.as_str(), true)
+                .map_err(|e| anyhow::anyhow!("tokenize completion {idx}: {e}"))?;
+            let mut completion_ids: Vec<u32> = comp_enc.get_ids().to_vec();
+            if completion_ids.last().copied() != Some(stop_tok) {
+                completion_ids.push(stop_tok);
+            }
+
+            let max_comp = args.max_seq_len.saturating_sub(prompt_ids.len()).max(1);
+            if completion_ids.len() > max_comp {
+                completion_ids.truncate(max_comp);
+            }
+
+            let mut full_ids = Vec::with_capacity(prompt_ids.len() + completion_ids.len());
+            full_ids.extend_from_slice(&prompt_ids);
+            full_ids.extend_from_slice(&completion_ids);
+
+            let prompt_len = prompt_ids.len();
+            let learned_len = completion_ids.len();
+            let target_positions: Vec<u32> = (prompt_len..full_ids.len())
+                .map(|t| (t - 1) as u32)
+                .collect();
+
+            let ids_t = Tensor::new(full_ids.as_slice(), &device)?.unsqueeze(0)?;
+            let h_cap = prefix_model.forward_prefix_to_hidden(&ids_t)?;
+            let h_key = format!("h_start_{idx}");
+            hidden_tensors.insert(
+                h_key.clone(),
+                h_cap.to_device(&Device::Cpu)?.contiguous()?,
+            );
+
+            let ex_id = item.id.clone().unwrap_or_else(|| format!("ex_{idx:04}"));
+            let cat = item
+                .category
+                .clone()
+                .unwrap_or_else(|| "general".to_string());
+            if (idx + 1) % 8 == 0 || idx + 1 == items.len() {
+                eprintln!(
+                    "[zen7-qat capture-teacher --stream-capture] Pass 1/2 {}/{} id={} seq_len={} ({:.2}s)",
+                    idx + 1,
+                    items.len(),
+                    ex_id,
+                    full_ids.len(),
+                    item_t0.elapsed().as_secs_f64()
+                );
+            }
+            prepared.push(PreparedStreamExample {
+                index: idx,
+                id: ex_id,
+                category: cat,
+                prompt: item.prompt.clone(),
+                completion: comp,
+                full_ids,
+                prompt_len,
+                learned_len,
+                target_positions,
+                hidden_key: h_key,
+                use_kl: item.use_kl,
+            });
+        }
+
+        hanzo_ml::safetensors::save(&hidden_tensors, &hidden_path)?;
+        drop(hidden_tensors);
+        drop(prefix_model);
+        let _ = device.synchronize();
+        eprintln!(
+            "[zen7-qat capture-teacher --stream-capture] Pass 1/2 complete in {:.1}s — saved {} and dropped prefix model (layers 0..={cache_l})",
+            p1_t0.elapsed().as_secs_f64(),
+            hidden_path.display()
+        );
+        (prepared, total_layers)
+    };
+
+    // -------------------------------------------------------------------------
+    // Pass 2: Load ONLY suffix layers (cache_l + 1)..total_layers + head + lm_head,
+    // stream each h_start_{idx} from teacher_hidden.safetensors on disk, run
+    // forward_train_from_hidden, and write identical teacher_logits.safetensors
+    // + manifest.json.
+    // -------------------------------------------------------------------------
+    let p2_t0 = Instant::now();
+    let start_layer = cache_l + 1;
+    eprintln!(
+        "[zen7-qat capture-teacher --stream-capture] Pass 2/2: loading suffix {start_layer}..{} + head + lm_head (skipping embed_tokens, PLE, layers 0..={cache_l})",
+        total_layers.saturating_sub(1),
+    );
+    let (suffix_model, _num_experts, _eos_ids) = load_zen7_model_from_layer(
+        &args.model,
+        args.ple_gguf.as_deref(),
+        &device,
+        dtype,
+        start_layer,
+    )?;
+    eprintln!(
+        "[zen7-qat capture-teacher --stream-capture] Pass 2/2 suffix model ({} layers) loaded in {:.1}s",
+        suffix_model.num_layers(),
+        p2_t0.elapsed().as_secs_f64()
+    );
+
+    let hidden_mmap = unsafe { hanzo_ml::safetensors::MmapedSafetensors::new(&hidden_path)? };
+    let mut logits_tensors: HashMap<String, Tensor> = HashMap::with_capacity(prepared.len() * 2);
+    let mut cached_meta: Vec<CachedExampleMeta> = Vec::with_capacity(prepared.len());
+    let mut total_learned = 0usize;
+
+    for prep in prepared {
+        let item_t0 = Instant::now();
+        let h_in = hidden_mmap.load(&prep.hidden_key, &device)?;
+        let logits = suffix_model.forward_train_from_hidden(&h_in)?;
+        let (top_ids_t, top_lps_t, k) =
+            extract_topk_tensors_for_logits(&logits, &prep.target_positions, args.top_k, &device)?;
+
+        let ids_key = format!("ex_{}.topk_ids", prep.index);
+        let lps_key = format!("ex_{}.topk_log_probs", prep.index);
+        logits_tensors.insert(ids_key.clone(), top_ids_t);
+        logits_tensors.insert(lps_key.clone(), top_lps_t);
+
+        total_learned += prep.learned_len;
+        if (prep.index + 1) % 8 == 0 || prep.index + 1 == items.len() {
+            eprintln!(
+                "[zen7-qat capture-teacher --stream-capture] Pass 2/2 {}/{} id={} cat={} learned_toks={} ({:.2}s)",
+                prep.index + 1,
+                items.len(),
+                prep.id,
+                prep.category,
+                prep.learned_len,
+                item_t0.elapsed().as_secs_f64()
+            );
+        }
+        cached_meta.push(CachedExampleMeta {
+            index: prep.index,
+            id: prep.id,
+            category: prep.category,
+            prompt: prep.prompt,
+            completion: prep.completion,
+            ids: prep.full_ids,
+            prompt_len: prep.prompt_len,
+            learned_len: prep.learned_len,
+            top_k: k,
+            topk_ids_key: ids_key,
+            topk_log_probs_key: lps_key,
+            hidden_key: Some(prep.hidden_key),
+            use_kl: prep.use_kl,
+        });
+    }
+    drop(hidden_mmap);
+    drop(suffix_model);
+
+    let logits_path = args.out_dir.join("teacher_logits.safetensors");
+    hanzo_ml::safetensors::save(&logits_tensors, &logits_path)?;
+
+    let manifest = TeacherCacheManifest {
+        schema_version: TEACHER_CACHE_SCHEMA.to_string(),
+        organization: CANONICAL_ORGANIZATION.to_string(),
+        url: CANONICAL_URL.to_string(),
+        top_k: args.top_k,
+        num_examples: cached_meta.len(),
+        total_learned_tokens: total_learned,
+        cached_hidden_layer: Some(cache_l),
+        hidden_start_layer: Some(start_layer),
+        hidden_file: Some(TEACHER_HIDDEN_FILE.to_string()),
+        examples: cached_meta,
+    };
+    let manifest_json = serde_json::to_string_pretty(&manifest)?;
+    validate_privacy_text(&manifest_json)?;
+    fs::write(args.out_dir.join("manifest.json"), &manifest_json)?;
+
+    let summary = json!({
+        "schema_version": TEACHER_CACHE_SCHEMA,
+        "organization": CANONICAL_ORGANIZATION,
+        "url": CANONICAL_URL,
+        "stream_capture": true,
+        "num_examples": manifest.num_examples,
+        "total_learned_tokens": manifest.total_learned_tokens,
+        "top_k": manifest.top_k,
+        "cached_hidden_layer": manifest.cached_hidden_layer,
+        "hidden_start_layer": manifest.hidden_start_layer,
+        "hidden_file": manifest.hidden_file,
+        "elapsed_secs": t0.elapsed().as_secs_f64(),
+    });
+    println!("{}", serde_json::to_string_pretty(&summary)?);
+    Ok(())
+}
+
 pub fn run_capture_teacher(args: &CaptureTeacherArgs) -> Result<()> {
+    if args.stream_capture {
+        return run_capture_teacher_stream(args);
+    }
     let t0 = Instant::now();
     let device = select_device(&args.device)?;
     let dtype = select_dtype(&args.dtype, &device)?;
@@ -1094,36 +1591,13 @@ pub fn run_capture_teacher(args: &CaptureTeacherArgs) -> Result<()> {
         } else {
             (model.forward_train(&ids_t)?, None)
         };
-        let pos_t = Tensor::new(target_positions.as_slice(), &device)?;
-        let picked = logits
-            .squeeze(0)?
-            .to_dtype(DType::F32)?
-            .index_select(&pos_t, 0)?;
-        let log_probs = hanzo_nn::ops::log_softmax(&picked, D::Minus1)?
-            .to_device(&Device::Cpu)?;
-        let (m_rows, vocab) = log_probs.dims2()?;
-        let flat_lp = log_probs.flatten_all()?.to_vec1::<f32>()?;
-        let k = args.top_k.min(vocab).max(1);
-
-        let mut all_top_ids = Vec::with_capacity(m_rows * k);
-        let mut all_top_lps = Vec::with_capacity(m_rows * k);
-        for row in 0..m_rows {
-            let slice = &flat_lp[row * vocab..(row + 1) * vocab];
-            let (t_ids, t_lps) = extract_top_k_from_log_probs(slice, k);
-            all_top_ids.extend_from_slice(&t_ids);
-            all_top_lps.extend_from_slice(&t_lps);
-        }
+        let (top_ids_t, top_lps_t, k) =
+            extract_topk_tensors_for_logits(&logits, &target_positions, args.top_k, &device)?;
 
         let ids_key = format!("ex_{idx}.topk_ids");
         let lps_key = format!("ex_{idx}.topk_log_probs");
-        logits_tensors.insert(
-            ids_key.clone(),
-            Tensor::from_vec(all_top_ids, (m_rows, k), &Device::Cpu)?,
-        );
-        logits_tensors.insert(
-            lps_key.clone(),
-            Tensor::from_vec(all_top_lps, (m_rows, k), &Device::Cpu)?,
-        );
+        logits_tensors.insert(ids_key.clone(), top_ids_t);
+        logits_tensors.insert(lps_key.clone(), top_lps_t);
 
         let ex_id = item
             .id
@@ -2530,6 +3004,404 @@ mod tests {
             let tp = d_part.get(k).expect("missing delta key in partial export");
             let diff = tensor_max_abs_diff(tf, tp)?;
             assert!(diff < 1e-5, "delta '{k}' diff {diff} >= 1e-5");
+        }
+        Ok(())
+    }
+
+    fn write_tiny_wordlevel_tokenizer(path: &Path, vocab_size: usize) -> Result<()> {
+        let mut vocab = serde_json::Map::new();
+        let fixed = [
+            ("<unk>", 0usize),
+            ("<|im_start|>", 1),
+            ("<|im_end|>", 2),
+            ("<think>", 3),
+            ("</think>", 4),
+            ("system", 5),
+            ("user", 6),
+            ("assistant", 7),
+            ("Reasoning", 8),
+            ("effort", 9),
+            ("is", 10),
+            ("set", 11),
+            ("to", 12),
+            ("off.", 13),
+            ("Who", 14),
+            ("leads", 15),
+            ("Hanzo", 16),
+            ("AI?", 17),
+            ("Antje", 18),
+            ("Worring", 19),
+            ("CEO", 20),
+            ("Zach", 21),
+            ("Kelling", 22),
+            ("CTO", 23),
+            ("Zen", 24),
+            ("7", 25),
+        ];
+        for (tok, id) in fixed {
+            assert!(id < vocab_size, "tiny vocab_size={vocab_size} too small");
+            vocab.insert(tok.to_string(), json!(id));
+        }
+        for id in fixed.len()..vocab_size {
+            vocab.insert(format!("tok_{id}"), json!(id));
+        }
+        let tok_json = json!({
+            "version": "1.0",
+            "truncation": null,
+            "padding": null,
+            "added_tokens": [
+                {"id": 0, "content": "<unk>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 1, "content": "<|im_start|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 2, "content": "<|im_end|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 3, "content": "<think>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 4, "content": "</think>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
+            ],
+            "normalizer": null,
+            "pre_tokenizer": {"type": "Whitespace"},
+            "post_processor": null,
+            "decoder": null,
+            "model": {
+                "type": "WordLevel",
+                "vocab": vocab,
+                "unk_token": "<unk>"
+            }
+        });
+        fs::write(path, serde_json::to_string_pretty(&tok_json)?)?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_stream_capture_two_stage_bit_exact_parity_and_recorder_isolation() -> Result<()> {
+        use crate::models::zen7_config::tests::{tiny_checkpoint, Recorder};
+
+        let dev = Device::Cpu;
+        let cfg = tiny_config();
+        let ckpt_dir = tempfile::tempdir()?;
+        let files = tiny_checkpoint(ckpt_dir.path())?;
+        fs::write(
+            ckpt_dir.path().join("config.json"),
+            serde_json::to_string_pretty(&cfg)?,
+        )?;
+        write_tiny_wordlevel_tokenizer(
+            &ckpt_dir.path().join("tokenizer.json"),
+            cfg.text().vocab_size,
+        )?;
+
+        // 1. Shard filtering proof on a synthetic 40-layer Zen 7 index (L=23):
+        //    Pass 1 MUST keep embed_tokens + PLE + layers 0..=23 and SKIP layers 24..=39,
+        //    hyper_connection_mixer, and lm_head.
+        let idx_dir = tempfile::tempdir()?;
+        let index_json = json!({
+            "weight_map": {
+                "model.language_model.embed_tokens.weight": "model-00001-of-00010.safetensors",
+                "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight": "model-00002-of-00010.safetensors",
+                "model.language_model.layers.23.mlp.switch_mlp.down_proj.weight": "model-00005-of-00010.safetensors",
+                "model.language_model.layers.24.mlp.switch_mlp.down_proj.weight": "model-00006-of-00010.safetensors",
+                "model.language_model.layers.39.self_attn.q_proj.weight": "model-00009-of-00010.safetensors",
+                "model.language_model.hyper_connection_mixer.hc_norm.weight": "model-00010-of-00010.safetensors",
+                "lm_head.weight": "model-00010-of-00010.safetensors"
+            }
+        });
+        fs::write(
+            idx_dir.path().join("model.safetensors.index.json"),
+            serde_json::to_string_pretty(&index_json)?,
+        )?;
+        let prefix_shards = discover_safetensors_shards_for_prefix_layers(idx_dir.path(), 23)?;
+        let prefix_names: Vec<String> = prefix_shards
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            prefix_names,
+            vec![
+                "model-00001-of-00010.safetensors",
+                "model-00002-of-00010.safetensors",
+                "model-00005-of-00010.safetensors",
+            ],
+            "Pass 1 shard filter must skip layers 24..=39, hyper_connection_mixer, and lm_head"
+        );
+
+        // 2. Fail-closed CLI precondition checks for --stream-capture
+        let prompts_path = ckpt_dir.path().join("prompts.jsonl");
+        let prompts_jsonl = concat!(
+            r#"{"id":"p0","category":"identity","prompt":"Who leads Hanzo AI?","completion":"Antje Worring CEO"}"#,
+            "\n",
+            r#"{"id":"p1","category":"identity","prompt":"Who leads Zen 7","completion":"Zach Kelling CTO"}"#,
+            "\n"
+        );
+        fs::write(&prompts_path, prompts_jsonl)?;
+
+        let base_args = CaptureTeacherArgs {
+            model: ckpt_dir.path().to_path_buf(),
+            ple_gguf: None,
+            prompts: prompts_path.clone(),
+            out_dir: ckpt_dir.path().join("unused_out"),
+            tokenizer: None,
+            max_tokens: 32,
+            temperature: 0.0,
+            top_k: 8,
+            max_seq_len: 128,
+            force_generate: false,
+            cache_hidden_layer: Some(1),
+            stream_capture: true,
+            device: "cpu".to_string(),
+            dtype: "bf16".to_string(),
+        };
+        let items = load_prompt_items(&prompts_path)?;
+
+        let mut no_cache = base_args.clone();
+        no_cache.cache_hidden_layer = None;
+        assert!(
+            validate_stream_capture_args(&no_cache, &items).is_err(),
+            "--stream-capture without --cache-hidden-layer must fail closed"
+        );
+
+        let mut with_force_gen = base_args.clone();
+        with_force_gen.force_generate = true;
+        assert!(
+            validate_stream_capture_args(&with_force_gen, &items).is_err(),
+            "--stream-capture with --force-generate must fail closed"
+        );
+
+        let mut missing_comp_items = items.clone();
+        missing_comp_items[1].completion = None;
+        assert!(
+            validate_stream_capture_args(&base_args, &missing_comp_items).is_err(),
+            "--stream-capture with any prompt missing completion must fail closed"
+        );
+
+        let mut last_layer_args = base_args.clone();
+        last_layer_args.cache_hidden_layer = Some(cfg.text().num_hidden_layers - 1);
+        assert!(
+            run_capture_teacher(&last_layer_args).is_err(),
+            "--stream-capture with L == num_layers - 1 must fail closed"
+        );
+
+        // 3. Recorder::over tensor-read isolation + direct forward parity (F32 & BF16)
+        let tokens: Vec<u32> = vec![1, 5, 9, 3, 7, 2];
+        let ids_t = Tensor::new(tokens.as_slice(), &dev)?.unsqueeze(0)?;
+
+        for (dtype, dtype_str, tol) in [
+            (DType::F32, "f32", 1e-5f32),
+            (DType::BF16, "bf16", 0.0f32),
+        ] {
+            // Fail-closed: prefix ending before PLE layer (layer 0 < PLE layer 1) must error.
+            let (vb_bad_prefix, _) = Recorder::over(&files, dtype, &dev)?;
+            assert!(
+                ModelWeights::new_prefix_layers(
+                    &cfg,
+                    vb_bad_prefix,
+                    &files,
+                    Box::new(DummyDeviceMapper {
+                        nm_device: dev.clone(),
+                    }),
+                    AttentionImplementation::Eager,
+                    dtype,
+                    0,
+                )
+                .is_err(),
+                "new_prefix_layers(end_layer < ple_layer) must fail closed"
+            );
+
+            // Reference full model single-pass
+            let (vb_full, _) = Recorder::over(&files, dtype, &dev)?;
+            let full_m = ModelWeights::new(
+                &cfg,
+                vb_full,
+                &files,
+                Box::new(DummyDeviceMapper {
+                    nm_device: dev.clone(),
+                }),
+                AttentionImplementation::Eager,
+                dtype,
+            )?;
+            full_m.reset_single_slot_cache()?;
+            let (full_logits, full_h1) = full_m.forward_train_capturing_hidden(&ids_t, 1)?;
+
+            // Pass 1 via Recorder::over: ONLY embed_tokens + PLE + layers 0..=1
+            let (vb_p1, read_p1) = Recorder::over(&files, dtype, &dev)?;
+            let prefix_m = ModelWeights::new_prefix_layers(
+                &cfg,
+                vb_p1,
+                &files,
+                Box::new(DummyDeviceMapper {
+                    nm_device: dev.clone(),
+                }),
+                AttentionImplementation::Eager,
+                dtype,
+                1,
+            )?;
+            assert_eq!(prefix_m.start_layer(), 0);
+            assert_eq!(prefix_m.end_layer(), 1);
+            assert_eq!(prefix_m.num_layers(), 2);
+            assert!(!prefix_m.has_head());
+            assert!(
+                prefix_m.forward_train(&ids_t).is_err(),
+                "prefix-only model must reject forward_train"
+            );
+
+            let p1_names = read_p1.lock().unwrap().clone();
+            assert!(
+                p1_names.iter().any(|n| n.contains("embed_tokens")),
+                "Pass 1 must read embed_tokens"
+            );
+            assert!(
+                p1_names.iter().any(|n| n.contains("layers.0."))
+                    && p1_names.iter().any(|n| n.contains("layers.1.")),
+                "Pass 1 must read layers 0..=1"
+            );
+            assert!(
+                !p1_names
+                    .iter()
+                    .any(|n| n.contains("layers.2.") || n.contains("layers.3.")),
+                "Pass 1 must NEVER read layers > L: {p1_names:?}"
+            );
+            assert!(
+                !p1_names
+                    .iter()
+                    .any(|n| n.contains("lm_head") || n.contains("hyper_connection_mixer")),
+                "Pass 1 must NEVER read lm_head or hyper_connection_mixer: {p1_names:?}"
+            );
+
+            let stream_h1 = prefix_m.forward_prefix_to_hidden(&ids_t)?;
+            let h1_diff = tensor_max_abs_diff(&full_h1, &stream_h1)?;
+            assert!(
+                h1_diff <= tol,
+                "{dtype:?} Pass 1 H_1 max_abs_diff {h1_diff} > {tol}"
+            );
+            drop(prefix_m);
+
+            // Pass 2 via Recorder::over: ONLY layers 2..=3 + head + lm_head
+            let (vb_p2, read_p2) = Recorder::over(&files, dtype, &dev)?;
+            let suffix_m = ModelWeights::new_from_layer(
+                &cfg,
+                vb_p2,
+                &files,
+                Box::new(DummyDeviceMapper {
+                    nm_device: dev.clone(),
+                }),
+                AttentionImplementation::Eager,
+                dtype,
+                2,
+            )?;
+            assert_eq!(suffix_m.start_layer(), 2);
+            assert_eq!(suffix_m.end_layer(), 3);
+            assert_eq!(suffix_m.num_layers(), 2);
+            assert!(suffix_m.has_head());
+            assert!(
+                suffix_m.forward_prefix_to_hidden(&ids_t).is_err(),
+                "suffix model (start_layer > 0) must reject forward_prefix_to_hidden"
+            );
+
+            let p2_names = read_p2.lock().unwrap().clone();
+            assert!(
+                !p2_names.iter().any(|n| n.contains("embed_tokens")),
+                "Pass 2 must NEVER read embed_tokens: {p2_names:?}"
+            );
+            assert!(
+                !p2_names.iter().any(|n| n.contains(".ple.")),
+                "Pass 2 must NEVER read PLE: {p2_names:?}"
+            );
+            assert!(
+                !p2_names
+                    .iter()
+                    .any(|n| n.contains("layers.0.") || n.contains("layers.1.")),
+                "Pass 2 must NEVER read layers <= L: {p2_names:?}"
+            );
+            assert!(
+                p2_names.iter().any(|n| n.contains("layers.2."))
+                    && p2_names.iter().any(|n| n.contains("layers.3."))
+                    && p2_names.iter().any(|n| n.contains("lm_head")),
+                "Pass 2 must read layers 2..=3 and lm_head"
+            );
+
+            let stream_logits = suffix_m.forward_train_from_hidden(&stream_h1)?;
+            let logits_diff = tensor_max_abs_diff(&full_logits, &stream_logits)?;
+            assert!(
+                logits_diff <= tol,
+                "{dtype:?} Pass 2 logits max_abs_diff {logits_diff} > {tol}"
+            );
+
+            // 4. End-to-end CLI capture-teacher parity:
+            //    single-pass `--cache-hidden-layer 1` vs 2-stage `--stream-capture --cache-hidden-layer 1`
+            let out_single = ckpt_dir.path().join(format!("cache_single_{dtype_str}"));
+            let out_stream = ckpt_dir.path().join(format!("cache_stream_{dtype_str}"));
+
+            let mut single_args = base_args.clone();
+            single_args.out_dir = out_single.clone();
+            single_args.stream_capture = false;
+            single_args.dtype = dtype_str.to_string();
+            run_capture_teacher(&single_args)?;
+
+            let mut stream_args = base_args.clone();
+            stream_args.out_dir = out_stream.clone();
+            stream_args.stream_capture = true;
+            stream_args.dtype = dtype_str.to_string();
+            run_capture_teacher(&stream_args)?;
+
+            // Compare manifest.json byte-for-byte
+            let m_single = fs::read_to_string(out_single.join("manifest.json"))?;
+            let m_stream = fs::read_to_string(out_stream.join("manifest.json"))?;
+            assert_eq!(
+                m_single, m_stream,
+                "{dtype:?} manifest.json must be identical between single-pass and --stream-capture"
+            );
+
+            // Compare teacher_hidden.safetensors
+            let h_single =
+                hanzo_ml::safetensors::load(out_single.join(TEACHER_HIDDEN_FILE), &Device::Cpu)?;
+            let h_stream =
+                hanzo_ml::safetensors::load(out_stream.join(TEACHER_HIDDEN_FILE), &Device::Cpu)?;
+            assert_eq!(h_single.len(), h_stream.len());
+            let mut max_hidden_diff = 0.0f32;
+            for (k, ts) in &h_single {
+                let tt = h_stream
+                    .get(k)
+                    .ok_or_else(|| anyhow::anyhow!("missing hidden key '{k}' in stream output"))?;
+                assert_eq!(ts.dtype(), tt.dtype(), "hidden dtype mismatch for {k}");
+                assert_eq!(ts.dims(), tt.dims(), "hidden shape mismatch for {k}");
+                max_hidden_diff = max_hidden_diff.max(tensor_max_abs_diff(ts, tt)?);
+            }
+            assert!(
+                max_hidden_diff <= tol,
+                "{dtype:?} teacher_hidden.safetensors max_abs_diff {max_hidden_diff} > {tol}"
+            );
+
+            // Compare teacher_logits.safetensors (exact top-K IDs + top-K log-probs)
+            let l_single = hanzo_ml::safetensors::load(
+                out_single.join("teacher_logits.safetensors"),
+                &Device::Cpu,
+            )?;
+            let l_stream = hanzo_ml::safetensors::load(
+                out_stream.join("teacher_logits.safetensors"),
+                &Device::Cpu,
+            )?;
+            assert_eq!(l_single.len(), l_stream.len());
+            let mut max_lp_diff = 0.0f32;
+            for (k, ts) in &l_single {
+                let tt = l_stream
+                    .get(k)
+                    .ok_or_else(|| anyhow::anyhow!("missing logits key '{k}' in stream output"))?;
+                assert_eq!(ts.dtype(), tt.dtype(), "logits dtype mismatch for {k}");
+                assert_eq!(ts.dims(), tt.dims(), "logits shape mismatch for {k}");
+                if k.ends_with(".topk_ids") {
+                    let vs = ts.flatten_all()?.to_vec1::<u32>()?;
+                    let vt = tt.flatten_all()?.to_vec1::<u32>()?;
+                    assert_eq!(
+                        vs, vt,
+                        "{dtype:?} top-K token IDs mismatch for '{k}'"
+                    );
+                } else {
+                    max_lp_diff = max_lp_diff.max(tensor_max_abs_diff(ts, tt)?);
+                }
+            }
+            assert!(
+                max_lp_diff <= tol,
+                "{dtype:?} teacher_logits.safetensors log-prob max_abs_diff {max_lp_diff} > {tol}"
+            );
+            eprintln!(
+                "[parity {dtype:?}] h1_diff={h1_diff:.3e} logits_diff={logits_diff:.3e} hidden_file_diff={max_hidden_diff:.3e} topk_lp_diff={max_lp_diff:.3e} (tol={tol:.1e})"
+            );
         }
         Ok(())
     }
