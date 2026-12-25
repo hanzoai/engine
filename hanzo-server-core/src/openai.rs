@@ -679,6 +679,10 @@ pub struct ChatCompletionRequest {
     /// Most tokens the think block may take; 0 is no budget.
     #[schema(example = json!(Option::None::<i64>))]
     pub max_thinking_tokens: Option<i64>,
+    /// Maximum reasoning tokens before generation switches to the answer (tag-based & Harmony).
+    #[serde(default)]
+    #[schema(example = json!(Option::None::<usize>))]
+    pub reasoning_max_tokens: Option<usize>,
     /// Alias of `max_thinking_tokens`.
     #[schema(value_type = Option<i64>)]
     pub thinking_budget_tokens: Option<Value>,

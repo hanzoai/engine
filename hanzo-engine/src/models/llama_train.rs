@@ -438,6 +438,7 @@ mod tests {
             rank: 8,
             alpha: 16.0,
             target_modules: LoraConfig::default_target_modules(),
+            qat: Default::default(),
         }
     }
 

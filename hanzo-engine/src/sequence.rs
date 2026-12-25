@@ -10,9 +10,10 @@ use crate::{
     get_mut_arcmutex, get_mut_group,
     paged_attention::block_hash::{salt_keys, ExtraHashKey, MultiModalFeature},
     pipeline::{text_models_inputs_processor::PagedAttentionMeta, LayerCaches},
-    reasoning_parsers::{ReasoningMode, ReasoningParser},
+    reasoning_parsers::{budget::ReasoningBudget, ReasoningMode, ReasoningParser, TagReasoningContext},
     response::{ChatCompletionChunkResponse, Choice, ChunkChoice, Response, SYSTEM_FINGERPRINT},
     sampler::{Logprobs, Sampler},
+    special_text::{self, SpecialTextGuard},
     AudioInput, ChatCompletionResponse, Usage, VideoInput,
 };
 use hanzo_ml::Tensor;
@@ -650,6 +651,9 @@ pub struct Sequence {
     // Unified reasoning parser (think tags, channel tags, or Harmony)
     reasoning_parser: Option<Box<dyn ReasoningParser>>,
     reasoning_mode: Option<ReasoningMode>,
+    reasoning_budget: Option<ReasoningBudget>,
+
+    pub(crate) special_text_guard: Option<SpecialTextGuard>,
 
     /// The request's own RNG when it carried a seed; `None` draws from the engine's shared RNG.
     rng: Option<Arc<std::sync::Mutex<Isaac64Rng>>>,
@@ -793,6 +797,8 @@ impl Sequence {
             step_start_instant: None,
             reasoning_parser: None,
             reasoning_mode: None,
+            reasoning_budget: None,
+            special_text_guard: None,
             rng: None,
             seed: None,
             constraint_sha256: None,
@@ -1482,10 +1488,17 @@ impl Sequence {
     /// think block, or every generated token when the block never closed, or 0 without one.
     pub fn reasoning_tokens(&self) -> usize {
         let generated = self.tokens.len().saturating_sub(self.prompt_len);
-        match self.thinking.closed_at {
+        let tracked = match self.thinking.closed_at {
             Some(closed) => closed.min(generated),
             None if self.thinking.opened => generated,
             None => 0,
+        };
+        if tracked > 0 || self.thinking.opened {
+            tracked
+        } else {
+            self.reasoning_budget
+                .as_ref()
+                .map_or(0, ReasoningBudget::reasoning_tokens)
         }
     }
 
@@ -1664,10 +1677,14 @@ impl Sequence {
         eos_tok: Option<&[u32]>,
         max_model_len: usize,
     ) -> Option<StopReason> {
-        let is_eos = match eos_tok {
-            Some(eos_tok) => eos_tok.contains(&tok),
-            None => false,
-        };
+        let is_eos = !self
+            .reasoning_budget
+            .as_ref()
+            .is_some_and(|budget| budget.ignores_eos(tok))
+            && match eos_tok {
+                Some(eos_tok) => eos_tok.contains(&tok),
+                None => false,
+            };
         if is_eos {
             Some(StopReason::Eos)
         } else if matches!(
@@ -1805,7 +1822,11 @@ impl Sequence {
             });
         }
         group.total_reasoning_toks = self.reasoning_tokens();
-        group.reasoning_budget = self.thinking.budget;
+        group.reasoning_budget = self.thinking.budget.or_else(|| {
+            self.reasoning_budget
+                .as_ref()
+                .and_then(ReasoningBudget::limit_tokens)
+        });
         group.reasoning_forced_close = self.thinking.closed_at.map(|_| self.thinking.forced_close);
     }
 
@@ -1825,7 +1846,12 @@ impl Sequence {
         get_mut_group!(self).transcriptions.push(text);
     }
 
-    pub fn add_choice_to_group(&self, choice: Choice) {
+    pub fn add_choice_to_group(&self, mut choice: Choice) {
+        special_text::restore_message(
+            &mut choice.message.content,
+            &mut choice.message.reasoning_content,
+            &mut choice.message.tool_calls,
+        );
         get_mut_group!(self).choices.push(choice);
         self.update_time_info();
     }
@@ -1843,6 +1869,7 @@ impl Sequence {
     }
 
     pub fn add_completion_choice_to_group(&self, mut choice: CompletionChoice) {
+        special_text::restore(&mut choice.text);
         choice.text = format!(
             "{}{}{}",
             self.prefix.as_deref().unwrap_or(""),
@@ -1863,12 +1890,21 @@ impl Sequence {
         get_mut_group!(self)
     }
 
-    pub fn add_streaming_chunk_choice_to_group(&self, chunk: ChunkChoice) {
+    pub fn add_streaming_chunk_choice_to_group(&self, mut chunk: ChunkChoice) {
+        special_text::restore_message(
+            &mut chunk.delta.content,
+            &mut chunk.delta.reasoning_content,
+            &mut chunk.delta.tool_calls,
+        );
         get_mut_group!(self).chat_streaming_chunks.push(chunk);
         self.update_time_info();
     }
 
-    pub fn add_streaming_completion_chunk_choice_to_group(&self, chunk: CompletionChunkChoice) {
+    pub fn add_streaming_completion_chunk_choice_to_group(
+        &self,
+        mut chunk: CompletionChunkChoice,
+    ) {
+        special_text::restore(&mut chunk.text);
         get_mut_group!(self).completion_streaming_chunks.push(chunk);
         self.update_time_info();
     }
@@ -2042,6 +2078,79 @@ impl Sequence {
     pub fn enable_reasoning(&mut self, mode: ReasoningMode, parser: Box<dyn ReasoningParser>) {
         self.reasoning_parser = Some(parser);
         self.reasoning_mode = Some(mode);
+    }
+
+    /// Attach a tag-based `ReasoningBudget` tracker alongside the sequence's reasoning parser.
+    pub(crate) fn enable_tag_reasoning_budget(&mut self, parser: TagReasoningContext) {
+        self.reasoning_budget = Some(ReasoningBudget::new_tag(parser));
+    }
+
+    /// Attach a Harmony `ReasoningBudget` tracker alongside the sequence's Harmony parser.
+    pub(crate) fn enable_harmony_reasoning_budget(&mut self) {
+        self.reasoning_budget = Some(ReasoningBudget::new_harmony(self.get_initial_prompt()));
+    }
+
+    /// Enforce a reasoning token limit on the active `ReasoningBudget` (tag-based or Harmony).
+    pub(crate) fn set_reasoning_budget(
+        &mut self,
+        limit: usize,
+        tokenizer: Arc<tokenizers::Tokenizer>,
+    ) -> anyhow::Result<()> {
+        self.reasoning_budget
+            .as_mut()
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "reasoning_max_tokens / thinking.budget_tokens requires a known end-of-thinking marker"
+                )
+            })?
+            .set_limit(limit, tokenizer)
+    }
+
+    /// Whether an active `ReasoningBudget` limit is attached to this sequence.
+    pub(crate) fn has_reasoning_budget(&self) -> bool {
+        self.reasoning_budget
+            .as_ref()
+            .is_some_and(ReasoningBudget::has_limit)
+    }
+
+    /// Configure native special-token identity on the sequence's `ReasoningBudget`, if any.
+    pub(crate) fn configure_reasoning_tokenizer(&mut self, tokenizer: &tokenizers::Tokenizer) {
+        if let Some(budget) = self.reasoning_budget.as_mut() {
+            budget.configure_special_tokens(tokenizer);
+        }
+    }
+
+    /// Feed a newly generated token's decoded bytes and special-token flag to `ReasoningBudget`.
+    pub(crate) fn observe_reasoning_token(&mut self, bytes: &[u8], is_special: bool) {
+        if let Some(budget) = self.reasoning_budget.as_mut() {
+            budget.observe_token(bytes, is_special);
+        }
+    }
+
+    /// Next forced closing token from `ReasoningBudget`, if the reasoning limit has been reached.
+    pub(crate) fn next_reasoning_token(&mut self) -> hanzo_ml::Result<Option<Logprobs>> {
+        let Some(budget) = self.reasoning_budget.as_mut() else {
+            return Ok(None);
+        };
+        let Some(token) = budget.next_token()? else {
+            return Ok(None);
+        };
+        let bytes = self
+            .return_logprobs
+            .then(|| budget.decode_token(token))
+            .transpose()?;
+        Ok(Some(Logprobs {
+            token,
+            logprob: 0.0,
+            top_logprobs: self.return_logprobs.then(|| {
+                vec![crate::sampler::TopLogprob {
+                    token,
+                    logprob: 0.0,
+                    bytes: bytes.clone(),
+                }]
+            }),
+            bytes,
+        }))
     }
 
     /// Check if this sequence is in Harmony mode

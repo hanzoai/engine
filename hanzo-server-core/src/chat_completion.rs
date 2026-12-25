@@ -1166,6 +1166,19 @@ pub async fn parse_request(
         },
     };
 
+    if let Some(limit) = oairequest.reasoning_max_tokens {
+        if limit > 0 && !template.thinking {
+            return Err(ApiError::invalid(
+                "`reasoning_max_tokens` must be zero when thinking is disabled",
+            )
+            .into());
+        }
+        anyhow::ensure!(
+            matches!(constraint, Constraint::None),
+            "`reasoning_max_tokens` cannot be combined with constrained output (`grammar` or a JSON response format)"
+        );
+    }
+
     Ok((
         Request::Normal(Box::new(NormalRequest {
             id: state.next_request_id(),
@@ -1186,6 +1199,7 @@ pub async fn parse_request(
                 dry_params,
                 seed: oairequest.seed.map(|seed| seed as u64),
                 thinking_budget,
+                reasoning_max_tokens: oairequest.reasoning_max_tokens,
                 serial,
             },
             response: tx,

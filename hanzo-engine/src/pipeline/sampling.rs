@@ -8,6 +8,7 @@ use crate::{
     prefix_cacher::PrefixCacheManagerV2,
     sampler::Logprobs,
     sequence::{Sequence, SequenceRecognizer, SequenceState, StopReason},
+    special_text::{SpecialStrings, SpecialTextGuard},
     tools::{parse_text_tools, ToolCallResponse, ToolCallType},
 };
 use hanzo_llm_mcp::CalledFunction;
@@ -153,9 +154,19 @@ pub(crate) async fn finish_or_add_toks_to_seq(
     // delimiters like <tool_call>, [TOOL_CALLS], <|python_tag|>) or when think tag
     // mode is enabled (so <think>/<\/think> delimiters are visible in the output).
     let include_special = seq.tools.is_some() || seq.needs_special_tokens();
-    let completion_bytes = tok_env
+    let mut completion_bytes = tok_env
         .tok_trie()
         .decode_ext(&[logprobs.token], include_special);
+    let is_special_token = tok_env.tok_trie().is_special_token(logprobs.token);
+    if !matches!(is_done, Some(StopReason::Eos | StopReason::StopTok(_))) {
+        seq.observe_reasoning_token(&completion_bytes, is_special_token);
+    }
+    if include_special {
+        let guard = seq
+            .special_text_guard
+            .get_or_insert_with(|| SpecialTextGuard::new(SpecialStrings::for_env(&tok_env)));
+        completion_bytes = guard.push(&completion_bytes, is_special_token, is_done.is_some());
+    }
     if let Some(stop) = seq.add_token(logprobs.clone(), completion_bytes, &is_done) {
         is_done = Some(stop);
     }
@@ -710,7 +721,7 @@ pub(crate) fn can_batch_sample_on_cuda(
         } else {
             expected_vocab = Some(vocab);
         }
-        if seq.forced_token().is_some() {
+        if seq.forced_token().is_some() || seq.has_reasoning_budget() {
             return false;
         }
         if matches!(seq.recognizer, SequenceRecognizer::Llguidance(_)) && seq.grammar_binds() {
@@ -898,6 +909,7 @@ fn try_sample_batch_on_cuda(
             || logits.dtype() != first_dtype
             || single_row_vocab(logits) != Some(vocab)
             || seq.forced_token().is_some()
+            || seq.has_reasoning_budget()
             || (matches!(seq.recognizer, SequenceRecognizer::Llguidance(_)) && seq.grammar_binds())
             || !seq
                 .sampler()
@@ -1037,6 +1049,9 @@ pub async fn sample_sequence(
     // The engine is closing the think block: its token, not the model's draw.
     if let Some(token) = seq.forced_token() {
         return seq.sampler().forced(&logits, token, return_logprobs);
+    }
+    if let Some(token) = seq.next_reasoning_token()? {
+        return Ok(token);
     }
 
     let rng = seq.rng(&rng);
@@ -1222,6 +1237,97 @@ mod tests {
         seq.set_thinking_budget(0, vec![4, 2]);
         // Greedy would pick 1; the close's first token comes out instead.
         assert_eq!(draw(&mut seq, &shared_rng(0)).await, 4);
+    }
+
+    fn budget_test_tokenizer(tokens: &[&str]) -> Arc<tokenizers::Tokenizer> {
+        let mut tokenizer =
+            tokenizers::Tokenizer::new(tokenizers::models::wordlevel::WordLevel::default());
+        tokenizer.with_decoder(Some(tokenizers::decoders::fuse::Fuse::default()));
+        tokenizer.add_special_tokens(
+            &tokens
+                .iter()
+                .map(|&text| tokenizers::AddedToken::from(text, true))
+                .collect::<Vec<_>>(),
+        );
+        Arc::new(tokenizer)
+    }
+
+    #[test]
+    fn reasoning_budget_rejects_unknown_format() {
+        let mut seq = crate::sequence::test_sequence(vec![1, 2], None);
+        assert!(seq
+            .set_reasoning_budget(1, budget_test_tokenizer(&["</think>"]))
+            .unwrap_err()
+            .to_string()
+            .contains("reasoning_max_tokens"));
+    }
+
+    #[test]
+    fn harmony_budget_transition_does_not_end_generation() {
+        use crate::reasoning_parsers::budget::{
+            HARMONY_FINAL_TRANSITION, HARMONY_NONTERMINAL_TOKENS,
+        };
+        const MODEL_LEN: usize = 1024;
+        const RETURN: &str = "<|return|>";
+        let tokenizer = budget_test_tokenizer(
+            &HARMONY_NONTERMINAL_TOKENS
+                .iter()
+                .copied()
+                .chain(["assistant", "analysis", "final", RETURN])
+                .collect::<Vec<_>>(),
+        );
+        let mut seq = crate::sequence::test_sequence(vec![1, 2], None);
+        seq.enable_harmony_reasoning_budget();
+        seq.set_reasoning_budget(0, tokenizer.clone()).unwrap();
+        let eos = HARMONY_NONTERMINAL_TOKENS
+            .iter()
+            .copied()
+            .chain([RETURN])
+            .map(|text| tokenizer.token_to_id(text).unwrap())
+            .collect::<Vec<_>>();
+        for text in ["<|channel|>", "analysis", "<|message|>"] {
+            let token = tokenizer.token_to_id(text).unwrap();
+            assert_eq!(seq.is_done(token, Some(&eos), MODEL_LEN), None);
+            seq.observe_reasoning_token(text.as_bytes(), text.starts_with("<|"));
+        }
+        let mut forced = Vec::new();
+        while let Some(token) = seq.next_reasoning_token().unwrap() {
+            assert_eq!(seq.is_done(token.token, Some(&eos), MODEL_LEN), None);
+            forced.push(token.token);
+            let bytes = tokenizer.decode(&[token.token], false).unwrap();
+            seq.observe_reasoning_token(bytes.as_bytes(), bytes.starts_with("<|"));
+            seq.add_token(token, bytes.into_bytes(), &None);
+        }
+        assert_eq!(
+            tokenizer.decode(&forced, false).unwrap(),
+            HARMONY_FINAL_TRANSITION
+        );
+        assert_eq!(seq.reasoning_tokens(), 0);
+        assert_eq!(
+            seq.is_done(
+                tokenizer.token_to_id(RETURN).unwrap(),
+                Some(&eos),
+                MODEL_LEN
+            ),
+            Some(StopReason::Eos)
+        );
+    }
+
+    #[tokio::test]
+    async fn reasoning_budget_forces_closing_token_in_sample_sequence() {
+        let tokenizer = budget_test_tokenizer(&["a", "b", "</think>"]);
+        let close = tokenizer.token_to_id("</think>").unwrap();
+        let mut seq = crate::sequence::test_sequence(vec![0], None);
+        let ctx = crate::reasoning_parsers::TagReasoningContext::new_in_think_block();
+        seq.enable_tag_reasoning_budget(ctx.clone());
+        seq.enable_reasoning(
+            crate::reasoning_parsers::ReasoningMode::TagBased,
+            Box::new(ctx),
+        );
+        seq.set_reasoning_budget(1, tokenizer).unwrap();
+        seq.observe_reasoning_token(b"a", false);
+        // Greedy logits prefer token 1 ("b"), but the spent ReasoningBudget forces `</think>`.
+        assert_eq!(draw(&mut seq, &shared_rng(0)).await, close);
     }
 
     /// A byte-level tokenizer whose only extra tokens are the think tags: every byte is a token.

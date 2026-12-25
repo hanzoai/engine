@@ -72,6 +72,7 @@ fn sampling(max_len: usize, greedy: bool) -> SamplingParams {
         dry_params: None,
         seed: None,
         thinking_budget: None,
+        reasoning_max_tokens: None,
         serial: false,
     }
 }

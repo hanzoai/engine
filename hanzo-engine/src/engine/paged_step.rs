@@ -209,6 +209,9 @@ impl Engine {
         }
 
         let is_prompt = get_mut_arcmutex!(output.scheduled[0]).is_prompt();
+        if is_prompt {
+            crate::speculative::autotuner::note_interruption();
+        }
 
         if is_prompt && !self.admit_hybrid_recurrent_slots(scheduler, &mut output) {
             let has_active = scheduler.running_len() > 0;

@@ -638,6 +638,10 @@ pub struct OpenResponsesCreateRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_thinking_tokens: Option<i64>,
 
+    /// Maximum reasoning tokens before generation switches to the answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_max_tokens: Option<usize>,
+
     /// Alias of `max_thinking_tokens`
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(value_type = Option<i64>)]
@@ -1680,6 +1684,7 @@ async fn parse_openresponses_request(
         reasoning_effort: None,
         preserve_thinking: None,
         max_thinking_tokens: oairequest.max_thinking_tokens,
+        reasoning_max_tokens: oairequest.reasoning_max_tokens,
         thinking_budget_tokens: oairequest.thinking_budget_tokens,
         thinking_budget: oairequest.thinking_budget,
         thinking_token_budget: oairequest.thinking_token_budget,

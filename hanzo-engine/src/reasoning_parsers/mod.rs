@@ -5,6 +5,8 @@
 //! - **Channel tags**: `<|channel>thought\n...<channel|>` (Gemma 4)
 //! - **Harmony**: Token-based channel format (GPT-OSS)
 
+pub(crate) mod budget;
+pub(crate) mod format;
 pub mod harmony;
 pub mod tag_based;
 

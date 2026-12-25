@@ -133,6 +133,8 @@ pub struct MultimodalPipeline {
     imatrix: Option<PathBuf>,
     /// The speculative proposer attached at load.
     drafter: Option<crate::speculative::SpeculativeAttachInfo>,
+    /// Opt-in speculative depth autotuner (inactive until configured with >= 2 candidate depths).
+    speculative_autotuner: std::sync::Mutex<crate::speculative::SpeculativeAutotuner>,
     forward_telemetry: crate::pipeline::AtomicForwardStepTelemetry,
 }
 
@@ -1092,6 +1094,9 @@ impl Loader for MultimodalLoader {
             mapper: pipeline_mapper,
             imatrix: self.config.imatrix.clone(),
             drafter: None,
+            speculative_autotuner: std::sync::Mutex::new(
+                crate::speculative::SpeculativeAutotuner::default(),
+            ),
             forward_telemetry: crate::pipeline::AtomicForwardStepTelemetry::default(),
         })))
     }
@@ -1292,6 +1297,12 @@ impl crate::speculative::driver::SpeculativePipelineExt for MultimodalPipeline {
         ctx: crate::speculative::SpeculativeProposeBatchCtx<'_>,
     ) -> hanzo_ml::Result<Option<crate::speculative::SpeculativeProposalBatch>> {
         self.model.speculative_propose(ctx)
+    }
+
+    fn speculative_autotuner(
+        &self,
+    ) -> Option<&std::sync::Mutex<crate::speculative::SpeculativeAutotuner>> {
+        Some(&self.speculative_autotuner)
     }
 
     fn build_speculative_verify_inputs(

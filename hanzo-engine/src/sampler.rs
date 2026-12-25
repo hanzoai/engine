@@ -78,6 +78,9 @@ pub struct SamplingParams {
     /// the close for it and the answer follows in the same stream.
     #[serde(default)]
     pub thinking_budget: Option<usize>,
+    /// Maximum reasoning tokens before generation switches to the answer (tag-based & Harmony).
+    #[serde(default)]
+    pub reasoning_max_tokens: Option<usize>,
     /// Decode one token per forward pass, without the server's speculative proposer. The output is
     /// the same; only the speed differs.
     #[serde(default)]
@@ -108,6 +111,7 @@ impl SamplingParams {
             dry_params: None,
             seed: None,
             thinking_budget: None,
+            reasoning_max_tokens: None,
             serial: false,
         }
     }
@@ -133,6 +137,7 @@ impl SamplingParams {
             dry_params: None,
             seed: None,
             thinking_budget: None,
+            reasoning_max_tokens: None,
             serial: false,
         }
     }

@@ -394,6 +394,8 @@ pub struct AnthropicUsage {
     pub cache_creation_input_tokens: u32,
     pub cache_read_input_tokens: u32,
     pub output_tokens: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_tokens: Option<u32>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1093,6 +1095,7 @@ impl AnthropicMessagesRequest {
             reasoning_effort,
             preserve_thinking: None,
             max_thinking_tokens,
+            reasoning_max_tokens: None,
             thinking_budget_tokens: None,
             thinking_budget: None,
             thinking_token_budget: None,
@@ -1123,6 +1126,8 @@ fn anthropic_usage(usage: &Usage) -> AnthropicUsage {
         cache_creation_input_tokens: 0,
         cache_read_input_tokens: cache_read,
         output_tokens: usage.completion_tokens as u32,
+        reasoning_tokens: (usage.reasoning_tokens > 0 || usage.reasoning_budget.is_some())
+            .then_some(usage.reasoning_tokens as u32),
     }
 }
 
@@ -2384,6 +2389,7 @@ mod tests {
             cache_creation_input_tokens: 0,
             cache_read_input_tokens: 0,
             output_tokens: 3,
+            reasoning_tokens: None,
         })
         .unwrap();
         assert_eq!(
@@ -2395,6 +2401,21 @@ mod tests {
                 "output_tokens": 3,
             })
         );
+    }
+
+    #[test]
+    fn anthropic_usage_emits_reasoning_tokens_when_present() {
+        let mut usage = Usage::default();
+        usage.prompt_tokens = 120;
+        usage.cached_prompt_tokens = 100;
+        usage.completion_tokens = 8;
+        usage.reasoning_tokens = 3;
+        usage.reasoning_budget = Some(16);
+        let body = serde_json::to_value(anthropic_usage(&usage)).unwrap();
+        assert_eq!(body["input_tokens"], 20);
+        assert_eq!(body["cache_read_input_tokens"], 100);
+        assert_eq!(body["output_tokens"], 8);
+        assert_eq!(body["reasoning_tokens"], 3);
     }
 
     #[test]

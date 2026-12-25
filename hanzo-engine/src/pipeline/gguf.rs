@@ -354,6 +354,8 @@ pub struct GGUFPipeline {
     draft_proposer: Option<Box<dyn crate::speculative::SpeculativeProposer + Send + Sync>>,
     /// The speculative proposer attached at load.
     drafter: Option<crate::speculative::SpeculativeAttachInfo>,
+    /// Opt-in speculative depth autotuner (inactive until configured with >= 2 candidate depths).
+    speculative_autotuner: std::sync::Mutex<crate::speculative::SpeculativeAutotuner>,
     /// The GGUF files this model was read from, so `--mtp-model self` finds a head inside one.
     weight_files: Vec<PathBuf>,
     /// Captured ROCm/HIP decode graphs, keyed by decode bucket. See
@@ -1497,6 +1499,9 @@ impl Loader for GGUFLoader {
             mapper: pipeline_mapper,
             draft_proposer: None,
             drafter: None,
+            speculative_autotuner: std::sync::Mutex::new(
+                crate::speculative::SpeculativeAutotuner::default(),
+            ),
             weight_files: paths.get_weight_filenames().to_vec(),
             #[cfg(feature = "rocm")]
             rocm_decode_graph: std::sync::Mutex::new(RocmDecodeGraphState::default()),
@@ -4293,6 +4298,12 @@ impl crate::speculative::driver::SpeculativePipelineExt for GGUFPipeline {
 
     fn speculative_proposal_len(&self) -> Option<usize> {
         self.draft_proposer.as_ref().map(|p| p.proposal_len())
+    }
+
+    fn speculative_autotuner(
+        &self,
+    ) -> Option<&std::sync::Mutex<crate::speculative::SpeculativeAutotuner>> {
+        Some(&self.speculative_autotuner)
     }
 
     fn speculative_target_hiddens(

@@ -10,7 +10,17 @@ use crate::pipeline::text_models_inputs_processor::{
 
 // Captured forwards copy outputs into pre-allocated `Var`s and drop capture-local buffers
 // before `cuStreamEndCapture`, so no unfreed graph allocations remain for auto-free on launch.
+use std::sync::atomic::{AtomicU64, Ordering};
+
 const CUDA_GRAPH_INSTANTIATE_FLAGS: u64 = 0;
+
+static CUDA_GRAPH_CAPTURES: AtomicU64 = AtomicU64::new(0);
+
+/// Number of completed CUDA graph captures so far; used by the speculative autotuner to skip
+/// timing steps that spanned a graph capture.
+pub(crate) fn cuda_graph_capture_count() -> u64 {
+    CUDA_GRAPH_CAPTURES.load(Ordering::Relaxed)
+}
 pub(crate) const CUDA_DECODE_GRAPH_CACHE_CAPACITY: usize = 32;
 
 pub(crate) struct CudaGraphHandle {
@@ -902,7 +912,10 @@ pub(crate) fn capture_cuda_graph_with_output(
     }
 
     let graph = match CudaGraphHandle::end_capture(&stream) {
-        Ok(Some(graph)) => graph,
+        Ok(Some(graph)) => {
+            CUDA_GRAPH_CAPTURES.fetch_add(1, Ordering::Relaxed);
+            graph
+        }
         Ok(None) => {
             restore_event_tracking_after_capture(&stream, restore_event_tracking);
             return Err(hanzo_ml::Error::msg("CUDA graph capture returned no graph"));

@@ -949,6 +949,12 @@ impl RequestBuilder {
         self
     }
 
+    /// Set the maximum reasoning tokens before generation switches to the answer.
+    pub fn set_sampler_reasoning_max_tokens(mut self, reasoning_max_tokens: usize) -> Self {
+        self.sampling_params.reasoning_max_tokens = Some(reasoning_max_tokens);
+        self
+    }
+
     /// Apply a bias to specific token IDs during sampling.
     pub fn set_sampler_logits_bias(mut self, logits_bias: HashMap<u32, f32>) -> Self {
         self.sampling_params.logits_bias = Some(logits_bias);

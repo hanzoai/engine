@@ -305,6 +305,7 @@ pub fn parse_request(
                 dry_params,
                 seed: oairequest.seed.map(|seed| seed as u64),
                 thinking_budget: None,
+                reasoning_max_tokens: None,
                 serial,
             },
             response: tx,

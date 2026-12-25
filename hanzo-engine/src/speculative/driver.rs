@@ -1,5 +1,6 @@
 use std::any::Any;
 use std::sync::Arc;
+use std::time::Instant;
 
 use hanzo_ml::{Result, Tensor};
 use rand_isaac::Isaac64Rng;
@@ -10,8 +11,9 @@ use crate::pipeline::Pipeline;
 use crate::prefix_cacher::PrefixCacheManagerV2;
 use crate::sequence::{Sequence, SequenceState};
 
+use super::autotuner::{DraftOutcome, SpeculativeAutotuner, PLAIN_DEPTH};
 use super::cache::{SpeculativeCacheAccess, SpeculativeCacheGuard, SpeculativeCacheOutcome};
-use super::proposer::{SpeculativeProposalBatch, SpeculativeProposeBatchCtx};
+use super::proposer::{SpeculativeProposal, SpeculativeProposalBatch, SpeculativeProposeBatchCtx};
 use super::staging::{staged_batch_state, StagedBatchState};
 use super::verifier::{finish_verified_step, VerificationOutcome};
 
@@ -57,6 +59,12 @@ pub trait SpeculativePipelineExt: Pipeline {
         _hidden_layers_batch: &[Option<super::HiddenWindow>],
     ) -> Result<Option<SpeculativeProposalBatch>> {
         self.speculative_propose(ctx)
+    }
+
+    /// Opt-in speculative depth autotuner layered alongside Hanzo's adaptive cooldown guard and
+    /// GDN prefix walkback. Inactive by default (`candidates.len() <= 1` ⇒ no-op).
+    fn speculative_autotuner(&self) -> Option<&std::sync::Mutex<SpeculativeAutotuner>> {
+        None
     }
 
     /// Inputs for a verify forward over `input_meta`; `prior` holds up to
@@ -157,6 +165,12 @@ where
     // whole batch samples plainly this step. Such a sequence never stages drafts (see
     // `speculating`), so this forward carried none to verify.
     if !seqs.iter().all(|seq| seq.speculates()) {
+        if let Some(tuner) = target.speculative_autotuner() {
+            tuner
+                .lock()
+                .expect("speculative autotuner poisoned")
+                .cancel_step();
+        }
         trim_mixed_staged_allocations(seqs, cache)?;
         clear_staged_speculative_tokens(seqs);
         return Ok(false);
@@ -271,6 +285,14 @@ where
     let mut sampled_tokens = Vec::new();
     let mut base_lens = Vec::new();
     let mut hidden_rows = Vec::new();
+    let plain_seq_ids = seqs.iter().map(|seq| *seq.id()).collect::<Vec<_>>();
+    let decoded_at = Instant::now();
+    if let Some(tuner) = target.speculative_autotuner() {
+        let mut tuner = tuner.lock().expect("speculative autotuner poisoned");
+        if tuner.is_active() && tuner.times_plain_steps() {
+            tuner.record_plain_step(decoded_at, &plain_seq_ids);
+        }
+    }
 
     for (idx, (seq, logits)) in seqs.iter_mut().zip(logits.iter()).enumerate() {
         let base_len = seq.get_toks().len();
@@ -382,10 +404,46 @@ where
     }
     cache.finish_verification_batch(&mut cache_guards, seqs, &cache_outcomes)?;
 
+    if let Some(tuner) = target.speculative_autotuner() {
+        let verified_at = Instant::now();
+        let mut tuner = tuner.lock().expect("speculative autotuner poisoned");
+        if tuner.is_active() {
+            let draft_outcomes: Vec<DraftOutcome> = seqs
+                .iter()
+                .zip(outcomes.iter())
+                .filter_map(|(seq, outcome)| {
+                    let outcome = outcome.as_ref()?;
+                    Some(DraftOutcome {
+                        seq_id: *seq.id(),
+                        proposed: outcome.proposed_drafts,
+                        accepted: outcome.accepted_drafts,
+                    })
+                })
+                .collect();
+            tuner.record_verification(verified_at, &draft_outcomes);
+            let finished_ids: Vec<usize> = seqs
+                .iter()
+                .filter(|seq| matches!(seq.getstate(), SequenceState::Done(_)))
+                .map(|seq| *seq.id())
+                .collect();
+            if !finished_ids.is_empty() {
+                tuner.release(&finished_ids);
+            }
+        }
+    }
+
     let mut active_indices = Vec::new();
     let mut sampled_tokens = Vec::new();
     let mut base_lens = Vec::new();
     let mut hidden_rows = Vec::new();
+    let plain_seq_ids = seqs.iter().map(|seq| *seq.id()).collect::<Vec<_>>();
+    let decoded_at = Instant::now();
+    if let Some(tuner) = target.speculative_autotuner() {
+        let mut tuner = tuner.lock().expect("speculative autotuner poisoned");
+        if tuner.is_active() && tuner.times_plain_steps() {
+            tuner.record_plain_step(decoded_at, &plain_seq_ids);
+        }
+    }
     for (idx, outcome) in outcomes.iter().enumerate() {
         let Some(outcome) = outcome else {
             continue;
@@ -451,14 +509,41 @@ where
     if active_indices.is_empty() {
         return Ok(());
     }
-    let Some(proposal_len) = target.speculative_proposal_len() else {
+    let Some(max_proposal_len) = target.speculative_proposal_len() else {
         clear_active_staged(seqs, active_indices);
         return Ok(());
     };
-    if proposal_len == 0 {
+    if max_proposal_len == 0 {
         clear_active_staged(seqs, active_indices);
         return Ok(());
     }
+
+    let seq_ids = active_indices
+        .iter()
+        .map(|idx| *seqs[*idx].id())
+        .collect::<Vec<_>>();
+
+    // Layer opt-in autotuner depth selection on top of the proposer's max depth.
+    // Inactive by default (`candidates.len() <= 1`), preserving fixed/cooldown depth unchanged.
+    let mut autotuner_active = false;
+    let proposal_len = if let Some(tuner) = target.speculative_autotuner() {
+        let mut tuner = tuner.lock().expect("speculative autotuner poisoned");
+        if tuner.is_active() {
+            autotuner_active = true;
+            let chosen = tuner.choose(&seq_ids, max_proposal_len);
+            if chosen == PLAIN_DEPTH {
+                tuner.begin_step(&seq_ids, PLAIN_DEPTH, Instant::now());
+                clear_active_staged(seqs, active_indices);
+                return Ok(());
+            }
+            chosen
+        } else {
+            max_proposal_len
+        }
+    } else {
+        max_proposal_len
+    };
+    let step_started = autotuner_active.then(Instant::now);
 
     let can_stage = {
         let sequences = active_indices
@@ -468,6 +553,14 @@ where
         cache.can_stage_proposal(&sequences, base_lens, proposal_len)
     };
     if !can_stage {
+        if autotuner_active {
+            if let Some(tuner) = target.speculative_autotuner() {
+                tuner
+                    .lock()
+                    .expect("speculative autotuner poisoned")
+                    .cancel_step();
+            }
+        }
         clear_active_staged(seqs, active_indices);
         return Ok(());
     }
@@ -511,6 +604,14 @@ where
     };
 
     let Some(proposal_batch) = proposal_batch else {
+        if autotuner_active {
+            if let Some(tuner) = target.speculative_autotuner() {
+                tuner
+                    .lock()
+                    .expect("speculative autotuner poisoned")
+                    .cancel_step();
+            }
+        }
         clear_active_staged(seqs, active_indices);
         return Ok(());
     };
@@ -531,24 +632,67 @@ where
         return Ok(());
     }
 
-    // `proposal_len` is the MAXIMUM draft depth. A proposer may return a shorter
-    // draft (adaptive draft length): stage exactly what it produced. Verification
-    // keys off the ACTUAL staged length (staged_batch_state -> Homogeneous(len);
-    // guard_for_reserved uses staged_len+1), and one propose round returns a
-    // batch-uniform length, so the staged batch stays homogeneous — only the depth
-    // varies per round. Reject only an empty or over-long draft.
+    // `proposal_len` is the MAXIMUM draft depth (possibly tightened by the opt-in autotuner).
+    // Truncate over-long proposals cleanly when the autotuner selected a shallower depth, and
+    // record the actual staged depth so verification timing matches what was verified.
+    let mut staged_depth = None;
+    let mut all_staged_uniform = true;
     for (idx, proposal) in active_indices.iter().zip(proposal_batch.proposals) {
+        let proposal = cap_proposal_depth(proposal, proposal_len)?;
         if (1..=proposal_len).contains(&proposal.tokens.len()) {
+            let len = proposal.tokens.len();
+            match staged_depth {
+                None => staged_depth = Some(len),
+                Some(prev) if prev != len => all_staged_uniform = false,
+                _ => {}
+            }
             if seqs[*idx].execution_trace().draft_block_sizes.is_empty() {
-                seqs[*idx].record_draft_block_size(proposal.tokens.len());
+                seqs[*idx].record_draft_block_size(len);
             }
             seqs[*idx].set_staged_speculative(proposal.tokens, proposal.logits);
         } else {
+            all_staged_uniform = false;
             seqs[*idx].clear_staged_speculative_tokens();
         }
     }
 
+    if let Some(started) = step_started {
+        if let Some(tuner) = target.speculative_autotuner() {
+            let mut tuner = tuner.lock().expect("speculative autotuner poisoned");
+            if all_staged_uniform {
+                if let Some(depth) = staged_depth {
+                    tuner.begin_step(&seq_ids, depth, started);
+                } else {
+                    tuner.cancel_step();
+                }
+            } else {
+                tuner.cancel_step();
+            }
+        }
+    }
+
     Ok(())
+}
+
+/// Truncate a proposal (and any attached draft logits) to `max_depth` when the opt-in autotuner
+/// selects a shallower depth than the underlying proposer's native block size.
+fn cap_proposal_depth(
+    mut proposal: SpeculativeProposal,
+    max_depth: usize,
+) -> Result<SpeculativeProposal> {
+    if proposal.tokens.len() <= max_depth {
+        return Ok(proposal);
+    }
+    proposal.tokens.truncate(max_depth);
+    if let Some(logits) = proposal.logits.take() {
+        let truncated = match logits.dims() {
+            [_, rows, _] if *rows >= max_depth => logits.narrow(1, 0, max_depth)?,
+            [rows, _] if *rows >= max_depth => logits.narrow(0, 0, max_depth)?,
+            _ => logits,
+        };
+        proposal.logits = Some(truncated);
+    }
+    Ok(proposal)
 }
 
 /// Whether a sequence goes on to have drafts staged for the next forward: it is still running and
@@ -566,7 +710,9 @@ fn clear_active_staged(seqs: &mut [&mut Sequence], active_indices: &[usize]) {
 
 #[cfg(test)]
 mod tests {
-    use super::{should_stand_down_for_batch, speculating, validated_batch_proposal_width};
+    use super::{
+        cap_proposal_depth, should_stand_down_for_batch, speculating, validated_batch_proposal_width,
+    };
     use crate::kv_cache::{
         GdnDeltaTape, HybridCache, HybridCacheConfig, HybridLayerCache, HybridLayerType,
         RecurrentLayerConfig, RecurrentTrail,
@@ -853,5 +999,14 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn cap_proposal_depth_truncates_tokens_and_logits() {
+        let logits = Tensor::zeros((1, 6, 8), DType::F32, &Device::Cpu).unwrap();
+        let proposal = SpeculativeProposal::with_logits(vec![10, 11, 12, 13, 14, 15], logits);
+        let capped = cap_proposal_depth(proposal, 3).unwrap();
+        assert_eq!(capped.tokens, vec![10, 11, 12]);
+        assert_eq!(capped.logits.unwrap().dims(), &[1, 3, 8]);
     }
 }

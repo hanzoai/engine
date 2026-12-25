@@ -215,53 +215,47 @@ impl Engine {
         Ok(Some(layer_caches))
     }
 
-    /// Configure Harmony, Gemma channel, or `<think>` reasoning parsers on `seq`.
-    pub(super) fn configure_sequence_reasoning(&self, seq: &mut Sequence) {
+    /// Configure Harmony, Gemma channel, Gemma turn, or `<think>` reasoning parsers and budget
+    /// tracking on `seq`, returning the pipeline's tokenizer when available.
+    pub(super) fn configure_sequence_reasoning(
+        &self,
+        seq: &mut Sequence,
+    ) -> Option<std::sync::Arc<tokenizers::Tokenizer>> {
         let pipeline = get_mut_arcmutex!(self.pipeline);
-        let Some(chat_template) = pipeline.get_chat_template() else {
-            return;
-        };
-        if chat_template.is_harmony_format() {
-            if !crate::reasoning_parsers::harmony::is_harmony_encoding_ready() {
-                if let Err(e) = tokio::task::block_in_place(|| {
-                    crate::reasoning_parsers::harmony::prewarm_harmony_encoding();
-                    Ok::<(), anyhow::Error>(())
-                }) {
-                    warn!("Failed to initialize Harmony encoding: {e}");
+        if let Some(chat_template) = pipeline.get_chat_template() {
+            if let Some(format) =
+                crate::reasoning_parsers::format::ReasoningFormat::from_template(&chat_template)
+            {
+                if matches!(
+                    format,
+                    crate::reasoning_parsers::format::ReasoningFormat::Harmony
+                ) {
+                    if !crate::reasoning_parsers::harmony::is_harmony_encoding_ready() {
+                        if let Err(e) = tokio::task::block_in_place(|| {
+                            crate::reasoning_parsers::harmony::prewarm_harmony_encoding();
+                            Ok::<(), anyhow::Error>(())
+                        }) {
+                            warn!("Failed to initialize Harmony encoding: {e}");
+                        }
+                    }
+                    match crate::reasoning_parsers::HarmonyContext::new() {
+                        Ok(ctx) => seq.enable_reasoning(
+                            crate::reasoning_parsers::ReasoningMode::Harmony,
+                            Box::new(ctx),
+                        ),
+                        Err(e) => warn!("Failed to enable Harmony mode: {e}"),
+                    }
+                    seq.enable_harmony_reasoning_budget();
+                } else if let Some(ctx) = format.tag_parser(seq.get_initial_prompt()) {
+                    seq.enable_tag_reasoning_budget(ctx.clone());
+                    seq.enable_reasoning(
+                        crate::reasoning_parsers::ReasoningMode::TagBased,
+                        Box::new(ctx),
+                    );
                 }
             }
-            match crate::reasoning_parsers::HarmonyContext::new() {
-                Ok(ctx) => seq.enable_reasoning(
-                    crate::reasoning_parsers::ReasoningMode::Harmony,
-                    Box::new(ctx),
-                ),
-                Err(e) => warn!("Failed to enable Harmony mode: {e}"),
-            }
-        } else if chat_template.uses_channel_tags() {
-            let prompt_activates_thinking = seq.get_initial_prompt().contains("<|think|>");
-            seq.enable_reasoning(
-                crate::reasoning_parsers::ReasoningMode::TagBased,
-                Box::new(if prompt_activates_thinking {
-                    crate::reasoning_parsers::TagReasoningContext::new_gemma_channel_with_implicit_thinking()
-                } else {
-                    crate::reasoning_parsers::TagReasoningContext::new_gemma_channel()
-                }),
-            );
-        } else if chat_template.uses_think_tags() {
-            let starts_in_block = seq
-                .get_initial_prompt()
-                .trim_end()
-                .ends_with(crate::reasoning_parsers::tag_based::THINK_OPEN_TAG);
-            let ctx = if starts_in_block {
-                crate::reasoning_parsers::TagReasoningContext::new_in_think_block()
-            } else {
-                crate::reasoning_parsers::TagReasoningContext::new_think_tags()
-            };
-            seq.enable_reasoning(
-                crate::reasoning_parsers::ReasoningMode::TagBased,
-                Box::new(ctx),
-            );
         }
+        pipeline.tokenizer()
     }
 
     /// Look up and restore non-paged sequence prefix cache (and hybrid recurrent snapshot if any).

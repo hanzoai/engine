@@ -126,6 +126,14 @@ impl ChatTemplate {
             .any(|t| crate::reasoning_parsers::tag_based::is_channel_tag_template(t))
     }
 
+    /// Check if the template uses Gemma-family turn delimiters (`<start_of_turn>` / `<end_of_turn>`),
+    /// where models such as MedGemma 1.5 emit `<unused94>thought\n...<unused95>`.
+    pub fn uses_gemma_turns(&self) -> bool {
+        self.get_template_contents()
+            .iter()
+            .any(|t| t.contains("<start_of_turn>") && t.contains("<end_of_turn>"))
+    }
+
     /// Whether the template asks for tool calls as Qwen XML
     /// (`<tool_call><function=NAME><parameter=KEY>VALUE</parameter></function></tool_call>`)
     /// rather than a JSON body.

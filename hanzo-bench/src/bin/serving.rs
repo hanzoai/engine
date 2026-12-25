@@ -251,6 +251,7 @@ fn greedy(max_len: usize) -> SamplingParams {
         dry_params: None,
         seed: None,
         thinking_budget: None,
+        reasoning_max_tokens: None,
         serial: false,
     }
 }

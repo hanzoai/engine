@@ -109,9 +109,12 @@ fn xml_call(body: &str, tools: &[Tool]) -> Option<Value> {
     let function = FUNCTION.get_or_init(|| Regex::new(r"<function=([^>\n]*)>[ \t]*\n?").unwrap());
     let caps = function.captures(body)?;
     let name = caps.get(1)?.as_str().trim().to_string();
-    let params = body[caps.get(0)?.end()..].to_string();
+    let rest = &body[caps.get(0)?.end()..];
+    // Strip the single outer closing `</function>` at the end of the block so quoted
+    // `</parameter>\n</function>` text inside a parameter value cannot prematurely close it.
+    let params = rest.trim_end().strip_suffix("</function>").unwrap_or(rest);
     let mut arguments = Map::new();
-    for (key, raw) in parameters(&params) {
+    for (key, raw) in parameters(params) {
         let value = coerce(&raw, declared_type(tools, &name, &key).as_deref());
         arguments.insert(key, value);
     }
@@ -125,11 +128,14 @@ fn xml_call(body: &str, tools: &[Tool]) -> Option<Value> {
 fn parameters(body: &str) -> Vec<(String, String)> {
     let parameter =
         PARAMETER.get_or_init(|| Regex::new(r"<parameter=([^>\n]*)>[ \t]*\n?").unwrap());
+    // Only fall back to stopping at the next `<parameter=` when a closing tag is genuinely
+    // missing (fewer `</parameter>` closes than `<parameter=` opens in the function body).
+    let missing_close = body.matches(PARAM_END).count() < body.matches("<parameter=").count();
     let mut out = Vec::new();
     let mut at = 0;
     while let Some(caps) = parameter.captures_at(body, at) {
         let whole = caps.get(0).unwrap();
-        let (end, resume) = value_end(body, whole.end());
+        let (end, resume) = value_end(body, whole.end(), missing_close);
         let mut raw = body[whole.end()..end].to_string();
         // The newline before the closing tag is the template's separator, not data.
         if raw.ends_with('\n') {
@@ -146,14 +152,24 @@ fn parameters(body: &str) -> Vec<(String, String)> {
 
 /// Where the value that starts at `start` ends, and where scanning resumes.
 ///
-/// The next `<parameter=` bounds the search, so a value whose closing tag was omitted ends there
-/// rather than swallowing the next parameter. Inside that window the closing tag is the
-/// `</parameter>` followed by another parameter or the end of the function, because a value may
-/// itself contain the text `</parameter>`.
-fn value_end(body: &str, start: usize) -> (usize, usize) {
+/// A closing `</parameter>` ends a value only when followed by the next `<parameter=` or the
+/// end of the function body (whose outer `</function>` was already stripped), so verbatim text
+/// containing quoted `</parameter>\n</function>\n...` cannot close the parameter early or inject
+/// a second parameter. When `missing_close` is true, a parameter whose closing tag was omitted
+/// still ends at the next `<parameter=`.
+fn value_end(body: &str, start: usize, missing_close: bool) -> (usize, usize) {
+    let tail = &body[start..];
+    if !missing_close {
+        if let Some((idx, _)) = tail.match_indices(PARAM_END).find(|(idx, _)| {
+            let next = tail[idx + PARAM_END.len()..].trim_start();
+            next.is_empty() || next.starts_with("<parameter=")
+        }) {
+            return (start + idx, start + idx + PARAM_END.len());
+        }
+    }
     let after = AFTER_VALUE
         .get_or_init(|| Regex::new(r"^\s*(<parameter=|</function>|</tool_call>|$)").unwrap());
-    let next = body[start..].find("<parameter=").map(|i| start + i);
+    let next = tail.find("<parameter=").map(|i| start + i);
     let limit = next.unwrap_or(body.len());
     let mut last = None;
     let mut from = start;

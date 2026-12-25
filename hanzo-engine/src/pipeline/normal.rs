@@ -126,6 +126,8 @@ pub struct NormalPipeline {
     draft_proposer: Option<Box<dyn crate::speculative::SpeculativeProposer + Send + Sync>>,
     /// The speculative proposer attached at load.
     drafter: Option<crate::speculative::SpeculativeAttachInfo>,
+    /// Opt-in speculative depth autotuner (inactive until configured with >= 2 candidate depths).
+    speculative_autotuner: std::sync::Mutex<crate::speculative::SpeculativeAutotuner>,
     forward_telemetry: crate::pipeline::AtomicForwardStepTelemetry,
 }
 
@@ -1295,6 +1297,9 @@ impl Loader for NormalLoader {
             mapper: pipeline_mapper,
             draft_proposer: None,
             drafter: None,
+            speculative_autotuner: std::sync::Mutex::new(
+                crate::speculative::SpeculativeAutotuner::default(),
+            ),
             forward_telemetry: crate::pipeline::AtomicForwardStepTelemetry::default(),
         })))
     }
@@ -1524,6 +1529,12 @@ impl crate::speculative::driver::SpeculativePipelineExt for NormalPipeline {
             return Ok(Some(proposer.propose(ctx, None)?));
         }
         self.model.speculative_propose(ctx)
+    }
+
+    fn speculative_autotuner(
+        &self,
+    ) -> Option<&std::sync::Mutex<crate::speculative::SpeculativeAutotuner>> {
+        Some(&self.speculative_autotuner)
     }
 
     fn build_speculative_verify_inputs(

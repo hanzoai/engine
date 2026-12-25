@@ -911,6 +911,8 @@ pub(super) async fn agentic_loop(this: Arc<Engine>, mut request: NormalRequest) 
         };
 
         let mut current = probe;
+        let reasoning_budget = current.sampling_params.reasoning_max_tokens;
+        let mut reasoning_tokens_spent: usize = 0;
         let max_rounds = current.max_tool_rounds.unwrap_or(DEFAULT_MAX_TOOL_ROUNDS);
         let mut round = 0;
         // The user sees one answer; each round is one engine pass. The record follows every pass.
@@ -919,6 +921,8 @@ pub(super) async fn agentic_loop(this: Arc<Engine>, mut request: NormalRequest) 
         loop {
             let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
             current.response = sender;
+            current.sampling_params.reasoning_max_tokens =
+                reasoning_budget.map(|limit| limit.saturating_sub(reasoning_tokens_spent));
 
             // Prevent the inner probe from re-entering the agentic loop or being rejected
             // by the files-without-agentic-surface guard in `add_request`.
@@ -949,6 +953,8 @@ pub(super) async fn agentic_loop(this: Arc<Engine>, mut request: NormalRequest) 
                 };
                 run = fold_round(run, done.usage.run.as_ref());
                 done.usage.run = run.clone();
+                reasoning_tokens_spent =
+                    reasoning_tokens_spent.saturating_add(done.usage.reasoning_tokens);
 
                 let tc_opt = match &done.choices[0].message.tool_calls {
                     Some(calls) if !calls.is_empty() => {
@@ -1031,6 +1037,8 @@ pub(super) async fn agentic_loop(this: Arc<Engine>, mut request: NormalRequest) 
                             if let Some(usage) = chunk.usage.as_mut() {
                                 run = fold_round(run, usage.run.as_ref());
                                 usage.run = run.clone();
+                                reasoning_tokens_spent =
+                                    reasoning_tokens_spent.saturating_add(usage.reasoning_tokens);
                             }
                             // Suppress tool-call chunks. Forwarding them would surface a premature finish_reason before the tool loop continues.
                             let first_choice = &chunk.choices[0];

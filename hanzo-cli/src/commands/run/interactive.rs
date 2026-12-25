@@ -627,6 +627,7 @@ fn interactive_fallback_sample_parameters() -> SamplingParams {
         dry_params: Some(DrySamplingParams::default()),
         seed: None,
         thinking_budget: None,
+        reasoning_max_tokens: None,
         serial: false,
     }
 }

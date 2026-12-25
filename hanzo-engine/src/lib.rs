@@ -150,6 +150,7 @@ pub use license::{
 };
 pub mod resonance;
 mod search;
+mod special_text;
 
 mod model_selected;
 pub use model_selected::ModelSelected;

@@ -897,8 +897,8 @@ impl Engine {
                 self.logger.add_new_sequence();
             }
 
-            // Enable Harmony, Gemma channel, or `<think>` reasoning parsers.
-            self.configure_sequence_reasoning(&mut seq);
+            // Enable reasoning parser + reasoning token budget tracker from the chat template.
+            let reasoning_tokenizer = self.configure_sequence_reasoning(&mut seq);
 
             // Per-request generation controls.
             seq.set_constraint(&request.constraint);
@@ -915,8 +915,38 @@ impl Engine {
                         attached_drafter.as_ref(),
                     ),
             );
-            if let (Some(budget), Some(close)) = (effective_thinking_budget, &thinking_close) {
+            if let Some(limit) = request.sampling_params.reasoning_max_tokens {
+                if let Some(tokenizer) = reasoning_tokenizer.clone() {
+                    handle_seq_error!(
+                        seq.set_reasoning_budget(limit, tokenizer),
+                        request.response
+                    );
+                } else {
+                    handle_seq_error!(
+                        Err::<(), _>(anyhow::anyhow!(
+                            "reasoning_max_tokens / thinking.budget_tokens requires a tokenizer"
+                        )),
+                        request.response
+                    );
+                }
+            } else if let (Some(budget), Some(close)) =
+                (effective_thinking_budget, &thinking_close)
+            {
                 seq.set_thinking_budget(budget, close.clone());
+                if let Some(tokenizer) = reasoning_tokenizer.as_ref() {
+                    seq.configure_reasoning_tokenizer(tokenizer);
+                }
+            } else if let (Some(budget), Some(tokenizer)) = (
+                request.sampling_params.thinking_budget,
+                reasoning_tokenizer.clone(),
+            ) {
+                // Enforce explicit thinking budgets on Harmony / GemmaChannel / GemmaThought too
+                // (where Hanzo's `<think>`-specific graceful close lead does not apply).
+                if let Err(err) = seq.set_reasoning_budget(budget, tokenizer) {
+                    warn!("Skipping reasoning budget enforcement for this template: {err}");
+                }
+            } else if let Some(tokenizer) = reasoning_tokenizer.as_ref() {
+                seq.configure_reasoning_tokenizer(tokenizer);
             }
             if let Some(prefill) = &prefill {
                 seq.seed_completion(prefill);

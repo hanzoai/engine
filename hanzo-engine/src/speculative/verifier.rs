@@ -106,7 +106,7 @@ pub async fn finish_verified_step<P: Pipeline>(
     // Every draft held: the row after the last one gives the next token.
     let row = logit_row(&verify_logits, accepted)?;
     let continuation = match &candidates {
-        Some(_) if seq.forced_token().is_none() => {
+        Some(_) if seq.forced_token().is_none() && !seq.has_reasoning_budget() => {
             let sampler = seq.sampler();
             let target_probs =
                 sampler.speculative_target_probs(flat_logits(row)?, seq.get_toks())?;
@@ -140,6 +140,10 @@ pub(crate) async fn verify_draft_slot(
     return_logprobs: bool,
     rng: &Arc<std::sync::Mutex<Isaac64Rng>>,
 ) -> Result<(Logprobs, bool)> {
+    if let Some(forced) = seq.next_reasoning_token()? {
+        let is_draft = forced.token == draft;
+        return Ok((forced, is_draft));
+    }
     match candidates {
         Some(candidates) if seq.forced_token().is_none() => {
             let candidate_row = logit_row(candidates, slot_idx)?;
@@ -321,5 +325,43 @@ mod tests {
         let flat = flat_logits(r).unwrap();
         assert_eq!(flat.dims(), &[4]);
         assert!(logit_row(&t, 3).is_err());
+    }
+
+    #[tokio::test]
+    async fn verify_draft_slot_enforces_reasoning_budget_forced_close() {
+        use rand::SeedableRng;
+
+        let mut tokenizer =
+            tokenizers::Tokenizer::new(tokenizers::models::wordlevel::WordLevel::default());
+        tokenizer.with_decoder(Some(tokenizers::decoders::fuse::Fuse::default()));
+        tokenizer.add_special_tokens(&[
+            tokenizers::AddedToken::from("a", true),
+            tokenizers::AddedToken::from("b", true),
+            tokenizers::AddedToken::from("</think>", true),
+        ]);
+        let tokenizer = Arc::new(tokenizer);
+        let close = tokenizer.token_to_id("</think>").unwrap();
+
+        let mut seq = crate::sequence::test_sequence(vec![0], Some(1.0));
+        let ctx = crate::reasoning_parsers::TagReasoningContext::new_in_think_block();
+        seq.enable_tag_reasoning_budget(ctx.clone());
+        seq.enable_reasoning(
+            crate::reasoning_parsers::ReasoningMode::TagBased,
+            Box::new(ctx),
+        );
+        seq.set_reasoning_budget(1, tokenizer).unwrap();
+        seq.observe_reasoning_token(b"a", false);
+
+        // Target logits heavily favor token 0, draft proposed token 0, but ReasoningBudget forces `</think>`.
+        let target_row = Tensor::new(&[[[10.0f32, 0.0, 0.0]]], &Device::Cpu).unwrap();
+        let cand_logits = Tensor::new(&[[[10.0f32, 0.0, 0.0]]], &Device::Cpu).unwrap();
+        let rng = Arc::new(std::sync::Mutex::new(Isaac64Rng::seed_from_u64(0)));
+
+        let (emitted, accepted) =
+            verify_draft_slot(&mut seq, target_row, 0, Some(&cand_logits), 0, false, &rng)
+                .await
+                .unwrap();
+        assert_eq!(emitted.token, close);
+        assert!(!accepted);
     }
 }

@@ -1,3 +1,4 @@
+pub mod autotuner;
 pub mod cache;
 pub mod capability;
 pub mod capture;
@@ -14,6 +15,10 @@ pub mod suffix_automaton;
 pub mod target;
 pub mod verifier;
 
+pub use autotuner::{
+    auto_depth_graph_plans, depths_up_to, expected_tokens, DraftOutcome, DraftPopulation,
+    SpeculativeAutotuner, SpeculativeGraphPlan, AUTO_DEPTHS, AUTO_MAX_DEPTH, PLAIN_DEPTH,
+};
 pub use capability::SelfSpeculative;
 pub use capture::{CaptureRequest, HiddenPrefixCapture, HiddenWindow};
 pub use config::{MtpConfig, SpeculativeConfig};
