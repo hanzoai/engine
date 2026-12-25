@@ -12,7 +12,10 @@ use std::{
 
 use crate::{
     get_mut_arcmutex, handle_pipeline_forward_error,
-    paged_attention::PagedAttentionSchedulerOutput,
+    paged_attention::{
+        supports_flashinfer_fp8_kv_for_model, AttentionBackendKind, PagedAttentionSchedulerOutput,
+        PagedCacheType,
+    },
     pipeline::{text_models_inputs_processor::PagedAttentionMeta, CacheBackendMetadata},
     response::{ChatCompletionResponse, Choice, CompletionChoice, ResponseMessage},
     scheduler::Scheduler,
@@ -106,6 +109,34 @@ impl WarnRateLimiter {
 #[inline]
 pub(super) fn should_backoff_empty_step(has_active: bool, consecutive_empty_steps: u32) -> bool {
     !has_active || consecutive_empty_steps >= 2
+}
+
+/// Resolve the per-step [`AttentionBackendKind`] for `PagedAttentionMeta` given the cache type,
+/// the model's baseline backend, and whether native FlashInfer FP8 (`F8E4M3`) KV cache is
+/// supported and enabled on the active device.
+///
+/// Packed `U32` quantized caches (`Int8`/`Q4`/`Q3`) always route through `Standard`; `F8E4M3`
+/// routes through `FlashInfer` when both the model and the native FP8 path support it, falling
+/// back cleanly to `Standard` otherwise.
+#[inline]
+pub(crate) fn select_step_attention_backend(
+    cache_type: Option<PagedCacheType>,
+    model_backend: AttentionBackendKind,
+    flashinfer_fp8_supported: bool,
+) -> AttentionBackendKind {
+    match cache_type {
+        Some(PagedCacheType::Int8 | PagedCacheType::Q4 | PagedCacheType::Q3) => {
+            AttentionBackendKind::Standard
+        }
+        Some(PagedCacheType::F8E4M3) => {
+            if model_backend == AttentionBackendKind::FlashInfer && flashinfer_fp8_supported {
+                AttentionBackendKind::FlashInfer
+            } else {
+                AttentionBackendKind::Standard
+            }
+        }
+        Some(PagedCacheType::Auto) | None => model_backend,
+    }
 }
 
 /// Move a sequence on after its prompt step. A one-shot sequence (an image) is done. A sequence
@@ -256,31 +287,29 @@ impl Engine {
             if guards_mut.is_empty() {
                 Ok(Duration::ZERO)
             } else {
+                let pipeline_meta = pipeline.get_metadata();
+                let cache_type = pipeline_meta.cache_config.as_ref().map(|c| c.cache_type);
+                let model_backend = pipeline_meta
+                    .model_metadata
+                    .as_ref()
+                    .map(|metadata| metadata.attention_backend_kind())
+                    .unwrap_or(AttentionBackendKind::Standard);
+                let flashinfer_fp8_supported = matches!(cache_type, Some(PagedCacheType::F8E4M3))
+                    && pipeline_meta.model_metadata.as_ref().is_some_and(|meta| {
+                        supports_flashinfer_fp8_kv_for_model(
+                            meta.as_ref(),
+                            pipeline_meta.activation_dtype,
+                            &pipeline.device(),
+                        )
+                    });
                 let metadata = PagedAttentionMeta {
                     block_size,
-                    sliding_window: pipeline.get_metadata().sliding_window,
-                    attention_backend: if matches!(
-                        pipeline
-                            .get_metadata()
-                            .cache_config
-                            .as_ref()
-                            .map(|c| c.cache_type),
-                        Some(
-                            crate::paged_attention::PagedCacheType::F8E4M3
-                                | crate::paged_attention::PagedCacheType::Int8
-                                | crate::paged_attention::PagedCacheType::Q4
-                                | crate::paged_attention::PagedCacheType::Q3
-                        )
-                    ) {
-                        crate::paged_attention::AttentionBackendKind::Standard
-                    } else {
-                        pipeline
-                            .get_metadata()
-                            .model_metadata
-                            .as_ref()
-                            .map(|metadata| metadata.attention_backend_kind())
-                            .unwrap_or(crate::paged_attention::AttentionBackendKind::Standard)
-                    },
+                    sliding_window: pipeline_meta.sliding_window,
+                    attention_backend: select_step_attention_backend(
+                        cache_type,
+                        model_backend,
+                        flashinfer_fp8_supported,
+                    ),
                     kv_cache_manager: kv_cache_manager.clone(),
                 };
 
@@ -546,5 +575,61 @@ mod tests {
         assert!(should_backoff_empty_step(true, 10));
         assert!(should_backoff_empty_step(false, 1));
         assert!(should_backoff_empty_step(false, 2));
+    }
+
+    #[test]
+    fn step_attention_backend_allows_flashinfer_for_native_fp8_and_fails_closed() {
+        use super::select_step_attention_backend;
+        use crate::paged_attention::{AttentionBackendKind, PagedCacheType};
+
+        // Native FP8 routes through FlashInfer when supported & enabled and model uses FlashInfer.
+        assert_eq!(
+            select_step_attention_backend(
+                Some(PagedCacheType::F8E4M3),
+                AttentionBackendKind::FlashInfer,
+                true,
+            ),
+            AttentionBackendKind::FlashInfer
+        );
+        // Falls back to Standard when FlashInfer FP8 is disabled / unsupported (< sm_89, etc.).
+        assert_eq!(
+            select_step_attention_backend(
+                Some(PagedCacheType::F8E4M3),
+                AttentionBackendKind::FlashInfer,
+                false,
+            ),
+            AttentionBackendKind::Standard
+        );
+        // Respects Standard baseline models even when device supports FP8 FlashInfer.
+        assert_eq!(
+            select_step_attention_backend(
+                Some(PagedCacheType::F8E4M3),
+                AttentionBackendKind::Standard,
+                true,
+            ),
+            AttentionBackendKind::Standard
+        );
+        // Packed U32 quantized KV caches always route through Standard.
+        for packed in [PagedCacheType::Int8, PagedCacheType::Q4, PagedCacheType::Q3] {
+            assert_eq!(
+                select_step_attention_backend(Some(packed), AttentionBackendKind::FlashInfer, true),
+                AttentionBackendKind::Standard
+            );
+        }
+        // Auto / None preserve the model's backend.
+        for auto_or_none in [Some(PagedCacheType::Auto), None] {
+            assert_eq!(
+                select_step_attention_backend(
+                    auto_or_none,
+                    AttentionBackendKind::FlashInfer,
+                    false,
+                ),
+                AttentionBackendKind::FlashInfer
+            );
+            assert_eq!(
+                select_step_attention_backend(auto_or_none, AttentionBackendKind::Standard, true),
+                AttentionBackendKind::Standard
+            );
+        }
     }
 }

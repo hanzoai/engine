@@ -20,6 +20,7 @@ pub(crate) mod layers;
 mod scheduler;
 pub const _PAD_SLOT_ID: i64 = -1;
 
+pub(crate) use attention_backend::supports_flashinfer_fp8_kv_for_model;
 pub use attention_backend::AttentionBackendKind;
 #[cfg(any(
     all(feature = "cuda", target_family = "unix"),

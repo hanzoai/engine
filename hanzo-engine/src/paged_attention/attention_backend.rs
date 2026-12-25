@@ -8,6 +8,7 @@ use hanzo_paged_attn::fp8_flashinfer::{
     FLASHINFER_FP8_SUPPORTED_HEAD_SIZES,
 };
 
+use super::config::ModelConfigLike;
 use crate::pipeline::text_models_inputs_processor::FLASHINFER_DECODE_GROUP_SIZES;
 
 #[cfg(any(
@@ -44,8 +45,7 @@ pub enum AttentionBackendKind {
     FlashInfer,
 }
 
-#[allow(dead_code)]
-fn cached_cuda_compute_cap(device: &Device) -> Option<u32> {
+pub(crate) fn cached_cuda_compute_cap(device: &Device) -> Option<u32> {
     static CACHE: OnceLock<Mutex<HashMap<DeviceLocation, Option<u32>>>> = OnceLock::new();
     if !device.is_cuda() {
         return None;
@@ -62,6 +62,71 @@ fn cached_cuda_compute_cap(device: &Device) -> Option<u32> {
         guard.insert(loc, cap);
     }
     cap
+}
+
+/// Returns `true` when this binary was compiled with CUDA FP8 (`F8E4M3`) FlashInfer support.
+#[inline]
+pub(crate) fn flashinfer_fp8_kv_compiled() -> bool {
+    #[cfg(all(feature = "cuda", target_family = "unix"))]
+    {
+        hanzo_paged_attn::USE_FP8
+    }
+    #[cfg(not(all(feature = "cuda", target_family = "unix")))]
+    {
+        false
+    }
+}
+
+/// Pure predicate: can a layer with `(act_dtype, kv_dtype, k_head_dim, v_head_dim)` allocate
+/// and route a native FlashInfer FP8 (`F8E4M3` / `U8`) HND KV cache on a device with
+/// `(is_cuda, cuda_sm)`?
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn supports_flashinfer_fp8_kv_layout(
+    is_cuda: bool,
+    cuda_sm: Option<u32>,
+    fp8_compiled: bool,
+    flashinfer_fp8_kv_enabled: bool,
+    act_dtype: DType,
+    kv_dtype: DType,
+    k_head_dim: usize,
+    v_head_dim: usize,
+) -> bool {
+    is_cuda
+        && fp8_compiled
+        && flashinfer_fp8_kv_enabled
+        && supports_flashinfer_fp8_arch(cuda_sm)
+        && is_flashinfer_fp8_q_dtype(act_dtype)
+        && is_flashinfer_fp8_kv_dtype(kv_dtype)
+        && k_head_dim == v_head_dim
+        && supports_flashinfer_fp8_head_size(k_head_dim)
+}
+
+/// Returns `true` when every attention layer of `model_config` can execute native FlashInfer FP8
+/// (`F8E4M3`) KV cache on `device` with `act_dtype` under the active compile-time and runtime
+/// feature gates (`USE_FP8`, `sm_89+`, `FLASHINFER_DECODE`, `FLASHINFER_FP8_KV`).
+pub(crate) fn supports_flashinfer_fp8_kv_for_model(
+    model_config: &dyn ModelConfigLike,
+    act_dtype: DType,
+    device: &Device,
+) -> bool {
+    if !cfg!(all(feature = "cuda", target_family = "unix")) || !device.is_cuda() {
+        return false;
+    }
+    let cuda_sm = cached_cuda_compute_cap(device);
+    let fp8_compiled = flashinfer_fp8_kv_compiled();
+    let decode_enabled = crate::perf_flags::flashinfer_decode_enabled();
+    let fp8_kv_enabled = crate::perf_flags::flashinfer_fp8_kv_enabled();
+    (0..model_config.num_layers()).all(|layer_idx| {
+        supports_flashinfer_fp8_kv_layer(
+            model_config.attention_layer_spec(layer_idx),
+            act_dtype,
+            DType::F8E4M3,
+            cuda_sm,
+            fp8_compiled,
+            decode_enabled,
+            fp8_kv_enabled,
+        )
+    })
 }
 
 /// Pure backend-selection predicate for a paged KV cache pair `(key_cache, value_cache)`.

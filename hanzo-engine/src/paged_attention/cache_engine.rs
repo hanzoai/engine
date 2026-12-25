@@ -169,9 +169,16 @@ impl CacheEngine {
         device: &Device,
         layer_devices: Vec<Option<Device>>,
     ) -> Result<Self> {
+        let act_dtype = dtype;
         let dtype = cache_config.cache_type.to_dtype(dtype);
-        let (gpu_cache, layer_specs) =
-            Self::allocate_gpu_cache(model_config, cache_config, dtype, device, layer_devices)?;
+        let (gpu_cache, layer_specs) = Self::allocate_gpu_cache(
+            model_config,
+            cache_config,
+            act_dtype,
+            dtype,
+            device,
+            layer_devices,
+        )?;
         let has_lazy = layer_specs.iter().any(|s| !s.allocated);
         let materialized_passes = if has_lazy { 1 } else { usize::MAX };
         Ok(Self {
@@ -236,20 +243,29 @@ impl CacheEngine {
         self.gpu_cache.lock().expect("KV cache mutex was poisoned")
     }
 
-    /// FlashInfer HND only supports unquantized BF16/F16/F32 on CUDA; quantized KV caches
-    /// (`F8E4M3` / Int8 `U32`) and non-CUDA devices route through Standard 5D/4D layout.
+    /// FlashInfer HND supports unquantized BF16/F16/F32 on CUDA, and native FP8 (`F8E4M3` / `U8`)
+    /// on `sm_89+` CUDA devices when compiled with FP8 support and `FLASHINFER_FP8_KV` is enabled
+    /// (for BF16/F16 activations and head dims `{64, 128, 256}`). Packed `U32` quantized caches
+    /// (`Int8`/`Q4`/`Q3`), non-CUDA devices, `< sm_89`, unsupported head dims/dtypes, or
+    /// `FLASHINFER_FP8_KV=0` fail closed to Standard 5D/4D layout.
     fn resolve_kv_cache_layout(
         requested: KvCacheLayout,
         is_cuda: bool,
         dtype: DType,
+        flashinfer_fp8_supported: bool,
     ) -> KvCacheLayout {
-        if matches!(requested, KvCacheLayout::FlashInferHnd)
-            && (!is_cuda || matches!(dtype, DType::F8E4M3 | DType::U32))
-        {
-            KvCacheLayout::Standard
-        } else {
-            requested
+        if !matches!(requested, KvCacheLayout::FlashInferHnd) {
+            return requested;
         }
+        if !is_cuda || dtype == DType::U32 {
+            return KvCacheLayout::Standard;
+        }
+        if hanzo_paged_attn::fp8_flashinfer::is_flashinfer_fp8_kv_dtype(dtype)
+            && !flashinfer_fp8_supported
+        {
+            return KvCacheLayout::Standard;
+        }
+        KvCacheLayout::FlashInferHnd
     }
 
     fn allocate_layer(spec: &LazyLayerSpec) -> Result<KVCache> {
@@ -492,6 +508,7 @@ impl CacheEngine {
     fn allocate_gpu_cache(
         model_config: &dyn ModelConfigLike,
         cache_config: &CacheConfig,
+        act_dtype: DType,
         dtype: DType,
         device: &Device,
         layer_devices: Vec<Option<Device>>,
@@ -506,10 +523,28 @@ impl CacheEngine {
         for layer_idx in model_config.kv_layers() {
             let layer_device = Self::device_for(model_config, &layer_devices, device, layer_idx);
             let requested_kv_cache_layout = model_config.kv_cache_layout_for_layer(layer_idx);
+            let is_cuda = layer_device.is_cuda();
+            let flashinfer_fp8_supported =
+                if is_cuda && hanzo_paged_attn::fp8_flashinfer::is_flashinfer_fp8_kv_dtype(dtype) {
+                    let spec = model_config.attention_layer_spec(layer_idx);
+                    super::attention_backend::supports_flashinfer_fp8_kv_layout(
+                        is_cuda,
+                        super::attention_backend::cached_cuda_compute_cap(layer_device),
+                        super::attention_backend::flashinfer_fp8_kv_compiled(),
+                        crate::perf_flags::flashinfer_fp8_kv_enabled(),
+                        act_dtype,
+                        dtype,
+                        spec.k_head_dim,
+                        spec.v_head_dim,
+                    )
+                } else {
+                    false
+                };
             let kv_cache_layout = Self::resolve_kv_cache_layout(
                 requested_kv_cache_layout,
-                layer_device.is_cuda(),
+                is_cuda,
                 dtype,
+                flashinfer_fp8_supported,
             );
             let shape = match kv_cache_layout {
                 KvCacheLayout::Standard | KvCacheLayout::StandardNoFlashInfer => {
@@ -709,22 +744,148 @@ mod tests {
     }
 
     #[test]
-    fn quantized_kv_cache_falls_back_from_flashinfer_hnd_to_standard() {
+    fn quantized_kv_cache_layout_routes_native_fp8_and_fails_closed() {
+        // Native FP8 (F8E4M3) routes to FlashInferHnd when supported & enabled on CUDA,
+        // and falls back cleanly to Standard when disabled or unsupported.
         assert_eq!(
-            CacheEngine::resolve_kv_cache_layout(KvCacheLayout::FlashInferHnd, true, DType::F8E4M3),
-            KvCacheLayout::Standard
-        );
-        assert_eq!(
-            CacheEngine::resolve_kv_cache_layout(KvCacheLayout::FlashInferHnd, true, DType::U32),
-            KvCacheLayout::Standard
-        );
-        assert_eq!(
-            CacheEngine::resolve_kv_cache_layout(KvCacheLayout::FlashInferHnd, true, DType::BF16),
+            CacheEngine::resolve_kv_cache_layout(
+                KvCacheLayout::FlashInferHnd,
+                true,
+                DType::F8E4M3,
+                true,
+            ),
             KvCacheLayout::FlashInferHnd
         );
         assert_eq!(
-            CacheEngine::resolve_kv_cache_layout(KvCacheLayout::FlashInferHnd, false, DType::BF16),
+            CacheEngine::resolve_kv_cache_layout(
+                KvCacheLayout::FlashInferHnd,
+                true,
+                DType::F8E4M3,
+                false,
+            ),
             KvCacheLayout::Standard
         );
+        // Non-CUDA devices always fall back to Standard even if fp8 flag were true.
+        assert_eq!(
+            CacheEngine::resolve_kv_cache_layout(
+                KvCacheLayout::FlashInferHnd,
+                false,
+                DType::F8E4M3,
+                true,
+            ),
+            KvCacheLayout::Standard
+        );
+        // Packed U32 (Int8 / Q4 / Q3) always falls back to Standard.
+        assert_eq!(
+            CacheEngine::resolve_kv_cache_layout(
+                KvCacheLayout::FlashInferHnd,
+                true,
+                DType::U32,
+                true,
+            ),
+            KvCacheLayout::Standard
+        );
+        // Unquantized BF16 keeps FlashInferHnd on CUDA regardless of FP8 support, and Standard on non-CUDA.
+        assert_eq!(
+            CacheEngine::resolve_kv_cache_layout(
+                KvCacheLayout::FlashInferHnd,
+                true,
+                DType::BF16,
+                false,
+            ),
+            KvCacheLayout::FlashInferHnd
+        );
+        assert_eq!(
+            CacheEngine::resolve_kv_cache_layout(
+                KvCacheLayout::FlashInferHnd,
+                false,
+                DType::BF16,
+                false,
+            ),
+            KvCacheLayout::Standard
+        );
+
+        // End-to-end gate check with supports_flashinfer_fp8_kv_layout: sm_89+ + enabled -> FlashInferHnd;
+        // sm_80, disabled flag, non-FP8 build, F32 act_dtype, or head_dim=512 -> Standard.
+        for (sm, fp8_compiled, enabled, act_dt, hd, expected) in [
+            (
+                Some(89),
+                true,
+                true,
+                DType::BF16,
+                128,
+                KvCacheLayout::FlashInferHnd,
+            ),
+            (
+                Some(121),
+                true,
+                true,
+                DType::F16,
+                256,
+                KvCacheLayout::FlashInferHnd,
+            ),
+            (
+                Some(121),
+                true,
+                false,
+                DType::BF16,
+                256,
+                KvCacheLayout::Standard,
+            ),
+            (
+                Some(80),
+                true,
+                true,
+                DType::BF16,
+                256,
+                KvCacheLayout::Standard,
+            ),
+            (None, true, true, DType::BF16, 256, KvCacheLayout::Standard),
+            (
+                Some(121),
+                false,
+                true,
+                DType::BF16,
+                256,
+                KvCacheLayout::Standard,
+            ),
+            (
+                Some(121),
+                true,
+                true,
+                DType::F32,
+                256,
+                KvCacheLayout::Standard,
+            ),
+            (
+                Some(121),
+                true,
+                true,
+                DType::BF16,
+                512,
+                KvCacheLayout::Standard,
+            ),
+        ] {
+            let fp8_ok = super::super::attention_backend::supports_flashinfer_fp8_kv_layout(
+                true,
+                sm,
+                fp8_compiled,
+                enabled,
+                act_dt,
+                DType::F8E4M3,
+                hd,
+                hd,
+            );
+            assert_eq!(
+                CacheEngine::resolve_kv_cache_layout(
+                    KvCacheLayout::FlashInferHnd,
+                    true,
+                    DType::F8E4M3,
+                    fp8_ok,
+                ),
+                expected,
+                "sm={sm:?} fp8_compiled={fp8_compiled} enabled={enabled} act_dt={act_dt:?} hd={hd}"
+            );
+        }
     }
 }
