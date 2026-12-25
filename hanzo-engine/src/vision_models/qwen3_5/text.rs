@@ -1066,9 +1066,37 @@ impl Qwen3_5TextModel {
             self.spec_capture.fold(start_pos, captured)?;
         }
         let xs = xs.to_device(&self.device)?;
-        let xs = xs.apply(&self.norm)?;
         let xs = ctx.logits(&xs)?;
-        if self.store_spec.load(Ordering::Relaxed) {
+        let store_spec = self.store_spec.load(Ordering::Relaxed);
+        let norm_spec = crate::models::zen6_nvfp4_fused::NormSpec::from_gemma(&self.norm);
+        if !store_spec {
+            if let Some((_, logits)) = crate::models::zen6_nvfp4_fused::try_fused_rms_norm_single(
+                &xs,
+                None,
+                norm_spec,
+                self.lm_head.as_ref(),
+            )? {
+                return Ok(logits);
+            }
+        } else if let Some((_, normed, logits)) =
+            crate::models::zen6_nvfp4_fused::try_fused_rms_norm_single_with_norm(
+                &xs,
+                None,
+                norm_spec,
+                self.lm_head.as_ref(),
+            )?
+        {
+            let positions = ctx.logits(&position_ids.permute((1, 2, 0))?.contiguous()?)?;
+            if let Ok(mut slot) = self.last_spec.lock() {
+                *slot = Some(SpecCapture {
+                    hidden: normed,
+                    positions,
+                });
+            }
+            return Ok(logits);
+        }
+        let xs = xs.apply(&self.norm)?;
+        if store_spec {
             // The same row selection the logits get, so a row index means the same position in both.
             let positions = ctx.logits(&position_ids.permute((1, 2, 0))?.contiguous()?)?;
             if let Ok(mut slot) = self.last_spec.lock() {

@@ -1087,19 +1087,28 @@ impl Model {
         }
 
         let x = x.to_device(&self.device)?;
-        let x = self.norm.forward(&x)?;
-        let x = if let Some(ref hook_mtx) = self.zen8_hook {
+        let logits = if let Some(ref hook_mtx) = self.zen8_hook {
+            let x = self.norm.forward(&x)?;
             let hook = hook_mtx
                 .lock()
                 .map_err(|_| hanzo_ml::Error::msg("Zen8GdnForwardHook mutex poisoned"))?;
-            hook.apply_pre_lm_head_residual_tensor(&x)?
+            let x = hook.apply_pre_lm_head_residual_tensor(&x)?;
+            let x = ctx.logits(&x)?;
+            self.lm_head.forward(&x)?
         } else {
-            x
+            let x = ctx.logits(&x)?;
+            if let Some((_, logits)) = crate::models::zen6_nvfp4_fused::try_fused_rms_norm_single(
+                &x,
+                None,
+                crate::models::zen6_nvfp4_fused::NormSpec::from_gemma(&self.norm),
+                self.lm_head.as_ref(),
+            )? {
+                logits
+            } else {
+                let x = self.norm.forward(&x)?;
+                self.lm_head.forward(&x)?
+            }
         };
-
-        let x = ctx.logits(&x)?;
-
-        let logits = self.lm_head.forward(&x)?;
 
         Ok(logits)
     }

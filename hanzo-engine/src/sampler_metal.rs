@@ -20,7 +20,7 @@ use hanzo_metal_kernels::metal::{
     Buffer, ComputeCommandEncoder, ComputePipeline, Device as MetalRawDevice, Library,
 };
 use hanzo_ml::backend::BackendStorage;
-use hanzo_ml::{DType, Device, MetalStorage, Result, Shape, Storage, Tensor};
+use hanzo_ml::{DType, Device, Result, Storage, Tensor};
 use objc2_metal::{MTLCompileOptions, MTLLanguageVersion, MTLMathMode, MTLSize};
 use rand_isaac::Isaac64Rng;
 
@@ -146,23 +146,54 @@ fn mtl_1d(width: usize) -> MTLSize {
     }
 }
 
-fn readback_u32(dev: &hanzo_ml::MetalDevice, buf: Arc<Buffer>, len: usize) -> Result<Vec<u32>> {
-    Tensor::from((
-        Storage::Metal(MetalStorage::new(buf, dev.clone(), len, DType::U32)),
-        Shape::from(vec![len]),
-    ))
-    .to_vec1::<u32>()
+fn readback_shared_u32(dev: &hanzo_ml::MetalDevice, buf: &Buffer, len: usize) -> Result<Vec<u32>> {
+    dev.wait_until_completed()?;
+    let ptr = buf.contents() as *const u32;
+    if ptr.is_null() {
+        hanzo_ml::bail!("Metal sampler shared output buffer has null contents");
+    }
+    Ok(unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec())
 }
 
-/// Batched Metal top-1 argmax over a `[B, vocab]` Metal tensor (`F32`, `F16`, or `BF16`).
-pub fn metal_top1_batched(logits_2d: &Tensor) -> Result<Vec<MetalTop1Result>> {
+/// Handle to a batched Metal top-1 argmax dispatch writing directly into unified
+/// `StorageModeShared` memory.
+///
+/// Encode inside a `MetalGraphBatchGuard` scope via [`metal_top1_batched_device`], then call
+/// [`Self::read`] after exiting the guard to wait on the already-committed command buffer and
+/// read back only `12 * B` bytes with zero extra blit encoder or command-buffer commit.
+pub struct PendingMetalTop1 {
+    dev: hanzo_ml::MetalDevice,
+    buf: Arc<Buffer>,
+    batch: usize,
+}
+
+impl PendingMetalTop1 {
+    /// Wait for the enqueued top-1 kernel to finish and decode the `12 * B` byte result.
+    pub fn read(self) -> Result<Vec<MetalTop1Result>> {
+        let raw = readback_shared_u32(&self.dev, &self.buf, self.batch * 3)?;
+        Ok((0..self.batch)
+            .map(|row| {
+                let b = row * 3;
+                MetalTop1Result {
+                    token_id: raw[b],
+                    max_val: f32::from_bits(raw[b + 1]),
+                    non_finite: raw[b + 2] != 0,
+                }
+            })
+            .collect())
+    }
+}
+
+/// Encode batched Metal top-1 argmax over a `[B, vocab]` Metal tensor (`F32`, `F16`, or `BF16`)
+/// without issuing a wait/readback yet.
+pub fn metal_top1_batched_device(logits_2d: &Tensor) -> Result<PendingMetalTop1> {
     let (logits_2d, dev, batch, vocab_u32, suffix) =
         prepare_logits_2d(logits_2d, "metal_top1_batched")?;
     let pipeline = load_pipeline(dev.device(), &format!("metal_top1_batched_{suffix}"))?;
     let (logits_buf, logits_off) = metal_buffer_and_offset(&logits_2d)?;
 
     let out_words = batch * 3;
-    let out_buf = dev.new_buffer(out_words, DType::U32, "metal-top1-batched-out")?;
+    let out_buf = dev.allocate_buffer(out_words * std::mem::size_of::<u32>())?;
     {
         let encoder = dev.command_encoder()?;
         let encoder: &ComputeCommandEncoder = encoder.as_ref();
@@ -173,17 +204,16 @@ pub fn metal_top1_batched(logits_2d: &Tensor) -> Result<Vec<MetalTop1Result>> {
         encoder.dispatch_thread_groups(mtl_1d(batch), mtl_1d(THREADS_PER_TG));
     }
 
-    let raw = readback_u32(&dev, out_buf, out_words)?;
-    Ok((0..batch)
-        .map(|row| {
-            let b = row * 3;
-            MetalTop1Result {
-                token_id: raw[b],
-                max_val: f32::from_bits(raw[b + 1]),
-                non_finite: raw[b + 2] != 0,
-            }
-        })
-        .collect())
+    Ok(PendingMetalTop1 {
+        dev,
+        buf: out_buf,
+        batch,
+    })
+}
+
+/// Batched Metal top-1 argmax over a `[B, vocab]` Metal tensor (`F32`, `F16`, or `BF16`).
+pub fn metal_top1_batched(logits_2d: &Tensor) -> Result<Vec<MetalTop1Result>> {
+    metal_top1_batched_device(logits_2d)?.read()
 }
 
 /// Batched Metal top-k + online softmax normalizer over a `[B, vocab]` Metal tensor
@@ -217,7 +247,7 @@ pub fn metal_topk_batched(
 
     let row_stride = 2 * k_eff + 4;
     let out_words = batch * row_stride;
-    let out_buf = dev.new_buffer(out_words, DType::U32, "metal-topk-batched-out")?;
+    let out_buf = dev.allocate_buffer(out_words * std::mem::size_of::<u32>())?;
     {
         let encoder = dev.command_encoder()?;
         let encoder: &ComputeCommandEncoder = encoder.as_ref();
@@ -230,7 +260,7 @@ pub fn metal_topk_batched(
         encoder.dispatch_thread_groups(mtl_1d(batch), mtl_1d(THREADS_PER_TG));
     }
 
-    let raw = readback_u32(&dev, out_buf, out_words)?;
+    let raw = readback_shared_u32(&dev, &out_buf, out_words)?;
 
     Ok((0..batch)
         .map(|row| {

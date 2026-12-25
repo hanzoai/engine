@@ -287,7 +287,6 @@ pub(crate) fn load_safetensors_head(model: &Model, path: &Path) -> Result<HeadFi
     if enorm_w.dim(0)? != hidden {
         hanzo_ml::bail!("MTP enorm width {} != hidden {hidden}", enorm_w.dim(0)?);
     }
-    let enorm = QRmsNorm::from_weight(enorm_w, f64::from(eps));
 
     let hnorm_raw = load_gemma_1d(
         &mtp_vb,
@@ -320,6 +319,15 @@ pub(crate) fn load_safetensors_head(model: &Model, path: &Path) -> Result<HeadFi
             mtp_vb.pp(name),
         )?)
     };
+    let enorm_w = match &entry {
+        EntryProj::Split { embedding, .. }
+            if embedding.supports_nvfp4_prequant(model.dtype, hidden) =>
+        {
+            enorm_w.to_dtype(model.dtype)?
+        }
+        _ => enorm_w,
+    };
+    let enorm = QRmsNorm::from_weight(enorm_w, f64::from(eps));
 
     let layer_vb = mtp_vb.pp("layers").pp(0);
     let attn_vb = layer_vb.pp("self_attn");
@@ -582,7 +590,7 @@ mod tests {
     fn fwd(model: &Model, toks: &[u32], at: usize, len: usize, verify: bool) -> Result<Tensor> {
         model.note_speculative_forward(&[SEQ]);
         model.cache.hybrid().expect_verify(verify.then_some(len));
-        let ids = Tensor::new(&toks[at..at + len], &Device::Cpu)?.unsqueeze(0)?;
+        let ids = Tensor::new(&toks[at..at + len], &model.device)?.unsqueeze(0)?;
         let prior = vec![toks[at.saturating_sub(2)..at].to_vec()];
         let rows = if verify { (0, len) } else { (len - 1, 1) };
         model
@@ -594,15 +602,11 @@ mod tests {
         row.argmax(D::Minus1)?.to_scalar::<u32>()
     }
 
-    fn propose(
-        model: &Model,
+    fn propose_hidden(
         proposer: &mut (dyn SpeculativeProposer + Send + Sync),
         toks: &[u32],
-        row: usize,
+        hidden: Tensor,
     ) -> Result<crate::speculative::SpeculativeProposal> {
-        let hidden = model
-            .speculative_target_hiddens(&[(0, row)])?
-            .expect("attached MTP head stashes target streams");
         let seq = test_sequence(toks.to_vec(), None);
         let mut batch = proposer.propose(
             SpeculativeProposeBatchCtx {
@@ -619,6 +623,18 @@ mod tests {
             None,
         )?;
         Ok(batch.proposals.remove(0))
+    }
+
+    fn propose(
+        model: &Model,
+        proposer: &mut (dyn SpeculativeProposer + Send + Sync),
+        toks: &[u32],
+        row: usize,
+    ) -> Result<crate::speculative::SpeculativeProposal> {
+        let hidden = model
+            .speculative_target_hiddens(&[(0, row)])?
+            .expect("attached MTP head stashes target streams");
+        propose_hidden(proposer, toks, hidden)
     }
 
     fn mtp_cfg(path: &Path, n_predict: usize) -> MtpConfig {
@@ -781,6 +797,150 @@ mod tests {
             .err()
             .expect("vocab mismatch");
         assert!(err.to_string().contains("vocabulary"), "{err}");
+        Ok(())
+    }
+
+    #[cfg(feature = "metal")]
+    #[test]
+    fn metal_mtp_draft_uses_graph_batch_and_device_top1_matches_cpu() -> Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::models::qwen3_5_mtp::{AnchorPositions, MtpOut, MtpStep, Qwen3_5MtpProposer};
+        use crate::speculative::SpeculativeSharedHeads;
+
+        let Ok(metal_dev) = Device::new_metal(0) else {
+            return Ok(());
+        };
+        let Device::Metal(raw_metal) = &metal_dev else {
+            unreachable!();
+        };
+
+        // 1. Live Zen 6 / Zen 7 safetensors MTP head on Apple Silicon Metal across F32/F16/BF16.
+        let dir = tempfile::tempdir().map_err(hanzo_ml::Error::msg)?;
+        let mtp_file = dir.path().join("metal_mtp.safetensors");
+        write_mtp(&mtp_file, Fixture("mtp", true, false, 0x7e7a_0005, None))?;
+        let toks = [1u32, 5, 9, 3, 7, 2];
+        let cfg = tiny();
+        let mut rng = StdRng::seed_from_u64(0x7e7a_0099);
+        let st_cpu = bf16(
+            &mut rng,
+            &[1, toks.len(), cfg.hc_count, cfg.hidden_size],
+            -0.25,
+            0.25,
+        )?
+        .to_dtype(DType::F32)?;
+        let ids_cpu = Tensor::new(&toks[..], &Device::Cpu)?.unsqueeze(0)?;
+
+        let (cpu_m, _, _dc) = tiny_model(&Device::Cpu, DType::F32)?;
+        let mut cpu_prop = cpu_m.attach_mtp(&mtp_cfg(&mtp_file, 3))?;
+        cpu_m.note_speculative_forward(&[SEQ]);
+        cpu_m.observe(&ids_cpu, &st_cpu, &[0], &[(toks.len() - 1, 1)])?;
+        let cpu_draft = propose(&cpu_m, &mut *cpu_prop, &toks, 0)?;
+
+        for dtype in [DType::F32, DType::F16, DType::BF16] {
+            let (gpu_m, _, _dg) = tiny_model(&metal_dev, dtype)?;
+            let mut gpu_prop = gpu_m.attach_mtp(&mtp_cfg(&mtp_file, 3))?;
+            let ids_gpu = ids_cpu.to_device(&metal_dev)?;
+            let st_gpu = st_cpu.to_device(&metal_dev)?.to_dtype(dtype)?;
+            gpu_m.note_speculative_forward(&[SEQ]);
+            gpu_m.observe(&ids_gpu, &st_gpu, &[0], &[(toks.len() - 1, 1)])?;
+            assert!(!raw_metal.is_graph_batch_active());
+            let gpu_draft = propose(&gpu_m, &mut *gpu_prop, &toks, 0)?;
+            assert!(!raw_metal.is_graph_batch_active());
+            assert_eq!(gpu_draft.tokens.len(), 3);
+            if dtype == DType::F32 {
+                assert_eq!(gpu_draft.tokens, cpu_draft.tokens, "F32 Metal MTP drift");
+            } else {
+                let gl = gpu_draft.logits.as_ref().unwrap().to_device(&Device::Cpu)?;
+                for step in 0..3 {
+                    let want = argmax(&gl.get(0)?.get(step)?.to_dtype(DType::F32)?)?;
+                    assert_eq!(gpu_draft.tokens[step], want, "{dtype:?} step {step}");
+                }
+            }
+        }
+
+        // 2. vocab=32,768 MetalGraphBatchGuard + metal_top1_batched exact parity (F32/F16/BF16),
+        //    1 coalesced MTLCommandBuffer per draft step, and NaN/Inf fail-closed fallback.
+        const V: usize = 32_768;
+        struct Probe(Device, DType, Arc<AtomicUsize>);
+        impl MtpStep for Probe {
+            fn step(&mut self, _: &[usize], e: &Tensor, h: &Tensor, _: &Tensor) -> Result<MtpOut> {
+                if let Device::Metal(m) = &self.0 {
+                    assert!(m.is_graph_batch_active(), "expected MetalGraphBatchGuard");
+                    self.2.fetch_add(1, Ordering::Relaxed);
+                }
+                Ok(MtpOut::same((e + h)?))
+            }
+            fn reset(&mut self) {}
+            fn device(&self) -> &Device {
+                &self.0
+            }
+            fn dtype(&self) -> DType {
+                self.1
+            }
+        }
+
+        let commits = |d: &Device| match d {
+            Device::Metal(m) => m.counts().1,
+            _ => 0,
+        };
+        let run_big =
+            |dev: &Device, dt: DType, bad: Option<f32>| -> Result<(Vec<u32>, usize, u64)> {
+                let mut rows = Vec::with_capacity(3 * V);
+                for s in 0..3usize {
+                    let mut v: Vec<f32> = (0..V)
+                        .map(|j| {
+                            (((s * 4099 + j * 1_664_525 + 1_013_904_223) & 0x1FF) as f32) * 0.01
+                                - 4.0
+                        })
+                        .collect();
+                    let pk = 1024 + s * 7919;
+                    (v[pk], v[pk + 512]) = (9.5, 9.5);
+                    if let (1, Some(bv)) = (s, bad) {
+                        v[pk + 17] = bv;
+                    }
+                    let rt = Tensor::from_vec(v, V, &Device::Cpu)?.to_dtype(dt)?;
+                    rows.extend(rt.to_dtype(DType::F32)?.to_vec1::<f32>()?);
+                }
+                let table = Tensor::from_vec(rows, (3, 1, V), dev)?.to_dtype(dt)?;
+                let (idx, calls, d) = (
+                    Arc::new(AtomicUsize::new(0)),
+                    Arc::new(AtomicUsize::new(0)),
+                    dev.clone(),
+                );
+                let heads = SpeculativeSharedHeads {
+                    embed: Arc::new(move |ids: &Tensor| Tensor::zeros((ids.dim(0)?, 1, 4), dt, &d)),
+                    lm_head: Arc::new(move |_: &Tensor| {
+                        table.narrow(0, idx.fetch_add(1, Ordering::Relaxed), 1)
+                    }),
+                };
+                let anchors: AnchorPositions = Arc::new(Mutex::new(Some(vec![[0, 0, 0]])));
+                let mut prop = Qwen3_5MtpProposer::new(
+                    Box::new(Probe(dev.clone(), dt, calls.clone())),
+                    heads,
+                    3,
+                    anchors,
+                );
+                let hidden = Tensor::zeros((1, 1, 4), dt, dev)?;
+                dev.synchronize()?;
+                let c0 = commits(dev);
+                let out = propose_hidden(&mut prop, &[1], hidden)?;
+                Ok((out.tokens, calls.load(Ordering::Relaxed), commits(dev) - c0))
+            };
+
+        for dt in [DType::F32, DType::F16, DType::BF16] {
+            let (want, _, _) = run_big(&Device::Cpu, dt, None)?;
+            let (got, calls, commits) = run_big(&metal_dev, dt, None)?;
+            assert_eq!(got, want, "vocab={V} {dt:?} Metal != CPU");
+            assert_eq!((calls, commits), (3, 3), "{dt:?} guard/commit mismatch");
+            for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                assert_eq!(
+                    run_big(&metal_dev, dt, Some(bad))?.0,
+                    run_big(&Device::Cpu, dt, Some(bad))?.0
+                );
+            }
+        }
+        assert!(!raw_metal.is_graph_batch_active());
         Ok(())
     }
 }

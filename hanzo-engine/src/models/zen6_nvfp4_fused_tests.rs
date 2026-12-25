@@ -826,3 +826,123 @@ fn fused_moe_forward_with_nvfp4_norm_matches_unfused_end_to_end() -> Result<()> 
     );
     Ok(())
 }
+
+#[test]
+fn fused_final_rms_norm_lm_head_matches_unfused_and_fails_closed() -> Result<()> {
+    let eps = 1e-6f64;
+    let scale = 0.015f32;
+    let vocab = 256usize;
+
+    for dtype in [DType::BF16, DType::F16] {
+        for add_unit_offset in [false, true] {
+            for (b, s, k) in [(1usize, 1usize, 128usize), (2, 3, 128)] {
+                let x =
+                    Tensor::from_vec(pattern(b * s * k, 1009 + s as u32), (b, s, k), &Device::Cpu)?
+                        .to_dtype(dtype)?;
+                let raw_w = Tensor::from_vec(pattern(k, 1021), k, &Device::Cpu)?.to_dtype(dtype)?;
+                let gemma = gemma_norm(raw_w, eps, add_unit_offset)?;
+                let qrms = QRmsNorm::from_weight(gemma.weight().clone(), eps);
+                let lm_head = column_parallel_nvfp4(vocab, k, scale, dtype, 81)?;
+
+                let (res_g, logits_g) = try_fused_rms_norm_single_with_policy(
+                    &x,
+                    None,
+                    NormSpec::from_gemma(&gemma),
+                    &*lm_head,
+                    false,
+                )?
+                .expect("Gemma final norm -> NVFP4 lm_head must engage");
+                assert!(res_g.is_none());
+
+                let (res_q, logits_q) = try_fused_rms_norm_single_with_policy(
+                    &x,
+                    None,
+                    NormSpec::from_qrms(&qrms),
+                    &*lm_head,
+                    false,
+                )?
+                .expect("QRmsNorm final norm -> NVFP4 lm_head must engage");
+                assert!(res_q.is_none());
+
+                let (res_n, normed_n, logits_n) = try_fused_rms_norm_single_with_norm_and_policy(
+                    &x,
+                    None,
+                    NormSpec::from_gemma(&gemma),
+                    &*lm_head,
+                    false,
+                )?
+                .expect("final norm -> (normed, NVFP4 lm_head) must engage");
+                assert!(res_n.is_none());
+
+                let normed_rn = ref_rms_norm_rn(&x, gemma.weight(), eps as f32)?;
+                let pre = quantize_activations_nvfp4(&normed_rn.reshape((b * s, k))?, scale)?;
+                let want_prequant = lm_head.forward_prequantized(&pre)?.reshape((b, s, vocab))?;
+
+                assert_eq!(logits_g.dims(), &[b, s, vocab]);
+                assert_eq!(to_f32(&logits_g)?, to_f32(&want_prequant)?);
+                assert_eq!(to_f32(&logits_q)?, to_f32(&want_prequant)?);
+                assert_eq!(to_f32(&logits_n)?, to_f32(&want_prequant)?);
+                assert_eq!(to_f32(&normed_n)?, to_f32(&normed_rn)?);
+
+                // Close parity against unfused norm.forward + lm_head.forward.
+                let unfused_norm = gemma.forward(&x)?;
+                let unfused_logits = lm_head.forward(&unfused_norm)?;
+                let cos = cosine_sim(&to_f32(&logits_g)?, &to_f32(&unfused_logits)?);
+                assert!(
+                    cos > 0.96,
+                    "final norm->lm_head cosine={cos} drift dtype={dtype:?} offset={add_unit_offset}"
+                );
+            }
+        }
+    }
+
+    // Fail-closed guards: non-SM12x default, BF16 lm_head, uncalibrated NVFP4, dtype mismatch, Var.
+    let k = 128usize;
+    let x =
+        Tensor::from_vec(pattern(2 * k, 1103), (1, 2, k), &Device::Cpu)?.to_dtype(DType::BF16)?;
+    let norm = QRmsNorm::from_weight(Tensor::ones(k, DType::BF16, &Device::Cpu)?, eps);
+    let nvfp4 = nvfp4_layer(vocab, k, Some(scale), DType::BF16, 82)?;
+    let nvfp4_uncal = nvfp4_layer(vocab, k, None, DType::BF16, 83)?;
+    let bf16_head = unquant_layer(vocab, k, DType::BF16)?;
+
+    assert!(try_fused_rms_norm_single(&x, None, NormSpec::from_qrms(&norm), &*nvfp4)?.is_none());
+    assert!(
+        try_fused_rms_norm_single_with_norm(&x, None, NormSpec::from_qrms(&norm), &*nvfp4)?
+            .is_none()
+    );
+    assert!(try_fused_rms_norm_single_with_policy(
+        &x,
+        None,
+        NormSpec::from_qrms(&norm),
+        &*bf16_head,
+        false
+    )?
+    .is_none());
+    assert!(try_fused_rms_norm_single_with_policy(
+        &x,
+        None,
+        NormSpec::from_qrms(&norm),
+        &*nvfp4_uncal,
+        false
+    )?
+    .is_none());
+    let norm_f32 = QRmsNorm::from_weight(Tensor::ones(k, DType::F32, &Device::Cpu)?, eps);
+    assert!(try_fused_rms_norm_single_with_policy(
+        &x,
+        None,
+        NormSpec::from_qrms(&norm_f32),
+        &*nvfp4,
+        false
+    )?
+    .is_none());
+    let x_var = Var::from_tensor(&x)?;
+    assert!(try_fused_rms_norm_single_with_policy(
+        x_var.as_tensor(),
+        None,
+        NormSpec::from_qrms(&norm),
+        &*nvfp4,
+        false
+    )?
+    .is_none());
+    Ok(())
+}

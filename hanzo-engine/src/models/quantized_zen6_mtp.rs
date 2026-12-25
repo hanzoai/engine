@@ -157,15 +157,15 @@ impl Head {
     fn entry(&self, embeds: &Tensor, hidden: &Tensor) -> Result<Tensor> {
         let (b, r, h) = embeds.dims3()?;
         let n = self.streams;
-        let e1 = self
-            .enorm
-            .forward(&embeds.to_dtype(DType::F32)?)?
-            .to_dtype(self.entry_dtype)?;
         let hn = self
             .hnorm
             .forward(&hidden.reshape((b, r, n, h))?.to_dtype(self.entry_dtype)?)?;
         match &self.entry {
             EntryProj::Fused(eh_proj) => {
+                let e1 = self
+                    .enorm
+                    .forward(&embeds.to_dtype(DType::F32)?)?
+                    .to_dtype(self.entry_dtype)?;
                 let e = expand(&e1, n)?;
                 let cat = Tensor::cat(&[&e, &hn], D::Minus1)?;
                 eh_proj
@@ -173,7 +173,21 @@ impl Head {
                     .reshape((b, r, n, h))
             }
             EntryProj::Split { embedding, hidden } => {
-                let pe = embedding.forward(&e1)?.unsqueeze(2)?;
+                let pe = if let Some((_, pe)) =
+                    crate::models::zen6_nvfp4_fused::try_fused_rms_norm_single(
+                        embeds,
+                        None,
+                        crate::models::zen6_nvfp4_fused::NormSpec::from_qrms(&self.enorm),
+                        &**embedding,
+                    )? {
+                    pe.unsqueeze(2)?
+                } else {
+                    let e1 = self
+                        .enorm
+                        .forward(&embeds.to_dtype(DType::F32)?)?
+                        .to_dtype(self.entry_dtype)?;
+                    embedding.forward(&e1)?.unsqueeze(2)?
+                };
                 let ph = hidden
                     .forward(&hn.reshape((b, r * n, h))?)?
                     .reshape((b, r, n, h))?;
@@ -374,8 +388,26 @@ impl Mtp {
         hidden: &Tensor,
         positions: &Tensor,
     ) -> Result<MtpOut> {
+        self.draft_with_host_positions(seqs, embeds, hidden, positions, None)
+    }
+
+    fn draft_with_host_positions(
+        &mut self,
+        seqs: &[usize],
+        embeds: &Tensor,
+        hidden: &Tensor,
+        positions: &Tensor,
+        host_positions: Option<&[u32]>,
+    ) -> Result<MtpOut> {
         let b = embeds.dim(0)?;
-        let at: Vec<u32> = positions.get(0)?.flatten_all()?.to_vec1()?;
+        let at_owned: Vec<u32>;
+        let at: &[u32] = match host_positions {
+            Some(hp) if hp.len() == b => hp,
+            _ => {
+                at_owned = positions.get(0)?.flatten_all()?.to_vec1()?;
+                &at_owned
+            }
+        };
         let Self {
             head,
             tracks,
@@ -435,6 +467,30 @@ impl MtpStep for Drafter {
             .as_mut()
             .ok_or_else(|| hanzo_ml::Error::msg("the zen6 MTP head was detached"))?;
         mtp.draft(seqs, input_embeds, target_hidden, positions)
+    }
+
+    fn step_with_host_positions(
+        &mut self,
+        seqs: &[usize],
+        input_embeds: &Tensor,
+        target_hidden: &Tensor,
+        positions: &Tensor,
+        host_positions: &[u32],
+    ) -> Result<MtpOut> {
+        let mut slot = self
+            .slot
+            .lock()
+            .map_err(|_| hanzo_ml::Error::msg("zen6 MTP state poisoned"))?;
+        let mtp = slot
+            .as_mut()
+            .ok_or_else(|| hanzo_ml::Error::msg("the zen6 MTP head was detached"))?;
+        mtp.draft_with_host_positions(
+            seqs,
+            input_embeds,
+            target_hidden,
+            positions,
+            Some(host_positions),
+        )
     }
 
     /// A chain needs no reset: each step drops what sits at or past its own position.

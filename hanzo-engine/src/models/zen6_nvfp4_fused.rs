@@ -320,6 +320,36 @@ pub(crate) fn try_fused_rms_norm_pair_with_norm(
     try_fused_rms_norm_pair_with_norm_and_policy(x, residual, norm, a, b, true)
 }
 
+pub(crate) fn try_fused_rms_norm_single_with_policy(
+    x: &Tensor,
+    residual: Option<&Tensor>,
+    norm: NormSpec<'_>,
+    proj: &dyn QuantMethod,
+    require_native: bool,
+) -> Result<Option<(Option<Tensor>, Tensor)>> {
+    let Some((res_out, mut outs)) =
+        try_fused_rms_norm_project_with_policy(x, residual, norm, &[proj], require_native)?
+    else {
+        return Ok(None);
+    };
+    let out = outs.pop().unwrap();
+    Ok(Some((res_out, out)))
+}
+
+/// Fused `RMSNorm (+ optional residual) -> NVFP4 -> single projection` on SM12x.
+///
+/// Used for single-matrix NVFP4 projections such as the final `norm -> lm_head` or MTP
+/// `enorm -> fc_embedding`, eliminating the intermediate BF16/FP16 RMSNorm HBM round-trip.
+/// Fails closed (`Ok(None)`) whenever `proj` is BF16/GGUF/AFQ/Trellis/uncalibrated/non-SM12x.
+pub(crate) fn try_fused_rms_norm_single(
+    x: &Tensor,
+    residual: Option<&Tensor>,
+    norm: NormSpec<'_>,
+    proj: &dyn QuantMethod,
+) -> Result<Option<(Option<Tensor>, Tensor)>> {
+    try_fused_rms_norm_single_with_policy(x, residual, norm, proj, true)
+}
+
 pub(crate) fn try_fused_rms_norm_single_with_norm_and_policy(
     x: &Tensor,
     residual: Option<&Tensor>,
@@ -339,6 +369,19 @@ pub(crate) fn try_fused_rms_norm_single_with_norm_and_policy(
     };
     let out = outs.pop().unwrap();
     Ok(Some((res_out, normed, out)))
+}
+
+/// Fused `RMSNorm (+ optional residual) -> (normed, NVFP4) -> single projection` on SM12x.
+///
+/// Produces both the exact `RN_dtype` `normed` activation (e.g. for MTP `last_spec` capture)
+/// and the pre-quantized NVFP4 projection output in ONE fused kernel launch.
+pub(crate) fn try_fused_rms_norm_single_with_norm(
+    x: &Tensor,
+    residual: Option<&Tensor>,
+    norm: NormSpec<'_>,
+    proj: &dyn QuantMethod,
+) -> Result<Option<(Option<Tensor>, Tensor, Tensor)>> {
+    try_fused_rms_norm_single_with_norm_and_policy(x, residual, norm, proj, true)
 }
 
 pub(crate) fn try_fused_rms_norm_quad(

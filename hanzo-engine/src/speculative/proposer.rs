@@ -1,6 +1,6 @@
 use std::sync::{Arc, Mutex};
 
-use hanzo_ml::{DType, Result, Tensor, D};
+use hanzo_ml::{DType, Device, Result, Tensor};
 use rand_isaac::Isaac64Rng;
 
 use crate::pipeline::text_models_inputs_processor::PagedAttentionMeta;
@@ -51,11 +51,72 @@ pub(crate) fn draft_contexts(ctx: &SpeculativeProposeBatchCtx<'_>) -> Vec<Vec<u3
         .collect()
 }
 
+/// Deterministic CPU greedy argmax over a `[B, vocab]` tensor, matching `Sampler::sample_argmax`
+/// (smallest token ID on ties, NaN skipped, returns 0 if a row is all NaN / -Inf).
+fn cpu_greedy_argmax_rows(rows: &Tensor) -> Result<Vec<u32>> {
+    let (batch, vocab) = rows.dims2()?;
+    if batch == 0 || vocab == 0 {
+        return Ok(vec![0; batch]);
+    }
+    let flat = rows
+        .to_device(&Device::Cpu)?
+        .to_dtype(DType::F32)?
+        .contiguous()?
+        .flatten_all()?
+        .to_vec1::<f32>()?;
+    let mut out = Vec::with_capacity(batch);
+    for chunk in flat.chunks_exact(vocab) {
+        let mut best_i: u32 = 0;
+        let mut best_v: f32 = f32::NEG_INFINITY;
+        for (i, &v) in chunk.iter().enumerate() {
+            if v > best_v {
+                best_v = v;
+                best_i = i as u32;
+            }
+        }
+        out.push(best_i);
+    }
+    Ok(out)
+}
+
+/// Device-resident greedy argmax over `[B, vocab]` logits.
+///
+/// Transfers only `12 * B` bytes on Metal (`metal_top1_batched`) or `8 * B` bytes on CUDA
+/// (`cuda_top1_batched_cached`) instead of full-vocabulary (`~1 MB` at 248k vocab) D2H readbacks,
+/// failing closed cleanly to [`cpu_greedy_argmax_rows`] on any non-finite logit.
+pub(crate) fn greedy_argmax_rows(rows: &Tensor) -> Result<Vec<u32>> {
+    let (batch, vocab) = rows.dims2()?;
+    if batch == 0 || vocab == 0 {
+        return Ok(vec![0; batch]);
+    }
+
+    #[cfg(feature = "metal")]
+    if rows.device().is_metal() && matches!(rows.dtype(), DType::F32 | DType::F16 | DType::BF16) {
+        let res = crate::sampler_metal::metal_top1_batched(rows)?;
+        if res.len() == batch && res.iter().all(|r| !r.non_finite && r.max_val.is_finite()) {
+            return Ok(res.into_iter().map(|r| r.token_id).collect());
+        }
+        return cpu_greedy_argmax_rows(rows);
+    }
+
+    #[cfg(feature = "cuda")]
+    if rows.device().is_cuda() && matches!(rows.dtype(), DType::F32 | DType::F16 | DType::BF16) {
+        let pairs = crate::ops::cuda_top1_batched_cached(rows)?;
+        if pairs.len() == batch && pairs.iter().all(|(_, v)| v.is_finite()) {
+            return Ok(pairs.into_iter().map(|(tok, _)| tok).collect());
+        }
+        return cpu_greedy_argmax_rows(rows);
+    }
+
+    cpu_greedy_argmax_rows(rows)
+}
+
 /// One draft step's tokens from its logits (`[batch, .., vocab]`), each drawn by its sequence's own
 /// sampler over `contexts[row]`, which then grows by the draft. The verifier accepts a draft with
 /// probability min(1, p/q) where q is that same sampler's distribution, which is exact only when
 /// the draft was drawn from q. Greedy sequences are verified by matching, so an all-greedy batch
-/// takes one device argmax. `rng` is the engine's shared RNG; a seeded sequence draws from its own.
+/// takes one device-resident argmax. `rng` is the engine's shared RNG; a seeded sequence draws from
+/// its own.
 pub(crate) fn sample_drafts(
     logits: &Tensor,
     sequences: &[&Sequence],
@@ -71,7 +132,7 @@ pub(crate) fn sample_drafts(
     }
     let rows = logits.reshape((batch, ()))?;
     let tokens = if sequences.iter().all(|seq| seq.sampler().is_argmax()) {
-        rows.argmax(D::Minus1)?.to_dtype(DType::U32)?.to_vec1()?
+        greedy_argmax_rows(&rows)?
     } else {
         let mut tokens = Vec::with_capacity(batch);
         for (row, seq) in sequences.iter().enumerate() {

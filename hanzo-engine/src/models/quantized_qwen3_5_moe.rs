@@ -6104,34 +6104,81 @@ impl ModelWeights {
                 }
             }
         }
-        let x = self.norm.forward(&x)?;
-        if store_spec {
-            // The rows `extract_logits` kept, and where each sits in its sequence, so a row index
-            // means the same position in both.
-            let positions = context_lens
-                .iter()
-                .enumerate()
-                .map(|(seq, (start, len))| {
-                    let offset = seqlen_offsets.get(seq).copied().unwrap_or(0) + start;
-                    (offset..offset + len).collect()
+        let fused_out = if self.output_hadamard.is_none() && crate::vocab_prune_eps().is_none() {
+            let norm_spec = crate::models::zen6_nvfp4_fused::NormSpec::from_qrms(&self.norm);
+            if !store_spec {
+                prof::timed(&self.device, &prof::LM_HEAD_NS, || {
+                    crate::models::zen6_nvfp4_fused::try_fused_rms_norm_single(
+                        &x,
+                        None,
+                        norm_spec,
+                        self.output.as_ref(),
+                    )
+                })?
+                .map(|(_, logits)| logits)
+            } else {
+                prof::timed(&self.device, &prof::LM_HEAD_NS, || {
+                    crate::models::zen6_nvfp4_fused::try_fused_rms_norm_single_with_norm(
+                        &x,
+                        None,
+                        norm_spec,
+                        self.output.as_ref(),
+                    )
+                })?
+                .map(|(_, normed, logits)| {
+                    let positions = context_lens
+                        .iter()
+                        .enumerate()
+                        .map(|(seq, (start, len))| {
+                            let offset = seqlen_offsets.get(seq).copied().unwrap_or(0) + start;
+                            (offset..offset + len).collect()
+                        })
+                        .collect();
+                    if let Ok(mut slot) = self.last_spec.lock() {
+                        *slot = Some(SpecRows {
+                            hidden: normed,
+                            positions,
+                        });
+                    }
+                    logits
                 })
-                .collect();
-            if let Ok(mut slot) = self.last_spec.lock() {
-                *slot = Some(SpecRows {
-                    hidden: x.clone(),
-                    positions,
-                });
             }
-        }
-        let x = match &self.output_hadamard {
-            Some(had) => had.forward(&x)?,
-            None => x,
+        } else {
+            None
         };
-        let x_in = x.contiguous()?;
-        let out = prof::timed(&self.device, &prof::LM_HEAD_NS, || {
-            self.vocab_head
-                .forward_or_fallback(self.output.as_ref(), &x_in)
-        })?;
+        let out = match fused_out {
+            Some(logits) => logits,
+            None => {
+                let x = self.norm.forward(&x)?;
+                if store_spec {
+                    // The rows `extract_logits` kept, and where each sits in its sequence, so a
+                    // row index means the same position in both.
+                    let positions = context_lens
+                        .iter()
+                        .enumerate()
+                        .map(|(seq, (start, len))| {
+                            let offset = seqlen_offsets.get(seq).copied().unwrap_or(0) + start;
+                            (offset..offset + len).collect()
+                        })
+                        .collect();
+                    if let Ok(mut slot) = self.last_spec.lock() {
+                        *slot = Some(SpecRows {
+                            hidden: x.clone(),
+                            positions,
+                        });
+                    }
+                }
+                let x = match &self.output_hadamard {
+                    Some(had) => had.forward(&x)?,
+                    None => x,
+                };
+                let x_in = x.contiguous()?;
+                prof::timed(&self.device, &prof::LM_HEAD_NS, || {
+                    self.vocab_head
+                        .forward_or_fallback(self.output.as_ref(), &x_in)
+                })?
+            }
+        };
         if let Some(t0) = prof_t0 {
             self.device.synchronize()?;
             prof::TOTAL_NS.fetch_add(
