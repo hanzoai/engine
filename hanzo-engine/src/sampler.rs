@@ -504,7 +504,7 @@ impl Sampler {
         self.temperature
     }
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
     pub(crate) fn top_k(&self) -> i64 {
         self.top_k
     }
@@ -556,7 +556,7 @@ impl Sampler {
     /// Survivors are sorted by ascending `token_id` before constructing `WeightedIndex`
     /// so the CDF order matches CPU `sample_top_kp_min_p` (which iterates `0..vocab`
     /// with non-survivors zeroed out) for exact bitwise parity under identical RNG seeds.
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
     pub(crate) fn sample_from_topk_candidates(
         &self,
         top_values: &[f32],
@@ -997,7 +997,6 @@ impl Sampler {
     }
 
     #[cfg(any(feature = "cuda", feature = "metal"))]
-    #[cfg(feature = "cuda")]
     fn can_sample_greedy_on_device(
         &self,
         return_logprobs: bool,
@@ -1845,6 +1844,34 @@ impl Sampler {
             if let Some(temperature) = self.temperature {
                 let logits = self.apply_device_sparse_penalties_if_needed(logits, context)?;
                 return self.sample_topk_on_device(logits, temperature, rng);
+            }
+        }
+
+        #[cfg(feature = "metal")]
+        if logits.device().is_metal()
+            && self.can_sample_greedy_on_device(
+                return_logprobs,
+                sample_speculative,
+                multiple_sequences,
+            )
+        {
+            let penalized =
+                self.apply_device_sparse_penalties_if_needed_metal(logits.clone(), context)?;
+            let vocab = penalized.elem_count();
+            if vocab > 0 {
+                let row_2d = penalized.reshape((1, vocab))?;
+                if let Ok(rows) = crate::sampler_metal::metal_top1_batched(&row_2d) {
+                    if let Some(row) = rows.first() {
+                        if !row.non_finite && row.max_val.is_finite() {
+                            return Ok(Logprobs {
+                                token: row.token_id,
+                                logprob: 0.0,
+                                top_logprobs: None,
+                                bytes: None,
+                            });
+                        }
+                    }
+                }
             }
         }
 

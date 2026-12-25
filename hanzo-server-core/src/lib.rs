@@ -241,6 +241,7 @@ pub mod completions;
 pub mod controls;
 pub mod decisions;
 pub mod defaults;
+pub mod disagg;
 pub mod embeddings;
 pub mod error;
 pub mod files;

@@ -42,6 +42,7 @@ pub(crate) async fn start_serve_config(
         mut runtime,
         server,
         paged_attn,
+        cache,
         sandbox,
         models,
         default_model_id,
@@ -59,6 +60,8 @@ pub(crate) async fn start_serve_config(
     validate_agent_options(&runtime)?;
     let (prompt_lookup_ngram, gamma) = prompt_lookup(&runtime)?;
     log_agent_runtime(&runtime, server.max_tool_rounds);
+
+    cache.apply_low_memory_settings();
 
     let (
         paged_attn,
@@ -226,6 +229,7 @@ async fn run_run_config(cfg: crate::config::RunConfig) -> Result<()> {
         global,
         mut runtime,
         paged_attn,
+        cache,
         sandbox,
         models,
         thinking,
@@ -236,6 +240,8 @@ async fn run_run_config(cfg: crate::config::RunConfig) -> Result<()> {
     validate_agent_options(&runtime)?;
     let (prompt_lookup_ngram, gamma) = prompt_lookup(&runtime)?;
     log_agent_runtime(&runtime, None);
+
+    cache.apply_low_memory_settings();
 
     let (
         paged_attn,
@@ -588,6 +594,43 @@ no_lsa = true",
         assert!(runtime.no_dflash);
         assert!(runtime.no_lsa);
         assert!(runtime.lsa_config().is_none());
+
+        // Even if TOML specifies both `dflash` and `no_dflash = true` (or `HANZO_NO_DFLASH=1`),
+        // `from-config` wiring plus `auto_profile` resolution cleanly disables DFlash.
+        let both =
+            runtime_of("dflash = \"/data/models/zen7-dflash2\"\nno_dflash = true\nmax_seqs = 8");
+        assert!(both.no_dflash);
+        assert_eq!(both.max_seqs, Some(8));
+        let explicit = both.dflash.clone().map(|p| (p, both.dflash_block_size));
+        assert_eq!(
+            hanzo_server_core::auto_profile::resolve_dflash_with_roots_and_headroom(
+                "/data/models/zen7-35b-a3b-v2g-hardortho-a085-nvfp4-clean",
+                explicit.as_ref(),
+                both.no_dflash,
+                None,
+                None,
+                &[],
+            )
+            .unwrap(),
+            None
+        );
+
+        // `HANZO_NO_DFLASH=1` disables DFlash even when TOML omits `no_dflash`.
+        let env_disabled =
+            hanzo_server_core::auto_profile::dflash_env_disabled_from(None, None, None, Some("1"));
+        assert!(env_disabled);
+        assert_eq!(
+            hanzo_server_core::auto_profile::resolve_dflash_with_roots_and_headroom(
+                "/data/models/zen7-35b-a3b-v2g-hardortho-a085-nvfp4-clean",
+                explicit.as_ref(),
+                env_disabled,
+                None,
+                None,
+                &[],
+            )
+            .unwrap(),
+            None
+        );
     }
 
     #[test]
@@ -633,5 +676,53 @@ no_lsa = true",
         assert!((cfg.kai_surprise_floor - 0.08).abs() < 1e-6);
         assert!((cfg.inner_lr - 0.9).abs() < 1e-6);
         assert!((cfg.max_gate - 2.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn from_config_parses_cache_options_and_defaults_to_auto() {
+        let default_toml = r#"
+command = "serve"
+
+[[models]]
+kind = "text"
+model_id = "/data/models/zen7-gguf"
+"#;
+        let CliConfig::Serve(default_cfg) =
+            toml::from_str(default_toml).expect("default serve TOML must parse")
+        else {
+            panic!("expected serve config");
+        };
+        assert_eq!(default_cfg.cache.low_mem, crate::args::LowMemPreset::Auto);
+        assert!(default_cfg.cache.mem_budget.is_none());
+        assert!(!default_cfg.cache.stream_experts);
+
+        let custom_toml = r#"
+command = "serve"
+
+[cache]
+low_mem = "mini"
+mem_budget = "2G"
+stream_experts = true
+no_page_cache = true
+evict_page_cache = true
+adaptive_memory = true
+vocab_prune_eps = 0.05
+
+[[models]]
+kind = "text"
+model_id = "/data/models/zen7-gguf"
+"#;
+        let CliConfig::Serve(custom_cfg) =
+            toml::from_str(custom_toml).expect("serve TOML with [cache] must parse")
+        else {
+            panic!("expected serve config");
+        };
+        assert_eq!(custom_cfg.cache.low_mem, crate::args::LowMemPreset::Laptop);
+        assert_eq!(custom_cfg.cache.mem_budget, Some(2 * 1024 * 1024 * 1024));
+        assert!(custom_cfg.cache.stream_experts);
+        assert!(custom_cfg.cache.no_page_cache);
+        assert!(custom_cfg.cache.evict_page_cache);
+        assert!(custom_cfg.cache.adaptive_memory);
+        assert!((custom_cfg.cache.vocab_prune_eps.unwrap() - 0.05).abs() < 1e-6);
     }
 }

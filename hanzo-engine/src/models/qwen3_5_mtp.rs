@@ -109,6 +109,20 @@ pub trait MtpStep {
         positions: &Tensor,
     ) -> Result<MtpOut>;
 
+    /// Like [`Self::step`], with plane-0 positions already provided on host so stateful heads
+    /// (Zen 6 / Zen 7 MTP) avoid a mid-step D2H readback of `positions` inside a Metal command
+    /// buffer batch.
+    fn step_with_host_positions(
+        &mut self,
+        seqs: &[usize],
+        input_embeds: &Tensor,
+        target_hidden: &Tensor,
+        positions: &Tensor,
+        _host_positions: &[u32],
+    ) -> Result<MtpOut> {
+        self.step(seqs, input_embeds, target_hidden, positions)
+    }
+
     /// Start a new chain. A head whose KV holds only its chain drops it here.
     fn reset(&mut self);
 
@@ -220,20 +234,76 @@ impl SpeculativeProposer for Qwen3_5MtpProposer {
             }
         }
         let mut tokens = ctx.sampled_tokens.to_vec();
+        let all_greedy = ctx.sequences.iter().all(|seq| seq.sampler().is_argmax());
         self.head.reset();
 
         let mut drafts: Vec<Vec<u32>> = Vec::with_capacity(self.n_predict);
         let mut logits: Vec<Tensor> = Vec::with_capacity(self.n_predict);
         for step in 0..self.n_predict {
-            let ids = Tensor::from_vec(tokens.clone(), (batch, 1), &device)?;
-            let embeds = (self.heads.embed)(&ids)?.to_dtype(self.head.dtype())?;
+            let host_positions: Vec<u32> = mrope.iter().map(|pos| pos[0]).collect();
             let mut planes = Vec::with_capacity(3 * batch);
             for plane in 0..3 {
                 planes.extend(mrope.iter().map(|pos| pos[plane]));
             }
-            let positions = Tensor::from_vec(planes, (3, batch, 1), &device)?;
-            let out = self.head.step(ctx.seq_ids, &embeds, &hidden, &positions)?;
-            let step_logits = (self.heads.lm_head)(&out.head)?;
+            #[cfg(feature = "metal")]
+            let (out, step_logits, packed_top1) =
+                crate::pipeline::metal_graph::run_in_metal_graph_batch(&device, || {
+                    let ids = Tensor::from_vec(tokens.clone(), (batch, 1), &device)?;
+                    let embeds = (self.heads.embed)(&ids)?.to_dtype(self.head.dtype())?;
+                    let positions = Tensor::from_vec(planes, (3, batch, 1), &device)?;
+                    let out = self.head.step_with_host_positions(
+                        ctx.seq_ids,
+                        &embeds,
+                        &hidden,
+                        &positions,
+                        &host_positions,
+                    )?;
+                    let step_logits = (self.heads.lm_head)(&out.head)?;
+                    let packed_top1 = if all_greedy
+                        && step_logits.device().is_metal()
+                        && matches!(step_logits.dtype(), DType::F32 | DType::F16 | DType::BF16)
+                    {
+                        let rows = step_logits.reshape((batch, ()))?;
+                        Some(crate::sampler_metal::metal_top1_batched_device(&rows)?)
+                    } else {
+                        None
+                    };
+                    Ok((out, step_logits, packed_top1))
+                })?;
+            #[cfg(not(feature = "metal"))]
+            let (out, step_logits) = {
+                let _ = all_greedy;
+                let ids = Tensor::from_vec(tokens.clone(), (batch, 1), &device)?;
+                let embeds = (self.heads.embed)(&ids)?.to_dtype(self.head.dtype())?;
+                let positions = Tensor::from_vec(planes, (3, batch, 1), &device)?;
+                let out = self.head.step_with_host_positions(
+                    ctx.seq_ids,
+                    &embeds,
+                    &hidden,
+                    &positions,
+                    &host_positions,
+                )?;
+                let step_logits = (self.heads.lm_head)(&out.head)?;
+                (out, step_logits)
+            };
+
+            #[cfg(feature = "metal")]
+            let step_drafts = if let Some(packed) = packed_top1 {
+                let res = packed.read()?;
+                if res.len() == batch && res.iter().all(|r| !r.non_finite && r.max_val.is_finite())
+                {
+                    let toks: Vec<u32> = res.into_iter().map(|r| r.token_id).collect();
+                    for (context, &tok) in contexts.iter_mut().zip(&toks) {
+                        context.push(tok);
+                    }
+                    toks
+                } else {
+                    sample_drafts(&step_logits, ctx.sequences, &mut contexts, &ctx.rng)?
+                }
+            } else {
+                sample_drafts(&step_logits, ctx.sequences, &mut contexts, &ctx.rng)?
+            };
+            #[cfg(not(feature = "metal"))]
             let step_drafts = sample_drafts(&step_logits, ctx.sequences, &mut contexts, &ctx.rng)?;
             if debug_mtp {
                 let l_vals = step_logits

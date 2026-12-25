@@ -628,6 +628,16 @@ impl crate::speculative::SpeculativeTargetMixin for Qwen3_5Model {
         self.text.spec_capture.note_forward(seq_ids);
     }
 
+    fn note_speculative_forward_with_offsets(&self, seq_ids: &[usize], start_positions: &[usize]) {
+        self.text
+            .spec_capture
+            .note_forward_with_offsets(seq_ids, start_positions);
+    }
+
+    fn retain_speculative_capture_seqs(&self, live: &[usize]) {
+        self.text.spec_capture.retain_seqs(live);
+    }
+
     fn speculative_target_hidden_layers(
         &self,
         rows: &[(usize, usize)],
@@ -636,6 +646,13 @@ impl crate::speculative::SpeculativeTargetMixin for Qwen3_5Model {
             return Ok(None);
         }
         Ok(self.text.spec_capture.hiddens())
+    }
+
+    fn speculative_target_hidden_layers_batch(
+        &self,
+        seq_ids: &[usize],
+    ) -> Result<Vec<Option<crate::speculative::HiddenWindow>>> {
+        Ok(self.text.spec_capture.hiddens_batch(seq_ids))
     }
 }
 

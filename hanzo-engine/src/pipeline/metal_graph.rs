@@ -22,18 +22,16 @@
 //!   consumed, and Metal exposes no "re-commit" of a finished command buffer.
 //!
 //! What *does* port cleanly — and is the load-bearing half of the CUDA design — is
-//! the **invariance machinery**: the per-token forward must be made position- and
-//! length-invariant so that the work encoded for token N is byte-for-byte the same
-//! dispatch sequence as token N-1, differing only in the *contents* of a fixed set
-//! of device buffers (slot mappings, context lengths, block tables, RoPE positions).
-//! The CUDA graph only works because that invariance already holds (bucketed
-//! `max_context_len`, stable `Var` buffers updated in place via [`Var::set`], paged
-//! attention reading context length from a device buffer). On Metal we reuse exactly
-//! that machinery so the decode step re-encodes an identical command stream into the
-//! existing `Commands` pipeline; with stable buffers the per-token CPU work is the
-//! cheap, identical re-encode rather than rebuilding metadata tensors, and the
-//! command-buffer batching (`METAL_COMPUTE_PER_BUFFER`) is what coalesces the
-//! dispatches per step.
+//! the **invariance machinery** paired with native single-command-buffer batching:
+//! the per-token forward is made position- and length-invariant so that the work
+//! encoded for token N is byte-for-byte the same dispatch sequence as token N-1,
+//! differing only in the *contents* of a fixed set of device buffers (slot mappings,
+//! context lengths, block tables, RoPE positions). On Metal we reuse that invariance
+//! machinery and wrap the forward pass in [`run_in_metal_graph_batch`]
+//! (`MetalDevice::with_graph_batch` / RAII [`hanzo_ml::MetalGraphBatchGuard`]),
+//! coalescing all ~450 dispatches of a decode step into a single `MTLCommandBuffer`
+//! (4096-dispatch budget via `METAL_GRAPH_MAX_COMPUTE_PER_BUFFER`) instead of
+//! splitting every 50 dispatches.
 //!
 //! Concretely this module provides the Metal counterparts of the CUDA types:
 //!
@@ -41,14 +39,10 @@
 //! * [`MetalDecodeGraphMetadataBuffers`] ~ `CudaDecodeGraphMetadataBuffers`
 //! * [`metal_decode_graphs_enabled`] (gated on `METAL_GRAPHS`)
 //!
-//! The pipeline gate in `normal.rs` mirrors the CUDA gate one-for-one behind
-//! `#[cfg(feature = "metal")]`: `metal_decode_graphs_enabled()` +
-//! `supports_metal_decode_graphs()` + `q_len == 1` + paged metadata present +
-//! `is_metal()`. The CUDA and ROCm paths are untouched.
-//!
-//! NOTE (NEEDS MAC VALIDATION): this file is a code port authored on a non-Metal
-//! host. It cannot be compiled or run against Metal here. See the module-level
-//! review notes at the bottom of the file.
+//! The pipeline gates in `normal.rs`, `gguf.rs`, and `multimodal.rs` mirror the
+//! CUDA gates behind `#[cfg(feature = "metal")]`: `metal_decode_graphs_enabled()` +
+//! model eligibility + `q_len == 1` + paged metadata present + `is_metal()`. The
+//! CUDA and ROCm paths are untouched.
 
 use std::collections::HashMap;
 
@@ -73,6 +67,12 @@ pub(crate) struct MetalDecodeGraphKey {
     input_dtype: DType,
     max_context_len: Option<usize>,
     full_max_context_len: Option<usize>,
+    recurrent_slot: Option<usize>,
+    recurrent_pool_gen: u64,
+    overlay_rev: u32,
+    passes: usize,
+    personalization_sig: u64,
+    personalization_gen: u64,
     tensors: Vec<MetalGraphTensorKey>,
 }
 
@@ -123,6 +123,7 @@ pub(crate) struct MetalDecodeGraphMetadataBuffers {
     full_paged_kv_chunk_size: Option<MetalGraphVarMap>,
     full_paged_kv_block_valid_mask: Option<MetalGraphVarMap>,
     rope_positions: MetalGraphVarMap,
+    recurrent_state_indices: Option<MetalGraphVarMap>,
     block_table_signature: Option<Vec<u64>>,
     full_block_table_signature: Option<Vec<u64>>,
 }
@@ -242,8 +243,52 @@ impl MetalDecodeGraphKey {
                 metadata.full_block_tables.as_ref(),
                 block_size,
             ),
+            recurrent_slot: None,
+            recurrent_pool_gen: 0,
+            overlay_rev: 0,
+            passes: 1,
+            personalization_sig: 0,
+            personalization_gen: 0,
             tensors,
         })
+    }
+
+    pub(crate) fn with_recurrent_slot(mut self, recurrent_slot: Option<usize>) -> Self {
+        self.recurrent_slot = recurrent_slot;
+        self
+    }
+
+    pub(crate) fn with_recurrent_pool_gen(mut self, recurrent_pool_gen: u64) -> Self {
+        self.recurrent_pool_gen = recurrent_pool_gen;
+        self
+    }
+
+    pub(crate) fn recurrent_pool_gen(&self) -> u64 {
+        self.recurrent_pool_gen
+    }
+
+    pub(crate) fn with_overlay_rev(mut self, overlay_rev: u32) -> Self {
+        self.overlay_rev = overlay_rev;
+        self
+    }
+
+    pub(crate) fn with_passes(mut self, passes: usize) -> Self {
+        self.passes = passes;
+        self
+    }
+
+    pub(crate) fn with_personalization(
+        mut self,
+        personalization_sig: u64,
+        personalization_gen: u64,
+    ) -> Self {
+        self.personalization_sig = personalization_sig;
+        self.personalization_gen = personalization_gen;
+        self
+    }
+
+    pub(crate) fn personalization_gen(&self) -> u64 {
+        self.personalization_gen
     }
 }
 
@@ -253,8 +298,21 @@ impl MetalDecodeGraphMetadataBuffers {
         seqlen_offsets: &[usize],
         block_size: usize,
     ) -> hanzo_ml::Result<(Self, PagedAttentionInputMetadata)> {
+        Self::new_with_recurrent(metadata, seqlen_offsets, block_size, None)
+    }
+
+    pub(crate) fn new_with_recurrent(
+        metadata: &PagedAttentionInputMetadata,
+        seqlen_offsets: &[usize],
+        block_size: usize,
+        recurrent_state_indices: Option<&Tensor>,
+    ) -> hanzo_ml::Result<(Self, PagedAttentionInputMetadata)> {
         let slot_mappings = var_map_from_tensor_map(&metadata.slot_mappings)?;
         let rope_positions = rope_positions_var_map(&metadata.slot_mappings, seqlen_offsets)?;
+        let recurrent_state_indices = match recurrent_state_indices {
+            Some(idx) => Some(recurrent_indices_var_map(&metadata.slot_mappings, idx)?),
+            None => None,
+        };
         let buffers = Self {
             slot_mappings,
             block_tables: option_var_map_from_tensor_map(metadata.block_tables.as_ref())?,
@@ -304,6 +362,7 @@ impl MetalDecodeGraphMetadataBuffers {
                 metadata.full_paged_kv_block_valid_mask.as_ref(),
             )?,
             rope_positions,
+            recurrent_state_indices,
             block_table_signature: metadata.block_table_signature.clone(),
             full_block_table_signature: metadata.full_block_table_signature.clone(),
         };
@@ -319,10 +378,22 @@ impl MetalDecodeGraphMetadataBuffers {
     /// are only re-uploaded when the block-table signature changes (which on Metal
     /// also matters because `Var::set` issues a blit/copy that would otherwise serialize
     /// the encoder).
+    #[allow(dead_code)]
     pub(crate) fn copy_from(
         &mut self,
         metadata: &PagedAttentionInputMetadata,
         seqlen_offsets: &[usize],
+    ) -> hanzo_ml::Result<()> {
+        self.copy_from_with_recurrent(metadata, seqlen_offsets, None)
+    }
+
+    /// Update the stable device buffers (including optional batched recurrent state indices)
+    /// in place for a new decode step.
+    pub(crate) fn copy_from_with_recurrent(
+        &mut self,
+        metadata: &PagedAttentionInputMetadata,
+        seqlen_offsets: &[usize],
+        recurrent_state_indices: Option<&Tensor>,
     ) -> hanzo_ml::Result<()> {
         let block_tables_changed =
             signature_changed(&self.block_table_signature, &metadata.block_table_signature);
@@ -443,6 +514,43 @@ impl MetalDecodeGraphMetadataBuffers {
             self.full_block_table_signature = metadata.full_block_table_signature.clone();
         }
         copy_rope_positions(&self.rope_positions, seqlen_offsets)?;
+        match (&self.recurrent_state_indices, recurrent_state_indices) {
+            (Some(dst_rec), Some(src_rec)) => copy_recurrent_indices(dst_rec, src_rec)?,
+            (None, None) => {}
+            _ => hanzo_ml::bail!(
+                "recurrent_state_indices changed optional state during Metal decode-graph replay"
+            ),
+        }
+        Ok(())
+    }
+
+    /// Refresh both the stable Metal device buffers (in place via `Var::set`) and the CPU-side
+    /// mirror fields on `rebound`.
+    ///
+    /// Unlike CUDA/ROCm graph launch, Metal decode-graph replay re-runs Rust `forward()` with
+    /// `&entry.metadata`, so host-side fields (`decode_tokens_cpu`, `paged_context_lens_cpu`,
+    /// `full_paged_context_lens_cpu`, `block_tables*_cpu`, `slot_real_lens_cpu`) must also
+    /// reflect the live step to prevent stale-token / stale-context-length reads.
+    pub(crate) fn refresh_for_step(
+        &mut self,
+        rebound: &mut PagedAttentionInputMetadata,
+        live: &PagedAttentionInputMetadata,
+        seqlen_offsets: &[usize],
+        recurrent_state_indices: Option<&Tensor>,
+    ) -> hanzo_ml::Result<()> {
+        self.copy_from_with_recurrent(live, seqlen_offsets, recurrent_state_indices)?;
+        rebound.paged_context_lens_cpu = live.paged_context_lens_cpu.clone();
+        rebound.full_paged_context_lens_cpu = live.full_paged_context_lens_cpu.clone();
+        rebound.block_table_signature = self.block_table_signature.clone();
+        rebound.full_block_table_signature = self.full_block_table_signature.clone();
+        rebound.block_tables_row0_cpu = live.block_tables_row0_cpu.clone();
+        rebound.full_block_tables_row0_cpu = live.full_block_tables_row0_cpu.clone();
+        rebound.slot_real_lens_cpu = live.slot_real_lens_cpu.clone();
+        rebound.block_tables_cpu = live.block_tables_cpu.clone();
+        rebound.full_block_tables_cpu = live.full_block_tables_cpu.clone();
+        rebound.decode_tokens_cpu = live.decode_tokens_cpu.clone();
+        rebound.is_first_prompt_chunk = live.is_first_prompt_chunk;
+        rebound.disable_cuda_graphs = live.disable_cuda_graphs;
         Ok(())
     }
 
@@ -514,16 +622,51 @@ impl MetalDecodeGraphMetadataBuffers {
             block_tables_cpu: metadata.block_tables_cpu.clone(),
             full_block_tables_cpu: metadata.full_block_tables_cpu.clone(),
             decode_tokens_cpu: metadata.decode_tokens_cpu.clone(),
-            recurrent_state_indices: None,
+            recurrent_state_indices: option_tensor_map_from_var_map(&self.recurrent_state_indices),
             qsa_decode_graph: None,
         }
     }
 }
 
-/// Whether Metal decode graphs are enabled. Gated on `METAL_GRAPHS`
+/// Whether Metal decode graphs are enabled. Gated on `METAL_GRAPHS` / `GRAPHS`
 /// (default on), mirroring `cuda_decode_graphs_enabled`.
 pub(crate) fn metal_decode_graphs_enabled() -> bool {
     crate::perf_flags::metal_graphs_enabled()
+}
+
+/// Execute a Metal decode-graph forward step inside an RAII [`hanzo_ml::MetalGraphBatchGuard`]
+/// scope (`MetalDevice::with_graph_batch`), coalescing all dispatches of a single decode step
+/// into one `MTLCommandBuffer` (4096-dispatch budget) and committing once cleanly on scope exit.
+/// On error or panic the guard drops automatically and restores normal per-buffer batching.
+pub(crate) fn run_in_metal_graph_batch<T>(
+    device: &Device,
+    f: impl FnOnce() -> hanzo_ml::Result<T>,
+) -> hanzo_ml::Result<T> {
+    match device {
+        Device::Metal(metal_dev) => metal_dev.with_graph_batch(f),
+        _ => f(),
+    }
+}
+
+pub(crate) fn parse_zen6_metal_graphs_flag(raw: Option<&str>) -> bool {
+    match raw {
+        Some(v) => !matches!(
+            v.trim(),
+            "0" | "false" | "FALSE" | "no" | "NO" | "off" | "OFF"
+        ),
+        None => true,
+    }
+}
+
+/// Gate for `Zen6` / Zen 7 / Zen 7 Mini Metal decode graphs (both safetensors and GGUF).
+/// Default-on; set `ENGINE_ZEN6_METAL_GRAPHS=0` (or `HANZO_ZEN6_METAL_GRAPHS=0` /
+/// `METAL_GRAPHS=0` / `GRAPHS=0`) to force eager decode.
+pub(crate) fn zen6_metal_decode_graphs_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let raw = crate::engine_env_var("ENGINE_ZEN6_METAL_GRAPHS", "HANZO_ZEN6_METAL_GRAPHS").ok();
+        parse_zen6_metal_graphs_flag(raw.as_deref())
+    })
 }
 
 fn device_location_sort_key(location: &DeviceLocation) -> (u8, usize) {
@@ -659,46 +802,120 @@ fn copy_rope_positions(dst: &MetalGraphVarMap, seqlen_offsets: &[usize]) -> hanz
     Ok(())
 }
 
-// =============================================================================
-// NEEDS MAC VALIDATION — self-review notes (authored on a non-Metal host)
-// =============================================================================
-//
-// This module compiles only under `--features metal` and was *not* built or run
-// here (Windows/AMD box). The following items must be validated on an Apple Silicon
-// Mac:
-//
-// 1. INVARIANCE (verified by reading the kernel, must be confirmed on-device):
-//    `pagedattention.metal` reads the per-sequence length from the device buffer
-//    `context_lens[seq_idx]` (lines ~808 and ~1176) and bounds every block/token
-//    loop by it (`num_context_blocks = DIVIDE_ROUND_UP(context_len, BLOCK_SIZE)`,
-//    masking at `token_idx >= context_len`). The host scalar `max_context_len`
-//    only sets launch geometry: `max_num_partitions` (grid `.z`), the v1-vs-v2
-//    choice, and `setThreadgroupMemoryLength`. Because `MetalDecodeGraphKey` buckets
-//    `max_context_len` to a block multiple, those launch dims stay fixed for a key,
-//    so re-encoding the decode step for a new token produces an identical dispatch
-//    sequence while the live `context_lens` buffer drives the math. This is the same
-//    contract the CUDA graph relies on. CONFIRM the kernel never uses the host
-//    `max_context_len` to index/iterate (only for geometry) on the validated commit.
-//
-// 2. `Var::set` semantics: `variable.rs::set` performs `copy_strided_src` into the
-//    existing storage (in-place, buffer identity preserved). On Metal that lowers to
-//    a blit/compute copy through the shared `Commands` encoder, so updating the
-//    stable buffers does NOT reallocate. Confirm there is no hidden realloc for the
-//    Metal storage path and that contiguity holds (set bails on non-contiguous).
-//
-// 3. The pipeline gate (in `normal.rs`, behind `#[cfg(feature = "metal")]`) must
-//    additionally warm the step with a normal forward + `device.synchronize()`
-//    BEFORE caching the entry, exactly like the CUDA path issues a warmup forward
-//    before capture. There is no `cudaGraphLaunch` analog to call on replay: replay
-//    is simply re-running the model forward with the cached metadata buffers (whose
-//    contents were refreshed by `copy_from`). The win comes from (a) not rebuilding
-//    metadata tensors per token and (b) the command-buffer batching coalescing the
-//    per-step dispatches; it is NOT a single-dispatch graph launch. This must be
-//    benchmarked on-device to confirm the overhead actually drops vs the plain path;
-//    if it does not beat the plain forward, the gate should default the env flag off.
-//
-// 4. If on-device profiling shows the remaining win requires fewer command-buffer
-//    commits per step, the follow-up (out of scope for this port) is to raise
-//    `METAL_COMPUTE_PER_BUFFER` for the decode step or to expose a
-//    non-blocking `Commands::flush` on `MetalDevice` so the step commits once.
-//    Neither requires changing this module's types.
+fn recurrent_indices_var_map(
+    slot_mappings: &HashMap<DeviceLocation, Tensor>,
+    indices: &Tensor,
+) -> hanzo_ml::Result<MetalGraphVarMap> {
+    let indices = if indices.dtype() == DType::U32 {
+        indices.contiguous()?
+    } else {
+        indices.to_dtype(DType::U32)?.contiguous()?
+    };
+    slot_mappings
+        .iter()
+        .map(|(location, tensor)| {
+            let t = if indices.device().same_device(tensor.device()) {
+                indices.clone()
+            } else {
+                indices.to_device(tensor.device())?
+            };
+            Ok((*location, Var::from_tensor(&t)?))
+        })
+        .collect()
+}
+
+fn copy_recurrent_indices(dst: &MetalGraphVarMap, indices: &Tensor) -> hanzo_ml::Result<()> {
+    let indices = if indices.dtype() == DType::U32 {
+        indices.contiguous()?
+    } else {
+        indices.to_dtype(DType::U32)?.contiguous()?
+    };
+    for var in dst.values() {
+        let t = if indices.device().same_device(var.device()) {
+            indices.clone()
+        } else {
+            indices.to_device(var.device())?
+        };
+        var.set(&t)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use hanzo_ml::{Device, Tensor};
+
+    use super::{
+        parse_zen6_metal_graphs_flag, run_in_metal_graph_batch, zen6_metal_decode_graphs_enabled,
+    };
+
+    #[test]
+    fn zen6_metal_decode_graphs_flag_default_on_and_opt_out() {
+        assert!(parse_zen6_metal_graphs_flag(None));
+        assert!(parse_zen6_metal_graphs_flag(Some("1")));
+        assert!(parse_zen6_metal_graphs_flag(Some("true")));
+        assert!(parse_zen6_metal_graphs_flag(Some("on")));
+        assert!(!parse_zen6_metal_graphs_flag(Some("0")));
+        assert!(!parse_zen6_metal_graphs_flag(Some("false")));
+        assert!(!parse_zen6_metal_graphs_flag(Some("FALSE")));
+        assert!(!parse_zen6_metal_graphs_flag(Some("no")));
+        assert!(!parse_zen6_metal_graphs_flag(Some("NO")));
+        assert!(!parse_zen6_metal_graphs_flag(Some("off")));
+        assert!(!parse_zen6_metal_graphs_flag(Some("OFF")));
+        // Default runtime gate is enabled unless explicitly disabled in env.
+        if std::env::var("ENGINE_ZEN6_METAL_GRAPHS").is_err()
+            && std::env::var("HANZO_ZEN6_METAL_GRAPHS").is_err()
+        {
+            assert!(zen6_metal_decode_graphs_enabled());
+        }
+    }
+
+    #[test]
+    fn metal_graph_batch_scope_coalesces_dispatches_and_restores_on_error() -> hanzo_ml::Result<()>
+    {
+        let Ok(dev) = Device::new_metal(0) else {
+            return Ok(());
+        };
+        let Device::Metal(metal_dev) = &dev else {
+            unreachable!();
+        };
+        assert!(!metal_dev.is_graph_batch_active());
+
+        let base = Tensor::ones((16,), hanzo_ml::DType::F32, &dev)?;
+        dev.synchronize()?;
+        let (dispatches_before, commits_before) = metal_dev.counts();
+
+        // Issue >50 dispatches inside run_in_metal_graph_batch; all must coalesce into 1 CB commit.
+        let out = run_in_metal_graph_batch(&dev, || {
+            assert!(metal_dev.is_graph_batch_active());
+            let mut acc = base.clone();
+            for _ in 0..80 {
+                acc = (&acc + &base)?;
+            }
+            Ok(acc)
+        })?;
+        assert!(!metal_dev.is_graph_batch_active());
+        let (dispatches_after, commits_after) = metal_dev.counts();
+        assert!(
+            dispatches_after - dispatches_before >= 80,
+            "expected >= 80 dispatches, got {}",
+            dispatches_after - dispatches_before
+        );
+        assert_eq!(
+            commits_after - commits_before,
+            1,
+            "expected 1 coalesced MTLCommandBuffer commit for 80 dispatches"
+        );
+        let vals = out.to_vec1::<f32>()?;
+        assert!((vals[0] - 81.0).abs() < 1e-4);
+
+        // Early error must still drop MetalGraphBatchGuard and restore normal batching.
+        let err = run_in_metal_graph_batch::<()>(&dev, || {
+            assert!(metal_dev.is_graph_batch_active());
+            hanzo_ml::bail!("simulated batch error")
+        });
+        assert!(err.is_err());
+        assert!(!metal_dev.is_graph_batch_active());
+        Ok(())
+    }
+}

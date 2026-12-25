@@ -20,15 +20,22 @@ mod macros;
 pub mod measured;
 #[cfg(feature = "metal")]
 pub(crate) mod metal_graph;
+#[cfg(feature = "metal")]
+pub(crate) mod metal_graph_gguf;
+#[cfg(feature = "metal")]
+pub(crate) mod metal_graph_multimodal;
 mod multimodal;
 mod normal;
 mod paths;
 mod processing;
 mod response;
-#[cfg(feature = "rocm")]
+#[cfg(any(feature = "rocm", test))]
 pub(crate) mod rocm_graph;
 pub(crate) mod sampling;
 mod speech;
+pub(crate) mod vulkan_graph;
+pub(crate) mod vulkan_graph_gguf;
+pub(crate) mod vulkan_graph_multimodal;
 
 pub use super::diffusion_models::DiffusionGenerationParams;
 use crate::amoe::{AnyMoeConfig, AnyMoeExpertType, AnyMoeTrainingInputs, AnyMoeTrainingResult};
@@ -1395,13 +1402,23 @@ impl AtomicForwardStepTelemetry {
     const PREFILL_CAPTURE: u8 = 1 << 2;
     const PREFILL_REPLAY: u8 = 1 << 3;
 
-    #[cfg(any(feature = "cuda", feature = "rocm"))]
+    #[cfg(any(
+        feature = "cuda",
+        feature = "rocm",
+        feature = "metal",
+        feature = "vulkan"
+    ))]
     pub(crate) fn record_decode_capture(&self) {
         self.0
             .fetch_or(Self::DECODE_CAPTURE, std::sync::atomic::Ordering::Relaxed);
     }
 
-    #[cfg(any(feature = "cuda", feature = "rocm"))]
+    #[cfg(any(
+        feature = "cuda",
+        feature = "rocm",
+        feature = "metal",
+        feature = "vulkan"
+    ))]
     pub(crate) fn record_decode_replay(&self) {
         self.0
             .fetch_or(Self::DECODE_REPLAY, std::sync::atomic::Ordering::Relaxed);
@@ -1847,7 +1864,8 @@ pub trait Pipeline:
 
                 let start = Instant::now();
                 let logits_on_cpu = logits.len() > 1
-                    && !crate::pipeline::sampling::can_batch_sample_on_cuda(input_seqs, &logits);
+                    && !crate::pipeline::sampling::can_batch_sample_on_cuda(input_seqs, &logits)
+                    && !crate::pipeline::sampling::can_batch_sample_on_metal(input_seqs, &logits);
                 let logits = logits
                     .into_iter()
                     .map(|l| {
@@ -2369,7 +2387,8 @@ pub trait Pipeline:
 
                 let start = Instant::now();
                 let logits_on_cpu = logits.len() > 1
-                    && !crate::pipeline::sampling::can_batch_sample_on_cuda(input_seqs, &logits);
+                    && !crate::pipeline::sampling::can_batch_sample_on_cuda(input_seqs, &logits)
+                    && !crate::pipeline::sampling::can_batch_sample_on_metal(input_seqs, &logits);
                 let logits = logits
                     .into_iter()
                     .map(|l| {

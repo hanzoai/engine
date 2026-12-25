@@ -431,15 +431,22 @@ fn set_git_revision() {
     };
 
     // The checkout when there is one; a build without git (image, source archive) declares its
-    // revision in `HANZO_ENGINE_COMMIT`, the variable the CLI build reads too.
+    // revision in `HANZO_ENGINE_COMMIT` (falling back to CI commit vars `GITHUB_SHA` and
+    // `CI_COMMIT_SHA`), matching the CLI build.
     println!("cargo:rerun-if-env-changed=HANZO_ENGINE_COMMIT");
+    println!("cargo:rerun-if-env-changed=GITHUB_SHA");
+    println!("cargo:rerun-if-env-changed=CI_COMMIT_SHA");
+    let declared_commit = ["HANZO_ENGINE_COMMIT", "GITHUB_SHA", "CI_COMMIT_SHA"]
+        .into_iter()
+        .find_map(|key| {
+            std::env::var(key)
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        });
     let (commit, commit_source) = match run_git(&["rev-parse", "HEAD"]) {
         Some(sha) => (sha, "checkout"),
-        None => match std::env::var("HANZO_ENGINE_COMMIT")
-            .ok()
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-        {
+        None => match declared_commit {
             Some(sha) => (sha, "declared"),
             None => ("unknown".to_string(), "unknown"),
         },

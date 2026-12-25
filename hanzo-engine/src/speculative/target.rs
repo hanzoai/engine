@@ -61,6 +61,15 @@ pub trait SpeculativeTargetMixin {
     /// attributed to one sequence. Default no-op.
     fn note_speculative_forward(&self, _seq_ids: &[usize]) {}
 
+    /// Names the sequences and their per-row KV start positions for the next forward, enabling
+    /// isolated multi-sequence hidden-prefix capture. Defaults to [`Self::note_speculative_forward`].
+    fn note_speculative_forward_with_offsets(&self, seq_ids: &[usize], _start_positions: &[usize]) {
+        self.note_speculative_forward(seq_ids);
+    }
+
+    /// Evict per-sequence hidden-prefix capture buffers for finished/evicted sequences.
+    fn retain_speculative_capture_seqs(&self, _live: &[usize]) {}
+
     /// The embedding and output head a headless draft (DFlash) decodes through.
     /// `None` when the model does not lend them (the default).
     fn speculative_shared_heads(&self) -> Option<SpeculativeSharedHeads> {
@@ -78,5 +87,18 @@ pub trait SpeculativeTargetMixin {
         _rows: &[(usize, usize)],
     ) -> Result<Option<super::HiddenWindow>> {
         Ok(None)
+    }
+
+    /// Per-sequence multi-layer target hiddens for a batched forward, aligned 1:1 with `seq_ids`.
+    /// Defaults to single-sequence delegation for `seq_ids.len() == 1` and `None` entries for
+    /// multi-sequence targets that have not wired per-sequence capture.
+    fn speculative_target_hidden_layers_batch(
+        &self,
+        seq_ids: &[usize],
+    ) -> Result<Vec<Option<super::HiddenWindow>>> {
+        if seq_ids.len() == 1 {
+            return Ok(vec![self.speculative_target_hidden_layers(&[(0, 0)])?]);
+        }
+        Ok(vec![None; seq_ids.len()])
     }
 }

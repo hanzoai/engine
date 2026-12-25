@@ -1020,7 +1020,7 @@ impl NormalModel for Glm4Moe {
     fn config(&self) -> &ModelConfigMetadata {
         &self.cfg
     }
-    #[cfg(any(feature = "cuda", feature = "metal"))]
+    #[cfg(any(feature = "cuda", feature = "metal", feature = "rocm", test))]
     fn supports_cuda_decode_graphs(&self) -> bool {
         true
     }

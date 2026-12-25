@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::OnceLock;
 
 // Perf toggles resolve on two orthogonal axes: the optimization (the "concept": GRAPHS, FUSED_ATTN,
@@ -49,12 +50,16 @@ static CUDA_GRAPHS_ENABLED: OnceLock<bool> = OnceLock::new();
 static CUDA_PREFILL_GRAPHS_ENABLED: OnceLock<bool> = OnceLock::new();
 #[cfg(feature = "metal")]
 static METAL_GRAPHS_ENABLED: OnceLock<bool> = OnceLock::new();
-#[cfg(feature = "rocm")]
+#[cfg(any(feature = "rocm", test))]
 static ROCM_GRAPHS_ENABLED: OnceLock<bool> = OnceLock::new();
 static FLASHINFER_DECODE_ENABLED: OnceLock<bool> = OnceLock::new();
+#[allow(dead_code)]
+static FLASHINFER_FP8_KV_ENABLED: OnceLock<bool> = OnceLock::new();
 #[cfg(all(feature = "cuda", target_family = "unix"))]
 static FLASHINFER_PREFILL_ENABLED: OnceLock<bool> = OnceLock::new();
 static MLA_ABSORB_ENABLED: OnceLock<bool> = OnceLock::new();
+static OVERLAP_SCHED_ENABLED: OnceLock<bool> = OnceLock::new();
+static COMPILED_GRAPH_ENABLED: OnceLock<bool> = OnceLock::new();
 #[cfg(feature = "vulkan")]
 static VULKAN_FUSED_ATTN_ENABLED: OnceLock<bool> = OnceLock::new();
 #[cfg(feature = "vulkan")]
@@ -68,7 +73,12 @@ pub(crate) fn cuda_graphs_enabled() -> bool {
 // bmm + softmax + ·V bmm chain. Default on; VK_FUSED_ATTN=0 (or FUSED_ATTN=0) A/Bs the naive path.
 #[cfg(feature = "vulkan")]
 pub(crate) fn vulkan_fused_attn_enabled() -> bool {
-    *VULKAN_FUSED_ATTN_ENABLED.get_or_init(|| resolve("VK_FUSED_ATTN", Some("FUSED_ATTN"), true))
+    *VULKAN_FUSED_ATTN_ENABLED.get_or_init(resolve_vulkan_fused_attn_env)
+}
+
+#[allow(dead_code)]
+pub(crate) fn resolve_vulkan_fused_attn_env() -> bool {
+    resolve("VK_FUSED_ATTN", Some("FUSED_ATTN"), true)
 }
 
 // Vulkan decode command-graph: capture the single-token decode forward once and replay it per token,
@@ -80,7 +90,12 @@ pub(crate) fn vulkan_fused_attn_enabled() -> bool {
 // (or GRAPHS=0) forces eager.
 #[cfg(feature = "vulkan")]
 pub(crate) fn vulkan_graphs_enabled() -> bool {
-    *VULKAN_GRAPHS_ENABLED.get_or_init(|| resolve("VK_GRAPHS", Some("GRAPHS"), true))
+    *VULKAN_GRAPHS_ENABLED.get_or_init(resolve_vulkan_graphs_env)
+}
+
+#[allow(dead_code)]
+pub(crate) fn resolve_vulkan_graphs_env() -> bool {
+    resolve("VK_GRAPHS", Some("GRAPHS"), true)
 }
 
 // Dense fixed-shape prefill graph capture (single-sequence, offset-0 first prompt chunk). Default off,
@@ -101,7 +116,7 @@ pub(crate) fn metal_graphs_enabled() -> bool {
     *METAL_GRAPHS_ENABLED.get_or_init(|| resolve("METAL_GRAPHS", Some("GRAPHS"), true))
 }
 
-#[cfg(feature = "rocm")]
+#[cfg(any(feature = "rocm", test))]
 pub(crate) fn rocm_graphs_enabled() -> bool {
     // Default on, and coherent/bit-exact (token-for-token identical to graphs-off on the same
     // prompt+seed). The decode forward captures into a hipGraph cleanly; all per-token state is
@@ -135,6 +150,19 @@ pub(crate) fn flashinfer_decode_enabled() -> bool {
     *FLASHINFER_DECODE_ENABLED.get_or_init(|| resolve("FLASHINFER_DECODE", None, true))
 }
 
+/// Enable native FP8 (`F8E4M3`) KV cache routing through FlashInfer on supported CUDA
+/// architectures (`sm_89+`: Ada, Hopper, Blackwell `sm_121a`). Default on; set
+/// `FLASHINFER_FP8_KV=0` (or `ENGINE_FLASHINFER_FP8_KV=0` / `PERF=0`) to fall back to the
+/// Standard paged-attention FP8 kernel.
+#[allow(dead_code)]
+pub(crate) fn flashinfer_fp8_kv_enabled() -> bool {
+    *FLASHINFER_FP8_KV_ENABLED.get_or_init(resolve_flashinfer_fp8_kv_env)
+}
+
+pub(crate) fn resolve_flashinfer_fp8_kv_env() -> bool {
+    resolve("FLASHINFER_FP8_KV", None, true)
+}
+
 // FlashInfer paged prefill (BatchPrefillWithPagedKVCache, MaskMode::kCausal). Replaces the eager
 // cutlass-GEMM + softmax_f32 prompt attention for GGUF/quantized models, whose causal mask is Custom
 // and therefore never reaches the dense flash path. Reads the paged cache (the current tokens' K/V are
@@ -164,12 +192,79 @@ pub(crate) fn mla_absorb_enabled() -> bool {
     *MLA_ABSORB_ENABLED.get_or_init(|| resolve("MLA_ABSORB", None, false))
 }
 
+// Zero-overhead CPU/GPU overlap scheduler + async detokenize/stream dispatch worker.
+// When enabled (default), step t+1 lookahead scheduling overlaps with step t execution and
+// per-token detokenization / SSE response channel sends run off the main GPU decode thread
+// through a bounded per-sequence-ordered worker channel.
+// Set OVERLAP_SCHED=0 (or ENGINE_OVERLAP_SCHED=0 / PERF=0) to force the legacy synchronous
+// schedule + inline dispatch path for A/B benchmarking.
+pub(crate) fn overlap_sched_enabled() -> bool {
+    *OVERLAP_SCHED_ENABLED.get_or_init(|| resolve("OVERLAP_SCHED", None, true))
+}
+
+// Compiled Graph Runtime + Physical Scratch Buffer Arena (`models/compiled_graph.rs`).
+// Default on; honours `ENGINE_COMPILED_GRAPH` > `COMPILED_GRAPH` > `HANZO_COMPILED_GRAPH` > `PERF`.
+pub(crate) fn compiled_graph_enabled() -> bool {
+    *COMPILED_GRAPH_ENABLED.get_or_init(resolve_compiled_graph_env)
+}
+
+pub(crate) fn resolve_compiled_graph_env() -> bool {
+    resolve("COMPILED_GRAPH", None, true)
+}
+
+/// Sentinel stored in [`VOCAB_PRUNE_EPS_BITS`] when frequency-bucketed vocabulary head pruning
+/// (`--vocab-prune-eps`) is disabled (`None`).
+const VOCAB_PRUNE_DISABLED_BITS: u32 = u32::MAX;
+static VOCAB_PRUNE_EPS_BITS: AtomicU32 = AtomicU32::new(VOCAB_PRUNE_DISABLED_BITS);
+
+/// Configure the Cauchy-Schwarz frequency-bucketed vocabulary head tolerance (`--vocab-prune-eps`).
+///
+/// - `None`: disabled (evaluate dense full LM head).
+/// - `Some(0.0)`: lossless exact greedy / top-k Cauchy-Schwarz early exit.
+/// - `Some(eps)` with `0.0 < eps <= 0.5`: certified TV-bounded softmax (`TV(p_approx, p_exact) <= eps`).
+pub fn set_vocab_prune_eps(eps: Option<f32>) {
+    match eps {
+        Some(v) if v.is_finite() && (0.0..=0.5).contains(&v) => {
+            VOCAB_PRUNE_EPS_BITS.store(v.to_bits(), Ordering::Relaxed);
+        }
+        _ => {
+            VOCAB_PRUNE_EPS_BITS.store(VOCAB_PRUNE_DISABLED_BITS, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Current Cauchy-Schwarz vocabulary head pruning tolerance, if enabled.
+pub fn vocab_prune_eps() -> Option<f32> {
+    let bits = VOCAB_PRUNE_EPS_BITS.load(Ordering::Relaxed);
+    if bits == VOCAB_PRUNE_DISABLED_BITS {
+        None
+    } else {
+        Some(f32::from_bits(bits))
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::resolve;
+    use super::{resolve, set_vocab_prune_eps, vocab_prune_eps};
     use std::sync::Mutex;
 
     static LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn vocab_prune_eps_round_trips_and_clamps_invalid() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        set_vocab_prune_eps(None);
+        assert_eq!(vocab_prune_eps(), None);
+        set_vocab_prune_eps(Some(0.0));
+        assert_eq!(vocab_prune_eps(), Some(0.0));
+        set_vocab_prune_eps(Some(1e-4));
+        assert_eq!(vocab_prune_eps(), Some(1e-4));
+        set_vocab_prune_eps(Some(0.75));
+        assert_eq!(vocab_prune_eps(), None);
+        set_vocab_prune_eps(Some(-0.1));
+        assert_eq!(vocab_prune_eps(), None);
+        set_vocab_prune_eps(None);
+    }
 
     #[test]
     fn engine_prefix_precedes_bare_and_legacy_hanzo() {
@@ -209,6 +304,188 @@ mod tests {
         assert!(resolve("TEST_GRAPHS", Some("TEST_CONCEPT"), false));
         std::env::set_var("ENGINE_TEST_CONCEPT", "0");
         assert!(!resolve("TEST_GRAPHS", Some("TEST_CONCEPT"), true));
+
+        for k in keys {
+            std::env::remove_var(k);
+        }
+    }
+
+    #[test]
+    fn overlap_sched_flag_defaults_on_and_respects_overrides() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let keys = [
+            "ENGINE_OVERLAP_SCHED",
+            "OVERLAP_SCHED",
+            "HANZO_OVERLAP_SCHED",
+            "ENGINE_PERF",
+            "PERF",
+            "HANZO_PERF",
+        ];
+        for k in keys {
+            std::env::remove_var(k);
+        }
+
+        // Autotuned default is enabled.
+        assert!(resolve("OVERLAP_SCHED", None, true));
+
+        // Master PERF=0 disables overlap.
+        std::env::set_var("PERF", "0");
+        assert!(!resolve("OVERLAP_SCHED", None, true));
+
+        // Bare OVERLAP_SCHED=1 overrides PERF=0.
+        std::env::set_var("OVERLAP_SCHED", "1");
+        assert!(resolve("OVERLAP_SCHED", None, true));
+
+        // ENGINE_OVERLAP_SCHED=0 takes top precedence for A/B benchmarking.
+        std::env::set_var("ENGINE_OVERLAP_SCHED", "0");
+        assert!(!resolve("OVERLAP_SCHED", None, true));
+
+        for k in keys {
+            std::env::remove_var(k);
+        }
+    }
+
+    #[test]
+    fn rocm_graphs_flag_defaults_on_and_respects_overrides() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let keys = [
+            "ENGINE_ROCM_GRAPHS",
+            "ROCM_GRAPHS",
+            "HANZO_ROCM_GRAPHS",
+            "ENGINE_GRAPHS",
+            "GRAPHS",
+            "HANZO_GRAPHS",
+            "ENGINE_PERF",
+            "PERF",
+            "HANZO_PERF",
+        ];
+        for k in keys {
+            std::env::remove_var(k);
+        }
+
+        // Autotuned default is enabled.
+        assert!(resolve("ROCM_GRAPHS", Some("GRAPHS"), true));
+
+        // Master PERF=0 disables ROCm graphs.
+        std::env::set_var("PERF", "0");
+        assert!(!resolve("ROCM_GRAPHS", Some("GRAPHS"), true));
+
+        // Concept GRAPHS=0 disables ROCm graphs independently.
+        std::env::remove_var("PERF");
+        std::env::set_var("GRAPHS", "0");
+        assert!(!resolve("ROCM_GRAPHS", Some("GRAPHS"), true));
+
+        // Backend ROCM_GRAPHS=1 overrides GRAPHS=0.
+        std::env::set_var("ROCM_GRAPHS", "1");
+        assert!(resolve("ROCM_GRAPHS", Some("GRAPHS"), true));
+
+        // Bare ROCM_GRAPHS=0 disables ROCm graphs.
+        std::env::set_var("ROCM_GRAPHS", "0");
+        assert!(!resolve("ROCM_GRAPHS", Some("GRAPHS"), true));
+
+        // ENGINE_ROCM_GRAPHS takes top precedence.
+        std::env::set_var("ENGINE_ROCM_GRAPHS", "1");
+        assert!(resolve("ROCM_GRAPHS", Some("GRAPHS"), true));
+        std::env::set_var("ENGINE_ROCM_GRAPHS", "0");
+        assert!(!resolve("ROCM_GRAPHS", Some("GRAPHS"), true));
+
+        for k in keys {
+            std::env::remove_var(k);
+        }
+    }
+
+    #[test]
+    fn cross_backend_perf_flags_defaults_and_master_parity() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let keys = [
+            "ENGINE_CUDA_GRAPHS",
+            "CUDA_GRAPHS",
+            "HANZO_CUDA_GRAPHS",
+            "ENGINE_ROCM_GRAPHS",
+            "ROCM_GRAPHS",
+            "HANZO_ROCM_GRAPHS",
+            "ENGINE_METAL_GRAPHS",
+            "METAL_GRAPHS",
+            "HANZO_METAL_GRAPHS",
+            "ENGINE_VK_GRAPHS",
+            "VK_GRAPHS",
+            "HANZO_VK_GRAPHS",
+            "ENGINE_VK_FUSED_ATTN",
+            "VK_FUSED_ATTN",
+            "HANZO_VK_FUSED_ATTN",
+            "ENGINE_CUDA_PREFILL_GRAPHS",
+            "CUDA_PREFILL_GRAPHS",
+            "HANZO_CUDA_PREFILL_GRAPHS",
+            "ENGINE_PREFILL_GRAPHS",
+            "PREFILL_GRAPHS",
+            "HANZO_PREFILL_GRAPHS",
+            "ENGINE_FLASHINFER_DECODE",
+            "FLASHINFER_DECODE",
+            "HANZO_FLASHINFER_DECODE",
+            "ENGINE_FLASHINFER_PREFILL",
+            "FLASHINFER_PREFILL",
+            "HANZO_FLASHINFER_PREFILL",
+            "ENGINE_FLASHINFER_FP8_KV",
+            "FLASHINFER_FP8_KV",
+            "HANZO_FLASHINFER_FP8_KV",
+            "ENGINE_MLA_ABSORB",
+            "MLA_ABSORB",
+            "HANZO_MLA_ABSORB",
+            "ENGINE_COMPILED_GRAPH",
+            "COMPILED_GRAPH",
+            "HANZO_COMPILED_GRAPH",
+            "ENGINE_GRAPHS",
+            "GRAPHS",
+            "HANZO_GRAPHS",
+            "ENGINE_FUSED_ATTN",
+            "FUSED_ATTN",
+            "HANZO_FUSED_ATTN",
+            "ENGINE_PERF",
+            "PERF",
+            "HANZO_PERF",
+        ];
+        for k in keys {
+            std::env::remove_var(k);
+        }
+
+        // Safe bit-exact optimizations default ON across every backend.
+        assert!(resolve("CUDA_GRAPHS", Some("GRAPHS"), true));
+        assert!(resolve("ROCM_GRAPHS", Some("GRAPHS"), true));
+        assert!(resolve("METAL_GRAPHS", Some("GRAPHS"), true));
+        assert!(super::resolve_vulkan_graphs_env());
+        assert!(super::resolve_vulkan_fused_attn_env());
+        assert!(resolve("FLASHINFER_DECODE", None, true));
+        assert!(resolve("FLASHINFER_PREFILL", None, true));
+        assert!(super::resolve_flashinfer_fp8_kv_env());
+        assert!(super::resolve_compiled_graph_env());
+
+        // Non-bit-exact / shape-changing opts remain safely opt-in.
+        assert!(!resolve(
+            "CUDA_PREFILL_GRAPHS",
+            Some("PREFILL_GRAPHS"),
+            false
+        ));
+        assert!(!resolve("MLA_ABSORB", None, false));
+
+        // Concept-level `GRAPHS=0` disables all four backend graph flags uniformly.
+        std::env::set_var("GRAPHS", "0");
+        assert!(!resolve("CUDA_GRAPHS", Some("GRAPHS"), true));
+        assert!(!resolve("ROCM_GRAPHS", Some("GRAPHS"), true));
+        assert!(!resolve("METAL_GRAPHS", Some("GRAPHS"), true));
+        assert!(!super::resolve_vulkan_graphs_env());
+        assert!(super::resolve_vulkan_fused_attn_env());
+
+        // Per-backend `VK_GRAPHS=1` overrides concept `GRAPHS=0`.
+        std::env::set_var("VK_GRAPHS", "1");
+        assert!(super::resolve_vulkan_graphs_env());
+        std::env::remove_var("GRAPHS");
+        std::env::remove_var("VK_GRAPHS");
+
+        // Legacy `HANZO_COMPILED_GRAPH=0` still disables compiled graphs; `ENGINE_COMPILED_GRAPH=1` wins.
+        std::env::set_var("HANZO_COMPILED_GRAPH", "0");
+        assert!(!super::resolve_compiled_graph_env());
+        std::env::set_var("ENGINE_COMPILED_GRAPH", "1");
+        assert!(super::resolve_compiled_graph_env());
 
         for k in keys {
             std::env::remove_var(k);

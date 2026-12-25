@@ -430,21 +430,40 @@ mod tests {
 }
 
 #[derive(Deserialize)]
-pub struct QuantizationConfigShim {
+struct TextQuantizationConfigShim {
     #[serde(default)]
     quantization_config: Option<QuantizedConfig>,
     #[serde(default)]
     quantization: Option<QuantizedConfig>,
 }
 
+#[derive(Deserialize)]
+pub struct QuantizationConfigShim {
+    #[serde(default)]
+    quantization_config: Option<QuantizedConfig>,
+    #[serde(default)]
+    quantization: Option<QuantizedConfig>,
+    #[serde(default)]
+    text_config: Option<TextQuantizationConfigShim>,
+}
+
 impl QuantizationConfigShim {
-    pub fn get_quant_config_pack_factor(config: &str, dtype: DType) -> Result<usize> {
+    /// Parse `quantization_config` / `quantization` from a model `config.json` (top-level or
+    /// nested under `text_config`), including `omlx_oqh` v2 (`omlx_oqh: 2`), AFQ, ModelOpt, and
+    /// compressed-tensors recipes.
+    pub fn parse_quant_config(config: &str) -> Result<Option<QuantizedConfig>> {
         let QuantizationConfigShim {
             quantization_config,
             quantization,
+            text_config,
         } = serde_json::from_str(config)?;
+        Ok(quantization_config
+            .or(quantization)
+            .or_else(|| text_config.and_then(|tc| tc.quantization_config.or(tc.quantization))))
+    }
 
-        if let Some(quantization_config) = quantization_config.or(quantization) {
+    pub fn get_quant_config_pack_factor(config: &str, dtype: DType) -> Result<usize> {
+        if let Some(quantization_config) = Self::parse_quant_config(config)? {
             Ok(quantization_config.pack_factor(dtype))
         } else {
             Ok(1)
@@ -523,11 +542,7 @@ impl QuantizationConfigShim {
         let Some(isq) = in_situ_quant else {
             return Ok(());
         };
-        let QuantizationConfigShim {
-            quantization_config,
-            quantization,
-        } = serde_json::from_str(config)?;
-        if let Some(qcfg) = quantization_config.or(quantization) {
+        if let Some(qcfg) = Self::parse_quant_config(config)? {
             if qcfg.is_nvfp4() {
                 anyhow::bail!(
                     "Cannot apply in-situ quantization (--isq {isq:?}) over a pre-quantized NVFP4 checkpoint (quant_method: `{}`). Remove --isq / --quant to load NVFP4 natively.",
