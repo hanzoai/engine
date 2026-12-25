@@ -268,6 +268,10 @@ pub struct MergeGgufArgs {
     pub bind: bool,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PromptItem {
     #[serde(default)]
@@ -279,6 +283,10 @@ pub struct PromptItem {
     pub prompt: String,
     #[serde(default)]
     pub completion: Option<String>,
+    /// Whether to apply teacher logit-KL on this example (`false` for curated canonical
+    /// identity/privacy completions when teacher predates updated alignment rules).
+    #[serde(default = "default_true")]
+    pub use_kl: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -294,6 +302,8 @@ pub struct CachedExampleMeta {
     pub top_k: usize,
     pub topk_ids_key: String,
     pub topk_log_probs_key: String,
+    #[serde(default = "default_true")]
+    pub use_kl: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -692,7 +702,7 @@ pub fn qat_example_loss(
         total = Some(scaled);
     }
 
-    if kl_beta > 0.0 {
+    if kl_beta > 0.0 && ex.meta.use_kl {
         let t = kl_temp.max(1e-4);
         let scaled_logits = if (t - 1.0).abs() > 1e-9 {
             (&picked / t)?
@@ -1006,6 +1016,7 @@ pub fn run_capture_teacher(args: &CaptureTeacherArgs) -> Result<()> {
             top_k: k,
             topk_ids_key: ids_key,
             topk_log_probs_key: lps_key,
+            use_kl: item.use_kl,
         });
 
         if (idx + 1) % 8 == 0 || idx + 1 == items.len() {
@@ -1576,6 +1587,7 @@ mod tests {
                 top_k: 4,
                 topk_ids_key: String::new(),
                 topk_log_probs_key: String::new(),
+                use_kl: true,
             },
             example: Example {
                 ids: vec![1, 2],
@@ -1644,6 +1656,7 @@ mod tests {
                     top_k: k,
                     topk_ids_key: format!("ex_{idx}.topk_ids"),
                     topk_log_probs_key: format!("ex_{idx}.topk_log_probs"),
+                    use_kl: true,
                 },
                 example: Example { ids: full, learn },
                 target_positions,
