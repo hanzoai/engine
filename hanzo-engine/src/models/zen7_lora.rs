@@ -3,9 +3,11 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
+use std::fmt;
 use std::ops::RangeInclusive;
 use std::path::Path;
 use std::rc::Rc;
+use std::str::FromStr;
 use std::sync::Arc;
 
 use hanzo_ml::{CpuStorage, CustomOp1, DType, Device, Layout, Result, Shape, Tensor, Var};
@@ -13,10 +15,187 @@ use hanzo_quant::projection::{self, Hook};
 use hanzo_quant::{
     IsqType, QuantMethod, QuantMethodConfig, QuantizeOntoGuard, QuantizedSerde, UnquantLinear,
 };
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 pub const ADAPTER_FILE: &str = "adapters.safetensors";
 pub const CONFIG_FILE: &str = "adapter_config.json";
+
+/// Straight-Through Estimator (STE) mode for routed MoE experts (`mlp.switch_mlp.*`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoutedSteMode {
+    /// Standard continuous routed LoRA (`y_base + scale * x A^T B^T`).
+    #[default]
+    None,
+    /// Exact `PTQ1_0` blockwise ternary `{-1, 0, +1} * d` using the provably globally optimal
+    /// 1-D L2 solver (`S_k^2 / k`), default group size `128`.
+    Ternary,
+    /// Lossless Apple MLX AFQ-2 ternary (`bias = -d, scale = +d, q in {0, 1, 2}`, strictly zero
+    /// `q == 3` codes) using the provably globally optimal 1-D L2 solver (`S_k^2 / k`),
+    /// default group size `64`.
+    Afq2,
+}
+
+impl RoutedSteMode {
+    pub fn parse(s: &str) -> anyhow::Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "none" | "off" => Ok(Self::None),
+            "ternary" | "ptq1" | "ptq1_0" | "ternary_ptq1" | "ternary-ptq1" => Ok(Self::Ternary),
+            "afq2" | "mlx2" | "mlx-2bit" | "ternary_afq2" | "ternary-afq2" => Ok(Self::Afq2),
+            other => anyhow::bail!(
+                "invalid --routed-ste '{other}' (expected one of: none, ternary, afq2)"
+            ),
+        }
+    }
+
+    pub fn default_group_size(self) -> usize {
+        match self {
+            Self::None => 0,
+            Self::Ternary => 128,
+            Self::Afq2 => 64,
+        }
+    }
+
+    pub fn is_enabled(self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
+impl FromStr for RoutedSteMode {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
+impl fmt::Display for RoutedSteMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::None => write!(f, "none"),
+            Self::Ternary => write!(f, "ternary"),
+            Self::Afq2 => write!(f, "afq2"),
+        }
+    }
+}
+
+/// Provably globally optimal 1-D L2 ternary quantization solver for a single group of weights.
+///
+/// Minimizes `sum_i (w_i - d * q_i)^2` over ALL `q in {-1, 0, +1}^n` and `d >= 0`:
+/// sorting magnitudes `a_1 >= a_2 >= ... >= a_n` with prefix sums `S_k = sum_{j=1}^k a_j`,
+/// the exact global optimum is `k* = argmax_{k=1..=n} (S_k^2 / k)` with scale `d* = S_{k*} / k*`,
+/// assigning `q_i = sign(w_i)` to the top `k*` entries and `0` to the rest.
+pub fn solve_optimal_ternary_group(group: &[f32], trits_out: &mut [i8]) -> f32 {
+    let n = group.len();
+    debug_assert_eq!(n, trits_out.len());
+    trits_out.fill(0i8);
+    if n == 0 {
+        return 0.0;
+    }
+
+    let solve_sorted = |pairs: &mut [(f32, usize)], trits: &mut [i8]| -> f32 {
+        pairs.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+        if pairs[0].0 <= 0.0 {
+            return 0.0;
+        }
+        let mut sum_abs = 0.0f64;
+        let mut best_obj = -1.0f64;
+        let mut best_k = 0usize;
+        let mut best_sum = 0.0f64;
+        for (idx, &(a, _)) in pairs.iter().enumerate() {
+            if a <= 0.0 {
+                break;
+            }
+            sum_abs += a as f64;
+            let k = idx + 1;
+            let obj = (sum_abs * sum_abs) / (k as f64);
+            if obj > best_obj {
+                best_obj = obj;
+                best_k = k;
+                best_sum = sum_abs;
+            }
+        }
+        if best_k == 0 {
+            return 0.0;
+        }
+        let d_opt = (best_sum / (best_k as f64)) as f32;
+        for &(_, orig_idx) in &pairs[..best_k] {
+            trits[orig_idx] = if group[orig_idx] >= 0.0 { 1i8 } else { -1i8 };
+        }
+        d_opt
+    };
+
+    if n <= 256 {
+        let mut stack_buf = [(0.0f32, 0usize); 256];
+        let slice = &mut stack_buf[..n];
+        for (i, &v) in group.iter().enumerate() {
+            let a = if v.is_finite() { v.abs() } else { 0.0 };
+            slice[i] = (a, i);
+        }
+        solve_sorted(slice, trits_out)
+    } else {
+        let mut heap_buf: Vec<(f32, usize)> = group
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| (if v.is_finite() { v.abs() } else { 0.0 }, i))
+            .collect();
+        solve_sorted(&mut heap_buf, trits_out)
+    }
+}
+
+/// Quantize a 2D weight tensor `[out_dim, in_dim]` into exact discrete ternary `{-d, 0, +d}`
+/// per group of `group_size` using [`solve_optimal_ternary_group`] (`S_k^2 / k`).
+pub fn quantize_ternary_optimal_2d(w: &Tensor, group_size: usize) -> Result<Tensor> {
+    let orig_dtype = w.dtype();
+    let dev = w.device().clone();
+    let (out_dim, in_dim) = w.dims2()?;
+    let gs = if group_size > 0 && in_dim.is_multiple_of(group_size) {
+        group_size
+    } else {
+        in_dim
+    };
+    let mut vals = w
+        .detach()
+        .to_dtype(DType::F32)?
+        .to_device(&Device::Cpu)?
+        .flatten_all()?
+        .to_vec1::<f32>()?;
+
+    let quantize_row = |row: &mut [f32]| {
+        let mut trits_stack = [0i8; 256];
+        let mut trits_heap = if gs > 256 { vec![0i8; gs] } else { Vec::new() };
+        let trits: &mut [i8] = if gs > 256 {
+            &mut trits_heap
+        } else {
+            &mut trits_stack[..gs]
+        };
+        for grp in row.chunks_exact_mut(gs) {
+            let d = solve_optimal_ternary_group(grp, trits);
+            for (dst, &q) in grp.iter_mut().zip(trits.iter()) {
+                *dst = match q {
+                    -1 => -d,
+                    1 => d,
+                    _ => 0.0,
+                };
+            }
+        }
+    };
+
+    if out_dim >= 32 {
+        vals.par_chunks_exact_mut(in_dim).for_each(quantize_row);
+    } else {
+        vals.chunks_exact_mut(in_dim).for_each(quantize_row);
+    }
+
+    let q_t = Tensor::from_vec(vals, (out_dim, in_dim), &dev)?;
+    if orig_dtype != DType::F32 {
+        q_t.to_dtype(orig_dtype)
+    } else {
+        Ok(q_t)
+    }
+}
 
 /// Which modules get factors.
 #[derive(Clone, Debug, PartialEq)]
@@ -44,6 +223,9 @@ impl LoraSpec {
 pub struct Factors {
     pub a: Var,
     pub b: Var,
+    /// Optional per-module LoRA scale override (e.g. when routed experts use a distinct
+    /// rank/alpha from dense projections). `None` inherits `Adapter::spec.scale()`.
+    pub scale_override: Option<f64>,
 }
 
 impl Factors {
@@ -64,6 +246,7 @@ impl Factors {
         Ok(Self {
             a: Var::from_tensor(&a)?,
             b: Var::zeros(b_shape, DType::F32, device)?,
+            scale_override: None,
         })
     }
 
@@ -71,7 +254,13 @@ impl Factors {
         Ok(Self {
             a: Var::from_tensor(&a.to_dtype(DType::F32)?)?,
             b: Var::from_tensor(&b.to_dtype(DType::F32)?)?,
+            scale_override: None,
         })
+    }
+
+    pub fn with_scale_override(mut self, scale: Option<f64>) -> Self {
+        self.scale_override = scale;
+        self
     }
 
     pub fn experts(&self) -> Option<usize> {
@@ -111,13 +300,21 @@ impl CustomOp1 for GatherBwd {
     fn bwd(&self, arg: &Tensor, _res: &Tensor, grad: &Tensor) -> Result<Option<Tensor>> {
         let (t, k, _) = grad.dims3()?;
         let in_dim = arg.dim(2)?;
-        let w = self.base.dequantize_w()?.to_dtype(grad.dtype())?;
         let rows = by_expert(&self.ids)?;
         let g = grad.reshape((t * k, ()))?;
         let mut dx = Tensor::zeros((t * k, in_dim), grad.dtype(), grad.device())?;
-        for (e, pos) in &rows {
-            let rows_e = g.index_select(pos, 0)?.matmul(&w.get(*e)?)?;
-            dx = dx.index_add(pos, &rows_e, 0)?;
+        if self.base.supports_single_expert_dequant() {
+            for (e, pos) in &rows {
+                let w_e = self.base.dequantize_expert(*e)?.to_dtype(grad.dtype())?;
+                let rows_e = g.index_select(pos, 0)?.matmul(&w_e)?;
+                dx = dx.index_add(pos, &rows_e, 0)?;
+            }
+        } else {
+            let w = self.base.dequantize_w()?.to_dtype(grad.dtype())?;
+            for (e, pos) in &rows {
+                let rows_e = g.index_select(pos, 0)?.matmul(&w.get(*e)?)?;
+                dx = dx.index_add(pos, &rows_e, 0)?;
+            }
         }
         let dx = dx.reshape((t, k, in_dim))?;
         Ok(Some(if arg.dim(1)? == 1 {
@@ -145,14 +342,30 @@ pub struct LoraQuant {
     base: Arc<dyn QuantMethod>,
     factors: Option<Factors>,
     scale: f64,
+    routed_ste: RoutedSteMode,
+    routed_ste_group_size: usize,
 }
 
 impl LoraQuant {
     pub fn new(base: Arc<dyn QuantMethod>, factors: Factors, scale: f64) -> Arc<dyn QuantMethod> {
+        Self::new_with_routed_ste(base, factors, scale, RoutedSteMode::None, 0)
+    }
+
+    /// Build a LoRA-wrapped projection with optional memory-optimal STE ternary quantization on
+    /// active routed experts (`y_q + (y_lora - y_lora.detach())`).
+    pub fn new_with_routed_ste(
+        base: Arc<dyn QuantMethod>,
+        factors: Factors,
+        scale: f64,
+        routed_ste: RoutedSteMode,
+        routed_ste_group_size: usize,
+    ) -> Arc<dyn QuantMethod> {
         Arc::new(Self {
             base,
             factors: Some(factors),
             scale,
+            routed_ste,
+            routed_ste_group_size,
         })
     }
 
@@ -162,6 +375,8 @@ impl LoraQuant {
             base,
             factors: None,
             scale: 0.0,
+            routed_ste: RoutedSteMode::None,
+            routed_ste_group_size: 0,
         })
     }
 
@@ -219,6 +434,99 @@ impl QuantMethod for LoraQuant {
         if self.factors.as_ref().is_some_and(|f| f.experts().is_none()) {
             hanzo_ml::bail!("a dense LoRA runs through forward");
         }
+
+        // Memory-optimal STE ternary routed-expert path:
+        // Forward computes exact discrete ternary `{-1, 0, +1} * d` per active expert using the
+        // globally optimal 1-D L2 solver (`S_k^2 / k`), materializing only ONE active expert
+        // `[out, in]` (~4 MiB) at a time — NEVER all 256 experts at once!
+        // Backward passes gradients cleanly into `A`/`B` via `y_q + (y_lora - y_lora.detach())`
+        // and into upstream `x` via `GatherBwd` + `y_lora`.
+        if let Some(f) = &self.factors {
+            if self.routed_ste.is_enabled() {
+                let gs = if self.routed_ste_group_size > 0 {
+                    self.routed_ste_group_size
+                } else {
+                    self.routed_ste.default_group_size()
+                };
+                let (t, k) = ids.dims2()?;
+                let in_dim = x.dim(2)?;
+                let out_dim = f.b.dim(1)?;
+                let xs = x
+                    .broadcast_as((t, k, in_dim))?
+                    .contiguous()?
+                    .reshape((t * k, in_dim))?;
+                let xs_det_f32 = xs.detach().to_dtype(DType::F32)?;
+                let rows = by_expert(ids)?;
+
+                let a_det_f32 = f.a.as_tensor().detach().to_dtype(DType::F32)?;
+                let b_det_f32 = f.b.as_tensor().detach().to_dtype(DType::F32)?;
+                let full_base = if self.base.supports_single_expert_dequant() {
+                    None
+                } else {
+                    Some(self.base.dequantize_w()?.to_dtype(DType::F32)?)
+                };
+
+                let track_x = x.track_op();
+                let track_lora =
+                    track_x || f.a.as_tensor().track_op() || f.b.as_tensor().track_op();
+                let a_grad = if track_lora {
+                    Some(f.a.as_tensor().to_dtype(x.dtype())?)
+                } else {
+                    None
+                };
+                let b_grad = if track_lora {
+                    Some(f.b.as_tensor().to_dtype(x.dtype())?)
+                } else {
+                    None
+                };
+
+                let mut y_q = Tensor::zeros((t * k, out_dim), x.dtype(), x.device())?;
+                let mut y_lora = if track_lora {
+                    Some(Tensor::zeros((t * k, out_dim), x.dtype(), x.device())?)
+                } else {
+                    None
+                };
+
+                for (e, pos) in &rows {
+                    let w_base_e = match &full_base {
+                        Some(w) => w.get(*e)?,
+                        None => self.base.dequantize_expert(*e)?.to_dtype(DType::F32)?,
+                    };
+                    let delta_e = (b_det_f32.get(*e)?.matmul(&a_det_f32.get(*e)?)? * self.scale)?;
+                    let w_eff_e = (w_base_e + delta_e)?;
+                    let w_q_e = quantize_ternary_optimal_2d(&w_eff_e, gs)?;
+
+                    let rows_det = xs_det_f32.index_select(pos, 0)?;
+                    let y_q_e = rows_det.matmul(&w_q_e.t()?)?.to_dtype(x.dtype())?;
+                    y_q = y_q.index_add(pos, &y_q_e, 0)?;
+
+                    if let (Some(a), Some(b), Some(yl)) = (&a_grad, &b_grad, y_lora.as_mut()) {
+                        let rows_g = xs.index_select(pos, 0)?;
+                        let d = rows_g.matmul(&a.get(*e)?.t()?)?.matmul(&b.get(*e)?.t()?)?;
+                        *yl = yl.index_add(pos, &d, 0)?;
+                    }
+                }
+
+                let y_q = y_q.reshape((t, k, out_dim))?;
+                let y_q_with_x = if track_x {
+                    let bwd = GatherBwd {
+                        base: self.base.clone(),
+                        ids: ids.clone(),
+                    };
+                    x.with_bwd(&y_q, Arc::new(Box::new(bwd)))?
+                } else {
+                    y_q
+                };
+
+                if let Some(yl) = y_lora {
+                    let y_lora_scaled = (yl.reshape((t, k, out_dim))? * self.scale)?;
+                    let ste_zero = (&y_lora_scaled - &y_lora_scaled.detach())?;
+                    return y_q_with_x + ste_zero;
+                }
+                return Ok(y_q_with_x);
+            }
+        }
+
         let y = if x.track_op() {
             let y = self.base.gather_forward(&x.detach(), ids)?;
             let bwd = GatherBwd {
@@ -304,6 +612,11 @@ pub struct Training {
     ple_value: bool,
     ple_key: bool,
     record_base_norms: bool,
+    routed_layers: Option<RangeInclusive<usize>>,
+    routed_rank: Option<usize>,
+    routed_alpha: Option<f64>,
+    routed_ste: RoutedSteMode,
+    routed_ste_group_size: usize,
     modules: Rc<RefCell<BTreeMap<String, Factors>>>,
     bases: Rc<RefCell<BTreeMap<String, Tensor>>>,
     base_norms: Rc<RefCell<BTreeMap<String, f64>>>,
@@ -321,10 +634,43 @@ impl Training {
             ple_value: false,
             ple_key: false,
             record_base_norms: false,
+            routed_layers: None,
+            routed_rank: None,
+            routed_alpha: None,
+            routed_ste: RoutedSteMode::None,
+            routed_ste_group_size: 0,
             modules: Rc::default(),
             bases: Rc::default(),
             base_norms: Rc::default(),
         }
+    }
+
+    /// Optional separate layer range for routed MoE experts (`mlp.switch_mlp.*`), e.g. `16..=39`
+    /// or `24..=35`, keeping memory small even while dense layers adapt across `0..=39`.
+    pub fn with_routed_layers(mut self, layers: Option<RangeInclusive<usize>>) -> Self {
+        self.routed_layers = layers;
+        self
+    }
+
+    /// Optional separate LoRA rank for routed MoE experts (`mlp.switch_mlp.*`).
+    pub fn with_routed_rank(mut self, rank: Option<usize>) -> Self {
+        self.routed_rank = rank;
+        self
+    }
+
+    /// Optional separate LoRA alpha for routed MoE experts (`mlp.switch_mlp.*`). When `None`,
+    /// preserves the same effective scale `spec.scale()` (`alpha / rank`) as dense modules.
+    pub fn with_routed_alpha(mut self, alpha: Option<f64>) -> Self {
+        self.routed_alpha = alpha;
+        self
+    }
+
+    /// Configure memory-optimal STE ternary fake-quantization on routed MoE experts
+    /// (`RoutedSteMode::Ternary` for `PTQ1_0` gs=128 or `RoutedSteMode::Afq2` for MLX AFQ-2 gs=64).
+    pub fn with_routed_ste(mut self, mode: RoutedSteMode, group_size: usize) -> Self {
+        self.routed_ste = mode;
+        self.routed_ste_group_size = group_size;
+        self
     }
 
     /// Record exact Frobenius norms `||W_base||_F` for each adapted dense module during `load`
@@ -384,6 +730,13 @@ impl Training {
             self.ple_value,
             self.ple_key,
         );
+        let (routed_layers, routed_rank, routed_alpha, routed_ste, routed_ste_group_size) = (
+            self.routed_layers.clone(),
+            self.routed_rank,
+            self.routed_alpha,
+            self.routed_ste,
+            self.routed_ste_group_size,
+        );
         let hook: Hook = Rc::new(move |prefix, in_dim, out_dim, base| {
             let base = if exact && base.unquant_weight_bias().is_none() {
                 let w = base
@@ -407,15 +760,19 @@ impl Training {
                 let (l, module) = rest.split_once('.')?;
                 let l: usize = l.parse().ok()?;
                 let switch = module.starts_with("mlp.switch_mlp.");
-                let in_mask = spec.covers(l);
-                let on = (in_mask
+                let in_dense_mask = spec.covers(l);
+                let in_routed_mask = routed_layers
+                    .as_ref()
+                    .map(|r| r.contains(&l))
+                    .unwrap_or(in_dense_mask);
+                let on = (in_dense_mask
                     && ((spec.attention
                         && module.starts_with("self_attn.")
                         && module.ends_with("_proj"))
                         || (linear_attn_out && module == "linear_attn.out_proj")
                         || (spec.shared && module.starts_with("mlp.shared_expert."))
-                        || (moe_gate && module == "mlp.gate")
-                        || (spec.routed && switch)))
+                        || (moe_gate && module == "mlp.gate")))
+                    || (spec.routed && switch && in_routed_mask)
                     || (ple_value && module == "ple.value_proj")
                     || (ple_key && module == "ple.key_proj");
                 on.then(|| (format!("layers.{l}.{module}"), switch))
@@ -432,20 +789,45 @@ impl Training {
                             }
                         }
                     }
+                    let mod_rank = if switch {
+                        routed_rank.unwrap_or(spec.rank)
+                    } else {
+                        spec.rank
+                    };
+                    let mod_scale = if switch {
+                        routed_alpha
+                            .map(|a| a / mod_rank as f64)
+                            .unwrap_or_else(|| spec.scale())
+                    } else {
+                        spec.scale()
+                    };
+                    let scale_override =
+                        ((mod_scale - spec.scale()).abs() > 1e-12).then_some(mod_scale);
                     let f = Factors::init(
                         switch.then_some(experts),
-                        spec.rank,
+                        mod_rank,
                         in_dim,
                         out_dim,
                         &device,
                     )
-                    .expect("LoRA factors allocate");
+                    .expect("LoRA factors allocate")
+                    .with_scale_override(scale_override);
                     let first = modules.borrow_mut().insert(key.clone(), f.clone());
                     assert!(
                         first.is_none(),
                         "{key} was built twice under one training scope"
                     );
-                    LoraQuant::new(base, f, spec.scale())
+                    if switch && routed_ste.is_enabled() {
+                        LoraQuant::new_with_routed_ste(
+                            base,
+                            f,
+                            mod_scale,
+                            routed_ste,
+                            routed_ste_group_size,
+                        )
+                    } else {
+                        LoraQuant::new(base, f, mod_scale)
+                    }
                 }
                 None if base.unquant_weight_bias().is_some() => base,
                 None => LoraQuant::frozen(base),
@@ -870,6 +1252,10 @@ pub struct Adapter {
 }
 
 impl Adapter {
+    pub fn module_scale(&self, f: &Factors) -> f64 {
+        f.scale_override.unwrap_or_else(|| self.spec.scale())
+    }
+
     pub fn params(&self) -> Vec<Var> {
         self.modules
             .values()
@@ -895,6 +1281,10 @@ impl Adapter {
     pub fn save(&self, dir: &Path, base_model: &str) -> Result<()> {
         std::fs::create_dir_all(dir).map_err(hanzo_ml::Error::msg)?;
         let mut tensors = HashMap::new();
+        let mut routed_rank: Option<usize> = None;
+        let mut routed_scale: Option<f64> = None;
+        let mut routed_min_layer: Option<usize> = None;
+        let mut routed_max_layer: Option<usize> = None;
         for (key, f) in &self.modules {
             tensors.insert(
                 format!("{key}.lora_a"),
@@ -904,6 +1294,18 @@ impl Adapter {
                 format!("{key}.lora_b"),
                 f.b.as_tensor().to_dtype(DType::BF16)?,
             );
+            if f.experts().is_some() {
+                routed_rank.get_or_insert(f.a.dims()[1]);
+                routed_scale.get_or_insert(self.module_scale(f));
+                if let Some(l) = key
+                    .strip_prefix("layers.")
+                    .and_then(|s| s.split('.').next())
+                    .and_then(|n| n.parse::<usize>().ok())
+                {
+                    routed_min_layer = Some(routed_min_layer.map_or(l, |m| m.min(l)));
+                    routed_max_layer = Some(routed_max_layer.map_or(l, |m| m.max(l)));
+                }
+            }
         }
         hanzo_ml::safetensors::save(&tensors, dir.join(ADAPTER_FILE))?;
         let keys: Vec<String> = self
@@ -914,7 +1316,7 @@ impl Adapter {
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
             .collect();
-        let cfg = json!({
+        let mut cfg = json!({
             "fine_tune_type": "lora",
             "num_layers": self.spec.layers.end() - self.spec.layers.start() + 1,
             "adapted_layer_range": format!("L{}..L{}", self.spec.layers.start(), self.spec.layers.end()),
@@ -928,6 +1330,15 @@ impl Adapter {
             "trainable_params": self.trainable_params(),
             "adapter_dtype": "bfloat16",
         });
+        if let (Some(rr), Some(rs), Some(lo), Some(hi)) =
+            (routed_rank, routed_scale, routed_min_layer, routed_max_layer)
+        {
+            cfg["routed_lora_parameters"] = json!({
+                "rank": rr,
+                "scale": rs,
+                "adapted_layer_range": format!("L{lo}..L{hi}"),
+            });
+        }
         let text = serde_json::to_string_pretty(&cfg).map_err(hanzo_ml::Error::msg)?;
         std::fs::write(dir.join(CONFIG_FILE), text).map_err(hanzo_ml::Error::msg)
     }
@@ -943,6 +1354,10 @@ impl Adapter {
         let scale = p["scale"]
             .as_f64()
             .ok_or_else(|| hanzo_ml::Error::msg("no scale"))?;
+        let routed_scale = cfg
+            .get("routed_lora_parameters")
+            .and_then(|rp| rp.get("scale"))
+            .and_then(|v| v.as_f64());
         let range = cfg["adapted_layer_range"]
             .as_str()
             .and_then(|r| r.strip_prefix('L')?.split_once("..L"))
@@ -957,7 +1372,15 @@ impl Adapter {
             let b = tensors
                 .get(&format!("{key}.lora_b"))
                 .ok_or_else(|| hanzo_ml::Error::msg(format!("{key} has no lora_b")))?;
-            modules.insert(key.to_string(), Factors::from_tensors(a, b)?);
+            let mut f = Factors::from_tensors(a, b)?;
+            if f.experts().is_some() {
+                if let Some(rs) = routed_scale {
+                    if (rs - scale).abs() > 1e-12 {
+                        f.scale_override = Some(rs);
+                    }
+                }
+            }
+            modules.insert(key.to_string(), f);
         }
         Ok(Self {
             spec: LoraSpec {

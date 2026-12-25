@@ -66,7 +66,7 @@ use lora::merge_lora_weights;
 use regex::Regex;
 pub use safetensors::{Shard, ShardedSafeTensors, ShardedVarBuilder};
 
-pub use afq::ops::afq_dequantize_op;
+pub use afq::ops::{afq_dequantize_op, afq_quantize_op};
 #[cfg(feature = "metal")]
 pub use afq::ops::{
     afq_gather_qmm_rhs_sorted, afq_gather_qmm_rhs_sorted_gate_up, afq_moe_down_weighted_decode,
@@ -1719,6 +1719,18 @@ pub trait QuantMethod: Send + Sync + Debug + QuantizedSerde {
     /// (used by frequency-bucketed Cauchy-Schwarz vocabulary head pruning).
     fn gguf_qtensor(&self) -> Option<Arc<hanzo_ml::quantized::QTensor>> {
         None
+    }
+
+    /// True when [`Self::dequantize_expert`] dequantizes a single expert slice `[out, in]`
+    /// without materializing the entire `[E, out, in]` routed expert bank.
+    fn supports_single_expert_dequant(&self) -> bool {
+        false
+    }
+
+    /// Dequantize a single routed expert `expert` (`[out, in]`) from a 3D expert bank
+    /// `[E, out, in]`. Default implementation slices `self.dequantize_w()?.get(expert)`.
+    fn dequantize_expert(&self, expert: usize) -> Result<Tensor> {
+        self.dequantize_w()?.get(expert)
     }
 
     /// Compute matmul of `self` and `a`. `self` should contain the weights.
