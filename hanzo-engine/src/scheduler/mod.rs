@@ -62,6 +62,8 @@ pub enum SchedulerOutput<'a> {
 }
 
 pub trait Scheduler: Send + Sync {
+    fn enable_embedding_padding(&mut self, _pad_token: u32) {}
+
     fn schedule(&mut self, logger: &IntervalLogger) -> SchedulerOutput<'_>;
     fn waiting_len(&self) -> usize;
     fn running_len(&self) -> usize;
