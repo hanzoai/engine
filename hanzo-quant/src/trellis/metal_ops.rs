@@ -2,6 +2,7 @@
 //! - Single-launch Fast Walsh-Hadamard Transform (`trellis_fwht_{f32,f16,bf16}`)
 //! - Fused decode matvec (`M <= 4`, `trellis_decode_mv_{f32,f16,bf16}`)
 //! - Zero-materialization tiled prefill GEMM (`M >= 1`, `trellis_prefill_mm_{f32,f16,bf16}`)
+//! - Zero-host-sync indexed-expert MoE decode matvec (`trellis_moe_decode_mv_{f32,f16,bf16}`)
 
 use std::borrow::Cow;
 
@@ -15,6 +16,7 @@ use crate::metal_kernels::{
     utils::{EncoderParam, EncoderProvider},
     Kernels, MetalKernelError,
 };
+use crate::trellis::codebook::{TrellisBits, TILE_DIM};
 use crate::trellis::ops::TrellisQuantizedTensor;
 
 /// Maximum batch size `M` dispatched to the fused Metal decode matvec kernel.
@@ -26,6 +28,51 @@ pub const METAL_DECODE_MAX_M: usize = 4;
 #[inline]
 pub const fn is_metal_fwht_supported(block_size: usize) -> bool {
     matches!(block_size, 16 | 32 | 64 | 128 | 256)
+}
+
+fn kernel_for_dtype(
+    dtype: DType,
+    names: [&'static str; 3],
+) -> std::result::Result<&'static str, MetalKernelError> {
+    match dtype {
+        DType::F32 => Ok(names[0]),
+        DType::F16 => Ok(names[1]),
+        DType::BF16 => Ok(names[2]),
+        got => Err(MetalKernelError::DTypeMismatch {
+            expected: vec![DType::F32, DType::F16, DType::BF16],
+            got,
+        }),
+    }
+}
+
+fn mtl2(width: usize, height: usize) -> MTLSize {
+    MTLSize {
+        width,
+        height,
+        depth: 1,
+    }
+}
+
+fn set_u32_params(encoder: &ComputeCommandEncoder, start: usize, vals: &[u32]) {
+    for (i, &val) in vals.iter().enumerate() {
+        <u32 as EncoderParam>::set_param(encoder, start + i, val);
+    }
+}
+
+fn as_contig(t: &Tensor) -> Result<Cow<'_, Tensor>> {
+    if t.is_contiguous() {
+        Ok(Cow::Borrowed(t))
+    } else {
+        Ok(Cow::Owned(t.contiguous()?))
+    }
+}
+
+fn as_contig_f32(t: &Tensor) -> Result<Cow<'_, Tensor>> {
+    if t.dtype() == DType::F32 && t.is_contiguous() {
+        Ok(Cow::Borrowed(t))
+    } else {
+        Ok(Cow::Owned(t.to_dtype(DType::F32)?.contiguous()?))
+    }
 }
 
 /// Low-level Metal encoder dispatch for `trellis_fwht_{f32,f16,bf16}`.
@@ -46,17 +93,10 @@ pub fn call_trellis_fwht(
     if m_rows == 0 || k_in == 0 {
         return Ok(());
     }
-    let name = match dtype {
-        DType::F32 => "trellis_fwht_f32",
-        DType::F16 => "trellis_fwht_f16",
-        DType::BF16 => "trellis_fwht_bf16",
-        other => {
-            return Err(MetalKernelError::DTypeMismatch {
-                expected: vec![DType::F32, DType::F16, DType::BF16],
-                got: other,
-            })
-        }
-    };
+    let name = kernel_for_dtype(
+        dtype,
+        ["trellis_fwht_f32", "trellis_fwht_f16", "trellis_fwht_bf16"],
+    )?;
     let pipeline = kernels.load_pipeline(device, name)?;
     let encoder = ep.encoder();
     let encoder: &ComputeCommandEncoder = encoder.as_ref();
@@ -77,17 +117,7 @@ pub fn call_trellis_fwht(
     <u32 as EncoderParam>::set_param(encoder, 7, has_signs);
     <u32 as EncoderParam>::set_param(encoder, 8, u32::from(inverse));
 
-    let group = MTLSize {
-        width: block_size,
-        height: 1,
-        depth: 1,
-    };
-    let grid = MTLSize {
-        width: m_rows,
-        height: k_in / block_size,
-        depth: 1,
-    };
-    encoder.dispatch_thread_groups(grid, group);
+    encoder.dispatch_thread_groups(mtl2(m_rows, k_in / block_size), mtl2(block_size, 1));
     Ok(())
 }
 
@@ -112,17 +142,14 @@ pub fn call_trellis_prefill_mm(
     if m_rows == 0 || n_out == 0 || k_in == 0 {
         return Ok(());
     }
-    let name = match dtype {
-        DType::F32 => "trellis_prefill_mm_f32",
-        DType::F16 => "trellis_prefill_mm_f16",
-        DType::BF16 => "trellis_prefill_mm_bf16",
-        other => {
-            return Err(MetalKernelError::DTypeMismatch {
-                expected: vec![DType::F32, DType::F16, DType::BF16],
-                got: other,
-            })
-        }
-    };
+    let name = kernel_for_dtype(
+        dtype,
+        [
+            "trellis_prefill_mm_f32",
+            "trellis_prefill_mm_f16",
+            "trellis_prefill_mm_bf16",
+        ],
+    )?;
     let pipeline = kernels.load_pipeline(device, name)?;
     let encoder = ep.encoder();
     let encoder: &ComputeCommandEncoder = encoder.as_ref();
@@ -132,24 +159,82 @@ pub fn call_trellis_prefill_mm(
     encoder.set_input_buffer(2, Some(row_scales.0), row_scales.1);
     encoder.set_input_buffer(3, Some(codebook.0), codebook.1);
     encoder.set_output_buffer(4, Some(y), 0);
-    <u32 as EncoderParam>::set_param(encoder, 5, m_rows as u32);
-    <u32 as EncoderParam>::set_param(encoder, 6, n_out as u32);
-    <u32 as EncoderParam>::set_param(encoder, 7, k_in as u32);
-    <u32 as EncoderParam>::set_param(encoder, 8, tiles_k as u32);
-    <u32 as EncoderParam>::set_param(encoder, 9, mode_id);
+    set_u32_params(
+        encoder,
+        5,
+        &[
+            m_rows as u32,
+            n_out as u32,
+            k_in as u32,
+            tiles_k as u32,
+            mode_id,
+        ],
+    );
+    // 4 simdgroups (128 threads) per threadgroup; each computes a [16 x 32] output tile.
+    encoder.dispatch_thread_groups(mtl2(n_out.div_ceil(32), m_rows.div_ceil(16)), mtl2(32, 4));
+    Ok(())
+}
 
-    // 4 simdgroups (128 threads) per threadgroup; each threadgroup computes a [16 x 32] output tile.
-    let group = MTLSize {
-        width: 32,
-        height: 4,
-        depth: 1,
-    };
-    let grid = MTLSize {
-        width: n_out.div_ceil(32),
-        height: m_rows.div_ceil(16),
-        depth: 1,
-    };
-    encoder.dispatch_thread_groups(grid, group);
+/// Low-level Metal encoder dispatch for `trellis_moe_decode_mv_{f32,f16,bf16}`.
+#[allow(clippy::too_many_arguments)]
+pub fn call_trellis_moe_decode_mv(
+    device: &Device,
+    ep: impl EncoderProvider,
+    kernels: &Kernels,
+    dtype: DType,
+    x: (&Buffer, usize),
+    packed_tiles: (&Buffer, usize),
+    row_scales: (&Buffer, usize),
+    codebook: (&Buffer, usize),
+    expert_ids: (&Buffer, usize),
+    y: &Buffer,
+    total_slots: usize,
+    topk: usize,
+    num_experts: usize,
+    n_out: usize,
+    k_in: usize,
+    tiles_n: usize,
+    tiles_k: usize,
+    mode_id: u32,
+    input_per_slot: bool,
+    codebook_len: usize,
+) -> std::result::Result<(), MetalKernelError> {
+    if total_slots == 0 || n_out == 0 || k_in == 0 {
+        return Ok(());
+    }
+    let name = kernel_for_dtype(
+        dtype,
+        [
+            "trellis_moe_decode_mv_f32",
+            "trellis_moe_decode_mv_f16",
+            "trellis_moe_decode_mv_bf16",
+        ],
+    )?;
+    let pipeline = kernels.load_pipeline(device, name)?;
+    let encoder = ep.encoder();
+    let encoder: &ComputeCommandEncoder = encoder.as_ref();
+    encoder.set_compute_pipeline_state(&pipeline);
+    encoder.set_input_buffer(0, Some(x.0), x.1);
+    encoder.set_input_buffer(1, Some(packed_tiles.0), packed_tiles.1);
+    encoder.set_input_buffer(2, Some(row_scales.0), row_scales.1);
+    encoder.set_input_buffer(3, Some(codebook.0), codebook.1);
+    encoder.set_input_buffer(4, Some(expert_ids.0), expert_ids.1);
+    encoder.set_output_buffer(5, Some(y), 0);
+    let params = [
+        total_slots as u32,
+        topk as u32,
+        num_experts as u32,
+        n_out as u32,
+        k_in as u32,
+        tiles_n as u32,
+        tiles_k as u32,
+        mode_id,
+        u32::from(input_per_slot),
+        codebook_len as u32,
+    ];
+    set_u32_params(encoder, 6, &params);
+    // 4 simdgroups (128 threads) per threadgroup; each covers 16 output rows (1 N-tile).
+    encoder.dispatch_thread_groups(mtl2(tiles_n, total_slots), mtl2(32, 4));
     Ok(())
 }
 
@@ -216,47 +301,36 @@ pub fn trellis_fwht_metal(
     let encoder = dev.command_encoder()?;
     encoder.set_label("trellis-fwht");
 
-    if let Some(ref sc) = signs_c {
-        let (s_st, s_l) = sc.storage_and_layout();
-        let Storage::Metal(s_ms) = &*s_st else {
-            bail!("trellis_fwht_metal expected Metal storage for signs");
-        };
-        call_trellis_fwht(
-            dev.device(),
-            &encoder,
-            &Kernels::new(),
-            dtype,
-            (x_ms.buffer(), x_l.start_offset() * dtype.size_in_bytes()),
+    let signs_guard = signs_c.as_ref().map(|sc| sc.storage_and_layout());
+    let signs_arg = match signs_guard.as_ref() {
+        Some((s_st, s_l)) => {
+            let Storage::Metal(s_ms) = &**s_st else {
+                bail!("trellis_fwht_metal expected Metal storage for signs");
+            };
             Some((
                 s_ms.buffer(),
                 s_l.start_offset() * std::mem::size_of::<f32>(),
-            )),
-            &out_buf,
-            m_rows,
-            k_in,
-            block_size,
-            inverse,
-        )
-        .map_err(hanzo_ml::Error::wrap)?;
-    } else {
-        call_trellis_fwht(
-            dev.device(),
-            &encoder,
-            &Kernels::new(),
-            dtype,
-            (x_ms.buffer(), x_l.start_offset() * dtype.size_in_bytes()),
-            None,
-            &out_buf,
-            m_rows,
-            k_in,
-            block_size,
-            inverse,
-        )
-        .map_err(hanzo_ml::Error::wrap)?;
-    }
+            ))
+        }
+        None => None,
+    };
+    call_trellis_fwht(
+        dev.device(),
+        &encoder,
+        &Kernels::new(),
+        dtype,
+        (x_ms.buffer(), x_l.start_offset() * dtype.size_in_bytes()),
+        signs_arg,
+        &out_buf,
+        m_rows,
+        k_in,
+        block_size,
+        inverse,
+    )
+    .map_err(hanzo_ml::Error::wrap)?;
 
     drop(encoder);
-    drop(x_st);
+    drop((x_st, signs_guard));
 
     Ok(Tensor::from((
         Storage::Metal(MetalStorage::new(out_buf, dev, total_elems, dtype)),
@@ -264,22 +338,25 @@ pub fn trellis_fwht_metal(
     )))
 }
 
-/// Execute fused Metal decode matvec on already-rotated `x_2d [M, K]` (`F32 | F16 | BF16`).
-pub fn trellis_decode_mv_metal(x_2d: &Tensor, qt: &TrellisQuantizedTensor) -> Result<Tensor> {
+fn dispatch_single_trellis(
+    x_2d: &Tensor,
+    qt: &TrellisQuantizedTensor,
+    prefill: bool,
+) -> Result<Tensor> {
+    let op = if prefill {
+        "trellis_prefill_mm_metal"
+    } else {
+        "trellis_decode_mv_metal"
+    };
     let dtype = x_2d.dtype();
     if !matches!(dtype, DType::F32 | DType::F16 | DType::BF16) {
-        bail!("trellis_decode_mv_metal unsupported dtype {dtype:?}");
+        bail!("{op} unsupported dtype {dtype:?}");
     }
     let (m_rows, k_in) = x_2d.dims2()?;
     if k_in != qt.k_in {
-        bail!(
-            "trellis_decode_mv_metal K mismatch: x has {k_in}, weight expects {}",
-            qt.k_in
-        );
+        bail!("{op} K mismatch: x has {k_in}, weight expects {}", qt.k_in);
     }
-    let n_out = qt.n_out;
-    let tiles_k = qt.tiles_k();
-    let mode_id = qt.bits.mode_id();
+    let (n_out, tiles_k, mode_id) = (qt.n_out, qt.tiles_k(), qt.bits.mode_id());
 
     let x_c = x_2d.contiguous()?;
     let (x_st, x_l) = x_c.storage_and_layout();
@@ -290,38 +367,66 @@ pub fn trellis_decode_mv_metal(x_2d: &Tensor, qt: &TrellisQuantizedTensor) -> Re
     let (Storage::Metal(x_ms), Storage::Metal(t_ms), Storage::Metal(s_ms), Storage::Metal(c_ms)) =
         (&*x_st, &*t_st, &*s_st, &*c_st)
     else {
-        bail!("trellis_decode_mv_metal expected Metal storages");
+        bail!("{op} expected Metal storages");
     };
 
     let dev = x_ms.device().clone();
     let out_elems = m_rows * n_out;
-    let out_buf = dev.new_buffer(out_elems, dtype, "trellis-decode-mv-out")?;
+    let label = if prefill {
+        "trellis-prefill-mm"
+    } else {
+        "trellis-decode-mv"
+    };
+    let out_buf = dev.new_buffer(out_elems, dtype, label)?;
     let encoder = dev.command_encoder()?;
-    encoder.set_label("trellis-decode-mv");
+    encoder.set_label(label);
 
-    crate::metal_kernels::call_trellis_decode_mv(
-        dev.device(),
-        &encoder,
-        &Kernels::new(),
-        dtype,
-        (x_ms.buffer(), x_l.start_offset() * dtype.size_in_bytes()),
-        (t_ms.buffer(), t_l.start_offset()),
-        (
-            s_ms.buffer(),
-            s_l.start_offset() * std::mem::size_of::<f32>(),
-        ),
-        (
-            c_ms.buffer(),
-            c_l.start_offset() * std::mem::size_of::<f32>(),
-        ),
-        &out_buf,
-        m_rows,
-        n_out,
-        k_in,
-        tiles_k,
-        mode_id,
-    )
-    .map_err(hanzo_ml::Error::wrap)?;
+    let x_arg = (x_ms.buffer(), x_l.start_offset() * dtype.size_in_bytes());
+    let t_arg = (t_ms.buffer(), t_l.start_offset());
+    let s_arg = (
+        s_ms.buffer(),
+        s_l.start_offset() * std::mem::size_of::<f32>(),
+    );
+    let c_arg = (
+        c_ms.buffer(),
+        c_l.start_offset() * std::mem::size_of::<f32>(),
+    );
+    let res = if prefill {
+        call_trellis_prefill_mm(
+            dev.device(),
+            &encoder,
+            &Kernels::new(),
+            dtype,
+            x_arg,
+            t_arg,
+            s_arg,
+            c_arg,
+            &out_buf,
+            m_rows,
+            n_out,
+            k_in,
+            tiles_k,
+            mode_id,
+        )
+    } else {
+        crate::metal_kernels::call_trellis_decode_mv(
+            dev.device(),
+            &encoder,
+            &Kernels::new(),
+            dtype,
+            x_arg,
+            t_arg,
+            s_arg,
+            c_arg,
+            &out_buf,
+            m_rows,
+            n_out,
+            k_in,
+            tiles_k,
+            mode_id,
+        )
+    };
+    res.map_err(hanzo_ml::Error::wrap)?;
 
     drop(encoder);
     drop((x_st, t_st, s_st, c_st));
@@ -332,71 +437,153 @@ pub fn trellis_decode_mv_metal(x_2d: &Tensor, qt: &TrellisQuantizedTensor) -> Re
     )))
 }
 
+/// Execute fused Metal decode matvec on already-rotated `x_2d [M, K]` (`F32 | F16 | BF16`).
+pub fn trellis_decode_mv_metal(x_2d: &Tensor, qt: &TrellisQuantizedTensor) -> Result<Tensor> {
+    dispatch_single_trellis(x_2d, qt, false)
+}
+
 /// Execute zero-materialization Metal tiled prefill GEMM on already-rotated `x_2d [M, K]`
 /// (`F32 | F16 | BF16`) for arbitrary `M >= 1` without materializing `[N, K]` in memory.
 pub fn trellis_prefill_mm_metal(x_2d: &Tensor, qt: &TrellisQuantizedTensor) -> Result<Tensor> {
-    let dtype = x_2d.dtype();
+    dispatch_single_trellis(x_2d, qt, true)
+}
+
+/// Zero-host-sync indexed-expert MoE decode matvec on Apple Silicon Metal.
+/// Reads `expert_ids` directly on GPU (`[T * topk]`, `U32`/`I32`/`I64`) and executes all
+/// `T * topk` expert projections in a single Metal dispatch returning `[T * topk, N]`.
+#[allow(clippy::too_many_arguments)]
+pub fn trellis_moe_decode_mv_metal(
+    x_rot: &Tensor,
+    packed: &Tensor,
+    row_scales: &Tensor,
+    codebook: &Tensor,
+    expert_ids: &Tensor,
+    t_tokens: usize,
+    topk: usize,
+    n_out: usize,
+    k_in: usize,
+    bits: TrellisBits,
+    input_per_slot: bool,
+) -> Result<Tensor> {
+    let dtype = x_rot.dtype();
     if !matches!(dtype, DType::F32 | DType::F16 | DType::BF16) {
-        bail!("trellis_prefill_mm_metal unsupported dtype {dtype:?}");
+        bail!("trellis_moe_decode_mv_metal unsupported dtype {dtype:?}");
     }
-    let (m_rows, k_in) = x_2d.dims2()?;
-    if k_in != qt.k_in {
+    let total_slots = t_tokens * topk;
+    if total_slots == 0 || n_out == 0 || k_in == 0 {
+        return Tensor::zeros((total_slots, n_out), dtype, x_rot.device());
+    }
+    let expected_x_rows = if input_per_slot {
+        total_slots
+    } else {
+        t_tokens
+    };
+    let (x_rows, x_k) = x_rot.dims2()?;
+    if x_rows != expected_x_rows || x_k != k_in {
+        bail!("trellis_moe_decode_mv_metal x_rot ({x_rows}, {x_k}) != ({expected_x_rows}, {k_in})");
+    }
+
+    let tiles_n = n_out.div_ceil(TILE_DIM);
+    let tiles_k = k_in.div_ceil(TILE_DIM);
+    let expert_bytes = tiles_n * tiles_k * bits.tile_bytes();
+    if packed.dtype() != DType::U8 || packed.rank() < 2 {
         bail!(
-            "trellis_prefill_mm_metal K mismatch: x has {k_in}, weight expects {}",
-            qt.k_in
+            "trellis_moe_decode_mv_metal packed must be U8 rank >= 2, got {:?} {:?}",
+            packed.dtype(),
+            packed.dims()
         );
     }
-    let n_out = qt.n_out;
-    let tiles_k = qt.tiles_k();
-    let mode_id = qt.bits.mode_id();
+    let num_experts = packed.dim(0)?;
+    if num_experts == 0 || packed.elem_count() != num_experts * expert_bytes {
+        bail!(
+            "trellis_moe_decode_mv_metal packed elems {} != E({num_experts}) * {expert_bytes}",
+            packed.elem_count()
+        );
+    }
+    let (rs_e, rs_n) = row_scales.dims2()?;
+    if rs_e != num_experts || rs_n != n_out {
+        bail!(
+            "trellis_moe_decode_mv_metal row_scales ({rs_e}, {rs_n}) != ({num_experts}, {n_out})"
+        );
+    }
+    let codebook_len = codebook.elem_count();
+    if codebook_len < bits.codebook_levels() {
+        bail!(
+            "trellis_moe_decode_mv_metal codebook len {codebook_len} < {}",
+            bits.codebook_levels()
+        );
+    }
+    if expert_ids.elem_count() != total_slots {
+        bail!(
+            "trellis_moe_decode_mv_metal expert_ids len {} != {total_slots}",
+            expert_ids.elem_count()
+        );
+    }
 
-    let x_c = x_2d.contiguous()?;
-    let (x_st, x_l) = x_c.storage_and_layout();
-    let (t_st, t_l) = qt.tiles.storage_and_layout();
-    let (s_st, s_l) = qt.row_scales.storage_and_layout();
-    let (c_st, c_l) = qt.codebook.storage_and_layout();
-
-    let (Storage::Metal(x_ms), Storage::Metal(t_ms), Storage::Metal(s_ms), Storage::Metal(c_ms)) =
-        (&*x_st, &*t_st, &*s_st, &*c_st)
-    else {
-        bail!("trellis_prefill_mm_metal expected Metal storages");
+    let ids_c: Cow<'_, Tensor> = match expert_ids.dtype() {
+        DType::U32 | DType::I32 => as_contig(expert_ids)?,
+        DType::I64 => Cow::Owned(
+            expert_ids
+                .flatten_all()?
+                .to_dtype(DType::U32)?
+                .contiguous()?,
+        ),
+        other => {
+            bail!("trellis_moe_decode_mv_metal expert_ids dtype {other:?} must be U32/I32/I64")
+        }
     };
+    let (x_c, packed_c) = (as_contig(x_rot)?, as_contig(packed)?);
+    let (scales_c, cb_c) = (as_contig_f32(row_scales)?, as_contig_f32(codebook)?);
 
+    let (x_st, x_l) = x_c.storage_and_layout();
+    let (p_st, p_l) = packed_c.storage_and_layout();
+    let (s_st, s_l) = scales_c.storage_and_layout();
+    let (c_st, c_l) = cb_c.storage_and_layout();
+    let (id_st, id_l) = ids_c.storage_and_layout();
+    let (
+        Storage::Metal(x_ms),
+        Storage::Metal(p_ms),
+        Storage::Metal(s_ms),
+        Storage::Metal(c_ms),
+        Storage::Metal(id_ms),
+    ) = (&*x_st, &*p_st, &*s_st, &*c_st, &*id_st)
+    else {
+        bail!("trellis_moe_decode_mv_metal expected Metal storages for all tensors");
+    };
     let dev = x_ms.device().clone();
-    let out_elems = m_rows * n_out;
-    let out_buf = dev.new_buffer(out_elems, dtype, "trellis-prefill-mm-out")?;
+    let out_elems = total_slots * n_out;
+    let out_buf = dev.new_buffer(out_elems, dtype, "trellis-moe-decode-mv-out")?;
     let encoder = dev.command_encoder()?;
-    encoder.set_label("trellis-prefill-mm");
-
-    call_trellis_prefill_mm(
+    encoder.set_label("trellis-moe-decode-mv");
+    let f32_sz = std::mem::size_of::<f32>();
+    let u32_sz = std::mem::size_of::<u32>();
+    call_trellis_moe_decode_mv(
         dev.device(),
         &encoder,
         &Kernels::new(),
         dtype,
         (x_ms.buffer(), x_l.start_offset() * dtype.size_in_bytes()),
-        (t_ms.buffer(), t_l.start_offset()),
-        (
-            s_ms.buffer(),
-            s_l.start_offset() * std::mem::size_of::<f32>(),
-        ),
-        (
-            c_ms.buffer(),
-            c_l.start_offset() * std::mem::size_of::<f32>(),
-        ),
+        (p_ms.buffer(), p_l.start_offset()),
+        (s_ms.buffer(), s_l.start_offset() * f32_sz),
+        (c_ms.buffer(), c_l.start_offset() * f32_sz),
+        (id_ms.buffer(), id_l.start_offset() * u32_sz),
         &out_buf,
-        m_rows,
+        total_slots,
+        topk,
+        num_experts,
         n_out,
         k_in,
+        tiles_n,
         tiles_k,
-        mode_id,
+        bits.mode_id(),
+        input_per_slot,
+        codebook_len,
     )
     .map_err(hanzo_ml::Error::wrap)?;
-
     drop(encoder);
-    drop((x_st, t_st, s_st, c_st));
-
+    drop((x_st, p_st, s_st, c_st, id_st));
     Ok(Tensor::from((
         Storage::Metal(MetalStorage::new(out_buf, dev, out_elems, dtype)),
-        Shape::from((m_rows, n_out)),
+        Shape::from((total_slots, n_out)),
     )))
 }

@@ -20,6 +20,8 @@ pub mod codebook;
 pub mod cuda_ops;
 #[cfg(feature = "metal")]
 pub mod metal_ops;
+#[cfg(all(test, feature = "metal"))]
+mod moe_tests;
 pub mod ops;
 #[cfg(test)]
 mod tests;
@@ -31,6 +33,8 @@ pub use codebook::{
 };
 #[cfg(feature = "cuda")]
 pub use cuda_ops::{trellis_moe_decode_mv_cuda, trellis_prefill_mm_cuda};
+#[cfg(feature = "metal")]
+pub use metal_ops::trellis_moe_decode_mv_metal;
 pub use ops::{
     apply_hadamard_rotation, deterministic_hadamard_signs, trellis_dequantize,
     trellis_dequantize_rotated, trellis_matmul, trellis_quantize, TrellisQuantizedTensor,

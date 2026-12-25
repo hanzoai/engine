@@ -633,3 +633,210 @@ inline void trellis_prefill_mm_impl(
       m_rows, n_out, k_in, tiles_k, mode_id,
       tg_id, tid_in_tg, simd_gid);
 }
+
+// ============================================================================
+// Zero-host-sync indexed-expert MoE decode matvec (`trellis_moe_decode_mv_*`)
+// ============================================================================
+// Grid: (tiles_n, T * topk, 1), Threadgroup: (32, 4, 1) = 4 simdgroups (128 threads).
+// Each threadgroup computes one 16-row N-tile for one routed slot, reading
+// `e = expert_ids[slot]` directly on GPU and reusing register-cached `xv[16]`
+// across 4 contiguous tile rows per simdgroup.
+
+inline float trellis_dot_tile_row_cached(
+    const thread float *xv,
+    const device uchar *tile_row_ptr,
+    threadgroup const float *cb,
+    uint mode_id) {
+  float acc = 0.0f;
+  uint state = 0u;
+
+  if (mode_id == 0u) {
+    ulong word = load_le_bytes(tile_row_ptr, 6u);
+    for (uint c = 0u; c < 16u; ++c) {
+      uint sym = uint((word >> (3u * c)) & 7ul);
+      uint b = sym & 1u;
+      uint q = sym >> 1u;
+      uint coset = trellis_coset(state, b);
+      state = trellis_next_state(state, b);
+      acc += cb[q * 4u + coset] * xv[c];
+    }
+  } else if (mode_id == 1u) {
+    ulong word = load_le_bytes(tile_row_ptr, 7u);
+    for (uint p = 0u; p < 8u; ++p) {
+      uint sym = uint((word >> (7u * p)) & 0x7Ful);
+      uint b = sym & 1u;
+      uint q0 = (sym >> 1u) & 7u;
+      uint q1 = (sym >> 4u) & 7u;
+      uint coset = trellis_coset(state, b);
+      state = trellis_next_state(state, b);
+      uint ci = (coset >> 1u) & 1u;
+      uint cj = ((coset >> 1u) ^ (coset & 1u)) & 1u;
+      acc += cb[q0 * 2u + ci] * xv[2u * p] + cb[q1 * 2u + cj] * xv[2u * p + 1u];
+    }
+  } else if (mode_id == 2u) {
+    ulong word = load_le_bytes(tile_row_ptr, 8u);
+    for (uint c = 0u; c < 16u; ++c) {
+      uint sym = uint((word >> (4u * c)) & 0xFul);
+      uint b = sym & 1u;
+      uint q = sym >> 1u;
+      uint coset = trellis_coset(state, b);
+      state = trellis_next_state(state, b);
+      acc += cb[q * 4u + coset] * xv[c];
+    }
+  } else {
+    for (uint g = 0u; g < 4u; ++g) {
+      uint chunk = uint(tile_row_ptr[g * 3u]) |
+                   (uint(tile_row_ptr[g * 3u + 1u]) << 8u) |
+                   (uint(tile_row_ptr[g * 3u + 2u]) << 16u);
+      for (uint j = 0u; j < 4u; ++j) {
+        uint sym = (chunk >> (6u * j)) & 0x3Fu;
+        uint b = sym & 1u;
+        uint q = sym >> 1u;
+        uint coset = trellis_coset(state, b);
+        state = trellis_next_state(state, b);
+        acc += cb[q * 4u + coset] * xv[g * 4u + j];
+      }
+    }
+  }
+  return acc;
+}
+
+template <typename T>
+inline void trellis_moe_decode_mv_impl(
+    const device T *x,
+    const device uchar *packed_tiles,
+    const device float *row_scales,
+    const device float *codebook,
+    const device uint *expert_ids,
+    device T *y,
+    threadgroup float *cb_shared,
+    uint total_slots,
+    uint topk,
+    uint num_experts,
+    uint n_out,
+    uint k_in,
+    uint tiles_n,
+    uint tiles_k,
+    uint mode_id,
+    uint input_per_slot,
+    uint codebook_len,
+    uint3 tg_id,
+    uint tid_in_tg,
+    uint simd_gid,
+    uint simd_lid) {
+  if (tid_in_tg < 128u) {
+    cb_shared[tid_in_tg] = (tid_in_tg < codebook_len) ? codebook[tid_in_tg] : 0.0f;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  uint tn = tg_id.x;
+  uint slot = tg_id.y;
+  if (tn >= tiles_n || slot >= total_slots) {
+    return;
+  }
+
+  uint n_base = tn << 4u;
+  uint r0 = simd_gid << 2u;
+  bool valid0 = (n_base + r0 + 0u) < n_out;
+  if (!valid0) {
+    return;
+  }
+  bool valid1 = (n_base + r0 + 1u) < n_out;
+  bool valid2 = (n_base + r0 + 2u) < n_out;
+  bool valid3 = (n_base + r0 + 3u) < n_out;
+
+  uint e = expert_ids[slot];
+  if (e >= num_experts) {
+    if (simd_lid == 0u) {
+      ulong y_base = ulong(slot) * ulong(n_out) + ulong(n_base + r0);
+      y[y_base + 0u] = T(0.0f);
+      if (valid1) y[y_base + 1u] = T(0.0f);
+      if (valid2) y[y_base + 2u] = T(0.0f);
+      if (valid3) y[y_base + 3u] = T(0.0f);
+    }
+    return;
+  }
+
+  uint row_bytes = (mode_id == 0u) ? 6u : (mode_id == 1u) ? 7u : (mode_id == 2u) ? 8u : 12u;
+  uint tile_bytes = 16u * row_bytes;
+  ulong expert_packed_stride = ulong(tiles_n) * ulong(tiles_k) * ulong(tile_bytes);
+  const device uchar *expert_tiles = packed_tiles + ulong(e) * expert_packed_stride;
+  const device float *expert_scales = row_scales + ulong(e) * ulong(n_out);
+
+  uint x_row_idx = (input_per_slot != 0u) ? slot : (slot / topk);
+  const device T *x_row = x + ulong(x_row_idx) * ulong(k_in);
+
+  float acc0 = 0.0f;
+  float acc1 = 0.0f;
+  float acc2 = 0.0f;
+  float acc3 = 0.0f;
+
+  for (uint tk = simd_lid; tk < tiles_k; tk += 32u) {
+    uint k_base = tk << 4u;
+    float xv[16];
+    if (k_base + 16u <= k_in) {
+      for (uint c = 0u; c < 16u; ++c) {
+        xv[c] = float(x_row[k_base + c]);
+      }
+    } else {
+      for (uint c = 0u; c < 16u; ++c) {
+        xv[c] = (k_base + c < k_in) ? float(x_row[k_base + c]) : 0.0f;
+      }
+    }
+    ulong tile_off = (ulong(tn) * ulong(tiles_k) + ulong(tk)) * ulong(tile_bytes) +
+                     ulong(r0 * row_bytes);
+    const device uchar *row_ptr = expert_tiles + tile_off;
+    acc0 += trellis_dot_tile_row_cached(xv, row_ptr, cb_shared, mode_id);
+    if (valid1) acc1 += trellis_dot_tile_row_cached(xv, row_ptr + row_bytes, cb_shared, mode_id);
+    if (valid2) acc2 += trellis_dot_tile_row_cached(xv, row_ptr + 2u * row_bytes, cb_shared, mode_id);
+    if (valid3) acc3 += trellis_dot_tile_row_cached(xv, row_ptr + 3u * row_bytes, cb_shared, mode_id);
+  }
+
+  acc0 = simd_sum(acc0);
+  acc1 = simd_sum(acc1);
+  acc2 = simd_sum(acc2);
+  acc3 = simd_sum(acc3);
+
+  if (simd_lid == 0u) {
+    ulong y_base = ulong(slot) * ulong(n_out) + ulong(n_base + r0);
+    y[y_base + 0u] = T(acc0 * expert_scales[n_base + r0 + 0u]);
+    if (valid1) y[y_base + 1u] = T(acc1 * expert_scales[n_base + r0 + 1u]);
+    if (valid2) y[y_base + 2u] = T(acc2 * expert_scales[n_base + r0 + 2u]);
+    if (valid3) y[y_base + 3u] = T(acc3 * expert_scales[n_base + r0 + 3u]);
+  }
+}
+
+#define DEFINE_TRELLIS_MOE_DECODE_MV(NAME, T)                                     \
+  [[kernel]] void NAME(                                                           \
+      const device T *x [[buffer(0)]],                                            \
+      const device uchar *packed_tiles [[buffer(1)]],                             \
+      const device float *row_scales [[buffer(2)]],                               \
+      const device float *codebook [[buffer(3)]],                                 \
+      const device uint *expert_ids [[buffer(4)]],                                \
+      device T *y [[buffer(5)]],                                                  \
+      constant uint &total_slots [[buffer(6)]],                                   \
+      constant uint &topk [[buffer(7)]],                                          \
+      constant uint &num_experts [[buffer(8)]],                                   \
+      constant uint &n_out [[buffer(9)]],                                         \
+      constant uint &k_in [[buffer(10)]],                                         \
+      constant uint &tiles_n [[buffer(11)]],                                      \
+      constant uint &tiles_k [[buffer(12)]],                                      \
+      constant uint &mode_id [[buffer(13)]],                                      \
+      constant uint &input_per_slot [[buffer(14)]],                               \
+      constant uint &codebook_len [[buffer(15)]],                                 \
+      uint3 tg_id [[threadgroup_position_in_grid]],                               \
+      uint tid_in_tg [[thread_index_in_threadgroup]],                             \
+      uint simd_gid [[simdgroup_index_in_threadgroup]],                           \
+      uint simd_lid [[thread_index_in_simdgroup]]) {                              \
+    threadgroup float cb_shared[128];                                             \
+    trellis_moe_decode_mv_impl<T>(                                                \
+        x, packed_tiles, row_scales, codebook, expert_ids, y, cb_shared,          \
+        total_slots, topk, num_experts, n_out, k_in, tiles_n, tiles_k,            \
+        mode_id, input_per_slot, codebook_len, tg_id, tid_in_tg, simd_gid,        \
+        simd_lid);                                                                \
+  }
+
+DEFINE_TRELLIS_MOE_DECODE_MV(trellis_moe_decode_mv_f32, float)
+DEFINE_TRELLIS_MOE_DECODE_MV(trellis_moe_decode_mv_f16, half)
+DEFINE_TRELLIS_MOE_DECODE_MV(trellis_moe_decode_mv_bf16, bfloat16_t)
+#undef DEFINE_TRELLIS_MOE_DECODE_MV

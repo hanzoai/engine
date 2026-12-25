@@ -4,10 +4,16 @@
 use std::sync::{atomic::AtomicUsize, Arc};
 
 use hanzo_ml::{bail, DType, Device, IndexOp, Result, Shape, Tensor, D};
+#[cfg(any(feature = "metal", feature = "cuda"))]
+use hanzo_quant::trellis::apply_hadamard_rotation;
+#[cfg(feature = "cuda")]
+use hanzo_quant::trellis::trellis_moe_decode_mv_cuda;
+#[cfg(feature = "metal")]
+use hanzo_quant::trellis::trellis_moe_decode_mv_metal;
 pub use hanzo_quant::trellis::OqhResolvedModule;
 use hanzo_quant::trellis::{
     deterministic_hadamard_signs, trellis_dequantize, trellis_matmul, trellis_quantize,
-    TrellisConfig, TrellisLayer, TrellisQuantizedTensor, TILE_DIM,
+    TrellisBits, TrellisConfig, TrellisLayer, TrellisQuantizedTensor, TILE_DIM,
 };
 use hanzo_quant::{
     AfqLayer, IsqType, QuantMethod, QuantMethodConfig, QuantizeOntoGuard, QuantizedConfig,
@@ -108,11 +114,97 @@ fn signs_1d(
     Ok(Some(s))
 }
 
+/// Contiguous GPU-resident stacked trellis bank for homogeneous experts (`bits`, `n_out`,
+/// `k_in`, `hadamard_block`, `hadamard_signs`) enabling zero-host-sync Metal MoE dispatch.
+#[derive(Debug, Clone)]
+struct StackedTrellisBank {
+    packed: Tensor,
+    row_scales: Tensor,
+    codebook: Tensor,
+    hadamard_signs: Option<Tensor>,
+    bits: TrellisBits,
+    hadamard_block: usize,
+}
+
+impl StackedTrellisBank {
+    fn try_build(
+        experts: &[TrellisQuantizedTensor],
+        prestacked: Option<(Tensor, Tensor)>,
+        known_shared_signs: bool,
+    ) -> Result<Option<Self>> {
+        let Some(f) = experts.first() else {
+            return Ok(None);
+        };
+        let same_meta = experts[1..].iter().all(|q| {
+            q.bits == f.bits
+                && q.n_out == f.n_out
+                && q.k_in == f.k_in
+                && q.hadamard_block == f.hadamard_block
+                && q.device().same_device(f.device())
+                && q.signs.is_some() == f.signs.is_some()
+        });
+        if !same_meta {
+            return Ok(None);
+        }
+        if !known_shared_signs {
+            if let Some(ref s0) = f.signs {
+                let to_v = |t: &Tensor| {
+                    t.to_device(&Device::Cpu)?
+                        .to_dtype(DType::F32)?
+                        .flatten_all()?
+                        .to_vec1::<f32>()
+                };
+                let r0 = to_v(s0)?;
+                for q in &experts[1..] {
+                    if to_v(q.signs.as_ref().unwrap())? != r0 {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+        let e_cnt = experts.len();
+        let e_bytes = f.tiles_n() * f.tiles_k() * f.bits.tile_bytes();
+        let (packed, row_scales) = match prestacked {
+            Some((t, s)) => (
+                t.reshape((e_cnt, e_bytes))?.contiguous()?,
+                s.to_dtype(DType::F32)?
+                    .reshape((e_cnt, f.n_out))?
+                    .contiguous()?,
+            ),
+            None => {
+                let st = |g: fn(&TrellisQuantizedTensor) -> Tensor| {
+                    Tensor::stack(&experts.iter().map(g).collect::<Vec<_>>(), 0)
+                };
+                (
+                    st(|q| q.tiles.clone())?
+                        .reshape((e_cnt, e_bytes))?
+                        .contiguous()?,
+                    st(|q| q.row_scales.clone())?.contiguous()?,
+                )
+            }
+        };
+        let hadamard_signs = f
+            .signs
+            .as_ref()
+            .map(|s| s.to_dtype(DType::F32)?.contiguous())
+            .transpose()?;
+        Ok(Some(Self {
+            packed,
+            row_scales,
+            codebook: f.codebook.contiguous()?,
+            hadamard_signs,
+            bits: f.bits,
+            hadamard_block: f.hadamard_block,
+        }))
+    }
+}
+
 /// Stacked `[E, N, K]` routed MoE expert projection backed by per-expert Hadamard-rotated
 /// `TrellisQuantizedTensor`s. Implements [`QuantMethod`] (`gather_forward_raw`) for `FusedMoe`.
 #[derive(Debug, Clone)]
 pub struct TrellisExpertProj {
     experts: Vec<TrellisQuantizedTensor>,
+    stacked: Option<StackedTrellisBank>,
     n_out: usize,
     k_in: usize,
     dtype: DType,
@@ -124,8 +216,10 @@ impl TrellisExpertProj {
         let experts = (0..e_cnt)
             .map(|e| trellis_quantize(&weight.i(e)?.contiguous()?, &cfg))
             .collect::<Result<Vec<_>>>()?;
+        let stacked = StackedTrellisBank::try_build(&experts, None, true)?;
         Ok(Self {
             experts,
+            stacked,
             n_out,
             k_in,
             dtype: weight.dtype(),
@@ -145,7 +239,7 @@ impl TrellisExpertProj {
             k.div_ceil(TILE_DIM),
             c.bits.tile_bytes(),
         );
-        let stacked = per_expert
+        let stacked_raw = per_expert
             .is_none()
             .then(|| -> Result<_> {
                 let t = get_t(vb, (e_cnt, tn, tk, tb), "trellis_tiles", DType::U8)?;
@@ -170,7 +264,7 @@ impl TrellisExpertProj {
                     let sg = signs_1d(&p, k, &c, t.device())?;
                     (t, s, sg)
                 } else {
-                    let (tiles, scales, s2d, s1d) = stacked.as_ref().unwrap();
+                    let (tiles, scales, s2d, s1d) = stacked_raw.as_ref().unwrap();
                     let sg = s2d
                         .as_ref()
                         .map(|s| s.i(e)?.contiguous())
@@ -181,8 +275,14 @@ impl TrellisExpertProj {
                 TrellisQuantizedTensor::from_parts(t, s, sg, n, k, c.bits, c.hadamard_block)
             })
             .collect::<Result<Vec<_>>>()?;
+        let (prestacked, known_shared) = match stacked_raw {
+            Some((t, s, s2d, _)) => (Some((t, s)), s2d.is_none()),
+            None => (None, false),
+        };
+        let stacked = StackedTrellisBank::try_build(&experts, prestacked, known_shared)?;
         Ok(Self {
             experts,
+            stacked,
             n_out: n,
             k_in: k,
             dtype,
@@ -191,6 +291,9 @@ impl TrellisExpertProj {
 
     pub fn experts(&self) -> &[TrellisQuantizedTensor] {
         &self.experts
+    }
+    pub fn has_stacked_bank(&self) -> bool {
+        self.stacked.is_some()
     }
     pub fn effective_bpw(&self) -> f64 {
         let s: f64 = self.experts.iter().map(|e| e.effective_bpw()).sum();
@@ -219,6 +322,74 @@ impl TrellisExpertProj {
         if total == 0 {
             return Tensor::zeros((t_len, topk, self.n_out), a.dtype(), dev);
         }
+        #[cfg(any(feature = "metal", feature = "cuda"))]
+        if ((cfg!(feature = "metal") && dev.is_metal())
+            || (cfg!(feature = "cuda") && dev.is_cuda()))
+            && matches!(a.dtype(), DType::F32 | DType::F16 | DType::BF16)
+        {
+            if let Some(ref b) = self
+                .stacked
+                .as_ref()
+                .filter(|b| b.packed.device().same_device(dev))
+            {
+                let per_slot = slots_a != 1;
+                let a2 = a
+                    .reshape((if per_slot { total } else { t_len }, k_in))?
+                    .contiguous()?;
+                let xr = match b.hadamard_signs {
+                    Some(ref s) => apply_hadamard_rotation(&a2, s, b.hadamard_block, false)?,
+                    None => a2,
+                };
+                let id_f = indices.flatten_all()?;
+                let id_u = if id_f.dtype() == DType::U32 && id_f.is_contiguous() {
+                    id_f
+                } else {
+                    id_f.to_dtype(DType::U32)?.contiguous()?
+                };
+                let y = match dev {
+                    #[cfg(feature = "metal")]
+                    Device::Metal(_) => trellis_moe_decode_mv_metal(
+                        &xr,
+                        &b.packed,
+                        &b.row_scales,
+                        &b.codebook,
+                        &id_u,
+                        t_len,
+                        topk,
+                        self.n_out,
+                        self.k_in,
+                        b.bits,
+                        per_slot,
+                    )?,
+                    #[cfg(feature = "cuda")]
+                    Device::Cuda(_) => trellis_moe_decode_mv_cuda(
+                        &xr,
+                        &b.packed,
+                        &b.row_scales,
+                        &b.codebook,
+                        &id_u,
+                        t_len,
+                        topk,
+                        self.n_out,
+                        self.k_in,
+                        b.bits,
+                        per_slot,
+                    )?,
+                    _ => unreachable!(),
+                };
+                return y.reshape((t_len, topk, self.n_out));
+            }
+        }
+        self.routed_forward_per_expert(a, indices, (t_len, slots_a, k_in, topk))
+    }
+
+    fn routed_forward_per_expert(
+        &self,
+        a: &Tensor,
+        indices: &Tensor,
+        (t_len, slots_a, k_in, topk): (usize, usize, usize, usize),
+    ) -> Result<Tensor> {
+        let (dev, total) = (a.device(), t_len * topk);
         let iv = indices
             .to_dtype(DType::U32)?
             .flatten_all()?
@@ -231,27 +402,25 @@ impl TrellisExpertProj {
             }
             buckets[ei].push(slot);
         }
-        let rows = if slots_a == 1 { t_len } else { total };
-        let a_flat = a.reshape((rows, k_in))?.contiguous()?;
+        let a_flat = a
+            .reshape((if slots_a == 1 { t_len } else { total }, k_in))?
+            .contiguous()?;
         let (mut chunks, mut perm) = (Vec::new(), Vec::with_capacity(total));
         for (e, slots) in buckets.iter().enumerate().filter(|(_, s)| !s.is_empty()) {
             let src: Vec<u32> = slots
                 .iter()
                 .map(|&s| (if slots_a == 1 { s / topk } else { s }) as u32)
                 .collect();
-            let idx = Tensor::from_vec(src, (slots.len(),), dev)?;
-            let x_e = a_flat.index_select(&idx, 0)?.contiguous()?;
-            chunks.push(trellis_matmul(&x_e, &self.experts[e])?);
+            let x_e = a_flat.index_select(&Tensor::from_vec(src, (slots.len(),), dev)?, 0)?;
+            chunks.push(trellis_matmul(&x_e.contiguous()?, &self.experts[e])?);
             perm.extend_from_slice(slots);
         }
-        let packed = Tensor::cat(&chunks, 0)?;
         let mut inv = vec![0u32; total];
         for (pos, &orig) in perm.iter().enumerate() {
             inv[orig] = pos as u32;
         }
-        let inv_t = Tensor::from_vec(inv, (total,), dev)?;
-        packed
-            .index_select(&inv_t, 0)?
+        Tensor::cat(&chunks, 0)?
+            .index_select(&Tensor::from_vec(inv, (total,), dev)?, 0)?
             .reshape((t_len, topk, self.n_out))
     }
 }
@@ -641,6 +810,85 @@ mod tests {
             bref.gate_proj.routed_forward(&x.unsqueeze(1)?, &ids)?,
         );
         assert!(diff(&f32v(&gb.gather_forward(&x3, &ids)?)?, &f32v(&g0)?) < 1e-6);
+        assert!(b1.gate_proj.has_stacked_bank());
+        Ok(())
+    }
+
+    #[cfg(feature = "metal")]
+    #[test]
+    fn test_metal_trellis_expert_proj_stacked_parity_and_speedup() -> Result<()> {
+        use std::time::Instant;
+        let Ok(dev) = Device::new_metal(0) else {
+            return Ok(());
+        };
+        let chk = |p: &TrellisExpertProj, x: &Tensor, id: &Tensor, dims| -> Result<f32> {
+            let a = f32v(&p.gather_forward_raw(x, id)?)?;
+            let b = f32v(&p.routed_forward_per_expert(x, id, dims)?)?;
+            Ok(diff(&a, &b))
+        };
+        let (ep, tk, np, kp) = (16, 4, 128, 128);
+        let wp = mk(ep * np * kp, (ep, np, kp), 901, 1.0 / (kp as f32).sqrt())?.to_device(&dev)?;
+        let plans = [
+            TrellisBits::B3,
+            TrellisBits::B3_5,
+            TrellisBits::B4,
+            TrellisBits::B6,
+        ];
+        for bits in plans {
+            let cfg = TrellisConfig::new(bits).with_hadamard(64, 42);
+            let p = TrellisExpertProj::from_dense_stacked(&wp, cfg)?;
+            assert!(p.has_stacked_bank());
+            for t in [1usize, 4] {
+                let iv: Vec<u32> = (0..t * tk).map(|s| ((s * 3 + 1) % ep) as u32).collect();
+                let ids = Tensor::from_slice(&iv, (t, tk), &dev)?;
+                for sa in [1, tk] {
+                    let xf = mk(t * sa * kp, (t, sa, kp), 950 + t as u64, 1.0)?.to_device(&dev)?;
+                    for (dt, tol) in [(DType::F32, 1e-4), (DType::F16, 1e-2), (DType::BF16, 1e-2)] {
+                        let d = chk(&p, &xf.to_dtype(dt)?, &ids, (t, sa, kp, tk))?;
+                        assert!(d < tol, "bits={bits:?} T={t} sa={sa} dt={dt:?} diff={d}");
+                    }
+                }
+            }
+        }
+        let (ec, topk, n, k) = (64, 8, 1024, 1024);
+        let w = mk(ec * n * k, (ec, n, k), 7001, 1.0 / (k as f32).sqrt())?.to_device(&dev)?;
+        let proj = TrellisExpertProj::from_dense_stacked(
+            &w,
+            TrellisConfig::new(TrellisBits::B3_5).with_hadamard(128, 7),
+        )?;
+        let xg = mk(k, (1, 1, k), 7002, 1.0)?
+            .to_dtype(DType::F16)?
+            .to_device(&dev)?;
+        let xd = mk(topk * k, (1, topk, k), 7003, 1.0)?
+            .to_dtype(DType::F16)?
+            .to_device(&dev)?;
+        let ids = Tensor::from_slice(&[2u32, 9, 17, 23, 31, 42, 51, 60], (1, topk), &dev)?;
+        let (dg, dd) = (
+            chk(&proj, &xg, &ids, (1, 1, k, topk))?,
+            chk(&proj, &xd, &ids, (1, topk, k, topk))?,
+        );
+        assert!(dg < 1e-2 && dd < 1e-2, "bench diff gate={dg} down={dd}");
+        dev.synchronize()?;
+        let bench = |f: &dyn Fn() -> Result<Tensor>| -> Result<f64> {
+            let t0 = Instant::now();
+            for _ in 0..30 {
+                let _ = f()?;
+            }
+            dev.synchronize()?;
+            Ok(t0.elapsed().as_secs_f64() * 1e3 / 30.0)
+        };
+        let (gf, go) = (
+            bench(&|| proj.gather_forward_raw(&xg, &ids))?,
+            bench(&|| proj.routed_forward_per_expert(&xg, &ids, (1, 1, k, topk)))?,
+        );
+        let (df, do_) = (
+            bench(&|| proj.gather_forward_raw(&xd, &ids))?,
+            bench(&|| proj.routed_forward_per_expert(&xd, &ids, (1, topk, k, topk)))?,
+        );
+        eprintln!(
+            "[metal trellis moe bench E={ec} topk={topk} N={n} K={k} T=1 B3_5 F16] gate/up: stacked={gf:.3}ms vs old={go:.3}ms ({:.2}x, diff={dg:.2e}) | down: stacked={df:.3}ms vs old={do_:.3}ms ({:.2}x, diff={dd:.2e})",
+            go / gf.max(1e-6), do_ / df.max(1e-6),
+        );
         Ok(())
     }
 }
