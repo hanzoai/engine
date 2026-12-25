@@ -388,9 +388,6 @@ impl Weights {
     pub(crate) fn k(&self) -> usize {
         self.k
     }
-    pub(crate) fn dtype(&self) -> DType {
-        self.dtype
-    }
 
     /// `scale` is the checkpoint's E4M3 block scale [N, K/16], `weight_global`
     /// its `weight_scale_2`, `activation_scale` its calibrated `input_scale`.
@@ -755,49 +752,51 @@ pub(crate) fn quantize_activations_cuda(
     let a_scale_bytes = unsafe { nvfp4_quantize_scale_bytes(m as i32, k as i32) };
     let a_scale = dev.alloc_zeros::<u8>(a_scale_bytes)?;
 
-    let x_contig = x.contiguous()?;
-    let x_storage = x_contig.storage_and_layout().0;
-    let (a_ptr, _a_guard) = slice_ptr(&a_packed, 0);
-    let (as_ptr, _as_guard) = slice_ptr(&a_scale, 0);
+    {
+        let x_contig = x.contiguous()?;
+        let x_storage = x_contig.storage_and_layout().0;
+        let (a_ptr, _a_guard) = slice_ptr(&a_packed, 0);
+        let (as_ptr, _as_guard) = slice_ptr(&a_scale, 0);
 
-    match dtype {
-        DType::BF16 => {
-            let s = match &*x_storage {
-                Storage::Cuda(s) => s.as_cuda_slice::<bf16>()?,
-                _ => hanzo_ml::bail!("Expected CUDA storage for NVFP4 activations"),
-            };
-            let (x_ptr, _x_guard) = slice_ptr(s, x_contig.layout().start_offset());
-            unsafe {
-                nvfp4_quantize_activations_bf16(
-                    x_ptr as *const bf16,
-                    a_ptr as *mut u8,
-                    as_ptr as *mut u8,
-                    m as i32,
-                    k as i32,
-                    input_scale,
-                    cu_stream,
-                )
-            };
+        match dtype {
+            DType::BF16 => {
+                let s = match &*x_storage {
+                    Storage::Cuda(s) => s.as_cuda_slice::<bf16>()?,
+                    _ => hanzo_ml::bail!("Expected CUDA storage for NVFP4 activations"),
+                };
+                let (x_ptr, _x_guard) = slice_ptr(s, x_contig.layout().start_offset());
+                unsafe {
+                    nvfp4_quantize_activations_bf16(
+                        x_ptr as *const bf16,
+                        a_ptr as *mut u8,
+                        as_ptr as *mut u8,
+                        m as i32,
+                        k as i32,
+                        input_scale,
+                        cu_stream,
+                    )
+                };
+            }
+            DType::F16 => {
+                let s = match &*x_storage {
+                    Storage::Cuda(s) => s.as_cuda_slice::<f16>()?,
+                    _ => hanzo_ml::bail!("Expected CUDA storage for NVFP4 activations"),
+                };
+                let (x_ptr, _x_guard) = slice_ptr(s, x_contig.layout().start_offset());
+                unsafe {
+                    nvfp4_quantize_activations_f16(
+                        x_ptr as *const f16,
+                        a_ptr as *mut u8,
+                        as_ptr as *mut u8,
+                        m as i32,
+                        k as i32,
+                        input_scale,
+                        cu_stream,
+                    )
+                };
+            }
+            other => hanzo_ml::bail!("quantize_activations_cuda supports BF16/F16, got {other:?}"),
         }
-        DType::F16 => {
-            let s = match &*x_storage {
-                Storage::Cuda(s) => s.as_cuda_slice::<f16>()?,
-                _ => hanzo_ml::bail!("Expected CUDA storage for NVFP4 activations"),
-            };
-            let (x_ptr, _x_guard) = slice_ptr(s, x_contig.layout().start_offset());
-            unsafe {
-                nvfp4_quantize_activations_f16(
-                    x_ptr as *const f16,
-                    a_ptr as *mut u8,
-                    as_ptr as *mut u8,
-                    m as i32,
-                    k as i32,
-                    input_scale,
-                    cu_stream,
-                )
-            };
-        }
-        other => hanzo_ml::bail!("quantize_activations_cuda supports BF16/F16, got {other:?}"),
     }
 
     let activation_global = match activation_global_hint {
