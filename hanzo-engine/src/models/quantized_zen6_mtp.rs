@@ -50,7 +50,7 @@ pub(crate) enum EntryProj {
     /// Fused `[H, 2H]` projection (`eh_proj` in GGUF or `fc` in fused safetensors checkpoints).
     Fused(Arc<dyn QuantMethod>),
     /// Split `[H, H]` embedding + `[H, H]` hidden projections (`mtp.fc_embedding` + `mtp.fc_hidden`
-    /// in Hugging Face Qwen4 / Zen 7 safetensors checkpoints).
+    /// in Hugging Face Zen 7 safetensors checkpoints).
     Split {
         embedding: Arc<dyn QuantMethod>,
         hidden: Arc<dyn QuantMethod>,
@@ -526,7 +526,7 @@ impl ModelWeights {
     }
 }
 
-/// Zen 6 / Zen 7 (Qwen3.8-Flash-Next / Qwen4) is self-speculative: its MTP head ships either
+/// Zen 6 / Zen 7 (Qwen3.8-Flash-Next) is self-speculative: its MTP head ships either
 /// embedded in its safetensors snapshot (`mtp.*` / `model.mtp.*`), as a standalone safetensors
 /// directory/file, or as a companion GGUF. This impl is the one place that knowledge lives.
 impl SelfSpeculative for ModelWeights {

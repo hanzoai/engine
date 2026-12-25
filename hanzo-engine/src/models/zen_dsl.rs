@@ -1,4 +1,4 @@
-//! Canonical Hanzo DSL dispatch hub for Zen / Qwen3.5 / Qwen4 hybrid transformer models.
+//! Canonical Hanzo DSL dispatch hub for Zen 6 / Zen 7 / Qwen3.5 hybrid transformer models.
 //!
 //! Centralizes:
 //! - Re-exports of the canonical `hanzo-ml` fused DSL operators (`zen7`, `moe_grouped`,
@@ -115,6 +115,14 @@ pub(crate) fn qmatmul_moe_dims_and_format(
         }
         #[cfg(feature = "wgpu")]
         QMatMul::WgpuQuant { qtensor, dtype, .. } => {
+            let (e, inter) = match qtensor.shape().dims3() {
+                Ok((e, n, _k)) => (e.max(1), n.max(1)),
+                Err(_) => (fallback_experts.max(1), fallback_inter.max(1)),
+            };
+            (e, inter, ggml_dtype_to_quant_format(*dtype))
+        }
+        #[cfg(feature = "rocm")]
+        QMatMul::RocmQuant { qtensor, dtype, .. } => {
             let (e, inter) = match qtensor.shape().dims3() {
                 Ok((e, n, _k)) => (e.max(1), n.max(1)),
                 Err(_) => (fallback_experts.max(1), fallback_inter.max(1)),

@@ -296,7 +296,7 @@ fn test_trellis_layer_forward_parity_decode_and_prefill() -> Result<()> {
 
 #[test]
 fn test_omlx_oqh_v2_config_deserialization() -> Result<()> {
-    // Realistic omlx_oqh v2 mixed-precision plan (modeled on Qwen4-35B-A3B-Unbound-oQ3h-mtp):
+    // Realistic omlx_oqh v2 mixed-precision plan (modeled on Zen7-35B-A3B-Unbound-oQ3h-mtp):
     // 3-bit, 3.5-bit, 4-bit, 6-bit trellis + 4/6/8-bit affine fallbacks + unquantized exclusions.
     let json = r#"{
         "quant_method": "omlx_oqh",

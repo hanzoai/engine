@@ -1,5 +1,5 @@
 //! End-to-end `omlx_oqh` v2 Hadamard-rotated trellis checkpoint loader and routed MoE
-//! expert bank for Zen 6 / Zen 7 / Qwen4 checkpoints.
+//! expert bank for Zen 6 / Zen 7 checkpoints.
 
 use std::sync::{atomic::AtomicUsize, Arc};
 
