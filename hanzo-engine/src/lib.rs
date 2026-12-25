@@ -57,6 +57,7 @@ pub use metal::moe::{
 mod model_loader;
 mod moe;
 mod ops;
+pub mod deterministic;
 pub mod poi;
 pub mod poi_forward;
 pub mod poi_graph;
