@@ -29,6 +29,8 @@ pub use codebook::{
     unpack_tile_16x16, unpack_tile_row, viterbi_quantize_row16, TrellisBits, CODEBOOK_SIZE,
     TILE_DIM, TILE_ELEMS,
 };
+#[cfg(feature = "cuda")]
+pub use cuda_ops::{trellis_moe_decode_mv_cuda, trellis_prefill_mm_cuda};
 pub use ops::{
     apply_hadamard_rotation, deterministic_hadamard_signs, trellis_dequantize,
     trellis_dequantize_rotated, trellis_matmul, trellis_quantize, TrellisQuantizedTensor,

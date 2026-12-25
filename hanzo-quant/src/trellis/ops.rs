@@ -511,6 +511,10 @@ pub fn trellis_matmul(x: &Tensor, qt: &TrellisQuantizedTensor) -> Result<Tensor>
         {
             crate::trellis::cuda_ops::trellis_decode_mv_cuda(&x_rot, qt)?
         }
+        #[cfg(feature = "cuda")]
+        Device::Cuda(_) if matches!(x_rot.dtype(), DType::F32 | DType::F16 | DType::BF16) => {
+            crate::trellis::cuda_ops::trellis_prefill_mm_cuda(&x_rot, qt)?
+        }
         #[cfg(feature = "metal")]
         Device::Metal(_)
             if m_rows <= crate::trellis::metal_ops::METAL_DECODE_MAX_M

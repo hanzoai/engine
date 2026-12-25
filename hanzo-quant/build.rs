@@ -233,6 +233,8 @@ fn main() -> Result<(), String> {
 
         println!("cargo:rerun-if-changed=build.rs");
         println!("cargo:rerun-if-changed=kernels/trellis/trellis.cu");
+        println!("cargo:rerun-if-changed=kernels/trellis/trellis_moe.cu");
+        println!("cargo:rerun-if-changed=kernels/trellis/trellis_common.cuh");
         println!("cargo:rerun-if-env-changed=CUDA_NVCC_FLAGS");
         ensure_real_nvcc();
         let build_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
