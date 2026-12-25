@@ -26,6 +26,7 @@ use crate::{
     models::gdn::{
         forward_pooled, GatedDeltaNet, GdnConfig, GdnLayerCache, GdnWeightMode, PoolSlots,
     },
+    models::zen6_loop::{self, Zen6Loop, Zen6LoopShape, Zen6Looped},
     paged_attention::{
         AttentionImplementation, KvLayers, ModelConfigLike, ModelConfigMetadata, PagedAttention,
     },
@@ -33,6 +34,7 @@ use crate::{
         text_models_inputs_processor::{FlashParams, PagedAttentionInputMetadata},
         EitherCache, IsqModel, KvCache, ModelForwardContext, NormalLoadingMetadata,
     },
+    recurrence,
     utils::{progress::NiceProgressBar, unvarbuilder::UnVarBuilder},
 };
 
@@ -646,6 +648,9 @@ pub struct Qwen3_5TextModel {
     layers: Vec<DecoderLayer>,
     layer_types: Vec<LayerType>,
     kv_layers: Vec<usize>,
+    kv_ordinals: Vec<Option<usize>>,
+    recurrent_cfg: RecurrentLayerConfig,
+    looped: Option<Zen6Looped>,
     mapper: Box<dyn DeviceMapper + Send + Sync>,
     lm_head: Arc<dyn QuantMethod>,
     pub(super) cache: EitherCache,
@@ -857,20 +862,21 @@ impl Qwen3_5TextModel {
             })
             .collect();
 
+        let recurrent_cfg = RecurrentLayerConfig {
+            conv_dim: cfg.linear_conv_dim(),
+            conv_width: cfg.linear_conv_kernel_dim,
+            state_dims: vec![
+                cfg.linear_num_value_heads,
+                cfg.linear_key_head_dim,
+                cfg.linear_value_head_dim,
+            ],
+            conv_dtype: vb_m.dtype(),
+            state_dtype: DType::F32,
+        };
         let hybrid_cache_config = HybridCacheConfig::uniform(
             pipeline_layer_types,
             cfg.max_position_embeddings,
-            RecurrentLayerConfig {
-                conv_dim: cfg.linear_conv_dim(),
-                conv_width: cfg.linear_conv_kernel_dim,
-                state_dims: vec![
-                    cfg.linear_num_value_heads,
-                    cfg.linear_key_head_dim,
-                    cfg.linear_value_head_dim,
-                ],
-                conv_dtype: vb_m.dtype(),
-                state_dtype: DType::F32,
-            },
+            recurrent_cfg.clone(),
         );
 
         let pipeline_cache = Arc::new(Mutex::new(
@@ -879,12 +885,19 @@ impl Qwen3_5TextModel {
             )?,
         ));
 
+        let kv_ordinals = zen6_loop::kv_ordinals(layer_types.len(), None, |i| {
+            matches!(layer_types[i], LayerType::FullAttention)
+        });
+
         Ok(Self {
             embed_tokens,
             norm,
             layers,
             layer_types: layer_types.clone(),
             kv_layers: cfg.attention_layers(),
+            kv_ordinals,
+            recurrent_cfg,
+            looped: None,
             lm_head,
             cache: EitherCache::Hybrid(pipeline_cache),
             max_seq_len: cfg.max_position_embeddings,
@@ -915,6 +928,83 @@ impl Qwen3_5TextModel {
 
     pub(super) fn model_config_like(&self) -> Arc<dyn ModelConfigLike + Send + Sync> {
         Arc::new(KvLayers::new(self.cfg.clone(), self.kv_layers.clone()))
+    }
+
+    pub(super) fn attach_loop_from_dir(&mut self, dir: &std::path::Path) -> Result<bool> {
+        let Some(lc) = zen6_loop::discover_in_dir(dir)? else {
+            return Ok(false);
+        };
+        let path = dir.join(&lc.weights_file);
+        if !path.is_file() {
+            return Ok(false);
+        }
+        let limits = zen6_loop::resolve_pass_limits(true)?;
+        self.attach_loop_with_config(&path, &lc, limits)
+    }
+
+    fn attach_loop_with_config(
+        &mut self,
+        path: &std::path::Path,
+        lc: &zen6_loop::Zen6LoopConfig,
+        limits: recurrence::Limits,
+    ) -> Result<bool> {
+        if limits.max <= 1 {
+            return Ok(false);
+        }
+        let shape = Zen6LoopShape {
+            hidden: self.cfg.hidden_size,
+            layers: self.layers.len(),
+        };
+        let mixer = Zen6Loop::load(path, lc, shape, &self.device)?.with_max_passes(limits.max);
+        let unroll = recurrence::Unroll::new(
+            self.layers.len(),
+            lc.core_start,
+            lc.core_end,
+            limits.max,
+        )?;
+        let is_attn = |i: usize| matches!(self.layer_types[i], LayerType::FullAttention);
+        let hybrid = zen6_loop::build_unrolled_hybrid_cache(
+            &unroll,
+            is_attn,
+            self.max_seq_len,
+            self.recurrent_cfg.clone(),
+            &self.device,
+        )?;
+        self.cache = EitherCache::Hybrid(Arc::new(Mutex::new(hybrid)));
+        self.kv_layers = unroll.expand(&is_attn);
+        self.kv_ordinals = zen6_loop::kv_ordinals(self.layers.len(), Some(&unroll), is_attn);
+        self.cfg.num_layers = unroll.total();
+        tracing::info!(
+            "Attached zen6_loop: span={}..{} rank={} trained_passes={} max_passes={} cache_layers={}",
+            lc.core_start,
+            lc.core_end,
+            lc.rank,
+            mixer.trained_passes(),
+            limits.max,
+            unroll.total()
+        );
+        self.looped = Some(Zen6Looped {
+            mixer,
+            unroll,
+            limits,
+        });
+        Ok(true)
+    }
+
+    pub(super) fn recurrence_limits(&self) -> Option<recurrence::Limits> {
+        self.looped.as_ref().map(|l| l.limits)
+    }
+
+    pub(super) fn recurrence_trained_passes(&self) -> Option<usize> {
+        self.looped.as_ref().map(|l| l.mixer.trained_passes())
+    }
+
+    pub(super) fn recurrence_span_layers(&self) -> Option<usize> {
+        self.looped.as_ref().map(|l| l.mixer.span_layers())
+    }
+
+    pub(super) fn expand_layer_devices(&self, base: &[Option<Device>]) -> Vec<Option<Device>> {
+        zen6_loop::expand_layer_devices(self.looped.as_ref(), base)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -990,28 +1080,40 @@ impl Qwen3_5TextModel {
 
         let capture_layers = self.spec_capture.layers_for(seqlen_offsets.len());
         let mut captured: Vec<Tensor> = Vec::with_capacity(capture_layers.len());
-        // The paged cache holds one K/V pair per attention layer, so an attention layer reads it
-        // at its ordinal among attention layers, not at its decoder index.
-        let mut kv_layer = 0;
-        for (i, layer) in self.layers.iter().enumerate() {
-            xs = self.mapper.map(xs, i)?;
+        let rows = zen6_loop::row_passes(self.looped.as_ref(), ctx.passes(), b_sz)?;
+        let top = rows.iter().copied().max().unwrap_or(1);
 
-            match &self.layer_types[i] {
+        let mut run_layer = |layer_idx: usize,
+                             cache_idx: usize,
+                             is_pass0: bool,
+                             mut h: Tensor|
+         -> Result<Tensor> {
+            let layer = &self.layers[layer_idx];
+            h = self.mapper.map(h, layer_idx)?;
+            match &self.layer_types[layer_idx] {
                 LayerType::FullAttention => {
-                    if let Some(HybridLayerCache::Attention(kv_cache)) = hybrid_cache.get_mut(i) {
-                        xs = layer.forward_attention(
-                            &xs,
-                            &attention_mask.get(xs.device()),
+                    let kv_layer = self.kv_ordinals[cache_idx].ok_or_else(|| {
+                        hanzo_ml::Error::msg(format!(
+                            "Hybrid cache layer {cache_idx} missing attention kv ordinal."
+                        ))
+                    })?;
+                    if let Some(HybridLayerCache::Attention(kv_cache)) =
+                        hybrid_cache.get_mut(cache_idx)
+                    {
+                        h = layer.forward_attention(
+                            &h,
+                            &attention_mask.get(h.device()),
                             &cos_sin,
                             kv_cache,
                             ctx.paged_layer(kv_layer),
                             ctx.flash_params(),
                         )?;
                     }
-                    kv_layer += 1;
                 }
                 LayerType::LinearAttention => {
-                    if let Some(HybridLayerCache::Recurrent(pool)) = hybrid_cache.get_mut(i) {
+                    if let Some(HybridLayerCache::Recurrent(pool)) =
+                        hybrid_cache.get_mut(cache_idx)
+                    {
                         if b_sz == 1 {
                             if let Some(slot) =
                                 state_indices_host.as_ref().and_then(|s| s.first().copied())
@@ -1020,16 +1122,16 @@ impl Qwen3_5TextModel {
                                     slot: slot as usize,
                                     offset: seqlen_offsets.first().copied().unwrap_or(0),
                                 };
-                                xs = forward_pooled(pool, slots, i, trail, |cache| {
-                                    layer.forward_linear(&xs, cache)
+                                h = forward_pooled(pool, slots, cache_idx, trail, |cache| {
+                                    layer.forward_linear(&h, cache)
                                 })?;
                             } else {
                                 let slots = PoolSlots::many(
                                     state_indices.as_ref(),
                                     state_indices_host.as_deref(),
                                 )?;
-                                xs = forward_pooled(pool, slots, i, trail, |cache| {
-                                    layer.forward_linear(&xs, cache)
+                                h = forward_pooled(pool, slots, cache_idx, trail, |cache| {
+                                    layer.forward_linear(&h, cache)
                                 })?;
                             }
                         } else {
@@ -1037,28 +1139,81 @@ impl Qwen3_5TextModel {
                                 state_indices.as_ref(),
                                 state_indices_host.as_deref(),
                             )?;
-                            xs = forward_pooled(pool, slots, i, trail, |cache| {
-                                layer.forward_linear(&xs, cache)
+                            h = forward_pooled(pool, slots, cache_idx, trail, |cache| {
+                                layer.forward_linear(&h, cache)
                             })?;
                         }
                     } else {
                         hanzo_ml::bail!(
-                            "Hybrid cache layer {i} is not recurrent for a linear-attention layer."
+                            "Hybrid cache layer {cache_idx} is not recurrent for a linear-attention layer."
                         );
                     }
                 }
             }
 
-            // Integrate DeepStack visual features when provided
-            if let (Some((idx, idx_expanded)), Some(deepstack)) =
-                (&deepstack_indices, deepstack_visual_embeds)
-            {
-                if i < deepstack.len() {
-                    xs = self.deepstack_process(xs, idx, idx_expanded, &deepstack[i])?;
+            if is_pass0 {
+                if let (Some((idx, idx_expanded)), Some(deepstack)) =
+                    (&deepstack_indices, deepstack_visual_embeds)
+                {
+                    if layer_idx < deepstack.len() {
+                        h = self.deepstack_process(h, idx, idx_expanded, &deepstack[layer_idx])?;
+                    }
+                }
+                if capture_layers.contains(&layer_idx) {
+                    captured.push(h.clone());
                 }
             }
-            if capture_layers.contains(&i) {
-                captured.push(xs.clone());
+            Ok(h)
+        };
+
+        if let Some(lp) = self.looped.as_ref().filter(|_| top > 1) {
+            let u = &lp.unroll;
+            for i in 0..u.start {
+                xs = run_layer(i, i, true, xs)?;
+            }
+            let adaptive_gate = zen6_loop::adaptive_gate_from_step();
+            let (states, mut trace) = recurrence::run_observed_adaptive(
+                Some(&lp.mixer),
+                u,
+                top,
+                xs,
+                adaptive_gate,
+                recurrence::step_observe(),
+                |call, h| run_layer(call.layer, call.cache, call.pass == 0, h),
+            )?;
+            let executed = trace.passes_executed;
+            trace.trained_passes = Some(lp.mixer.trained_passes());
+            recurrence::record_step_trace(trace);
+            xs = if executed < top {
+                let clamped: Vec<usize> = rows.iter().map(|&r| r.min(executed)).collect();
+                recurrence::select(&states, &clamped)?
+            } else {
+                recurrence::select(&states, &rows)?
+            };
+            for i in u.end..self.layers.len() {
+                xs = run_layer(i, i, true, xs)?;
+            }
+        } else {
+            let observe_t0 = (self.looped.is_some() && recurrence::step_observe())
+                .then(std::time::Instant::now);
+            for i in 0..self.layers.len() {
+                xs = run_layer(i, i, true, xs)?;
+            }
+            if let Some(t0) = observe_t0 {
+                recurrence::record_step_trace(recurrence::StepLapTrace {
+                    passes_requested: 1,
+                    passes_executed: 1,
+                    halted_early: false,
+                    adaptive_mode: recurrence::step_loop_mode() == recurrence::LoopMode::Adaptive,
+                    halt_threshold: None,
+                    trained_passes: self.looped.as_ref().map(|l| l.mixer.trained_passes()),
+                    laps: vec![recurrence::LapStat {
+                        pass: 0,
+                        delta_rms: None,
+                        cosine_sim: None,
+                        duration_ms: t0.elapsed().as_secs_f32() * 1000.0,
+                    }],
+                });
             }
         }
         if !capture_layers.is_empty() {

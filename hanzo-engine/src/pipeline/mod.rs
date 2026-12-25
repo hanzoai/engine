@@ -1384,6 +1384,11 @@ fn announce_forward<P: Pipeline + ?Sized>(
         || (single_chunk && step_policy.early_halt_rms.is_some());
     crate::policy::set_step_policy(step_policy);
     crate::recurrence::begin_step_observation_with_mode(allow_auto_halt, step_mode);
+    let step_passes: Vec<usize> = seq_indices
+        .iter()
+        .map(|&idx| input_seqs[idx].passes())
+        .collect();
+    crate::recurrence::set_step_passes(&step_passes);
     if pipeline.has_hybrid_cache() {
         let verify_len =
             crate::speculative::staging::staged_batch_width(input_seqs).map(|width| width + 1);

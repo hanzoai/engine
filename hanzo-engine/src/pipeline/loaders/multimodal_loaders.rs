@@ -144,6 +144,26 @@ pub trait MultimodalModel: IsqModel + AnyMoeBaseModelMixin + SpeculativeTargetMi
     fn supports_vulkan_decode_graphs(&self) -> bool {
         self.supports_cuda_decode_graphs()
     }
+    /// Attach optional recurrent span loop weights (`zen6_loop`) discovered in `dir`.
+    fn attach_loop_from_dir(&mut self, _dir: &std::path::Path) -> hanzo_ml::Result<bool> {
+        Ok(false)
+    }
+    /// Active recurrence pass limits when looped weights are attached.
+    fn recurrence_limits(&self) -> Option<crate::recurrence::Limits> {
+        None
+    }
+    /// Trained loop pass count when looped weights are attached.
+    fn recurrence_trained_passes(&self) -> Option<usize> {
+        None
+    }
+    /// Number of decoder layers inside the looped core span (`core_end - core_start`).
+    fn recurrence_span_layers(&self) -> Option<usize> {
+        None
+    }
+    /// Expand per-layer device assignments to cover extra recurrence cache banks.
+    fn expand_layer_devices(&self, layer_devices: &[Option<Device>]) -> Vec<Option<Device>> {
+        layer_devices.to_vec()
+    }
 }
 
 pub trait MultimodalModelLoader: IsqModelLoader + Send + Sync + DeviceMappedModelLoader {

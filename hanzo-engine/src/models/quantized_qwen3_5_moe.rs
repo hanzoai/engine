@@ -5480,6 +5480,12 @@ pub struct ModelWeights {
     mapper: Option<Box<dyn DeviceMapper + Send + Sync>>,
     dtype: DType,
     props: PropsGGUF,
+    recurrent_cfg: RecurrentLayerConfig,
+    kv_ordinals: Vec<Option<usize>>,
+    looped: Option<crate::models::zen6_loop::Zen6Looped>,
+    paged_meta: Option<
+        crate::paged_attention::KvLayers<crate::paged_attention::ModelConfigMetadata>,
+    >,
     /// Hidden-state capture for a parallel-block draft (DFlash). Off until a draft names layers.
     pub(crate) spec_capture: crate::speculative::HiddenPrefixCapture,
     /// What the MTP head reads from the last forward. Off by default.
@@ -5714,26 +5720,30 @@ impl ModelConfig::FromGGUF for ModelWeights {
                 LayerType::LinearAttention => HybridLayerType::Recurrent,
             })
             .collect();
+        let recurrent_cfg = RecurrentLayerConfig {
+            conv_dim,
+            conv_width: props.conv_kernel,
+            state_dims: vec![props.num_v_heads, props.head_k_dim, props.head_v_dim],
+            conv_dtype: dtype,
+            // The CUDA and ROCm fused GDN mixers mutate recurrent state in place as f32.
+            state_dtype: if device.is_rocm() || device.is_cuda() {
+                DType::F32
+            } else {
+                dtype
+            },
+        };
         let hybrid_cache_config = HybridCacheConfig::uniform(
             pipeline_layer_types,
             props.max_seq_len,
-            RecurrentLayerConfig {
-                conv_dim,
-                conv_width: props.conv_kernel,
-                state_dims: vec![props.num_v_heads, props.head_k_dim, props.head_v_dim],
-                conv_dtype: dtype,
-                // The CUDA and ROCm fused GDN mixers mutate recurrent state in place as f32.
-                state_dtype: if device.is_rocm() || device.is_cuda() {
-                    DType::F32
-                } else {
-                    dtype
-                },
-            },
+            recurrent_cfg.clone(),
         );
         let pipeline_cache = Arc::new(Mutex::new(
             HybridCache::new(hybrid_cache_config, device)
                 .map_err(|e| hanzo_ml::Error::Msg(format!("Failed to create hybrid cache: {e}")))?,
         ));
+        let kv_ordinals = crate::models::zen6_loop::kv_ordinals(layer_types.len(), None, |i| {
+            matches!(layer_types[i], LayerType::FullAttention)
+        });
 
         Ok(Self {
             tok_embeddings,
@@ -5753,6 +5763,10 @@ impl ModelConfig::FromGGUF for ModelWeights {
             mapper: Some(mapper),
             dtype,
             props,
+            recurrent_cfg,
+            kv_ordinals,
+            looped: None,
+            paged_meta: None,
             spec_capture: crate::speculative::HiddenPrefixCapture::default(),
             last_spec: Mutex::new(None),
             store_spec: AtomicBool::new(false),
@@ -5762,12 +5776,147 @@ impl ModelConfig::FromGGUF for ModelWeights {
 }
 
 impl ModelWeights {
+    pub fn attach_loop_from_dir(&mut self, dir: &std::path::Path) -> Result<bool> {
+        let Some(lc) = crate::models::zen6_loop::discover_in_dir(dir)? else {
+            return Ok(false);
+        };
+        let path = dir.join(&lc.weights_file);
+        if !path.is_file() {
+            return Ok(false);
+        }
+        let limits = crate::models::zen6_loop::resolve_pass_limits(true)?;
+        self.attach_loop_with_config(&path, &lc, limits)
+    }
+
+    pub fn attach_loop_from_dir_with_limits(
+        &mut self,
+        dir: &std::path::Path,
+        limits: crate::recurrence::Limits,
+    ) -> Result<bool> {
+        if limits.max <= 1 {
+            return Ok(false);
+        }
+        let Some(lc) = crate::models::zen6_loop::discover_in_dir(dir)? else {
+            hanzo_ml::bail!(
+                "no zen6_loop config found in {} for max_passes={}",
+                dir.display(),
+                limits.max
+            );
+        };
+        let path = dir.join(&lc.weights_file);
+        self.attach_loop_with_config(&path, &lc, limits)
+    }
+
+    fn attach_loop_with_config(
+        &mut self,
+        path: &std::path::Path,
+        lc: &crate::models::zen6_loop::Zen6LoopConfig,
+        limits: crate::recurrence::Limits,
+    ) -> Result<bool> {
+        if limits.max <= 1 {
+            return Ok(false);
+        }
+        let shape = crate::models::zen6_loop::Zen6LoopShape {
+            hidden: self.props.embedding_length,
+            layers: self.layers.len(),
+        };
+        let mixer = crate::models::zen6_loop::Zen6Loop::load(path, lc, shape, &self.device)?
+            .with_max_passes(limits.max);
+        let unroll = crate::recurrence::Unroll::new(
+            self.layers.len(),
+            lc.core_start,
+            lc.core_end,
+            limits.max,
+        )?;
+        let is_attn = |i: usize| matches!(self.layer_types[i], LayerType::FullAttention);
+        let hybrid = crate::models::zen6_loop::build_unrolled_hybrid_cache(
+            &unroll,
+            is_attn,
+            self.max_seq_len,
+            self.recurrent_cfg.clone(),
+            &self.device,
+        )?;
+        self.cache = EitherCache::Hybrid(Arc::new(Mutex::new(hybrid)));
+        let attention_layers = unroll.expand(&is_attn);
+        self.kv_ordinals =
+            crate::models::zen6_loop::kv_ordinals(self.layers.len(), Some(&unroll), is_attn);
+        self.paged_meta = Some(crate::paged_attention::KvLayers::new(
+            crate::paged_attention::ModelConfigMetadata {
+                max_seq_len: self.props.max_seq_len,
+                num_layers: unroll.total(),
+                hidden_size: self.props.embedding_length,
+                num_kv_heads: self.props.head_count_kv,
+                num_attn_heads: self.props.head_count,
+                sliding_window: None,
+                k_head_dim: self.props.head_dim,
+                v_head_dim: self.props.head_dim,
+                kv_cache_layout: crate::paged_attention::KvCacheLayout::Standard,
+            },
+            attention_layers,
+        ));
+        tracing::info!(
+            "Attached zen6_loop (GGUF): span={}..{} rank={} trained_passes={} max_passes={} cache_layers={}",
+            lc.core_start,
+            lc.core_end,
+            lc.rank,
+            mixer.trained_passes(),
+            limits.max,
+            unroll.total()
+        );
+        self.looped = Some(crate::models::zen6_loop::Zen6Looped {
+            mixer,
+            unroll,
+            limits,
+        });
+        Ok(true)
+    }
+
+    pub(crate) fn recurrence_limits(&self) -> Option<crate::recurrence::Limits> {
+        self.looped.as_ref().map(|l| l.limits)
+    }
+
+    pub(crate) fn recurrence_trained_passes(&self) -> Option<usize> {
+        self.looped.as_ref().map(|l| l.mixer.trained_passes())
+    }
+
+    pub(crate) fn recurrence_span_layers(&self) -> Option<usize> {
+        self.looped.as_ref().map(|l| l.mixer.span_layers())
+    }
+
+    pub(crate) fn effective_decode_passes(&self, passes: &[usize]) -> usize {
+        passes
+            .first()
+            .copied()
+            .unwrap_or_else(|| self.looped.as_ref().map_or(1, |l| l.limits.default))
+    }
+
+    pub(crate) fn paged_meta(
+        &self,
+    ) -> Option<&crate::paged_attention::KvLayers<crate::paged_attention::ModelConfigMetadata>> {
+        self.paged_meta.as_ref()
+    }
+
+    pub(crate) fn expand_layer_devices(&self, base: &[Option<Device>]) -> Vec<Option<Device>> {
+        crate::models::zen6_loop::expand_layer_devices(self.looped.as_ref(), base)
+    }
+
     pub fn forward(
         &self,
         input_ids: &Tensor,
         seqlen_offsets: &[usize],
         context_lens: Vec<(usize, usize)>,
         metadata: Option<(Vec<(Tensor, Tensor)>, &PagedAttentionInputMetadata)>,
+    ) -> Result<Tensor> {
+        self.forward_with_passes(input_ids, seqlen_offsets, context_lens, metadata, &[])
+    }
+
+    pub fn forward_with_passes(
+        &self,
+        input_ids: &Tensor,
+        seqlen_offsets: &[usize],
+        context_lens: Vec<(usize, usize)>,
+        metadata: Option<(Vec<(Tensor, Tensor)>, &PagedAttentionInputMetadata)>,
+        passes: &[usize],
     ) -> Result<Tensor> {
         let (b_sz, seq_len) = input_ids.dims2()?;
         let prof_t0 = if prof::enabled() {
@@ -5843,24 +5992,33 @@ impl ModelWeights {
 
         let capture_layers = self.spec_capture.layers_for(b_sz);
         let mut captured: Vec<Tensor> = Vec::with_capacity(capture_layers.len());
-        // The paged cache holds one K/V pair per attention layer, so an attention layer reads it
-        // at its ordinal among attention layers, not at its decoder index.
-        let mut kv_layer = 0;
-        for (layer_idx, layer) in self.layers.iter().enumerate() {
+        let rows = crate::models::zen6_loop::row_passes(self.looped.as_ref(), passes, b_sz)?;
+        let top = rows.iter().copied().max().unwrap_or(1);
+
+        let mut run_layer = |layer_idx: usize,
+                             cache_idx: usize,
+                             is_pass0: bool,
+                             mut x: Tensor|
+         -> Result<Tensor> {
+            let layer = &self.layers[layer_idx];
             if let Some(ref mapper) = self.mapper {
                 x = mapper.map(x, layer_idx)?;
             }
             let residual = x.clone();
             let attn_out = match &layer.layer_impl {
                 LayerImpl::FullAttention(attn) => {
+                    let kv_layer = self.kv_ordinals[cache_idx].ok_or_else(|| {
+                        hanzo_ml::Error::msg(format!(
+                            "Hybrid cache layer {cache_idx} missing attention kv ordinal."
+                        ))
+                    })?;
                     let paged = metadata
                         .as_ref()
                         .map(|(kv_cache, meta)| (kv_cache[kv_layer].clone(), *meta));
-                    kv_layer += 1;
                     let Some(HybridLayerCache::Attention(kv_cache)) =
-                        hybrid_cache.get_mut(layer_idx)
+                        hybrid_cache.get_mut(cache_idx)
                     else {
-                        hanzo_ml::bail!("Hybrid cache layer {layer_idx} not attention.");
+                        hanzo_ml::bail!("Hybrid cache layer {cache_idx} not attention.");
                     };
                     if let Some(b) = attn
                         .can_fuse_norm_fwht_q8()
@@ -5909,16 +6067,11 @@ impl ModelWeights {
                     }
                 }
                 LayerImpl::LinearAttention(gdn) => {
-                    let Some(HybridLayerCache::Recurrent(pool)) = hybrid_cache.get_mut(layer_idx)
+                    let Some(HybridLayerCache::Recurrent(pool)) = hybrid_cache.get_mut(cache_idx)
                     else {
-                        hanzo_ml::bail!("Hybrid cache layer {layer_idx} not recurrent.");
+                        hanzo_ml::bail!("Hybrid cache layer {cache_idx} not recurrent.");
                     };
                     if b_sz == 1 {
-                        // Single sequence: one slot, so gather/scatter is constant-offset
-                        // `narrow`/`slice_set` on the HOST slot with no `to_vec1` sync. That sync-free
-                        // form is what makes the decode step CUDA-graph capturable (constant baked slot,
-                        // recurrence evolves the live pool state in place across replays). b_sz>1 gathers
-                        // below.
                         let slot = state_indices_host
                             .as_ref()
                             .and_then(|s| s.first().copied())
@@ -5932,7 +6085,7 @@ impl ModelWeights {
                         let norm = crate::models::zen6_nvfp4_fused::NormSpec::from_qrms(
                             &layer.input_layernorm,
                         );
-                        forward_pooled(pool, slots, layer_idx, trail, |cache| {
+                        forward_pooled(pool, slots, cache_idx, trail, |cache| {
                             if let Some(out) = gdn.forward_with_fused_norm(&x, norm, cache)? {
                                 return Ok(out);
                             }
@@ -5962,14 +6115,14 @@ impl ModelWeights {
                                     pool,
                                     device,
                                     host,
-                                    layer_idx,
+                                    cache_idx,
                                     |conv_pool, rec_pool, slot_ids| {
                                         gdn.forward_indexed_decode_with_deltas(
                                             &normed,
                                             conv_pool,
                                             rec_pool,
                                             slot_ids,
-                                            layer_idx,
+                                            cache_idx,
                                             &[],
                                         )
                                     },
@@ -5978,14 +6131,14 @@ impl ModelWeights {
                                 unreachable!()
                             }
                         } else {
-                            forward_pooled(pool, slots, layer_idx, trail, |cache| {
+                            forward_pooled(pool, slots, cache_idx, trail, |cache| {
                                 gdn.forward(&normed, cache)
                             })?
                         }
                         #[cfg(not(any(feature = "cuda", feature = "rocm")))]
                         {
                             let _ = use_direct;
-                            forward_pooled(pool, slots, layer_idx, trail, |cache| {
+                            forward_pooled(pool, slots, cache_idx, trail, |cache| {
                                 gdn.forward(&normed, cache)
                             })?
                         }
@@ -6038,21 +6191,64 @@ impl ModelWeights {
                 (ffn_out + &x_mid)?
             };
 
-            // Metal prefill hazard drain. The GDN + generic-MoE prefill path churns many
-            // short-lived pooled Metal buffers, and the device buffer pool recycles on
-            // `Arc::strong_count == 1` with no GPU-completion check (find_available_buffer): a
-            // buffer can be handed to a later op while an earlier, recorded-but-not-yet-executed
-            // op still needs to read its previous contents -> corrupted intermediates -> NaN
-            // logits (which surfaced downstream as the sampler's bad Metal top-k normalizer). A
-            // completion drain per prefill layer forces each layer's ops to finish before its
-            // buffers can be recycled. Gated to prefill (seq_len > 1) and Metal only: the
-            // single-token decode step is short and race-free, so decode keeps the fast resident
-            // MoE path with no per-token drain, and CUDA/other backends are untouched.
             if seq_len > 1 && x.device().is_metal() {
                 x.device().synchronize()?;
             }
-            if capture_layers.contains(&layer_idx) {
+            if is_pass0 && capture_layers.contains(&layer_idx) {
                 captured.push(x.clone());
+            }
+            Ok(x)
+        };
+
+        if let Some(lp) = self.looped.as_ref().filter(|_| top > 1) {
+            let u = &lp.unroll;
+            for i in 0..u.start {
+                x = run_layer(i, i, true, x)?;
+            }
+            let adaptive_gate = crate::models::zen6_loop::adaptive_gate_from_step();
+            let (states, mut trace) = crate::recurrence::run_observed_adaptive(
+                Some(&lp.mixer),
+                u,
+                top,
+                x,
+                adaptive_gate,
+                crate::recurrence::step_observe(),
+                |call, h| run_layer(call.layer, call.cache, call.pass == 0, h),
+            )?;
+            let executed = trace.passes_executed;
+            trace.trained_passes = Some(lp.mixer.trained_passes());
+            crate::recurrence::record_step_trace(trace);
+            x = if executed < top {
+                let clamped: Vec<usize> = rows.iter().map(|&r| r.min(executed)).collect();
+                crate::recurrence::select(&states, &clamped)?
+            } else {
+                crate::recurrence::select(&states, &rows)?
+            };
+            for i in u.end..self.layers.len() {
+                x = run_layer(i, i, true, x)?;
+            }
+        } else {
+            let observe_t0 = (self.looped.is_some() && crate::recurrence::step_observe())
+                .then(std::time::Instant::now);
+            for i in 0..self.layers.len() {
+                x = run_layer(i, i, true, x)?;
+            }
+            if let Some(t0) = observe_t0 {
+                crate::recurrence::record_step_trace(crate::recurrence::StepLapTrace {
+                    passes_requested: 1,
+                    passes_executed: 1,
+                    halted_early: false,
+                    adaptive_mode: crate::recurrence::step_loop_mode()
+                        == crate::recurrence::LoopMode::Adaptive,
+                    halt_threshold: None,
+                    trained_passes: self.looped.as_ref().map(|l| l.mixer.trained_passes()),
+                    laps: vec![crate::recurrence::LapStat {
+                        pass: 0,
+                        delta_rms: None,
+                        cosine_sim: None,
+                        duration_ms: t0.elapsed().as_secs_f32() * 1000.0,
+                    }],
+                });
             }
         }
         if !capture_layers.is_empty() {

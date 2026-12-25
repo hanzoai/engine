@@ -1247,7 +1247,11 @@ impl Loader for GGUFLoader {
                     Model::Qwen3Next(QQwen3Next::try_from(model_config)?)
                 }
                 GGUFArchitecture::Qwen35 | GGUFArchitecture::Qwen35MoE => {
-                    Model::Qwen35(QQwen35::try_from(model_config)?)
+                    let mut m = QQwen35::try_from(model_config)?;
+                    if let Some(dir) = weight_filenames.first().and_then(|p| p.parent()) {
+                        m.attach_loop_from_dir(dir)?;
+                    }
+                    Model::Qwen35(m)
                 }
                 GGUFArchitecture::Zen6 => {
                     let mut m = QZen6::try_from(model_config)?;
@@ -1309,6 +1313,10 @@ impl Loader for GGUFLoader {
         let (cache_config, cache_engine) = if let Some(paged_attn_config) = paged_attn_config {
             let (model_config, cache_layer_devices): (&dyn ModelConfigLike, Vec<Option<Device>>) =
                 match &model {
+                    Model::Qwen35(m) if m.paged_meta().is_some() => (
+                        m.paged_meta().expect("checked"),
+                        m.expand_layer_devices(&layer_devices),
+                    ),
                     Model::Zen6(m) if m.paged_meta().is_some() => (
                         m.paged_meta().expect("checked"),
                         m.expand_layer_devices(&layer_devices),
@@ -1835,7 +1843,7 @@ impl GGUFPipeline {
                 model.forward(input_ids, seqlen_offsets, context_lens, paged_attn_meta)
             }
             Model::Qwen35(ref model) => {
-                model.forward(input_ids, seqlen_offsets, context_lens, paged_attn_meta)
+                model.forward_with_passes(input_ids, seqlen_offsets, context_lens, paged_attn_meta, passes)
             }
             Model::Zen6(ref model) => {
                 let ngram_embed = ngram_embed.ok_or_else(|| {
@@ -1970,6 +1978,7 @@ impl GGUFPipeline {
         };
         let overlay_rev = overlay_snap.as_ref().map_or(0, |s| s.rev);
         let effective_passes = match self.model {
+            Model::Qwen35(ref model) => model.effective_decode_passes(passes),
             Model::Zen6(ref model) => model.effective_decode_passes(passes),
             _ => 1,
         };
@@ -2567,6 +2576,7 @@ impl GGUFPipeline {
         };
         let overlay_rev = overlay_snap.as_ref().map_or(0, |s| s.rev);
         let effective_passes = match self.model {
+            Model::Qwen35(ref model) => model.effective_decode_passes(passes),
             Model::Zen6(ref model) => model.effective_decode_passes(passes),
             _ => 1,
         };
@@ -3795,9 +3805,13 @@ impl Pipeline for GGUFPipeline {
             Model::Qwen3MoE(ref model) => {
                 model.forward(&input_ids, &seqlen_offsets, context_lens, paged_attn_meta)?
             }
-            Model::Qwen35(ref model) => {
-                model.forward(&input_ids, &seqlen_offsets, context_lens, paged_attn_meta)?
-            }
+            Model::Qwen35(ref model) => model.forward_with_passes(
+                &input_ids,
+                &seqlen_offsets,
+                context_lens,
+                paged_attn_meta,
+                &passes,
+            )?,
             Model::Zen6(ref model) => model.forward_with_batch_memory_adapters_and_latent_edits(
                 &input_ids,
                 &prior,
@@ -3960,6 +3974,7 @@ impl Pipeline for GGUFPipeline {
 
     fn recurrence(&self) -> Option<crate::recurrence::Limits> {
         match self.model {
+            Model::Qwen35(ref model) => model.recurrence_limits(),
             Model::Zen6(ref model) => model.recurrence_limits(),
             _ => None,
         }
@@ -3967,6 +3982,7 @@ impl Pipeline for GGUFPipeline {
 
     fn recurrence_trained_passes(&self) -> Option<usize> {
         match self.model {
+            Model::Qwen35(ref model) => model.recurrence_trained_passes(),
             Model::Zen6(ref model) => model.recurrence_trained_passes(),
             _ => None,
         }
@@ -3974,6 +3990,7 @@ impl Pipeline for GGUFPipeline {
 
     fn recurrence_span_layers(&self) -> Option<usize> {
         match self.model {
+            Model::Qwen35(ref model) => model.recurrence_span_layers(),
             Model::Zen6(ref model) => model.recurrence_span_layers(),
             _ => None,
         }

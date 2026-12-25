@@ -748,6 +748,21 @@ impl MultimodalModel for Qwen3_5Model {
                 .counters(),
         )
     }
+    fn attach_loop_from_dir(&mut self, dir: &std::path::Path) -> Result<bool> {
+        self.text.attach_loop_from_dir(dir)
+    }
+    fn recurrence_limits(&self) -> Option<crate::recurrence::Limits> {
+        self.text.recurrence_limits()
+    }
+    fn recurrence_trained_passes(&self) -> Option<usize> {
+        self.text.recurrence_trained_passes()
+    }
+    fn recurrence_span_layers(&self) -> Option<usize> {
+        self.text.recurrence_span_layers()
+    }
+    fn expand_layer_devices(&self, layer_devices: &[Option<Device>]) -> Vec<Option<Device>> {
+        self.text.expand_layer_devices(layer_devices)
+    }
 }
 
 impl IsqModel for Qwen3_5Model {

@@ -975,6 +975,10 @@ impl Loader for MultimodalLoader {
             )?;
         }
 
+        if let Some(dir) = paths.get_config_filename().parent() {
+            model.attach_loop_from_dir(dir)?;
+        }
+        let layer_devices = model.expand_layer_devices(&layer_devices);
         let model_metadata = model.model_config();
         let (cache_config, cache_engine) = if let Some(paged_attn_config) = paged_attn_config {
             anyhow::ensure!(
@@ -1506,8 +1510,14 @@ impl Pipeline for MultimodalPipeline {
             }
             (None, None) => None,
         };
+        let passes = crate::recurrence::step_passes();
+        let multi_pass = passes.iter().any(|&p| p > 1)
+            || self
+                .model
+                .recurrence_limits()
+                .is_some_and(|l| l.default > 1);
         #[cfg(feature = "cuda")]
-        if !return_raw_logits && pixel_values.is_none() {
+        if !return_raw_logits && pixel_values.is_none() && !multi_pass {
             match self.try_cuda_decode_graph_forward(
                 &input_ids,
                 &seqlen_offsets,
@@ -1522,7 +1532,7 @@ impl Pipeline for MultimodalPipeline {
             }
         }
         #[cfg(feature = "rocm")]
-        if !return_raw_logits && pixel_values.is_none() {
+        if !return_raw_logits && pixel_values.is_none() && !multi_pass {
             match crate::pipeline::rocm_graph::multimodal::try_forward(
                 &self.rocm_decode_graph,
                 self.model.as_ref(),
@@ -1547,7 +1557,7 @@ impl Pipeline for MultimodalPipeline {
             crate::pipeline::rocm_graph::multimodal::record_eager_step(&self.rocm_decode_graph);
         }
         #[cfg(feature = "metal")]
-        if !return_raw_logits && pixel_values.is_none() {
+        if !return_raw_logits && pixel_values.is_none() && !multi_pass {
             match try_multimodal_metal_decode_graph_forward(
                 &self.metal_decode_graph,
                 &*self.model,
@@ -1573,7 +1583,7 @@ impl Pipeline for MultimodalPipeline {
             }
         }
         #[cfg(feature = "vulkan")]
-        if !return_raw_logits && pixel_values.is_none() {
+        if !return_raw_logits && pixel_values.is_none() && !multi_pass {
             match try_multimodal_vulkan_decode_graph_forward(
                 &self.vulkan_decode_graph,
                 &*self.model,
@@ -1598,6 +1608,7 @@ impl Pipeline for MultimodalPipeline {
                 state.record_eager_step();
             }
         }
+        let _ = multi_pass;
         let mut ctx = ModelForwardContext::new(
             &seqlen_offsets,
             &context_lens,
@@ -1606,7 +1617,8 @@ impl Pipeline for MultimodalPipeline {
                 .as_ref()
                 .map(|(kv_cache, meta)| (kv_cache.as_slice(), *meta)),
             &flash_meta,
-        );
+        )
+        .with_passes(&passes);
         let logits = self
             .model
             .forward(&input_ids, pixel_values, model_specific_args, &mut ctx)?;
@@ -1715,6 +1727,18 @@ impl Pipeline for MultimodalPipeline {
         std::sync::Arc<std::sync::atomic::AtomicUsize>,
     )> {
         self.model.encoder_cache_counters()
+    }
+
+    fn recurrence(&self) -> Option<crate::recurrence::Limits> {
+        self.model.recurrence_limits()
+    }
+
+    fn recurrence_trained_passes(&self) -> Option<usize> {
+        self.model.recurrence_trained_passes()
+    }
+
+    fn recurrence_span_layers(&self) -> Option<usize> {
+        self.model.recurrence_span_layers()
     }
 }
 

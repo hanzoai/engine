@@ -531,6 +531,7 @@ thread_local! {
     static STEP_LOOP_MODE: Cell<LoopMode> = const { Cell::new(LoopMode::Fixed) };
     static STEP_OBSERVE: Cell<bool> = const { Cell::new(true) };
     static STEP_LAP_TRACE: RefCell<Option<StepLapTrace>> = const { RefCell::new(None) };
+    static STEP_PASSES: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
 }
 
 /// RAII guard that disables per-lap host readbacks (`state_convergence`) during CUDA graph
@@ -571,6 +572,22 @@ pub(crate) fn begin_step_observation_with_mode(allow_auto_halt: bool, mode: Loop
     STEP_LOOP_MODE.with(|c| c.set(mode));
     STEP_OBSERVE.with(|c| c.set(true));
     STEP_LAP_TRACE.with(|t| *t.borrow_mut() = None);
+    STEP_PASSES.with(|p| p.borrow_mut().clear());
+}
+
+/// Record the per-sequence pass depths for the current forward step (consumed by pipelines whose
+/// `ModelInputs` do not carry `passes` directly, such as `MultimodalPipeline`).
+pub(crate) fn set_step_passes(passes: &[usize]) {
+    STEP_PASSES.with(|p| {
+        let mut buf = p.borrow_mut();
+        buf.clear();
+        buf.extend_from_slice(passes);
+    });
+}
+
+/// Per-sequence pass depths for the current forward step.
+pub(crate) fn step_passes() -> Vec<usize> {
+    STEP_PASSES.with(|p| p.borrow().clone())
 }
 
 /// Configure whether the current forward step allows `passes="auto"` convergence early exit,
@@ -599,6 +616,7 @@ pub(crate) fn record_step_trace(trace: StepLapTrace) {
 pub(crate) fn take_step_trace() -> Option<StepLapTrace> {
     STEP_AUTO_HALT.with(|c| c.set(false));
     STEP_LOOP_MODE.with(|c| c.set(LoopMode::Fixed));
+    STEP_PASSES.with(|p| p.borrow_mut().clear());
     STEP_LAP_TRACE.with(|t| t.borrow_mut().take())
 }
 
