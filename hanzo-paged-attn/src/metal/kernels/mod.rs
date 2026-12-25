@@ -250,6 +250,7 @@ impl Kernels {
         for file in main_files {
             if !included_files.contains(file) {
                 if let Some(content) = file_system.get(file) {
+                    included_files.insert(file.to_string());
                     match preprocess_includes(
                         content,
                         file,
