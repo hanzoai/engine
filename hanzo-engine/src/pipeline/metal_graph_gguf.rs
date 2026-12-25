@@ -11,8 +11,8 @@ use tracing::{info, warn};
 use crate::models::zen7_adapters::Zen7PersonalizationPin;
 use crate::models::zen7_telemetry::{self, DecodeGraphFallbackReason as FallbackReason};
 use crate::pipeline::metal_graph::{
-    metal_decode_graphs_enabled, MetalDecodeGraphKey, MetalDecodeGraphMetadataBuffers,
-    METAL_DECODE_GRAPH_CACHE_CAPACITY,
+    metal_decode_graphs_enabled, run_in_metal_graph_batch, MetalDecodeGraphKey,
+    MetalDecodeGraphMetadataBuffers, METAL_DECODE_GRAPH_CACHE_CAPACITY,
 };
 use crate::pipeline::text_models_inputs_processor::PagedAttentionInputMetadata;
 use crate::pipeline::AtomicForwardStepTelemetry;
@@ -162,11 +162,13 @@ where
         )?;
         let graph_input_ids = entry.input_ids.as_detached_tensor();
         let graph_ngram_embed = entry.ngram_embed.as_ref().map(Var::as_detached_tensor);
-        let logits = run_forward(
-            &graph_input_ids,
-            graph_ngram_embed.as_ref(),
-            &entry.metadata,
-        )?;
+        let logits = run_in_metal_graph_batch(step.input_ids.device(), || {
+            run_forward(
+                &graph_input_ids,
+                graph_ngram_embed.as_ref(),
+                &entry.metadata,
+            )
+        })?;
         forward_telemetry.record_decode_replay();
         zen7_telemetry::record_decode_graph_replay(is_personalized);
         state.replays += 1;
@@ -201,11 +203,13 @@ where
     };
     let graph_input_ids = entry.input_ids.as_detached_tensor();
     let graph_ngram_embed = entry.ngram_embed.as_ref().map(Var::as_detached_tensor);
-    let warmup_logits = run_forward(
-        &graph_input_ids,
-        graph_ngram_embed.as_ref(),
-        &entry.metadata,
-    )?;
+    let warmup_logits = run_in_metal_graph_batch(step.input_ids.device(), || {
+        run_forward(
+            &graph_input_ids,
+            graph_ngram_embed.as_ref(),
+            &entry.metadata,
+        )
+    })?;
     step.input_ids.device().synchronize()?;
 
     if state.entries.len() >= METAL_DECODE_GRAPH_CACHE_CAPACITY {
@@ -381,6 +385,10 @@ mod tests {
             },
             &telemetry,
             |g_ids, g_ngram, g_meta| {
+                let Device::Metal(metal_dev) = &dev else {
+                    unreachable!();
+                };
+                assert!(metal_dev.is_graph_batch_active());
                 assert_eq!(g_ids.to_vec2::<u32>()?, vec![vec![42]]);
                 assert_eq!(
                     g_ngram.unwrap().flatten_all()?.to_vec1::<f32>()?,
@@ -444,6 +452,10 @@ mod tests {
             },
             &telemetry,
             |g_ids, g_ngram, g_meta| {
+                let Device::Metal(metal_dev) = &dev else {
+                    unreachable!();
+                };
+                assert!(metal_dev.is_graph_batch_active());
                 assert_eq!(g_ids.to_vec2::<u32>()?, vec![vec![99]]);
                 assert_eq!(
                     g_ngram.unwrap().flatten_all()?.to_vec1::<f32>()?,
@@ -488,6 +500,9 @@ mod tests {
             },
         )?;
         assert_eq!(out2.unwrap().flatten_all()?.to_vec1::<f32>()?, vec![202.0]);
+        if let Device::Metal(metal_dev) = &dev {
+            assert!(!metal_dev.is_graph_batch_active());
+        }
         {
             let guard = state.lock().unwrap();
             assert_eq!(guard.captures, 1);
@@ -559,6 +574,9 @@ mod tests {
         )
         .expect_err("replay error must propagate for fail-closed disable");
         disable_gguf_metal_decode_graph(&state, &err);
+        if let Device::Metal(metal_dev) = &dev {
+            assert!(!metal_dev.is_graph_batch_active());
+        }
 
         {
             let guard = state.lock().unwrap();

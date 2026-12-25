@@ -36,8 +36,8 @@ use crate::pipeline::loaders::auto_device_map;
 use crate::pipeline::loaders::QuantizationConfigShim;
 #[cfg(feature = "metal")]
 use crate::pipeline::metal_graph::{
-    metal_decode_graphs_enabled, MetalDecodeGraphKey, MetalDecodeGraphMetadataBuffers,
-    METAL_DECODE_GRAPH_CACHE_CAPACITY,
+    metal_decode_graphs_enabled, run_in_metal_graph_batch, MetalDecodeGraphKey,
+    MetalDecodeGraphMetadataBuffers, METAL_DECODE_GRAPH_CACHE_CAPACITY,
 };
 #[cfg(feature = "rocm")]
 use crate::pipeline::rocm_graph::{normal::NormalRocmDecodeGraphState, rocm_decode_graphs_enabled};
@@ -1992,7 +1992,9 @@ impl NormalPipeline {
             .with_memory(memory_snapshots, memory_scopes)
             .with_passes(passes)
             .with_adapter_skus(adapter_skus);
-            let logits = self.model.forward(&graph_input_ids, &mut ctx)?;
+            let logits = run_in_metal_graph_batch(input_ids.device(), || {
+                self.model.forward(&graph_input_ids, &mut ctx)
+            })?;
             self.forward_telemetry.record_decode_replay();
             state.entries.push(entry);
             return Ok(Some(logits));
@@ -2028,7 +2030,9 @@ impl NormalPipeline {
         .with_memory(memory_snapshots, memory_scopes)
         .with_passes(passes)
         .with_adapter_skus(adapter_skus);
-        let warmup_logits = self.model.forward(&graph_input_ids, &mut ctx)?;
+        let warmup_logits = run_in_metal_graph_batch(input_ids.device(), || {
+            self.model.forward(&graph_input_ids, &mut ctx)
+        })?;
         input_ids.device().synchronize()?;
 
         if state.entries.len() >= METAL_DECODE_GRAPH_CACHE_CAPACITY {

@@ -22,18 +22,16 @@
 //!   consumed, and Metal exposes no "re-commit" of a finished command buffer.
 //!
 //! What *does* port cleanly — and is the load-bearing half of the CUDA design — is
-//! the **invariance machinery**: the per-token forward must be made position- and
-//! length-invariant so that the work encoded for token N is byte-for-byte the same
-//! dispatch sequence as token N-1, differing only in the *contents* of a fixed set
-//! of device buffers (slot mappings, context lengths, block tables, RoPE positions).
-//! The CUDA graph only works because that invariance already holds (bucketed
-//! `max_context_len`, stable `Var` buffers updated in place via [`Var::set`], paged
-//! attention reading context length from a device buffer). On Metal we reuse exactly
-//! that machinery so the decode step re-encodes an identical command stream into the
-//! existing `Commands` pipeline; with stable buffers the per-token CPU work is the
-//! cheap, identical re-encode rather than rebuilding metadata tensors, and the
-//! command-buffer batching (`METAL_COMPUTE_PER_BUFFER`) is what coalesces the
-//! dispatches per step.
+//! the **invariance machinery** paired with native single-command-buffer batching:
+//! the per-token forward is made position- and length-invariant so that the work
+//! encoded for token N is byte-for-byte the same dispatch sequence as token N-1,
+//! differing only in the *contents* of a fixed set of device buffers (slot mappings,
+//! context lengths, block tables, RoPE positions). On Metal we reuse that invariance
+//! machinery and wrap the forward pass in [`run_in_metal_graph_batch`]
+//! (`MetalDevice::with_graph_batch` / RAII [`hanzo_ml::MetalGraphBatchGuard`]),
+//! coalescing all ~450 dispatches of a decode step into a single `MTLCommandBuffer`
+//! (4096-dispatch budget via `METAL_GRAPH_MAX_COMPUTE_PER_BUFFER`) instead of
+//! splitting every 50 dispatches.
 //!
 //! Concretely this module provides the Metal counterparts of the CUDA types:
 //!
@@ -636,6 +634,20 @@ pub(crate) fn metal_decode_graphs_enabled() -> bool {
     crate::perf_flags::metal_graphs_enabled()
 }
 
+/// Execute a Metal decode-graph forward step inside an RAII [`hanzo_ml::MetalGraphBatchGuard`]
+/// scope (`MetalDevice::with_graph_batch`), coalescing all dispatches of a single decode step
+/// into one `MTLCommandBuffer` (4096-dispatch budget) and committing once cleanly on scope exit.
+/// On error or panic the guard drops automatically and restores normal per-buffer batching.
+pub(crate) fn run_in_metal_graph_batch<T>(
+    device: &Device,
+    f: impl FnOnce() -> hanzo_ml::Result<T>,
+) -> hanzo_ml::Result<T> {
+    match device {
+        Device::Metal(metal_dev) => metal_dev.with_graph_batch(f),
+        _ => f(),
+    }
+}
+
 pub(crate) fn parse_zen6_metal_graphs_flag(raw: Option<&str>) -> bool {
     match raw {
         Some(v) => !matches!(
@@ -831,7 +843,11 @@ fn copy_recurrent_indices(dst: &MetalGraphVarMap, indices: &Tensor) -> hanzo_ml:
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_zen6_metal_graphs_flag, zen6_metal_decode_graphs_enabled};
+    use hanzo_ml::{Device, Tensor};
+
+    use super::{
+        parse_zen6_metal_graphs_flag, run_in_metal_graph_batch, zen6_metal_decode_graphs_enabled,
+    };
 
     #[test]
     fn zen6_metal_decode_graphs_flag_default_on_and_opt_out() {
@@ -852,5 +868,54 @@ mod tests {
         {
             assert!(zen6_metal_decode_graphs_enabled());
         }
+    }
+
+    #[test]
+    fn metal_graph_batch_scope_coalesces_dispatches_and_restores_on_error() -> hanzo_ml::Result<()>
+    {
+        let Ok(dev) = Device::new_metal(0) else {
+            return Ok(());
+        };
+        let Device::Metal(metal_dev) = &dev else {
+            unreachable!();
+        };
+        assert!(!metal_dev.is_graph_batch_active());
+
+        let base = Tensor::ones((16,), hanzo_ml::DType::F32, &dev)?;
+        dev.synchronize()?;
+        let (dispatches_before, commits_before) = metal_dev.counts();
+
+        // Issue >50 dispatches inside run_in_metal_graph_batch; all must coalesce into 1 CB commit.
+        let out = run_in_metal_graph_batch(&dev, || {
+            assert!(metal_dev.is_graph_batch_active());
+            let mut acc = base.clone();
+            for _ in 0..80 {
+                acc = (&acc + &base)?;
+            }
+            Ok(acc)
+        })?;
+        assert!(!metal_dev.is_graph_batch_active());
+        let (dispatches_after, commits_after) = metal_dev.counts();
+        assert!(
+            dispatches_after - dispatches_before >= 80,
+            "expected >= 80 dispatches, got {}",
+            dispatches_after - dispatches_before
+        );
+        assert_eq!(
+            commits_after - commits_before,
+            1,
+            "expected 1 coalesced MTLCommandBuffer commit for 80 dispatches"
+        );
+        let vals = out.to_vec1::<f32>()?;
+        assert!((vals[0] - 81.0).abs() < 1e-4);
+
+        // Early error must still drop MetalGraphBatchGuard and restore normal batching.
+        let err = run_in_metal_graph_batch::<()>(&dev, || {
+            assert!(metal_dev.is_graph_batch_active());
+            hanzo_ml::bail!("simulated batch error")
+        });
+        assert!(err.is_err());
+        assert!(!metal_dev.is_graph_batch_active());
+        Ok(())
     }
 }

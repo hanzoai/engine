@@ -16,6 +16,7 @@ fn auto_profile_covers_all_hardware_classes() {
 
     let metal = AutoHardwareProfile::for_backend("metal", None, false);
     assert_eq!(metal.profile_name, "apple-silicon-metal");
+    assert_eq!(metal.decode_graphs, !metal_graphs_env_disabled());
     assert!(metal.chunked_wy_gdn);
     assert!(metal.qsa_sparse_prefill);
 
@@ -852,4 +853,37 @@ fn wgpu_auto_profile_covers_xbox_consoles_bc250_handhelds_and_desktop_gpus() {
     assert!(!generic_wgpu.decode_graphs);
     assert_eq!(generic_wgpu.recommended_max_seqs, 4);
     assert!(generic_wgpu.wgpu.is_none());
+}
+
+#[test]
+fn metal_auto_profile_graphs_default_true_and_respects_env_overrides() {
+    // Unset -> enabled (matches perf_flags::metal_graphs_enabled() default true).
+    assert!(!graphs_env_disabled_from(METAL_GRAPHS_ENV_KEYS, |_| None));
+    // Explicit disable via HANZO_METAL_GRAPHS=0 / METAL_GRAPHS=0 / ENGINE_METAL_GRAPHS=0 / GRAPHS=0 / PERF=0.
+    for key in [
+        "HANZO_METAL_GRAPHS",
+        "METAL_GRAPHS",
+        "ENGINE_METAL_GRAPHS",
+        "GRAPHS",
+        "ENGINE_GRAPHS",
+        "HANZO_GRAPHS",
+        "PERF",
+    ] {
+        for off in ["0", "false", "FALSE", "no", "off"] {
+            assert!(
+                graphs_env_disabled_from(METAL_GRAPHS_ENV_KEYS, |k| {
+                    (k == key).then(|| off.to_string())
+                }),
+                "expected {key}={off} to disable metal graphs"
+            );
+        }
+    }
+    // Primary ENGINE_METAL_GRAPHS=1 overrides generic GRAPHS=0 / HANZO_METAL_GRAPHS=0.
+    assert!(!graphs_env_disabled_from(METAL_GRAPHS_ENV_KEYS, |k| {
+        match k {
+            "ENGINE_METAL_GRAPHS" => Some("1".to_string()),
+            "HANZO_METAL_GRAPHS" | "GRAPHS" => Some("0".to_string()),
+            _ => None,
+        }
+    }));
 }

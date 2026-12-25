@@ -10,8 +10,8 @@ use hanzo_ml::{Device, Tensor, Var};
 use tracing::{info, warn};
 
 use crate::pipeline::metal_graph::{
-    metal_decode_graphs_enabled, MetalDecodeGraphKey, MetalDecodeGraphMetadataBuffers,
-    METAL_DECODE_GRAPH_CACHE_CAPACITY,
+    metal_decode_graphs_enabled, run_in_metal_graph_batch, MetalDecodeGraphKey,
+    MetalDecodeGraphMetadataBuffers, METAL_DECODE_GRAPH_CACHE_CAPACITY,
 };
 use crate::pipeline::text_models_inputs_processor::{FlashParams, PagedAttentionInputMetadata};
 use crate::pipeline::{AtomicForwardStepTelemetry, ModelForwardContext, MultimodalModel};
@@ -161,7 +161,9 @@ where
             None,
         )?;
         let graph_input_ids = entry.input_ids.as_detached_tensor();
-        let logits = run_forward(&graph_input_ids, &entry.metadata)?;
+        let logits = run_in_metal_graph_batch(input_ids.device(), || {
+            run_forward(&graph_input_ids, &entry.metadata)
+        })?;
         forward_telemetry.record_decode_replay();
         state.replays += 1;
         state.entries.push(entry);
@@ -181,7 +183,9 @@ where
         metadata: bound_metadata,
     };
     let graph_input_ids = entry.input_ids.as_detached_tensor();
-    let warmup_logits = run_forward(&graph_input_ids, &entry.metadata)?;
+    let warmup_logits = run_in_metal_graph_batch(input_ids.device(), || {
+        run_forward(&graph_input_ids, &entry.metadata)
+    })?;
     input_ids.device().synchronize()?;
 
     if state.entries.len() >= METAL_DECODE_GRAPH_CACHE_CAPACITY {
@@ -347,6 +351,10 @@ mod tests {
             16,
             &telemetry,
             |g_ids, g_meta| {
+                let Device::Metal(metal_dev) = &dev else {
+                    unreachable!();
+                };
+                assert!(metal_dev.is_graph_batch_active());
                 assert_eq!(g_ids.to_vec2::<u32>()?, vec![vec![11]]);
                 assert_eq!(
                     g_meta.context_lens.as_ref().unwrap()[&loc].to_vec1::<u32>()?,
@@ -376,6 +384,10 @@ mod tests {
             16,
             &telemetry,
             |g_ids, g_meta| {
+                let Device::Metal(metal_dev) = &dev else {
+                    unreachable!();
+                };
+                assert!(metal_dev.is_graph_batch_active());
                 assert_eq!(g_ids.to_vec2::<u32>()?, vec![vec![22]]);
                 assert_eq!(g_meta.slot_mappings[&loc].to_vec1::<i64>()?, vec![21]);
                 assert_eq!(
@@ -424,6 +436,9 @@ mod tests {
         )
         .expect_err("error must propagate");
         disable_multimodal_metal_decode_graph(&state, &err);
+        if let Device::Metal(metal_dev) = &dev {
+            assert!(!metal_dev.is_graph_batch_active());
+        }
         let after = try_multimodal_metal_decode_graph_with_runner(
             &state,
             &ids2,
