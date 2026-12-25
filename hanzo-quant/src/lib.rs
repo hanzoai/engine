@@ -563,51 +563,64 @@ pub(crate) fn recipe_entry<'a, V>(
 
 impl QuantizedConfig {
     /// The AFQ (bits, group size) for the module at `prefix`: its own entry, else the block's
-    /// defaults; `None` when the recipe leaves it unquantized or the config is not AFQ.
+    /// defaults; `None` when the recipe leaves it unquantized or the config is not AFQ / affine
+    /// fallback under `omlx_oqh`.
     pub fn afq_at(&self, prefix: &str) -> Option<(usize, usize)> {
-        let QuantizedConfig::Afq {
-            bits,
-            group_size,
-            modules,
-            ..
-        } = self
-        else {
-            return None;
-        };
-        match recipe_entry(modules, prefix) {
-            Some(AfqModule::Quantized(false)) => None,
-            Some(AfqModule::Recipe {
-                bits, group_size, ..
-            }) => Some((*bits, *group_size)),
-            Some(AfqModule::Quantized(true)) | None => Some((*bits, *group_size)),
+        match self {
+            QuantizedConfig::Afq {
+                bits,
+                group_size,
+                modules,
+                ..
+            } => match recipe_entry(modules, prefix) {
+                Some(AfqModule::Quantized(false)) => None,
+                Some(AfqModule::Recipe {
+                    bits, group_size, ..
+                }) => Some((*bits, *group_size)),
+                Some(AfqModule::Quantized(true)) | None => Some((*bits, *group_size)),
+            },
+            QuantizedConfig::OqhTrellis { .. } => match self.oqh_at(prefix) {
+                Some(OqhResolvedModule::Affine {
+                    bits, group_size, ..
+                }) => Some((bits, group_size)),
+                _ => None,
+            },
+            _ => None,
         }
     }
 
     pub fn afq_hadamard_block_at(&self, prefix: &str) -> Option<usize> {
-        let QuantizedConfig::Afq {
-            hadamard_block,
-            modules,
-            hadamard_blocks,
-            ..
-        } = self
-        else {
-            return None;
-        };
-        if matches!(
-            recipe_entry(modules, prefix),
-            Some(AfqModule::Quantized(false))
-        ) {
-            return None;
-        }
-        if let Some(&block) = recipe_entry(hadamard_blocks, prefix) {
-            return (block > 0).then_some(block);
-        }
-        if let Some(AfqModule::Recipe { block, .. }) = recipe_entry(modules, prefix) {
-            if *block > 0 {
-                return Some(*block);
+        match self {
+            QuantizedConfig::Afq {
+                hadamard_block,
+                modules,
+                hadamard_blocks,
+                ..
+            } => {
+                if matches!(
+                    recipe_entry(modules, prefix),
+                    Some(AfqModule::Quantized(false))
+                ) {
+                    return None;
+                }
+                if let Some(&block) = recipe_entry(hadamard_blocks, prefix) {
+                    return (block > 0).then_some(block);
+                }
+                if let Some(AfqModule::Recipe { block, .. }) = recipe_entry(modules, prefix) {
+                    if *block > 0 {
+                        return Some(*block);
+                    }
+                }
+                (*hadamard_block > 0).then_some(*hadamard_block)
             }
+            QuantizedConfig::OqhTrellis { .. } => match self.oqh_at(prefix) {
+                Some(OqhResolvedModule::Affine { hadamard_block, .. }) => {
+                    (hadamard_block > 0).then_some(hadamard_block)
+                }
+                _ => None,
+            },
+            _ => None,
         }
-        (*hadamard_block > 0).then_some(*hadamard_block)
     }
 
     pub fn with_afq_module_specs(&mut self, specs: &[AfqModuleSpec]) {
@@ -619,6 +632,11 @@ impl QuantizedConfig {
                 hadamard_blocks.insert(spec.path.clone(), spec.block);
             }
         }
+    }
+
+    /// Returns true when this quantization config uses Hadamard-rotated trellis (`omlx_oqh`).
+    pub fn is_oqh_trellis(&self) -> bool {
+        matches!(self, Self::OqhTrellis { .. })
     }
 
     /// Resolve the per-module quantization plan for `prefix` under an `omlx_oqh` v2 config.
@@ -905,6 +923,7 @@ impl<'de> Deserialize<'de> for QuantizedConfig {
 
         let is_oqh_implicit = raw.quant_method.is_none()
             && (raw.rest.contains_key("omlx_oqh_version")
+                || raw.rest.contains_key("omlx_oqh")
                 || raw
                     .rest
                     .get("mode")

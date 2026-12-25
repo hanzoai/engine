@@ -234,15 +234,13 @@ impl Layer {
             };
             let table_prefix = format!("{prefix}.layers.{i}.ple.ple_embedding.ngram_embedding");
             let table = if ple_emb_vb.contains_tensor("ngram_embedding.0.scales") {
-                let Some(qcfg) = quant
-                    .as_ref()
-                    .filter(|q| matches!(q, hanzo_quant::QuantizedConfig::Afq { .. }))
-                else {
-                    hanzo_ml::bail!("AFQ n-gram table found without AFQ quantization config");
-                };
                 let head0 = format!("{table_prefix}.0");
-                let Some((bits, group_size)) = qcfg.afq_at(&head0) else {
-                    hanzo_ml::bail!("{head0} missing AFQ recipe");
+                let Some((bits, group_size)) =
+                    crate::models::zen6_trellis::resolve_affine_recipe(quant.as_ref(), &head0)
+                else {
+                    hanzo_ml::bail!(
+                        "AFQ n-gram table found at `{head0}` without AFQ/omlx_oqh affine recipe"
+                    );
                 };
                 Table::Afq(AfqTable::open_shared(
                     weights,
@@ -919,29 +917,28 @@ impl ModelWeights {
 
         let t_load_start = std::time::Instant::now();
         let emb_vb = mapper.set_nm_device(lm.pp("embed_tokens"), false);
-        let tok_embeddings = match quant.as_ref() {
-            Some(q)
-                if matches!(q, hanzo_quant::QuantizedConfig::Afq { .. })
-                    && emb_vb.contains_tensor("scales") =>
-            {
-                hanzo_quant::AfqLayer::afq_embed(text.vocab_size, text.hidden_size, q, emb_vb)?
-                    .dequantize_w()?
-            }
-            _ => emb_vb.get((text.vocab_size, text.hidden_size), "weight")?,
-        };
-        let lm_head_vb = if vb.pp("lm_head").contains_tensor("weight") {
+        let tok_embeddings = crate::models::zen6_trellis::load_oqh_embed(
+            text.vocab_size,
+            text.hidden_size,
+            quant.as_ref(),
+            emb_vb,
+        )?;
+        let lm_head_vb = if vb.pp("lm_head").contains_tensor("weight")
+            || crate::models::zen6_trellis::has_oqh_quant_tensors(&vb.pp("lm_head"))
+        {
             vb.pp("lm_head")
         } else {
             vb.pp("language_model.lm_head")
         };
-        let lm_head_quant = if lm_head_vb.contains_tensor("scales") {
+        let lm_head_quant = if crate::models::zen6_trellis::has_oqh_quant_tensors(&lm_head_vb) {
             &quant
         } else {
             &None
         };
-        let output = hanzo_quant::linear_no_bias(
+        let output = crate::models::zen6_trellis::load_oqh_linear(
             text.hidden_size,
             text.vocab_size,
+            false,
             lm_head_quant,
             mapper.set_nm_device(lm_head_vb, false),
         )?;

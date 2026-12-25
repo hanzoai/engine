@@ -68,6 +68,7 @@ pub mod zen5;
 pub(crate) mod zen6;
 pub(crate) mod zen6_mtp;
 pub(crate) mod zen6_nvfp4_fused;
+pub mod zen6_trellis;
 pub mod zen7;
 pub mod zen7_adapters;
 pub(crate) mod zen7_loop;

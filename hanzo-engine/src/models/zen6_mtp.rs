@@ -69,6 +69,7 @@ fn has_linear(vb: &ShardedVarBuilder, name: &str) -> bool {
     sub.contains_tensor("weight")
         || sub.contains_tensor("scales")
         || sub.contains_tensor("weight_packed")
+        || sub.contains_tensor("trellis_tiles")
 }
 
 fn has_quant_meta(vb: &ShardedVarBuilder) -> bool {
@@ -76,6 +77,7 @@ fn has_quant_meta(vb: &ShardedVarBuilder) -> bool {
         || vb.contains_tensor("weight_packed")
         || vb.contains_tensor("weight_scale_inv")
         || vb.contains_tensor("scales")
+        || vb.contains_tensor("trellis_tiles")
 }
 
 fn detect_mtp_prefix(vb: &ShardedVarBuilder) -> Option<(&'static str, bool)> {
@@ -258,7 +260,10 @@ pub(crate) fn load_safetensors_head(model: &Model, path: &Path) -> Result<HeadFi
     let (props, streams, quant) = resolve_head_meta(model, path, is_standalone)?;
     let (hidden, eps) = (props.embedding_length, props.rms_norm_eps);
     let folded = if is_standalone {
-        matches!(quant.as_ref(), Some(QuantizedConfig::Afq { .. }))
+        matches!(
+            quant.as_ref(),
+            Some(QuantizedConfig::Afq { .. } | QuantizedConfig::OqhTrellis { .. })
+        )
     } else if vb.contains_tensor("model.language_model.embed_tokens.weight")
         || vb.contains_tensor("language_model.model.embed_tokens.weight")
         || vb.contains_tensor("model.embed_tokens.weight")
@@ -348,14 +353,8 @@ pub(crate) fn load_safetensors_head(model: &Model, path: &Path) -> Result<HeadFi
     let embed = if is_standalone && has_linear(&vb, "embed_tokens") {
         let emb_vb = vb.pp("embed_tokens");
         let vocab = vocab_rows(&emb_vb, model.dtype)?;
-        let table = match quant.as_ref() {
-            Some(q)
-                if matches!(q, QuantizedConfig::Afq { .. }) && emb_vb.contains_tensor("scales") =>
-            {
-                hanzo_quant::AfqLayer::afq_embed(vocab, hidden, q, emb_vb)?.dequantize_w()?
-            }
-            _ => emb_vb.get((vocab, hidden), "weight")?,
-        };
+        let table =
+            crate::models::zen6_trellis::load_oqh_embed(vocab, hidden, quant.as_ref(), emb_vb)?;
         Some(table)
     } else {
         None

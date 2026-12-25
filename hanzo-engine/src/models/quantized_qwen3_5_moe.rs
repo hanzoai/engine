@@ -936,9 +936,23 @@ impl FusedMoe {
             ]))
         };
         let experts_vb = vb.pp("experts");
-        let banks = if let Some(q) = quant
+        let trellis_banks = match quant.as_ref() {
+            Some(q) if q.is_oqh_trellis() => {
+                crate::models::zen6_trellis::TrellisExpertBank::try_load(vb, e, h, ff, q, dtype)?
+            }
+            _ => None,
+        };
+        let banks = if let Some(tbank) = trellis_banks {
+            Banks::Quant(tbank.into_quant_banks())
+        } else if let Some(q) = quant
             .as_ref()
-            .filter(|q| matches!(q, hanzo_quant::QuantizedConfig::Afq { .. }))
+            .filter(|q| {
+                matches!(
+                    q,
+                    hanzo_quant::QuantizedConfig::Afq { .. }
+                        | hanzo_quant::QuantizedConfig::OqhTrellis { .. }
+                )
+            })
             .filter(|_| vb.pp("switch_mlp.gate_proj").contains_tensor("scales"))
         {
             Banks::Quant([
@@ -1008,6 +1022,7 @@ impl FusedMoe {
             } else if p.contains_tensor("scales")
                 || p.contains_tensor("weight_scale")
                 || p.contains_tensor("weight_packed")
+                || p.contains_tensor("trellis_tiles")
             {
                 lin(i, o, quant, name)
             } else {
@@ -1021,6 +1036,11 @@ impl FusedMoe {
                 .get_unchecked_dtype("shared_expert.gate_proj.weight_scale_inv", DType::F32)
                 .map(|s| s.dim(0).map(|b| b * 128))
                 .unwrap_or(Ok(ff))?
+        } else if host_vb.contains_tensor("shared_expert.gate_proj.row_scales") {
+            host_vb
+                .get_unchecked_dtype("shared_expert.gate_proj.row_scales", DType::F32)
+                .and_then(|w| w.dim(0))
+                .unwrap_or(ff)
         } else if host_vb.contains_tensor("shared_expert.gate_proj.scales") {
             host_vb
                 .get_unchecked_dtype("shared_expert.gate_proj.weight", DType::U32)
@@ -1034,16 +1054,17 @@ impl FusedMoe {
         } else {
             ff
         };
-        let gate_quant = if vb.pp("gate").contains_tensor("scales") {
+        let gate_quant = if crate::models::zen6_trellis::has_oqh_quant_tensors(&vb.pp("gate")) {
             quant
         } else {
             &None
         };
-        let sgate_quant = if vb.pp("shared_expert_gate").contains_tensor("scales") {
-            quant
-        } else {
-            &None
-        };
+        let sgate_quant =
+            if crate::models::zen6_trellis::has_oqh_quant_tensors(&vb.pp("shared_expert_gate")) {
+                quant
+            } else {
+                &None
+            };
         let shared_gate_proj = shared(h, sff, "shared_expert.gate_proj")?;
         let shared_up_proj = shared(h, sff, "shared_expert.up_proj")?;
         let shared_gate_up_proj = if !hanzo_quant::projection::training() {
@@ -3387,11 +3408,16 @@ impl QGatedDeltaNet {
                 }
             };
             if host.contains_tensor(&format!("{name}.scales")) {
-                let Some(qcfg) = quant
-                    .as_ref()
-                    .filter(|q| matches!(q, hanzo_quant::QuantizedConfig::Afq { .. }))
-                else {
-                    hanzo_ml::bail!("{name}: found AFQ scales without AFQ quantization config");
+                let Some(qcfg) = quant.as_ref().filter(|q| {
+                    matches!(
+                        q,
+                        hanzo_quant::QuantizedConfig::Afq { .. }
+                            | hanzo_quant::QuantizedConfig::OqhTrellis { .. }
+                    )
+                }) else {
+                    hanzo_ml::bail!(
+                        "{name}: found AFQ scales without AFQ/omlx_oqh quantization config"
+                    );
                 };
                 let p = vb.pp(name);
                 let Some((bits, group_size)) = qcfg.afq_at(&p.prefix()) else {
@@ -3464,11 +3490,16 @@ impl QGatedDeltaNet {
         // or AFQ layers when quantized (AfqLayer preserves caller's f32 output dtype).
         let f32_lin = |name: &str| -> Result<Arc<dyn QuantMethod>> {
             if host.contains_tensor(&format!("{name}.scales")) {
-                let Some(qcfg) = quant
-                    .as_ref()
-                    .filter(|q| matches!(q, hanzo_quant::QuantizedConfig::Afq { .. }))
-                else {
-                    hanzo_ml::bail!("{name}: found AFQ scales without AFQ quantization config");
+                let Some(qcfg) = quant.as_ref().filter(|q| {
+                    matches!(
+                        q,
+                        hanzo_quant::QuantizedConfig::Afq { .. }
+                            | hanzo_quant::QuantizedConfig::OqhTrellis { .. }
+                    )
+                }) else {
+                    hanzo_ml::bail!(
+                        "{name}: found AFQ scales without AFQ/omlx_oqh quantization config"
+                    );
                 };
                 let p = vb.pp(name);
                 let Some((bits, group_size)) = qcfg.afq_at(&p.prefix()) else {

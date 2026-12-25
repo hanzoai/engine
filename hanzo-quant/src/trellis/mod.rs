@@ -143,10 +143,18 @@ fn parse_single_oqh_module<E: serde::de::Error>(
                 .get("mode")
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_ascii_lowercase());
+            if matches!(
+                mode.as_deref(),
+                Some("bf16" | "f16" | "fp16" | "f32" | "none" | "unquantized" | "dense")
+            ) {
+                return Ok(OqhModuleRecipe::Flag(false));
+            }
             let bits_val = obj.get("bits").ok_or_else(|| {
                 E::custom(format!("omlx_oqh module `{key}` missing `bits` field"))
             })?;
-            let is_affine = matches!(mode.as_deref(), Some("affine" | "afq"));
+            let is_affine = matches!(mode.as_deref(), Some("affine" | "afq"))
+                || (mode.is_none()
+                    && (obj.contains_key("group_size") || bits_val.as_u64() == Some(8)));
             if is_affine {
                 let bits = bits_val.as_u64().ok_or_else(|| {
                     E::custom(format!(
@@ -226,7 +234,7 @@ pub(crate) fn parse_oqh_rest<E: serde::de::Error>(
                     row_scale = rs;
                 }
             }
-            "omlx_oqh_version" | "version" => {
+            "omlx_oqh_version" | "omlx_oqh" | "version" => {
                 if let Some(v) = value.as_u64() {
                     omlx_oqh_version = v as u32;
                 }
@@ -247,7 +255,9 @@ pub(crate) fn parse_oqh_rest<E: serde::de::Error>(
                 ) {
                     let is_module_entry = match &value {
                         serde_json::Value::Bool(_) => true,
-                        serde_json::Value::Object(o) => o.contains_key("bits"),
+                        serde_json::Value::Object(o) => {
+                            o.contains_key("bits") || o.contains_key("mode")
+                        }
                         _ => false,
                     };
                     if is_module_entry {
