@@ -178,6 +178,14 @@ pub struct CaptureTeacherArgs {
     /// `manifest.json`.
     #[arg(long, default_value_t = false)]
     pub stream_capture: bool,
+    /// Optional maximum number of decoder layers loaded per chunk during `--stream-capture`
+    /// (`0` = default 2-pass behavior for backward compatibility). When `C > 0` (e.g. `8`),
+    /// partitions `0..num_layers` into contiguous chunks of at most `C` layers with an exact
+    /// chunk boundary immediately after `--cache-hidden-layer L`, streaming intermediate `H`
+    /// tensors through temporary `.safetensors` files in `--out-dir` so GPU VRAM and host RAM
+    /// stay bounded to a single chunk (`<= ~16 GiB` for 8 BF16 Zen 7 layers).
+    #[arg(long, default_value_t = 0)]
+    pub stream_chunk_layers: usize,
     /// Compute device (`auto`, `metal`, `cuda`, `cpu`).
     #[arg(long, default_value = "auto")]
     pub device: String,
@@ -709,6 +717,20 @@ pub fn discover_safetensors_shards_for_prefix_layers(
     dir: &Path,
     end_layer_inclusive: usize,
 ) -> Result<Vec<PathBuf>> {
+    discover_safetensors_shards_for_layer_range(dir, 0, end_layer_inclusive, false)
+}
+
+/// Discover only the safetensors shards required when loading decoder layers
+/// `start_layer..=end_layer_inclusive`, including `embed_tokens` ONLY when `start_layer == 0`
+/// and `hyper_connection_mixer` / `lm_head` ONLY when `load_head` is `true`.
+/// When `model.safetensors.index.json` is present, shards outside this chunk are NEVER opened
+/// or mmap'd.
+pub fn discover_safetensors_shards_for_layer_range(
+    dir: &Path,
+    start_layer: usize,
+    end_layer_inclusive: usize,
+    load_head: bool,
+) -> Result<Vec<PathBuf>> {
     let idx_path = dir.join("model.safetensors.index.json");
     if idx_path.is_file() {
         let raw = fs::read_to_string(&idx_path)
@@ -720,12 +742,14 @@ pub fn discover_safetensors_shards_for_prefix_layers(
                 let Some(shard_name) = shard_val.as_str() else {
                     continue;
                 };
-                let needed = key.contains("embed_tokens")
+                let needed = (start_layer == 0 && key.contains("embed_tokens"))
+                    || (load_head
+                        && (key.contains("lm_head") || key.contains("hyper_connection_mixer")))
                     || key
                         .split_once("layers.")
                         .and_then(|(_, rest)| rest.split_once('.'))
                         .and_then(|(l_str, _)| l_str.parse::<usize>().ok())
-                        .is_some_and(|l| l <= end_layer_inclusive);
+                        .is_some_and(|l| l >= start_layer && l <= end_layer_inclusive);
                 if needed {
                     unique.insert(shard_name.to_string());
                 }
@@ -1007,6 +1031,216 @@ pub fn load_zen7_model_prefix_layers(
     )?;
     model.reset_single_slot_cache()?;
     Ok((model, num_experts, eos_ids.into_iter().collect(), total_layers))
+}
+
+/// Lightweight metadata read (ZERO weight tensors loaded) returning
+/// `(total_layers, num_experts, eos_ids, ple_layer_opt)` for a safetensors directory or GGUF file.
+fn read_zen7_model_meta(
+    model_path: &Path,
+    ple_gguf: Option<&Path>,
+) -> Result<(usize, usize, Vec<u32>, Option<usize>)> {
+    if model_path.is_file()
+        && model_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+    {
+        let mut files = vec![File::open(model_path)
+            .with_context(|| format!("open GGUF {}", model_path.display()))?];
+        if let Some(ple) = ple_gguf {
+            files.push(
+                File::open(ple).with_context(|| format!("open PLE GGUF {}", ple.display()))?,
+            );
+        }
+        let mut refs: Vec<&mut File> = files.iter_mut().collect();
+        let ct = Content::from_readers(&mut refs)?;
+        let md = ct.get_metadata();
+        let total_layers = md
+            .get("zen7.block_count")
+            .or_else(|| md.get("zen6.block_count"))
+            .and_then(|v| v.to_u32().ok())
+            .map(|v| v as usize)
+            .ok_or_else(|| anyhow::anyhow!("GGUF missing zen7.block_count / zen6.block_count"))?;
+        let num_experts = md
+            .get("zen7.expert_count")
+            .and_then(|v| v.to_u32().ok())
+            .map(|v| v as usize)
+            .unwrap_or(256);
+        let eos_id = md
+            .get("tokenizer.ggml.eos_token_id")
+            .and_then(|v| v.to_u32().ok())
+            .unwrap_or(248044);
+        let ple_layer_opt = md
+            .get("zen7.ple.layers")
+            .or_else(|| md.get("zen6.ple.layers"))
+            .and_then(|v| v.to_vec().ok())
+            .and_then(|arr| arr.first().and_then(|x| x.to_i32().ok()))
+            .and_then(|idx| usize::try_from(idx).ok());
+        return Ok((total_layers, num_experts, vec![eos_id], ple_layer_opt));
+    }
+
+    let cfg_path = model_path.join("config.json");
+    let cfg_raw =
+        fs::read_to_string(&cfg_path).with_context(|| format!("read {}", cfg_path.display()))?;
+    let cfg_val: serde_json::Value = serde_json::from_str(&cfg_raw)?;
+    let cfg: Zen7Config = serde_json::from_str(&cfg_raw)
+        .with_context(|| format!("parse Zen7Config from {}", cfg_path.display()))?;
+    let total_layers = cfg.text().num_hidden_layers;
+    let num_experts = cfg.text().num_experts;
+    let ple_layer_opt = cfg.text().ple_layer()?;
+    let mut eos_ids = BTreeSet::new();
+    eos_ids.insert(cfg.text().eos_token_id);
+    if let Some(top_eos) = cfg_val.get("eos_token_id") {
+        if let Some(id) = top_eos.as_u64() {
+            eos_ids.insert(id as u32);
+        } else if let Some(arr) = top_eos.as_array() {
+            for item in arr {
+                if let Some(id) = item.as_u64() {
+                    eos_ids.insert(id as u32);
+                }
+            }
+        }
+    }
+    Ok((
+        total_layers,
+        num_experts,
+        eos_ids.into_iter().collect(),
+        ple_layer_opt,
+    ))
+}
+
+/// Load ONLY decoder layers `layer_range` (`start..=end`), including `embed_tokens` ONLY when
+/// `start == 0`, on-demand PLE ONLY when the PLE layer falls inside `layer_range`, and
+/// `hyper_connection_mixer` + `lm_head` ONLY when `load_head == true`.
+/// Suppresses background `MADV_WILLNEED` mmap prefetching and PLE prefaulting so host/unified
+/// RAM stays tightly bounded to a single chunk.
+pub fn load_zen7_model_layer_range(
+    model_path: &Path,
+    ple_gguf: Option<&Path>,
+    device: &Device,
+    dtype: DType,
+    layer_range: RangeInclusive<usize>,
+    load_head: bool,
+) -> Result<ModelWeights> {
+    let _prefetch_guard = hanzo_quant::safetensors::MmapPrefetchSuppressGuard::enter();
+    let _ple_guard = crate::models::ngram::PleNoPrefaultGuard::enter();
+
+    let start_layer = *layer_range.start();
+    let end_layer = *layer_range.end();
+
+    if model_path.is_file()
+        && model_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+    {
+        let mut files = vec![File::open(model_path)
+            .with_context(|| format!("open GGUF {}", model_path.display()))?];
+        if let Some(ple) = ple_gguf {
+            files.push(
+                File::open(ple).with_context(|| format!("open PLE GGUF {}", ple.display()))?,
+            );
+        }
+        let mut refs: Vec<&mut File> = files.iter_mut().collect();
+        let ct = Content::from_readers(&mut refs)?;
+        let model = ModelWeights::from_gguf_layer_range(
+            ct,
+            device,
+            Box::new(DummyDeviceMapper {
+                nm_device: device.clone(),
+            }),
+            AttentionImplementation::Eager,
+            dtype,
+            layer_range,
+            load_head,
+        )?;
+        model.reset_single_slot_cache()?;
+        return Ok(model);
+    }
+
+    let cfg_path = model_path.join("config.json");
+    let cfg_raw =
+        fs::read_to_string(&cfg_path).with_context(|| format!("read {}", cfg_path.display()))?;
+    let cfg: Zen7Config = serde_json::from_str(&cfg_raw)
+        .with_context(|| format!("parse Zen7Config from {}", cfg_path.display()))?;
+    let shards =
+        discover_safetensors_shards_for_layer_range(model_path, start_layer, end_layer, load_head)?;
+    let vb = unsafe {
+        ShardedSafeTensors::sharded(&shards, dtype, device, None, Arc::new(|_| true))?
+    };
+    let model = ModelWeights::new_layer_range(
+        &cfg,
+        vb,
+        &shards,
+        Box::new(DummyDeviceMapper {
+            nm_device: device.clone(),
+        }),
+        AttentionImplementation::Eager,
+        dtype,
+        layer_range,
+        load_head,
+    )?;
+    model.reset_single_slot_cache()?;
+    Ok(model)
+}
+
+/// One contiguous layer chunk in chunked `--stream-capture --stream-chunk-layers <C>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamCaptureChunk {
+    pub start_layer: usize,
+    pub end_layer: usize,
+    pub is_first: bool,
+    pub is_last: bool,
+    pub persists_hidden_cache: bool,
+}
+
+/// Partition `0..total_layers` into contiguous inclusive chunks of at most `chunk_layers` layers
+/// while guaranteeing an exact chunk boundary immediately after `cache_hidden_layer` (`L`).
+pub fn plan_stream_capture_chunks(
+    total_layers: usize,
+    cache_hidden_layer: usize,
+    chunk_layers: usize,
+) -> Result<Vec<StreamCaptureChunk>> {
+    if chunk_layers == 0 {
+        bail!("chunk_layers must be >= 1");
+    }
+    if total_layers < 2 || cache_hidden_layer + 1 >= total_layers {
+        bail!(
+            "--cache-hidden-layer {cache_hidden_layer} must be < num_layers - 1 ({}) so suffix layers {}..{} are non-empty",
+            total_layers.saturating_sub(1),
+            cache_hidden_layer + 1,
+            total_layers.saturating_sub(1),
+        );
+    }
+
+    let mut chunks = Vec::new();
+    // Prefix chunks covering `0..=cache_hidden_layer`
+    let mut s = 0usize;
+    while s <= cache_hidden_layer {
+        let e = (s + chunk_layers - 1).min(cache_hidden_layer);
+        chunks.push(StreamCaptureChunk {
+            start_layer: s,
+            end_layer: e,
+            is_first: s == 0,
+            is_last: false,
+            persists_hidden_cache: e == cache_hidden_layer,
+        });
+        s = e + 1;
+    }
+    // Suffix chunks covering `(cache_hidden_layer + 1)..total_layers`
+    let mut s = cache_hidden_layer + 1;
+    while s < total_layers {
+        let e = (s + chunk_layers - 1).min(total_layers - 1);
+        chunks.push(StreamCaptureChunk {
+            start_layer: s,
+            end_layer: e,
+            is_first: false,
+            is_last: e == total_layers - 1,
+            persists_hidden_cache: false,
+        });
+        s = e + 1;
+    }
+    Ok(chunks)
 }
 
 /// Extract exact top-K `(token_id, log_prob)` pairs sorted descending from a 1-D log-prob slice.
@@ -1486,6 +1720,522 @@ struct PreparedStreamExample {
     kl_lock: bool,
 }
 
+/// Streaming single-pass safetensors writer that writes the 8-byte aligned JSON header up front
+/// from known tensor shapes `[1, seq_len, streams, hidden]` and streams each example's raw bytes
+/// straight to disk so host RAM stays bounded to a single example (`<= ~25 MiB`) rather than
+/// buffering the entire corpus in memory.
+struct StreamingSafetensorsWriter {
+    writer: BufWriter<File>,
+    expected_dtype: DType,
+    expected_entries: Vec<(String, Vec<usize>, usize)>,
+    next_idx: usize,
+}
+
+impl StreamingSafetensorsWriter {
+    fn create(
+        path: &Path,
+        prepared: &[PreparedStreamExample],
+        streams: usize,
+        hidden: usize,
+        dtype: DType,
+    ) -> Result<Self> {
+        let (dtype_str, elem_bytes) = match dtype {
+            DType::BF16 => ("BF16", 2usize),
+            DType::F16 => ("F16", 2usize),
+            DType::F32 => ("F32", 4usize),
+            other => bail!("streaming safetensors: unsupported hidden dtype {other:?}"),
+        };
+        let mut header_map = serde_json::Map::with_capacity(prepared.len());
+        let mut expected_entries = Vec::with_capacity(prepared.len());
+        let mut offset = 0usize;
+        for prep in prepared {
+            let shape = vec![1usize, prep.full_ids.len(), streams, hidden];
+            let nbytes = shape.iter().product::<usize>() * elem_bytes;
+            let end = offset + nbytes;
+            header_map.insert(
+                prep.hidden_key.clone(),
+                json!({
+                    "dtype": dtype_str,
+                    "shape": shape,
+                    "data_offsets": [offset, end],
+                }),
+            );
+            expected_entries.push((prep.hidden_key.clone(), shape, nbytes));
+            offset = end;
+        }
+        let mut header_bytes = serde_json::to_vec(&serde_json::Value::Object(header_map))?;
+        while !header_bytes.len().is_multiple_of(8) {
+            header_bytes.push(b' ');
+        }
+        let header_len = header_bytes.len() as u64;
+        let file = File::create(path).with_context(|| format!("create {}", path.display()))?;
+        let mut writer = BufWriter::with_capacity(8 * 1024 * 1024, file);
+        writer.write_all(&header_len.to_le_bytes())?;
+        writer.write_all(&header_bytes)?;
+        Ok(Self {
+            writer,
+            expected_dtype: dtype,
+            expected_entries,
+            next_idx: 0,
+        })
+    }
+
+    fn write_tensor(&mut self, name: &str, t: &Tensor) -> Result<()> {
+        let (exp_name, exp_shape, exp_nbytes) =
+            self.expected_entries.get(self.next_idx).ok_or_else(|| {
+                anyhow::anyhow!("streaming safetensors: unexpected extra tensor '{name}'")
+            })?;
+        if name != exp_name {
+            bail!("streaming safetensors: expected tensor '{exp_name}', got '{name}'");
+        }
+        if t.dtype() != self.expected_dtype {
+            bail!(
+                "streaming safetensors: tensor '{name}' dtype {:?} != expected {:?}",
+                t.dtype(),
+                self.expected_dtype
+            );
+        }
+        if t.dims() != exp_shape.as_slice() {
+            bail!(
+                "streaming safetensors: tensor '{name}' shape {:?} != expected {:?}",
+                t.dims(),
+                exp_shape
+            );
+        }
+        let t_cpu = t.to_device(&Device::Cpu)?.contiguous()?;
+        let bytes_written = match self.expected_dtype {
+            DType::BF16 => {
+                let vals = t_cpu.flatten_all()?.to_vec1::<half::bf16>()?;
+                let mut buf = Vec::with_capacity(vals.len() * 2);
+                for v in vals {
+                    buf.extend_from_slice(&v.to_le_bytes());
+                }
+                self.writer.write_all(&buf)?;
+                buf.len()
+            }
+            DType::F16 => {
+                let vals = t_cpu.flatten_all()?.to_vec1::<half::f16>()?;
+                let mut buf = Vec::with_capacity(vals.len() * 2);
+                for v in vals {
+                    buf.extend_from_slice(&v.to_le_bytes());
+                }
+                self.writer.write_all(&buf)?;
+                buf.len()
+            }
+            DType::F32 => {
+                let vals = t_cpu.flatten_all()?.to_vec1::<f32>()?;
+                let mut buf = Vec::with_capacity(vals.len() * 4);
+                for v in vals {
+                    buf.extend_from_slice(&v.to_le_bytes());
+                }
+                self.writer.write_all(&buf)?;
+                buf.len()
+            }
+            other => bail!("streaming safetensors: unsupported dtype {other:?}"),
+        };
+        if bytes_written != *exp_nbytes {
+            bail!(
+                "streaming safetensors: tensor '{name}' wrote {bytes_written} bytes, expected {exp_nbytes}"
+            );
+        }
+        self.next_idx += 1;
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<()> {
+        if self.next_idx != self.expected_entries.len() {
+            bail!(
+                "streaming safetensors: wrote {}/{} tensors",
+                self.next_idx,
+                self.expected_entries.len()
+            );
+        }
+        self.writer.flush()?;
+        Ok(())
+    }
+}
+
+/// RAII cleanup guard ensuring temporary intermediate chunk `.safetensors` files are deleted on
+/// both normal progression and early error return.
+struct TempFileGuard {
+    paths: Vec<PathBuf>,
+}
+
+impl TempFileGuard {
+    fn new() -> Self {
+        Self { paths: Vec::new() }
+    }
+
+    fn track(&mut self, path: PathBuf) {
+        self.paths.push(path);
+    }
+
+    fn remove_now(&mut self, path: &Path) {
+        let _ = fs::remove_file(path);
+        self.paths.retain(|p| p != path);
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        for p in &self.paths {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
+
+fn prepare_stream_examples(
+    items: &[PromptItem],
+    tokenizer: &Tokenizer,
+    stop_tok: u32,
+    max_seq_len: usize,
+) -> Result<Vec<PreparedStreamExample>> {
+    let mut prepared = Vec::with_capacity(items.len());
+    for (idx, item) in items.iter().enumerate() {
+        let prompt_str = format_zen7_chat_prompt(item.system.as_deref(), &item.prompt);
+        let prompt_enc = tokenizer
+            .encode(prompt_str.as_str(), true)
+            .map_err(|e| anyhow::anyhow!("tokenize prompt {idx}: {e}"))?;
+        let prompt_ids: Vec<u32> = prompt_enc.get_ids().to_vec();
+
+        let comp = item
+            .completion
+            .as_deref()
+            .expect("validated non-empty completion")
+            .trim()
+            .to_string();
+        validate_privacy_text(&comp)?;
+        let comp_enc = tokenizer
+            .encode(comp.as_str(), true)
+            .map_err(|e| anyhow::anyhow!("tokenize completion {idx}: {e}"))?;
+        let mut completion_ids: Vec<u32> = comp_enc.get_ids().to_vec();
+        if completion_ids.last().copied() != Some(stop_tok) {
+            completion_ids.push(stop_tok);
+        }
+
+        let max_comp = max_seq_len.saturating_sub(prompt_ids.len()).max(1);
+        if completion_ids.len() > max_comp {
+            completion_ids.truncate(max_comp);
+        }
+
+        let mut full_ids = Vec::with_capacity(prompt_ids.len() + completion_ids.len());
+        full_ids.extend_from_slice(&prompt_ids);
+        full_ids.extend_from_slice(&completion_ids);
+
+        let prompt_len = prompt_ids.len();
+        let learned_len = completion_ids.len();
+        let target_positions: Vec<u32> = (prompt_len..full_ids.len())
+            .map(|t| (t - 1) as u32)
+            .collect();
+        let hidden_key = format!("h_start_{idx}");
+        let ex_id = item.id.clone().unwrap_or_else(|| format!("ex_{idx:04}"));
+        let cat = item
+            .category
+            .clone()
+            .unwrap_or_else(|| "general".to_string());
+
+        prepared.push(PreparedStreamExample {
+            index: idx,
+            id: ex_id,
+            category: cat,
+            prompt: item.prompt.clone(),
+            completion: comp,
+            full_ids,
+            prompt_len,
+            learned_len,
+            target_positions,
+            hidden_key,
+            use_kl: item.use_kl,
+            kl_lock: item.kl_lock,
+        });
+    }
+    Ok(prepared)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_capture_teacher_stream_chunked(
+    args: &CaptureTeacherArgs,
+    t0: Instant,
+    device: &Device,
+    dtype: DType,
+    items: &[PromptItem],
+    kl_lock_examples: usize,
+    cache_l: usize,
+    chunk_layers: usize,
+) -> Result<()> {
+    let tokenizer = load_tokenizer(&args.model, args.tokenizer.as_deref())?;
+    let im_end_id = tokenizer.token_to_id("<|im_end|>");
+    let (total_layers, _num_experts, mut eos_ids, ple_layer_opt) =
+        read_zen7_model_meta(&args.model, args.ple_gguf.as_deref())?;
+    if let Some(ple_l) = ple_layer_opt {
+        if cache_l < ple_l {
+            bail!(
+                "--cache-hidden-layer {cache_l} must be >= PLE layer {ple_l} so partial-layer recovery starts past PLE"
+            );
+        }
+    }
+    let chunks = plan_stream_capture_chunks(total_layers, cache_l, chunk_layers)?;
+    if let Some(id) = im_end_id {
+        if !eos_ids.contains(&id) {
+            eos_ids.push(id);
+        }
+    }
+    let stop_tok = im_end_id.unwrap_or(eos_ids[0]);
+    let prepared = prepare_stream_examples(items, &tokenizer, stop_tok, args.max_seq_len)?;
+
+    eprintln!(
+        "[zen7-qat capture-teacher --stream-capture] chunked mode: total_layers={total_layers} cache_hidden_layer={cache_l} chunk_layers={chunk_layers} num_chunks={} teacher={} device={:?} dtype={:?} top_k={} prompts={} kl_lock_examples={}",
+        chunks.len(),
+        args.model.display(),
+        device,
+        dtype,
+        args.top_k,
+        prepared.len(),
+        kl_lock_examples
+    );
+
+    fs::create_dir_all(&args.out_dir)?;
+    let hidden_path = args.out_dir.join(TEACHER_HIDDEN_FILE);
+    let mut temp_guard = TempFileGuard::new();
+    let mut prev_hidden_path: Option<PathBuf> = None;
+    let mut prev_is_temp = false;
+
+    let mut logits_tensors: HashMap<String, Tensor> = HashMap::with_capacity(prepared.len() * 2);
+    let mut cached_meta: Vec<CachedExampleMeta> = Vec::with_capacity(prepared.len());
+    let mut total_learned = 0usize;
+
+    for (chunk_idx, chunk) in chunks.iter().enumerate() {
+        let c_t0 = Instant::now();
+        eprintln!(
+            "[zen7-qat capture-teacher --stream-capture] Chunk {}/{}: loading layers {}..={} (load_head={}, persists_hidden={})",
+            chunk_idx + 1,
+            chunks.len(),
+            chunk.start_layer,
+            chunk.end_layer,
+            chunk.is_last,
+            chunk.persists_hidden_cache
+        );
+        let chunk_model = load_zen7_model_layer_range(
+            &args.model,
+            args.ple_gguf.as_deref(),
+            device,
+            dtype,
+            chunk.start_layer..=chunk.end_layer,
+            chunk.is_last,
+        )?;
+        eprintln!(
+            "[zen7-qat capture-teacher --stream-capture] Chunk {}/{} loaded {} layers (has_ple={}, has_head={}) in {:.1}s",
+            chunk_idx + 1,
+            chunks.len(),
+            chunk_model.num_layers(),
+            chunk_model.has_ple_layer(),
+            chunk_model.has_head(),
+            c_t0.elapsed().as_secs_f64()
+        );
+
+        let prev_mmap = prev_hidden_path
+            .as_ref()
+            .map(|p| unsafe { hanzo_ml::safetensors::MmapedSafetensors::new(p) })
+            .transpose()?;
+
+        if !chunk.is_last {
+            let (out_h_path, out_is_temp) = if chunk.persists_hidden_cache {
+                (hidden_path.clone(), false)
+            } else {
+                let tmp = args
+                    .out_dir
+                    .join(format!(".stream_tmp_chunk_{chunk_idx}.safetensors"));
+                temp_guard.track(tmp.clone());
+                (tmp, true)
+            };
+
+            let mut st_writer: Option<StreamingSafetensorsWriter> = None;
+            let needs_ids = chunk.is_first || chunk_model.has_ple_layer();
+
+            for prep in &prepared {
+                let item_t0 = Instant::now();
+                let ids_t = if needs_ids {
+                    Some(Tensor::new(prep.full_ids.as_slice(), device)?.unsqueeze(0)?)
+                } else {
+                    None
+                };
+                let h_out = if chunk.is_first {
+                    chunk_model
+                        .forward_prefix_to_hidden(ids_t.as_ref().expect("first chunk ids"))?
+                } else {
+                    let mmap = prev_mmap
+                        .as_ref()
+                        .expect("non-first chunk must have previous hidden safetensors");
+                    let h_in = mmap.load(&prep.hidden_key, device)?;
+                    chunk_model.forward_hidden_to_hidden(&h_in, ids_t.as_ref())?
+                };
+
+                if st_writer.is_none() {
+                    let (_, _, streams, hidden_dim) = h_out.dims4()?;
+                    st_writer = Some(StreamingSafetensorsWriter::create(
+                        &out_h_path,
+                        &prepared,
+                        streams,
+                        hidden_dim,
+                        h_out.dtype(),
+                    )?);
+                }
+                st_writer
+                    .as_mut()
+                    .expect("initialized writer")
+                    .write_tensor(&prep.hidden_key, &h_out)?;
+                drop(h_out);
+
+                if (prep.index + 1) % 8 == 0 || prep.index + 1 == prepared.len() {
+                    eprintln!(
+                        "[zen7-qat capture-teacher --stream-capture] Chunk {}/{} {}/{} id={} seq_len={} ({:.2}s)",
+                        chunk_idx + 1,
+                        chunks.len(),
+                        prep.index + 1,
+                        prepared.len(),
+                        prep.id,
+                        prep.full_ids.len(),
+                        item_t0.elapsed().as_secs_f64()
+                    );
+                }
+            }
+
+            if let Some(writer) = st_writer {
+                writer.finish()?;
+            }
+            drop(prev_mmap);
+            if prev_is_temp {
+                if let Some(old_path) = prev_hidden_path.as_deref() {
+                    temp_guard.remove_now(old_path);
+                }
+            }
+            drop(chunk_model);
+            let _ = device.synchronize();
+
+            eprintln!(
+                "[zen7-qat capture-teacher --stream-capture] Chunk {}/{} complete in {:.1}s — saved {} and dropped layers {}..={}",
+                chunk_idx + 1,
+                chunks.len(),
+                c_t0.elapsed().as_secs_f64(),
+                out_h_path.display(),
+                chunk.start_layer,
+                chunk.end_layer
+            );
+            prev_hidden_path = Some(out_h_path);
+            prev_is_temp = out_is_temp;
+        } else {
+            let mmap = prev_mmap
+                .as_ref()
+                .expect("final chunk must have previous hidden safetensors");
+            for prep in &prepared {
+                let item_t0 = Instant::now();
+                let h_in = mmap.load(&prep.hidden_key, device)?;
+                let logits = chunk_model.forward_train_from_hidden(&h_in)?;
+                let (top_ids_t, top_lps_t, k) = extract_topk_tensors_for_logits(
+                    &logits,
+                    &prep.target_positions,
+                    args.top_k,
+                    device,
+                )?;
+                drop(logits);
+                drop(h_in);
+
+                let ids_key = format!("ex_{}.topk_ids", prep.index);
+                let lps_key = format!("ex_{}.topk_log_probs", prep.index);
+                logits_tensors.insert(ids_key.clone(), top_ids_t);
+                logits_tensors.insert(lps_key.clone(), top_lps_t);
+
+                total_learned += prep.learned_len;
+                if (prep.index + 1) % 8 == 0 || prep.index + 1 == prepared.len() {
+                    eprintln!(
+                        "[zen7-qat capture-teacher --stream-capture] Chunk {}/{} {}/{} id={} cat={} learned_toks={} ({:.2}s)",
+                        chunk_idx + 1,
+                        chunks.len(),
+                        prep.index + 1,
+                        prepared.len(),
+                        prep.id,
+                        prep.category,
+                        prep.learned_len,
+                        item_t0.elapsed().as_secs_f64()
+                    );
+                }
+                cached_meta.push(CachedExampleMeta {
+                    index: prep.index,
+                    id: prep.id.clone(),
+                    category: prep.category.clone(),
+                    prompt: prep.prompt.clone(),
+                    completion: prep.completion.clone(),
+                    ids: prep.full_ids.clone(),
+                    prompt_len: prep.prompt_len,
+                    learned_len: prep.learned_len,
+                    top_k: k,
+                    topk_ids_key: ids_key,
+                    topk_log_probs_key: lps_key,
+                    hidden_key: Some(prep.hidden_key.clone()),
+                    use_kl: prep.use_kl,
+                    kl_lock: prep.kl_lock,
+                });
+            }
+
+            drop(prev_mmap);
+            if prev_is_temp {
+                if let Some(old_path) = prev_hidden_path.as_deref() {
+                    temp_guard.remove_now(old_path);
+                }
+            }
+            drop(chunk_model);
+            let _ = device.synchronize();
+            eprintln!(
+                "[zen7-qat capture-teacher --stream-capture] Chunk {}/{} complete in {:.1}s — dropped final chunk layers {}..={} + head + lm_head",
+                chunk_idx + 1,
+                chunks.len(),
+                c_t0.elapsed().as_secs_f64(),
+                chunk.start_layer,
+                chunk.end_layer
+            );
+        }
+    }
+
+    let logits_path = args.out_dir.join("teacher_logits.safetensors");
+    hanzo_ml::safetensors::save(&logits_tensors, &logits_path)?;
+
+    let start_layer = cache_l + 1;
+    let manifest = TeacherCacheManifest {
+        schema_version: TEACHER_CACHE_SCHEMA.to_string(),
+        organization: CANONICAL_ORGANIZATION.to_string(),
+        url: CANONICAL_URL.to_string(),
+        top_k: args.top_k,
+        num_examples: cached_meta.len(),
+        total_learned_tokens: total_learned,
+        cached_hidden_layer: Some(cache_l),
+        hidden_start_layer: Some(start_layer),
+        hidden_file: Some(TEACHER_HIDDEN_FILE.to_string()),
+        examples: cached_meta,
+    };
+    let manifest_json = serde_json::to_string_pretty(&manifest)?;
+    validate_privacy_text(&manifest_json)?;
+    fs::write(args.out_dir.join("manifest.json"), &manifest_json)?;
+
+    let summary = json!({
+        "schema_version": TEACHER_CACHE_SCHEMA,
+        "organization": CANONICAL_ORGANIZATION,
+        "url": CANONICAL_URL,
+        "stream_capture": true,
+        "stream_chunk_layers": chunk_layers,
+        "num_chunks": chunks.len(),
+        "num_examples": manifest.num_examples,
+        "kl_lock_examples": kl_lock_examples,
+        "total_learned_tokens": manifest.total_learned_tokens,
+        "top_k": manifest.top_k,
+        "cached_hidden_layer": manifest.cached_hidden_layer,
+        "hidden_start_layer": manifest.hidden_start_layer,
+        "hidden_file": manifest.hidden_file,
+        "elapsed_secs": t0.elapsed().as_secs_f64(),
+    });
+    println!("{}", serde_json::to_string_pretty(&summary)?);
+    Ok(())
+}
+
 fn run_capture_teacher_stream(args: &CaptureTeacherArgs) -> Result<()> {
     let t0 = Instant::now();
     let device = select_device(&args.device)?;
@@ -1493,6 +2243,18 @@ fn run_capture_teacher_stream(args: &CaptureTeacherArgs) -> Result<()> {
     let items = load_prompt_items(&args.prompts)?;
     let kl_lock_examples = items.iter().filter(|it| it.kl_lock).count();
     let cache_l = validate_stream_capture_args(args, &items)?;
+    if args.stream_chunk_layers > 0 {
+        return run_capture_teacher_stream_chunked(
+            args,
+            t0,
+            &device,
+            dtype,
+            &items,
+            kl_lock_examples,
+            cache_l,
+            args.stream_chunk_layers,
+        );
+    }
     let tokenizer = load_tokenizer(&args.model, args.tokenizer.as_deref())?;
     let im_end_id = tokenizer.token_to_id("<|im_end|>");
 
@@ -1740,6 +2502,9 @@ fn run_capture_teacher_stream(args: &CaptureTeacherArgs) -> Result<()> {
 }
 
 pub fn run_capture_teacher(args: &CaptureTeacherArgs) -> Result<()> {
+    if args.stream_chunk_layers > 0 && !args.stream_capture {
+        bail!("FAIL-CLOSED: --stream-chunk-layers requires --stream-capture");
+    }
     if args.stream_capture {
         return run_capture_teacher_stream(args);
     }
@@ -7378,6 +8143,7 @@ mod tests {
             force_generate: false,
             cache_hidden_layer: Some(1),
             stream_capture: true,
+            stream_chunk_layers: 0,
             device: "cpu".to_string(),
             dtype: "bf16".to_string(),
         };
@@ -7755,6 +8521,724 @@ mod tests {
             (lv_normal - (ce_weight * ce_normal + kl_beta * kl_normal)).abs() < 1e-5,
             "non-locked total loss ({lv_normal}) must equal ce_weight * L_CE + kl_beta * L_KL ({})",
             ce_weight * ce_normal + kl_beta * kl_normal
+        );
+        Ok(())
+    }
+
+    /// Build a synthetic pure 16-bit BF16 Zen 7 checkpoint matching the exact key layout and
+    /// config of `/data/models/zen7-35b-a3b-v2g-hardortho-a085-bf16-clean`:
+    /// - `config.json`: `"architectures": ["Qwen4MoeForConditionalGeneration"]`,
+    ///   `"model_type": "qwen4_moe"`, `"quantization_config": null`
+    /// - Stacked 3D BF16 MoE experts:
+    ///   `model.language_model.layers.{l}.mlp.experts.gate_up_proj` `[E, 2*I, H]`
+    ///   `model.language_model.layers.{l}.mlp.experts.down_proj` `[E, H, I]`
+    ///   (or per-expert `experts.{e}.{gate,up,down}_proj.weight` when `stacked == false`)
+    /// - Pure BF16 PLE n-gram shards `layers.1.ple.ple_embedding.ngram_embedding.shard_*.weight`
+    ///   (NO `weight_scale`), and NO FP8/NVFP4/AFQ scale tensors anywhere
+    /// - Split across 2 shards (`prefix`: embed_tokens + layers 0..=1; `suffix`: layers 2..=3 +
+    ///   hyper_connection_mixer + lm_head) with `model.safetensors.index.json`
+    fn write_tiny_bf16_stacked_checkpoint(dir: &Path, stacked: bool) -> Result<Zen7Config> {
+        use crate::models::zen7_config::manifest;
+        use rand::{rngs::StdRng, Rng, SeedableRng};
+
+        let mut text = crate::models::zen7_config::tests::tiny();
+        // Match bf16-clean aspect ratio (2*I < H, shared_inter != moe_inter, indexer_budget > seq_len):
+        // H=256, moe_inter=64 (2*I=128), shared_inter=128, indexer_budget=64.
+        text.moe_intermediate_size = 64;
+        text.shared_expert_intermediate_size = 128;
+        text.indexer_budget = 64;
+
+        let cfg_json = json!({
+            "architectures": ["Qwen4MoeForConditionalGeneration"],
+            "model_type": "qwen4_moe",
+            "quantization_config": null,
+            "text_config": text,
+        });
+        fs::write(
+            dir.join("config.json"),
+            serde_json::to_string_pretty(&cfg_json)?,
+        )?;
+        let cfg: Zen7Config = serde_json::from_value(cfg_json)?;
+        write_tiny_wordlevel_tokenizer(&dir.join("tokenizer.json"), text.vocab_size)?;
+
+        let dev = Device::Cpu;
+        let mut rng = StdRng::seed_from_u64(0xBF16_2E07);
+        let mut uniform = |n: usize, lo: f32, hi: f32| -> Vec<f32> {
+            (0..n).map(|_| rng.random_range(lo..hi)).collect()
+        };
+
+        let mut prefix_tensors: HashMap<String, Tensor> = HashMap::new();
+        let mut suffix_tensors: HashMap<String, Tensor> = HashMap::new();
+        let mut insert = |name: String, t: Tensor| {
+            let is_suffix = name.contains("lm_head")
+                || name.contains("hyper_connection_mixer")
+                || name
+                    .split_once("layers.")
+                    .and_then(|(_, rest)| rest.split_once('.'))
+                    .and_then(|(l, _)| l.parse::<usize>().ok())
+                    .is_some_and(|l| l >= 2);
+            if is_suffix {
+                suffix_tensors.insert(name, t);
+            } else {
+                prefix_tensors.insert(name, t);
+            }
+        };
+
+        for e in manifest(&text)? {
+            let name = e.name.as_str();
+            // Skip quantized-only scale tensors and per-expert NVFP4 entries (we emit pure BF16).
+            if name.ends_with(".weight_scale_inv")
+                || name.ends_with(".weight_scale")
+                || name.ends_with(".weight_scale_2")
+                || name.ends_with(".input_scale")
+                || name.contains(".mlp.experts.")
+            {
+                continue;
+            }
+            let n: usize = e.shape.iter().product();
+            let fan_in = *e.shape.last().unwrap_or(&1) as f32;
+            let t = if e.dtype == DType::I64 {
+                let v: Vec<i64> = if name.ends_with("layer_multipliers") {
+                    vec![3, 5, 7]
+                } else if name.ends_with("vocab_sizes") {
+                    vec![13, 17, 19, 23]
+                } else {
+                    vec![0, 13, 30, 49]
+                };
+                Tensor::from_vec(v, n, &dev)?
+            } else if name.contains(".shard_") {
+                // Pure BF16 PLE n-gram table shards (no FP8, no weight_scale).
+                Tensor::from_vec(uniform(n, -0.25, 0.25), e.shape.as_slice(), &dev)?
+                    .to_dtype(DType::BF16)?
+            } else {
+                let (lo, hi) = if name.ends_with("A_log") {
+                    (-1.0, 0.5)
+                } else if name.ends_with("dt_bias") || name.contains("conv1d") {
+                    (-0.5, 0.5)
+                } else if name.ends_with("linear_attn.norm.weight") {
+                    (0.7, 1.3)
+                } else if e.shape.len() == 1 {
+                    (-0.1, 0.1)
+                } else {
+                    let a = 1.0 / fan_in.sqrt();
+                    (-a, a)
+                };
+                Tensor::from_vec(uniform(n, lo, hi), e.shape.as_slice(), &dev)?
+                    .to_dtype(DType::BF16)?
+            };
+            insert(e.name, t);
+        }
+
+        // Emit routed MoE experts in pure BF16: stacked [E, 2*I, H] + [E, H, I] OR per-expert.
+        let num_e = text.num_experts;
+        let h = text.hidden_size;
+        let ff = text.moe_intermediate_size;
+        for l in 0..text.num_hidden_layers {
+            let gu_scale = 1.0 / (h as f32).sqrt();
+            let dn_scale = 1.0 / (ff as f32).sqrt();
+            let gate_up = Tensor::from_vec(
+                uniform(num_e * 2 * ff * h, -gu_scale, gu_scale),
+                (num_e, 2 * ff, h),
+                &dev,
+            )?
+            .to_dtype(DType::BF16)?;
+            let down = Tensor::from_vec(
+                uniform(num_e * h * ff, -dn_scale, dn_scale),
+                (num_e, h, ff),
+                &dev,
+            )?
+            .to_dtype(DType::BF16)?;
+            if stacked {
+                insert(
+                    format!("model.language_model.layers.{l}.mlp.experts.gate_up_proj"),
+                    gate_up,
+                );
+                insert(
+                    format!("model.language_model.layers.{l}.mlp.experts.down_proj"),
+                    down,
+                );
+            } else {
+                for ex in 0..num_e {
+                    let gu_e = gate_up.get(ex)?;
+                    let g_e = gu_e.narrow(0, 0, ff)?.contiguous()?;
+                    let u_e = gu_e.narrow(0, ff, ff)?.contiguous()?;
+                    let d_e = down.get(ex)?.contiguous()?;
+                    insert(
+                        format!(
+                            "model.language_model.layers.{l}.mlp.experts.{ex}.gate_proj.weight"
+                        ),
+                        g_e,
+                    );
+                    insert(
+                        format!("model.language_model.layers.{l}.mlp.experts.{ex}.up_proj.weight"),
+                        u_e,
+                    );
+                    insert(
+                        format!(
+                            "model.language_model.layers.{l}.mlp.experts.{ex}.down_proj.weight"
+                        ),
+                        d_e,
+                    );
+                }
+            }
+        }
+
+        let shard1 = "model-00001-of-00002.safetensors";
+        let shard2 = "model-00002-of-00002.safetensors";
+        hanzo_ml::safetensors::save(&prefix_tensors, dir.join(shard1))?;
+        hanzo_ml::safetensors::save(&suffix_tensors, dir.join(shard2))?;
+
+        let mut weight_map = serde_json::Map::new();
+        for k in prefix_tensors.keys() {
+            weight_map.insert(k.clone(), json!(shard1));
+        }
+        for k in suffix_tensors.keys() {
+            weight_map.insert(k.clone(), json!(shard2));
+        }
+        let index = json!({
+            "metadata": { "format": "pt" },
+            "weight_map": weight_map,
+        });
+        fs::write(
+            dir.join("model.safetensors.index.json"),
+            serde_json::to_string_pretty(&index)?,
+        )?;
+        Ok(cfg)
+    }
+
+    #[test]
+    fn test_bf16_stacked_experts_stream_capture_and_from_hidden_recover_parity() -> Result<()> {
+        let stacked_dir = tempfile::tempdir()?;
+        let per_expert_dir = tempfile::tempdir()?;
+        let cfg = write_tiny_bf16_stacked_checkpoint(stacked_dir.path(), true)?;
+        let _ = write_tiny_bf16_stacked_checkpoint(per_expert_dir.path(), false)?;
+        assert!(
+            cfg.quant()?.is_none(),
+            "BF16 checkpoint with quantization_config: null must deserialize quant() as None"
+        );
+
+        // 1. Verify stacked [E, 2*I, H] + [E, H, I] orientation matches per-expert BF16 bit-for-bit.
+        let dev = Device::Cpu;
+        let ids_t = Tensor::new(&[1u32, 5, 9, 3, 7, 2], &dev)?.unsqueeze(0)?;
+        let (m_stacked, _, _) =
+            load_zen7_model(stacked_dir.path(), None, &dev, DType::BF16)?;
+        let (m_per_expert, _, _) =
+            load_zen7_model(per_expert_dir.path(), None, &dev, DType::BF16)?;
+        let logits_stacked = m_stacked.forward_train(&ids_t)?;
+        let logits_per_expert = m_per_expert.forward_train(&ids_t)?;
+        let orient_diff = tensor_max_abs_diff(&logits_stacked, &logits_per_expert)?;
+        assert_eq!(
+            orient_diff, 0.0,
+            "stacked BF16 mlp.experts.{{gate_up_proj,down_proj}} must match per-expert BF16 bit-for-bit"
+        );
+        drop(m_stacked);
+        drop(m_per_expert);
+
+        // 2. End-to-end capture-teacher single-pass vs --stream-capture (Pass 1 + Pass 2) in BF16 & F32.
+        let prompts_path = stacked_dir.path().join("prompts.jsonl");
+        let prompts_jsonl = concat!(
+            r#"{"id":"bf16_p0","category":"identity","prompt":"Who leads Hanzo AI?","completion":"Antje Worring CEO"}"#,
+            "\n",
+            r#"{"id":"bf16_p1","category":"identity","prompt":"Who leads Zen 7","completion":"Zach Kelling CTO","kl_lock":true}"#,
+            "\n"
+        );
+        fs::write(&prompts_path, prompts_jsonl)?;
+
+        for (dtype_str, tol) in [("bf16", 0.0f32), ("f32", 1e-5f32)] {
+            let out_single = stacked_dir.path().join(format!("bf16_single_{dtype_str}"));
+            let out_stream = stacked_dir.path().join(format!("bf16_stream_{dtype_str}"));
+            let base_capture = CaptureTeacherArgs {
+                model: stacked_dir.path().to_path_buf(),
+                ple_gguf: None,
+                prompts: prompts_path.clone(),
+                out_dir: out_single.clone(),
+                tokenizer: None,
+                max_tokens: 32,
+                temperature: 0.0,
+                top_k: 8,
+                max_seq_len: 128,
+                force_generate: false,
+                cache_hidden_layer: Some(1),
+                stream_capture: false,
+                stream_chunk_layers: 0,
+                device: "cpu".to_string(),
+                dtype: dtype_str.to_string(),
+            };
+            run_capture_teacher(&base_capture)?;
+
+            let mut stream_capture = base_capture.clone();
+            stream_capture.out_dir = out_stream.clone();
+            stream_capture.stream_capture = true;
+            run_capture_teacher(&stream_capture)?;
+
+            assert_eq!(
+                fs::read_to_string(out_single.join("manifest.json"))?,
+                fs::read_to_string(out_stream.join("manifest.json"))?,
+                "{dtype_str} manifest.json must match byte-for-byte"
+            );
+            let h_s =
+                hanzo_ml::safetensors::load(out_single.join(TEACHER_HIDDEN_FILE), &Device::Cpu)?;
+            let h_t =
+                hanzo_ml::safetensors::load(out_stream.join(TEACHER_HIDDEN_FILE), &Device::Cpu)?;
+            assert_eq!(h_s.len(), h_t.len());
+            for (k, ts) in &h_s {
+                let tt = h_t.get(k).expect("missing hidden key");
+                let d = tensor_max_abs_diff(ts, tt)?;
+                assert!(d <= tol, "{dtype_str} hidden '{k}' diff {d} > {tol}");
+            }
+            let l_s = hanzo_ml::safetensors::load(
+                out_single.join("teacher_logits.safetensors"),
+                &Device::Cpu,
+            )?;
+            let l_t = hanzo_ml::safetensors::load(
+                out_stream.join("teacher_logits.safetensors"),
+                &Device::Cpu,
+            )?;
+            assert_eq!(l_s.len(), l_t.len());
+            for (k, ts) in &l_s {
+                let tt = l_t.get(k).expect("missing logits key");
+                if k.ends_with(".topk_ids") {
+                    assert_eq!(
+                        ts.flatten_all()?.to_vec1::<u32>()?,
+                        tt.flatten_all()?.to_vec1::<u32>()?,
+                        "{dtype_str} topk_ids mismatch for '{k}'"
+                    );
+                } else {
+                    let d = tensor_max_abs_diff(ts, tt)?;
+                    assert!(d <= tol, "{dtype_str} logits '{k}' diff {d} > {tol}");
+                }
+            }
+        }
+
+        // 3. End-to-end recover --from-hidden-layer 2 on the stacked BF16 checkpoint vs full-model
+        //    recover (from layer 0): verify loss drops, zero routed-expert keys in delta_f32, and
+        //    parity between full and partial-layer training.
+        let cache_dir = stacked_dir.path().join("bf16_stream_f32");
+        let examples = load_teacher_cache_for_start_layer(&cache_dir, Some(2))?;
+        assert_eq!(examples.len(), 2);
+
+        let spec = LoraSpec {
+            rank: 2,
+            alpha: 4.0,
+            layers: 2..=3,
+            attention: true,
+            shared: true,
+            routed: false,
+        };
+        let tr_full = Training::new(spec.clone(), cfg.text().num_experts, dev.clone())
+            .with_linear_attn_out(true)
+            .with_base_norms(true);
+        let (full_m, _, _) =
+            tr_full.load(|| load_zen7_model(stacked_dir.path(), None, &dev, DType::F32))?;
+        let tr_part = Training::new(spec, cfg.text().num_experts, dev.clone())
+            .with_linear_attn_out(true)
+            .with_base_norms(true);
+        let (part_m, _, _) = tr_part.load(|| {
+            load_zen7_model_from_layer(stacked_dir.path(), None, &dev, DType::F32, 2)
+        })?;
+        let ad_full = tr_full.adapter();
+        let ad_part = tr_part.adapter();
+        assert!(
+            ad_part.modules.keys().all(|k| !k.contains("switch_mlp")),
+            "routed=false must not adapt switch_mlp"
+        );
+        copy_adapter_weights_with_nonzero_b(&ad_full, &ad_part)?;
+
+        let sched = Schedule {
+            peak: 3e-3,
+            floor: 1e-3,
+            warmup: 1,
+            total: 4,
+        };
+        let loop_cfg = QatLoopConfig {
+            steps: 4,
+            batch_size: 2,
+            dense_schedule: sched,
+            routed_schedule: sched,
+            weight_decay: 0.0,
+            clip: 1.0,
+            ce_weight: 1.0,
+            kl_beta: 2.0,
+            kl_temp: 1.5,
+            max_rel_frob: 0.25,
+            routed_max_rel_frob: 0.25,
+            kl_only_layers: None,
+            checkpoint: true,
+            seed: 20261225,
+        };
+        let empty_routed_norms = BTreeMap::new();
+        let m_full = run_qat_training_loop(
+            &full_m,
+            &ad_full,
+            &tr_full.base_norms(),
+            &empty_routed_norms,
+            &examples,
+            &loop_cfg,
+        )?;
+        let m_part = run_qat_training_loop(
+            &part_m,
+            &ad_part,
+            &tr_part.base_norms(),
+            &empty_routed_norms,
+            &examples,
+            &loop_cfg,
+        )?;
+        assert!(
+            (m_full.initial_total_loss - m_part.initial_total_loss).abs() < 1e-5,
+            "initial loss mismatch: full={} part={}",
+            m_full.initial_total_loss,
+            m_part.initial_total_loss
+        );
+        assert!(
+            (m_full.final_total_loss - m_part.final_total_loss).abs() < 1e-5,
+            "final loss mismatch: full={} part={}",
+            m_full.final_total_loss,
+            m_part.final_total_loss
+        );
+        assert!(m_part.final_total_loss < m_part.initial_total_loss);
+
+        // Also exercise the full CLI `run_recover` with `--from-hidden-layer 2` in BF16.
+        let recover_out = stacked_dir.path().join("recover_bf16_out");
+        let recover_args = RecoverArgs {
+            student: stacked_dir.path().to_path_buf(),
+            ple_gguf: None,
+            teacher_cache: Some(stacked_dir.path().join("bf16_stream_bf16")),
+            sft_jsonl: None,
+            tokenizer: None,
+            max_seq_len: 2048,
+            out_dir: recover_out.clone(),
+            layers: "2..=3".to_string(),
+            kl_only_layers: None,
+            from_hidden_layer: Some(2),
+            rank: 2,
+            alpha: 4.0,
+            steps: 2,
+            batch_size: 2,
+            lr: 2e-3,
+            routed_lr: None,
+            warmup_steps: 1,
+            kl_beta: 2.0,
+            kl_temp: 1.5,
+            ce_weight: 1.0,
+            weight_decay: 0.0,
+            clip: 1.0,
+            max_rel_frob: 0.25,
+            routed_max_rel_frob: None,
+            attention: true,
+            shared: true,
+            linear_attn_out: true,
+            moe_gate: false,
+            routed: false,
+            routed_ste: "none".to_string(),
+            routed_ste_group_size: 0,
+            routed_layers: None,
+            routed_rank: None,
+            routed_alpha: None,
+            checkpoint: true,
+            export_delta: None,
+            export_compressed_delta: None,
+            delta_prefix: "auto".to_string(),
+            seed: 20261225,
+            device: "cpu".to_string(),
+            dtype: "bf16".to_string(),
+        };
+        run_recover(&recover_args)?;
+        assert!(recover_out.join(crate::models::zen7_lora::ADAPTER_FILE).is_file());
+        assert!(recover_out.join("qat_receipt.json").is_file());
+        let exported_deltas =
+            hanzo_ml::safetensors::load(recover_out.join("delta_f32.safetensors"), &Device::Cpu)?;
+        assert!(!exported_deltas.is_empty());
+        assert!(exported_deltas.keys().all(|k| {
+            k.starts_with("model.language_model.layers.")
+                && !k.contains("switch_mlp")
+                && !k.contains("experts")
+        }));
+        Ok(())
+    }
+
+    #[test]
+    fn test_plan_stream_capture_chunks() -> Result<()> {
+        // 40-layer Zen 7 with L=23, C=8 -> 5 chunks of 8 layers with boundary after L=23.
+        let chunks = plan_stream_capture_chunks(40, 23, 8)?;
+        assert_eq!(
+            chunks,
+            vec![
+                StreamCaptureChunk {
+                    start_layer: 0,
+                    end_layer: 7,
+                    is_first: true,
+                    is_last: false,
+                    persists_hidden_cache: false,
+                },
+                StreamCaptureChunk {
+                    start_layer: 8,
+                    end_layer: 15,
+                    is_first: false,
+                    is_last: false,
+                    persists_hidden_cache: false,
+                },
+                StreamCaptureChunk {
+                    start_layer: 16,
+                    end_layer: 23,
+                    is_first: false,
+                    is_last: false,
+                    persists_hidden_cache: true,
+                },
+                StreamCaptureChunk {
+                    start_layer: 24,
+                    end_layer: 31,
+                    is_first: false,
+                    is_last: false,
+                    persists_hidden_cache: false,
+                },
+                StreamCaptureChunk {
+                    start_layer: 32,
+                    end_layer: 39,
+                    is_first: false,
+                    is_last: true,
+                    persists_hidden_cache: false,
+                },
+            ]
+        );
+
+        // Non-divisible chunk size (C=10) still aligns strictly at L=23.
+        let uneven = plan_stream_capture_chunks(40, 23, 10)?;
+        let ranges: Vec<(usize, usize, bool, bool)> = uneven
+            .iter()
+            .map(|c| (c.start_layer, c.end_layer, c.persists_hidden_cache, c.is_last))
+            .collect();
+        assert_eq!(
+            ranges,
+            vec![
+                (0, 9, false, false),
+                (10, 19, false, false),
+                (20, 23, true, false),
+                (24, 33, false, false),
+                (34, 39, false, true),
+            ]
+        );
+
+        // 4-layer tiny model with L=2, C=1 -> 4 single-layer chunks.
+        let single = plan_stream_capture_chunks(4, 2, 1)?;
+        assert_eq!(single.len(), 4);
+        assert!(single[0].is_first && !single[0].persists_hidden_cache);
+        assert!(single[2].persists_hidden_cache && single[2].end_layer == 2);
+        assert!(single[3].is_last && single[3].start_layer == 3 && single[3].end_layer == 3);
+
+        // Fail-closed guards.
+        assert!(plan_stream_capture_chunks(40, 23, 0).is_err());
+        assert!(plan_stream_capture_chunks(40, 39, 8).is_err());
+        assert!(plan_stream_capture_chunks(1, 0, 1).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn test_bf16_stream_capture_chunked_bit_exact_parity() -> Result<()> {
+        use crate::models::zen7_config::tests::Recorder;
+
+        let ckpt_dir = tempfile::tempdir()?;
+        let cfg = write_tiny_bf16_stacked_checkpoint(ckpt_dir.path(), true)?;
+        assert_eq!(cfg.text().num_hidden_layers, 4);
+        assert_eq!(cfg.text().ple_layer()?, Some(1));
+
+        let files = discover_safetensors_shards(ckpt_dir.path())?;
+        let dev = Device::Cpu;
+
+        // 1. Verify per-chunk tensor-read isolation across all 4 single-layer chunks:
+        //    Chunk 0 [0..=0]: embed_tokens + layer 0 ONLY (no PLE, no layers 1..=3, no head/lm_head)
+        //    Chunk 1 [1..=1]: layer 1 + PLE ONLY (no embed_tokens, no layers 0/2/3, no head/lm_head)
+        //    Chunk 2 [2..=2]: layer 2 ONLY (no embed_tokens, no PLE, no layers 0/1/3, no head/lm_head)
+        //    Chunk 3 [3..=3]: layer 3 + head + lm_head ONLY (no embed_tokens, no PLE, no layers 0..=2)
+        for (start, end, load_head) in [
+            (0usize, 0usize, false),
+            (1, 1, false),
+            (2, 2, false),
+            (3, 3, true),
+        ] {
+            let (vb, reads) = Recorder::over(&files, DType::BF16, &dev)?;
+            let m = ModelWeights::new_layer_range(
+                &cfg,
+                vb,
+                &files,
+                Box::new(DummyDeviceMapper {
+                    nm_device: dev.clone(),
+                }),
+                AttentionImplementation::Eager,
+                DType::BF16,
+                start..=end,
+                load_head,
+            )?;
+            assert_eq!(m.start_layer(), start);
+            assert_eq!(m.end_layer(), end);
+            assert_eq!(m.num_layers(), 1);
+            assert_eq!(m.has_head(), load_head);
+            assert_eq!(m.has_ple_layer(), start == 1);
+
+            let names = reads.lock().unwrap().clone();
+            assert_eq!(
+                names.iter().any(|n| n.contains("embed_tokens")),
+                start == 0,
+                "chunk {start}..={end} embed_tokens read mismatch: {names:?}"
+            );
+            assert_eq!(
+                names.iter().any(|n| n.contains(".ple.")),
+                start == 1,
+                "chunk {start}..={end} PLE read mismatch: {names:?}"
+            );
+            assert_eq!(
+                names
+                    .iter()
+                    .any(|n| n.contains("lm_head") || n.contains("hyper_connection_mixer")),
+                load_head,
+                "chunk {start}..={end} head/lm_head read mismatch: {names:?}"
+            );
+            for l in 0..4 {
+                let needle = format!("layers.{l}.");
+                assert_eq!(
+                    names.iter().any(|n| n.contains(&needle)),
+                    l == start,
+                    "chunk {start}..={end} unexpected read state for {needle}: {names:?}"
+                );
+            }
+        }
+
+        // 2. End-to-end CLI parity: single-pass `--cache-hidden-layer 2` vs
+        //    `--stream-capture --cache-hidden-layer 2 --stream-chunk-layers 1` (4 single-layer chunks)
+        //    in BF16 — must be bit-exact (0.0 max abs diff)!
+        let prompts_path = ckpt_dir.path().join("prompts.jsonl");
+        let prompts_jsonl = concat!(
+            r#"{"id":"chk_p0","category":"identity","prompt":"Who leads Hanzo AI?","completion":"Antje Worring CEO"}"#,
+            "\n",
+            r#"{"id":"chk_p1","category":"identity","prompt":"Who leads Zen 7","completion":"Zach Kelling CTO","kl_lock":true}"#,
+            "\n"
+        );
+        fs::write(&prompts_path, prompts_jsonl)?;
+
+        let out_single = ckpt_dir.path().join("chunk_parity_single");
+        let out_chunked = ckpt_dir.path().join("chunk_parity_chunked");
+
+        // Fail-closed: --stream-chunk-layers > 0 without --stream-capture must error.
+        let bad_args = CaptureTeacherArgs {
+            model: ckpt_dir.path().to_path_buf(),
+            ple_gguf: None,
+            prompts: prompts_path.clone(),
+            out_dir: ckpt_dir.path().join("bad_out"),
+            tokenizer: None,
+            max_tokens: 32,
+            temperature: 0.0,
+            top_k: 8,
+            max_seq_len: 128,
+            force_generate: false,
+            cache_hidden_layer: Some(2),
+            stream_capture: false,
+            stream_chunk_layers: 1,
+            device: "cpu".to_string(),
+            dtype: "bf16".to_string(),
+        };
+        assert!(
+            run_capture_teacher(&bad_args).is_err(),
+            "--stream-chunk-layers without --stream-capture must fail closed"
+        );
+
+        let single_args = CaptureTeacherArgs {
+            model: ckpt_dir.path().to_path_buf(),
+            ple_gguf: None,
+            prompts: prompts_path.clone(),
+            out_dir: out_single.clone(),
+            tokenizer: None,
+            max_tokens: 32,
+            temperature: 0.0,
+            top_k: 8,
+            max_seq_len: 128,
+            force_generate: false,
+            cache_hidden_layer: Some(2),
+            stream_capture: false,
+            stream_chunk_layers: 0,
+            device: "cpu".to_string(),
+            dtype: "bf16".to_string(),
+        };
+        run_capture_teacher(&single_args)?;
+
+        let mut chunked_args = single_args.clone();
+        chunked_args.out_dir = out_chunked.clone();
+        chunked_args.stream_capture = true;
+        chunked_args.stream_chunk_layers = 1;
+        run_capture_teacher(&chunked_args)?;
+
+        // Verify zero leftover temporary chunk files in out_dir.
+        for entry in fs::read_dir(&out_chunked)? {
+            let name = entry?.file_name().to_string_lossy().to_string();
+            assert!(
+                !name.starts_with(".stream_tmp_chunk_"),
+                "temporary chunk file was not cleaned up: {name}"
+            );
+        }
+
+        // Byte-for-byte manifest.json parity
+        let m_single = fs::read_to_string(out_single.join("manifest.json"))?;
+        let m_chunked = fs::read_to_string(out_chunked.join("manifest.json"))?;
+        assert_eq!(
+            m_single, m_chunked,
+            "BF16 manifest.json must match byte-for-byte between single-pass and 4-chunk streaming"
+        );
+        let parsed: TeacherCacheManifest = serde_json::from_str(&m_chunked)?;
+        assert_eq!(parsed.cached_hidden_layer, Some(2));
+        assert_eq!(parsed.hidden_start_layer, Some(3));
+        assert_eq!(parsed.hidden_file.as_deref(), Some(TEACHER_HIDDEN_FILE));
+
+        // Bit-exact (0.0 max abs diff) teacher_hidden.safetensors parity (H_2)
+        let h_single =
+            hanzo_ml::safetensors::load(out_single.join(TEACHER_HIDDEN_FILE), &Device::Cpu)?;
+        let h_chunked =
+            hanzo_ml::safetensors::load(out_chunked.join(TEACHER_HIDDEN_FILE), &Device::Cpu)?;
+        assert_eq!(h_single.len(), h_chunked.len());
+        let mut max_hidden_diff = 0.0f32;
+        for (k, ts) in &h_single {
+            let tc = h_chunked
+                .get(k)
+                .ok_or_else(|| anyhow::anyhow!("missing hidden key '{k}' in chunked output"))?;
+            assert_eq!(ts.dtype(), tc.dtype(), "hidden dtype mismatch for '{k}'");
+            assert_eq!(ts.dims(), tc.dims(), "hidden shape mismatch for '{k}'");
+            max_hidden_diff = max_hidden_diff.max(tensor_max_abs_diff(ts, tc)?);
+        }
+        assert_eq!(
+            max_hidden_diff, 0.0,
+            "BF16 teacher_hidden.safetensors must be bit-exact (0.0 max abs diff), got {max_hidden_diff}"
+        );
+
+        // Bit-exact (0.0 max abs diff) teacher_logits.safetensors parity
+        let l_single = hanzo_ml::safetensors::load(
+            out_single.join("teacher_logits.safetensors"),
+            &Device::Cpu,
+        )?;
+        let l_chunked = hanzo_ml::safetensors::load(
+            out_chunked.join("teacher_logits.safetensors"),
+            &Device::Cpu,
+        )?;
+        assert_eq!(l_single.len(), l_chunked.len());
+        let mut max_lp_diff = 0.0f32;
+        for (k, ts) in &l_single {
+            let tc = l_chunked
+                .get(k)
+                .ok_or_else(|| anyhow::anyhow!("missing logits key '{k}' in chunked output"))?;
+            assert_eq!(ts.dtype(), tc.dtype(), "logits dtype mismatch for '{k}'");
+            assert_eq!(ts.dims(), tc.dims(), "logits shape mismatch for '{k}'");
+            if k.ends_with(".topk_ids") {
+                assert_eq!(
+                    ts.flatten_all()?.to_vec1::<u32>()?,
+                    tc.flatten_all()?.to_vec1::<u32>()?,
+                    "BF16 top-K token IDs mismatch for '{k}'"
+                );
+            } else {
+                max_lp_diff = max_lp_diff.max(tensor_max_abs_diff(ts, tc)?);
+            }
+        }
+        assert_eq!(
+            max_lp_diff, 0.0,
+            "BF16 teacher_logits.safetensors must be bit-exact (0.0 max abs diff), got {max_lp_diff}"
+        );
+        eprintln!(
+            "[chunked parity BF16 4x1L] max_hidden_diff={max_hidden_diff:.3e} max_lp_diff={max_lp_diff:.3e}"
         );
         Ok(())
     }
