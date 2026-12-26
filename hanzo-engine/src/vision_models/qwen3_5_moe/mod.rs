@@ -4,6 +4,7 @@ use crate::attention::AttentionMask;
 use crate::layers_masker::CausalMaskConfig;
 use std::{
     any::Any,
+    collections::HashMap,
     sync::{Arc, Mutex},
 };
 
@@ -43,6 +44,9 @@ pub struct Qwen3_5MoeModel {
     vision_end_token_id: u32,
     encoder_cache: Arc<Mutex<EncoderCacheManager>>,
     mrope_position_deltas: Mutex<Option<Tensor>>,
+    /// Per-recurrent-slot MRoPE position deltas for vision prompts so continuous-batching and
+    /// Metal decode-graph replays keep exact shifted MRoPE positions without host syncs.
+    slot_mrope_deltas: Mutex<HashMap<u32, Tensor>>,
 }
 
 impl Qwen3_5MoeModel {
@@ -81,7 +85,76 @@ impl Qwen3_5MoeModel {
             vision_end_token_id: cfg.vision_end_token_id,
             encoder_cache: Arc::new(Mutex::new(EncoderCacheManager::new(32))),
             mrope_position_deltas: Mutex::new(None),
+            slot_mrope_deltas: Mutex::new(HashMap::new()),
         })
+    }
+
+    fn active_recurrent_slots(&self) -> Option<Vec<u32>> {
+        match &self.text.cache {
+            EitherCache::Hybrid(hybrid) => hybrid
+                .lock()
+                .ok()
+                .and_then(|g| g.state_indices_host().map(|s| s.to_vec())),
+            _ => None,
+        }
+    }
+
+    fn cached_decode_mrope_deltas(
+        &self,
+        batch_size: usize,
+        device: &Device,
+    ) -> Result<Option<Tensor>> {
+        if let Some(slots) = self.active_recurrent_slots() {
+            if slots.len() == batch_size {
+                if let Ok(map) = self.slot_mrope_deltas.lock() {
+                    if slots.iter().all(|s| !map.contains_key(s)) {
+                        return Ok(None);
+                    }
+                    if batch_size == 1 {
+                        return Ok(map.get(&slots[0]).cloned());
+                    }
+                    let mut rows = Vec::with_capacity(batch_size);
+                    for slot in slots {
+                        if let Some(d) = map.get(&slot) {
+                            rows.push(d.to_device(device)?);
+                        } else {
+                            rows.push(Tensor::zeros((1, 1), DType::I64, device)?);
+                        }
+                    }
+                    return Tensor::cat(&rows, 0).map(Some);
+                }
+            }
+        }
+        Ok(self
+            .mrope_position_deltas
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .filter(|d| d.dims() == [batch_size, 1]))
+    }
+
+    fn record_prefill_mrope_deltas(&self, has_vision_grid: bool, deltas: &Tensor) {
+        if let Ok(mut guard) = self.mrope_position_deltas.lock() {
+            *guard = has_vision_grid.then(|| deltas.clone());
+        }
+        if let Some(slots) = self.active_recurrent_slots() {
+            if let Ok(mut map) = self.slot_mrope_deltas.lock() {
+                if has_vision_grid {
+                    let rows = deltas.dim(0).unwrap_or(0);
+                    for (b, slot) in slots.into_iter().enumerate() {
+                        if b < rows {
+                            if let Ok(row) = deltas.narrow(0, b, 1) {
+                                map.insert(slot, row);
+                            }
+                        }
+                    }
+                } else {
+                    for slot in slots {
+                        map.remove(&slot);
+                    }
+                }
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -102,18 +175,27 @@ impl Qwen3_5MoeModel {
         ctx: &ModelForwardContext<'_>,
     ) -> Result<Tensor> {
         let seqlen_offsets = ctx.seqlen_offsets();
-        let mut attention_mask = CausalMasker.make_causal_mask(
-            input_ids,
-            &seqlen_offsets as &dyn PastKvLenCache,
-            self.text.dtype,
-            &CausalMaskConfig {
-                sliding_window: self.text.cfg.sliding_window,
-                ..Default::default()
-            },
-        )?;
-        let is_first_chunk = ctx.is_first_prompt_chunk();
-        attention_mask = if is_first_chunk {
-            attention_mask
+        let (_, seq_len_in) = input_ids.dims2()?;
+        // In non-paged mode `is_first_prompt_chunk()` is always `true`; identify single-token
+        // continuing decode steps via `seq_len == 1 && all(offset > 0)` so non-paged Metal
+        // decode skips redundant causal-mask and full-sequence `get_rope_index` work.
+        let is_decode_step = if ctx.paged_input_metadata().is_some() {
+            !ctx.is_first_prompt_chunk() && seq_len_in == 1
+        } else {
+            seq_len_in == 1
+                && !seqlen_offsets.is_empty()
+                && seqlen_offsets.iter().all(|&off| off > 0)
+        };
+        let attention_mask = if !is_decode_step && ctx.is_first_prompt_chunk() {
+            CausalMasker.make_causal_mask(
+                input_ids,
+                &seqlen_offsets as &dyn PastKvLenCache,
+                self.text.dtype,
+                &CausalMaskConfig {
+                    sliding_window: self.text.cfg.sliding_window,
+                    ..Default::default()
+                },
+            )?
         } else {
             AttentionMask::None
         };
@@ -402,18 +484,14 @@ impl Qwen3_5MoeModel {
             _ => (None, None),
         };
 
-        let is_decode = !is_first_chunk
+        let is_decode = is_decode_step
             && matches!(attention_mask, AttentionMask::None)
             && seq_len == 1
             && pixel_values.is_none()
             && pixel_values_videos.is_none();
         let has_vision_grid = rope_img_grid_thw.is_some() || rope_vid_grid_thw.is_some();
         let cached_deltas = if is_decode {
-            self.mrope_position_deltas
-                .lock()
-                .ok()
-                .and_then(|g| g.clone())
-                .filter(|d| d.dims() == [batch_size, 1])
+            self.cached_decode_mrope_deltas(batch_size, &device)?
         } else {
             None
         };
@@ -423,11 +501,7 @@ impl Qwen3_5MoeModel {
             .and_then(|rp| rp.get(&device.location()));
 
         let position_ids = if is_decode && (!has_vision_grid || cached_deltas.is_some()) {
-            let deltas = if has_vision_grid {
-                cached_deltas.as_ref()
-            } else {
-                None
-            };
+            let deltas = cached_deltas.as_ref();
             if let Some(rp) = rope_positions {
                 super::qwen3_5::decode_mrope_position_ids(rp, deltas)?
             } else {
@@ -459,9 +533,7 @@ impl Qwen3_5MoeModel {
                 self.vision_start_token_id,
                 self.vision_end_token_id,
             )?;
-            if let Ok(mut guard) = self.mrope_position_deltas.lock() {
-                *guard = Some(mrope_position_deltas.clone());
-            }
+            self.record_prefill_mrope_deltas(has_vision_grid, &mrope_position_deltas);
             if !matches!(attention_mask, AttentionMask::None) {
                 let full_len = position_ids.dim(2)?;
                 let trimmed_len = input_ids.dim(1)?;
@@ -559,18 +631,36 @@ impl MultimodalModel for Qwen3_5MoeModel {
         self.text.model_config_like()
     }
     fn default_model_specific_args(&self, input_ids: &Tensor) -> Box<dyn Any> {
-        assert_eq!(input_ids.dims()[0], 1);
+        let (batch, seq_len) = input_ids.dims2().unwrap_or((1, input_ids.dims()[1]));
         Box::new(Qwen3VLVisionSpecificArgs {
             input_ids_full: input_ids.clone(),
             image_grid_thw: None,
             video_grid_thw: None,
             rope_img_grid_thw: None,
             rope_vid_grid_thw: None,
-            seqlens: vec![input_ids.dims()[1]],
+            seqlens: vec![seq_len; batch],
             continuous_img_pad: vec![],
             continuous_vid_pad: vec![],
             image_hashes: vec![],
         })
+    }
+    fn reset_model_specific_state(&self) {
+        if let Ok(mut guard) = self.mrope_position_deltas.lock() {
+            *guard = None;
+        }
+        if let Ok(mut map) = self.slot_mrope_deltas.lock() {
+            map.clear();
+        }
+    }
+    fn supports_metal_decode_graphs(&self) -> bool {
+        #[cfg(feature = "metal")]
+        {
+            crate::pipeline::metal_graph::zen6_metal_decode_graphs_enabled()
+        }
+        #[cfg(not(feature = "metal"))]
+        {
+            false
+        }
     }
     fn encoder_cache_counters(
         &self,

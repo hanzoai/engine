@@ -14,7 +14,9 @@ use crate::pipeline::metal_graph::{
     MetalDecodeGraphMetadataBuffers, METAL_DECODE_GRAPH_CACHE_CAPACITY,
 };
 use crate::pipeline::text_models_inputs_processor::{FlashParams, PagedAttentionInputMetadata};
-use crate::pipeline::{AtomicForwardStepTelemetry, ModelForwardContext, MultimodalModel};
+use crate::pipeline::{
+    AtomicForwardStepTelemetry, EitherCache, ModelForwardContext, MultimodalModel,
+};
 
 #[derive(Default)]
 pub(crate) struct MultimodalMetalDecodeGraphState {
@@ -41,6 +43,30 @@ pub(crate) fn multimodal_metal_decode_graph_eligible(
     unique_device_count: usize,
 ) -> bool {
     unique_device_count <= 1 && model_supports_metal_graphs
+}
+
+/// Returns whether unpaged multimodal decode (default on Apple Silicon when PagedAttention is
+/// off) should enter a single `MetalGraphBatchGuard` scope.
+///
+/// Full 24+ layer VLM decode emits ~700+ Metal dispatches per token. Holding all of them inside
+/// the default 4096-dispatch graph command buffer delays GPU start until the entire forward
+/// finishes encoding (~4.5 ms idle bubble on M1 Max, dropping Zen 6 Nano 0.8B BF16 from
+/// ~102 tok/s to ~78 tok/s). When `METAL_GRAPH_MAX_COMPUTE_PER_BUFFER` is tuned to a pipelined
+/// cap (`1..=128`, e.g. `64`–`100`), CPU encoding overlaps GPU execution (~104 tok/s).
+fn unpaged_metal_graph_batch_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        parse_unpaged_metal_graph_batch_cap(
+            std::env::var("METAL_GRAPH_MAX_COMPUTE_PER_BUFFER")
+                .ok()
+                .as_deref(),
+        )
+    })
+}
+
+fn parse_unpaged_metal_graph_batch_cap(raw: Option<&str>) -> bool {
+    raw.and_then(|v| v.trim().parse::<usize>().ok())
+        .is_some_and(|cap| (1..=128).contains(&cap))
 }
 
 /// Attempts to satisfy a multimodal text-decode step (`pixel_values.is_none()`) via the Metal
@@ -74,8 +100,57 @@ pub(crate) fn try_multimodal_metal_decode_graph_forward(
     if model.has_speculative_proposer() {
         return Ok(None);
     }
-    let Some((kv_cache, metadata)) = paged_attn_meta else {
+    let (batch, q_len) = input_ids.dims2()?;
+    if q_len != 1
+        || seqlen_offsets.len() != batch
+        || context_lens.len() != batch
+        || position_ids.len() != batch
+        || !input_ids.device().is_metal()
+    {
         return Ok(None);
+    }
+    let Some((kv_cache, metadata)) = paged_attn_meta else {
+        // Non-paged Metal decode (default on Apple Silicon when PagedAttention is off):
+        // require every sequence to be past prompt prefill (`offset > 0`) and a pipelined
+        // `METAL_GRAPH_MAX_COMPUTE_PER_BUFFER` cap (`1..=128`) so deep 24+ layer forwards
+        // overlap CPU encoding with GPU execution instead of stalling behind a 4096-dispatch CB.
+        if !unpaged_metal_graph_batch_enabled()
+            || seqlen_offsets.is_empty()
+            || seqlen_offsets.iter().any(|&off| off == 0)
+        {
+            return Ok(None);
+        }
+        let max_kv_len = seqlen_offsets
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        if let Some(ref lsa_cfg) = crate::attention::LsaConfig::global() {
+            if lsa_cfg.active_for_seq_len(max_kv_len) {
+                return Ok(None);
+            }
+        }
+        return try_multimodal_metal_decode_graph_unpaged_with_runner(
+            state_mutex,
+            input_ids.device(),
+            forward_telemetry,
+            || {
+                let mut ctx = ModelForwardContext::new(
+                    seqlen_offsets,
+                    context_lens,
+                    position_ids,
+                    None,
+                    flash_meta,
+                );
+                model.forward(
+                    input_ids,
+                    None,
+                    model.default_model_specific_args(input_ids),
+                    &mut ctx,
+                )
+            },
+        );
     };
     let max_kv_len = metadata.max_context_len.unwrap_or_else(|| {
         seqlen_offsets
@@ -96,17 +171,25 @@ pub(crate) fn try_multimodal_metal_decode_graph_forward(
     {
         return Ok(None);
     }
-    let (batch, q_len) = input_ids.dims2()?;
-    if q_len != 1
-        || seqlen_offsets.len() != batch
-        || context_lens.len() != batch
-        || position_ids.len() != batch
-        || !input_ids.device().is_metal()
-    {
-        return Ok(None);
-    }
     let Some(block_size) = block_size else {
         return Ok(None);
+    };
+    let (recurrent_slot, pool_gen, active_state_indices) = match model.cache() {
+        EitherCache::Hybrid(hybrid) => {
+            let guard = hybrid.lock().expect("Hybrid cache mutex poisoned");
+            let pool_gen = guard.recurrent_pool_generation();
+            let slot = guard
+                .state_indices_host()
+                .filter(|slots| slots.len() == 1)
+                .map(|slots| slots[0] as usize);
+            let active_indices = if batch > 1 {
+                guard.state_indices().cloned()
+            } else {
+                None
+            };
+            (slot, pool_gen, active_indices)
+        }
+        _ => (None, 0, None),
     };
     try_multimodal_metal_decode_graph_with_runner(
         state_mutex,
@@ -114,6 +197,9 @@ pub(crate) fn try_multimodal_metal_decode_graph_forward(
         seqlen_offsets,
         metadata,
         block_size,
+        recurrent_slot,
+        pool_gen,
+        active_state_indices.as_ref(),
         forward_telemetry,
         |graph_input_ids, bound_metadata| {
             let mut ctx = ModelForwardContext::new(
@@ -133,20 +219,56 @@ pub(crate) fn try_multimodal_metal_decode_graph_forward(
     )
 }
 
+fn try_multimodal_metal_decode_graph_unpaged_with_runner<F>(
+    state_mutex: &StdMutex<MultimodalMetalDecodeGraphState>,
+    device: &Device,
+    forward_telemetry: &AtomicForwardStepTelemetry,
+    run_forward: F,
+) -> hanzo_ml::Result<Option<Tensor>>
+where
+    F: FnOnce() -> hanzo_ml::Result<Tensor>,
+{
+    let mut state = state_mutex.lock().expect("Metal graph mutex poisoned");
+    if state.disabled {
+        return Ok(None);
+    }
+    let is_warm = state.captures == 0;
+    let logits = run_in_metal_graph_batch(device, run_forward)?;
+    if is_warm {
+        device.synchronize()?;
+        state.captures += 1;
+        forward_telemetry.record_decode_capture();
+    } else {
+        state.replays += 1;
+        forward_telemetry.record_decode_replay();
+    }
+    Ok(Some(logits))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn try_multimodal_metal_decode_graph_with_runner<F>(
     state_mutex: &StdMutex<MultimodalMetalDecodeGraphState>,
     input_ids: &Tensor,
     seqlen_offsets: &[usize],
     metadata: &PagedAttentionInputMetadata,
     block_size: usize,
+    recurrent_slot: Option<usize>,
+    pool_gen: u64,
+    active_state_indices: Option<&Tensor>,
     forward_telemetry: &AtomicForwardStepTelemetry,
     run_forward: F,
 ) -> hanzo_ml::Result<Option<Tensor>>
 where
     F: FnOnce(&Tensor, &PagedAttentionInputMetadata) -> hanzo_ml::Result<Tensor>,
 {
-    let key = MetalDecodeGraphKey::new(input_ids, metadata, block_size)?;
+    let key = MetalDecodeGraphKey::new(input_ids, metadata, block_size)?
+        .with_recurrent_slot(recurrent_slot)
+        .with_recurrent_pool_gen(pool_gen);
     let mut state = state_mutex.lock().expect("Metal graph mutex poisoned");
+    // Drop cached entries tied to a reallocated recurrent pool generation.
+    state
+        .entries
+        .retain(|entry| entry.key.recurrent_pool_gen() == pool_gen);
     if state.disabled {
         return Ok(None);
     }
@@ -158,7 +280,7 @@ where
             &mut entry.metadata,
             metadata,
             seqlen_offsets,
-            None,
+            active_state_indices,
         )?;
         let graph_input_ids = entry.input_ids.as_detached_tensor();
         let logits = run_in_metal_graph_batch(input_ids.device(), || {
@@ -174,8 +296,12 @@ where
         return Ok(None);
     };
     let warm_input_ids = Var::from_tensor(input_ids)?;
-    let (metadata_buffers, bound_metadata) =
-        MetalDecodeGraphMetadataBuffers::new(metadata, seqlen_offsets, block_size)?;
+    let (metadata_buffers, bound_metadata) = MetalDecodeGraphMetadataBuffers::new_with_recurrent(
+        metadata,
+        seqlen_offsets,
+        block_size,
+        active_state_indices,
+    )?;
     let entry = MultimodalMetalDecodeGraphEntry {
         key,
         input_ids: warm_input_ids,
@@ -349,6 +475,9 @@ mod tests {
             &[20],
             &meta1,
             16,
+            None,
+            0,
+            None,
             &telemetry,
             |g_ids, g_meta| {
                 let Device::Metal(metal_dev) = &dev else {
@@ -382,6 +511,9 @@ mod tests {
             &[21],
             &meta2,
             16,
+            None,
+            0,
+            None,
             &telemetry,
             |g_ids, g_meta| {
                 let Device::Metal(metal_dev) = &dev else {
@@ -431,6 +563,9 @@ mod tests {
             &[22],
             &meta2,
             16,
+            None,
+            0,
+            None,
             &telemetry,
             |_, _| hanzo_ml::bail!("simulated multimodal metal replay failure"),
         )
@@ -445,11 +580,174 @@ mod tests {
             &[23],
             &meta2,
             16,
+            None,
+            0,
+            None,
             &telemetry,
             |_, _| unreachable!("disabled graph must return Ok(None)"),
         )?;
         assert!(after.is_none());
         assert!(state.lock().unwrap().disabled);
+        Ok(())
+    }
+
+    #[test]
+    fn multimodal_metal_decode_graph_qwen35_hybrid_recurrent_parity_and_pool_gen_eviction(
+    ) -> hanzo_ml::Result<()> {
+        let Ok(dev) = Device::new_metal(0) else {
+            return Ok(());
+        };
+        assert!(multimodal_metal_decode_graph_eligible(
+            crate::pipeline::metal_graph::zen6_metal_decode_graphs_enabled(),
+            1
+        ));
+        assert!(!multimodal_metal_decode_graph_eligible(
+            crate::pipeline::metal_graph::zen6_metal_decode_graphs_enabled(),
+            2
+        ));
+
+        let loc = dev.location();
+        let state = StdMutex::new(MultimodalMetalDecodeGraphState::default());
+        let telemetry = AtomicForwardStepTelemetry::default();
+
+        // Synthetic Qwen3.5-style decode forward: maps token + MRoPE position into 16-vocab logits
+        // so any stale input_ids / rope_positions / recurrent_slot immediately breaks parity.
+        let synthetic_step = |ids: &Tensor, rope_pos: &Tensor| -> hanzo_ml::Result<Tensor> {
+            let mrope = crate::vision_models::qwen3_5::decode_mrope_position_ids(rope_pos, None)?;
+            let t_pos = mrope.narrow(0, 0, 1)?.reshape((1, 1))?;
+            let combined =
+                (ids.to_dtype(hanzo_ml::DType::F32)? + t_pos.to_dtype(hanzo_ml::DType::F32)?)?;
+            let ramp = Tensor::arange(0f32, 16f32, &dev)?.reshape((1, 16))?;
+            let scores = (combined.broadcast_mul(&ramp)?).sin()?;
+            scores.to_dtype(hanzo_ml::DType::BF16)
+        };
+
+        for (step_idx, (tok, offset, pool_gen)) in
+            [(7u32, 512usize, 1u64), (13, 513, 1), (19, 514, 2)]
+                .into_iter()
+                .enumerate()
+        {
+            let ids = Tensor::from_vec(vec![tok], (1, 1), &dev)?;
+            let meta = make_vlm_metadata(
+                &dev,
+                offset as i64,
+                (offset + 1) as u32,
+                (offset + 1) as u32,
+                &[0, 1],
+                &[0, 1],
+                100,
+            )?;
+            let eager_rp = Tensor::from_vec(vec![offset as u32], (1,), &dev)?;
+            let eager_logits = synthetic_step(&ids, &eager_rp)?;
+            let eager_top1 = crate::sampler_metal::metal_top1_batched(&eager_logits)?[0].token_id;
+
+            let graph_logits = try_multimodal_metal_decode_graph_with_runner(
+                &state,
+                &ids,
+                &[offset],
+                &meta,
+                16,
+                Some(0),
+                pool_gen,
+                None,
+                &telemetry,
+                |g_ids, g_meta| {
+                    let Device::Metal(metal_dev) = &dev else {
+                        unreachable!();
+                    };
+                    assert!(metal_dev.is_graph_batch_active());
+                    let rp = &g_meta.rope_positions.as_ref().unwrap()[&loc];
+                    synthetic_step(g_ids, rp)
+                },
+            )?
+            .expect("Qwen3.5 hybrid single-token decode must use Metal decode graph");
+
+            let graph_top1 = crate::sampler_metal::metal_top1_batched(&graph_logits)?[0].token_id;
+            assert_eq!(
+                graph_top1, eager_top1,
+                "step {step_idx} greedy token parity"
+            );
+            assert_eq!(
+                graph_logits
+                    .to_dtype(hanzo_ml::DType::F32)?
+                    .flatten_all()?
+                    .to_vec1::<f32>()?,
+                eager_logits
+                    .to_dtype(hanzo_ml::DType::F32)?
+                    .flatten_all()?
+                    .to_vec1::<f32>()?,
+                "step {step_idx} exact logit parity"
+            );
+        }
+
+        let guard = state.lock().unwrap();
+        // Step 0 captured (pool_gen=1), step 1 replayed (pool_gen=1), step 2 evicted & re-captured (pool_gen=2).
+        assert_eq!(guard.captures, 2);
+        assert_eq!(guard.replays, 1);
+        assert_eq!(guard.entries.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn multimodal_metal_decode_graph_unpaged_cap_requires_pipelined_budget() {
+        assert!(!super::parse_unpaged_metal_graph_batch_cap(None));
+        assert!(!super::parse_unpaged_metal_graph_batch_cap(Some("")));
+        assert!(!super::parse_unpaged_metal_graph_batch_cap(Some("0")));
+        assert!(!super::parse_unpaged_metal_graph_batch_cap(Some("4096")));
+        assert!(!super::parse_unpaged_metal_graph_batch_cap(Some("256")));
+        assert!(super::parse_unpaged_metal_graph_batch_cap(Some("64")));
+        assert!(super::parse_unpaged_metal_graph_batch_cap(Some("100")));
+        assert!(super::parse_unpaged_metal_graph_batch_cap(Some("128")));
+    }
+
+    #[test]
+    fn multimodal_metal_decode_graph_unpaged_coalesces_and_fails_closed() -> hanzo_ml::Result<()> {
+        let Ok(dev) = Device::new_metal(0) else {
+            return Ok(());
+        };
+        let state = StdMutex::new(MultimodalMetalDecodeGraphState::default());
+        let telemetry = AtomicForwardStepTelemetry::default();
+
+        for step in 0..3u32 {
+            let out = super::try_multimodal_metal_decode_graph_unpaged_with_runner(
+                &state,
+                &dev,
+                &telemetry,
+                || {
+                    let Device::Metal(metal_dev) = &dev else {
+                        unreachable!();
+                    };
+                    assert!(metal_dev.is_graph_batch_active());
+                    Tensor::from_vec(vec![step as f32], (1, 1), &dev)
+                },
+            )?
+            .expect("unpaged Metal decode step must run inside MetalGraphBatchGuard");
+            assert_eq!(out.flatten_all()?.to_vec1::<f32>()?, vec![step as f32]);
+        }
+        {
+            let guard = state.lock().unwrap();
+            assert_eq!(guard.captures, 1);
+            assert_eq!(guard.replays, 2);
+        }
+
+        let err = super::try_multimodal_metal_decode_graph_unpaged_with_runner(
+            &state,
+            &dev,
+            &telemetry,
+            || hanzo_ml::bail!("simulated unpaged Metal error"),
+        )
+        .expect_err("error must propagate");
+        disable_multimodal_metal_decode_graph(&state, &err);
+        if let Device::Metal(metal_dev) = &dev {
+            assert!(!metal_dev.is_graph_batch_active());
+        }
+        let after = super::try_multimodal_metal_decode_graph_unpaged_with_runner(
+            &state,
+            &dev,
+            &telemetry,
+            || unreachable!("disabled unpaged graph must return Ok(None)"),
+        )?;
+        assert!(after.is_none());
         Ok(())
     }
 }
