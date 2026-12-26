@@ -7,7 +7,7 @@
 //! and part of the training runs through a copy of the upper layers whose weights carry fresh noise
 //! of the size of that rounding. The trained weights stay those of the master.
 
-use hanzo_ml::{Device, Module, Result, Tensor, D};
+use hanzo_ml::{backprop::GradStore, DType, Device, Module, Result, Tensor, Var, D};
 use hanzo_nn::{Embedding, Linear, RmsNorm};
 
 use crate::lora::LoraLinear;
@@ -96,17 +96,8 @@ impl<B: Block> Stack<'_, B> {
     /// What enters the first trained layer for each `(1, n)` input. With `group`, the lower layers
     /// are rounded to 4 bits in groups of that size, one layer at a time.
     pub fn states(&self, inputs: &[Tensor], group: Option<usize>) -> Result<Vec<Tensor>> {
-        // Rows of like length run together, filled up on the right: a causal layer passes nothing
-        // from there to earlier positions.
-        let mut order: Vec<usize> = (0..inputs.len()).collect();
-        order.sort_by_key(|&i| inputs[i].elem_count());
-        let mut batches: Vec<Vec<usize>> = Vec::new();
-        for i in order {
-            match batches.last_mut() {
-                Some(b) if (b.len() + 1) * inputs[i].elem_count() <= TOGETHER => b.push(i),
-                _ => batches.push(vec![i]),
-            }
-        }
+        let lengths: Vec<usize> = inputs.iter().map(Tensor::elem_count).collect();
+        let batches = batches(&lengths);
         let mut states = Vec::with_capacity(batches.len());
         for batch in &batches {
             let longest = batch
@@ -152,16 +143,107 @@ impl<B: Block> Stack<'_, B> {
     }
 }
 
-impl<B: Block> Suffix<B> {
-    /// Logits from position `start` on.
-    pub fn logits(&self, state: &Tensor, start: usize, base_only: bool) -> Result<Tensor> {
-        let mut xs = state.clone();
-        for layer in &self.layers {
-            xs = step(layer, &xs, &self.cos, &self.sin, base_only)?;
+/// Rows of like length share a batch of at most [`TOGETHER`] tokens. They are filled up on the right:
+/// a causal layer passes nothing from there to earlier positions.
+pub(crate) fn batches(lengths: &[usize]) -> Vec<Vec<usize>> {
+    let mut order: Vec<usize> = (0..lengths.len()).collect();
+    order.sort_by_key(|&i| lengths[i]);
+    let mut batches: Vec<Vec<usize>> = Vec::new();
+    for i in order {
+        match batches.last_mut() {
+            Some(b) if (b.len() + 1) * lengths[i] <= TOGETHER => b.push(i),
+            _ => batches.push(vec![i]),
         }
-        let kept = xs.dim(1)? - start;
-        let xs = self.norm.forward_diff(&xs.narrow(1, start, kept)?)?;
-        self.head.forward(&xs)
+    }
+    batches
+}
+
+/// `(1, n, d)` states of unequal `n` as one batch.
+fn together(states: &[&Tensor]) -> Result<Tensor> {
+    let lengths = states
+        .iter()
+        .map(|s| s.dim(1))
+        .collect::<Result<Vec<_>>>()?;
+    let longest = lengths.iter().copied().max().unwrap_or(0);
+    let filled = states.iter().zip(&lengths);
+    let filled = filled.map(|(s, n)| s.pad_with_zeros(1, 0, longest - n));
+    Tensor::cat(&filled.collect::<Result<Vec<_>>>()?, 0)
+}
+
+impl<B: Block> Suffix<B> {
+    /// Logits `(positions, vocabulary)` of one row of the last state, from position `start` on.
+    fn head(&self, last: &Tensor, row: usize, start: usize, end: usize) -> Result<Tensor> {
+        let kept = last.narrow(0, row, 1)?.narrow(1, start, end - start)?;
+        self.head
+            .forward(&self.norm.forward_diff(&kept)?)?
+            .squeeze(0)
+    }
+
+    /// Hands the logits of each row, from its `start` on, to `each`. Keeps no graph.
+    pub fn logits(
+        &self,
+        states: &[&Tensor],
+        starts: &[usize],
+        base_only: bool,
+        each: &mut dyn FnMut(usize, &Tensor) -> Result<()>,
+    ) -> Result<()> {
+        let mut xs = together(states)?;
+        for layer in &self.layers {
+            xs = step(layer, &xs, &self.cos, &self.sin, base_only)?.detach();
+            xs.device().synchronize()?;
+        }
+        for (row, (state, &start)) in states.iter().zip(starts).enumerate() {
+            let logits = self.head(&xs, row, start, state.dim(1)?)?;
+            each(row, &logits.detach())?;
+        }
+        Ok(())
+    }
+
+    /// Gradients of the adapters for the sum of the rows' losses. `loss` gets a row and its logits
+    /// from its `start` on. Only what enters each layer is kept; on the way back a layer runs again
+    /// and its graph is freed before the next one, so one layer's graph is alive at a time.
+    pub fn learn(
+        &self,
+        states: &[&Tensor],
+        starts: &[usize],
+        loss: &mut dyn FnMut(usize, &Tensor) -> Result<Tensor>,
+    ) -> Result<GradStore> {
+        let mut xs = together(states)?;
+        let mut entered = Vec::with_capacity(self.layers.len());
+        for layer in &self.layers {
+            let next = step(layer, &xs, &self.cos, &self.sin, false)?.detach();
+            entered.push(std::mem::replace(&mut xs, next));
+            xs.device().synchronize()?;
+        }
+        let device = xs.device().clone();
+        let last = Var::from_tensor(&xs)?;
+        let mut pull = xs.zeros_like()?;
+        for (row, (state, &start)) in states.iter().zip(starts).enumerate() {
+            let logits = self.head(&last, row, start, state.dim(1)?)?;
+            let mut grads = loss(row, &logits)?.backward()?;
+            if let Some(g) = grads.remove(&last) {
+                pull = (pull + g)?.detach();
+            }
+            device.synchronize()?;
+        }
+        let mut all: Option<GradStore> = None;
+        for (layer, xs) in self.layers.iter().zip(entered).rev() {
+            let xs = Var::from_tensor(&xs)?;
+            let out = step(layer, &xs, &self.cos, &self.sin, false)?;
+            // Its gradient with respect to `out` is `pull`: the chain rule through this layer.
+            let through = (out.to_dtype(DType::F32)? * pull.to_dtype(DType::F32)?)?.sum_all()?;
+            let mut grads = through.backward()?;
+            pull = match grads.remove(&xs) {
+                Some(g) => g.detach(),
+                None => xs.zeros_like()?,
+            };
+            match &mut all {
+                None => all = Some(grads),
+                Some(all) => all.extend(grads)?,
+            }
+            device.synchronize()?;
+        }
+        all.ok_or_else(|| hanzo_ml::Error::msg("no trained layer"))
     }
 
     /// The upper layers as a 4-bit checkpoint serves them, adapters included.
@@ -240,6 +322,11 @@ mod tests {
     use crate::qwen3_5::tests::moe_base;
     use crate::types::LoraConfig;
 
+    fn far(a: &Tensor, b: &Tensor) -> f32 {
+        let gap = (a - b).unwrap().abs().unwrap().max_all().unwrap();
+        gap.to_scalar::<f32>().unwrap()
+    }
+
     fn lora() -> LoraConfig {
         LoraConfig {
             rank: 8,
@@ -266,31 +353,77 @@ mod tests {
             (true, model.forward_base(&input)),
         ] {
             let whole = whole.unwrap().narrow(1, 2, 4).unwrap();
-            let split = upper.logits(&exact[0], 2, base_only).unwrap();
-            let gap = (whole - split).unwrap().abs().unwrap().max_all().unwrap();
-            assert!(gap.to_scalar::<f32>().unwrap() < 1e-5);
+            // A shorter row beside it must not change it.
+            let short = exact[0].narrow(1, 0, 3).unwrap();
+            let mut split = Vec::new();
+            let states = [&exact[0], &short];
+            let mut keep = |_: usize, logits: &Tensor| {
+                split.push(logits.clone());
+                Ok(())
+            };
+            upper
+                .logits(&states, &[2, 1], base_only, &mut keep)
+                .unwrap();
+            assert!(far(&whole.squeeze(0).unwrap(), &split[0]) < 1e-5);
+            assert_eq!(split[1].dim(0).unwrap(), 2);
         }
-        // Rows of other lengths beside it must not change it.
         let other = Tensor::from_slice(&[7u32, 6, 5], (1, 3), &Device::Cpu).unwrap();
         let both = model.states(&[input.clone(), other], None).unwrap();
-        let gap = (&both[0] - &exact[0])
-            .unwrap()
-            .abs()
-            .unwrap()
-            .max_all()
-            .unwrap();
-        assert!(both[1].dim(1).unwrap() == 3 && gap.to_scalar::<f32>().unwrap() < 1e-5);
+        assert!(both[1].dim(1).unwrap() == 3 && far(&both[0], &exact[0]) < 1e-5);
         let moved = model.states(&[input], Some(32)).unwrap();
-        let gap = (&moved[0] - &exact[0])
-            .unwrap()
-            .abs()
-            .unwrap()
-            .max_all()
+        assert!(far(&moved[0], &exact[0]) > 1e-4, "rounding must move it");
+    }
+
+    #[test]
+    fn layer_by_layer_gives_the_gradients_of_one_graph() {
+        let base = moe_base();
+        let varmap = hanzo_nn::VarMap::new();
+        let model = LoraModel::new(&base.config, &base.weights, &lora(), &varmap).unwrap();
+        for var in varmap.all_vars() {
+            let t = Tensor::randn(0f32, 0.2f32, var.dims(), &Device::Cpu).unwrap();
+            var.set(&t).unwrap();
+        }
+        let ids = [vec![3u32, 4, 5, 6, 7, 3], vec![7, 6, 5]];
+        let starts = [2usize, 0];
+        let inputs: Vec<Tensor> = ids
+            .iter()
+            .map(|r| Tensor::from_slice(r, (1, r.len()), &Device::Cpu).unwrap())
+            .collect();
+        let score = |row: usize, logits: &Tensor| {
+            let n = logits.dim(0)?;
+            let targets = Tensor::from_slice(&ids[row][..n], n, &Device::Cpu)?;
+            let ones = Tensor::ones(n, DType::F32, &Device::Cpu)?;
+            crate::loss::masked_nll_sum(logits, &targets, &ones)
+        };
+        let mut whole: Option<hanzo_ml::backprop::GradStore> = None;
+        for (row, input) in inputs.iter().enumerate() {
+            let logits = model.forward(input).unwrap().squeeze(0).unwrap();
+            let kept = logits.dim(0).unwrap() - starts[row];
+            let loss = score(row, &logits.narrow(0, starts[row], kept).unwrap());
+            let grads = loss.unwrap().backward().unwrap();
+            match &mut whole {
+                None => whole = Some(grads),
+                Some(w) => w.extend(grads).unwrap(),
+            }
+        }
+        let whole = whole.unwrap();
+        let exact = model.states(&inputs, None).unwrap();
+        let states: Vec<&Tensor> = exact.iter().collect();
+        let upper = model.upper().unwrap();
+        let split = upper
+            .learn(&states, &starts, &mut |r, l| score(r, l))
             .unwrap();
-        assert!(
-            gap.to_scalar::<f32>().unwrap() > 1e-4,
-            "rounding must move the state"
-        );
+        let mut compared = 0;
+        for var in varmap.all_vars() {
+            if let Some(want) = whole.get(var.as_tensor()) {
+                let got = split
+                    .get(var.as_tensor())
+                    .expect("an adapter without gradient");
+                assert!(far(want, got) < 1e-4, "{:?}", var.dims());
+                compared += 1;
+            }
+        }
+        assert!(compared >= 4, "{compared}");
     }
 
     #[test]

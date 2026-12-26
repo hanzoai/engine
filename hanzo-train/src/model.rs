@@ -11,7 +11,7 @@
 
 use std::collections::HashMap;
 
-use hanzo_ml::{DType, Device, Module, Result, Tensor, D};
+use hanzo_ml::{backprop::GradStore, DType, Device, Module, Result, Tensor, D};
 use hanzo_nn::{rotary_emb, Embedding, Init, Linear, RmsNorm, VarMap};
 
 use crate::config::ModelConfig;
@@ -233,11 +233,31 @@ enum Upper {
 }
 
 impl UpperLayers {
-    /// Logits from position `start` on, for the state that enters the first trained layer.
-    pub fn logits(&self, state: &Tensor, start: usize, base_only: bool) -> Result<Tensor> {
+    /// Hands `each` the logits of every row from its `start` on. `states` enter the first trained
+    /// layer; rows may differ in length.
+    pub fn logits(
+        &self,
+        states: &[&Tensor],
+        starts: &[usize],
+        base_only: bool,
+        each: &mut dyn FnMut(usize, &Tensor) -> Result<()>,
+    ) -> Result<()> {
         match &self.0 {
-            Upper::Standard(s) => s.logits(state, start, base_only),
-            Upper::Qwen35(s) => s.logits(state, start, base_only),
+            Upper::Standard(s) => s.logits(states, starts, base_only, each),
+            Upper::Qwen35(s) => s.logits(states, starts, base_only, each),
+        }
+    }
+
+    /// Gradients of the adapters for the sum of what `loss` makes of every row's logits.
+    pub fn learn(
+        &self,
+        states: &[&Tensor],
+        starts: &[usize],
+        loss: &mut dyn FnMut(usize, &Tensor) -> Result<Tensor>,
+    ) -> Result<GradStore> {
+        match &self.0 {
+            Upper::Standard(s) => s.learn(states, starts, loss),
+            Upper::Qwen35(s) => s.learn(states, starts, loss),
         }
     }
 
