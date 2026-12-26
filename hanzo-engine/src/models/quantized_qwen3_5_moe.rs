@@ -685,6 +685,8 @@ pub(crate) struct FusedMoe {
     num_experts_per_tok: usize,
     /// The decoder layer this block belongs to, for the calibration tap.
     layer: usize,
+    hidden_size: usize,
+    moe_intermediate_size: usize,
     /// The dtype router logits are rounded to before the f32 softmax: F32 for GGUF, the
     /// activation dtype (bf16) for the served bf16 router GEMM.
     router_dtype: DType,
@@ -729,6 +731,7 @@ impl FusedMoe {
         let gate_experts = ct.shared_expert_bank(&format!("{prefix}.ffn_gate_exps.weight"), dev)?;
         let up_experts = ct.shared_expert_bank(&format!("{prefix}.ffn_up_exps.weight"), dev)?;
         let down_experts = ct.shared_expert_bank(&format!("{prefix}.ffn_down_exps.weight"), dev)?;
+        let (_, moe_intermediate_size, hidden_size) = gate_experts.shape().dims3()?;
         let shared_gate = ct.tensor(&format!("{prefix}.ffn_gate_inp_shexp.weight"), dev)?;
         let sh_gate_t = ct.tensor(&format!("{prefix}.ffn_gate_shexp.weight"), dev)?;
         let sh_up_t = ct.tensor(&format!("{prefix}.ffn_up_shexp.weight"), dev)?;
@@ -798,6 +801,8 @@ impl FusedMoe {
             norm_topk_prob: true,
             num_experts_per_tok,
             layer,
+            hidden_size,
+            moe_intermediate_size,
             router_dtype: DType::F32,
             gate_exps_had: None,
             up_exps_had: None,
@@ -886,6 +891,52 @@ impl FusedMoe {
         Ok(())
     }
 
+    /// Mount a validated native Zen 8 growth sidecar (from `config.json["zen8_growth"]`,
+    /// `<model_dir>/growth/`, or embedded native tensors) for zero-sidecar serving.
+    /// Does not require child rows to match base parents (trained children intentionally differ),
+    /// but fails closed on layer/dimension mismatches, fused NVFP4 banks, or duplicate mounts.
+    pub(crate) fn mount_native_growth_sidecar(
+        &self,
+        sidecar: Arc<crate::models::growth_sidecar::GrowthSidecarRuntime>,
+    ) -> Result<()> {
+        if sidecar.layer() != self.layer {
+            hanzo_ml::bail!(
+                "native growth sidecar targets layer {}, but MoE block is layer {}",
+                sidecar.layer(),
+                self.layer
+            );
+        }
+        if matches!(self.banks, Banks::Nvfp4Fused(_)) {
+            hanzo_ml::bail!(
+                "native growth sidecar on layer {} cannot execute on fused NVFP4 bank",
+                self.layer
+            );
+        }
+        if sidecar.hidden_size() != self.hidden_size
+            || sidecar.moe_intermediate_size() != self.moe_intermediate_size
+        {
+            hanzo_ml::bail!(
+                "native growth sidecar dims ({}, {}) mismatch layer {} MoE dims ({}, {})",
+                sidecar.hidden_size(),
+                sidecar.moe_intermediate_size(),
+                self.layer,
+                self.hidden_size,
+                self.moe_intermediate_size
+            );
+        }
+        let mut guard = self.growth_sidecar.lock().expect("growth_sidecar");
+        if guard.is_some() {
+            hanzo_ml::bail!(
+                "layer {} already has an attached Zen 8 growth sidecar",
+                self.layer
+            );
+        }
+        *guard = Some(sidecar);
+        self.has_growth_hooks
+            .store(true, std::sync::atomic::Ordering::Release);
+        Ok(())
+    }
+
     /// Return the attached Zen 8 growth sidecar, if any.
     pub(crate) fn growth_sidecar(
         &self,
@@ -936,6 +987,27 @@ impl FusedMoe {
         dtype: DType,
         allow_fused_nvfp4: bool,
     ) -> Result<Self> {
+        Self::new_with_fused_nvfp4_and_growth(vb, props, quant, dtype, allow_fused_nvfp4, 0, None)
+    }
+
+    /// Variant of [`Self::new_with_fused_nvfp4`] that also mounts native in-shard Zen 8 growth
+    /// child tensors (`[264, 2*I, H]` / `[264, H, I]` stacked experts OR
+    /// `experts.growth_children.{gate_up_proj,down_proj}` `[8, ...]`) when declared in
+    /// `config.json["zen8_growth"]`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_with_fused_nvfp4_and_growth(
+        vb: &hanzo_quant::ShardedVarBuilder,
+        props: &PropsGGUF,
+        quant: &Option<hanzo_quant::QuantizedConfig>,
+        dtype: DType,
+        allow_fused_nvfp4: bool,
+        layer_idx: usize,
+        native_growth: Option<(&crate::models::growth_sidecar::Zen8GrowthLayerConfig, bool)>,
+    ) -> Result<Self> {
+        use crate::models::growth_sidecar::{
+            log_growth_mounted, GrowthSidecarRuntime, GROWTH_CHILDREN_TENSOR_SUBKEY,
+            NUM_GROWTH_CHILDREN,
+        };
         let h = props.embedding_length;
         let e = props.num_experts.unwrap_or(0);
         let ff = props.moe_intermediate_size;
@@ -952,7 +1024,8 @@ impl FusedMoe {
             )?))
         };
         let load_nvfp4_banks = |experts: &hanzo_quant::ShardedVarBuilder| -> Result<Banks> {
-            if allow_fused_nvfp4 && !hanzo_quant::projection::training() {
+            if allow_fused_nvfp4 && native_growth.is_none() && !hanzo_quant::projection::training()
+            {
                 if let Some((fused, saved_bytes)) =
                     hanzo_quant::Nvfp4FusedExperts::try_load_shared(experts, e, h, ff, dtype)?
                 {
@@ -981,6 +1054,7 @@ impl FusedMoe {
             ]))
         };
         let experts_vb = vb.pp("experts");
+        let mut embedded_children: Option<(Tensor, Tensor, &'static str)> = None;
         let trellis_banks = match quant.as_ref() {
             Some(q) if q.is_oqh_trellis() => {
                 crate::models::zen6_trellis::TrellisExpertBank::try_load(vb, e, h, ff, q, dtype)?
@@ -1044,50 +1118,207 @@ impl FusedMoe {
         } else if experts_vb.contains_tensor("gate_up_proj")
             && experts_vb.contains_tensor("down_proj")
             && !experts_vb.contains_tensor("gate_up_proj.weight_scale_inv")
+            && !experts_vb.contains_tensor("down_proj.weight_scale_inv")
             && !experts_vb.contains_tensor("gate_up_proj.scales")
         {
-            // Canonical 16-bit BF16 stacked fused MoE experts:
-            //   mlp.experts.gate_up_proj: [E, 2 * ff, h] (or transposed [E, h, 2 * ff])
-            //   mlp.experts.down_proj:    [E, h, ff]     (or transposed [E, ff, h])
-            // Slice on host and drop the combined tensor immediately before uploading so GPU VRAM
-            // never holds `gate_up_proj` simultaneously with split `[gate_w, up_w]`.
+            // Canonical 16-bit BF16/F16/F32 stacked fused MoE experts (`[E, 2*ff, h]` / `[E, h, ff]`
+            // or transposed, plus native `[264, ...]` grown experts when `zen8_growth` is present).
+            // Slice on host and drop combined tensors before uploading so GPU VRAM never holds
+            // `gate_up_proj` simultaneously with split `[gate_w, up_w]`.
             let dev = vb.device().clone();
             let host_exp = experts_vb.clone().set_device(Device::Cpu);
             let gate_up = host_exp.get_unchecked_dtype("gate_up_proj", dtype)?;
-            let gu_dims = gate_up.dims3()?;
-            let (gate_w, up_w) = if gu_dims == (e, 2 * ff, h) {
-                (
-                    gate_up.narrow(1, 0, ff)?.contiguous()?,
-                    gate_up.narrow(1, ff, ff)?.contiguous()?,
-                )
-            } else if gu_dims == (e, h, 2 * ff) {
-                (
-                    gate_up.narrow(2, 0, ff)?.transpose(1, 2)?.contiguous()?,
-                    gate_up.narrow(2, ff, ff)?.transpose(1, 2)?.contiguous()?,
-                )
-            } else {
+            let (ge, g1, g2) = gate_up.dims3()?;
+            let has_native_264 = ge == e + NUM_GROWTH_CHILDREN;
+            if has_native_264 && native_growth.is_none() {
                 hanzo_ml::bail!(
-                    "{}.gate_up_proj: unexpected shape {gu_dims:?}, expected ({e}, {}, {h}) or ({e}, {h}, {})",
-                    experts_vb.prefix(),
-                    2 * ff,
-                    2 * ff
-                );
-            };
-            drop(gate_up);
-            let gate_w = gate_w.to_device(&dev)?;
-            let up_w = up_w.to_device(&dev)?;
-            let down = host_exp.get_unchecked_dtype("down_proj", dtype)?;
-            let d_dims = down.dims3()?;
-            let down_w = if d_dims == (e, h, ff) {
-                down.contiguous()?.to_device(&dev)?
-            } else if d_dims == (e, ff, h) {
-                down.transpose(1, 2)?.contiguous()?.to_device(&dev)?
-            } else {
-                hanzo_ml::bail!(
-                    "{}.down_proj: unexpected shape {d_dims:?}, expected ({e}, {h}, {ff}) or ({e}, {ff}, {h})",
+                    "{}: gate_up_proj has {ge} experts (expected base {e} + {NUM_GROWTH_CHILDREN} growth children), but config.json has no zen8_growth metadata for layer {layer_idx}",
                     experts_vb.prefix()
                 );
+            }
+            if ge != e && !has_native_264 {
+                hanzo_ml::bail!(
+                    "{}: gate_up_proj expert count {ge} != expected {e}",
+                    experts_vb.prefix()
+                );
+            }
+            let expected_e = ge;
+            let (gate_w, up_w, down_w, child_pair) = if 2 * ff != h {
+                let transposed = if g1 == 2 * ff && g2 == h {
+                    false
+                } else if g1 == h && g2 == 2 * ff {
+                    true
+                } else {
+                    hanzo_ml::bail!(
+                        "{}: unexpected stacked gate_up_proj shape {:?}; expected [{expected_e}, {}, {h}] or [{expected_e}, {h}, {}]",
+                        experts_vb.prefix(),
+                        gate_up.dims(),
+                        2 * ff,
+                        2 * ff,
+                    );
+                };
+                let base_gu = if has_native_264 {
+                    gate_up.narrow(0, 0, e)?
+                } else {
+                    gate_up.clone()
+                };
+                let child_gu_opt = if has_native_264 {
+                    let raw_c = gate_up.narrow(0, e, NUM_GROWTH_CHILDREN)?;
+                    let canon_c = if transposed {
+                        raw_c.transpose(1, 2)?.contiguous()?
+                    } else {
+                        raw_c.contiguous()?
+                    };
+                    Some(canon_c.to_dtype(DType::BF16)?.to_device(&dev)?)
+                } else {
+                    None
+                };
+                let (gate_w, up_w) = if transposed {
+                    (
+                        base_gu.narrow(2, 0, ff)?.transpose(1, 2)?.contiguous()?,
+                        base_gu.narrow(2, ff, ff)?.transpose(1, 2)?.contiguous()?,
+                    )
+                } else {
+                    (
+                        base_gu.narrow(1, 0, ff)?.contiguous()?,
+                        base_gu.narrow(1, ff, ff)?.contiguous()?,
+                    )
+                };
+                drop(base_gu);
+                drop(gate_up);
+                let gate_w = gate_w.to_device(&dev)?;
+                let up_w = up_w.to_device(&dev)?;
+
+                let down = host_exp.get_unchecked_dtype("down_proj", dtype)?;
+                let (de, d1, d2) = down.dims3()?;
+                let down_ok = de == expected_e
+                    && if transposed {
+                        d1 == ff && d2 == h
+                    } else {
+                        d1 == h && d2 == ff
+                    };
+                if !down_ok {
+                    hanzo_ml::bail!(
+                        "{}: unexpected stacked down_proj shape {:?} (transposed={transposed}); expected [{expected_e}, {}, {}]",
+                        experts_vb.prefix(),
+                        down.dims(),
+                        if transposed { ff } else { h },
+                        if transposed { h } else { ff },
+                    );
+                }
+                let child_dn_opt = if has_native_264 {
+                    let raw_c = down.narrow(0, e, NUM_GROWTH_CHILDREN)?;
+                    let canon_c = if transposed {
+                        raw_c.transpose(1, 2)?.contiguous()?
+                    } else {
+                        raw_c.contiguous()?
+                    };
+                    Some(canon_c.to_dtype(DType::BF16)?.to_device(&dev)?)
+                } else {
+                    None
+                };
+                let base_dn = if has_native_264 {
+                    down.narrow(0, 0, e)?.contiguous()?
+                } else {
+                    down
+                };
+                let down_w = if transposed {
+                    let t = base_dn.transpose(1, 2)?.contiguous()?;
+                    drop(base_dn);
+                    t.to_device(&dev)?
+                } else {
+                    base_dn.contiguous()?.to_device(&dev)?
+                };
+                let pair = match (child_gu_opt, child_dn_opt) {
+                    (Some(cg), Some(cd)) => Some((cg, cd)),
+                    _ => None,
+                };
+                (gate_w, up_w, down_w, pair)
+            } else {
+                let down = host_exp.get_unchecked_dtype("down_proj", dtype)?;
+                let (de, d1, d2) = down.dims3()?;
+                if de != expected_e || g1 != h || g2 != h {
+                    hanzo_ml::bail!(
+                        "{}: unexpected stacked expert shapes gate_up_proj={:?}, down_proj={:?}",
+                        experts_vb.prefix(),
+                        gate_up.dims(),
+                        down.dims(),
+                    );
+                }
+                let transposed = if d1 == h && d2 == ff {
+                    false
+                } else if d1 == ff && d2 == h {
+                    true
+                } else {
+                    hanzo_ml::bail!(
+                        "{}: unexpected stacked down_proj shape {:?}; expected [{expected_e}, {h}, {ff}] or [{expected_e}, {ff}, {h}]",
+                        experts_vb.prefix(),
+                        down.dims(),
+                    );
+                };
+                let child_gu_opt = if has_native_264 {
+                    let raw_c = gate_up.narrow(0, e, NUM_GROWTH_CHILDREN)?;
+                    let canon_c = if transposed {
+                        raw_c.transpose(1, 2)?.contiguous()?
+                    } else {
+                        raw_c.contiguous()?
+                    };
+                    Some(canon_c.to_dtype(DType::BF16)?.to_device(&dev)?)
+                } else {
+                    None
+                };
+                let child_dn_opt = if has_native_264 {
+                    let raw_c = down.narrow(0, e, NUM_GROWTH_CHILDREN)?;
+                    let canon_c = if transposed {
+                        raw_c.transpose(1, 2)?.contiguous()?
+                    } else {
+                        raw_c.contiguous()?
+                    };
+                    Some(canon_c.to_dtype(DType::BF16)?.to_device(&dev)?)
+                } else {
+                    None
+                };
+                let base_gu = if has_native_264 {
+                    gate_up.narrow(0, 0, e)?
+                } else {
+                    gate_up.clone()
+                };
+                let (gate_w, up_w) = if transposed {
+                    (
+                        base_gu.narrow(2, 0, ff)?.transpose(1, 2)?.contiguous()?,
+                        base_gu.narrow(2, ff, ff)?.transpose(1, 2)?.contiguous()?,
+                    )
+                } else {
+                    (
+                        base_gu.narrow(1, 0, ff)?.contiguous()?,
+                        base_gu.narrow(1, ff, ff)?.contiguous()?,
+                    )
+                };
+                drop(base_gu);
+                drop(gate_up);
+                let gate_w = gate_w.to_device(&dev)?;
+                let up_w = up_w.to_device(&dev)?;
+                let base_dn = if has_native_264 {
+                    down.narrow(0, 0, e)?.contiguous()?
+                } else {
+                    down
+                };
+                let down_w = if transposed {
+                    let t = base_dn.transpose(1, 2)?.contiguous()?;
+                    drop(base_dn);
+                    t.to_device(&dev)?
+                } else {
+                    base_dn.contiguous()?.to_device(&dev)?
+                };
+                let pair = match (child_gu_opt, child_dn_opt) {
+                    (Some(cg), Some(cd)) => Some((cg, cd)),
+                    _ => None,
+                };
+                (gate_w, up_w, down_w, pair)
             };
+            if let Some((cg, cd)) = child_pair {
+                embedded_children = Some((cg, cd, "native_264_experts"));
+            }
             Banks::Quant([
                 wrap_switch("gate_proj", make_unquant_bank(gate_w)?, h, ff),
                 wrap_switch("up_proj", make_unquant_bank(up_w)?, h, ff),
@@ -1238,6 +1469,88 @@ impl FusedMoe {
         } else {
             None
         };
+        // Check for optional native in-shard `experts.growth_children.{gate_up_proj,down_proj}`
+        // `[8, 2*I, H]` / `[8, H, I]` tensors when not already sliced from `[264, ...]`.
+        if embedded_children.is_none() {
+            let gc_vb = vb.pp("experts").pp(GROWTH_CHILDREN_TENSOR_SUBKEY);
+            let has_gc_gu = gc_vb.contains_tensor("gate_up_proj");
+            let has_gc_dn = gc_vb.contains_tensor("down_proj");
+            if has_gc_gu || has_gc_dn {
+                if !has_gc_gu || !has_gc_dn {
+                    hanzo_ml::bail!(
+                        "{}: incomplete growth_children tensors (need both gate_up_proj and down_proj)",
+                        gc_vb.prefix()
+                    );
+                }
+                if native_growth.is_none() {
+                    hanzo_ml::bail!(
+                        "{}: found growth_children tensors on layer {layer_idx}, but config.json has no zen8_growth metadata for layer {layer_idx}",
+                        gc_vb.prefix()
+                    );
+                }
+                let raw_gu = gc_vb.get_unchecked_dtype("gate_up_proj", DType::BF16)?;
+                let raw_dn = gc_vb.get_unchecked_dtype("down_proj", DType::BF16)?;
+                let (ge, g1, g2) = raw_gu.dims3()?;
+                let (de, d1, d2) = raw_dn.dims3()?;
+                if ge != NUM_GROWTH_CHILDREN || de != NUM_GROWTH_CHILDREN {
+                    hanzo_ml::bail!(
+                        "{}: expected {NUM_GROWTH_CHILDREN} growth children, got gate_up={:?}, down={:?}",
+                        gc_vb.prefix(),
+                        raw_gu.dims(),
+                        raw_dn.dims()
+                    );
+                }
+                let transposed = if d1 == h && d2 == ff && g1 == 2 * ff && g2 == h {
+                    false
+                } else if d1 == ff && d2 == h && g1 == h && g2 == 2 * ff {
+                    true
+                } else {
+                    hanzo_ml::bail!(
+                        "{}: unexpected growth_children shapes gate_up={:?}, down={:?}",
+                        gc_vb.prefix(),
+                        raw_gu.dims(),
+                        raw_dn.dims()
+                    );
+                };
+                let cg = if transposed {
+                    raw_gu.transpose(1, 2)?.contiguous()?
+                } else {
+                    raw_gu.contiguous()?
+                };
+                let cd = if transposed {
+                    raw_dn.transpose(1, 2)?.contiguous()?
+                } else {
+                    raw_dn.contiguous()?
+                };
+                embedded_children = Some((cg, cd, "native_growth_children_tensors"));
+            }
+        }
+        let mounted_growth = if let (Some((cg, cd, source)), Some((lcfg, initial_enabled))) =
+            (embedded_children, native_growth)
+        {
+            if matches!(banks, Banks::Nvfp4Fused(_)) {
+                hanzo_ml::bail!(
+                    "native growth children on layer {layer_idx} cannot mount on fused NVFP4 bank"
+                );
+            }
+            let sc = Arc::new(
+                GrowthSidecarRuntime::from_plan_and_tensors(
+                    lcfg.plan(),
+                    &cg,
+                    &cd,
+                    h,
+                    ff,
+                    initial_enabled,
+                    vb.device(),
+                )
+                .map_err(hanzo_ml::Error::msg)?,
+            );
+            log_growth_mounted(&lcfg.plan(), initial_enabled, source);
+            Some(sc)
+        } else {
+            None
+        };
+        let has_native_growth = mounted_growth.is_some();
         Ok(Self {
             gate: Gemm::Quant(lin(h, e, gate_quant, "gate")?),
             banks,
@@ -1248,7 +1561,9 @@ impl FusedMoe {
             shared_down_proj: shared(sff, h, "shared_expert.down_proj")?,
             norm_topk_prob: true,
             num_experts_per_tok: props.num_experts_per_tok,
-            layer: 0,
+            layer: layer_idx,
+            hidden_size: h,
+            moe_intermediate_size: ff,
             router_dtype: dtype,
             gate_exps_had: None,
             up_exps_had: None,
@@ -1256,8 +1571,8 @@ impl FusedMoe {
             shexp_gate_had: None,
             shexp_up_had: None,
             shexp_down_had: None,
-            has_growth_hooks: std::sync::atomic::AtomicBool::new(false),
-            growth_sidecar: std::sync::Mutex::new(None),
+            has_growth_hooks: std::sync::atomic::AtomicBool::new(has_native_growth),
+            growth_sidecar: std::sync::Mutex::new(mounted_growth),
             growth_observer: std::sync::Mutex::new(None),
         })
     }
@@ -7916,6 +8231,8 @@ mod tests {
                 norm_topk_prob: true,
                 num_experts_per_tok: topk,
                 layer: 0,
+                hidden_size: hidden,
+                moe_intermediate_size: inter,
                 router_dtype: dt,
                 gate_exps_had: None,
                 up_exps_had: None,
@@ -8073,6 +8390,8 @@ mod tests {
             norm_topk_prob: true,
             num_experts_per_tok: topk,
             layer: 0,
+            hidden_size: hidden,
+            moe_intermediate_size: inter,
             router_dtype: dt,
             gate_exps_had: None,
             up_exps_had: None,
@@ -8370,6 +8689,8 @@ mod tests {
             norm_topk_prob: true,
             num_experts_per_tok: topk,
             layer: 0,
+            hidden_size: hidden,
+            moe_intermediate_size: inter,
             router_dtype: dt,
             gate_exps_had: None,
             up_exps_had: None,
