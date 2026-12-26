@@ -160,6 +160,21 @@ pub(crate) fn batches(lengths: &[usize]) -> Vec<Vec<usize>> {
     batches
 }
 
+/// Splits a batch so that no row is filled up to more than twice its length: one row with a long tool
+/// description would otherwise make every other row as long.
+pub(crate) fn alike(lengths: &[usize]) -> Vec<Vec<usize>> {
+    let mut order: Vec<usize> = (0..lengths.len()).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(lengths[i]));
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    for i in order {
+        match groups.last_mut() {
+            Some(g) if 2 * lengths[i] >= lengths[g[0]] => g.push(i),
+            _ => groups.push(vec![i]),
+        }
+    }
+    groups
+}
+
 /// `(1, n, d)` states of unequal `n` as one batch.
 fn together(states: &[&Tensor]) -> Result<Tensor> {
     let lengths = states
@@ -328,6 +343,14 @@ mod tests {
             min_layer: Some(1),
             ..LoraConfig::default()
         }
+    }
+
+    #[test]
+    fn a_long_row_does_not_share_a_batch_with_short_ones() {
+        assert_eq!(
+            super::alike(&[200, 1100, 90, 120]),
+            [vec![1], vec![0, 3], vec![2]]
+        );
     }
 
     #[test]

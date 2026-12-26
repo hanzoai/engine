@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use super::TrainingClient;
 use crate::loss::{masked_kl_div_sum, masked_nll_sum};
 use crate::model::{LoraModel, UpperLayers};
-use crate::suffix::{batches, squared_shift};
+use crate::suffix::{alike, batches, squared_shift};
 use crate::types::{Datum, ForwardBackwardOutput};
 
 /// What an example teaches.
@@ -157,15 +157,14 @@ impl TrainingClient {
         let tokens: usize = batch.iter().map(|r| r.targets.len()).sum();
         anyhow::ensure!(tokens > 0, "batch has no supervised tokens");
         let (mut ce, mut kl) = (Vec::new(), Vec::new());
-        let states: Vec<&Tensor> = batch.iter().map(|r| r.state(exact)).collect();
-        let starts: Vec<usize> = batch.iter().map(|r| r.start).collect();
+        let lengths: Vec<usize> = batch.iter().map(|r| r.start + r.targets.len()).collect();
+        let vars = self.varmap.all_vars();
         let device = &self.device;
-        let grads = upper.learn(
-            &self.varmap.all_vars(),
-            &states,
-            &starts,
-            &mut |i, logits| {
-                let row = batch[i];
+        for group in alike(&lengths) {
+            let states: Vec<&Tensor> = group.iter().map(|&i| batch[i].state(exact)).collect();
+            let starts: Vec<usize> = group.iter().map(|&i| batch[i].start).collect();
+            let grads = upper.learn(&vars, &states, &starts, &mut |i, logits| {
+                let row = batch[group[i]];
                 let n = row.targets.len();
                 let ones = Tensor::ones(n, DType::F32, device)?;
                 let (sum, weight) = match &row.held {
@@ -182,11 +181,11 @@ impl TrainingClient {
                     }
                 };
                 sum * (weight / tokens as f64)
-            },
-        )?;
-        match &mut self.grads {
-            None => self.grads = Some(grads),
-            Some(acc) => acc.extend(grads)?,
+            })?;
+            match &mut self.grads {
+                None => self.grads = Some(grads),
+                Some(acc) => acc.extend(grads)?,
+            }
         }
         let answers = ce.len();
         ce.extend(kl);
