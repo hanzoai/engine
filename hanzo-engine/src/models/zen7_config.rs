@@ -89,6 +89,9 @@ pub(crate) struct TextConfig {
     pub(crate) seed: u64,
     #[serde(default)]
     pub(crate) tie_word_embeddings: bool,
+    /// Optional native Zen 8 `256 -> 264` expert growth metadata when placed inside `text_config`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) zen8_growth: Option<crate::models::growth_sidecar::Zen8GrowthConfig>,
 }
 
 fn default_ple_seed() -> u64 {
@@ -108,11 +111,20 @@ pub(crate) struct Config {
     /// The loop of zen7: present when the checkpoint ships `zen7_loop_weights.safetensors`.
     #[serde(default)]
     pub(crate) zen7_loop: Option<crate::models::zen7_loop::LoopConfig>,
+    /// Optional native Zen 8 `256 -> 264` expert growth metadata (checked here and in `text_config`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) zen8_growth: Option<crate::models::growth_sidecar::Zen8GrowthConfig>,
 }
 
 impl Config {
     pub(crate) fn text(&self) -> &TextConfig {
         &self.text_config
+    }
+
+    pub(crate) fn zen8_growth(&self) -> Option<&crate::models::growth_sidecar::Zen8GrowthConfig> {
+        self.zen8_growth
+            .as_ref()
+            .or(self.text_config.zen8_growth.as_ref())
     }
 
     /// Detect the language-model tensor prefix in a safetensors snapshot:
@@ -935,6 +947,7 @@ pub(crate) mod tests {
             })),
             quantization: None,
             zen7_loop: None,
+            zen8_growth: None,
         }
     }
 

@@ -40,8 +40,11 @@ use tokenizers::Tokenizer;
 use crate::device_map::DummyDeviceMapper;
 use crate::gguf::Content;
 use crate::models::growth_sidecar::{
-    identify_checkpoint, load_growth_pilot, verify_trained_children, GrowthSidecarRuntime,
-    Observations, Plan, RankHistogramCollector, GROWTH_LAYER_END_EXCLUSIVE, GROWTH_LAYER_START,
+    discover_checkpoint_growth, identify_checkpoint, load_children_safetensors, load_growth_pilot,
+    sha256_bytes, sha256_file_streaming, verify_trained_children, GrowthSidecarRuntime,
+    Observations, Pilot, Plan, RankHistogramCollector, Zen8GrowthConfig, Zen8GrowthLayerConfig,
+    GROWTH_CHILDREN_FILE, GROWTH_DIR_NAME, GROWTH_LAYER_END_EXCLUSIVE, GROWTH_LAYER_START,
+    GROWTH_MANIFEST_FILE, GROWTH_MATERIALIZE_SCHEMA, GROWTH_PILOT_FILE, GROWTH_SCHEMA,
     GROWTH_TELEMETRY_SCHEMA, NUM_GROWTH_CHILDREN,
 };
 use crate::models::quantized_zen7::ModelWeights;
@@ -117,6 +120,8 @@ pub enum Commands {
     Recover(RecoverArgs),
     /// Merge a trained adapter into a GGUF file or BF16/NVFP4 safetensors checkpoint.
     MergeGguf(MergeGgufArgs),
+    /// Materialize a self-contained, hanzod-ready Zen 8 grown checkpoint directory (hardlinking immutable base shards).
+    MaterializeGrowth(MaterializeGrowthArgs),
 }
 
 #[derive(Parser, Debug, Clone)]
@@ -321,6 +326,52 @@ pub struct MergeGgufArgs {
     /// Allow binding previously unbound tensors during GGUF merge.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     pub bind: bool,
+}
+
+#[derive(Parser, Debug, Clone)]
+pub struct MaterializeGrowthArgs {
+    /// Immutable canonical base Zen 7/8 checkpoint directory (never mutated).
+    #[arg(long)]
+    pub base: PathBuf,
+    /// Growth pilot directory (`pilot.json` + seed `children.safetensors` + optional `windows.json`).
+    #[arg(long)]
+    pub pilot: PathBuf,
+    /// Verified trained 8-child BF16 safetensors file (`trained.safetensors`).
+    #[arg(long)]
+    pub trained: PathBuf,
+    /// Output self-contained, hanzod-ready Zen 8 grown checkpoint directory (must not exist).
+    #[arg(long)]
+    pub out: PathBuf,
+    /// Require all 8 children to differ from their seed parent rows (default: true).
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    pub require_all_changed: bool,
+    /// Initial `enable_growth` flag written into `config.json["zen8_growth"]` (default: true).
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    pub enable_growth: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MaterializedGrowthManifest {
+    pub schema: String,
+    pub organization: String,
+    pub url: String,
+    pub base_dir: String,
+    pub out_dir: String,
+    pub base_sha256: String,
+    pub seed_pilot_sha256: String,
+    pub seed_children_sha256: String,
+    pub embedded_pilot_sha256: String,
+    pub trained_sha256: String,
+    pub candidate_sha256: String,
+    pub enable_growth: bool,
+    pub plan: Plan,
+    pub children_changed: [bool; NUM_GROWTH_CHILDREN],
+    pub all_children_changed: bool,
+    pub children_file: String,
+    pub pilot_file: String,
+    pub children_bytes: u64,
+    pub hardlinked_shards: Vec<String>,
+    pub copied_shards: Vec<String>,
 }
 
 fn default_true() -> bool {
@@ -793,6 +844,9 @@ pub fn load_zen7_model_from_layer(
             dtype,
             start_layer,
         )?;
+        if let Some(dir) = model_path.parent() {
+            model.auto_mount_growth_from_dir(dir)?;
+        }
         model.reset_single_slot_cache()?;
         return Ok((model, num_experts, vec![eos_id]));
     }
@@ -3685,7 +3739,10 @@ pub fn run_growth_child_training_loop(
         organization: CANONICAL_ORGANIZATION.to_string(),
         url: CANONICAL_URL.to_string(),
         pilot_sha256: audit.pilot_sha256,
-        base_sha256: sidecar.pilot().base_sha256.clone(),
+        base_sha256: sidecar
+            .pilot()
+            .map(|p| p.base_sha256.clone())
+            .unwrap_or_default(),
         trained_sha256: audit.trained_sha256,
         candidate_sha256: audit.candidate_sha256,
         plan: sidecar.plan().clone(),
@@ -4054,12 +4111,247 @@ pub fn run_merge_gguf(args: &MergeGgufArgs) -> Result<()> {
     Ok(())
 }
 
+pub fn run_materialize_growth(args: &MaterializeGrowthArgs) -> Result<MaterializedGrowthManifest> {
+    if !args.base.is_dir() {
+        bail!("--base {} is not a directory", args.base.display());
+    }
+    if !args.pilot.is_dir() {
+        bail!("--pilot {} is not a directory", args.pilot.display());
+    }
+    if !args.trained.is_file() {
+        bail!("--trained {} is not a file", args.trained.display());
+    }
+    if args.out.exists() {
+        bail!(
+            "--out {} already exists (refusing to overwrite or mutate an existing directory)",
+            args.out.display()
+        );
+    }
+    let canon_base = fs::canonicalize(&args.base)
+        .with_context(|| format!("canonicalize --base {}", args.base.display()))?;
+    if let Some(parent) = args.out.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if parent.exists() {
+            let canon_parent = fs::canonicalize(parent)
+                .with_context(|| format!("canonicalize parent of --out {}", parent.display()))?;
+            if canon_parent == canon_base || canon_parent.starts_with(&canon_base) {
+                bail!(
+                    "--out {} must not live inside immutable --base {}",
+                    args.out.display(),
+                    args.base.display()
+                );
+            }
+        }
+    }
+
+    let base_cfg_path = args.base.join("config.json");
+    let base_cfg_raw = fs::read_to_string(&base_cfg_path)
+        .with_context(|| format!("read {}", base_cfg_path.display()))?;
+    let mut cfg_val: serde_json::Value = serde_json::from_str(&base_cfg_raw)
+        .with_context(|| format!("parse {}", base_cfg_path.display()))?;
+    if cfg_val.get("zen8_growth").is_some_and(|v| !v.is_null())
+        || cfg_val
+            .get("text_config")
+            .and_then(|tc| tc.get("zen8_growth"))
+            .is_some_and(|v| !v.is_null())
+    {
+        bail!(
+            "--base {} already contains zen8_growth metadata (refusing to double-materialize)",
+            base_cfg_path.display()
+        );
+    }
+    let base_cfg: Zen7Config = serde_json::from_str(&base_cfg_raw)
+        .with_context(|| format!("parse Zen7Config from {}", base_cfg_path.display()))?;
+
+    // 1. Verify immutable base identity, pilot binding, and trained candidate contract.
+    let base_sha256 = identify_checkpoint(&args.base)?;
+    let loaded_pilot = load_growth_pilot(&args.pilot, Some(&base_sha256), &Device::Cpu)?;
+    let audit = verify_trained_children(&args.pilot, &args.trained, args.require_all_changed)?;
+    let trained_children =
+        load_children_safetensors(&args.trained, Some(&audit.trained_sha256), &Device::Cpu)?;
+    if trained_children.hidden_size != base_cfg.text().hidden_size
+        || trained_children.moe_intermediate_size != base_cfg.text().moe_intermediate_size
+    {
+        bail!(
+            "trained children dims ({}, {}) mismatch base checkpoint dims ({}, {})",
+            trained_children.hidden_size,
+            trained_children.moe_intermediate_size,
+            base_cfg.text().hidden_size,
+            base_cfg.text().moe_intermediate_size
+        );
+    }
+    let children_bytes = fs::metadata(&args.trained)
+        .with_context(|| format!("stat {}", args.trained.display()))?
+        .len();
+
+    // 2. Create output directory and hardlink immutable base weight shards (zero extra disk for shards).
+    fs::create_dir_all(&args.out)
+        .with_context(|| format!("create {}", args.out.display()))?;
+    let build_result: Result<MaterializedGrowthManifest> = (|| {
+        let growth_dir = args.out.join(GROWTH_DIR_NAME);
+        fs::create_dir_all(&growth_dir)
+            .with_context(|| format!("create {}", growth_dir.display()))?;
+
+        let mut hardlinked_shards = Vec::new();
+        let mut copied_shards = Vec::new();
+        let mut entries: Vec<PathBuf> = fs::read_dir(&args.base)
+            .with_context(|| format!("read_dir {}", args.base.display()))?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .collect();
+        entries.sort();
+
+        for src in entries {
+            let Some(name) = src.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if name == "config.json" || name == GROWTH_DIR_NAME || name == GROWTH_MANIFEST_FILE {
+                continue;
+            }
+            if !src.is_file() {
+                continue;
+            }
+            let dst = args.out.join(name);
+            let is_weight_shard = name.ends_with(".safetensors") || name.ends_with(".gguf");
+            if is_weight_shard {
+                match fs::hard_link(&src, &dst) {
+                    Ok(()) => hardlinked_shards.push(name.to_string()),
+                    Err(_) => {
+                        fs::copy(&src, &dst).with_context(|| {
+                            format!("copy shard {} -> {}", src.display(), dst.display())
+                        })?;
+                        copied_shards.push(name.to_string());
+                    }
+                }
+            } else {
+                fs::copy(&src, &dst).with_context(|| {
+                    format!("copy metadata {} -> {}", src.display(), dst.display())
+                })?;
+            }
+        }
+
+        // 3. Embed verified growth/children.safetensors, growth/pilot.json, and optional windows.json.
+        let embedded_children_path = growth_dir.join(GROWTH_CHILDREN_FILE);
+        fs::copy(&args.trained, &embedded_children_path).with_context(|| {
+            format!(
+                "copy {} -> {}",
+                args.trained.display(),
+                embedded_children_path.display()
+            )
+        })?;
+        let written_sha = sha256_file_streaming(&embedded_children_path)?;
+        if written_sha != audit.trained_sha256 {
+            bail!(
+                "FAIL-CLOSED: embedded children SHA-256 mismatch after copy ({written_sha} != {})",
+                audit.trained_sha256
+            );
+        }
+
+        let src_windows = args.pilot.join("windows.json");
+        if src_windows.is_file() {
+            fs::copy(&src_windows, growth_dir.join("windows.json")).with_context(|| {
+                format!("copy {}", src_windows.display())
+            })?;
+        }
+
+        let embedded_pilot = Pilot {
+            schema: GROWTH_SCHEMA.to_string(),
+            base_sha256: base_sha256.clone(),
+            observations_sha256: loaded_pilot.pilot.observations_sha256.clone(),
+            plan: loaded_pilot.pilot.plan.clone(),
+            children_sha256: audit.trained_sha256.clone(),
+        };
+        let embedded_pilot_bytes = serde_json::to_vec_pretty(&embedded_pilot)?;
+        let embedded_pilot_sha256 = sha256_bytes(&embedded_pilot_bytes);
+        fs::write(growth_dir.join(GROWTH_PILOT_FILE), &embedded_pilot_bytes)
+            .with_context(|| format!("write {}/{GROWTH_PILOT_FILE}", growth_dir.display()))?;
+
+        // 4. Write updated config.json with native zen8_growth metadata.
+        let children_rel = format!("{GROWTH_DIR_NAME}/{GROWTH_CHILDREN_FILE}");
+        let pilot_rel = format!("{GROWTH_DIR_NAME}/{GROWTH_PILOT_FILE}");
+        let growth_cfg = Zen8GrowthConfig {
+            schema: GROWTH_SCHEMA.to_string(),
+            enable_growth: args.enable_growth,
+            base_sha256: Some(base_sha256.clone()),
+            layers: vec![Zen8GrowthLayerConfig {
+                layer: loaded_pilot.pilot.plan.layer,
+                parents: loaded_pilot.pilot.plan.parents,
+                child_from_rank: loaded_pilot.pilot.plan.child_from_rank,
+                children_file: Some(children_rel.clone()),
+                pilot_file: Some(pilot_rel.clone()),
+                children_sha256: Some(audit.trained_sha256.clone()),
+                candidate_sha256: Some(audit.candidate_sha256.clone()),
+            }],
+        };
+        growth_cfg.validate()?;
+        let cfg_obj = cfg_val
+            .as_object_mut()
+            .ok_or_else(|| anyhow::anyhow!("base config.json root must be a JSON object"))?;
+        cfg_obj.insert("zen8_growth".to_string(), serde_json::to_value(&growth_cfg)?);
+        let out_cfg_str = serde_json::to_string_pretty(&cfg_val)?;
+        // Verify updated config.json deserializes cleanly as Zen7Config.
+        let parsed_out_cfg: Zen7Config = serde_json::from_str(&out_cfg_str)
+            .context("updated config.json failed Zen7Config round-trip parse")?;
+        fs::write(args.out.join("config.json"), &out_cfg_str)
+            .with_context(|| format!("write {}/config.json", args.out.display()))?;
+
+        // 5. Self-verify embedded growth directory and discovery contract before finalizing.
+        let verified_embedded =
+            load_growth_pilot(&growth_dir, Some(&base_sha256), &Device::Cpu)?;
+        if verified_embedded.children.sha256 != audit.trained_sha256 {
+            bail!("embedded growth pilot self-verification SHA-256 mismatch");
+        }
+        let discovered = discover_checkpoint_growth(parsed_out_cfg.zen8_growth(), Some(&args.out))?
+            .ok_or_else(|| anyhow::anyhow!("materialized checkpoint failed auto-discovery check"))?;
+        if !discovered.layers.contains_key(&loaded_pilot.pilot.plan.layer) {
+            bail!("materialized checkpoint auto-discovery missing target layer");
+        }
+
+        // 6. Write manifest JSON.
+        let manifest = MaterializedGrowthManifest {
+            schema: GROWTH_MATERIALIZE_SCHEMA.to_string(),
+            organization: CANONICAL_ORGANIZATION.to_string(),
+            url: CANONICAL_URL.to_string(),
+            base_dir: args.base.display().to_string(),
+            out_dir: args.out.display().to_string(),
+            base_sha256: base_sha256.clone(),
+            seed_pilot_sha256: audit.pilot_sha256,
+            seed_children_sha256: loaded_pilot.pilot.children_sha256,
+            embedded_pilot_sha256,
+            trained_sha256: audit.trained_sha256,
+            candidate_sha256: audit.candidate_sha256,
+            enable_growth: args.enable_growth,
+            plan: loaded_pilot.pilot.plan,
+            children_changed: audit.children_changed,
+            all_children_changed: audit.all_children_changed,
+            children_file: children_rel,
+            pilot_file: pilot_rel,
+            children_bytes,
+            hardlinked_shards,
+            copied_shards,
+        };
+        let manifest_str = serde_json::to_string_pretty(&manifest)?;
+        validate_privacy_text(&manifest_str)?;
+        fs::write(args.out.join(GROWTH_MANIFEST_FILE), &manifest_str)
+            .with_context(|| format!("write {}/{GROWTH_MANIFEST_FILE}", args.out.display()))?;
+        Ok(manifest)
+    })();
+
+    if build_result.is_err() {
+        let _ = fs::remove_dir_all(&args.out);
+    }
+    build_result
+}
+
 pub fn run_cli() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Commands::CaptureTeacher(args) => run_capture_teacher(&args),
         Commands::Recover(args) => run_recover(&args),
         Commands::MergeGguf(args) => run_merge_gguf(&args),
+        Commands::MaterializeGrowth(args) => {
+            let manifest = run_materialize_growth(&args)?;
+            println!("{}", serde_json::to_string_pretty(&manifest)?);
+            Ok(())
+        }
     }
 }
 
@@ -7202,6 +7494,460 @@ mod tests {
         assert!(tel.all_children_changed);
         assert!(tel.training_child_tokens.iter().all(|&c| c > 0));
         verify_trained_children(&pilot_dir, &trained_out, true)?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_zen8_growth_materialize_cli_flag_parsing() -> Result<()> {
+        let cli = Cli::try_parse_from([
+            "zen7-qat",
+            "materialize-growth",
+            "--base",
+            "/tmp/base_ckpt",
+            "--pilot",
+            "/tmp/pilot_dir",
+            "--trained",
+            "/tmp/trained.safetensors",
+            "--out",
+            "/tmp/zen8_grown",
+        ])?;
+        let Commands::MaterializeGrowth(args) = cli.command else {
+            bail!("expected MaterializeGrowth command");
+        };
+        assert_eq!(args.base, Path::new("/tmp/base_ckpt"));
+        assert_eq!(args.pilot, Path::new("/tmp/pilot_dir"));
+        assert_eq!(args.trained, Path::new("/tmp/trained.safetensors"));
+        assert_eq!(args.out, Path::new("/tmp/zen8_grown"));
+        assert!(args.require_all_changed);
+        assert!(args.enable_growth);
+        Ok(())
+    }
+
+    #[test]
+    fn test_zen8_growth_materialize_and_zero_sidecar_auto_discovery() -> Result<()> {
+        let dev = Device::Cpu;
+        let parents = [17usize, 0, 5, 244, 11, 4, 12, 255];
+        let plan = Plan {
+            layer: 38,
+            parents,
+            child_from_rank: [1, 2, 3, 4, 5, 6, 7, 4],
+        };
+        let tmp = tempfile::tempdir()?;
+        let base_dir = tmp.path().join("base_bf16");
+        let pilot_dir = tmp.path().join("pilot");
+        let trained_path = tmp.path().join("trained.safetensors");
+        let grown_dir = tmp.path().join("zen8_grown");
+        let grown_disabled_dir = tmp.path().join("zen8_grown_disabled");
+        fs::create_dir_all(&base_dir)?;
+
+        let (_cfg, l38_gu, l38_dn) = write_zen8_growth_bf16_fixture(&base_dir, &parents)?;
+        let base_sha_before = identify_checkpoint(&base_dir)?;
+        stage_synthetic_pilot_dir(&pilot_dir, &base_sha_before, &plan, &l38_gu, &l38_dn)?;
+
+        // Train 8 BF16 children against frozen base checkpoint and capture reference logits.
+        let train = Training::frozen_only(256, dev.clone());
+        let (train_model, _, _) = train.load(|| {
+            load_zen7_model_from_layer(&base_dir, None, &dev, DType::BF16, 38)
+        })?;
+        assert!(!train_model.has_mounted_growth());
+        let examples = build_synthetic_growth_examples(&train_model, 4, 24, 0x8888, &dev)?;
+        let base_logits = forward_example_logits(&train_model, &examples[0], &dev)?;
+
+        let loaded_pilot = load_growth_pilot(&pilot_dir, Some(&base_sha_before), &dev)?;
+        let sidecar = train_model.attach_growth_pilot(&loaded_pilot)?;
+        let sched = Schedule {
+            peak: 0.05,
+            floor: 0.01,
+            warmup: 1,
+            total: 3,
+        };
+        let tel = run_growth_child_training_loop(
+            &train_model,
+            &sidecar,
+            &pilot_dir,
+            &trained_path,
+            &examples,
+            3,
+            2,
+            sched,
+            0.0,
+            1.0,
+            1.0,
+            1.0,
+            1.0,
+            false,
+            DEFAULT_HEAD_CHUNK_TOKENS,
+            20261225,
+        )?;
+        assert_eq!(tel.step0_max_abs_logit_error, 0.0);
+        assert!(tel.all_children_changed);
+        sidecar.set_enabled(true);
+        let trained_logits = forward_example_logits(&train_model, &examples[0], &dev)?;
+        assert!(max_abs_logit_diff(&trained_logits, &base_logits)? > 0.0);
+
+        // 1. Run `zen7-qat materialize-growth` to produce a self-contained hanzod-ready checkpoint.
+        let mat_args = MaterializeGrowthArgs {
+            base: base_dir.clone(),
+            pilot: pilot_dir.clone(),
+            trained: trained_path.clone(),
+            out: grown_dir.clone(),
+            require_all_changed: true,
+            enable_growth: true,
+        };
+        let manifest = run_materialize_growth(&mat_args)?;
+        assert_eq!(manifest.schema, GROWTH_MATERIALIZE_SCHEMA);
+        assert_eq!(manifest.base_sha256, base_sha_before);
+        assert_eq!(manifest.trained_sha256, tel.trained_sha256);
+        assert_eq!(manifest.candidate_sha256, tel.candidate_sha256);
+        assert!(manifest.all_children_changed);
+        assert_eq!(manifest.plan, plan);
+        assert!(grown_dir.join("growth/pilot.json").is_file());
+        assert!(grown_dir.join("growth/children.safetensors").is_file());
+        assert!(grown_dir.join(GROWTH_MANIFEST_FILE).is_file());
+
+        // Immutable base checkpoint was NEVER mutated.
+        assert_eq!(identify_checkpoint(&base_dir)?, base_sha_before);
+
+        // Base safetensors shard is hardlinked (zero extra disk bytes for base weights).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let src_ino = fs::metadata(base_dir.join("model-00001-of-00001.safetensors"))?.ino();
+            let dst_ino = fs::metadata(grown_dir.join("model-00001-of-00001.safetensors"))?.ino();
+            assert_eq!(src_ino, dst_ino, "base shard should be hardlinked into grown_dir");
+            assert_eq!(manifest.hardlinked_shards, vec!["model-00001-of-00001.safetensors"]);
+        }
+
+        // Fail-closed: cannot overwrite existing --out or double-materialize onto grown_dir.
+        assert!(run_materialize_growth(&mat_args).is_err());
+        let double_args = MaterializeGrowthArgs {
+            base: grown_dir.clone(),
+            pilot: pilot_dir.clone(),
+            trained: trained_path.clone(),
+            out: tmp.path().join("double_out"),
+            require_all_changed: true,
+            enable_growth: true,
+        };
+        assert!(run_materialize_growth(&double_args).is_err());
+
+        // Verify Zen7Loader::sizes accepts the materialized config.json natively.
+        let grown_cfg_raw = fs::read_to_string(grown_dir.join("config.json"))?;
+        let (layer_sizes, _) = crate::pipeline::Zen7Loader::sizes(&grown_cfg_raw)?;
+        assert_eq!(layer_sizes.len(), 40);
+        assert!(layer_sizes[38] > layer_sizes[39]);
+
+        // 2. Load `<zen8_grown_dir>` with ZERO sidecar flags -> auto-discovery mounts 8 children!
+        let (served_model, _, _) =
+            load_zen7_model_from_layer(&grown_dir, None, &dev, DType::BF16, 38)?;
+        assert_eq!(served_model.mounted_growth_layers(), vec![38]);
+        assert!(served_model.is_growth_enabled());
+
+        // Forward logits match trained growth runtime bit-for-bit (`max_abs_diff == 0.0`).
+        let served_logits = forward_example_logits(&served_model, &examples[0], &dev)?;
+        assert_eq!(
+            max_abs_logit_diff(&served_logits, &trained_logits)?,
+            0.0,
+            "zero-sidecar auto-discovered checkpoint must match trained logits bit-for-bit"
+        );
+
+        // Instant runtime rollback via `enable_growth(false)` matches untouched base bit-for-bit.
+        served_model.enable_growth(false);
+        assert!(!served_model.is_growth_enabled());
+        let rolled_back_logits = forward_example_logits(&served_model, &examples[0], &dev)?;
+        assert_eq!(
+            max_abs_logit_diff(&rolled_back_logits, &base_logits)?,
+            0.0,
+            "enable_growth(false) must restore untouched base logits bit-for-bit"
+        );
+
+        // Re-enabling restores trained logits bit-for-bit.
+        served_model.enable_growth(true);
+        assert!(served_model.is_growth_enabled());
+        let reenabled_logits = forward_example_logits(&served_model, &examples[0], &dev)?;
+        assert_eq!(max_abs_logit_diff(&reenabled_logits, &trained_logits)?, 0.0);
+
+        // 3. Config-level `enable_growth = false` starts rolled back (`0.0` vs base).
+        run_materialize_growth(&MaterializeGrowthArgs {
+            base: base_dir.clone(),
+            pilot: pilot_dir.clone(),
+            trained: trained_path.clone(),
+            out: grown_disabled_dir.clone(),
+            require_all_changed: true,
+            enable_growth: false,
+        })?;
+        let (disabled_model, _, _) =
+            load_zen7_model_from_layer(&grown_disabled_dir, None, &dev, DType::BF16, 38)?;
+        assert_eq!(disabled_model.mounted_growth_layers(), vec![38]);
+        assert!(!disabled_model.is_growth_enabled());
+        let disabled_logits = forward_example_logits(&disabled_model, &examples[0], &dev)?;
+        assert_eq!(max_abs_logit_diff(&disabled_logits, &base_logits)?, 0.0);
+        disabled_model.enable_growth(true);
+        let toggled_logits = forward_example_logits(&disabled_model, &examples[0], &dev)?;
+        assert_eq!(max_abs_logit_diff(&toggled_logits, &trained_logits)?, 0.0);
+        Ok(())
+    }
+
+    #[test]
+    fn test_zen8_growth_native_dir_only_and_embedded_tensors_auto_discovery() -> Result<()> {
+        let dev = Device::Cpu;
+        let parents = [17usize, 0, 5, 244, 11, 4, 12, 255];
+        let plan = Plan {
+            layer: 38,
+            parents,
+            child_from_rank: [1, 2, 3, 4, 5, 6, 7, 4],
+        };
+        let tmp = tempfile::tempdir()?;
+        let base_dir = tmp.path().join("base_bf16");
+        let pilot_dir = tmp.path().join("pilot");
+        let trained_path = tmp.path().join("trained.safetensors");
+        fs::create_dir_all(&base_dir)?;
+
+        let (_cfg, l38_gu, l38_dn) = write_zen8_growth_bf16_fixture(&base_dir, &parents)?;
+        let base_sha = identify_checkpoint(&base_dir)?;
+        stage_synthetic_pilot_dir(&pilot_dir, &base_sha, &plan, &l38_gu, &l38_dn)?;
+
+        let train = Training::frozen_only(256, dev.clone());
+        let (train_model, _, _) = train.load(|| {
+            load_zen7_model_from_layer(&base_dir, None, &dev, DType::BF16, 38)
+        })?;
+        let examples = build_synthetic_growth_examples(&train_model, 3, 24, 0x5150, &dev)?;
+        let base_logits = forward_example_logits(&train_model, &examples[0], &dev)?;
+
+        let loaded_pilot = load_growth_pilot(&pilot_dir, Some(&base_sha), &dev)?;
+        let sidecar = train_model.attach_growth_pilot(&loaded_pilot)?;
+        run_growth_child_training_loop(
+            &train_model,
+            &sidecar,
+            &pilot_dir,
+            &trained_path,
+            &examples,
+            2,
+            2,
+            Schedule {
+                peak: 0.05,
+                floor: 0.01,
+                warmup: 1,
+                total: 2,
+            },
+            0.0,
+            1.0,
+            1.0,
+            1.0,
+            1.0,
+            false,
+            DEFAULT_HEAD_CHUNK_TOKENS,
+            20261225,
+        )?;
+        sidecar.set_enabled(true);
+        let trained_logits = forward_example_logits(&train_model, &examples[0], &dev)?;
+        assert!(max_abs_logit_diff(&trained_logits, &base_logits)? > 0.0);
+
+        let trained_children = load_children_safetensors(&trained_path, None, &dev)?;
+        let base_shard_tensors = hanzo_ml::safetensors::load(
+            base_dir.join("model-00001-of-00001.safetensors"),
+            &dev,
+        )?;
+        let base_cfg_val: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(base_dir.join("config.json"))?)?;
+
+        // --- (b) Pure in-checkpoint `growth/` auto-discovery WITHOUT `zen8_growth` in config.json ---
+        // (b1) Untrained step-0 `growth/` -> mounts enabled with exact 0.0 step-0 parity vs base.
+        let step0_dir = tmp.path().join("dir_only_step0");
+        fs::create_dir_all(step0_dir.join("growth"))?;
+        fs::copy(base_dir.join("config.json"), step0_dir.join("config.json"))?;
+        fs::copy(
+            base_dir.join("model.safetensors.index.json"),
+            step0_dir.join("model.safetensors.index.json"),
+        )?;
+        fs::hard_link(
+            base_dir.join("model-00001-of-00001.safetensors"),
+            step0_dir.join("model-00001-of-00001.safetensors"),
+        )?;
+        fs::copy(pilot_dir.join("pilot.json"), step0_dir.join("growth/pilot.json"))?;
+        fs::copy(
+            pilot_dir.join("children.safetensors"),
+            step0_dir.join("growth/children.safetensors"),
+        )?;
+        let (step0_model, _, _) =
+            load_zen7_model_from_layer(&step0_dir, None, &dev, DType::BF16, 38)?;
+        assert_eq!(step0_model.mounted_growth_layers(), vec![38]);
+        assert!(step0_model.is_growth_enabled());
+        assert_eq!(
+            max_abs_logit_diff(
+                &forward_example_logits(&step0_model, &examples[0], &dev)?,
+                &base_logits
+            )?,
+            0.0,
+            "untrained growth/ auto-discovery must preserve exact 0.0 step-0 parity"
+        );
+
+        // (b2) Trained `growth/` without config.json edit -> matches trained logits bit-for-bit.
+        let trained_only_dir = tmp.path().join("dir_only_trained");
+        fs::create_dir_all(trained_only_dir.join("growth"))?;
+        fs::copy(
+            base_dir.join("config.json"),
+            trained_only_dir.join("config.json"),
+        )?;
+        fs::copy(
+            base_dir.join("model.safetensors.index.json"),
+            trained_only_dir.join("model.safetensors.index.json"),
+        )?;
+        fs::hard_link(
+            base_dir.join("model-00001-of-00001.safetensors"),
+            trained_only_dir.join("model-00001-of-00001.safetensors"),
+        )?;
+        fs::copy(&trained_path, trained_only_dir.join("growth/children.safetensors"))?;
+        let trained_pilot = Pilot {
+            children_sha256: trained_children.sha256.clone(),
+            ..loaded_pilot.pilot.clone()
+        };
+        fs::write(
+            trained_only_dir.join("growth/pilot.json"),
+            serde_json::to_vec_pretty(&trained_pilot)?,
+        )?;
+        let (dir_trained_model, _, _) =
+            load_zen7_model_from_layer(&trained_only_dir, None, &dev, DType::BF16, 38)?;
+        assert_eq!(dir_trained_model.mounted_growth_layers(), vec![38]);
+        assert_eq!(
+            max_abs_logit_diff(
+                &forward_example_logits(&dir_trained_model, &examples[0], &dev)?,
+                &trained_logits
+            )?,
+            0.0
+        );
+        dir_trained_model.enable_growth(false);
+        assert_eq!(
+            max_abs_logit_diff(
+                &forward_example_logits(&dir_trained_model, &examples[0], &dev)?,
+                &base_logits
+            )?,
+            0.0
+        );
+
+        // --- (a1) Native self-contained `[264, 2*I, H]` / `[264, H, I]` expert tensors ---
+        let native_264_dir = tmp.path().join("native_264");
+        fs::create_dir_all(&native_264_dir)?;
+        let mut tensors_264 = base_shard_tensors.clone();
+        let gu_key = "model.language_model.layers.38.mlp.experts.gate_up_proj";
+        let dn_key = "model.language_model.layers.38.mlp.experts.down_proj";
+        let gu_264 = Tensor::cat(&[&tensors_264[gu_key], &trained_children.gate_up_proj], 0)?
+            .contiguous()?;
+        let dn_264 = Tensor::cat(&[&tensors_264[dn_key], &trained_children.down_proj], 0)?
+            .contiguous()?;
+        assert_eq!(gu_264.dims(), &[264, 8, 16]);
+        assert_eq!(dn_264.dims(), &[264, 16, 4]);
+        tensors_264.insert(gu_key.to_string(), gu_264);
+        tensors_264.insert(dn_key.to_string(), dn_264);
+        let shard = "model-00001-of-00001.safetensors";
+        hanzo_ml::safetensors::save(&tensors_264, native_264_dir.join(shard))?;
+        let wm_264: serde_json::Map<String, serde_json::Value> = tensors_264
+            .keys()
+            .map(|k| (k.clone(), json!(shard)))
+            .collect();
+        fs::write(
+            native_264_dir.join("model.safetensors.index.json"),
+            serde_json::to_string_pretty(&json!({ "weight_map": wm_264 }))?,
+        )?;
+        let mut cfg_264 = base_cfg_val.clone();
+        cfg_264.as_object_mut().unwrap().insert(
+            "zen8_growth".to_string(),
+            json!({
+                "schema": GROWTH_SCHEMA,
+                "layers": [{
+                    "layer": 38,
+                    "parents": plan.parents,
+                    "child_from_rank": plan.child_from_rank,
+                }]
+            }),
+        );
+        fs::write(
+            native_264_dir.join("config.json"),
+            serde_json::to_string_pretty(&cfg_264)?,
+        )?;
+        let (model_264, _, _) =
+            load_zen7_model_from_layer(&native_264_dir, None, &dev, DType::BF16, 38)?;
+        assert_eq!(model_264.mounted_growth_layers(), vec![38]);
+        assert!(model_264.is_growth_enabled());
+        assert_eq!(
+            max_abs_logit_diff(
+                &forward_example_logits(&model_264, &examples[0], &dev)?,
+                &trained_logits
+            )?,
+            0.0,
+            "native [264, ...] experts must reproduce trained logits bit-for-bit"
+        );
+        model_264.enable_growth(false);
+        assert_eq!(
+            max_abs_logit_diff(
+                &forward_example_logits(&model_264, &examples[0], &dev)?,
+                &base_logits
+            )?,
+            0.0
+        );
+
+        // --- (a2) Native `layers.{L}.mlp.experts.growth_children.{gate_up_proj,down_proj}` `[8, ...]` ---
+        // Also tests `zen8_growth` placed inside `text_config`!
+        let native_gc_dir = tmp.path().join("native_growth_children");
+        fs::create_dir_all(&native_gc_dir)?;
+        let mut tensors_gc = base_shard_tensors;
+        tensors_gc.insert(
+            "model.language_model.layers.38.mlp.experts.growth_children.gate_up_proj".to_string(),
+            trained_children.gate_up_proj.clone(),
+        );
+        tensors_gc.insert(
+            "model.language_model.layers.38.mlp.experts.growth_children.down_proj".to_string(),
+            trained_children.down_proj.clone(),
+        );
+        hanzo_ml::safetensors::save(&tensors_gc, native_gc_dir.join(shard))?;
+        let wm_gc: serde_json::Map<String, serde_json::Value> = tensors_gc
+            .keys()
+            .map(|k| (k.clone(), json!(shard)))
+            .collect();
+        fs::write(
+            native_gc_dir.join("model.safetensors.index.json"),
+            serde_json::to_string_pretty(&json!({ "weight_map": wm_gc }))?,
+        )?;
+        let mut cfg_gc = base_cfg_val;
+        cfg_gc
+            .get_mut("text_config")
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .insert(
+                "zen8_growth".to_string(),
+                json!({
+                    "schema": GROWTH_SCHEMA,
+                    "layers": [{
+                        "layer": 38,
+                        "parents": plan.parents,
+                        "child_from_rank": plan.child_from_rank,
+                    }]
+                }),
+            );
+        fs::write(
+            native_gc_dir.join("config.json"),
+            serde_json::to_string_pretty(&cfg_gc)?,
+        )?;
+        let (model_gc, _, _) =
+            load_zen7_model_from_layer(&native_gc_dir, None, &dev, DType::BF16, 38)?;
+        assert_eq!(model_gc.mounted_growth_layers(), vec![38]);
+        assert!(model_gc.is_growth_enabled());
+        assert_eq!(
+            max_abs_logit_diff(
+                &forward_example_logits(&model_gc, &examples[0], &dev)?,
+                &trained_logits
+            )?,
+            0.0,
+            "native growth_children tensors must reproduce trained logits bit-for-bit"
+        );
+        model_gc.enable_growth(false);
+        assert_eq!(
+            max_abs_logit_diff(
+                &forward_example_logits(&model_gc, &examples[0], &dev)?,
+                &base_logits
+            )?,
+            0.0
+        );
         Ok(())
     }
 }

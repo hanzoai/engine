@@ -410,6 +410,9 @@ impl Measured {
             for p in crate::models::zen7_loop::sidecar_files(dir) {
                 want.push((Role::Adapter, p, false));
             }
+            for p in crate::models::growth_sidecar::sidecar_files(dir) {
+                want.push((Role::Adapter, p, false));
+            }
             // The index that says which shard owns a tensor named in two.
             want.push((
                 Role::Config,

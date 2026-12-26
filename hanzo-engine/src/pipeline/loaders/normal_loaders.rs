@@ -6264,6 +6264,18 @@ impl Zen7Loader {
                 None => rest += b,
             }
         }
+        if let Some(growth) = cfg.zen8_growth() {
+            let child_bytes = crate::models::growth_sidecar::NUM_GROWTH_CHILDREN
+                * 3
+                * text.hidden_size
+                * text.moe_intermediate_size
+                * DType::F32.size_in_bytes();
+            for l in &growth.layers {
+                if l.layer < layers.len() {
+                    layers[l.layer] += child_bytes;
+                }
+            }
+        }
         Ok((layers, rest))
     }
 }

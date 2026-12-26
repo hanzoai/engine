@@ -1173,6 +1173,7 @@ impl Loader for GGUFLoader {
                         m.set_base_dir(dir.to_path_buf());
                         m.set_base_sha256(measured.base_sha256());
                         m.attach_loop_from_dir(dir)?;
+                        m.auto_mount_growth_from_dir(dir)?;
                     }
                     if let Some(ref adapter_path) = self.switch_linear_adapter {
                         let spec =

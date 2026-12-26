@@ -188,6 +188,7 @@ impl Layer {
         attention_mechanism: AttentionImplementation,
         dtype: DType,
         allow_fused_nvfp4: bool,
+        native_growth: Option<(&crate::models::growth_sidecar::Zen8GrowthLayerConfig, bool)>,
     ) -> Result<Self> {
         use crate::models::ngram::{AfqTable, Fp8Table, Table};
         let text = cfg.text();
@@ -289,12 +290,14 @@ impl Layer {
                 &quant,
                 folded,
             )?,
-            moe: FusedMoe::new_with_fused_nvfp4(
+            moe: FusedMoe::new_with_fused_nvfp4_and_growth(
                 &lvb.pp("mlp"),
                 &props,
                 &quant,
                 dtype,
                 allow_fused_nvfp4,
+                i,
+                native_growth,
             )?
             .with_layer(i),
             ngram,
@@ -1089,6 +1092,12 @@ impl ModelWeights {
                 let d = mapper.device_for(i, false).unwrap_or(&device);
                 d.is_metal() || d.is_cpu()
             });
+        let model_dir = weights.first().and_then(|p| p.parent());
+        let discovered_growth = crate::models::growth_sidecar::discover_checkpoint_growth(
+            cfg.zen8_growth(),
+            model_dir,
+        )
+        .map_err(hanzo_ml::Error::msg)?;
         let load_layer = |i: usize| -> Result<Layer> {
             let lvb = mapper.set_device(i, lm.pp(format!("layers.{i}")), false);
             let dev = lvb.device().clone();
@@ -1103,7 +1112,11 @@ impl ModelWeights {
                     yarn,
                 )?)
             };
-            let allow_fused_nvfp4 = !adapter_layers.iter().any(|r| r.contains(&i));
+            let layer_growth = discovered_growth
+                .as_ref()
+                .and_then(|d| d.layers.get(&i).map(|l| (&l.config, d.initial_enabled)));
+            let allow_fused_nvfp4 =
+                !adapter_layers.iter().any(|r| r.contains(&i)) && layer_growth.is_none();
             Layer::new(
                 i,
                 &lvb,
@@ -1115,6 +1128,7 @@ impl ModelWeights {
                 attention_mechanism,
                 dtype,
                 allow_fused_nvfp4,
+                layer_growth,
             )
         };
         let layers: Vec<Layer> = if allow_parallel && loaded_count > 1 {
@@ -1151,6 +1165,73 @@ impl ModelWeights {
             "zen7 safetensors load: layers={start_layer}..={end_layer} ({loaded_count}/{}) has_head={load_head} embed+head={embed_ms:.0}ms layers(parallel={allow_parallel})={layers_ms:.0}ms",
             props.block_count,
         );
+        if let Some(ref discovered) = discovered_growth {
+            for (&layer_idx, dlayer) in &discovered.layers {
+                if layer_idx < start_layer || layer_idx > end_layer {
+                    continue;
+                }
+                let Some(layer) = layers.iter().find(|l| l.phys_layer == layer_idx) else {
+                    continue;
+                };
+                if layer.moe.growth_sidecar().is_some() {
+                    // Already mounted from native in-shard `[264, ...]` or `growth_children` tensors.
+                    continue;
+                }
+                let Some(dir) = model_dir else {
+                    hanzo_ml::bail!(
+                        "zen8_growth declares layer {layer_idx} in config.json, but checkpoint directory is unknown and no in-shard growth tensors were found"
+                    );
+                };
+                let default_rel = format!(
+                    "{}/{}",
+                    crate::models::growth_sidecar::GROWTH_DIR_NAME,
+                    crate::models::growth_sidecar::GROWTH_CHILDREN_FILE
+                );
+                let rel = dlayer
+                    .config
+                    .children_file
+                    .as_deref()
+                    .unwrap_or(&default_rel);
+                let clean_rel = crate::models::growth_sidecar::validate_relative_path(rel)
+                    .map_err(hanzo_ml::Error::msg)?;
+                let children_path = dir.join(clean_rel);
+                if !children_path.is_file() {
+                    hanzo_ml::bail!(
+                        "zen8_growth declares layer {layer_idx}, but neither embedded 264-expert/growth_children tensors nor {} was found",
+                        children_path.display()
+                    );
+                }
+                let expected_sha = dlayer
+                    .config
+                    .children_sha256
+                    .as_deref()
+                    .or_else(|| dlayer.pilot.as_ref().map(|p| p.children_sha256.as_str()));
+                let layer_dev = mapper.device_for(layer_idx, false).unwrap_or(&device);
+                let children = crate::models::growth_sidecar::load_children_safetensors(
+                    &children_path,
+                    expected_sha,
+                    layer_dev,
+                )
+                .map_err(hanzo_ml::Error::msg)?;
+                let sidecar = Arc::new(
+                    crate::models::growth_sidecar::GrowthSidecarRuntime::from_loaded_children(
+                        dlayer.config.plan(),
+                        dlayer.pilot.clone(),
+                        dlayer.pilot_sha256.clone(),
+                        &children,
+                        discovered.initial_enabled,
+                        layer_dev,
+                    )
+                    .map_err(hanzo_ml::Error::msg)?,
+                );
+                layer.moe.mount_native_growth_sidecar(sidecar)?;
+                crate::models::growth_sidecar::log_growth_mounted(
+                    &dlayer.config.plan(),
+                    discovered.initial_enabled,
+                    dlayer.source,
+                );
+            }
+        }
         let ngram = match ngram_layer {
             Some(layer) => match layers
                 .get(layer - start_layer)
@@ -2559,6 +2640,9 @@ impl ModelWeights {
         if self.qsa.is_some() && crate::kv_cache::QsaSlidingWindowConfig::global().is_some() {
             return Some(DecodeGraphFallbackReason::Other);
         }
+        if self.is_growth_enabled() {
+            return Some(DecodeGraphFallbackReason::Other);
+        }
         if seqlen_offsets.iter().any(|&o| o == 0) {
             return Some(DecodeGraphFallbackReason::OffsetZero);
         }
@@ -2939,6 +3023,129 @@ impl ModelWeights {
             .iter()
             .find(|l| l.phys_layer == layer_idx)
             .and_then(|l| l.moe.growth_sidecar())
+    }
+
+    /// Instant runtime toggle for all mounted Zen 8 growth layers (`enable_growth(false)` restores
+    /// exact `0.0` base routing without reloading weights).
+    pub fn enable_growth(&self, enabled: bool) {
+        let mut changed = false;
+        for layer in &self.layers {
+            if let Some(sc) = layer.moe.growth_sidecar() {
+                if sc.is_enabled() != enabled {
+                    sc.set_enabled(enabled);
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.personalization_gen
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
+    }
+
+    /// Whether any loaded layer currently has an enabled Zen 8 growth sidecar.
+    pub fn is_growth_enabled(&self) -> bool {
+        self.layers
+            .iter()
+            .any(|l| l.moe.growth_sidecar().is_some_and(|sc| sc.is_enabled()))
+    }
+
+    /// Whether any loaded layer has a mounted Zen 8 growth sidecar (enabled or disabled).
+    pub fn has_mounted_growth(&self) -> bool {
+        self.layers
+            .iter()
+            .any(|l| l.moe.growth_sidecar().is_some())
+    }
+
+    /// Physical layer indices of all mounted Zen 8 growth sidecars on this model.
+    pub fn mounted_growth_layers(&self) -> Vec<usize> {
+        self.layers
+            .iter()
+            .filter(|l| l.moe.growth_sidecar().is_some())
+            .map(|l| l.phys_layer)
+            .collect()
+    }
+
+    /// Auto-discover and mount native Zen 8 growth layers from `dir` (`dir/config.json["zen8_growth"]`
+    /// and/or `dir/growth/{pilot.json,children.safetensors}`) for post-load GGUF checkpoints.
+    pub fn auto_mount_growth_from_dir(&self, dir: &std::path::Path) -> Result<Vec<usize>> {
+        let cfg_growth = crate::models::growth_sidecar::discover_growth_config_in_dir(dir)
+            .map_err(hanzo_ml::Error::msg)?;
+        let Some(discovered) = crate::models::growth_sidecar::discover_checkpoint_growth(
+            cfg_growth.as_ref(),
+            Some(dir),
+        )
+        .map_err(hanzo_ml::Error::msg)?
+        else {
+            return Ok(Vec::new());
+        };
+        let mut mounted = Vec::new();
+        for (&layer_idx, dlayer) in &discovered.layers {
+            let Some(layer) = self.layers.iter().find(|l| l.phys_layer == layer_idx) else {
+                continue;
+            };
+            if layer.moe.growth_sidecar().is_some() {
+                continue;
+            }
+            let default_rel = format!(
+                "{}/{}",
+                crate::models::growth_sidecar::GROWTH_DIR_NAME,
+                crate::models::growth_sidecar::GROWTH_CHILDREN_FILE
+            );
+            let rel = dlayer
+                .config
+                .children_file
+                .as_deref()
+                .unwrap_or(&default_rel);
+            let clean_rel = crate::models::growth_sidecar::validate_relative_path(rel)
+                .map_err(hanzo_ml::Error::msg)?;
+            let children_path = dir.join(clean_rel);
+            if !children_path.is_file() {
+                hanzo_ml::bail!(
+                    "zen8_growth declares layer {layer_idx}, but {} was not found",
+                    children_path.display()
+                );
+            }
+            let expected_sha = dlayer
+                .config
+                .children_sha256
+                .as_deref()
+                .or_else(|| dlayer.pilot.as_ref().map(|p| p.children_sha256.as_str()));
+            let layer_dev = self
+                .mapper
+                .as_deref()
+                .and_then(|m| m.device_for(layer_idx, false))
+                .unwrap_or(&self.device);
+            let children = crate::models::growth_sidecar::load_children_safetensors(
+                &children_path,
+                expected_sha,
+                layer_dev,
+            )
+            .map_err(hanzo_ml::Error::msg)?;
+            let sidecar = Arc::new(
+                crate::models::growth_sidecar::GrowthSidecarRuntime::from_loaded_children(
+                    dlayer.config.plan(),
+                    dlayer.pilot.clone(),
+                    dlayer.pilot_sha256.clone(),
+                    &children,
+                    discovered.initial_enabled,
+                    layer_dev,
+                )
+                .map_err(hanzo_ml::Error::msg)?,
+            );
+            layer.moe.mount_native_growth_sidecar(sidecar)?;
+            crate::models::growth_sidecar::log_growth_mounted(
+                &dlayer.config.plan(),
+                discovered.initial_enabled,
+                dlayer.source,
+            );
+            mounted.push(layer_idx);
+        }
+        if !mounted.is_empty() {
+            self.personalization_gen
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
+        Ok(mounted)
     }
 
     /// Read-only access to the base routed expert banks `(gate, up, down)` on physical layer
@@ -9084,6 +9291,7 @@ pub(crate) mod tests {
                 AttentionImplementation::Eager,
                 DType::BF16,
                 true,
+                None,
             )?;
             let mut outs = vec![];
             let mut at = 0;

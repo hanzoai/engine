@@ -20,7 +20,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use anyhow::{bail, Context, Result};
@@ -32,6 +32,12 @@ use sha2::{Digest, Sha256};
 
 pub const GROWTH_SCHEMA: &str = "zen8-growth-v1";
 pub const GROWTH_TELEMETRY_SCHEMA: &str = "zen8-growth-telemetry-v1";
+pub const GROWTH_MATERIALIZE_SCHEMA: &str = "zen8-growth-materialized-v1";
+pub const GROWTH_DIR_NAME: &str = "growth";
+pub const GROWTH_PILOT_FILE: &str = "pilot.json";
+pub const GROWTH_CHILDREN_FILE: &str = "children.safetensors";
+pub const GROWTH_MANIFEST_FILE: &str = "zen8_growth_manifest.json";
+pub const GROWTH_CHILDREN_TENSOR_SUBKEY: &str = "growth_children";
 pub const NUM_BASE_EXPERTS: usize = 256;
 pub const NUM_GROWTH_CHILDREN: usize = 8;
 pub const TOP_K: usize = 8;
@@ -43,6 +49,433 @@ pub const CHILDREN_DOWN_KEY: &str = "children.down_proj";
 pub const MAX_CHILD_BANK_BYTES: usize = 128 * 1024 * 1024;
 /// Bound total sidecar file size when reading into memory.
 pub const MAX_SIDECAR_FILE_BYTES: usize = 2 * MAX_CHILD_BANK_BYTES + 1024 * 1024;
+
+fn default_growth_schema() -> String {
+    GROWTH_SCHEMA.to_string()
+}
+
+fn default_enable_growth() -> bool {
+    true
+}
+
+/// Optional `config.json["zen8_growth"]` (or `text_config["zen8_growth"]`) native self-contained
+/// checkpoint metadata enabling zero-sidecar `hanzo-engine serve` / `hanzod` loading.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Zen8GrowthConfig {
+    #[serde(default = "default_growth_schema")]
+    pub schema: String,
+    /// Config-level instant rollback switch (`true` by default; `false` loads base routing bit-exact).
+    #[serde(default = "default_enable_growth")]
+    pub enable_growth: bool,
+    /// Optional canonical base checkpoint SHA-256 recorded during `zen7-qat materialize-growth`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_sha256: Option<String>,
+    /// Declared grown MoE layers (`256 -> 264`).
+    #[serde(default)]
+    pub layers: Vec<Zen8GrowthLayerConfig>,
+}
+
+/// Per-layer entry inside `config.json["zen8_growth"]["layers"]`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Zen8GrowthLayerConfig {
+    pub layer: usize,
+    pub parents: [usize; 8],
+    pub child_from_rank: [usize; 8],
+    /// Optional checkpoint-relative path to the 8-child BF16 safetensors file
+    /// (defaults to `"growth/children.safetensors"` when not embedded in model shards).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub children_file: Option<String>,
+    /// Optional checkpoint-relative path to `pilot.json` (e.g. `"growth/pilot.json"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pilot_file: Option<String>,
+    /// Optional lowercase hex SHA-256 of the child safetensors file, verified fail-closed on load.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub children_sha256: Option<String>,
+    /// Optional PR #92 `candidate_sha256` recorded during materialization.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_sha256: Option<String>,
+}
+
+impl Zen8GrowthLayerConfig {
+    pub fn plan(&self) -> Plan {
+        Plan {
+            layer: self.layer,
+            parents: self.parents,
+            child_from_rank: self.child_from_rank,
+        }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        self.plan().validate()?;
+        if let Some(ref rel) = self.children_file {
+            validate_relative_path(rel)?;
+        }
+        if let Some(ref rel) = self.pilot_file {
+            validate_relative_path(rel)?;
+        }
+        if let Some(ref sha) = self.children_sha256 {
+            if !is_valid_sha256_hex(sha) {
+                bail!("zen8_growth layer {}: invalid children_sha256", self.layer);
+            }
+        }
+        if let Some(ref sha) = self.candidate_sha256 {
+            if !is_valid_sha256_hex(sha) {
+                bail!("zen8_growth layer {}: invalid candidate_sha256", self.layer);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Zen8GrowthConfig {
+    pub fn validate(&self) -> Result<()> {
+        if self.schema != GROWTH_SCHEMA {
+            bail!(
+                "zen8_growth: unexpected schema '{}' (expected '{GROWTH_SCHEMA}')",
+                self.schema
+            );
+        }
+        if let Some(ref sha) = self.base_sha256 {
+            if !is_valid_sha256_hex(sha) {
+                bail!("zen8_growth: invalid base_sha256");
+            }
+        }
+        let mut seen = BTreeSet::new();
+        for l in &self.layers {
+            l.validate()?;
+            if !seen.insert(l.layer) {
+                bail!("zen8_growth: duplicate layer entry {}", l.layer);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn layer_config(&self, layer: usize) -> Option<&Zen8GrowthLayerConfig> {
+        self.layers.iter().find(|l| l.layer == layer)
+    }
+}
+
+/// Validate that a checkpoint-relative path uses only normal path segments (no `..` or root).
+pub fn validate_relative_path(rel: &str) -> Result<PathBuf> {
+    if rel.trim().is_empty() {
+        bail!("zen8_growth: empty relative path");
+    }
+    let path = Path::new(rel);
+    if path.is_absolute() {
+        bail!("zen8_growth: path '{rel}' must be relative to the checkpoint directory");
+    }
+    let mut clean = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Normal(seg) => clean.push(seg),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                bail!("zen8_growth: disallowed path traversal component in '{rel}'");
+            }
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        bail!("zen8_growth: empty normalized relative path '{rel}'");
+    }
+    Ok(clean)
+}
+
+fn parse_env_bool(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "0" | "false" | "no" | "off" => Some(false),
+        "1" | "true" | "yes" | "on" => Some(true),
+        _ => None,
+    }
+}
+
+/// Optional runtime env override for instant growth rollback without modifying checkpoint files.
+/// Checks `ENGINE_ZEN8_ENABLE_GROWTH`, `HANZO_ZEN8_ENABLE_GROWTH`, and `HANZO_ENABLE_GROWTH`.
+pub fn env_enable_growth_override() -> Option<bool> {
+    for key in [
+        "ENGINE_ZEN8_ENABLE_GROWTH",
+        "HANZO_ZEN8_ENABLE_GROWTH",
+        "HANZO_ENABLE_GROWTH",
+    ] {
+        if let Ok(val) = std::env::var(key) {
+            if let Some(parsed) = parse_env_bool(&val) {
+                return Some(parsed);
+            }
+        }
+    }
+    None
+}
+
+/// Resolve whether native growth layers should start enabled (`env` overrides `config.json`,
+/// defaulting to `true` when auto-discovered from `growth/`).
+pub fn resolve_initial_growth_enabled(cfg: Option<&Zen8GrowthConfig>) -> bool {
+    env_enable_growth_override().unwrap_or_else(|| cfg.map_or(true, |c| c.enable_growth))
+}
+
+/// Resolved per-layer growth metadata discovered from `config.json["zen8_growth"]` and/or
+/// `<model_dir>/growth/{pilot.json,children.safetensors}`.
+#[derive(Debug, Clone)]
+pub struct DiscoveredGrowthLayer {
+    pub config: Zen8GrowthLayerConfig,
+    pub pilot: Option<Pilot>,
+    pub pilot_sha256: Option<String>,
+    pub source: &'static str,
+}
+
+/// Resolved checkpoint-level Zen 8 growth discovery result (empty -> `None`).
+#[derive(Debug, Clone)]
+pub struct DiscoveredGrowthSpec {
+    pub initial_enabled: bool,
+    pub layers: BTreeMap<usize, DiscoveredGrowthLayer>,
+}
+
+fn read_validated_pilot_json(path: &Path) -> Result<(Pilot, String)> {
+    let raw = fs::read(path).with_context(|| format!("read {}", path.display()))?;
+    let sha = sha256_bytes(&raw);
+    let pilot: Pilot =
+        serde_json::from_slice(&raw).with_context(|| format!("parse {}", path.display()))?;
+    if pilot.schema != GROWTH_SCHEMA {
+        bail!(
+            "{}: unexpected schema '{}' (expected '{GROWTH_SCHEMA}')",
+            path.display(),
+            pilot.schema
+        );
+    }
+    if !is_valid_sha256_hex(&pilot.base_sha256)
+        || !is_valid_sha256_hex(&pilot.observations_sha256)
+        || !is_valid_sha256_hex(&pilot.children_sha256)
+    {
+        bail!("{}: invalid SHA-256 digest field in pilot manifest", path.display());
+    }
+    pilot.plan.validate()?;
+    Ok((pilot, sha))
+}
+
+/// Discover native Zen 8 growth configuration from `config.json` (`cfg_growth`) and/or an
+/// in-checkpoint `<model_dir>/growth/` directory (`pilot.json` + `children.safetensors`).
+///
+/// Fails closed if:
+/// - `cfg_growth` fails schema/plan validation,
+/// - `<model_dir>/growth/pilot.json` exists without `<model_dir>/growth/children.safetensors`,
+/// - `config.json["zen8_growth"]` and `<model_dir>/growth/pilot.json` disagree on plan or digest.
+pub fn discover_checkpoint_growth(
+    cfg_growth: Option<&Zen8GrowthConfig>,
+    model_dir: Option<&Path>,
+) -> Result<Option<DiscoveredGrowthSpec>> {
+    if let Some(cfg) = cfg_growth {
+        cfg.validate()?;
+    }
+
+    let initial_enabled = resolve_initial_growth_enabled(cfg_growth);
+    let mut layers: BTreeMap<usize, DiscoveredGrowthLayer> = BTreeMap::new();
+
+    if let Some(cfg) = cfg_growth {
+        for lcfg in &cfg.layers {
+            let mut pilot_opt = None;
+            let mut pilot_sha_opt = None;
+            if let (Some(dir), Some(rel)) = (model_dir, lcfg.pilot_file.as_deref()) {
+                let p_path = dir.join(validate_relative_path(rel)?);
+                if !p_path.is_file() {
+                    bail!(
+                        "zen8_growth layer {}: declared pilot_file '{}' not found at {}",
+                        lcfg.layer,
+                        rel,
+                        p_path.display()
+                    );
+                }
+                let (pilot, p_sha) = read_validated_pilot_json(&p_path)?;
+                if pilot.plan != lcfg.plan() {
+                    bail!(
+                        "zen8_growth layer {}: config.json plan disagrees with {}",
+                        lcfg.layer,
+                        p_path.display()
+                    );
+                }
+                if let Some(ref exp_sha) = lcfg.children_sha256 {
+                    if &pilot.children_sha256 != exp_sha {
+                        bail!(
+                            "zen8_growth layer {}: config.json children_sha256 disagrees with {}",
+                            lcfg.layer,
+                            p_path.display()
+                        );
+                    }
+                }
+                pilot_opt = Some(pilot);
+                pilot_sha_opt = Some(p_sha);
+            }
+            layers.insert(
+                lcfg.layer,
+                DiscoveredGrowthLayer {
+                    config: lcfg.clone(),
+                    pilot: pilot_opt,
+                    pilot_sha256: pilot_sha_opt,
+                    source: "config.json",
+                },
+            );
+        }
+    }
+
+    if let Some(dir) = model_dir {
+        let gdir = dir.join(GROWTH_DIR_NAME);
+        let pilot_path = gdir.join(GROWTH_PILOT_FILE);
+        let children_path = gdir.join(GROWTH_CHILDREN_FILE);
+        let has_pilot = pilot_path.is_file();
+        let has_children = children_path.is_file();
+
+        if has_pilot && !has_children {
+            bail!(
+                "zen8_growth: found {} but missing {}",
+                pilot_path.display(),
+                children_path.display()
+            );
+        }
+
+        if has_pilot && has_children {
+            let (pilot, pilot_sha) = read_validated_pilot_json(&pilot_path)?;
+            let win_path = gdir.join("windows.json");
+            if win_path.is_file() {
+                let win_bytes = fs::read(&win_path)
+                    .with_context(|| format!("read {}", win_path.display()))?;
+                if sha256_bytes(&win_bytes) != pilot.observations_sha256 {
+                    bail!(
+                        "{}: observations_sha256 mismatch against {}",
+                        win_path.display(),
+                        pilot_path.display()
+                    );
+                }
+                let obs: Observations = serde_json::from_slice(&win_bytes)
+                    .with_context(|| format!("parse {}", win_path.display()))?;
+                let decided = obs.decide()?;
+                if obs.base_sha256 != pilot.base_sha256 || decided.as_ref() != Some(&pilot.plan) {
+                    bail!(
+                        "{}: windows.json decision or base_sha256 disagrees with {}",
+                        win_path.display(),
+                        pilot_path.display()
+                    );
+                }
+            }
+            let layer_idx = pilot.plan.layer;
+            if let Some(existing) = layers.get_mut(&layer_idx) {
+                if existing.config.plan() != pilot.plan {
+                    bail!(
+                        "zen8_growth layer {layer_idx}: config.json plan disagrees with {}",
+                        pilot_path.display()
+                    );
+                }
+                if let Some(ref exp_sha) = existing.config.children_sha256 {
+                    if exp_sha != &pilot.children_sha256 {
+                        bail!(
+                            "zen8_growth layer {layer_idx}: config.json children_sha256 disagrees with {}",
+                            pilot_path.display()
+                        );
+                    }
+                } else {
+                    existing.config.children_sha256 = Some(pilot.children_sha256.clone());
+                }
+                if existing.config.children_file.is_none() {
+                    existing.config.children_file =
+                        Some(format!("{GROWTH_DIR_NAME}/{GROWTH_CHILDREN_FILE}"));
+                }
+                if existing.config.pilot_file.is_none() {
+                    existing.config.pilot_file =
+                        Some(format!("{GROWTH_DIR_NAME}/{GROWTH_PILOT_FILE}"));
+                }
+                existing.pilot = Some(pilot);
+                existing.pilot_sha256 = Some(pilot_sha);
+                existing.source = "config.json+growth_dir";
+            } else {
+                let lcfg = Zen8GrowthLayerConfig {
+                    layer: layer_idx,
+                    parents: pilot.plan.parents,
+                    child_from_rank: pilot.plan.child_from_rank,
+                    children_file: Some(format!("{GROWTH_DIR_NAME}/{GROWTH_CHILDREN_FILE}")),
+                    pilot_file: Some(format!("{GROWTH_DIR_NAME}/{GROWTH_PILOT_FILE}")),
+                    children_sha256: Some(pilot.children_sha256.clone()),
+                    candidate_sha256: None,
+                };
+                layers.insert(
+                    layer_idx,
+                    DiscoveredGrowthLayer {
+                        config: lcfg,
+                        pilot: Some(pilot),
+                        pilot_sha256: Some(pilot_sha),
+                        source: "growth_dir",
+                    },
+                );
+            }
+        }
+    }
+
+    if layers.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(DiscoveredGrowthSpec {
+            initial_enabled,
+            layers,
+        }))
+    }
+}
+
+/// Extract optional `zen8_growth` from `dir/config.json` (checking top-level and `text_config`).
+pub fn discover_growth_config_in_dir(dir: &Path) -> Result<Option<Zen8GrowthConfig>> {
+    let cfg_path = dir.join("config.json");
+    if !cfg_path.is_file() {
+        return Ok(None);
+    }
+    let raw = fs::read_to_string(&cfg_path)
+        .with_context(|| format!("read {}", cfg_path.display()))?;
+    let val: serde_json::Value = serde_json::from_str(&raw)
+        .with_context(|| format!("parse {}", cfg_path.display()))?;
+    let growth_val = val
+        .get("zen8_growth")
+        .or_else(|| val.get("text_config").and_then(|tc| tc.get("zen8_growth")));
+    let Some(gv) = growth_val.filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let parsed: Zen8GrowthConfig = serde_json::from_value(gv.clone())
+        .with_context(|| format!("parse zen8_growth in {}", cfg_path.display()))?;
+    parsed.validate()?;
+    Ok(Some(parsed))
+}
+
+/// Return checkpoint-relative sidecar files belonging to Zen 8 growth for measured-load hashing.
+pub fn sidecar_files(dir: &Path) -> Vec<PathBuf> {
+    let mut set = BTreeSet::new();
+    set.insert(dir.join(GROWTH_DIR_NAME).join(GROWTH_PILOT_FILE));
+    set.insert(dir.join(GROWTH_DIR_NAME).join(GROWTH_CHILDREN_FILE));
+    set.insert(dir.join(GROWTH_DIR_NAME).join("windows.json"));
+    set.insert(dir.join(GROWTH_MANIFEST_FILE));
+    if let Ok(Some(cfg)) = discover_growth_config_in_dir(dir) {
+        for l in &cfg.layers {
+            if let Some(ref rel) = l.children_file {
+                if let Ok(clean) = validate_relative_path(rel) {
+                    set.insert(dir.join(clean));
+                }
+            }
+            if let Some(ref rel) = l.pilot_file {
+                if let Ok(clean) = validate_relative_path(rel) {
+                    set.insert(dir.join(clean));
+                }
+            }
+        }
+    }
+    set.into_iter().collect()
+}
+
+/// Emit the canonical structured tracing line when a native Zen 8 growth layer is mounted.
+pub fn log_growth_mounted(plan: &Plan, enabled: bool, source: &str) {
+    tracing::info!(
+        layer = plan.layer,
+        parents = ?plan.parents,
+        child_from_rank = ?plan.child_from_rank,
+        children = NUM_GROWTH_CHILDREN,
+        enabled,
+        source,
+        "zen8_growth: mounted layer={} parents={:?} children={}",
+        plan.layer,
+        plan.parents,
+        NUM_GROWTH_CHILDREN,
+    );
+}
 
 /// Bound pilot manifest (`pilot.json`) matching PR #92's `hanzo-evo grow-experts`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -999,8 +1432,9 @@ fn swiglu_rounded(g: &Tensor, u: &Tensor, dtype: DType) -> hanzo_ml::Result<Tens
 /// (`8 * gate_up_proj [2*I, H]` + `8 * down_proj [H, I]`, stored in F32 master precision for
 /// AdamW and rounded to BF16/activation dtype in forward) are trainable.
 pub struct GrowthSidecarRuntime {
-    pilot: Pilot,
-    pilot_sha256: String,
+    plan: Plan,
+    pilot: Option<Pilot>,
+    pilot_sha256: Option<String>,
     hidden_size: usize,
     moe_intermediate_size: usize,
     enabled: AtomicBool,
@@ -1014,9 +1448,9 @@ pub struct GrowthSidecarRuntime {
 impl std::fmt::Debug for GrowthSidecarRuntime {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("GrowthSidecarRuntime")
-            .field("layer", &self.pilot.plan.layer)
-            .field("parents", &self.pilot.plan.parents)
-            .field("child_from_rank", &self.pilot.plan.child_from_rank)
+            .field("layer", &self.plan.layer)
+            .field("parents", &self.plan.parents)
+            .field("child_from_rank", &self.plan.child_from_rank)
             .field("enabled", &self.is_enabled())
             .field("child_counts", &self.child_counts())
             .finish()
@@ -1026,17 +1460,29 @@ impl std::fmt::Debug for GrowthSidecarRuntime {
 impl GrowthSidecarRuntime {
     /// Initialize a bypassed (`enabled = false`) runtime sidecar from a validated pilot bundle.
     pub fn from_loaded_pilot(loaded: &LoadedGrowthPilot, device: &Device) -> Result<Self> {
-        loaded.pilot.plan.validate()?;
-        let gu_all = loaded
-            .children
-            .gate_up_proj
-            .to_device(device)?
-            .to_dtype(DType::F32)?;
-        let dn_all = loaded
-            .children
-            .down_proj
-            .to_device(device)?
-            .to_dtype(DType::F32)?;
+        Self::from_loaded_children(
+            loaded.pilot.plan.clone(),
+            Some(loaded.pilot.clone()),
+            Some(loaded.pilot_sha256.clone()),
+            &loaded.children,
+            false,
+            device,
+        )
+    }
+
+    /// Initialize a runtime sidecar from validated [`LoadedChildren`] (used for native
+    /// in-checkpoint `growth/children.safetensors` auto-discovery).
+    pub fn from_loaded_children(
+        plan: Plan,
+        pilot: Option<Pilot>,
+        pilot_sha256: Option<String>,
+        children: &LoadedChildren,
+        enabled: bool,
+        device: &Device,
+    ) -> Result<Self> {
+        plan.validate()?;
+        let gu_all = children.gate_up_proj.to_device(device)?.to_dtype(DType::F32)?;
+        let dn_all = children.down_proj.to_device(device)?.to_dtype(DType::F32)?;
         let mut gate_up_vars = Vec::with_capacity(NUM_GROWTH_CHILDREN);
         let mut down_vars = Vec::with_capacity(NUM_GROWTH_CHILDREN);
         for j in 0..NUM_GROWTH_CHILDREN {
@@ -1044,11 +1490,80 @@ impl GrowthSidecarRuntime {
             down_vars.push(Var::from_tensor(&dn_all.get(j)?.contiguous()?)?);
         }
         Ok(Self {
-            pilot: loaded.pilot.clone(),
-            pilot_sha256: loaded.pilot_sha256.clone(),
-            hidden_size: loaded.children.hidden_size,
-            moe_intermediate_size: loaded.children.moe_intermediate_size,
-            enabled: AtomicBool::new(false),
+            plan,
+            pilot,
+            pilot_sha256,
+            hidden_size: children.hidden_size,
+            moe_intermediate_size: children.moe_intermediate_size,
+            enabled: AtomicBool::new(enabled),
+            child_counts: std::array::from_fn(|_| AtomicU64::new(0)),
+            gate_up_vars,
+            down_vars,
+        })
+    }
+
+    /// Initialize a runtime sidecar directly from in-shard BF16 child tensors (`[8, 2*I, H]`
+    /// and `[8, H, I]`), validating plan invariants, shapes, and 100% BF16 finiteness.
+    pub fn from_plan_and_tensors(
+        plan: Plan,
+        gate_up_bf16: &Tensor,
+        down_bf16: &Tensor,
+        expected_hidden: usize,
+        expected_inter: usize,
+        enabled: bool,
+        device: &Device,
+    ) -> Result<Self> {
+        plan.validate()?;
+        let (gu_e, gu_2i, gu_h) = gate_up_bf16
+            .dims3()
+            .context("native growth gate_up_proj must be rank-3 [8, 2*I, H]")?;
+        let (dn_e, dn_h, dn_i) = down_bf16
+            .dims3()
+            .context("native growth down_proj must be rank-3 [8, H, I]")?;
+        let fused = expected_inter
+            .checked_mul(2)
+            .ok_or_else(|| anyhow::anyhow!("intermediate width overflow"))?;
+        if gu_e != NUM_GROWTH_CHILDREN
+            || dn_e != NUM_GROWTH_CHILDREN
+            || gu_2i != fused
+            || gu_h != expected_hidden
+            || dn_h != expected_hidden
+            || dn_i != expected_inter
+        {
+            bail!(
+                "native growth layer {} tensor shape mismatch: gate_up=[{gu_e}, {gu_2i}, {gu_h}], down=[{dn_e}, {dn_h}, {dn_i}], expected [8, {fused}, {expected_hidden}] & [8, {expected_hidden}, {expected_inter}]",
+                plan.layer
+            );
+        }
+        let gu_bf16 = if gate_up_bf16.dtype() == DType::BF16 {
+            gate_up_bf16.clone()
+        } else {
+            gate_up_bf16.to_dtype(DType::BF16)?
+        };
+        let dn_bf16 = if down_bf16.dtype() == DType::BF16 {
+            down_bf16.clone()
+        } else {
+            down_bf16.to_dtype(DType::BF16)?
+        };
+        // Validate 100% BF16 finiteness fail-closed before mounting.
+        let _ = tensor_bf16_to_le_bytes(&gu_bf16, CHILDREN_GATE_UP_KEY)?;
+        let _ = tensor_bf16_to_le_bytes(&dn_bf16, CHILDREN_DOWN_KEY)?;
+
+        let gu_all = gu_bf16.to_device(device)?.to_dtype(DType::F32)?;
+        let dn_all = dn_bf16.to_device(device)?.to_dtype(DType::F32)?;
+        let mut gate_up_vars = Vec::with_capacity(NUM_GROWTH_CHILDREN);
+        let mut down_vars = Vec::with_capacity(NUM_GROWTH_CHILDREN);
+        for j in 0..NUM_GROWTH_CHILDREN {
+            gate_up_vars.push(Var::from_tensor(&gu_all.get(j)?.contiguous()?)?);
+            down_vars.push(Var::from_tensor(&dn_all.get(j)?.contiguous()?)?);
+        }
+        Ok(Self {
+            plan,
+            pilot: None,
+            pilot_sha256: None,
+            hidden_size: expected_hidden,
+            moe_intermediate_size: expected_inter,
+            enabled: AtomicBool::new(enabled),
             child_counts: std::array::from_fn(|_| AtomicU64::new(0)),
             gate_up_vars,
             down_vars,
@@ -1078,7 +1593,7 @@ impl GrowthSidecarRuntime {
         {
             bail!(
                 "base expert bank shape mismatch on layer {}: gate={:?}, up={:?}, down={:?}, expected [256, {}, {}] & [256, {}, {}]",
-                self.pilot.plan.layer,
+                self.plan.layer,
                 base_gate.dims(),
                 base_up.dims(),
                 base_down.dims(),
@@ -1090,7 +1605,7 @@ impl GrowthSidecarRuntime {
         }
 
         let inter = self.moe_intermediate_size;
-        for (j, &parent) in self.pilot.plan.parents.iter().enumerate() {
+        for (j, &parent) in self.plan.parents.iter().enumerate() {
             let child_gu = self.gate_up_vars[j].as_tensor().to_dtype(DType::BF16)?;
             let child_g = tensor_bf16_to_le_bytes(&child_gu.narrow(0, 0, inter)?, "child.gate")?;
             let child_u = tensor_bf16_to_le_bytes(&child_gu.narrow(0, inter, inter)?, "child.up")?;
@@ -1115,7 +1630,7 @@ impl GrowthSidecarRuntime {
             if child_g != parent_g || child_u != parent_u || child_d != parent_d {
                 bail!(
                     "FAIL-CLOSED: growth child {j} (parent {parent}) on layer {} does not match base parent BF16 weights bit-for-bit",
-                    self.pilot.plan.layer
+                    self.plan.layer
                 );
             }
         }
@@ -1124,19 +1639,29 @@ impl GrowthSidecarRuntime {
 
     #[inline]
     pub fn layer(&self) -> usize {
-        self.pilot.plan.layer
+        self.plan.layer
     }
 
-    pub fn pilot(&self) -> &Pilot {
-        &self.pilot
+    #[inline]
+    pub fn hidden_size(&self) -> usize {
+        self.hidden_size
+    }
+
+    #[inline]
+    pub fn moe_intermediate_size(&self) -> usize {
+        self.moe_intermediate_size
+    }
+
+    pub fn pilot(&self) -> Option<&Pilot> {
+        self.pilot.as_ref()
     }
 
     pub fn plan(&self) -> &Plan {
-        &self.pilot.plan
+        &self.plan
     }
 
-    pub fn pilot_sha256(&self) -> &str {
-        &self.pilot_sha256
+    pub fn pilot_sha256(&self) -> Option<&str> {
+        self.pilot_sha256.as_deref()
     }
 
     #[inline]
@@ -1234,7 +1759,7 @@ impl GrowthSidecarRuntime {
     where
         F: Fn(Tensor) -> hanzo_ml::Result<Tensor>,
     {
-        if !self.is_enabled() || layer_idx != self.pilot.plan.layer {
+        if !self.is_enabled() || layer_idx != self.plan.layer {
             return Ok(base_routed.clone());
         }
 
@@ -1273,7 +1798,7 @@ impl GrowthSidecarRuntime {
             for r in 0..top_k {
                 let slot = row_base + r;
                 let parent_id = ids_host[slot] as usize;
-                let routed_id = self.pilot.plan.route_slot(layer_idx, parent_id, r, true);
+                let routed_id = self.plan.route_slot(layer_idx, parent_id, r, true);
                 if routed_id >= NUM_BASE_EXPERTS {
                     let c = routed_id - NUM_BASE_EXPERTS;
                     child_slots[c].push(slot as u32);
@@ -1481,6 +2006,102 @@ mod tests {
         let bad_path = dir.path().join("bad.safetensors");
         assert!(write_children_safetensors(&bad_path, &gu, &bad_dn).is_err());
         assert!(!bad_path.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn zen8_growth_config_validation_and_checkpoint_discovery() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let model_dir = tmp.path();
+        let plan = Plan {
+            layer: 35,
+            parents: [0, 1, 2, 3, 4, 5, 6, 7],
+            child_from_rank: [4; 8],
+        };
+
+        // Empty checkpoint directory -> None.
+        assert!(discover_checkpoint_growth(None, Some(model_dir))?.is_none());
+
+        // Path traversal in children_file must fail closed.
+        let bad_cfg = Zen8GrowthConfig {
+            schema: GROWTH_SCHEMA.to_string(),
+            enable_growth: true,
+            base_sha256: None,
+            layers: vec![Zen8GrowthLayerConfig {
+                layer: 35,
+                parents: plan.parents,
+                child_from_rank: plan.child_from_rank,
+                children_file: Some("../escape.safetensors".to_string()),
+                pilot_file: None,
+                children_sha256: None,
+                candidate_sha256: None,
+            }],
+        };
+        assert!(bad_cfg.validate().is_err());
+
+        // Stage growth/pilot.json without children.safetensors -> fail closed!
+        let gdir = model_dir.join(GROWTH_DIR_NAME);
+        fs::create_dir_all(&gdir)?;
+        let gu = Tensor::randn(0.0f32, 0.1, (8, 8, 8), &Device::Cpu)?.to_dtype(DType::BF16)?;
+        let dn = Tensor::randn(0.0f32, 0.1, (8, 8, 4), &Device::Cpu)?.to_dtype(DType::BF16)?;
+        let pilot_only = Pilot {
+            schema: GROWTH_SCHEMA.to_string(),
+            base_sha256: "a".repeat(64),
+            observations_sha256: "b".repeat(64),
+            plan: plan.clone(),
+            children_sha256: "c".repeat(64),
+        };
+        fs::write(
+            gdir.join(GROWTH_PILOT_FILE),
+            serde_json::to_vec_pretty(&pilot_only)?,
+        )?;
+        assert!(discover_checkpoint_growth(None, Some(model_dir)).is_err());
+
+        // Add matching children.safetensors -> pure growth/ directory discovery succeeds.
+        let c_sha =
+            write_children_safetensors(&gdir.join(GROWTH_CHILDREN_FILE), &gu, &dn)?;
+        let valid_pilot = Pilot {
+            children_sha256: c_sha.clone(),
+            ..pilot_only
+        };
+        fs::write(
+            gdir.join(GROWTH_PILOT_FILE),
+            serde_json::to_vec_pretty(&valid_pilot)?,
+        )?;
+
+        let disc = discover_checkpoint_growth(None, Some(model_dir))?
+            .expect("expected growth/ auto-discovery");
+        assert!(disc.initial_enabled);
+        assert_eq!(disc.layers.len(), 1);
+        let l35 = disc.layers.get(&35).expect("layer 35");
+        assert_eq!(l35.config.plan(), plan);
+        assert_eq!(l35.config.children_sha256.as_deref(), Some(c_sha.as_str()));
+        assert_eq!(l35.source, "growth_dir");
+
+        // Matching config.json["zen8_growth"] + growth/ agrees and honors enable_growth = false.
+        let matching_cfg = Zen8GrowthConfig {
+            schema: GROWTH_SCHEMA.to_string(),
+            enable_growth: false,
+            base_sha256: Some("a".repeat(64)),
+            layers: vec![Zen8GrowthLayerConfig {
+                layer: 35,
+                parents: plan.parents,
+                child_from_rank: plan.child_from_rank,
+                children_file: Some("growth/children.safetensors".to_string()),
+                pilot_file: Some("growth/pilot.json".to_string()),
+                children_sha256: Some(c_sha),
+                candidate_sha256: None,
+            }],
+        };
+        let disc_both = discover_checkpoint_growth(Some(&matching_cfg), Some(model_dir))?
+            .expect("expected combined discovery");
+        assert!(!disc_both.initial_enabled);
+        assert_eq!(disc_both.layers[&35].source, "config.json+growth_dir");
+
+        // Disagreeing config.json["zen8_growth"] vs growth/pilot.json fails closed!
+        let mut mismatch_cfg = matching_cfg;
+        mismatch_cfg.layers[0].child_from_rank = [3; 8];
+        assert!(discover_checkpoint_growth(Some(&mismatch_cfg), Some(model_dir)).is_err());
         Ok(())
     }
 }
