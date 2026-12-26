@@ -379,10 +379,11 @@ pub enum Command {
         #[arg(long, default_value = "./distilled")]
         out: PathBuf,
 
-        /// Also train on the states that 4-bit lower layers pass on, rounded in groups of N weights
-        /// (64 for MLX, 32 for GGUF). Needs --min-layer.
+        /// Make the adapter hold in a 4-bit checkpoint with groups of N weights (64 for MLX, 32 for
+        /// GGUF): half of the steps use states from rounded lower layers and noise of that size on
+        /// the upper ones. Needs --min-layer.
         #[arg(long, value_name = "N")]
-        drift_group: Option<usize>,
+        round_group: Option<usize>,
 
         /// Rows that are scored but never trained.
         #[arg(long)]
@@ -1656,16 +1657,18 @@ impl RuntimeOptions {
     }
 
     pub fn ple_bank_config(&self) -> Option<hanzo_engine::PleBankMountConfig> {
-        self.ple_bank.as_ref().map(|path| hanzo_engine::PleBankMountConfig {
-            path: path.clone(),
-            inject_context: self.ple_bank_inject_context,
-            top_k: self
-                .ple_bank_top_k
-                .unwrap_or(hanzo_engine::ple_bank::DEFAULT_TOP_K),
-            min_score: self
-                .ple_bank_min_score
-                .unwrap_or(hanzo_engine::ple_bank::DEFAULT_MIN_SCORE),
-        })
+        self.ple_bank
+            .as_ref()
+            .map(|path| hanzo_engine::PleBankMountConfig {
+                path: path.clone(),
+                inject_context: self.ple_bank_inject_context,
+                top_k: self
+                    .ple_bank_top_k
+                    .unwrap_or(hanzo_engine::ple_bank::DEFAULT_TOP_K),
+                min_score: self
+                    .ple_bank_min_score
+                    .unwrap_or(hanzo_engine::ple_bank::DEFAULT_MIN_SCORE),
+            })
     }
 }
 

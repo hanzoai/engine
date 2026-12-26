@@ -163,8 +163,25 @@ pub fn quantize_weight_detached(w: &Tensor, mode: QatMode, group_size: usize) ->
 }
 
 /// `w` rounded to 16 evenly spaced levels between the smallest and the largest value of each group
-/// along the last dimension: the error a 4-bit checkpoint carries. Any rank; keeps the dtype.
+/// along the last dimension: what a 4-bit checkpoint holds. Any rank; keeps the dtype.
 pub fn round_affine4(w: &Tensor, group_size: usize) -> Result<Tensor> {
+    let (wide, low, step) = affine4_levels(w, group_size)?;
+    let level = wide.broadcast_sub(&low)?.broadcast_div(&step)?.round()?;
+    let rounded = level.broadcast_mul(&step)?.broadcast_add(&low)?;
+    Ok(rounded.reshape(w.shape())?.to_dtype(w.dtype())?.detach())
+}
+
+/// `w` with uniform noise of up to half a level of [`round_affine4`]: errors of the same size as a
+/// 4-bit checkpoint's, drawn anew at every call.
+pub fn noise_affine4(w: &Tensor, group_size: usize) -> Result<Tensor> {
+    let (wide, _, step) = affine4_levels(w, group_size)?;
+    let noise = Tensor::rand(-0.5f32, 0.5f32, wide.shape(), w.device())?;
+    let moved = (wide + noise.broadcast_mul(&step)?)?;
+    Ok(moved.reshape(w.shape())?.to_dtype(w.dtype())?.detach())
+}
+
+/// `w` in F32 as `(groups, width)`, with the smallest value and the level distance of each group.
+fn affine4_levels(w: &Tensor, group_size: usize) -> Result<(Tensor, Tensor, Tensor)> {
     let last = w.dim(D::Minus1)?;
     let whole = group_size > 0 && last.is_multiple_of(group_size);
     let width = if whole { group_size } else { last };
@@ -172,9 +189,7 @@ pub fn round_affine4(w: &Tensor, group_size: usize) -> Result<Tensor> {
     let wide = wide.reshape((w.elem_count() / width, width))?;
     let low = wide.min_keepdim(1)?;
     let step = ((wide.max_keepdim(1)? - &low)? / 15.0)?.clamp(1e-12f64, f64::MAX)?;
-    let level = wide.broadcast_sub(&low)?.broadcast_div(&step)?.round()?;
-    let rounded = level.broadcast_mul(&step)?.broadcast_add(&low)?;
-    Ok(rounded.reshape(w.shape())?.to_dtype(w.dtype())?.detach())
+    Ok((wide, low, step))
 }
 
 /// Apply Straight-Through Estimator (STE) fake-quantization to `w`:
@@ -354,6 +369,22 @@ mod tests {
             levels.sort_unstable();
             levels.dedup();
             assert!(levels.len() <= 16);
+        }
+        let n = noise_affine4(&w, 32).unwrap();
+        for ((w, n), again) in flat(&w)
+            .chunks(32)
+            .zip(flat(&n).chunks(32))
+            .zip([1, 2, 3, 4])
+        {
+            let ends = w
+                .iter()
+                .fold((f32::MAX, f32::MIN), |(l, h), &x| (l.min(x), h.max(x)));
+            let half = (ends.1 - ends.0) / 30.0 + 1e-6;
+            assert!(
+                w.iter().zip(n).all(|(a, b)| (a - b).abs() <= half),
+                "group {again}"
+            );
+            assert!(w != n);
         }
     }
 

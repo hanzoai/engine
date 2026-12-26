@@ -25,9 +25,8 @@ use crate::config::ModelConfig;
 use crate::lora::{LoraDelta, LoraLinear};
 use crate::model::Weights;
 use crate::qat::QatConfig;
+use crate::suffix::{Block, Stack};
 use crate::types::LoraConfig;
-
-mod suffix;
 
 const L2_NORM_EPS: f64 = 1e-6;
 
@@ -488,7 +487,7 @@ impl Qwen35FeedForward {
 }
 
 #[derive(Clone)]
-struct Qwen35Layer {
+pub(crate) struct Qwen35Layer {
     mixer: Qwen35Mixer,
     mlp: Qwen35FeedForward,
     input_ln: RmsNorm,
@@ -515,6 +514,45 @@ impl Qwen35Layer {
         let hs = self.post_ln.forward_diff(&xs)?;
         let hs = self.mlp.forward(&hs, base_only)?;
         residual + hs
+    }
+}
+
+impl Block for Qwen35Layer {
+    fn run(
+        &self,
+        xs: &Tensor,
+        cos: &Tensor,
+        sin: &Tensor,
+        mask: Option<&Tensor>,
+        base_only: bool,
+    ) -> Result<Tensor> {
+        self.forward(xs, cos, sin, mask, base_only)
+    }
+
+    fn projections(&mut self) -> Vec<&mut LoraLinear> {
+        let mut out = match &mut self.mixer {
+            Qwen35Mixer::Full(m) => vec![&mut m.q_proj, &mut m.k_proj, &mut m.v_proj, &mut m.o_proj],
+            Qwen35Mixer::Linear(m) => vec![
+                &mut m.in_proj_qkv,
+                &mut m.in_proj_z,
+                &mut m.in_proj_b,
+                &mut m.in_proj_a,
+                &mut m.out_proj,
+            ],
+        };
+        let mlp = match &mut self.mlp {
+            Qwen35FeedForward::Dense(m) => m,
+            Qwen35FeedForward::Moe(m) => &mut m.shared_expert,
+        };
+        out.extend([&mut mlp.gate_proj, &mut mlp.up_proj, &mut mlp.down_proj]);
+        out
+    }
+
+    fn stacks(&mut self) -> Vec<&mut Tensor> {
+        match &mut self.mlp {
+            Qwen35FeedForward::Dense(_) => Vec::new(),
+            Qwen35FeedForward::Moe(m) => vec![&mut m.experts_gate_up, &mut m.experts_down],
+        }
     }
 }
 
@@ -995,9 +1033,31 @@ impl Qwen35LoraModel {
         &self.adapters
     }
 
-    /// First trained layer; every layer below it is frozen.
-    pub fn min_layer(&self) -> usize {
-        self.min_layer
+    /// The layers split at the first trained one.
+    pub(crate) fn stack(&self) -> Result<Stack<'_, Qwen35Layer>> {
+        self.whole()?;
+        Ok(Stack {
+            embed: &self.embed,
+            layers: &self.layers,
+            first: self.min_layer,
+            norm: &self.norm,
+            head: &self.lm_head,
+            cos: &self.cos,
+            sin: &self.sin,
+            device: &self.device,
+        })
+    }
+
+    /// Frees the frozen layers; only the parts taken from [`Self::stack`] run afterwards.
+    pub fn drop_frozen_layers(&mut self) {
+        self.layers.clear();
+    }
+
+    fn whole(&self) -> Result<()> {
+        if self.layers.is_empty() {
+            hanzo_ml::bail!("the layers of this model were freed");
+        }
+        Ok(())
     }
 
     fn causal_mask(&self, l: usize) -> Result<Option<Tensor>> {
@@ -1017,6 +1077,7 @@ impl Qwen35LoraModel {
     }
 
     fn hidden(&self, input_ids: &Tensor, base_only: bool) -> Result<Tensor> {
+        self.whole()?;
         let (_b, l) = input_ids.dims2()?;
         let cos = self.cos.narrow(0, 0, l)?;
         let sin = self.sin.narrow(0, 0, l)?;
@@ -1049,7 +1110,7 @@ impl Qwen35LoraModel {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::HashMap;
     use std::fs;
 
@@ -1235,7 +1296,7 @@ mod tests {
             steps: 25,
             batch_size: 2,
             out: dir.path().join("out"),
-            drift_group: None,
+            round_group: None,
             held: None,
             score_every: 0,
             export_delta: Some(dir.path().join("out/delta_f32.safetensors")),
@@ -1259,7 +1320,7 @@ mod tests {
     }
 
     /// A two-layer mixture-of-experts model with random weights: one linear, one full attention.
-    pub(super) fn moe_base() -> BaseModel {
+    pub(crate) fn moe_base() -> BaseModel {
         let dev = Device::Cpu;
         let dtype = DType::F32;
         let cfg = ModelConfig {
@@ -1469,7 +1530,7 @@ mod tests {
             steps: 20,
             batch_size: 2,
             out: dir.path().join("out"),
-            drift_group: None,
+            round_group: None,
             held: None,
             score_every: 0,
             export_delta: Some(delta_path.clone()),

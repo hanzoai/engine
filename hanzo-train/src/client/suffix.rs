@@ -1,13 +1,12 @@
-//! Training and scoring over cached prefix states (see [`crate::qwen3_5`]).
-
-use std::collections::BTreeMap;
+//! Training and scoring over states of the frozen layers (see [`crate::suffix`]).
 
 use hanzo_ml::{DType, Tensor, D};
 use serde::{Deserialize, Serialize};
 
 use super::TrainingClient;
 use crate::loss::{masked_kl_div_sum, masked_nll_sum};
-use crate::model::LoraModel;
+use crate::model::{LoraModel, UpperLayers};
+use crate::suffix::relative_shift;
 use crate::types::{Datum, ForwardBackwardOutput};
 
 /// What an example teaches.
@@ -15,22 +14,34 @@ use crate::types::{Datum, ForwardBackwardOutput};
 pub enum Aim {
     /// Give this answer: cross-entropy alone. A pull towards the untrained model would fight it.
     Answer,
-    /// Stay as you were: the untrained model's distribution on exact states, for every state.
+    /// Stay as you were: the untrained master's distribution, on every kind of layers.
     Hold,
 }
 
 /// One example, ready for the trained layers.
 pub struct SuffixRow {
     pub aim: Aim,
-    /// State from the exact lower layers, then the one from the rounded lower layers if asked for.
-    pub states: Vec<Tensor>,
+    /// State from the exact lower layers.
+    exact: Tensor,
+    /// State from the lower layers rounded to 4 bits.
+    rounded: Option<Tensor>,
     /// First supervised position; every later one is supervised too.
     start: usize,
     targets: Vec<u32>,
     held: Option<Tensor>,
 }
 
-/// Teacher-forced score of one set of rows on one kind of state.
+impl SuffixRow {
+    /// The state for exact or for changed layers.
+    fn state(&self, exact: bool) -> &Tensor {
+        self.rounded
+            .as_ref()
+            .filter(|_| !exact)
+            .unwrap_or(&self.exact)
+    }
+}
+
+/// Teacher-forced score of the rows that carry an answer.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct SuffixScore {
     pub rows: usize,
@@ -39,32 +50,23 @@ pub struct SuffixScore {
     pub tokens: usize,
     pub top1_rate: f64,
     pub ce: f64,
-    /// Norm of the state's difference from the exact one, relative to the exact one.
+    /// Norm of the change of the state that enters the trained layers, relative to the exact state.
     pub state_shift: f64,
 }
 
 impl TrainingClient {
-    /// Whether the lower layers can be computed once: a frozen prefix and no fake quantisation.
+    /// Whether the lower layers can run once: some are frozen and nothing is fake-quantised.
     pub fn has_frozen_prefix(&self) -> bool {
-        matches!(&self.model, LoraModel::Qwen35(m) if m.min_layer() > 0)
-            && !self.lora.qat.mode.is_enabled()
+        self.lora.min_layer.is_some_and(|m| m > 0) && !self.lora.qat.mode.is_enabled()
     }
 
-    fn suffix_model(&self) -> anyhow::Result<&crate::qwen3_5::Qwen35LoraModel> {
-        match &self.model {
-            LoraModel::Qwen35(m) => Ok(m),
-            LoraModel::Standard(_) => anyhow::bail!("this model family has no cached prefix"),
-        }
-    }
-
-    /// Runs the frozen lower layers once for every example, and once more rounded to 4 bits in
-    /// groups of `drift_group` weights.
+    /// Runs the frozen layers once per example, and once more rounded to 4 bits in groups of
+    /// `group` weights.
     pub fn suffix_rows(
         &self,
         data: &[(Datum, Aim)],
-        drift_group: Option<usize>,
+        group: Option<usize>,
     ) -> anyhow::Result<Vec<SuffixRow>> {
-        let model = self.suffix_model()?;
         let mut inputs = Vec::with_capacity(data.len());
         for (datum, _) in data {
             let n = datum.validate()?;
@@ -74,57 +76,71 @@ impl TrainingClient {
                 &self.device,
             )?);
         }
-        let exact = model.prefix_states(&inputs, None)?;
-        let mut moved = match drift_group {
-            Some(g) => model
-                .prefix_states(&inputs, Some(g))?
+        let exact = self.model.states(&inputs, None)?;
+        let mut rounded = match group {
+            Some(g) => self
+                .model
+                .states(&inputs, Some(g))?
                 .into_iter()
                 .map(Some)
                 .collect(),
             None => vec![None; data.len()],
         };
+        let upper = self.model.upper()?;
         let mut rows = Vec::with_capacity(data.len());
-        for (((datum, aim), exact), moved) in data.iter().zip(exact).zip(moved.drain(..)) {
+        for (((datum, aim), exact), rounded) in data.iter().zip(exact).zip(rounded.drain(..)) {
             let start = datum.weights.iter().position(|&w| w > 0.0);
             let start = start.ok_or_else(|| anyhow::anyhow!("example without an answer"))?;
             let held = match aim {
-                Aim::Hold => Some(
-                    model
-                        .suffix_logits(&exact, start, true)?
-                        .squeeze(0)?
-                        .detach(),
-                ),
+                Aim::Hold => Some(upper.logits(&exact, start, true)?.squeeze(0)?.detach()),
                 Aim::Answer => None,
             };
             rows.push(SuffixRow {
                 aim: *aim,
-                states: std::iter::once(exact).chain(moved).collect(),
+                exact,
+                rounded,
                 start,
                 targets: datum.target_tokens[start..].to_vec(),
                 held,
             });
         }
+        self.device.synchronize()?;
         Ok(rows)
     }
 
-    /// Mean loss per supervised token over `(row, which state)`, and backward. Gradients accumulate
-    /// until [`Self::optim_step`]. Each row runs its own backward pass, so only one graph is alive.
+    /// The trained layers. They keep following the adapters while those are trained.
+    pub fn upper_layers(&self) -> anyhow::Result<UpperLayers> {
+        Ok(self.model.upper()?)
+    }
+
+    /// Frees the frozen layers once their states are known. The whole model cannot run afterwards.
+    pub fn drop_frozen_layers(&mut self) -> anyhow::Result<()> {
+        match &mut self.model {
+            LoraModel::Standard(m) => m.drop_frozen_layers(),
+            LoraModel::Qwen35(m) => m.drop_frozen_layers(),
+        }
+        Ok(self.device.synchronize()?)
+    }
+
+    /// Mean loss per supervised token of `batch` through `upper`, and backward. Gradients accumulate
+    /// until [`Self::optim_step`]. Each row runs its own backward pass, so one graph is alive.
     pub fn forward_backward_suffix(
         &mut self,
-        batch: &[(&SuffixRow, usize)],
+        upper: &UpperLayers,
+        exact: bool,
+        batch: &[&SuffixRow],
         ce_weight: f64,
         kl_weight: f64,
         temperature: f64,
     ) -> anyhow::Result<ForwardBackwardOutput> {
-        let tokens: usize = batch.iter().map(|(r, _)| r.targets.len()).sum();
+        let tokens: usize = batch.iter().map(|r| r.targets.len()).sum();
         anyhow::ensure!(tokens > 0, "batch has no supervised tokens");
         let (mut ce, mut kl) = (0f32, 0f32);
-        for (row, state) in batch {
+        for row in batch {
             let n = row.targets.len();
-            let logits =
-                self.suffix_model()?
-                    .suffix_logits(&row.states[*state], row.start, false)?;
-            let logits = logits.squeeze(0)?;
+            let logits = upper
+                .logits(row.state(exact), row.start, false)?
+                .squeeze(0)?;
             let ones = Tensor::ones(n, DType::F32, &self.device)?;
             let (sum, weight) = match &row.held {
                 Some(held) => {
@@ -147,24 +163,27 @@ impl TrainingClient {
         }
         let n = tokens as f32;
         let loss = (ce * ce_weight as f32 + kl * kl_weight as f32) / n;
-        let metrics: BTreeMap<_, _> = [("loss", loss), ("ce", ce / n), ("kl", kl / n)]
-            .map(|(k, v)| (k.to_string(), v))
-            .into();
         Ok(ForwardBackwardOutput {
             loss,
             num_tokens: tokens,
-            metrics: metrics.into_iter().collect(),
+            metrics: [("loss", loss), ("ce", ce / n), ("kl", kl / n)]
+                .map(|(k, v)| (k.to_string(), v))
+                .into(),
         })
     }
 
-    /// Scores the rows that carry an answer on their `state`-th states.
-    pub fn score_suffix(&self, rows: &[SuffixRow], state: usize) -> anyhow::Result<SuffixScore> {
-        let model = self.suffix_model()?;
+    /// Scores the rows that carry an answer through `upper`, on exact or on rounded states.
+    pub fn score_suffix(
+        &self,
+        upper: &UpperLayers,
+        exact: bool,
+        rows: &[SuffixRow],
+    ) -> anyhow::Result<SuffixScore> {
         let mut out = SuffixScore::default();
         let (mut hits, mut ce, mut shift) = (0usize, 0f64, 0f64);
         for row in rows.iter().filter(|r| r.aim == Aim::Answer) {
-            let logits = model.suffix_logits(&row.states[state], row.start, false)?;
-            let logits = logits.squeeze(0)?.detach().to_dtype(DType::F32)?;
+            let state = row.state(exact);
+            let logits = upper.logits(state, row.start, false)?.squeeze(0)?.detach();
             let n = row.targets.len();
             let targets = Tensor::from_slice(&row.targets, n, &self.device)?;
             let ones = Tensor::ones(n, DType::F32, &self.device)?;
@@ -179,18 +198,11 @@ impl TrainingClient {
             out.rows += 1;
             out.exact_rows += usize::from(right == n);
             out.tokens += n;
-            shift += relative_shift(&row.states[state], &row.states[0])?;
+            shift += relative_shift(state, &row.exact)?;
         }
         out.top1_rate = hits as f64 / out.tokens.max(1) as f64;
         out.ce = ce / out.tokens.max(1) as f64;
         out.state_shift = shift / out.rows.max(1) as f64;
         Ok(out)
     }
-}
-
-fn relative_shift(a: &Tensor, b: &Tensor) -> anyhow::Result<f64> {
-    let (a, b) = (a.to_dtype(DType::F32)?, b.to_dtype(DType::F32)?);
-    let gap = (a - &b)?.sqr()?.sum_all()?.to_scalar::<f32>()?;
-    let norm = b.sqr()?.sum_all()?.to_scalar::<f32>()?;
-    Ok(f64::from(gap / norm.max(f32::MIN_POSITIVE)).sqrt())
 }

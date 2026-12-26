@@ -97,9 +97,10 @@ pub struct DistillConfig {
     pub batch_size: usize,
     /// Output directory: gets `distill.jsonl` (if generated) and `adapter/`.
     pub out: PathBuf,
-    /// Also train on the states a 4-bit checkpoint's lower layers pass on, rounded in groups of
-    /// this many weights (64 for MLX, 32 for GGUF). Needs `lora.min_layer`.
-    pub drift_group: Option<usize>,
+    /// Run half of the steps on states from lower layers rounded to 4 bits in groups of this many
+    /// weights (64 for MLX, 32 for GGUF), through upper layers with noise of the size of that
+    /// rounding. Needs `lora.min_layer`.
+    pub round_group: Option<usize>,
     /// Rows that are scored and never trained.
     pub held: Option<PathBuf>,
     /// Score all rows every so many steps (0 = before and after only).
@@ -415,8 +416,8 @@ pub fn run_with_client(
 
 fn no_split(cfg: &DistillConfig) -> anyhow::Result<()> {
     anyhow::ensure!(
-        cfg.drift_group.is_none() && cfg.held.is_none(),
-        "--drift-group and --held need one model as teacher and student, --min-layer and no QAT"
+        cfg.round_group.is_none() && cfg.held.is_none(),
+        "--round-group and --held need one model as teacher and student, --min-layer and no QAT"
     );
     Ok(())
 }
@@ -724,7 +725,7 @@ mod tests {
             steps: 25,
             batch_size: 2,
             out: dir.path().join("out"),
-            drift_group: None,
+            round_group: None,
             held: None,
             score_every: 0,
             export_delta: Some(dir.path().join("out/delta_f32.safetensors")),

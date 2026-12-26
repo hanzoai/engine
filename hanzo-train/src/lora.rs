@@ -110,6 +110,25 @@ impl LoraLinear {
         &self.base
     }
 
+    /// The same adapter on another frozen projection.
+    pub(crate) fn with_base(&self, base: Linear) -> Self {
+        Self {
+            base,
+            ..self.clone()
+        }
+    }
+
+    /// The projection with the adapter added to its weight, detached.
+    pub(crate) fn fused(&self) -> Result<Linear> {
+        let weight = self.base.weight();
+        let weight = match &self.delta {
+            None => weight.clone(),
+            Some(delta) => (weight.to_dtype(DType::F32)? + delta.dense_delta_f32()?.detach())?
+                .to_dtype(weight.dtype())?,
+        };
+        Ok(Linear::new(weight, self.base.bias().cloned()))
+    }
+
     /// The adapter factors, if this layer is trainable — used when saving.
     pub fn delta(&self) -> Option<&LoraDelta> {
         self.delta.as_ref()

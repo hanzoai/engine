@@ -24,6 +24,7 @@ pub mod qat;
 pub mod qwen3_5;
 pub mod run;
 pub mod save;
+pub mod suffix;
 pub mod types;
 
 pub use client::{

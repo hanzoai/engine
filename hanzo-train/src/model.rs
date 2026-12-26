@@ -17,7 +17,8 @@ use hanzo_nn::{rotary_emb, Embedding, Init, Linear, RmsNorm, VarMap};
 use crate::config::ModelConfig;
 use crate::lora::{LoraDelta, LoraLinear};
 use crate::qat::QatConfig;
-use crate::qwen3_5::Qwen35LoraModel;
+use crate::qwen3_5::{Qwen35Layer, Qwen35LoraModel};
+use crate::suffix::{Block, Stack, Suffix};
 use crate::types::LoraConfig;
 
 /// Frozen base weights keyed by Hugging Face tensor name.
@@ -59,6 +60,7 @@ impl Weights {
     }
 }
 
+#[derive(Clone)]
 struct Attention {
     q_proj: LoraLinear,
     k_proj: LoraLinear,
@@ -143,6 +145,7 @@ impl Attention {
     }
 }
 
+#[derive(Clone)]
 struct Mlp {
     gate_proj: LoraLinear,
     up_proj: LoraLinear,
@@ -163,6 +166,7 @@ impl Mlp {
     }
 }
 
+#[derive(Clone)]
 struct Layer {
     attn: Attention,
     mlp: Mlp,
@@ -189,6 +193,68 @@ impl Layer {
         let hs = self.post_ln.forward_diff(&xs)?;
         let hs = self.mlp.forward(&hs, base_only)?;
         residual + hs
+    }
+}
+
+impl Block for Layer {
+    fn run(
+        &self,
+        xs: &Tensor,
+        cos: &Tensor,
+        sin: &Tensor,
+        mask: Option<&Tensor>,
+        base_only: bool,
+    ) -> Result<Tensor> {
+        self.forward(xs, cos, sin, mask, base_only)
+    }
+
+    fn projections(&mut self) -> Vec<&mut LoraLinear> {
+        let (a, m) = (&mut self.attn, &mut self.mlp);
+        vec![
+            &mut a.q_proj,
+            &mut a.k_proj,
+            &mut a.v_proj,
+            &mut a.o_proj,
+            &mut m.gate_proj,
+            &mut m.up_proj,
+            &mut m.down_proj,
+        ]
+    }
+}
+
+/// The trained layers of a [`LoraModel`] with its head, on their own.
+#[derive(Clone)]
+pub struct UpperLayers(Upper);
+
+#[derive(Clone)]
+enum Upper {
+    Standard(Suffix<Layer>),
+    Qwen35(Suffix<Qwen35Layer>),
+}
+
+impl UpperLayers {
+    /// Logits from position `start` on, for the state that enters the first trained layer.
+    pub fn logits(&self, state: &Tensor, start: usize, base_only: bool) -> Result<Tensor> {
+        match &self.0 {
+            Upper::Standard(s) => s.logits(state, start, base_only),
+            Upper::Qwen35(s) => s.logits(state, start, base_only),
+        }
+    }
+
+    /// A copy as a 4-bit checkpoint serves it: adapters added, weights rounded.
+    pub fn rounded(&self, group: usize) -> Result<Self> {
+        Ok(Self(match &self.0 {
+            Upper::Standard(s) => Upper::Standard(s.rounded(group)?),
+            Upper::Qwen35(s) => Upper::Qwen35(s.rounded(group)?),
+        }))
+    }
+
+    /// A copy with fresh noise of the size of that rounding under the same adapters.
+    pub fn noisy(&self, group: usize) -> Result<Self> {
+        Ok(Self(match &self.0 {
+            Upper::Standard(s) => Upper::Standard(s.noisy(group)?),
+            Upper::Qwen35(s) => Upper::Qwen35(s.noisy(group)?),
+        }))
     }
 }
 
@@ -280,6 +346,22 @@ impl LoraModel {
             Self::Standard(m) => m.adapters(),
             Self::Qwen35(m) => m.adapters(),
         }
+    }
+
+    /// What enters the first trained layer; with `group`, from lower layers rounded to 4 bits.
+    pub fn states(&self, inputs: &[Tensor], group: Option<usize>) -> Result<Vec<Tensor>> {
+        match self {
+            Self::Standard(m) => m.stack()?.states(inputs, group),
+            Self::Qwen35(m) => m.stack()?.states(inputs, group),
+        }
+    }
+
+    /// The trained layers and the head. They follow the adapters while those are trained.
+    pub fn upper(&self) -> Result<UpperLayers> {
+        Ok(UpperLayers(match self {
+            Self::Standard(m) => Upper::Standard(m.stack()?.suffix()),
+            Self::Qwen35(m) => Upper::Qwen35(m.stack()?.suffix()),
+        }))
     }
 
     pub fn forward(&self, input_ids: &Tensor) -> Result<Tensor> {
@@ -465,6 +547,33 @@ impl StandardLoraModel {
         &self.adapters
     }
 
+    /// The layers split at the first trained one.
+    fn stack(&self) -> Result<Stack<'_, Layer>> {
+        self.whole()?;
+        Ok(Stack {
+            embed: &self.embed,
+            layers: &self.layers,
+            first: self.min_layer,
+            norm: &self.norm,
+            head: &self.lm_head,
+            cos: &self.cos,
+            sin: &self.sin,
+            device: &self.device,
+        })
+    }
+
+    /// Frees the frozen layers; only the parts taken from [`Self::stack`] run afterwards.
+    pub fn drop_frozen_layers(&mut self) {
+        self.layers.clear();
+    }
+
+    fn whole(&self) -> Result<()> {
+        if self.layers.is_empty() {
+            hanzo_ml::bail!("the layers of this model were freed");
+        }
+        Ok(())
+    }
+
     fn causal_mask(&self, l: usize) -> Result<Option<Tensor>> {
         if l <= 1 {
             return Ok(None);
@@ -483,6 +592,7 @@ impl StandardLoraModel {
 
     /// Hidden states for `input_ids` `(b, l)` -> `(b, l, hidden)`.
     fn hidden(&self, input_ids: &Tensor, base_only: bool) -> Result<Tensor> {
+        self.whole()?;
         let (_b, l) = input_ids.dims2()?;
         let cos = self.cos.narrow(0, 0, l)?;
         let sin = self.sin.narrow(0, 0, l)?;
