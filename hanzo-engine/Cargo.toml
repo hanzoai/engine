@@ -135,6 +135,7 @@ ash = { version = "0.38", optional = true }
 [target.'cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))'.dependencies]
 objc = { workspace = true, optional = true }
 objc2-metal = { workspace = true, optional = true }
+dispatch2 = { workspace = true, optional = true }
 hanzo-metal-kernels = { workspace = true, optional = true }
 
 [features]
@@ -183,6 +184,7 @@ metal = [
     "hanzo-quant/metal",
     "dep:hanzo-metal-kernels",
     "dep:objc",
+    "dep:dispatch2",
     "hanzo-paged-attn/metal",
     "dep:objc2-metal"
 ]

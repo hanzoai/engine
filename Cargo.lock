@@ -3411,6 +3411,7 @@ dependencies = [
  "derive-new",
  "derive_more",
  "dirs 6.0.0",
+ "dispatch2",
  "ed25519-dalek",
  "either",
  "fd-lock",

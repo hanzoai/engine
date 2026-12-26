@@ -7,9 +7,10 @@
 //! - `B * (8 * k + 16)` bytes for top-k (`k <= 64` `(token_id, scaled_logit)` pairs plus
 //!   `(denom, global_max, non_finite_flag)` per row).
 //!
-//! Shaders compile lazily via `Device::new_library_with_source` with IEEE-safe math
-//! (`MTLMathMode::Safe`), working cleanly with `METAL_PRECOMPILE=0` and preserving exact
-//! NaN/Inf fail-closed detection and smallest-token-id deterministic tie-breaking.
+//! Uses the build-time precompiled `hanzo_engine.metallib` (compiled with `-fno-fast-math`
+//! to preserve IEEE NaN/Inf fail-closed detection and smallest-token-id deterministic
+//! tie-breaking), falling back cleanly to lazy `Device::new_library_with_source` with
+//! `MTLMathMode::Safe` when built with `METAL_PRECOMPILE=0`.
 
 #![allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
 
@@ -59,6 +60,9 @@ pub struct MetalTopKRow {
 fn load_sampler_library(device: &MetalRawDevice) -> Result<Library> {
     if let Some(lib) = SAMPLER_LIBRARY.get() {
         return Ok(lib.clone());
+    }
+    if let Some(lib) = crate::metal::library::try_load_precompiled_library(device)? {
+        return Ok(SAMPLER_LIBRARY.get_or_init(|| lib).clone());
     }
     let compile_options = {
         let opts = MTLCompileOptions::new();

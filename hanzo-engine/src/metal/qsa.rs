@@ -59,6 +59,9 @@ fn load_qsa_library(device: &MetalRawDevice) -> Result<Library> {
     if let Some(lib) = QSA_LIBRARY.get() {
         return Ok(lib.clone());
     }
+    if let Some(lib) = super::library::try_load_precompiled_library(device)? {
+        return Ok(QSA_LIBRARY.get_or_init(|| lib).clone());
+    }
     let compile_options = {
         let opts = MTLCompileOptions::new();
         opts.setLanguageVersion(MTLLanguageVersion::Version3_1);

@@ -1,8 +1,14 @@
+#[cfg(feature = "metal")]
+mod build_metal;
+
 #[cfg(feature = "cuda")]
 const CUDA_NVCC_FLAGS: Option<&'static str> = option_env!("CUDA_NVCC_FLAGS");
 
 fn main() {
     set_git_revision();
+
+    #[cfg(feature = "metal")]
+    build_metal::compile().expect("Failed to precompile hanzo-engine Metal shaders");
 
     #[cfg(feature = "cudnn")]
     add_cudnn_link_search();
