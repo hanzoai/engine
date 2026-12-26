@@ -111,57 +111,6 @@ fn causal_depthwise_conv1d_silu(x: &Tensor, conv_w: &Tensor, kernel: usize) -> R
     hanzo_nn::ops::silu(&conv_out)
 }
 
-/// Differentiable gated delta rule recurrence matching `hanzo_engine::models::gdn::recurrence_portable`.
-/// Inputs: `q, k`: `(b, l, vh, dk)`, `v`: `(b, l, vh, dv)`, `g, beta`: `(b, l, vh)`.
-/// Returns: `(b, l, vh, dv)` in `F32`.
-fn gdn_recurrence_diff(
-    q: &Tensor,
-    k: &Tensor,
-    v: &Tensor,
-    g: &Tensor,
-    beta: &Tensor,
-) -> Result<Tensor> {
-    let (b, l, vh, dk) = q.dims4()?;
-    let dv = v.dim(D::Minus1)?;
-    let scale = 1.0 / (dk as f64).sqrt();
-
-    let q = (q.transpose(1, 2)?.contiguous()?.to_dtype(DType::F32)? * scale)?; // (b, vh, l, dk)
-    let k = k.transpose(1, 2)?.contiguous()?.to_dtype(DType::F32)?;
-    let v = v.transpose(1, 2)?.contiguous()?.to_dtype(DType::F32)?;
-    let g = g.transpose(1, 2)?.contiguous()?.to_dtype(DType::F32)?; // (b, vh, l)
-    let beta = beta.transpose(1, 2)?.contiguous()?.to_dtype(DType::F32)?;
-
-    let mut s = Tensor::zeros((b, vh, dk, dv), DType::F32, q.device())?;
-    let mut outputs = Vec::with_capacity(l);
-
-    for i in 0..l {
-        let q_t = q.i((.., .., i, ..))?; // (b, vh, dk)
-        let k_t = k.i((.., .., i, ..))?; // (b, vh, dk)
-        let v_t = v.i((.., .., i, ..))?; // (b, vh, dv)
-        let g_t = g.i((.., .., i))?; // (b, vh)
-        let beta_t = beta.i((.., .., i))?; // (b, vh)
-
-        let decay = g_t.exp()?.unsqueeze(D::Minus1)?.unsqueeze(D::Minus1)?;
-        s = s.broadcast_mul(&decay)?;
-
-        let k_exp = k_t.unsqueeze(D::Minus1)?; // (b, vh, dk, 1)
-        let kv_mem = s.broadcast_mul(&k_exp)?.sum(2)?; // (b, vh, dv)
-
-        let beta_exp = beta_t.unsqueeze(D::Minus1)?;
-        let delta = (v_t - kv_mem)?.broadcast_mul(&beta_exp)?;
-
-        let outer = k_exp.broadcast_mul(&delta.unsqueeze(2)?)?;
-        s = (s + outer)?;
-
-        let q_exp = q_t.unsqueeze(D::Minus1)?;
-        let y_t = s.broadcast_mul(&q_exp)?.sum(2)?;
-        outputs.push(y_t);
-    }
-
-    let out = Tensor::stack(&outputs, 2)?; // (b, vh, l, dv)
-    out.transpose(1, 2)?.contiguous()
-}
-
 /// Apply partial RoPE to the first `rot_dim` channels of `x` (`(b, heads, l, head_dim)`).
 fn apply_partial_rope(x: &Tensor, cos: &Tensor, sin: &Tensor, rot_dim: usize) -> Result<Tensor> {
     let head_dim = x.dim(D::Minus1)?;
@@ -258,10 +207,11 @@ impl Qwen35FullAttention {
         } else {
             hanzo_nn::ops::softmax(&scores, D::Minus1)?
         };
-        let mut out = probs
-            .matmul(&v)?
-            .transpose(1, 2)?
-            .reshape((b, l, self.num_heads * self.head_dim))?;
+        let mut out =
+            probs
+                .matmul(&v)?
+                .transpose(1, 2)?
+                .reshape((b, l, self.num_heads * self.head_dim))?;
 
         if let Some(g) = gate {
             let sig = sigmoid(&g)?;
@@ -317,9 +267,12 @@ impl Qwen35GatedDeltaNet {
         };
 
         let conv_out = causal_depthwise_conv1d_silu(&qkv, &self.conv1d_weight, self.conv_kernel)?;
-        let q = conv_out
-            .narrow(D::Minus1, 0, self.key_dim)?
-            .reshape((b, l, self.num_k_heads, self.head_k_dim))?;
+        let q = conv_out.narrow(D::Minus1, 0, self.key_dim)?.reshape((
+            b,
+            l,
+            self.num_k_heads,
+            self.head_k_dim,
+        ))?;
         let k = conv_out
             .narrow(D::Minus1, self.key_dim, self.key_dim)?
             .reshape((b, l, self.num_k_heads, self.head_k_dim))?;
@@ -344,7 +297,7 @@ impl Qwen35GatedDeltaNet {
         let neg_exp_a = self.neg_exp_a_log.reshape((1, 1, self.num_v_heads))?;
         let g = sp.broadcast_mul(&neg_exp_a)?;
 
-        let y = gdn_recurrence_diff(&q, &k, &v, &g, &beta)?; // (b, l, vh, dv) f32
+        let y = crate::gdn::recurrence(&q, &k, &v, &g, &beta)?; // (b, l, vh, dv) f32
         let y_norm = self.norm.forward_diff(&y)?;
         let z_f32 = z
             .to_dtype(DType::F32)?
@@ -531,7 +484,9 @@ impl Block for Qwen35Layer {
 
     fn projections(&mut self) -> Vec<&mut LoraLinear> {
         let mut out = match &mut self.mixer {
-            Qwen35Mixer::Full(m) => vec![&mut m.q_proj, &mut m.k_proj, &mut m.v_proj, &mut m.o_proj],
+            Qwen35Mixer::Full(m) => {
+                vec![&mut m.q_proj, &mut m.k_proj, &mut m.v_proj, &mut m.o_proj]
+            }
             Qwen35Mixer::Linear(m) => vec![
                 &mut m.in_proj_qkv,
                 &mut m.in_proj_z,
@@ -697,7 +652,9 @@ impl Qwen35LoraModel {
                 let la = format!("{p}.linear_attn");
                 let a_log = weights.get(&format!("{la}.A_log"))?.to_dtype(DType::F32)?;
                 let neg_exp_a_log = a_log.exp()?.neg()?;
-                let dt_bias = weights.get(&format!("{la}.dt_bias"))?.to_dtype(DType::F32)?;
+                let dt_bias = weights
+                    .get(&format!("{la}.dt_bias"))?
+                    .to_dtype(DType::F32)?;
                 let conv1d_weight = weights
                     .get(&format!("{la}.conv1d.weight"))?
                     .to_dtype(DType::F32)?;
@@ -1190,7 +1147,12 @@ pub(crate) mod tests {
             format!("{l0}.post_attention_layernorm.weight"),
             Tensor::zeros((32,), dtype, &dev).unwrap(),
         );
-        put(&mut m, format!("{l0}.linear_attn.in_proj_qkv.weight"), 64, 32);
+        put(
+            &mut m,
+            format!("{l0}.linear_attn.in_proj_qkv.weight"),
+            64,
+            32,
+        );
         put(&mut m, format!("{l0}.linear_attn.in_proj_z.weight"), 32, 32);
         put(&mut m, format!("{l0}.linear_attn.in_proj_b.weight"), 4, 32);
         put(&mut m, format!("{l0}.linear_attn.in_proj_a.weight"), 4, 32);
@@ -1270,7 +1232,10 @@ pub(crate) mod tests {
         let student =
             create_lora_training_client_from_engine(base, lora.clone(), dev, dtype).unwrap();
         // 3 FFN projections × 2 layers = 6 modules × 2 factors = 12 LoRA vars.
-        assert_eq!(student.num_trainable_params(), 2 * (8 * 32 + 64 * 8 + 8 * 32 + 64 * 8 + 8 * 64 + 32 * 8));
+        assert_eq!(
+            student.num_trainable_params(),
+            2 * (8 * 32 + 64 * 8 + 8 * 32 + 64 * 8 + 8 * 64 + 32 * 8)
+        );
 
         let dir = tempfile::tempdir().unwrap();
         let ds_path = dir.path().join("qat_q35.jsonl");
@@ -1388,7 +1353,12 @@ pub(crate) mod tests {
             format!("{l0}.post_attention_layernorm.weight"),
             Tensor::zeros((32,), dtype, &dev).unwrap(),
         );
-        put(&mut m, format!("{l0}.linear_attn.in_proj_qkv.weight"), 64, 32);
+        put(
+            &mut m,
+            format!("{l0}.linear_attn.in_proj_qkv.weight"),
+            64,
+            32,
+        );
         put(&mut m, format!("{l0}.linear_attn.in_proj_z.weight"), 32, 32);
         put(&mut m, format!("{l0}.linear_attn.in_proj_b.weight"), 4, 32);
         put(&mut m, format!("{l0}.linear_attn.in_proj_a.weight"), 4, 32);
@@ -1457,9 +1427,24 @@ pub(crate) mod tests {
                     Tensor::randn(0f32, 0.1f32, (4, 16, 32), &dev).unwrap(),
                 );
             }
-            put(&mut m, format!("{lp}.mlp.shared_expert.gate_proj.weight"), 16, 32);
-            put(&mut m, format!("{lp}.mlp.shared_expert.up_proj.weight"), 16, 32);
-            put(&mut m, format!("{lp}.mlp.shared_expert.down_proj.weight"), 32, 16);
+            put(
+                &mut m,
+                format!("{lp}.mlp.shared_expert.gate_proj.weight"),
+                16,
+                32,
+            );
+            put(
+                &mut m,
+                format!("{lp}.mlp.shared_expert.up_proj.weight"),
+                16,
+                32,
+            );
+            put(
+                &mut m,
+                format!("{lp}.mlp.shared_expert.down_proj.weight"),
+                32,
+                16,
+            );
         }
 
         let tok_json = r#"{
@@ -1499,7 +1484,8 @@ pub(crate) mod tests {
         let student =
             create_lora_training_client_from_engine(base, lora.clone(), dev, dtype).unwrap();
         // L0: out_proj + 3 shared_expert = 4 modules; L1: q_proj + o_proj + 3 shared_expert = 5 modules.
-        assert_eq!(student.num_trainable_params(),
+        assert_eq!(
+            student.num_trainable_params(),
             (4 * 32 + 32 * 4) // L0 out_proj
             + (4 * 32 + 64 * 4) + (4 * 32 + 32 * 4) // L1 q_proj + o_proj
             + 2 * ((4 * 32 + 16 * 4) + (4 * 32 + 16 * 4) + (4 * 16 + 32 * 4)) // 2x shared_expert
@@ -1549,7 +1535,8 @@ pub(crate) mod tests {
         assert!(delta_path.exists());
         let exported = hanzo_ml::safetensors::load(&delta_path, &Device::Cpu).unwrap();
         assert!(
-            exported.contains_key("model.language_model.layers.0.mlp.shared_expert.gate_proj.weight"),
+            exported
+                .contains_key("model.language_model.layers.0.mlp.shared_expert.gate_proj.weight"),
             "exported delta must carry shared_expert key compatible with hanzo-packager fuse-delta"
         );
         assert!(

@@ -13,6 +13,9 @@ use hanzo_nn::{Embedding, Linear, RmsNorm};
 use crate::lora::LoraLinear;
 use crate::qat::{noise_affine4, round_affine4};
 
+/// Tokens that run through the frozen layers in one batch.
+const TOGETHER: usize = 8192;
+
 /// A decoder layer that can be copied with other weights.
 pub(crate) trait Block: Clone {
     fn run(
@@ -93,9 +96,28 @@ impl<B: Block> Stack<'_, B> {
     /// What enters the first trained layer for each `(1, n)` input. With `group`, the lower layers
     /// are rounded to 4 bits in groups of that size, one layer at a time.
     pub fn states(&self, inputs: &[Tensor], group: Option<usize>) -> Result<Vec<Tensor>> {
-        let mut states = Vec::with_capacity(inputs.len());
-        for input in inputs {
-            let xs = self.embed.forward(input)?;
+        // Rows of like length run together, filled up on the right: a causal layer passes nothing
+        // from there to earlier positions.
+        let mut order: Vec<usize> = (0..inputs.len()).collect();
+        order.sort_by_key(|&i| inputs[i].elem_count());
+        let mut batches: Vec<Vec<usize>> = Vec::new();
+        for i in order {
+            match batches.last_mut() {
+                Some(b) if (b.len() + 1) * inputs[i].elem_count() <= TOGETHER => b.push(i),
+                _ => batches.push(vec![i]),
+            }
+        }
+        let mut states = Vec::with_capacity(batches.len());
+        for batch in &batches {
+            let longest = batch
+                .iter()
+                .map(|&i| inputs[i].elem_count())
+                .max()
+                .unwrap_or(0);
+            let fill =
+                |&i: &usize| inputs[i].pad_with_zeros(1, 0, longest - inputs[i].elem_count());
+            let input = Tensor::cat(&batch.iter().map(fill).collect::<Result<Vec<_>>>()?, 0)?;
+            let xs = self.embed.forward(&input)?;
             states.push(match group {
                 Some(g) => round_affine4(&xs, g)?,
                 None => xs,
@@ -106,10 +128,17 @@ impl<B: Block> Stack<'_, B> {
             for xs in &mut states {
                 let layer = rounded.as_ref().unwrap_or(layer);
                 *xs = step(layer, xs, self.cos, self.sin, true)?.detach();
+                self.device.synchronize()?;
             }
-            self.device.synchronize()?;
         }
-        Ok(states)
+        let mut out = vec![None; inputs.len()];
+        for (batch, xs) in batches.iter().zip(&states) {
+            for (row, &i) in batch.iter().enumerate() {
+                let kept = xs.narrow(0, row, 1)?.narrow(1, 0, inputs[i].elem_count())?;
+                out[i] = Some(kept.force_contiguous()?);
+            }
+        }
+        Ok(out.into_iter().flatten().collect())
     }
 
     pub fn suffix(&self) -> Suffix<B> {
@@ -241,6 +270,16 @@ mod tests {
             let gap = (whole - split).unwrap().abs().unwrap().max_all().unwrap();
             assert!(gap.to_scalar::<f32>().unwrap() < 1e-5);
         }
+        // Rows of other lengths beside it must not change it.
+        let other = Tensor::from_slice(&[7u32, 6, 5], (1, 3), &Device::Cpu).unwrap();
+        let both = model.states(&[input.clone(), other], None).unwrap();
+        let gap = (&both[0] - &exact[0])
+            .unwrap()
+            .abs()
+            .unwrap()
+            .max_all()
+            .unwrap();
+        assert!(both[1].dim(1).unwrap() == 3 && gap.to_scalar::<f32>().unwrap() < 1e-5);
         let moved = model.states(&[input], Some(32)).unwrap();
         let gap = (&moved[0] - &exact[0])
             .unwrap()
