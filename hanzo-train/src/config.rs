@@ -27,6 +27,7 @@ pub struct ModelConfig {
     pub model_type: Option<String>,
     pub vocab_size: usize,
     pub hidden_size: usize,
+    #[serde(default)]
     pub intermediate_size: usize,
     pub num_hidden_layers: usize,
     pub num_attention_heads: usize,
@@ -65,6 +66,17 @@ pub struct ModelConfig {
     pub linear_num_value_heads: Option<usize>,
     #[serde(default)]
     pub linear_value_head_dim: Option<usize>,
+    // ---- Qwen3.5 MoE (Qwen3.6-35B-A3B / Zen 5 35B-A3B) fields ----
+    #[serde(default)]
+    pub num_experts: Option<usize>,
+    #[serde(default)]
+    pub num_experts_per_tok: Option<usize>,
+    #[serde(default)]
+    pub moe_intermediate_size: Option<usize>,
+    #[serde(default)]
+    pub shared_expert_intermediate_size: Option<usize>,
+    #[serde(default)]
+    pub norm_topk_prob: Option<bool>,
 }
 
 impl ModelConfig {
@@ -92,8 +104,18 @@ impl ModelConfig {
     pub fn is_qwen3_5(&self) -> bool {
         matches!(
             self.model_type.as_deref(),
-            Some("qwen3_5" | "qwen3_5_text" | "qwen35")
+            Some("qwen3_5" | "qwen3_5_text" | "qwen35" | "qwen3_5_moe" | "qwen3_5_moe_text")
         ) || !self.layer_types.is_empty()
+    }
+
+    pub fn is_moe(&self) -> bool {
+        self.num_experts.unwrap_or(0) > 0
+    }
+
+    pub fn effective_shared_expert_intermediate_size(&self) -> usize {
+        self.shared_expert_intermediate_size
+            .or(self.moe_intermediate_size)
+            .unwrap_or(self.intermediate_size)
     }
 
     pub fn num_kv_heads(&self) -> usize {
@@ -224,5 +246,42 @@ mod tests {
         assert!(cfg.is_linear_attention_layer(2));
         assert!(!cfg.is_linear_attention_layer(3));
         assert!(cfg.attn_output_gate);
+        assert!(!cfg.is_moe());
+    }
+
+    #[test]
+    fn unwraps_qwen3_5_moe_multimodal_text_config() {
+        let json = r#"{
+            "model_type": "qwen3_5_moe",
+            "text_config": {
+                "model_type": "qwen3_5_moe_text",
+                "vocab_size": 248320,
+                "hidden_size": 2048,
+                "num_hidden_layers": 4,
+                "num_attention_heads": 16,
+                "num_key_value_heads": 2,
+                "head_dim": 256,
+                "attn_output_gate": true,
+                "full_attention_interval": 4,
+                "layer_types": ["linear_attention", "linear_attention", "linear_attention", "full_attention"],
+                "linear_conv_kernel_dim": 4,
+                "linear_key_head_dim": 128,
+                "linear_num_key_heads": 16,
+                "linear_num_value_heads": 32,
+                "linear_value_head_dim": 128,
+                "num_experts": 256,
+                "num_experts_per_tok": 8,
+                "moe_intermediate_size": 512,
+                "shared_expert_intermediate_size": 512,
+                "rope_parameters": {"rope_theta": 10000000.0, "partial_rotary_factor": 0.25}
+            }
+        }"#;
+        let cfg = ModelConfig::from_json_str(json).unwrap();
+        assert!(cfg.is_qwen3_5());
+        assert!(cfg.is_moe());
+        assert_eq!(cfg.num_experts, Some(256));
+        assert_eq!(cfg.num_experts_per_tok, Some(8));
+        assert_eq!(cfg.moe_intermediate_size, Some(512));
+        assert_eq!(cfg.effective_shared_expert_intermediate_size(), 512);
     }
 }
