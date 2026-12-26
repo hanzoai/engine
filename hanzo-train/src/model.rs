@@ -210,6 +210,7 @@ pub struct StandardLoraModel {
     sin: Tensor,
     device: Device,
     dtype: DType,
+    min_layer: usize,
     /// The LoRA factors, in a stable order, for saving.
     adapters: Vec<LoraDelta>,
 }
@@ -352,6 +353,7 @@ impl StandardLoraModel {
                     weights,
                     varmap,
                     lora,
+                    i,
                     &format!("{p}.self_attn.q_proj"),
                     "q_proj",
                     cfg.hidden_size,
@@ -362,6 +364,7 @@ impl StandardLoraModel {
                     weights,
                     varmap,
                     lora,
+                    i,
                     &format!("{p}.self_attn.k_proj"),
                     "k_proj",
                     cfg.hidden_size,
@@ -372,6 +375,7 @@ impl StandardLoraModel {
                     weights,
                     varmap,
                     lora,
+                    i,
                     &format!("{p}.self_attn.v_proj"),
                     "v_proj",
                     cfg.hidden_size,
@@ -382,6 +386,7 @@ impl StandardLoraModel {
                     weights,
                     varmap,
                     lora,
+                    i,
                     &format!("{p}.self_attn.o_proj"),
                     "o_proj",
                     n_heads * hd,
@@ -405,6 +410,7 @@ impl StandardLoraModel {
                     weights,
                     varmap,
                     lora,
+                    i,
                     &format!("{p}.mlp.gate_proj"),
                     "gate_proj",
                     cfg.hidden_size,
@@ -415,6 +421,7 @@ impl StandardLoraModel {
                     weights,
                     varmap,
                     lora,
+                    i,
                     &format!("{p}.mlp.up_proj"),
                     "up_proj",
                     cfg.hidden_size,
@@ -425,6 +432,7 @@ impl StandardLoraModel {
                     weights,
                     varmap,
                     lora,
+                    i,
                     &format!("{p}.mlp.down_proj"),
                     "down_proj",
                     cfg.intermediate_size,
@@ -467,6 +475,7 @@ impl StandardLoraModel {
             sin,
             device,
             dtype,
+            min_layer: lora.min_layer.unwrap_or(0),
             adapters,
         })
     }
@@ -507,8 +516,17 @@ impl StandardLoraModel {
         let sin = self.sin.narrow(0, 0, l)?;
         let mask = self.causal_mask(l)?;
         let mut xs = self.embed.forward(input_ids)?;
-        for layer in &self.layers {
-            xs = layer.forward(&xs, &cos, &sin, mask.as_ref(), base_only)?;
+        for (idx, layer) in self.layers.iter().enumerate() {
+            if !base_only && self.min_layer > 0 && idx == self.min_layer {
+                xs = xs.detach();
+            }
+            xs = layer.forward(
+                &xs,
+                &cos,
+                &sin,
+                mask.as_ref(),
+                base_only || idx < self.min_layer,
+            )?;
         }
         self.norm.forward_diff(&xs)
     }
@@ -547,6 +565,7 @@ fn make_linear(
     weights: &Weights,
     varmap: &VarMap,
     lora: &LoraConfig,
+    layer_idx: usize,
     prefix: &str,
     leaf: &str,
     in_dim: usize,
@@ -568,7 +587,7 @@ fn make_linear(
     };
     let base = Linear::new(weight, bias);
 
-    if !lora.adapts(leaf) || lora.rank == 0 {
+    if !lora.adapts_layer(layer_idx, leaf) || lora.rank == 0 {
         let frozen_qat = if lora.qat.adapted_only {
             QatConfig::default()
         } else {

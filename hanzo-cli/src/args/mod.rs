@@ -350,6 +350,10 @@ pub enum Command {
         #[arg(long, value_delimiter = ',')]
         target_modules: Option<Vec<String>>,
 
+        /// Optional first decoder layer index to adapt (layers below stay frozen & detached).
+        #[arg(long)]
+        min_layer: Option<usize>,
+
         /// Teacher generation length per prompt.
         #[arg(long, default_value_t = 128)]
         max_tokens: usize,
