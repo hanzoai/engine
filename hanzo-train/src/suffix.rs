@@ -122,6 +122,8 @@ impl<B: Block> Stack<'_, B> {
             }
             self.device.synchronize()?;
         }
+        // The states stay: they must not take the large buffers of the layers.
+        self.device.synchronize()?;
         let mut out = vec![None; inputs.len()];
         for (batch, xs) in batches.iter().zip(&states) {
             for (row, &i) in batch.iter().enumerate() {

@@ -331,6 +331,9 @@ impl TrainingClient {
 
         match &mut self.optimizer {
             None => {
+                // Empties the buffer pool: the moments stay until the end and would keep whatever
+                // large buffer is free, logits included.
+                self.device.synchronize()?;
                 self.optimizer = Some(AdamW::new(self.varmap.all_vars(), params.to_hanzo())?);
             }
             Some(opt) => opt.set_params(params.to_hanzo()),

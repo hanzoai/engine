@@ -165,19 +165,30 @@ pub fn quantize_weight_detached(w: &Tensor, mode: QatMode, group_size: usize) ->
 /// `w` rounded to 16 evenly spaced levels between the smallest and the largest value of each group
 /// along the last dimension: what a 4-bit checkpoint holds. Any rank; keeps the dtype.
 pub fn round_affine4(w: &Tensor, group_size: usize) -> Result<Tensor> {
-    let (wide, low, step) = affine4_levels(w, group_size)?;
-    let level = wide.broadcast_sub(&low)?.broadcast_div(&step)?.round()?;
-    let rounded = level.broadcast_mul(&step)?.broadcast_add(&low)?;
-    Ok(rounded.reshape(w.shape())?.to_dtype(w.dtype())?.detach())
+    let rounded = {
+        let (wide, low, step) = affine4_levels(w, group_size)?;
+        let level = wide.broadcast_sub(&low)?.broadcast_div(&step)?.round()?;
+        level.broadcast_mul(&step)?.broadcast_add(&low)?
+    };
+    settle(rounded, w)
 }
 
 /// `w` with uniform noise of up to half a level of [`round_affine4`]: errors of the same size as a
 /// 4-bit checkpoint's, drawn anew at every call.
 pub fn noise_affine4(w: &Tensor, group_size: usize) -> Result<Tensor> {
-    let (wide, _, step) = affine4_levels(w, group_size)?;
-    let noise = Tensor::rand(-0.5f32, 0.5f32, wide.shape(), w.device())?;
-    let moved = (wide + noise.broadcast_mul(&step)?)?;
-    Ok(moved.reshape(w.shape())?.to_dtype(w.dtype())?.detach())
+    let moved = {
+        let (wide, _, step) = affine4_levels(w, group_size)?;
+        let noise = Tensor::rand(-0.5f32, 0.5f32, wide.shape(), w.device())?;
+        (wide + noise.broadcast_mul(&step)?)?
+    };
+    settle(moved, w)
+}
+
+/// `made` in the shape and dtype of `w`. The pool hands out any free buffer that is large enough, so
+/// it is emptied first: a weight that stays would otherwise keep one of the F32 buffers above.
+fn settle(made: Tensor, w: &Tensor) -> Result<Tensor> {
+    w.device().synchronize()?;
+    Ok(made.reshape(w.shape())?.to_dtype(w.dtype())?.detach())
 }
 
 /// `w` in F32 as `(groups, width)`, with the smallest value and the level distance of each group.
