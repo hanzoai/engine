@@ -308,6 +308,37 @@ impl GenerationConfig {
     }
 }
 
+/// One-line JSON with a space after `,` and `:`, as Python's `json.dumps` writes it.
+struct SpacedFormatter;
+
+impl serde_json::ser::Formatter for SpacedFormatter {
+    fn begin_array_value<W: ?Sized + std::io::Write>(
+        &mut self,
+        writer: &mut W,
+        first: bool,
+    ) -> std::io::Result<()> {
+        writer.write_all(if first { b"" } else { b", " })
+    }
+
+    fn begin_object_key<W: ?Sized + std::io::Write>(
+        &mut self,
+        writer: &mut W,
+        first: bool,
+    ) -> std::io::Result<()> {
+        writer.write_all(if first { b"" } else { b", " })
+    }
+
+    fn begin_object_value<W: ?Sized + std::io::Write>(
+        &mut self,
+        writer: &mut W,
+    ) -> std::io::Result<()> {
+        writer.write_all(b": ")
+    }
+}
+
+/// `tojson` of the Hugging Face chat templates: `json.dumps(x, ensure_ascii=False)`. Models are
+/// trained on that text, so tool schemas keep its spaces and are not escaped for HTML.
+/// <https://github.com/huggingface/transformers/blob/main/src/transformers/utils/chat_template_utils.py>
 fn tojson(value: Value, kwargs: Kwargs) -> Result<Value, Error> {
     if let Ok(indent) = kwargs.get::<usize>("indent") {
         // Cap the indent: it feeds `b" ".repeat(indent)`, so an attacker-controlled template could request a huge allocation or capacity-overflow panic.
@@ -329,27 +360,19 @@ fn tojson(value: Value, kwargs: Kwargs) -> Result<Value, Error> {
             Error::new(ErrorKind::BadSerialization, "cannot serialize to JSON").with_source(err)
         })
     } else {
-        serde_json::to_string(&value).map_err(|err| {
+        let mut buf = Vec::new();
+        let mut ser = serde_json::Serializer::with_formatter(&mut buf, SpacedFormatter);
+        value.serialize(&mut ser).map_err(|err| {
+            Error::new(ErrorKind::BadSerialization, "cannot serialize to JSON").with_source(err)
+        })?;
+        String::from_utf8(buf).map_err(|err| {
             Error::new(ErrorKind::BadSerialization, "cannot serialize to JSON").with_source(err)
         })
     }
     .map_err(|err| {
         Error::new(ErrorKind::InvalidOperation, "cannot serialize to JSON").with_source(err)
     })
-    .map(|s| {
-        // When this filter is used the return value is safe for both HTML and JSON
-        let mut rv = String::with_capacity(s.len());
-        for c in s.chars() {
-            match c {
-                '<' => rv.push_str("\\u003c"),
-                '>' => rv.push_str("\\u003e"),
-                '&' => rv.push_str("\\u0026"),
-                '\'' => rv.push_str("\\u0027"),
-                _ => rv.push(c),
-            }
-        }
-        Value::from_safe_string(rv)
-    })
+    .map(Value::from_safe_string)
 }
 
 fn fromjson(value: Value) -> Result<Value, Error> {
@@ -983,6 +1006,31 @@ mod tests {
             None,
             vec![],
         )
+    }
+
+    #[test]
+    fn tojson_writes_what_python_writes() {
+        let schema = serde_json::json!({
+            "name": "browser",
+            "description": "Drive the user's <tab> & more",
+            "enum": ["a", 1, true, null],
+            "empty": {},
+            "none": [],
+        });
+        let mut env = minijinja::Environment::new();
+        env.add_filter("tojson", super::tojson);
+        let text = |template: &str| {
+            env.render_str(template, minijinja::context! { x => schema })
+                .unwrap()
+        };
+        assert_eq!(
+            text("{{ x | tojson }}"),
+            r#"{"name": "browser", "description": "Drive the user's <tab> & more", "enum": ["a", 1, true, null], "empty": {}, "none": []}"#
+        );
+        assert_eq!(
+            text("{{ x.enum | tojson(indent=2) }}"),
+            "[\n  \"a\",\n  1,\n  true,\n  null\n]"
+        );
     }
 
     /// The effort check Qwen3.8's template makes (`xhigh|medium|low`, raise otherwise, default
@@ -1741,7 +1789,7 @@ mod tests {
             .contains("<function=read_file><parameter=path>\nCargo.toml\n</parameter></function>"));
         assert!(rendered_py.contains("<function=git_status></function>"));
         assert!(rendered_py.contains(
-            "<function=run_cmd><parameter=_raw>\n[\"cargo\",\"test\"]\n</parameter></function>"
+            "<function=run_cmd><parameter=_raw>\n[\"cargo\", \"test\"]\n</parameter></function>"
         ));
         assert!(rendered_py.contains(
             "<function=raw_cmd><parameter=_raw>\nunterminated{\n</parameter></function>"
@@ -1959,7 +2007,7 @@ mod tests {
         assert!(rendered.contains("<parameter=path>/</parameter>"));
         assert!(rendered.contains("<parameter=_raw>{bad_json</parameter>"));
         assert!(rendered.contains("<function=diag_b></function>"));
-        assert!(rendered.contains("<parameter=_raw>[1,2,3]</parameter>"));
+        assert!(rendered.contains("<parameter=_raw>[1, 2, 3]</parameter>"));
         assert!(rendered.contains(r#"<tool_response id="call_orphan_99"></tool_response>"#));
         assert!(rendered.contains(r#"<tool_call id="call_t3">"#));
         assert!(rendered.contains(r#"<tool_response id="call_t3">done</tool_response>"#));
