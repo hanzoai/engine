@@ -18,10 +18,18 @@
 
 use hanzo_ml::{DType, Device, Result, Tensor, D};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use std::cell::{Cell, RefCell};
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::time::Instant;
+
+use crate::kv_cache::{HybridCache, HybridCacheConfig, HybridLayerType, RecurrentLayerConfig};
+
+/// Maximum recurrent span passes supported across all Zen loop architectures (trained or
+/// extrapolated via fixed-point clamping of the deepest trained pass).
+pub const MAX_PASSES: usize = 9;
 
 /// Default relative L2 state shift (`||s_p - s_{p-1}|| / ||s_p||`) at or below which
 /// `passes="auto"` / `loop_mode="adaptive"` halts early.
@@ -219,9 +227,11 @@ impl AdaptiveGateConfig {
 
 /// Whether `reasoning_effort` implicitly selects a multi-pass loop count when explicit `passes`
 /// is omitted. Defaults to `true` on looped Zen 7 checkpoints (`low=1, medium=2, high=3, xhigh=9`,
-/// clamped to the server's max passes); opt out with `ENGINE_ZEN7_EFFORT_LOOPS=0`.
+/// clamped to the server's max passes); opt out with `ENGINE_LOOP_EFFORT_LOOPS=0`
+/// (or legacy `ENGINE_ZEN7_EFFORT_LOOPS=0`).
 pub fn effort_loops_enabled() -> bool {
-    std::env::var("ENGINE_ZEN7_EFFORT_LOOPS")
+    std::env::var("ENGINE_LOOP_EFFORT_LOOPS")
+        .or_else(|_| std::env::var("ENGINE_ZEN7_EFFORT_LOOPS"))
         .ok()
         .map(|v| {
             !matches!(
@@ -234,11 +244,12 @@ pub fn effort_loops_enabled() -> bool {
 
 /// Pass cap for `passes="auto"`: defaults to the checkpoint's trained pass count (clamped to
 /// `1..=max`) so auto early-exit never overshoots into untrained extrapolated passes unless
-/// explicitly raised via `ENGINE_ZEN7_AUTO_MAX_PASSES`.
+/// explicitly raised via `ENGINE_LOOP_AUTO_MAX_PASSES` (or legacy `ENGINE_ZEN7_AUTO_MAX_PASSES`).
 pub fn auto_max_passes(trained: usize, max: usize) -> usize {
     let ceiling = max.max(1);
     let default_cap = trained.clamp(1, ceiling);
-    std::env::var("ENGINE_ZEN7_AUTO_MAX_PASSES")
+    std::env::var("ENGINE_LOOP_AUTO_MAX_PASSES")
+        .or_else(|_| std::env::var("ENGINE_ZEN7_AUTO_MAX_PASSES"))
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())
         .filter(|&n| n >= 1)
@@ -1311,6 +1322,213 @@ impl Mixer for LowRank {
             .broadcast_mul(&g.to_dtype(DType::F32)?)?;
         rms_match(&(&h + delta)?, &h)?.to_dtype(prev.dtype())
     }
+}
+
+/// Canonical per-model state held by ANY decoder carrying a recurrent span loop (`Zen6Loop`,
+/// `Zen7Loop`, or future mixers). Composable and generation-agnostic.
+pub(crate) struct LoopedState<M> {
+    pub(crate) mixer: M,
+    pub(crate) unroll: Unroll,
+    pub(crate) limits: Limits,
+}
+
+impl<M> LoopedState<M> {
+    /// Resolve per-sequence pass depths for a batch of size `b`, validating against cache capacity.
+    pub(crate) fn row_passes(opt: Option<&Self>, passes: &[usize], b: usize) -> Result<Vec<usize>> {
+        let default = opt.map_or(1, |l| l.limits.default);
+        let rows = if passes.is_empty() {
+            vec![default; b]
+        } else if passes.len() == b {
+            passes.to_vec()
+        } else {
+            hanzo_ml::bail!("{} pass counts for {b} sequences", passes.len());
+        };
+        let held = opt.map_or(1, |l| l.unroll.passes);
+        if let Some(p) = rows.iter().find(|&&p| p == 0 || p > held) {
+            hanzo_ml::bail!("{p} passes requested; this model holds cache for {held}");
+        }
+        Ok(rows)
+    }
+
+    /// Expand per-decoder-layer device placements across extra pass cache banks.
+    pub(crate) fn expand_layer_devices(
+        opt: Option<&Self>,
+        base: &[Option<Device>],
+    ) -> Vec<Option<Device>> {
+        let Some(u) = opt.map(|l| l.unroll) else {
+            return base.to_vec();
+        };
+        let mut out = base.to_vec();
+        for c in u.layers..u.total() {
+            let phys = u.start + (c - u.layers) % u.width();
+            out.push(base.get(phys).cloned().flatten());
+        }
+        out
+    }
+
+    /// Effective decode pass count for graph-keying when a step omits explicit per-row passes.
+    pub(crate) fn effective_decode_passes(opt: Option<&Self>, passes: &[usize]) -> usize {
+        passes
+            .first()
+            .copied()
+            .unwrap_or_else(|| opt.map_or(1, |l| l.limits.default))
+    }
+}
+
+/// Resolve default and maximum recurrent passes from CLI (`--num-loops`), environment
+/// (`ENGINE_LOOP_*` / legacy `ENGINE_ZEN7_*` / `HANZO_ZEN7_*`), or auto-enable up to
+/// [`MAX_PASSES`] when `has_loop_weights` is true.
+pub(crate) fn resolve_pass_limits(has_loop_weights: bool) -> Result<Limits> {
+    let read_pair = |name: &str, legacy: &str| -> Result<Option<usize>> {
+        match crate::utils::engine_env_var(name, legacy) {
+            Ok(v) => v
+                .trim()
+                .parse::<usize>()
+                .ok()
+                .filter(|n| *n >= 1)
+                .map(Some)
+                .ok_or_else(|| hanzo_ml::Error::Msg(format!("{name}={v} is not a pass count"))),
+            Err(_) => Ok(None),
+        }
+    };
+    let read_any = |pairs: &[(&str, &str)]| -> Result<Option<usize>> {
+        for &(name, legacy) in pairs {
+            if let Some(n) = read_pair(name, legacy)? {
+                return Ok(Some(n));
+            }
+        }
+        Ok(None)
+    };
+    let served = served_passes();
+    let default = served
+        .or(read_any(&[
+            ("ENGINE_LOOP_PASSES", "HANZO_LOOP_PASSES"),
+            ("ENGINE_ZEN8_PASSES", "HANZO_ZEN8_PASSES"),
+            ("ENGINE_ZEN7_PASSES", "HANZO_ZEN7_PASSES"),
+            ("ENGINE_ZEN6_PASSES", "HANZO_ZEN6_PASSES"),
+        ])?)
+        .unwrap_or(1);
+    let max = served
+        .or(read_any(&[
+            ("ENGINE_LOOP_MAX_PASSES", "HANZO_LOOP_MAX_PASSES"),
+            ("ENGINE_ZEN8_MAX_PASSES", "HANZO_ZEN8_MAX_PASSES"),
+            ("ENGINE_ZEN7_MAX_PASSES", "HANZO_ZEN7_MAX_PASSES"),
+            ("ENGINE_ZEN6_MAX_PASSES", "HANZO_ZEN6_MAX_PASSES"),
+        ])?)
+        .unwrap_or_else(|| {
+            if has_loop_weights {
+                MAX_PASSES.max(default)
+            } else {
+                default
+            }
+        });
+    if default > max {
+        hanzo_ml::bail!("ENGINE_LOOP_PASSES={default} exceeds ENGINE_LOOP_MAX_PASSES={max}");
+    }
+    Ok(Limits { default, max })
+}
+
+/// Build the active adaptive early-exit gate from step state and optional policy override.
+pub(crate) fn adaptive_gate_from_step(
+    policy_early_halt: Option<f32>,
+) -> Option<AdaptiveGateConfig> {
+    let mode = step_loop_mode();
+    if let Some(epsilon) = policy_early_halt {
+        Some(AdaptiveGateConfig {
+            epsilon,
+            allow_pass0_exit: mode == LoopMode::Adaptive,
+            logit_margin_threshold: None,
+            logit_entropy_threshold: None,
+        })
+    } else if step_auto_halt() {
+        Some(match mode {
+            LoopMode::Adaptive => AdaptiveGateConfig::from_env(),
+            LoopMode::Fixed => AdaptiveGateConfig::legacy_auto(auto_halt_threshold()),
+        })
+    } else {
+        None
+    }
+}
+
+/// Map each cache index `0..total` to its paged-KV ordinal (`Some(kv_idx)` for full-attention
+/// layers, `None` for recurrent layers) in `unroll.expand(is_attn)` order.
+pub(crate) fn kv_ordinals(
+    num_layers: usize,
+    unroll: Option<&Unroll>,
+    is_attn: impl Fn(usize) -> bool,
+) -> Vec<Option<usize>> {
+    let total = unroll.map_or(num_layers, |u| u.total());
+    let mut out = vec![None; total];
+    let order: Vec<usize> = match unroll {
+        Some(u) => u.expand(&is_attn),
+        None => (0..num_layers).filter(|&i| is_attn(i)).collect(),
+    };
+    for (ord, cache_idx) in order.into_iter().enumerate() {
+        out[cache_idx] = Some(ord);
+    }
+    out
+}
+
+/// Build an unrolled `HybridCache` covering `unroll.total()` layers (stock + extra pass banks).
+pub(crate) fn build_unrolled_hybrid_cache(
+    unroll: &Unroll,
+    is_attn: impl Fn(usize) -> bool,
+    max_seq_len: usize,
+    recurrent_cfg: RecurrentLayerConfig,
+    device: &Device,
+) -> Result<HybridCache> {
+    let types: Vec<HybridLayerType> = (0..unroll.total())
+        .map(|c| {
+            let phys = if c >= unroll.layers {
+                unroll.start + (c - unroll.layers) % unroll.width()
+            } else {
+                c
+            };
+            if is_attn(phys) {
+                HybridLayerType::Attention
+            } else {
+                HybridLayerType::Recurrent
+            }
+        })
+        .collect();
+    let cfg = HybridCacheConfig::uniform(types, max_seq_len, recurrent_cfg);
+    HybridCache::new(cfg, device)
+        .map_err(|e| hanzo_ml::Error::Msg(format!("Failed to create unrolled hybrid cache: {e}")))
+}
+
+/// Read loop weights through the pinned file cache and fail closed on SHA-256 mismatch.
+pub(crate) fn read_verified_bytes(
+    path: &Path,
+    expected_sha256: Option<&str>,
+    label: &str,
+) -> Result<(Vec<u8>, String)> {
+    let bytes = hanzo_quant::pinned::read(path)
+        .map_err(|e| hanzo_ml::Error::Msg(format!("{label} weights {}: {e}", path.display())))?;
+    let digest = format!("{:x}", Sha256::digest(&bytes));
+    if let Some(want) = expected_sha256 {
+        if !want.eq_ignore_ascii_case(&digest) {
+            hanzo_ml::bail!("{label} weights hash {digest} differs from the recorded {want}");
+        }
+    }
+    Ok((bytes, digest))
+}
+
+/// Record a 1-pass `StepLapTrace` when an attached looped model runs in `T=1` stock mode.
+pub(crate) fn record_single_pass_trace(trained_passes: Option<usize>, started: Instant) {
+    record_step_trace(StepLapTrace {
+        passes_requested: 1,
+        passes_executed: 1,
+        halted_early: false,
+        adaptive_mode: step_loop_mode() == LoopMode::Adaptive,
+        halt_threshold: None,
+        trained_passes,
+        laps: vec![LapStat {
+            pass: 0,
+            delta_rms: None,
+            cosine_sim: None,
+            duration_ms: started.elapsed().as_secs_f32() * 1000.0,
+        }],
+    });
 }
 
 #[cfg(test)]

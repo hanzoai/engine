@@ -26,7 +26,7 @@ use crate::{
     models::gdn::{
         forward_pooled, GatedDeltaNet, GdnConfig, GdnLayerCache, GdnWeightMode, PoolSlots,
     },
-    models::zen6_loop::{self, Zen6Loop, Zen6LoopShape, Zen6Looped},
+    models::zen6_loop::{self, Zen6Loop, Zen6LoopShape},
     paged_attention::{
         AttentionImplementation, KvLayers, ModelConfigLike, ModelConfigMetadata, PagedAttention,
     },
@@ -650,7 +650,7 @@ pub struct Qwen3_5TextModel {
     kv_layers: Vec<usize>,
     kv_ordinals: Vec<Option<usize>>,
     recurrent_cfg: RecurrentLayerConfig,
-    looped: Option<Zen6Looped>,
+    looped: Option<recurrence::LoopedState<Zen6Loop>>,
     mapper: Box<dyn DeviceMapper + Send + Sync>,
     lm_head: Arc<dyn QuantMethod>,
     pub(super) cache: EitherCache,
@@ -885,7 +885,7 @@ impl Qwen3_5TextModel {
             )?,
         ));
 
-        let kv_ordinals = zen6_loop::kv_ordinals(layer_types.len(), None, |i| {
+        let kv_ordinals = recurrence::kv_ordinals(layer_types.len(), None, |i| {
             matches!(layer_types[i], LayerType::FullAttention)
         });
 
@@ -938,7 +938,7 @@ impl Qwen3_5TextModel {
         if !path.is_file() {
             return Ok(false);
         }
-        let limits = zen6_loop::resolve_pass_limits(true)?;
+        let limits = recurrence::resolve_pass_limits(true)?;
         self.attach_loop_with_config(&path, &lc, limits)
     }
 
@@ -963,7 +963,7 @@ impl Qwen3_5TextModel {
             limits.max,
         )?;
         let is_attn = |i: usize| matches!(self.layer_types[i], LayerType::FullAttention);
-        let hybrid = zen6_loop::build_unrolled_hybrid_cache(
+        let hybrid = recurrence::build_unrolled_hybrid_cache(
             &unroll,
             is_attn,
             self.max_seq_len,
@@ -972,7 +972,7 @@ impl Qwen3_5TextModel {
         )?;
         self.cache = EitherCache::Hybrid(Arc::new(Mutex::new(hybrid)));
         self.kv_layers = unroll.expand(&is_attn);
-        self.kv_ordinals = zen6_loop::kv_ordinals(self.layers.len(), Some(&unroll), is_attn);
+        self.kv_ordinals = recurrence::kv_ordinals(self.layers.len(), Some(&unroll), is_attn);
         self.cfg.num_layers = unroll.total();
         tracing::info!(
             "Attached zen6_loop: span={}..{} rank={} trained_passes={} max_passes={} cache_layers={}",
@@ -983,7 +983,7 @@ impl Qwen3_5TextModel {
             limits.max,
             unroll.total()
         );
-        self.looped = Some(Zen6Looped {
+        self.looped = Some(recurrence::LoopedState {
             mixer,
             unroll,
             limits,
@@ -1004,7 +1004,7 @@ impl Qwen3_5TextModel {
     }
 
     pub(super) fn expand_layer_devices(&self, base: &[Option<Device>]) -> Vec<Option<Device>> {
-        zen6_loop::expand_layer_devices(self.looped.as_ref(), base)
+        recurrence::LoopedState::expand_layer_devices(self.looped.as_ref(), base)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1080,7 +1080,7 @@ impl Qwen3_5TextModel {
 
         let capture_layers = self.spec_capture.layers_for(seqlen_offsets.len());
         let mut captured: Vec<Tensor> = Vec::with_capacity(capture_layers.len());
-        let rows = zen6_loop::row_passes(self.looped.as_ref(), ctx.passes(), b_sz)?;
+        let rows = recurrence::LoopedState::row_passes(self.looped.as_ref(), ctx.passes(), b_sz)?;
         let top = rows.iter().copied().max().unwrap_or(1);
 
         let mut run_layer = |layer_idx: usize,
@@ -1171,7 +1171,7 @@ impl Qwen3_5TextModel {
             for i in 0..u.start {
                 xs = run_layer(i, i, true, xs)?;
             }
-            let adaptive_gate = zen6_loop::adaptive_gate_from_step();
+            let adaptive_gate = recurrence::adaptive_gate_from_step(None);
             let (states, mut trace) = recurrence::run_observed_adaptive(
                 Some(&lp.mixer),
                 u,
@@ -1200,20 +1200,10 @@ impl Qwen3_5TextModel {
                 xs = run_layer(i, i, true, xs)?;
             }
             if let Some(t0) = observe_t0 {
-                recurrence::record_step_trace(recurrence::StepLapTrace {
-                    passes_requested: 1,
-                    passes_executed: 1,
-                    halted_early: false,
-                    adaptive_mode: recurrence::step_loop_mode() == recurrence::LoopMode::Adaptive,
-                    halt_threshold: None,
-                    trained_passes: self.looped.as_ref().map(|l| l.mixer.trained_passes()),
-                    laps: vec![recurrence::LapStat {
-                        pass: 0,
-                        delta_rms: None,
-                        cosine_sim: None,
-                        duration_ms: t0.elapsed().as_secs_f32() * 1000.0,
-                    }],
-                });
+                recurrence::record_single_pass_trace(
+                    self.looped.as_ref().map(|l| l.mixer.trained_passes()),
+                    t0,
+                );
             }
         }
         if !capture_layers.is_empty() {

@@ -30,6 +30,7 @@ use std::path::{Path, PathBuf};
 
 use hanzo_ml::{DType, Device, Result, Tensor, D};
 use serde::{Deserialize, Serialize};
+#[cfg(test)]
 use sha2::{Digest, Sha256};
 
 use crate::recurrence::{rms_match, Mixer, RMS_EPS};
@@ -37,9 +38,9 @@ use crate::recurrence::{rms_match, Mixer, RMS_EPS};
 const PREFIX: &str = "zen7_loop.";
 const OPEN_CHANNEL: &str = "zen7_loop.open_channel.";
 
-/// Maximum number of recurrent span passes supported at inference time (trained or extrapolated
-/// via fixed-point clamping of the deepest trained pass gates/mixers/router bias).
-pub(crate) const MAX_LOOP_PASSES: usize = 9;
+/// Maximum number of recurrent span passes supported at inference time (single source of truth in
+/// [`crate::recurrence::MAX_PASSES`]).
+pub(crate) const MAX_LOOP_PASSES: usize = crate::recurrence::MAX_PASSES;
 
 /// `config.json["zen7_loop"]`.
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -109,8 +110,10 @@ pub(crate) struct Zen7Loop {
     bias: Vec<Vec<Tensor>>,
 }
 
-/// What the file must hold: tensor name (without the prefix of the file) -> dtype and shape.
-fn manifest(
+/// What the file must hold: tensor name -> dtype and shape for the given tensor prefix
+/// (locked `"zen7_loop."` for Zen 7, or `"zen8_loop."` when delegated from [`crate::models::zen8_loop`]).
+fn manifest_for_prefix(
+    prefix: &str,
     cfg: &LoopConfig,
     shape: &Shape,
     entry_rank: usize,
@@ -119,12 +122,13 @@ fn manifest(
     use safetensors::Dtype::{BF16, F32};
     let (n, h) = (shape.streams, shape.hidden);
     let nh = n * h;
+    let open_channel = format!("{prefix}open_channel.");
     let mut m = BTreeMap::new();
     let mut put = |k: String, d, s: Vec<usize>| {
         m.insert(k, (d, s));
     };
     put(
-        format!("{PREFIX}pass_bias"),
+        format!("{prefix}pass_bias"),
         F32,
         vec![
             cfg.num_passes - 1,
@@ -132,7 +136,7 @@ fn manifest(
             shape.experts,
         ],
     );
-    let oc = |k: &str| format!("{OPEN_CHANNEL}{k}");
+    let oc = |k: &str| format!("{open_channel}{k}");
     put(oc("workspace_entry.norm_a.weight"), F32, vec![n, h]);
     put(oc("workspace_entry.norm_s.weight"), F32, vec![n, h]);
     put(
@@ -168,8 +172,18 @@ fn manifest(
     m
 }
 
+#[cfg(test)]
+fn manifest(
+    cfg: &LoopConfig,
+    shape: &Shape,
+    entry_rank: usize,
+    mix_rank: usize,
+) -> BTreeMap<String, (safetensors::Dtype, Vec<usize>)> {
+    manifest_for_prefix(PREFIX, cfg, shape, entry_rank, mix_rank)
+}
+
 impl LoopConfig {
-    fn check(&self, shape: &Shape) -> Result<()> {
+    pub(crate) fn check(&self, shape: &Shape) -> Result<()> {
         if self.num_passes < 2 || self.num_passes > MAX_LOOP_PASSES {
             hanzo_ml::bail!(
                 "zen7_loop.num_passes {} is outside 2..={MAX_LOOP_PASSES}",
@@ -234,9 +248,16 @@ fn first_non_finite(view: &safetensors::tensor::TensorView<'_>) -> Option<(usize
 }
 
 /// Every problem of `header` against the manifest (including non-finite weights), or nothing.
-fn validate(bytes: &[u8], cfg: &LoopConfig, shape: &Shape) -> Result<()> {
+fn validate_for_prefix(
+    bytes: &[u8],
+    prefix: &str,
+    label: &str,
+    cfg: &LoopConfig,
+    shape: &Shape,
+) -> Result<()> {
+    let open_channel = format!("{prefix}open_channel.");
     let st = safetensors::SafeTensors::deserialize(bytes)
-        .map_err(|e| hanzo_ml::Error::Msg(format!("zen7 loop weights: {e}")))?;
+        .map_err(|e| hanzo_ml::Error::Msg(format!("{label} weights: {e}")))?;
     let find = |name: &str| st.tensor(name).ok();
     // The ranks are the files's own; everything else is fixed by the config.
     let rank = |name: &str| {
@@ -244,12 +265,12 @@ fn validate(bytes: &[u8], cfg: &LoopConfig, shape: &Shape) -> Result<()> {
             .and_then(|t| t.shape().get(1).copied())
             .unwrap_or(0)
     };
-    let entry_rank = rank(&format!("{OPEN_CHANNEL}workspace_entry.entry_a_t"));
+    let entry_rank = rank(&format!("{open_channel}workspace_entry.entry_a_t"));
     let mix_rank = cfg
         .mixer_layers
         .first()
-        .map_or(0, |l| rank(&format!("{OPEN_CHANNEL}mixer.{l}.mix_a_t")));
-    let want = manifest(cfg, shape, entry_rank, mix_rank);
+        .map_or(0, |l| rank(&format!("{open_channel}mixer.{l}.mix_a_t")));
+    let want = manifest_for_prefix(prefix, cfg, shape, entry_rank, mix_rank);
     let have: BTreeSet<String> = st.names().into_iter().map(|s| s.to_string()).collect();
     let mut problems: Vec<String> = Vec::new();
     for (name, (dtype, dims)) in &want {
@@ -278,7 +299,7 @@ fn validate(bytes: &[u8], cfg: &LoopConfig, shape: &Shape) -> Result<()> {
         Ok(())
     } else {
         hanzo_ml::bail!(
-            "zen7 loop weights do not match the manifest: {}",
+            "{label} weights do not match the manifest: {}",
             problems.join("; ")
         )
     }
@@ -425,31 +446,37 @@ pub(crate) fn discover_for_weights_file(
 }
 
 impl Zen7Loop {
-    /// Loads and validates `path` (names, dtypes, shapes, the closed set of tensors, and the
-    /// recorded SHA-256 when the config carries one) onto `device`.
+    /// Loads and validates `path` using the locked Zen 7 prefix (`"zen7_loop."`).
     pub(crate) fn load(
         path: &Path,
         cfg: &LoopConfig,
         shape: Shape,
         device: &Device,
     ) -> Result<Self> {
+        Self::load_with_prefix(path, cfg, shape, device, PREFIX, "zen7 loop")
+    }
+
+    /// Loads and validates `path` using an explicit tensor prefix (`"zen7_loop."` for locked
+    /// Zen 7, or `"zen8_loop."` / `"zen7_loop."` when composed by [`crate::models::zen8_loop::Zen8Loop`]).
+    pub(crate) fn load_with_prefix(
+        path: &Path,
+        cfg: &LoopConfig,
+        shape: Shape,
+        device: &Device,
+        prefix: &str,
+        label: &str,
+    ) -> Result<Self> {
         cfg.check(&shape)?;
-        let bytes = hanzo_quant::pinned::read(path).map_err(|e| {
-            hanzo_ml::Error::Msg(format!("zen7 loop weights {}: {e}", path.display()))
-        })?;
-        let sha256 = hex(&Sha256::digest(&bytes));
-        if let Some(want) = &cfg.sha256 {
-            if !want.eq_ignore_ascii_case(&sha256) {
-                hanzo_ml::bail!("zen7 loop weights hash {sha256} differs from the recorded {want}");
-            }
-        }
-        validate(&bytes, cfg, &shape)?;
+        let (bytes, sha256) =
+            crate::recurrence::read_verified_bytes(path, cfg.sha256.as_deref(), label)?;
+        validate_for_prefix(&bytes, prefix, label, cfg, &shape)?;
         let mut t = hanzo_ml::safetensors::load_buffer(&bytes, device)?;
         let mut take = |k: &str| -> Result<Tensor> {
             t.remove(k)
-                .ok_or_else(|| hanzo_ml::Error::Msg(format!("zen7 loop weights: missing {k}")))
+                .ok_or_else(|| hanzo_ml::Error::Msg(format!("{label} weights: missing {k}")))
         };
-        let oc = |k: &str| format!("{OPEN_CHANNEL}{k}");
+        let open_channel = format!("{prefix}open_channel.");
+        let oc = |k: &str| format!("{open_channel}{k}");
         let extra = 1..cfg.num_passes;
         let one_plus = |w: Tensor| w + 1.0;
         let entry = Entry {
@@ -491,7 +518,7 @@ impl Zen7Loop {
                     .collect::<Result<_>>()?,
             });
         }
-        let pb = take(&format!("{PREFIX}pass_bias"))?;
+        let pb = take(&format!("{prefix}pass_bias"))?;
         let bias = (0..cfg.num_passes - 1)
             .map(|p| {
                 (0..cfg.core_end - cfg.core_start)

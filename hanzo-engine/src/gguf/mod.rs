@@ -56,7 +56,7 @@ pub enum GGUFArchitecture {
     /// zen7: Qwen3.5 blocks behind hyper-connections, plus a hashed n-gram memory. Files that
     /// spell the architecture `zen6` or the pre-standard way (`crate::legacy`) read as this
     /// variant, `Content` moves the file's keys under `zen6`, and nothing writes it back.
-    #[strum(to_string = "zen6", serialize = "zen7")]
+    #[strum(to_string = "zen6", serialize = "zen7", serialize = "zen8")]
     Zen6,
     Mistral3,
     #[strum(serialize = "gpt-oss")]

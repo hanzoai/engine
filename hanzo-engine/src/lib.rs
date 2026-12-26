@@ -254,6 +254,7 @@ pub fn load_zen7_safetensors_for_compile(
                     n.contains(".bak")
                         || n == "adapters.safetensors"
                         || n == "zen7_loop_weights.safetensors"
+                        || n == "zen8_loop_weights.safetensors"
                 })
         })
         .collect();

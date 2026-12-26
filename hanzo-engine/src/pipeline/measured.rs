@@ -385,6 +385,7 @@ impl Measured {
         let mut first: Vec<(Role, PathBuf, bool)> = Vec::new();
         if let Some(dir) = dir {
             first.push((Role::Adapter, dir.join("zen7_loop.json"), false));
+            first.push((Role::Adapter, dir.join("zen8_loop.json"), false));
             if dir.join("config.json") != config {
                 first.push((Role::Adapter, dir.join("config.json"), false));
             }
@@ -408,6 +409,9 @@ impl Measured {
         }
         if let Some(dir) = dir {
             for p in crate::models::zen7_loop::sidecar_files(dir) {
+                want.push((Role::Adapter, p, false));
+            }
+            for p in crate::models::zen8_loop::sidecar_files(dir) {
                 want.push((Role::Adapter, p, false));
             }
             // The index that says which shard owns a tensor named in two.

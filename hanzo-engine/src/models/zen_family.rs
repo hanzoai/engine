@@ -1,39 +1,84 @@
-//! Complete ZenLM generational registry (Zen 1 through Zen 7) inside `hanzo-engine`.
+//! Canonical Zen LM generational & modality registry (`Zen 1`–`Zen 8` + permanent specialists)
+//! inside `hanzo-engine`.
 //!
-//! Maps every historic and current Zen generation to its native `hanzo-engine` loader family
-//! so models from Zen 1 (Qwen2 / Qwen2-VL), Zen 2 (Qwen2.5 / Qwen2.5-VL), Zen 3 (Qwen3 / VL /
-//! Omni / ASR / TTS / Guard / Embedding / Musician), Zen 4 (Qwen3 / Qwen3-MoE / Qwen3-Next /
-//! GLM-4.7-Flash / DeepSeek-V3), Zen 5 (Qwen3-MoE / DeepSeek-V4 / Qwen3-VL / Omni), Zen 6
-//! (Qwen3.5 / Zen 7 LSA), and Zen 7 (Programmable Zen 7 + EngramEdit + MoDE) all execute
-//! natively without external runtimes.
+//! Orthogonal 3-axis architecture:
+//! 1. **Core Intelligence (`Zen 1`–`Zen 8`)**: generation numbers belong strictly to core models
+//!    (no fractional generations, no `Flash` tier, no `125B` community-licensed candidate).
+//! 2. **Depth Recurrence (`crate::recurrence`)**: generation-agnostic pass engine (`Unroll`,
+//!    `Limits`, `LoopMode`, `LoopedState<M>`) composed orthogonally with generation-scoped mixers:
+//!    `Zen6Loop` (single-stream `LowRank`), `Zen7Loop` (locked multi-stream open-channel), and
+//!    `Zen8Loop` (evolvable continual multi-stream loop mixer).
+//! 3. **Continual Learning & Memory (`crate::zen8`, `crate::memory`)**: Kai-gated `TTT-E2E`,
+//!    `DeltaProduct` rank-`k` GDN, and `.plebank` memory compose orthogonally on hybrid backbones.
 
 use crate::gguf::GGUFArchitecture;
 use crate::pipeline::NormalLoaderType;
 use std::str::FromStr;
 
-/// All seven ZenLM generations supported natively by `hanzo-engine`.
+/// Orthogonal depth-loop architecture supported by a Zen generation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum LoopArchitecture {
+    /// Standard single-pass forward (no recurrent span mixer).
+    None,
+    /// Zen 6 single-stream `LowRank` residual mixer (`Zen6Loop`, `zen6_loop.pass_{p}.{a,b,g}`).
+    Zen6Loop,
+    /// Zen 7 locked multi-stream open-channel mixer + MoE router `pass_bias` (`Zen7Loop`).
+    Zen7Loop,
+    /// Zen 8 evolvable continual-loop mixer (`Zen8Loop`, versioned schema + TTT coupling).
+    Zen8Loop,
+}
+
+/// Composable architectural capabilities for a Zen core generation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ZenCapabilities {
+    pub loop_arch: LoopArchitecture,
+    pub continual_learning: bool,
+    pub ple_memory: bool,
+    pub switchable_thinking: bool,
+}
+
+/// Permanent, generation-independent specialist modalities.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ZenModality {
+    Image,
+    Designer,
+    Asr,
+    Aligner,
+    Tts,
+    Audio,
+    Video,
+    ThreeD,
+    World,
+    Embedding,
+    Reranker,
+    Guard,
+    Agent,
+    Router,
+}
+
+/// All eight Zen LM core intelligence generations (`Zen 1` through `Zen 8`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ZenGeneration {
-    /// Founding Zen v1 generation (Qwen2 / Qwen2-VL / foundational nano, eco, coder, next, max).
+    /// Zen 1 — 7B Dense (Language).
     Zen1,
-    /// Zen 2 generation (Qwen2.5 / Qwen2.5-VL dense & coder transition).
+    /// Zen 2 — 7B Dense (Specialization).
     Zen2,
-    /// Zen 3 multimodal & specialty generation (Qwen3 / VL / Omni / ASR / TTS / Guard / Embedding).
+    /// Zen 3 — 8B Dense (Reasoning).
     Zen3,
-    /// Zen 4 open-weight ladder (Qwen3 4B/8B/14B, Qwen3-MoE 30B, Qwen3-Next 80B, GLM-4.7-Flash 31B, DeepSeek-V3 1T).
+    /// Zen 4 — 80B-A3B Sparse MoE Instruct (Efficiency).
     Zen4,
-    /// Zen 5 MoDE generation (Qwen3-MoE, DeepSeek-V4 Pro/Max/Ultra, Qwen3-VL Nano, Qwen3-Omni).
+    /// Zen 5 — Nano 9B Dense / 35B-A3B Hybrid MoE (Multimodality).
     Zen5,
-    /// Zen 6 Latent Sparse Attention generation (Qwen3.5 Nano/Flash & Zen 7-class hyper-connected PLE).
+    /// Zen 6 — 27B Dense, Nano (0.8B–9B), Mini (2B–27B ternary) — 100% Apache 2.0.
     Zen6,
-    /// Zen 7 Programmable Intelligence generation (immutable Zen 7 + EngramEdit 3-gram overlays + MoDE).
+    /// Zen 7 — 35B-A3B Hybrid MoE Flagship, Mini (ternary), Coder, Cyber.
     Zen7,
-    /// Zen 8 generation (TTT-E2E + persistent memory + null-space continual edits on the unified hybrid backbone).
+    /// Zen 8 — Adaptive MoE Continual Learning (private research; Zen 7 backbone + `crate::zen8`).
     Zen8,
 }
 
 impl ZenGeneration {
-    /// Canonical lowercase generation identifier (`"zen1"` .. `"zen7"`).
+    /// Canonical lowercase generation identifier (`"zen1"` .. `"zen8"`).
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Zen1 => "zen1",
@@ -44,6 +89,54 @@ impl ZenGeneration {
             Self::Zen6 => "zen6",
             Self::Zen7 => "zen7",
             Self::Zen8 => "zen8",
+        }
+    }
+
+    /// Composable architectural capabilities for this generation.
+    pub const fn capabilities(self) -> ZenCapabilities {
+        match self {
+            Self::Zen1 | Self::Zen2 => ZenCapabilities {
+                loop_arch: LoopArchitecture::None,
+                continual_learning: false,
+                ple_memory: false,
+                switchable_thinking: false,
+            },
+            Self::Zen3 => ZenCapabilities {
+                loop_arch: LoopArchitecture::None,
+                continual_learning: false,
+                ple_memory: false,
+                switchable_thinking: true,
+            },
+            Self::Zen4 => ZenCapabilities {
+                loop_arch: LoopArchitecture::None,
+                continual_learning: false,
+                ple_memory: false,
+                switchable_thinking: false,
+            },
+            Self::Zen5 => ZenCapabilities {
+                loop_arch: LoopArchitecture::None,
+                continual_learning: false,
+                ple_memory: false,
+                switchable_thinking: true,
+            },
+            Self::Zen6 => ZenCapabilities {
+                loop_arch: LoopArchitecture::Zen6Loop,
+                continual_learning: false,
+                ple_memory: false,
+                switchable_thinking: true,
+            },
+            Self::Zen7 => ZenCapabilities {
+                loop_arch: LoopArchitecture::Zen7Loop,
+                continual_learning: false,
+                ple_memory: true,
+                switchable_thinking: true,
+            },
+            Self::Zen8 => ZenCapabilities {
+                loop_arch: LoopArchitecture::Zen8Loop,
+                continual_learning: true,
+                ple_memory: true,
+                switchable_thinking: true,
+            },
         }
     }
 
@@ -73,7 +166,9 @@ impl ZenGeneration {
         let norm = lower
             .rsplit_once('/')
             .map_or(lower.as_str(), |(_, tail)| tail);
-        if norm.starts_with("zen7") || norm.starts_with("zen-7") {
+        if norm.starts_with("zen8") || norm.starts_with("zen-8") {
+            Some(Self::Zen8)
+        } else if norm.starts_with("zen7") || norm.starts_with("zen-7") {
             Some(Self::Zen7)
         } else if norm.starts_with("zen6") || norm.starts_with("zen-6") {
             Some(Self::Zen6)
@@ -326,5 +421,49 @@ mod tests {
         assert_eq!(cyber_mlx.format, Zen7ExecutionFormat::Mlx);
         assert!(cyber_mlx.activation.is_restricted());
         assert!(!cyber_mlx.activation.is_production_routable());
+
+        // 4. Orthogonal capability matrix across Zen 1..Zen 8 (Zen 7 locked; Zen 8 evolvable).
+        assert_eq!(ZenGeneration::from_model_id("zenlm/zen8"), Some(ZenGeneration::Zen8));
+        assert_eq!(resolve_zen_text_loader("zen8").unwrap(), NormalLoaderType::Zen6);
+        assert_eq!(
+            GGUFArchitecture::from_value("zen8").unwrap().to_string(),
+            "zen6"
+        );
+        assert_eq!(
+            NormalLoaderType::from_causal_lm_name("Zen8ForConditionalGeneration").unwrap(),
+            NormalLoaderType::Zen6
+        );
+        assert_eq!(
+            AsrLoaderType::from_str("zen-asr").unwrap(),
+            AsrLoaderType::Qwen3Asr
+        );
+        assert_eq!(
+            SpeechLoaderType::from_str("zen-tts").unwrap(),
+            SpeechLoaderType::Qwen3Tts
+        );
+        assert_eq!(
+            MultimodalLoaderType::from_str("zen-omni").unwrap(),
+            MultimodalLoaderType::Qwen3Omni
+        );
+        assert_eq!(
+            MultimodalLoaderType::from_str("zen6-mini").unwrap(),
+            MultimodalLoaderType::Qwen3_5
+        );
+        assert_eq!(ZenGeneration::Zen4.capabilities().switchable_thinking, false);
+        assert_eq!(
+            ZenGeneration::Zen6.capabilities().loop_arch,
+            LoopArchitecture::Zen6Loop
+        );
+        assert_eq!(
+            ZenGeneration::Zen7.capabilities().loop_arch,
+            LoopArchitecture::Zen7Loop
+        );
+        assert!(!ZenGeneration::Zen7.capabilities().continual_learning);
+        assert_eq!(
+            ZenGeneration::Zen8.capabilities().loop_arch,
+            LoopArchitecture::Zen8Loop
+        );
+        assert!(ZenGeneration::Zen8.capabilities().continual_learning);
+        assert!(ZenGeneration::Zen8.capabilities().ple_memory);
     }
 }

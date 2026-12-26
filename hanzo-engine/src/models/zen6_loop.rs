@@ -1,16 +1,9 @@
-//! Generic single-stream recurrent span loop for Zen 6 dense & MoE models (`Qwen3.5` / `Qwen3.8`),
-//! backed by [`crate::recurrence::LowRank`].
+//! Single-stream recurrent span loop mixer for Zen 6 dense & MoE models (`Qwen3.5` / `Qwen3.8`),
+//! implementing [`crate::recurrence::Mixer`] via [`crate::recurrence::LowRank`].
 //!
-//! Pass 0 is the stock network (`T = 1` bypasses the mixer completely — bit-exact with unlooped).
-//! On pass `p >= 1`, the span `core_start..core_end` is re-entered via:
-//!
-//! ```text
-//! h_{p+1} = RMSMatch(h_p + g_p ⊙ B_p A_p h_p, h_p)
-//! ```
-//!
-//! Passes beyond the trained depth `cfg.num_passes` up to [`MAX_LOOP_PASSES`] reuse the deepest
-//! trained pass parameters (fixed-point clamping) with dedicated KV and GDN recurrent state banks
-//! via [`crate::recurrence::Unroll`].
+//! All pass scheduling, cache unrolling, device expansion, SHA-256 verification, and telemetry
+//! live orthogonally in [`crate::recurrence`]; this module owns only the `zen6_loop` safetensors
+//! schema and config discovery.
 
 #[cfg(test)]
 use std::collections::HashMap;
@@ -18,15 +11,14 @@ use std::path::Path;
 
 use hanzo_ml::{DType, Device, Result, Tensor};
 use serde::{Deserialize, Serialize};
+#[cfg(test)]
 use sha2::{Digest, Sha256};
 
-use crate::kv_cache::{HybridCache, HybridCacheConfig, HybridLayerType, RecurrentLayerConfig};
-use crate::models::zen7_loop::MAX_LOOP_PASSES;
-use crate::recurrence::{self, AdaptiveGateConfig, Limits, LoopMode, LowRank, Mixer, Unroll};
+use crate::recurrence::{self, LowRank, Mixer, MAX_PASSES};
 
 const PREFIX: &str = "zen6_loop.";
 
-/// `config.json["zen6_loop"]` or `extras/loop_manifest.json["zen6_loop"]`.
+/// `config.json["zen6_loop"]` (or generic `"loop"`) / `extras/loop_manifest.json`.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub(crate) struct Zen6LoopConfig {
     pub(crate) weights_file: String,
@@ -45,7 +37,7 @@ pub(crate) struct Zen6LoopShape {
     pub(crate) layers: usize,
 }
 
-/// Loaded single-stream loop mixer with fixed-point clamping above `cfg.num_passes`.
+/// Loaded single-stream low-rank loop mixer with fixed-point clamping above `cfg.num_passes`.
 pub(crate) struct Zen6Loop {
     cfg: Zen6LoopConfig,
     max_passes: usize,
@@ -60,9 +52,9 @@ impl Zen6Loop {
         shape: Zen6LoopShape,
         device: &Device,
     ) -> Result<Self> {
-        if cfg.num_passes < 2 || cfg.num_passes > MAX_LOOP_PASSES {
+        if cfg.num_passes < 2 || cfg.num_passes > MAX_PASSES {
             hanzo_ml::bail!(
-                "zen6_loop num_passes={} must be in 2..={MAX_LOOP_PASSES}",
+                "zen6_loop num_passes={} must be in 2..={MAX_PASSES}",
                 cfg.num_passes
             );
         }
@@ -77,21 +69,8 @@ impl Zen6Loop {
         if cfg.rank == 0 {
             hanzo_ml::bail!("zen6_loop rank must be positive");
         }
-        let bytes = std::fs::read(path).map_err(|e| {
-            hanzo_ml::Error::Msg(format!(
-                "failed to read zen6_loop weights {}: {e}",
-                path.display()
-            ))
-        })?;
-        let digest = format!("{:x}", Sha256::digest(&bytes));
-        if let Some(expected) = cfg.sha256.as_deref() {
-            if !expected.eq_ignore_ascii_case(&digest) {
-                hanzo_ml::bail!(
-                    "zen6_loop sha256 mismatch for {}: expected {expected}, got {digest}",
-                    path.display()
-                );
-            }
-        }
+        let (bytes, digest) =
+            recurrence::read_verified_bytes(path, cfg.sha256.as_deref(), "zen6_loop")?;
         let loaded = hanzo_ml::safetensors::load_buffer(&bytes, device)?;
         let extra = cfg.num_passes - 1;
         let mut a = Vec::with_capacity(extra);
@@ -140,7 +119,7 @@ impl Zen6Loop {
     }
 
     pub(crate) fn with_max_passes(mut self, max_passes: usize) -> Self {
-        self.max_passes = max_passes.clamp(self.cfg.num_passes, MAX_LOOP_PASSES);
+        self.max_passes = max_passes.clamp(self.cfg.num_passes, MAX_PASSES);
         self
     }
 
@@ -162,8 +141,6 @@ impl Zen6Loop {
         &self.sha256
     }
 
-    /// Save a [`LowRank`] mixer in the canonical `zen6_loop_weights.safetensors` schema and return
-    /// its SHA-256 hex digest.
     #[cfg(test)]
     pub(crate) fn save_identity_safetensors(
         path: &Path,
@@ -203,28 +180,24 @@ impl Mixer for Zen6Loop {
     }
 }
 
-/// Active loop state held by a Zen 6 model when loop weights are attached.
-pub(crate) struct Zen6Looped {
-    pub(crate) mixer: Zen6Loop,
-    pub(crate) unroll: Unroll,
-    pub(crate) limits: Limits,
-}
-
 #[derive(Deserialize)]
 struct ManifestWrapper {
+    #[serde(alias = "loop")]
     zen6_loop: Option<Zen6LoopConfig>,
 }
 
-/// Discover `zen6_loop` config from `dir/config.json` or `dir/extras/loop_manifest.json`.
-/// Returns `Ok(None)` when neither file declares `"zen6_loop"`.
+/// Discover `zen6_loop` (or generic `loop`) config from `dir/config.json` or
+/// `dir/extras/loop_manifest.json`. Returns `Ok(None)` when neither file declares one.
 pub(crate) fn discover_in_dir(dir: &Path) -> Result<Option<Zen6LoopConfig>> {
     for rel in ["config.json", "extras/loop_manifest.json"] {
         let p = dir.join(rel);
         if !p.is_file() {
             continue;
         }
-        let text = std::fs::read_to_string(&p).map_err(|e| {
-            hanzo_ml::Error::Msg(format!("failed to read {}: {e}", p.display()))
+        let raw = hanzo_quant::pinned::read(&p)
+            .map_err(|e| hanzo_ml::Error::Msg(format!("failed to read {}: {e}", p.display())))?;
+        let text = String::from_utf8(raw).map_err(|e| {
+            hanzo_ml::Error::Msg(format!("invalid UTF-8 in {}: {e}", p.display()))
         })?;
         let parsed: ManifestWrapper = serde_json::from_str(&text).map_err(|e| {
             hanzo_ml::Error::Msg(format!("failed to parse {}: {e}", p.display()))
@@ -236,131 +209,10 @@ pub(crate) fn discover_in_dir(dir: &Path) -> Result<Option<Zen6LoopConfig>> {
     Ok(None)
 }
 
-/// Resolve loop pass limits matching Zen 7 (`default=1`, `max=MAX_LOOP_PASSES` when loop weights
-/// exist unless overridden by `--num-loops` / `ENGINE_ZEN7_MAX_PASSES` / `ENGINE_ZEN6_MAX_PASSES`).
-pub(crate) fn resolve_pass_limits(has_loop_weights: bool) -> Result<Limits> {
-    let read_opt = |names: &[&str]| -> Option<usize> {
-        for name in names {
-            if let Ok(v) = std::env::var(name) {
-                if let Ok(n) = v.trim().parse::<usize>() {
-                    return Some(n);
-                }
-            }
-        }
-        None
-    };
-    let explicit_max = read_opt(&["ENGINE_ZEN6_MAX_PASSES", "ENGINE_ZEN7_MAX_PASSES"]);
-    let explicit_def = read_opt(&["ENGINE_ZEN6_DEFAULT_PASSES", "ENGINE_ZEN7_DEFAULT_PASSES"]);
-    let max = match explicit_max {
-        Some(n) => n,
-        None if has_loop_weights => MAX_LOOP_PASSES,
-        None => 1,
-    };
-    let default = explicit_def.unwrap_or(1);
-    if max > MAX_LOOP_PASSES {
-        hanzo_ml::bail!("requested max_passes={max} exceeds MAX_LOOP_PASSES={MAX_LOOP_PASSES}");
-    }
-    if default == 0 || default > max.max(1) {
-        hanzo_ml::bail!("invalid loop limits: default={default} max={max}");
-    }
-    Ok(Limits { default, max })
-}
-
-/// Resolve per-sequence pass depths for a batch of size `b`, checking against attached capacity.
-pub(crate) fn row_passes(looped: Option<&Zen6Looped>, passes: &[usize], b: usize) -> Result<Vec<usize>> {
-    let default = looped.map_or(1, |l| l.limits.default);
-    let rows = if passes.is_empty() {
-        vec![default; b]
-    } else if passes.len() == b {
-        passes.to_vec()
-    } else {
-        hanzo_ml::bail!("{} pass counts for {b} sequences", passes.len());
-    };
-    let held = looped.map_or(1, |l| l.unroll.passes);
-    if let Some(p) = rows.iter().find(|&&p| p == 0 || p > held) {
-        hanzo_ml::bail!("{p} passes requested; this model holds cache for {held}");
-    }
-    Ok(rows)
-}
-
-/// Build the active adaptive early-exit gate from thread-local step state, if enabled.
-pub(crate) fn adaptive_gate_from_step() -> Option<AdaptiveGateConfig> {
-    if recurrence::step_auto_halt() {
-        Some(match recurrence::step_loop_mode() {
-            LoopMode::Adaptive => AdaptiveGateConfig::from_env(),
-            LoopMode::Fixed => AdaptiveGateConfig::legacy_auto(recurrence::auto_halt_threshold()),
-        })
-    } else {
-        None
-    }
-}
-
-/// Expand per-decoder-layer device assignments across extra pass cache banks.
-pub(crate) fn expand_layer_devices(
-    looped: Option<&Zen6Looped>,
-    base: &[Option<Device>],
-) -> Vec<Option<Device>> {
-    let Some(u) = looped.map(|l| l.unroll) else {
-        return base.to_vec();
-    };
-    let mut out = base.to_vec();
-    for c in u.layers..u.total() {
-        let phys = u.start + (c - u.layers) % u.width();
-        out.push(base.get(phys).cloned().flatten());
-    }
-    out
-}
-
-/// Map each cache layer index `0..total` to its paged-KV ordinal (`Some(kv_idx)` for attention
-/// layers, `None` for recurrent layers), in the exact order of `unroll.expand(is_attn)`.
-pub(crate) fn kv_ordinals(
-    num_layers: usize,
-    unroll: Option<&Unroll>,
-    is_attn: impl Fn(usize) -> bool,
-) -> Vec<Option<usize>> {
-    let total = unroll.map_or(num_layers, |u| u.total());
-    let mut out = vec![None; total];
-    let order: Vec<usize> = match unroll {
-        Some(u) => u.expand(&is_attn),
-        None => (0..num_layers).filter(|&i| is_attn(i)).collect(),
-    };
-    for (ord, cache_idx) in order.into_iter().enumerate() {
-        out[cache_idx] = Some(ord);
-    }
-    out
-}
-
-/// Build an unrolled `HybridCache` covering `unroll.total()` layers (stock + extra pass banks).
-pub(crate) fn build_unrolled_hybrid_cache(
-    unroll: &Unroll,
-    is_attn: impl Fn(usize) -> bool,
-    max_seq_len: usize,
-    recurrent_cfg: RecurrentLayerConfig,
-    device: &Device,
-) -> Result<HybridCache> {
-    let types: Vec<HybridLayerType> = (0..unroll.total())
-        .map(|c| {
-            let phys = if c >= unroll.layers {
-                unroll.start + (c - unroll.layers) % unroll.width()
-            } else {
-                c
-            };
-            if is_attn(phys) {
-                HybridLayerType::Attention
-            } else {
-                HybridLayerType::Recurrent
-            }
-        })
-        .collect();
-    let cfg = HybridCacheConfig::uniform(types, max_seq_len, recurrent_cfg);
-    HybridCache::new(cfg, device)
-        .map_err(|e| hanzo_ml::Error::Msg(format!("Failed to create unrolled hybrid cache: {e}")))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::recurrence::run_observed;
+    use crate::recurrence::{run_observed, Unroll};
 
     #[test]
     fn zen6_loop_loads_verifies_sha_and_clamps_to_9_passes() -> Result<()> {

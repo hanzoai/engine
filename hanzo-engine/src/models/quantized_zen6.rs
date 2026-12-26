@@ -36,6 +36,7 @@ use crate::models::quantized_qwen3_5_moe::{
     QGatedDeltaNet,
 };
 use crate::models::zen7_loop::{Shape as LoopShape, Zen7Loop};
+use crate::models::zen8_loop::{HybridLoop, Zen8Loop};
 use crate::paged_attention::{AttentionImplementation, PagedAttention};
 use crate::pipeline::text_models_inputs_processor::PagedAttentionInputMetadata;
 use crate::pipeline::{extract_logits, EitherCache};
@@ -715,56 +716,24 @@ pub struct ModelWeights {
     zen8_ttt_overlay: std::sync::Mutex<Option<Arc<crate::kv_cache::Zen8TttOverlay>>>,
 }
 
-/// The loop of a loaded model: its weights, the cache layout of its passes, and the pass counts a
-/// request may name.
-struct Looped {
-    mixer: Zen7Loop,
-    unroll: Unroll,
-    limits: Limits,
-}
+/// The loop of a loaded model: its weights (locked `Zen7Loop` or evolvable `Zen8Loop`), the
+/// cache layout of its passes, and the pass counts a request may name.
+type Looped = recurrence::LoopedState<HybridLoop>;
+use recurrence::resolve_pass_limits;
 
-/// Server default and most passes a request may ask for, from the environment (or auto-enabled up
-/// to `MAX_LOOP_PASSES` when `has_loop_weights` is true and no explicit env / `--num-loops` cap
-/// was provided). `default` remains 1 so normal requests pay zero loop compute overhead.
-fn resolve_pass_limits(has_loop_weights: bool) -> Result<Limits> {
-    let read = |name: &str, legacy: &str| -> Result<Option<usize>> {
-        match crate::utils::engine_env_var(name, legacy) {
-            Ok(v) => v
-                .trim()
-                .parse::<usize>()
-                .ok()
-                .filter(|n| *n >= 1)
-                .map(Some)
-                .ok_or_else(|| hanzo_ml::Error::Msg(format!("{name}={v} is not a pass count"))),
-            Err(_) => Ok(None),
-        }
-    };
-    let served = recurrence::served_passes();
-    let default = served
-        .or(read("ENGINE_ZEN7_PASSES", "HANZO_ZEN7_PASSES")?)
-        .unwrap_or(1);
-    let max = served
-        .or(read("ENGINE_ZEN7_MAX_PASSES", "HANZO_ZEN7_MAX_PASSES")?)
-        .unwrap_or_else(|| {
-            if has_loop_weights {
-                crate::models::zen7_loop::MAX_LOOP_PASSES.max(default)
-            } else {
-                default
-            }
-        });
-    if default > max {
-        hanzo_ml::bail!("ENGINE_ZEN7_PASSES={default} exceeds ENGINE_ZEN7_MAX_PASSES={max}");
-    }
-    Ok(Limits { default, max })
-}
-
-/// Whether `cfg` declares a `zen7_loop` block whose weights file is present beside `weights`.
+/// Whether `cfg` declares a `zen8_loop` or `zen7_loop` block whose weights file exists beside
+/// `weights`.
 fn has_loop_weights(cfg: &crate::models::zen6::Config, weights: &[std::path::PathBuf]) -> bool {
-    cfg.zen7_loop.as_ref().is_some_and(|lc| {
+    let file = cfg
+        .zen8_loop
+        .as_ref()
+        .map(|lc| lc.base.weights_file.as_str())
+        .or_else(|| cfg.zen7_loop.as_ref().map(|lc| lc.weights_file.as_str()));
+    file.is_some_and(|wf| {
         weights
             .first()
             .and_then(|w| w.parent())
-            .is_some_and(|dir| dir.join(&lc.weights_file).is_file())
+            .is_some_and(|dir| dir.join(wf).is_file())
     })
 }
 
@@ -1036,19 +1005,20 @@ impl ModelWeights {
         let Some(ngram) = layers[ngram_layer].ngram.as_ref() else {
             hanzo_ml::bail!("layer {ngram_layer} has no n-gram block");
         };
-        let looped = match (&cfg.zen7_loop, limits.max) {
-            (_, 1) => None,
-            (None, max) => hanzo_ml::bail!(
-                "ENGINE_ZEN7_MAX_PASSES={max} but the checkpoint has no zen7_loop block"
+        let looped = match (&cfg.zen8_loop, &cfg.zen7_loop, limits.max) {
+            (_, _, 1) => None,
+            (None, None, max) => hanzo_ml::bail!(
+                "ENGINE_LOOP_MAX_PASSES={max} but the checkpoint has no zen8_loop or zen7_loop block"
             ),
-            (Some(_), max) if max > crate::models::zen7_loop::MAX_LOOP_PASSES => hanzo_ml::bail!(
-                "ENGINE_ZEN7_MAX_PASSES={max} exceeds the maximum supported {} loop passes",
-                crate::models::zen7_loop::MAX_LOOP_PASSES
+            (_, _, max) if max > crate::recurrence::MAX_PASSES => hanzo_ml::bail!(
+                "ENGINE_LOOP_MAX_PASSES={max} exceeds the maximum supported {} loop passes",
+                crate::recurrence::MAX_PASSES
             ),
-            (Some(lc), _) if (lc.core_start..lc.core_end).contains(&ngram_layer) => {
-                hanzo_ml::bail!("the loop span contains the n-gram layer {ngram_layer}")
-            }
-            (Some(lc), max) => {
+            (Some(lc8), _, max) => {
+                let lc = &lc8.base;
+                if (lc.core_start..lc.core_end).contains(&ngram_layer) {
+                    hanzo_ml::bail!("the loop span contains the n-gram layer {ngram_layer}");
+                }
                 let dir = weights
                     .first()
                     .and_then(|w| w.parent())
@@ -1060,9 +1030,43 @@ impl ModelWeights {
                     layers: props.block_count,
                     experts: text.num_experts,
                 };
-                let mixer = Zen7Loop::load(&path, lc, shape, &device)?.with_max_passes(max);
+                let mixer =
+                    HybridLoop::Zen8(Zen8Loop::load(&path, lc8, shape, &device)?.with_max_passes(max));
                 tracing::info!(
-                    "zen7 loop: {} passes held of {}, span {}..{}, weights {} sha256 {}",
+                    "zen8 loop (v{}): {} passes held of {}, span {}..{}, weights {} sha256 {}",
+                    lc8.schema_version,
+                    max,
+                    lc.num_passes,
+                    lc.core_start,
+                    lc.core_end,
+                    path.display(),
+                    mixer.sha256()
+                );
+                Some(Looped {
+                    mixer,
+                    unroll: Unroll::new(props.block_count, lc.core_start, lc.core_end, max)?,
+                    limits,
+                })
+            }
+            (None, Some(lc), max) => {
+                if (lc.core_start..lc.core_end).contains(&ngram_layer) {
+                    hanzo_ml::bail!("the loop span contains the n-gram layer {ngram_layer}");
+                }
+                let dir = weights
+                    .first()
+                    .and_then(|w| w.parent())
+                    .ok_or_else(|| hanzo_ml::Error::msg("no weights to find the loop beside"))?;
+                let path = dir.join(&lc.weights_file);
+                let shape = LoopShape {
+                    streams,
+                    hidden: text.hidden_size,
+                    layers: props.block_count,
+                    experts: text.num_experts,
+                };
+                let mixer =
+                    HybridLoop::Zen7(Zen7Loop::load(&path, lc, shape, &device)?.with_max_passes(max));
+                tracing::info!(
+                    "zen7 loop (locked): {} passes held of {}, span {}..{}, weights {} sha256 {}",
                     max,
                     lc.num_passes,
                     lc.core_start,
@@ -2010,15 +2014,7 @@ impl ModelWeights {
 
     /// Expand per-decoder-layer device placement across any extra loop pass cache banks.
     pub(crate) fn expand_layer_devices(&self, base: &[Option<Device>]) -> Vec<Option<Device>> {
-        let Some(u) = self.looped.as_ref().map(|l| l.unroll) else {
-            return base.to_vec();
-        };
-        let mut out = base.to_vec();
-        for c in u.layers..u.total() {
-            let phys = u.start + (c - u.layers) % u.width();
-            out.push(base.get(phys).cloned().flatten());
-        }
-        out
+        Looped::expand_layer_devices(self.looped.as_ref(), base)
     }
 
     /// SHA-256 hex digest of the attached Zen 7 loop weights, or `None` when single-pass.
@@ -2042,16 +2038,24 @@ impl ModelWeights {
     /// Returns `Ok(false)` when single-pass (`limits.max <= 1`, zero overhead), `Ok(true)` when a
     /// loop sidecar is loaded and its per-pass KV/QSA/GDN banks are wired, or `Err` when multi-pass
     /// was requested without a valid sidecar.
+    /// Active loop family kind (`"zen7"` locked or `"zen8"` evolvable), or `None` when unlooped.
+    pub fn loop_kind(&self) -> Option<&'static str> {
+        self.looped.as_ref().map(|l| l.mixer.kind())
+    }
+
+    /// Discover and attach a sibling `zen8_loop` (evolvable) or `zen7_loop` (locked) sidecar from
+    /// `dir` using the active pass limits (`resolve_pass_limits`), expanding the hybrid cache.
     pub fn attach_loop_from_dir(&mut self, dir: &std::path::Path) -> Result<bool> {
-        let has_sidecar = self
-            .gguf_loop_shape()
-            .ok()
-            .and_then(|shape| {
-                crate::models::zen7_loop::discover_in_dir(dir, &shape)
+        let has_sidecar = self.gguf_loop_shape().ok().is_some_and(|shape| {
+            crate::models::zen8_loop::discover_in_dir(dir, &shape)
+                .ok()
+                .flatten()
+                .is_some_and(|lc| dir.join(&lc.base.weights_file).is_file())
+                || crate::models::zen7_loop::discover_in_dir(dir, &shape)
                     .ok()
                     .flatten()
-            })
-            .is_some_and(|lc| dir.join(&lc.weights_file).is_file());
+                    .is_some_and(|lc| dir.join(&lc.weights_file).is_file())
+        });
         let limits = resolve_pass_limits(has_sidecar)?;
         self.attach_loop_from_dir_with_limits(dir, limits)
     }
@@ -2066,9 +2070,13 @@ impl ModelWeights {
             return Ok(false);
         }
         let shape = self.gguf_loop_shape()?;
+        if let Some(lc8) = crate::models::zen8_loop::discover_in_dir(dir, &shape)? {
+            let path = dir.join(&lc8.base.weights_file);
+            return self.attach_zen8_loop_with_config(&path, &lc8, shape, limits);
+        }
         let Some(lc) = crate::models::zen7_loop::discover_in_dir(dir, &shape)? else {
             hanzo_ml::bail!(
-                "ENGINE_ZEN7_MAX_PASSES={} but no zen7_loop config found in {}",
+                "ENGINE_LOOP_MAX_PASSES={} but no zen8_loop or zen7_loop config found in {}",
                 limits.max,
                 dir.display()
             );
@@ -2077,8 +2085,8 @@ impl ModelWeights {
         self.attach_loop_with_config(&path, &lc, shape, limits)
     }
 
-    /// Attach an explicit Zen 7 loop weights `.safetensors` file (or a directory containing one)
-    /// onto a GGUF-loaded model with explicit [`Limits`].
+    /// Attach an explicit Zen 8 or Zen 7 loop weights `.safetensors` file (or a directory
+    /// containing one) onto a GGUF-loaded model with explicit [`Limits`].
     ///
     /// Preserves single-slot eager cache state if a single slot was already initialized (for
     /// example after [`crate::load_zen7_gguf_for_compile`]).
@@ -2094,10 +2102,14 @@ impl ModelWeights {
             return Ok(false);
         }
         let shape = self.gguf_loop_shape()?;
+        if let Some(lc8) = crate::models::zen8_loop::discover_for_weights_file(weights_path, &shape)?
+        {
+            return self.attach_zen8_loop_with_config(weights_path, &lc8, shape, limits);
+        }
         let Some(lc) = crate::models::zen7_loop::discover_for_weights_file(weights_path, &shape)?
         else {
             hanzo_ml::bail!(
-                "ENGINE_ZEN7_MAX_PASSES={} but no zen7_loop config found for {}",
+                "ENGINE_LOOP_MAX_PASSES={} but no zen8_loop or zen7_loop config found for {}",
                 limits.max,
                 weights_path.display()
             );
@@ -2107,10 +2119,10 @@ impl ModelWeights {
 
     fn gguf_loop_shape(&self) -> Result<LoopShape> {
         let Some(props) = self.gguf_props.as_ref() else {
-            hanzo_ml::bail!("attach_loop_from_dir is only for GGUF-loaded Zen 7 models");
+            hanzo_ml::bail!("attach_loop_from_dir is only for GGUF-loaded Zen 7/8 models");
         };
         let experts = props.num_experts.ok_or_else(|| {
-            hanzo_ml::Error::msg("zen7 loop requires an MoE model with expert_count")
+            hanzo_ml::Error::msg("zen7/zen8 loop requires an MoE model with expert_count")
         })?;
         Ok(LoopShape {
             streams: self.streams,
@@ -2120,28 +2132,26 @@ impl ModelWeights {
         })
     }
 
-    fn attach_loop_with_config(
-        &mut self,
-        path: &std::path::Path,
+    fn validate_gguf_loop_limits(
+        &self,
         lc: &crate::models::zen7_loop::LoopConfig,
-        shape: LoopShape,
         limits: Limits,
-    ) -> Result<bool> {
-        let Some(props) = self.gguf_props.as_ref() else {
-            hanzo_ml::bail!("attach_loop_from_dir is only for GGUF-loaded Zen 7 models");
-        };
+    ) -> Result<()> {
+        if self.gguf_props.is_none() {
+            hanzo_ml::bail!("attach_loop_from_dir is only for GGUF-loaded Zen 7/8 models");
+        }
         if limits.default == 0 || limits.default > limits.max {
             hanzo_ml::bail!(
-                "invalid zen7 loop limits: default={} exceeds max={}",
+                "invalid loop limits: default={} exceeds max={}",
                 limits.default,
                 limits.max
             );
         }
-        if limits.max > crate::models::zen7_loop::MAX_LOOP_PASSES {
+        if limits.max > crate::recurrence::MAX_PASSES {
             hanzo_ml::bail!(
-                "ENGINE_ZEN7_MAX_PASSES={} exceeds the maximum supported {} loop passes",
+                "ENGINE_LOOP_MAX_PASSES={} exceeds the maximum supported {} loop passes",
                 limits.max,
-                crate::models::zen7_loop::MAX_LOOP_PASSES
+                crate::recurrence::MAX_PASSES
             );
         }
         if (lc.core_start..lc.core_end).contains(&self.ngram_layer) {
@@ -2150,7 +2160,47 @@ impl ModelWeights {
                 self.ngram_layer
             );
         }
-        let mixer = Zen7Loop::load(path, lc, shape, &self.device)?.with_max_passes(limits.max);
+        Ok(())
+    }
+
+    fn attach_zen8_loop_with_config(
+        &mut self,
+        path: &std::path::Path,
+        lc8: &crate::models::zen8_loop::Zen8LoopConfig,
+        shape: LoopShape,
+        limits: Limits,
+    ) -> Result<bool> {
+        self.validate_gguf_loop_limits(&lc8.base, limits)?;
+        let mixer = HybridLoop::Zen8(
+            Zen8Loop::load(path, lc8, shape, &self.device)?.with_max_passes(limits.max),
+        );
+        self.install_gguf_loop(path, mixer, &lc8.base, limits)
+    }
+
+    fn attach_loop_with_config(
+        &mut self,
+        path: &std::path::Path,
+        lc: &crate::models::zen7_loop::LoopConfig,
+        shape: LoopShape,
+        limits: Limits,
+    ) -> Result<bool> {
+        self.validate_gguf_loop_limits(lc, limits)?;
+        let mixer = HybridLoop::Zen7(
+            Zen7Loop::load(path, lc, shape, &self.device)?.with_max_passes(limits.max),
+        );
+        self.install_gguf_loop(path, mixer, lc, limits)
+    }
+
+    fn install_gguf_loop(
+        &mut self,
+        path: &std::path::Path,
+        mixer: HybridLoop,
+        lc: &crate::models::zen7_loop::LoopConfig,
+        limits: Limits,
+    ) -> Result<bool> {
+        let Some(props) = self.gguf_props.as_ref() else {
+            hanzo_ml::bail!("attach_loop_from_dir is only for GGUF-loaded Zen 7/8 models");
+        };
         let unroll = Unroll::new(props.block_count, lc.core_start, lc.core_end, limits.max)?;
         let cache_layers = unroll.total();
         let attention = |i: usize| matches!(self.layers[i].mix, LayerImpl::FullAttention(_));
@@ -2205,7 +2255,8 @@ impl ModelWeights {
             );
         }
         tracing::info!(
-            "zen7 loop (gguf): {} passes held of {}, span {}..{}, weights {} sha256 {}",
+            "{} loop (gguf): {} passes held of {}, span {}..{}, weights {} sha256 {}",
+            mixer.kind(),
             limits.max,
             lc.num_passes,
             lc.core_start,
@@ -3201,10 +3252,7 @@ impl ModelWeights {
     /// Effective recurrence pass count for single-sequence decode graph keying.
     #[allow(dead_code)]
     pub(crate) fn effective_decode_passes(&self, passes: &[usize]) -> usize {
-        passes
-            .first()
-            .copied()
-            .unwrap_or_else(|| self.looped.as_ref().map_or(1, |l| l.limits.default))
+        Looped::effective_decode_passes(self.looped.as_ref(), passes)
     }
 
     /// Single-token decode forward for CUDA/ROCm graph capture, taking precomputed `ngram_embed`
@@ -3467,19 +3515,7 @@ impl ModelWeights {
 
     /// Passes each of `b` rows runs: the request's, else the server default.
     fn row_passes(&self, passes: &[usize], b: usize) -> Result<Vec<usize>> {
-        let default = self.looped.as_ref().map_or(1, |l| l.limits.default);
-        let rows = if passes.is_empty() {
-            vec![default; b]
-        } else if passes.len() == b {
-            passes.to_vec()
-        } else {
-            hanzo_ml::bail!("{} pass counts for {b} sequences", passes.len());
-        };
-        let held = self.looped.as_ref().map_or(1, |l| l.unroll.passes);
-        if let Some(p) = rows.iter().find(|&&p| p == 0 || p > held) {
-            hanzo_ml::bail!("{p} passes requested; this model holds cache for {held}");
-        }
-        Ok(rows)
+        Looped::row_passes(self.looped.as_ref(), passes, b)
     }
 
     fn kind(&self, l: usize) -> recurrence::Kind {
@@ -3515,29 +3551,12 @@ impl ModelWeights {
         let resume = step.kv_layer;
         let tokens = (anchor.dim(0)? * anchor.dim(1)?) as u64;
         let top = rows.iter().copied().max().unwrap_or(1);
-        let step_mode = recurrence::step_loop_mode();
         let policy_early_halt = if recurrence::step_observe() {
             crate::policy::active_early_halt_rms()
         } else {
             None
         };
-        let adaptive_gate = if let Some(epsilon) = policy_early_halt {
-            Some(recurrence::AdaptiveGateConfig {
-                epsilon,
-                allow_pass0_exit: step_mode == recurrence::LoopMode::Adaptive,
-                logit_margin_threshold: None,
-                logit_entropy_threshold: None,
-            })
-        } else if recurrence::step_auto_halt() {
-            Some(match step_mode {
-                recurrence::LoopMode::Adaptive => recurrence::AdaptiveGateConfig::from_env(),
-                recurrence::LoopMode::Fixed => {
-                    recurrence::AdaptiveGateConfig::legacy_auto(recurrence::auto_halt_threshold())
-                }
-            })
-        } else {
-            None
-        };
+        let adaptive_gate = recurrence::adaptive_gate_from_step(policy_early_halt);
         let (states, mut trace) = recurrence::run_observed_adaptive(
             Some(&lp.mixer),
             u,

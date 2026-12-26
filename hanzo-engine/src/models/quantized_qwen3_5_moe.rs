@@ -5482,7 +5482,7 @@ pub struct ModelWeights {
     props: PropsGGUF,
     recurrent_cfg: RecurrentLayerConfig,
     kv_ordinals: Vec<Option<usize>>,
-    looped: Option<crate::models::zen6_loop::Zen6Looped>,
+    looped: Option<crate::recurrence::LoopedState<crate::models::zen6_loop::Zen6Loop>>,
     paged_meta: Option<
         crate::paged_attention::KvLayers<crate::paged_attention::ModelConfigMetadata>,
     >,
@@ -5741,7 +5741,7 @@ impl ModelConfig::FromGGUF for ModelWeights {
             HybridCache::new(hybrid_cache_config, device)
                 .map_err(|e| hanzo_ml::Error::Msg(format!("Failed to create hybrid cache: {e}")))?,
         ));
-        let kv_ordinals = crate::models::zen6_loop::kv_ordinals(layer_types.len(), None, |i| {
+        let kv_ordinals = crate::recurrence::kv_ordinals(layer_types.len(), None, |i| {
             matches!(layer_types[i], LayerType::FullAttention)
         });
 
@@ -5784,10 +5784,11 @@ impl ModelWeights {
         if !path.is_file() {
             return Ok(false);
         }
-        let limits = crate::models::zen6_loop::resolve_pass_limits(true)?;
+        let limits = crate::recurrence::resolve_pass_limits(true)?;
         self.attach_loop_with_config(&path, &lc, limits)
     }
 
+    #[allow(dead_code)]
     pub fn attach_loop_from_dir_with_limits(
         &mut self,
         dir: &std::path::Path,
@@ -5829,7 +5830,7 @@ impl ModelWeights {
             limits.max,
         )?;
         let is_attn = |i: usize| matches!(self.layer_types[i], LayerType::FullAttention);
-        let hybrid = crate::models::zen6_loop::build_unrolled_hybrid_cache(
+        let hybrid = crate::recurrence::build_unrolled_hybrid_cache(
             &unroll,
             is_attn,
             self.max_seq_len,
@@ -5839,7 +5840,7 @@ impl ModelWeights {
         self.cache = EitherCache::Hybrid(Arc::new(Mutex::new(hybrid)));
         let attention_layers = unroll.expand(&is_attn);
         self.kv_ordinals =
-            crate::models::zen6_loop::kv_ordinals(self.layers.len(), Some(&unroll), is_attn);
+            crate::recurrence::kv_ordinals(self.layers.len(), Some(&unroll), is_attn);
         self.paged_meta = Some(crate::paged_attention::KvLayers::new(
             crate::paged_attention::ModelConfigMetadata {
                 max_seq_len: self.props.max_seq_len,
@@ -5863,7 +5864,7 @@ impl ModelWeights {
             limits.max,
             unroll.total()
         );
-        self.looped = Some(crate::models::zen6_loop::Zen6Looped {
+        self.looped = Some(crate::recurrence::LoopedState {
             mixer,
             unroll,
             limits,
@@ -5883,11 +5884,9 @@ impl ModelWeights {
         self.looped.as_ref().map(|l| l.mixer.span_layers())
     }
 
+    #[allow(dead_code)]
     pub(crate) fn effective_decode_passes(&self, passes: &[usize]) -> usize {
-        passes
-            .first()
-            .copied()
-            .unwrap_or_else(|| self.looped.as_ref().map_or(1, |l| l.limits.default))
+        crate::recurrence::LoopedState::effective_decode_passes(self.looped.as_ref(), passes)
     }
 
     pub(crate) fn paged_meta(
@@ -5897,9 +5896,10 @@ impl ModelWeights {
     }
 
     pub(crate) fn expand_layer_devices(&self, base: &[Option<Device>]) -> Vec<Option<Device>> {
-        crate::models::zen6_loop::expand_layer_devices(self.looped.as_ref(), base)
+        crate::recurrence::LoopedState::expand_layer_devices(self.looped.as_ref(), base)
     }
 
+    #[allow(dead_code)]
     pub fn forward(
         &self,
         input_ids: &Tensor,
@@ -5992,7 +5992,7 @@ impl ModelWeights {
 
         let capture_layers = self.spec_capture.layers_for(b_sz);
         let mut captured: Vec<Tensor> = Vec::with_capacity(capture_layers.len());
-        let rows = crate::models::zen6_loop::row_passes(self.looped.as_ref(), passes, b_sz)?;
+        let rows = crate::recurrence::LoopedState::row_passes(self.looped.as_ref(), passes, b_sz)?;
         let top = rows.iter().copied().max().unwrap_or(1);
 
         let mut run_layer = |layer_idx: usize,
@@ -6205,7 +6205,7 @@ impl ModelWeights {
             for i in 0..u.start {
                 x = run_layer(i, i, true, x)?;
             }
-            let adaptive_gate = crate::models::zen6_loop::adaptive_gate_from_step();
+            let adaptive_gate = crate::recurrence::adaptive_gate_from_step(None);
             let (states, mut trace) = crate::recurrence::run_observed_adaptive(
                 Some(&lp.mixer),
                 u,
@@ -6234,21 +6234,10 @@ impl ModelWeights {
                 x = run_layer(i, i, true, x)?;
             }
             if let Some(t0) = observe_t0 {
-                crate::recurrence::record_step_trace(crate::recurrence::StepLapTrace {
-                    passes_requested: 1,
-                    passes_executed: 1,
-                    halted_early: false,
-                    adaptive_mode: crate::recurrence::step_loop_mode()
-                        == crate::recurrence::LoopMode::Adaptive,
-                    halt_threshold: None,
-                    trained_passes: self.looped.as_ref().map(|l| l.mixer.trained_passes()),
-                    laps: vec![crate::recurrence::LapStat {
-                        pass: 0,
-                        delta_rms: None,
-                        cosine_sim: None,
-                        duration_ms: t0.elapsed().as_secs_f32() * 1000.0,
-                    }],
-                });
+                crate::recurrence::record_single_pass_trace(
+                    self.looped.as_ref().map(|l| l.mixer.trained_passes()),
+                    t0,
+                );
             }
         }
         if !capture_layers.is_empty() {
