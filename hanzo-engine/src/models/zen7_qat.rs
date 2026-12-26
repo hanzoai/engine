@@ -500,10 +500,26 @@ impl LoadedTeacherExample {
 
 /// Format a user prompt with Zen 7 / Qwen4 canonical `enable_thinking=false` chat template.
 pub fn format_zen7_chat_prompt(system: Option<&str>, user_prompt: &str) -> String {
-    let mut out = String::from("<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n");
+    let mut out = String::from("<|im_start|>system\nReasoning effort is set to off.");
     if let Some(sys) = system.map(str::trim).filter(|s| !s.is_empty()) {
-        out.push_str("<|im_start|>system\n");
-        out.push_str(sys);
+        if sys.starts_with("# Tools") {
+            if let Some((tools_part, rest_sys)) = sys.split_once("\n\nYou are ") {
+                out.push_str("\n\n");
+                out.push_str(tools_part.trim_end());
+                out.push_str("<|im_end|>\n<|im_start|>system\nYou are ");
+                out.push_str(rest_sys);
+                out.push_str("<|im_end|>\n");
+            } else {
+                out.push_str("\n\n");
+                out.push_str(sys);
+                out.push_str("<|im_end|>\n");
+            }
+        } else {
+            out.push_str("<|im_end|>\n<|im_start|>system\n");
+            out.push_str(sys);
+            out.push_str("<|im_end|>\n");
+        }
+    } else {
         out.push_str("<|im_end|>\n");
     }
     out.push_str("<|im_start|>user\n");
