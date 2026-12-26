@@ -637,6 +637,11 @@ mod tests {
             linear_num_key_heads: None,
             linear_num_value_heads: None,
             linear_value_head_dim: None,
+            num_experts: None,
+            num_experts_per_tok: None,
+            moe_intermediate_size: None,
+            shared_expert_intermediate_size: None,
+            norm_topk_prob: None,
         }
     }
 

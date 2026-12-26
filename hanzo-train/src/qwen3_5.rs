@@ -16,7 +16,9 @@
 //! - Supports `forward_base()` (LoRA OFF, QAT OFF) for **zero-extra-VRAM self-teacher**
 //!   BF16 -> STE `PTQ1_0` / `AFQ2` / `Int4` QAT recovery!
 
-use hanzo_ml::{DType, Device, Module, Result, Tensor, D};
+use std::collections::BTreeMap;
+
+use hanzo_ml::{DType, Device, IndexOp, Module, Result, Tensor, D};
 use hanzo_nn::{rotary_emb, Embedding, Init, Linear, RmsNorm, VarMap};
 
 use crate::config::ModelConfig;
@@ -358,9 +360,104 @@ impl Qwen35Mlp {
     }
 }
 
+struct Qwen35Moe {
+    gate: Linear,
+    experts_gate_up: Tensor,
+    experts_down: Tensor,
+    shared_expert: Qwen35Mlp,
+    shared_expert_gate: Linear,
+    top_k: usize,
+    moe_intermediate_size: usize,
+    norm_topk_prob: bool,
+}
+
+impl Qwen35Moe {
+    fn forward(&self, xs: &Tensor, base_only: bool) -> Result<Tensor> {
+        let (b, l, h) = xs.dims3()?;
+        let dtype = xs.dtype();
+        let dev = xs.device();
+        let n = b * l;
+
+        // Shared expert branch (differentiable through LoRA + input `xs`).
+        let sh_out = self.shared_expert.forward(xs, base_only)?;
+        let sh_gate = sigmoid(&self.shared_expert_gate.forward(xs)?)?.to_dtype(dtype)?;
+        let sh_gated = sh_out.broadcast_mul(&sh_gate)?;
+
+        // Routed expert branch (frozen expert weights, differentiable wrt `xs` & routing probs).
+        let xs_2d = xs.reshape((n, h))?;
+        let logits = self.gate.forward(&xs_2d)?.to_dtype(DType::F32)?;
+        let probs = hanzo_nn::ops::softmax(&logits, D::Minus1)?; // (n, E)
+        let probs_vec = probs.detach().to_vec2::<f32>()?;
+        let k = self.top_k;
+
+        let mut idx_flat: Vec<u32> = Vec::with_capacity(n * k);
+        let mut by_expert: BTreeMap<usize, (Vec<u32>, Vec<u32>)> = BTreeMap::new();
+        for (tok, row) in probs_vec.iter().enumerate() {
+            let mut ranked: Vec<(usize, f32)> = row.iter().copied().enumerate().collect();
+            ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+            for (slot, &(exp_id, _)) in ranked.iter().take(k).enumerate() {
+                idx_flat.push(exp_id as u32);
+                let entry = by_expert.entry(exp_id).or_default();
+                entry.0.push(tok as u32);
+                entry.1.push((tok * k + slot) as u32);
+            }
+        }
+
+        let idx_tensor = Tensor::from_vec(idx_flat, (n, k), dev)?;
+        let mut top_w = probs.gather(&idx_tensor, 1)?; // (n, k) F32
+        if self.norm_topk_prob {
+            let denom = (top_w.sum_keepdim(1)? + 1e-9)?;
+            top_w = top_w.broadcast_div(&denom)?;
+        }
+        let top_w_flat = top_w.reshape((n * k,))?;
+
+        let ff = self.moe_intermediate_size;
+        let mut routed_acc = Tensor::zeros((n, h), dtype, dev)?;
+        for (exp_id, (toks, slots)) in by_expert {
+            let m = toks.len();
+            let tok_ids = Tensor::from_vec(toks, (m,), dev)?;
+            let slot_ids = Tensor::from_vec(slots, (m,), dev)?;
+
+            let x_e = xs_2d.index_select(&tok_ids, 0)?; // (m, h)
+            let w_gu = self.experts_gate_up.i(exp_id)?; // (2*ff, h)
+            let w_dn = self.experts_down.i(exp_id)?; // (h, ff)
+
+            let gu = x_e.matmul(&w_gu.t()?)?; // (m, 2*ff)
+            let g = gu.narrow(1, 0, ff)?;
+            let u = gu.narrow(1, ff, ff)?;
+            let act = (hanzo_nn::ops::silu(&g)? * u)?; // (m, ff)
+            let y_e = act.matmul(&w_dn.t()?)?; // (m, h)
+
+            let w_e = top_w_flat
+                .index_select(&slot_ids, 0)?
+                .reshape((m, 1))?
+                .to_dtype(dtype)?;
+            let y_e = y_e.broadcast_mul(&w_e)?;
+            routed_acc = routed_acc.index_add(&tok_ids, &y_e, 0)?;
+        }
+
+        let routed_3d = routed_acc.reshape((b, l, h))?;
+        sh_gated + routed_3d
+    }
+}
+
+enum Qwen35FeedForward {
+    Dense(Qwen35Mlp),
+    Moe(Qwen35Moe),
+}
+
+impl Qwen35FeedForward {
+    fn forward(&self, xs: &Tensor, base_only: bool) -> Result<Tensor> {
+        match self {
+            Self::Dense(mlp) => mlp.forward(xs, base_only),
+            Self::Moe(moe) => moe.forward(xs, base_only),
+        }
+    }
+}
+
 struct Qwen35Layer {
     mixer: Qwen35Mixer,
-    mlp: Qwen35Mlp,
+    mlp: Qwen35FeedForward,
     input_ln: RmsNorm,
     post_ln: RmsNorm,
 }
@@ -675,37 +772,128 @@ impl Qwen35LoraModel {
                 Qwen35Mixer::Full(attn)
             };
 
-            let mlp = Qwen35Mlp {
-                gate_proj: make_linear_q35(
-                    weights,
-                    varmap,
-                    lora,
-                    &format!("{p}.mlp.gate_proj"),
-                    "gate_proj",
-                    cfg.hidden_size,
-                    cfg.intermediate_size,
-                    &mut adapters,
-                )?,
-                up_proj: make_linear_q35(
-                    weights,
-                    varmap,
-                    lora,
-                    &format!("{p}.mlp.up_proj"),
-                    "up_proj",
-                    cfg.hidden_size,
-                    cfg.intermediate_size,
-                    &mut adapters,
-                )?,
-                down_proj: make_linear_q35(
-                    weights,
-                    varmap,
-                    lora,
-                    &format!("{p}.mlp.down_proj"),
-                    "down_proj",
-                    cfg.intermediate_size,
-                    cfg.hidden_size,
-                    &mut adapters,
-                )?,
+            let mlp = if cfg.is_moe() {
+                let num_experts = cfg.num_experts.unwrap_or(0);
+                let top_k = cfg.num_experts_per_tok.unwrap_or(8);
+                let ff = cfg.moe_intermediate_size.unwrap_or(cfg.intermediate_size);
+                let sh_ff = cfg.effective_shared_expert_intermediate_size();
+                let h = cfg.hidden_size;
+
+                let gate = Linear::new(weights.get(&format!("{p}.mlp.gate.weight"))?, None);
+                let shared_expert_gate = Linear::new(
+                    weights.get(&format!("{p}.mlp.shared_expert_gate.weight"))?,
+                    None,
+                );
+
+                let raw_gu = weights.get(&format!("{p}.mlp.experts.gate_up_proj"))?;
+                let raw_dn = weights.get(&format!("{p}.mlp.experts.down_proj"))?;
+                let (e_gu, gu1, gu2) = raw_gu.dims3()?;
+                let (e_dn, dn1, dn2) = raw_dn.dims3()?;
+                if e_gu != num_experts || e_dn != num_experts {
+                    hanzo_ml::bail!(
+                        "{p}.mlp.experts: expected {num_experts} experts, got gate_up={:?}, down={:?}",
+                        raw_gu.dims(),
+                        raw_dn.dims()
+                    );
+                }
+                let experts_gate_up = if gu1 == 2 * ff && gu2 == h {
+                    raw_gu
+                } else if gu1 == h && gu2 == 2 * ff {
+                    raw_gu.transpose(1, 2)?.contiguous()?
+                } else {
+                    hanzo_ml::bail!(
+                        "{p}.mlp.experts.gate_up_proj: unexpected shape {:?}, expected [{num_experts}, {}, {h}] or [{num_experts}, {h}, {}]",
+                        raw_gu.dims(),
+                        2 * ff,
+                        2 * ff
+                    );
+                };
+                let experts_down = if dn1 == h && dn2 == ff {
+                    raw_dn
+                } else if dn1 == ff && dn2 == h {
+                    raw_dn.transpose(1, 2)?.contiguous()?
+                } else {
+                    hanzo_ml::bail!(
+                        "{p}.mlp.experts.down_proj: unexpected shape {:?}, expected [{num_experts}, {h}, {ff}] or [{num_experts}, {ff}, {h}]",
+                        raw_dn.dims()
+                    );
+                };
+
+                let shared_expert = Qwen35Mlp {
+                    gate_proj: make_linear_q35(
+                        weights,
+                        varmap,
+                        lora,
+                        &format!("{p}.mlp.shared_expert.gate_proj"),
+                        "gate_proj",
+                        h,
+                        sh_ff,
+                        &mut adapters,
+                    )?,
+                    up_proj: make_linear_q35(
+                        weights,
+                        varmap,
+                        lora,
+                        &format!("{p}.mlp.shared_expert.up_proj"),
+                        "up_proj",
+                        h,
+                        sh_ff,
+                        &mut adapters,
+                    )?,
+                    down_proj: make_linear_q35(
+                        weights,
+                        varmap,
+                        lora,
+                        &format!("{p}.mlp.shared_expert.down_proj"),
+                        "down_proj",
+                        sh_ff,
+                        h,
+                        &mut adapters,
+                    )?,
+                };
+                Qwen35FeedForward::Moe(Qwen35Moe {
+                    gate,
+                    experts_gate_up,
+                    experts_down,
+                    shared_expert,
+                    shared_expert_gate,
+                    top_k,
+                    moe_intermediate_size: ff,
+                    norm_topk_prob: cfg.norm_topk_prob.unwrap_or(true),
+                })
+            } else {
+                Qwen35FeedForward::Dense(Qwen35Mlp {
+                    gate_proj: make_linear_q35(
+                        weights,
+                        varmap,
+                        lora,
+                        &format!("{p}.mlp.gate_proj"),
+                        "gate_proj",
+                        cfg.hidden_size,
+                        cfg.intermediate_size,
+                        &mut adapters,
+                    )?,
+                    up_proj: make_linear_q35(
+                        weights,
+                        varmap,
+                        lora,
+                        &format!("{p}.mlp.up_proj"),
+                        "up_proj",
+                        cfg.hidden_size,
+                        cfg.intermediate_size,
+                        &mut adapters,
+                    )?,
+                    down_proj: make_linear_q35(
+                        weights,
+                        varmap,
+                        lora,
+                        &format!("{p}.mlp.down_proj"),
+                        "down_proj",
+                        cfg.intermediate_size,
+                        cfg.hidden_size,
+                        &mut adapters,
+                    )?,
+                })
             };
             let input_ln = centered_rmsnorm(
                 weights.get(&format!("{p}.input_layernorm.weight"))?,
@@ -865,6 +1053,11 @@ mod tests {
             linear_num_key_heads: Some(2),
             linear_num_value_heads: Some(4),
             linear_value_head_dim: Some(8),
+            num_experts: None,
+            num_experts_per_tok: None,
+            moe_intermediate_size: None,
+            shared_expert_intermediate_size: None,
+            norm_topk_prob: None,
         };
 
         let mut m: HashMap<String, Tensor> = HashMap::new();
@@ -1018,5 +1211,233 @@ mod tests {
             report.sft.final_loss
         );
         assert!(dir.path().join("out/delta_f32.safetensors").exists());
+    }
+
+    #[test]
+    fn qwen3_5_moe_shared_expert_and_attn_lora_distills_cleanly() {
+        let dev = Device::Cpu;
+        let dtype = DType::F32;
+        let cfg = ModelConfig {
+            model_type: Some("qwen3_5_moe".into()),
+            vocab_size: 32,
+            hidden_size: 32,
+            intermediate_size: 0,
+            num_hidden_layers: 2,
+            num_attention_heads: 4,
+            num_key_value_heads: Some(2),
+            head_dim: Some(8),
+            rms_norm_eps: 1e-6,
+            rope_theta: 10000.0,
+            max_position_embeddings: 64,
+            tie_word_embeddings: false,
+            layer_types: vec!["linear_attention".into(), "full_attention".into()],
+            full_attention_interval: Some(2),
+            attn_output_gate: true,
+            partial_rotary_factor: Some(0.5),
+            rope_parameters: Some(RopeParameters {
+                rope_theta: Some(1_000_000.0),
+                partial_rotary_factor: Some(0.5),
+            }),
+            linear_conv_kernel_dim: Some(4),
+            linear_key_head_dim: Some(8),
+            linear_num_key_heads: Some(2),
+            linear_num_value_heads: Some(4),
+            linear_value_head_dim: Some(8),
+            num_experts: Some(4),
+            num_experts_per_tok: Some(2),
+            moe_intermediate_size: Some(16),
+            shared_expert_intermediate_size: Some(16),
+            norm_topk_prob: Some(true),
+        };
+
+        let mut m: HashMap<String, Tensor> = HashMap::new();
+        let root = "model.language_model";
+        m.insert(
+            format!("{root}.embed_tokens.weight"),
+            Tensor::randn(0f32, 0.5f32, (32, 32), &dev).unwrap(),
+        );
+        m.insert(
+            "lm_head.weight".into(),
+            Tensor::randn(0f32, 0.5f32, (32, 32), &dev).unwrap(),
+        );
+        m.insert(
+            format!("{root}.norm.weight"),
+            Tensor::zeros((32,), dtype, &dev).unwrap(),
+        );
+
+        let put = |map: &mut HashMap<String, Tensor>, name: String, out: usize, inp: usize| {
+            map.insert(
+                name,
+                Tensor::randn(0f32, 0.15f32, (out, inp), &dev).unwrap(),
+            );
+        };
+
+        // Layer 0: GDN linear_attention + MoE
+        let l0 = format!("{root}.layers.0");
+        m.insert(
+            format!("{l0}.input_layernorm.weight"),
+            Tensor::zeros((32,), dtype, &dev).unwrap(),
+        );
+        m.insert(
+            format!("{l0}.post_attention_layernorm.weight"),
+            Tensor::zeros((32,), dtype, &dev).unwrap(),
+        );
+        put(&mut m, format!("{l0}.linear_attn.in_proj_qkv.weight"), 64, 32);
+        put(&mut m, format!("{l0}.linear_attn.in_proj_z.weight"), 32, 32);
+        put(&mut m, format!("{l0}.linear_attn.in_proj_b.weight"), 4, 32);
+        put(&mut m, format!("{l0}.linear_attn.in_proj_a.weight"), 4, 32);
+        put(&mut m, format!("{l0}.linear_attn.out_proj.weight"), 32, 32);
+        m.insert(
+            format!("{l0}.linear_attn.conv1d.weight"),
+            Tensor::randn(0f32, 0.1f32, (64, 1, 4), &dev).unwrap(),
+        );
+        m.insert(
+            format!("{l0}.linear_attn.A_log"),
+            Tensor::zeros((4,), dtype, &dev).unwrap(),
+        );
+        m.insert(
+            format!("{l0}.linear_attn.dt_bias"),
+            Tensor::zeros((4,), dtype, &dev).unwrap(),
+        );
+        m.insert(
+            format!("{l0}.linear_attn.norm.weight"),
+            Tensor::ones((8,), dtype, &dev).unwrap(),
+        );
+
+        // Layer 1: Gated full_attention + MoE
+        let l1 = format!("{root}.layers.1");
+        m.insert(
+            format!("{l1}.input_layernorm.weight"),
+            Tensor::zeros((32,), dtype, &dev).unwrap(),
+        );
+        m.insert(
+            format!("{l1}.post_attention_layernorm.weight"),
+            Tensor::zeros((32,), dtype, &dev).unwrap(),
+        );
+        put(&mut m, format!("{l1}.self_attn.q_proj.weight"), 64, 32);
+        put(&mut m, format!("{l1}.self_attn.k_proj.weight"), 16, 32);
+        put(&mut m, format!("{l1}.self_attn.v_proj.weight"), 16, 32);
+        put(&mut m, format!("{l1}.self_attn.o_proj.weight"), 32, 32);
+        m.insert(
+            format!("{l1}.self_attn.q_norm.weight"),
+            Tensor::zeros((8,), dtype, &dev).unwrap(),
+        );
+        m.insert(
+            format!("{l1}.self_attn.k_norm.weight"),
+            Tensor::zeros((8,), dtype, &dev).unwrap(),
+        );
+
+        // Populate MoE tensors for both layers (Layer 0 canonical layout, Layer 1 transposed layout)
+        for (idx, lp) in [&l0, &l1].iter().enumerate() {
+            put(&mut m, format!("{lp}.mlp.gate.weight"), 4, 32);
+            put(&mut m, format!("{lp}.mlp.shared_expert_gate.weight"), 1, 32);
+            if idx == 0 {
+                m.insert(
+                    format!("{lp}.mlp.experts.gate_up_proj"),
+                    Tensor::randn(0f32, 0.1f32, (4, 32, 32), &dev).unwrap(),
+                );
+                m.insert(
+                    format!("{lp}.mlp.experts.down_proj"),
+                    Tensor::randn(0f32, 0.1f32, (4, 32, 16), &dev).unwrap(),
+                );
+            } else {
+                // Transposed [E, H, 2*ff] / [E, ff, H] layout
+                m.insert(
+                    format!("{lp}.mlp.experts.gate_up_proj"),
+                    Tensor::randn(0f32, 0.1f32, (4, 32, 32), &dev).unwrap(),
+                );
+                m.insert(
+                    format!("{lp}.mlp.experts.down_proj"),
+                    Tensor::randn(0f32, 0.1f32, (4, 16, 32), &dev).unwrap(),
+                );
+            }
+            put(&mut m, format!("{lp}.mlp.shared_expert.gate_proj.weight"), 16, 32);
+            put(&mut m, format!("{lp}.mlp.shared_expert.up_proj.weight"), 16, 32);
+            put(&mut m, format!("{lp}.mlp.shared_expert.down_proj.weight"), 32, 16);
+        }
+
+        let tok_json = r#"{
+            "version": "1.0", "truncation": null, "padding": null, "added_tokens": [],
+            "normalizer": null, "pre_tokenizer": {"type": "Whitespace"}, "post_processor": null,
+            "decoder": null,
+            "model": {"type": "WordLevel", "vocab": {"<unk>":0,"<bos>":1,"<eos>":2,"a":3,"b":4,"c":5,"d":6,"e":7}, "unk_token": "<unk>"}
+        }"#;
+        let base = BaseModel {
+            config: cfg,
+            tokenizer: tok_json.parse().unwrap(),
+            weights: Weights::new(m, dtype, dev.clone()),
+            bos_token_id: Some(1),
+            eos_token_id: Some(2),
+        };
+        let lora = LoraConfig {
+            rank: 4,
+            alpha: 8.0,
+            target_modules: vec![
+                "q_proj".into(),
+                "o_proj".into(),
+                "out_proj".into(),
+                "gate_proj".into(),
+                "up_proj".into(),
+                "down_proj".into(),
+            ],
+            qat: QatConfig::default(),
+        };
+        let student =
+            create_lora_training_client_from_engine(base, lora.clone(), dev, dtype).unwrap();
+        // L0: out_proj + 3 shared_expert = 4 modules; L1: q_proj + o_proj + 3 shared_expert = 5 modules.
+        assert_eq!(student.num_trainable_params(),
+            (4 * 32 + 32 * 4) // L0 out_proj
+            + (4 * 32 + 64 * 4) + (4 * 32 + 32 * 4) // L1 q_proj + o_proj
+            + 2 * ((4 * 32 + 16 * 4) + (4 * 32 + 16 * 4) + (4 * 16 + 32 * 4)) // 2x shared_expert
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let ds_path = dir.path().join("moe_q35.jsonl");
+        fs::write(
+            &ds_path,
+            "{\"prompt\": \"a b\", \"completion\": \"c d e\"}\n\
+             {\"prompt\": \"a c\", \"completion\": \"d e b\"}\n",
+        )
+        .unwrap();
+
+        let delta_path = dir.path().join("out/moe_delta_f32.safetensors");
+        let dcfg = DistillConfig {
+            teacher: "in-memory".into(),
+            student: "in-memory".into(),
+            prompts: ds_path.clone(),
+            mode: DistillMode::LogitKl,
+            max_tokens: 16,
+            temperature: 0.0,
+            kl_beta: 0.2,
+            ce_weight: 1.0,
+            kl_temperature: 1.0,
+            lora,
+            lr: 3e-2,
+            steps: 20,
+            batch_size: 2,
+            out: dir.path().join("out"),
+            export_delta: Some(delta_path.clone()),
+            seed: 7,
+            sample_prompt: None,
+            device: TrainDevice::Cpu,
+            dtype: TrainDType::F32,
+        };
+        let report = run_logit_kl_with_clients(student, None, &ds_path, &dcfg).unwrap();
+        let init = report.sft.initial_loss.unwrap();
+        assert!(
+            report.sft.final_loss < init * 0.5,
+            "Qwen3.5 MoE CE+KL LoRA should converge cleanly: init={init}, final={}",
+            report.sft.final_loss
+        );
+        assert!(delta_path.exists());
+        let exported = hanzo_ml::safetensors::load(&delta_path, &Device::Cpu).unwrap();
+        assert!(
+            exported.contains_key("model.language_model.layers.0.mlp.shared_expert.gate_proj.weight"),
+            "exported delta must carry shared_expert key compatible with hanzo-packager fuse-delta"
+        );
+        assert!(
+            exported.contains_key("model.language_model.layers.0.linear_attn.out_proj.weight"),
+            "exported delta must carry linear_attn.out_proj key"
+        );
     }
 }
