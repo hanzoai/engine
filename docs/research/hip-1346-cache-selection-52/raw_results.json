@@ -1,0 +1,239 @@
+{
+  "schema_version": 1,
+  "bounty": 52,
+  "protocol": "docs/research/hip-1346-cache-selection-52/PREREGISTRATION.md",
+  "harness": "scripts/cache_selection_prereg.py",
+  "preregistration": {
+    "seed": 1346,
+    "trials": 5,
+    "min_queries": 128,
+    "rotation_steps": 1000,
+    "retrieval_threshold": 0.3,
+    "streaming_threshold": 0.1,
+    "avg_distance_streaming": 64.0,
+    "workloads": [
+      "needle_in_haystack",
+      "rare_distant_reference",
+      "diluted_retrieval",
+      "threshold_cliff"
+    ]
+  },
+  "environment": {
+    "platform": "Windows-10-10.0.19045-SP0",
+    "machine": "AMD64",
+    "processor": "Intel64 Family 6 Model 94 Stepping 3, GenuineIntel",
+    "python": "3.12.8",
+    "commit": "94e8732",
+    "git_dirty": false,
+    "backend": "cpu-simulation",
+    "quantization": "none (synthetic access telemetry, no model weights)",
+    "gpu": "none"
+  },
+  "elapsed_ms": 131.2,
+  "measured": {
+    "retrieval_recall": 0.41,
+    "retrieval_precision": 1.0,
+    "streaming_precision": 0.916667,
+    "false_streaming": 40,
+    "false_streaming_rate": 0.2
+  },
+  "by_workload": {
+    "needle_in_haystack": {
+      "retrieval_heads": 40,
+      "streaming_heads": 120,
+      "retrieval_recall": 1.0,
+      "retrieval_precision": 1.0,
+      "streaming_precision": 1.0,
+      "false_streaming": 0,
+      "false_streaming_rate": 0.0,
+      "false_retrieval": 0,
+      "adaptive_on_retrieval": 0,
+      "adaptive_on_streaming": 0,
+      "false_streaming_heads": []
+    },
+    "rare_distant_reference": {
+      "retrieval_heads": 40,
+      "streaming_heads": 120,
+      "retrieval_recall": 0.0,
+      "retrieval_precision": 0.0,
+      "streaming_precision": 0.75,
+      "false_streaming": 40,
+      "false_streaming_rate": 1.0,
+      "false_retrieval": 0,
+      "adaptive_on_retrieval": 0,
+      "adaptive_on_streaming": 0,
+      "false_streaming_heads": [
+        {
+          "workload": "rare_distant_reference",
+          "seed": 1346,
+          "head": 0
+        },
+        {
+          "workload": "rare_distant_reference",
+          "seed": 1346,
+          "head": 1
+        },
+        {
+          "workload": "rare_distant_reference",
+          "seed": 1346,
+          "head": 2
+        },
+        {
+          "workload": "rare_distant_reference",
+          "seed": 1346,
+          "head": 3
+        },
+        {
+          "workload": "rare_distant_reference",
+          "seed": 1346,
+          "head": 4
+        },
+        {
+          "workload": "rare_distant_reference",
+          "seed": 1346,
+          "head": 5
+        },
+        {
+          "workload": "rare_distant_reference",
+          "seed": 1346,
+          "head": 6
+        },
+        {
+          "workload": "rare_distant_reference",
+          "seed": 1346,
+          "head": 7
+        },
+        {
+          "workload": "rare_distant_reference",
+          "seed": 1347,
+          "head": 0
+        },
+        {
+          "workload": "rare_distant_reference",
+          "seed": 1347,
+          "head": 1
+        },
+        {
+          "workload": "rare_distant_reference",
+          "seed": 1347,
+          "head": 2
+        },
+        {
+          "workload": "rare_distant_reference",
+          "seed": 1347,
+          "head": 3
+        }
+      ]
+    },
+    "diluted_retrieval": {
+      "retrieval_heads": 40,
+      "streaming_heads": 120,
+      "retrieval_recall": 0.05,
+      "retrieval_precision": 1.0,
+      "streaming_precision": 1.0,
+      "false_streaming": 0,
+      "false_streaming_rate": 0.0,
+      "false_retrieval": 0,
+      "adaptive_on_retrieval": 38,
+      "adaptive_on_streaming": 0,
+      "false_streaming_heads": []
+    },
+    "threshold_cliff": {
+      "retrieval_heads": 80,
+      "streaming_heads": 80,
+      "retrieval_recall": 0.5,
+      "retrieval_precision": 1.0,
+      "streaming_precision": 1.0,
+      "false_streaming": 0,
+      "false_streaming_rate": 0.0,
+      "false_retrieval": 0,
+      "adaptive_on_retrieval": 40,
+      "adaptive_on_streaming": 0,
+      "false_streaming_heads": []
+    }
+  },
+  "summary": {
+    "retrieval_heads": 200,
+    "streaming_heads": 440,
+    "retrieval_recall": 0.41,
+    "retrieval_precision": 1.0,
+    "streaming_precision": 0.916667,
+    "false_streaming": 40,
+    "false_streaming_rate": 0.2,
+    "false_retrieval": 0,
+    "adaptive_on_retrieval": 78,
+    "adaptive_on_streaming": 0,
+    "false_streaming_heads": [
+      {
+        "workload": "rare_distant_reference",
+        "seed": 1346,
+        "head": 0
+      },
+      {
+        "workload": "rare_distant_reference",
+        "seed": 1346,
+        "head": 1
+      },
+      {
+        "workload": "rare_distant_reference",
+        "seed": 1346,
+        "head": 2
+      },
+      {
+        "workload": "rare_distant_reference",
+        "seed": 1346,
+        "head": 3
+      },
+      {
+        "workload": "rare_distant_reference",
+        "seed": 1346,
+        "head": 4
+      },
+      {
+        "workload": "rare_distant_reference",
+        "seed": 1346,
+        "head": 5
+      },
+      {
+        "workload": "rare_distant_reference",
+        "seed": 1346,
+        "head": 6
+      },
+      {
+        "workload": "rare_distant_reference",
+        "seed": 1346,
+        "head": 7
+      },
+      {
+        "workload": "rare_distant_reference",
+        "seed": 1347,
+        "head": 0
+      },
+      {
+        "workload": "rare_distant_reference",
+        "seed": 1347,
+        "head": 1
+      },
+      {
+        "workload": "rare_distant_reference",
+        "seed": 1347,
+        "head": 2
+      },
+      {
+        "workload": "rare_distant_reference",
+        "seed": 1347,
+        "head": 3
+      }
+    ]
+  },
+  "gates": {
+    "classifier_gate": "FAIL",
+    "end_to_end_model_gate": {
+      "status": "NOT_MEASURED",
+      "reason": "no GPU and no 4B/9B/27B model weights on this host"
+    }
+  },
+  "decision": "NEGATIVE_NOT_SAFE_AS_UNIVERSAL_TRANSFORMATION",
+  "trials_count": 20,
+  "reproduce": "python scripts/cache_selection_prereg.py --write-docs"
+}
