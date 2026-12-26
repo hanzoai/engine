@@ -23,6 +23,7 @@ pub struct DistillRunConfig {
     pub max_rel_frob: Option<f64>,
     pub qat_adapted_only: bool,
     pub target_modules: Option<Vec<String>>,
+    pub min_layer: Option<usize>,
     pub max_tokens: usize,
     pub temperature: f64,
     pub lora_rank: usize,
@@ -52,6 +53,7 @@ pub fn run_distill_cmd(cfg: DistillRunConfig) -> Result<()> {
             max_rel_frob: cfg.max_rel_frob,
             adapted_only: cfg.qat_adapted_only,
         },
+        min_layer: cfg.min_layer,
     };
     let report = run_distill(&DistillConfig {
         teacher: cfg.teacher,

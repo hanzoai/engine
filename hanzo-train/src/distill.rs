@@ -625,6 +625,7 @@ mod tests {
                 max_rel_frob: Some(0.25),
                 adapted_only: false,
             },
+            min_layer: None,
         };
         let student =
             create_lora_training_client_from_engine(base, lora.clone(), dev, dtype).unwrap();

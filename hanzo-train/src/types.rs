@@ -105,6 +105,10 @@ pub struct LoraConfig {
     /// Optional STE quantization-aware training + Frobenius PGD trust-region settings.
     #[serde(default)]
     pub qat: QatConfig,
+    /// Optional first decoder layer index to adapt (`0..min_layer` stay frozen and detached
+    /// during forward/backward to cut activation VRAM & step time on large 27B–35B models).
+    #[serde(default)]
+    pub min_layer: Option<usize>,
 }
 
 impl LoraConfig {
@@ -136,6 +140,10 @@ impl LoraConfig {
     pub fn adapts(&self, leaf: &str) -> bool {
         self.target_modules.iter().any(|m| m == leaf)
     }
+
+    pub fn adapts_layer(&self, layer_idx: usize, leaf: &str) -> bool {
+        self.min_layer.is_none_or(|m| layer_idx >= m) && self.adapts(leaf)
+    }
 }
 
 impl Default for LoraConfig {
@@ -145,6 +153,7 @@ impl Default for LoraConfig {
             alpha: 32.0,
             target_modules: Self::default_target_modules(),
             qat: QatConfig::default(),
+            min_layer: None,
         }
     }
 }

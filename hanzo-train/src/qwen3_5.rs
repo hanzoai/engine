@@ -519,6 +519,7 @@ pub struct Qwen35LoraModel {
     sin: Tensor,
     device: Device,
     dtype: DType,
+    min_layer: usize,
     adapters: Vec<LoraDelta>,
 }
 
@@ -549,6 +550,7 @@ fn make_linear_q35(
     weights: &Weights,
     varmap: &VarMap,
     lora: &LoraConfig,
+    layer_idx: usize,
     prefix: &str,
     leaf: &str,
     in_dim: usize,
@@ -570,7 +572,7 @@ fn make_linear_q35(
     };
     let base = Linear::new(weight, bias);
 
-    if !lora.adapts(leaf) || lora.rank == 0 {
+    if !lora.adapts_layer(layer_idx, leaf) || lora.rank == 0 {
         let frozen_qat = if lora.qat.adapted_only {
             QatConfig::default()
         } else {
@@ -661,6 +663,7 @@ impl Qwen35LoraModel {
                         weights,
                         varmap,
                         lora,
+                        i,
                         &format!("{la}.in_proj_qkv"),
                         "in_proj_qkv",
                         cfg.hidden_size,
@@ -671,6 +674,7 @@ impl Qwen35LoraModel {
                         weights,
                         varmap,
                         lora,
+                        i,
                         &format!("{la}.in_proj_z"),
                         "in_proj_z",
                         cfg.hidden_size,
@@ -681,6 +685,7 @@ impl Qwen35LoraModel {
                         weights,
                         varmap,
                         lora,
+                        i,
                         &format!("{la}.in_proj_b"),
                         "in_proj_b",
                         cfg.hidden_size,
@@ -691,6 +696,7 @@ impl Qwen35LoraModel {
                         weights,
                         varmap,
                         lora,
+                        i,
                         &format!("{la}.in_proj_a"),
                         "in_proj_a",
                         cfg.hidden_size,
@@ -701,6 +707,7 @@ impl Qwen35LoraModel {
                         weights,
                         varmap,
                         lora,
+                        i,
                         &format!("{la}.out_proj"),
                         "out_proj",
                         value_dim,
@@ -740,6 +747,7 @@ impl Qwen35LoraModel {
                         weights,
                         varmap,
                         lora,
+                        i,
                         &format!("{sa}.q_proj"),
                         "q_proj",
                         cfg.hidden_size,
@@ -750,6 +758,7 @@ impl Qwen35LoraModel {
                         weights,
                         varmap,
                         lora,
+                        i,
                         &format!("{sa}.k_proj"),
                         "k_proj",
                         cfg.hidden_size,
@@ -760,6 +769,7 @@ impl Qwen35LoraModel {
                         weights,
                         varmap,
                         lora,
+                        i,
                         &format!("{sa}.v_proj"),
                         "v_proj",
                         cfg.hidden_size,
@@ -770,6 +780,7 @@ impl Qwen35LoraModel {
                         weights,
                         varmap,
                         lora,
+                        i,
                         &format!("{sa}.o_proj"),
                         "o_proj",
                         n_heads * hd,
@@ -840,6 +851,7 @@ impl Qwen35LoraModel {
                         weights,
                         varmap,
                         lora,
+                        i,
                         &format!("{p}.mlp.shared_expert.gate_proj"),
                         "gate_proj",
                         h,
@@ -850,6 +862,7 @@ impl Qwen35LoraModel {
                         weights,
                         varmap,
                         lora,
+                        i,
                         &format!("{p}.mlp.shared_expert.up_proj"),
                         "up_proj",
                         h,
@@ -860,6 +873,7 @@ impl Qwen35LoraModel {
                         weights,
                         varmap,
                         lora,
+                        i,
                         &format!("{p}.mlp.shared_expert.down_proj"),
                         "down_proj",
                         sh_ff,
@@ -883,6 +897,7 @@ impl Qwen35LoraModel {
                         weights,
                         varmap,
                         lora,
+                        i,
                         &format!("{p}.mlp.gate_proj"),
                         "gate_proj",
                         cfg.hidden_size,
@@ -893,6 +908,7 @@ impl Qwen35LoraModel {
                         weights,
                         varmap,
                         lora,
+                        i,
                         &format!("{p}.mlp.up_proj"),
                         "up_proj",
                         cfg.hidden_size,
@@ -903,6 +919,7 @@ impl Qwen35LoraModel {
                         weights,
                         varmap,
                         lora,
+                        i,
                         &format!("{p}.mlp.down_proj"),
                         "down_proj",
                         cfg.intermediate_size,
@@ -952,6 +969,7 @@ impl Qwen35LoraModel {
             sin,
             device,
             dtype,
+            min_layer: lora.min_layer.unwrap_or(0),
             adapters,
         })
     }
@@ -990,8 +1008,17 @@ impl Qwen35LoraModel {
         let sin = self.sin.narrow(0, 0, l)?;
         let mask = self.causal_mask(l)?;
         let mut xs = self.embed.forward(input_ids)?;
-        for layer in &self.layers {
-            xs = layer.forward(&xs, &cos, &sin, mask.as_ref(), base_only)?;
+        for (idx, layer) in self.layers.iter().enumerate() {
+            if !base_only && self.min_layer > 0 && idx == self.min_layer {
+                xs = xs.detach();
+            }
+            xs = layer.forward(
+                &xs,
+                &cos,
+                &sin,
+                mask.as_ref(),
+                base_only || idx < self.min_layer,
+            )?;
         }
         self.norm.forward_diff(&xs)
     }
@@ -1163,6 +1190,7 @@ mod tests {
                 max_rel_frob: Some(0.30),
                 adapted_only: true,
             },
+            min_layer: None,
         };
         let student =
             create_lora_training_client_from_engine(base, lora.clone(), dev, dtype).unwrap();
@@ -1381,6 +1409,7 @@ mod tests {
                 "down_proj".into(),
             ],
             qat: QatConfig::default(),
+            min_layer: None,
         };
         let student =
             create_lora_training_client_from_engine(base, lora.clone(), dev, dtype).unwrap();
@@ -1439,5 +1468,25 @@ mod tests {
             exported.contains_key("model.language_model.layers.0.linear_attn.out_proj.weight"),
             "exported delta must carry linear_attn.out_proj key"
         );
+
+        // Verify min_layer=Some(1) freezes Layer 0 and only adapts Layer 1.
+        let mut lora_top = LoraConfig {
+            rank: 4,
+            alpha: 8.0,
+            target_modules: vec![
+                "q_proj".into(),
+                "o_proj".into(),
+                "out_proj".into(),
+                "gate_proj".into(),
+                "up_proj".into(),
+                "down_proj".into(),
+            ],
+            qat: QatConfig::default(),
+            min_layer: Some(1),
+        };
+        assert!(!lora_top.adapts_layer(0, "out_proj"));
+        assert!(lora_top.adapts_layer(1, "q_proj"));
+        lora_top.min_layer = Some(0);
+        assert!(lora_top.adapts_layer(0, "out_proj"));
     }
 }
