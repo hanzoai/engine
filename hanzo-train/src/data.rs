@@ -20,6 +20,9 @@ use crate::types::{Datum, ModelInput};
 pub struct Example {
     pub prompt: String,
     pub completion: String,
+    /// The answer only marks where the model must stay as it was; it is not to be learned.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub use_kl: bool,
 }
 
 /// Build a supervised next-token [`Datum`] from tokenized prompt + completion.
@@ -84,7 +87,12 @@ pub fn tokenize_example(
         .map_err(anyhow::Error::msg)?
         .get_ids()
         .to_vec();
-    if let Some(e) = eos {
+    // A chat completion already ends with the token that closes the turn.
+    let added = tokenizer.get_added_tokens_decoder();
+    let closed = completion
+        .last()
+        .is_some_and(|id| added.get(id).is_some_and(|t| t.special));
+    if let Some(e) = eos.filter(|_| !closed) {
         completion.push(e);
     }
 
@@ -98,6 +106,29 @@ pub fn load_jsonl(
     bos: Option<u32>,
     eos: Option<u32>,
 ) -> anyhow::Result<Vec<Datum>> {
+    let rows = load_rows(path, tokenizer, bos, eos)?;
+    Ok(rows.into_iter().map(|(datum, _)| datum).collect())
+}
+
+/// Like [`load_jsonl`], with each row's `use_kl`, tokenized for `client`.
+pub fn load_examples(
+    path: impl AsRef<Path>,
+    client: &crate::client::TrainingClient,
+) -> anyhow::Result<Vec<(Datum, bool)>> {
+    load_rows(
+        path,
+        client.tokenizer(),
+        client.bos_token_id(),
+        client.eos_token_id(),
+    )
+}
+
+fn load_rows(
+    path: impl AsRef<Path>,
+    tokenizer: &Tokenizer,
+    bos: Option<u32>,
+    eos: Option<u32>,
+) -> anyhow::Result<Vec<(Datum, bool)>> {
     let file = File::open(path.as_ref())?;
     let reader = BufReader::new(file);
     let mut data = Vec::new();
@@ -110,7 +141,7 @@ pub fn load_jsonl(
         let ex: Example = serde_json::from_str(trimmed)
             .map_err(|e| anyhow::anyhow!("line {}: {e}", lineno + 1))?;
         if let Some(datum) = tokenize_example(tokenizer, &ex, bos, eos)? {
-            data.push(datum);
+            data.push((datum, ex.use_kl));
         }
     }
     if data.is_empty() {

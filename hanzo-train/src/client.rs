@@ -24,6 +24,10 @@ use crate::types::{
     AdamParams, Datum, ForwardBackwardOutput, LoraConfig, ModelInput, SamplingParams,
 };
 
+mod suffix;
+
+pub use suffix::{Aim, SuffixRow, SuffixScore};
+
 pub struct TrainingClient {
     model: LoraModel,
     varmap: VarMap,
@@ -305,8 +309,13 @@ impl TrainingClient {
             let ka = format!("{}.lora_A.weight", delta.name);
             let kb = format!("{}.lora_B.weight", delta.name);
             if let (Some(va), Some(vb)) = (data.get(&ka), data.get(&kb)) {
-                if crate::qat::project_frob_ball(va, vb, delta.scale, delta.base_frob, max_rel_frob)?
-                {
+                if crate::qat::project_frob_ball(
+                    va,
+                    vb,
+                    delta.scale,
+                    delta.base_frob,
+                    max_rel_frob,
+                )? {
                     projected += 1;
                 }
             }

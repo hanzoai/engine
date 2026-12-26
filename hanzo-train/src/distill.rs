@@ -20,13 +20,15 @@ use hanzo_ml::Tensor;
 use rand::{rngs::StdRng, seq::SliceRandom, SeedableRng};
 use serde::{Deserialize, Serialize};
 
-use crate::client::{create_lora_training_client, TrainingClient};
+use crate::client::{create_lora_training_client, SuffixScore, TrainingClient};
 use crate::data::{load_jsonl, Example};
 use crate::device::{
     format_device, format_dtype, select_training_device_and_dtype, TrainDType, TrainDevice,
 };
 use crate::run::{run_sft, SftConfig, SftReport};
 use crate::types::{AdamParams, LoraConfig, ModelInput, SamplingParams};
+
+mod suffix;
 
 /// Distillation algorithm mode.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -44,9 +46,7 @@ impl DistillMode {
         match s.trim().to_ascii_lowercase().as_str() {
             "sequence" | "seq" | "sft" => Ok(Self::Sequence),
             "logit-kl" | "logit_kl" | "kl" | "qat" => Ok(Self::LogitKl),
-            _ => anyhow::bail!(
-                "invalid distill mode `{s}` (expected one of: sequence, logit-kl)"
-            ),
+            _ => anyhow::bail!("invalid distill mode `{s}` (expected one of: sequence, logit-kl)"),
         }
     }
 }
@@ -97,6 +97,13 @@ pub struct DistillConfig {
     pub batch_size: usize,
     /// Output directory: gets `distill.jsonl` (if generated) and `adapter/`.
     pub out: PathBuf,
+    /// Also train on the states a 4-bit checkpoint's lower layers pass on, rounded in groups of
+    /// this many weights (64 for MLX, 32 for GGUF). Needs `lora.min_layer`.
+    pub drift_group: Option<usize>,
+    /// Rows that are scored and never trained.
+    pub held: Option<PathBuf>,
+    /// Score all rows every so many steps (0 = before and after only).
+    pub score_every: usize,
     /// Optional path to also export dense FP32 weight deltas (`scale * B @ A`) for `hanzo-packager fuse-delta`.
     pub export_delta: Option<PathBuf>,
     pub seed: u64,
@@ -116,6 +123,11 @@ pub struct DistillReport {
     pub examples: usize,
     /// The student fine-tune / KL-QAT summary.
     pub sft: SftReport,
+    /// Scores of the training rows before and after, one per kind of lower layers (exact, rounded).
+    /// Empty when the lower layers are trained too.
+    pub train_scores: Vec<Vec<SuffixScore>>,
+    /// The same for the rows that were never trained.
+    pub held_scores: Vec<Vec<SuffixScore>>,
 }
 
 #[derive(Deserialize)]
@@ -213,6 +225,7 @@ fn sample_teacher_dataset(
         examples.push(Example {
             prompt: prompt.clone(),
             completion,
+            use_kl: false,
         });
     }
     anyhow::ensure!(
@@ -233,8 +246,6 @@ pub fn run_logit_kl_with_clients(
     cfg: &DistillConfig,
 ) -> anyhow::Result<DistillReport> {
     let trainable_params = student.num_trainable_params();
-    let device_str = format_device(student.device());
-    let dtype_str = format_dtype(student.dtype()).to_string();
 
     let dataset = load_jsonl(
         dataset_path,
@@ -312,10 +323,38 @@ pub fn run_logit_kl_with_clients(
     }
     student.device().synchronize()?;
     let elapsed_secs = loop_start.elapsed().as_secs_f64();
+    finish(
+        student,
+        cfg,
+        Trained {
+            dataset: dataset_path.to_path_buf(),
+            examples: num_examples,
+            history: loss_history,
+            tokens: tokens_processed,
+            elapsed_secs,
+        },
+    )
+}
+
+/// What a training loop leaves behind.
+struct Trained {
+    dataset: PathBuf,
+    examples: usize,
+    history: Vec<f32>,
+    tokens: usize,
+    elapsed_secs: f64,
+}
+
+/// Saves the adapter and the dense delta, samples once if asked to, and writes the report.
+fn finish(
+    student: TrainingClient,
+    cfg: &DistillConfig,
+    trained: Trained,
+) -> anyhow::Result<DistillReport> {
     let (steps_per_sec, tokens_per_sec) =
-        SftReport::throughput(cfg.steps, tokens_processed, elapsed_secs);
-    let initial_loss = loss_history.first().copied();
-    let final_loss = loss_history.last().copied().unwrap_or(0.0);
+        SftReport::throughput(cfg.steps, trained.tokens, trained.elapsed_secs);
+    let initial_loss = trained.history.first().copied();
+    let final_loss = trained.history.last().copied().unwrap_or(0.0);
 
     let adapter = student.save_weights_and_get_sampling_client(cfg.out.join("adapter"))?;
     if let Some(delta_path) = &cfg.export_delta {
@@ -338,24 +377,48 @@ pub fn run_logit_kl_with_clients(
     };
 
     Ok(DistillReport {
-        dataset: dataset_path.to_path_buf(),
-        examples: num_examples,
+        dataset: trained.dataset,
+        examples: trained.examples,
         sft: SftReport {
             adapter,
-            trainable_params,
+            trainable_params: student.num_trainable_params(),
             steps: cfg.steps,
-            tokens_processed,
-            elapsed_secs,
+            tokens_processed: trained.tokens,
+            elapsed_secs: trained.elapsed_secs,
             steps_per_sec,
             tokens_per_sec,
-            device: device_str,
-            dtype: dtype_str,
+            device: format_device(student.device()),
+            dtype: format_dtype(student.dtype()).to_string(),
             initial_loss,
             final_loss,
-            loss_history,
+            loss_history: trained.history,
             sample,
         },
+        train_scores: Vec::new(),
+        held_scores: Vec::new(),
     })
+}
+
+/// Distils a model from its own untrained self. With a frozen prefix and no QAT the lower layers
+/// run once per example; otherwise every step runs the whole model.
+pub fn run_with_client(
+    client: TrainingClient,
+    dataset: &Path,
+    cfg: &DistillConfig,
+) -> anyhow::Result<DistillReport> {
+    if client.has_frozen_prefix() {
+        return suffix::run(client, dataset, cfg);
+    }
+    no_split(cfg)?;
+    run_logit_kl_with_clients(client, None, dataset, cfg)
+}
+
+fn no_split(cfg: &DistillConfig) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        cfg.drift_group.is_none() && cfg.held.is_none(),
+        "--drift-group and --held need one model as teacher and student, --min-layer and no QAT"
+    );
+    Ok(())
 }
 
 /// Run distillation to completion. Blocking; call from a thread that may
@@ -410,6 +473,8 @@ pub fn run_distill(cfg: &DistillConfig) -> anyhow::Result<DistillReport> {
                 dataset,
                 examples: count,
                 sft,
+                train_scores: Vec::new(),
+                held_scores: Vec::new(),
             })
         }
         DistillMode::LogitKl => {
@@ -441,15 +506,12 @@ pub fn run_distill(cfg: &DistillConfig) -> anyhow::Result<DistillReport> {
                 out_ds
             };
 
-            let student = create_lora_training_client(
-                &cfg.student,
-                cfg.lora.clone(),
-                device.clone(),
-                dtype,
-            )?;
+            let student =
+                create_lora_training_client(&cfg.student, cfg.lora.clone(), device.clone(), dtype)?;
             if self_teacher {
-                run_logit_kl_with_clients(student, None, &dataset_path, cfg)
+                run_with_client(student, &dataset_path, cfg)
             } else {
+                no_split(cfg)?;
                 let teacher = create_lora_training_client(
                     &cfg.teacher,
                     LoraConfig {
@@ -480,8 +542,14 @@ mod tests {
 
     #[test]
     fn parse_distill_modes() {
-        assert_eq!(DistillMode::parse("sequence").unwrap(), DistillMode::Sequence);
-        assert_eq!(DistillMode::parse("logit-kl").unwrap(), DistillMode::LogitKl);
+        assert_eq!(
+            DistillMode::parse("sequence").unwrap(),
+            DistillMode::Sequence
+        );
+        assert_eq!(
+            DistillMode::parse("logit-kl").unwrap(),
+            DistillMode::LogitKl
+        );
         assert_eq!(DistillMode::parse("qat").unwrap(), DistillMode::LogitKl);
         assert!(DistillMode::parse("invalid").is_err());
     }
@@ -510,10 +578,12 @@ mod tests {
             Example {
                 prompt: "2+2=".into(),
                 completion: "4".into(),
+                use_kl: false,
             },
             Example {
                 prompt: "with \"quotes\"\nand newline".into(),
                 completion: " spaced ".into(),
+                use_kl: true,
             },
         ];
         write_examples(&path, &examples).unwrap();
@@ -654,6 +724,9 @@ mod tests {
             steps: 25,
             batch_size: 2,
             out: dir.path().join("out"),
+            drift_group: None,
+            held: None,
+            score_every: 0,
             export_delta: Some(dir.path().join("out/delta_f32.safetensors")),
             seed: 7,
             sample_prompt: None,
@@ -662,13 +735,19 @@ mod tests {
         };
         let report = run_logit_kl_with_clients(student, None, &ds_path, &dcfg).unwrap();
         let init = report.sft.initial_loss.unwrap();
-        assert!(init > 1e-4, "ternary quantization should induce non-zero initial KL, got {init}");
+        assert!(
+            init > 1e-4,
+            "ternary quantization should induce non-zero initial KL, got {init}"
+        );
         assert!(
             report.sft.final_loss < init * 0.5,
             "STE ternary QAT should recover KL divergence vs FP32 teacher: init={init}, final={}",
             report.sft.final_loss
         );
-        assert!(dir.path().join("out/adapter/adapter_model.safetensors").exists());
+        assert!(dir
+            .path()
+            .join("out/adapter/adapter_model.safetensors")
+            .exists());
         assert!(dir.path().join("out/delta_f32.safetensors").exists());
     }
 }

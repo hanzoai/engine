@@ -32,6 +32,9 @@ pub struct DistillRunConfig {
     pub steps: usize,
     pub batch_size: usize,
     pub out: PathBuf,
+    pub drift_group: Option<usize>,
+    pub held: Option<PathBuf>,
+    pub score_every: usize,
     pub export_delta: Option<PathBuf>,
     pub seed: u64,
     pub sample_prompt: Option<String>,
@@ -70,6 +73,9 @@ pub fn run_distill_cmd(cfg: DistillRunConfig) -> Result<()> {
         steps: cfg.steps,
         batch_size: cfg.batch_size,
         out: cfg.out,
+        drift_group: cfg.drift_group,
+        held: cfg.held,
+        score_every: cfg.score_every,
         export_delta: cfg.export_delta,
         seed: cfg.seed,
         sample_prompt: cfg.sample_prompt,
@@ -94,6 +100,20 @@ pub fn run_distill_cmd(cfg: DistillRunConfig) -> Result<()> {
         report.sft.initial_loss.unwrap_or(report.sft.final_loss),
         report.sft.final_loss
     );
+    let sets = [
+        ("trained", &report.train_scores),
+        ("held out", &report.held_scores),
+    ];
+    for (set, scores) in sets {
+        for (when, kinds) in ["before", "after"].iter().zip(scores) {
+            for (layers, s) in ["exact", "rounded"].iter().zip(kinds) {
+                println!(
+                    "{set} {when}, {layers} lower layers: {}/{} word for word, top-1 {:.4}, CE {:.4}, state shift {:.3}",
+                    s.exact_rows, s.rows, s.top1_rate, s.ce, s.state_shift
+                );
+            }
+        }
+    }
     if let Some(sample) = report.sft.sample {
         println!("sample: {sample}");
     }

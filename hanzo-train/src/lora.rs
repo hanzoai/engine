@@ -105,6 +105,11 @@ impl LoraLinear {
         }
     }
 
+    /// The frozen projection under the adapter.
+    pub fn base(&self) -> &Linear {
+        &self.base
+    }
+
     /// The adapter factors, if this layer is trainable — used when saving.
     pub fn delta(&self) -> Option<&LoraDelta> {
         self.delta.as_ref()

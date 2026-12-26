@@ -42,9 +42,9 @@ impl QatMode {
             }
             "afq2" | "mlx2" | "mlx-2bit" | "ternary_afq2" | "ternary-afq2" => Ok(Self::TernaryAfq2),
             "int4" | "q4" | "q4_0" | "i4" => Ok(Self::Int4),
-            _ => anyhow::bail!(
-                "invalid QAT mode `{s}` (expected one of: none, ternary, afq2, int4)"
-            ),
+            _ => {
+                anyhow::bail!("invalid QAT mode `{s}` (expected one of: none, ternary, afq2, int4)")
+            }
         }
     }
 
@@ -162,6 +162,21 @@ pub fn quantize_weight_detached(w: &Tensor, mode: QatMode, group_size: usize) ->
     }
 }
 
+/// `w` rounded to 16 evenly spaced levels between the smallest and the largest value of each group
+/// along the last dimension: the error a 4-bit checkpoint carries. Any rank; keeps the dtype.
+pub fn round_affine4(w: &Tensor, group_size: usize) -> Result<Tensor> {
+    let last = w.dim(D::Minus1)?;
+    let whole = group_size > 0 && last.is_multiple_of(group_size);
+    let width = if whole { group_size } else { last };
+    let wide = w.detach().to_dtype(DType::F32)?.contiguous()?;
+    let wide = wide.reshape((w.elem_count() / width, width))?;
+    let low = wide.min_keepdim(1)?;
+    let step = ((wide.max_keepdim(1)? - &low)? / 15.0)?.clamp(1e-12f64, f64::MAX)?;
+    let level = wide.broadcast_sub(&low)?.broadcast_div(&step)?.round()?;
+    let rounded = level.broadcast_mul(&step)?.broadcast_add(&low)?;
+    Ok(rounded.reshape(w.shape())?.to_dtype(w.dtype())?.detach())
+}
+
 /// Apply Straight-Through Estimator (STE) fake-quantization to `w`:
 /// forward equals `Q(w)` while backward passes `∂L/∂w` straight through unchanged.
 pub fn ste_fake_quantize(w: &Tensor, mode: QatMode, group_size: usize) -> Result<Tensor> {
@@ -176,10 +191,7 @@ pub fn ste_fake_quantize(w: &Tensor, mode: QatMode, group_size: usize) -> Result
 /// Pack a 2D weight tensor into lossless Apple MLX AFQ-2 ternary parameters:
 /// `q_codes` in `{0, 1, 2}` (strictly zero `3` codes), `scales = +d`, `biases = -d`.
 /// Satisfies `w_recon = biases + scales * q_codes = {-d, 0, +d}`.
-pub fn pack_ternary_afq2(
-    w: &Tensor,
-    group_size: usize,
-) -> Result<(Vec<u8>, Vec<f32>, Vec<f32>)> {
+pub fn pack_ternary_afq2(w: &Tensor, group_size: usize) -> Result<(Vec<u8>, Vec<f32>, Vec<f32>)> {
     let (out_dim, in_dim) = w.dims2()?;
     let gs = if group_size > 0 { group_size } else { 64 };
     if !in_dim.is_multiple_of(gs) {
@@ -201,11 +213,7 @@ pub fn pack_ternary_afq2(
         let mut num = 0.0f32;
         let mut den = 0.0f32;
         let mut trits = [0i8; 256];
-        let mut trits_vec = if gs > 256 {
-            vec![0i8; gs]
-        } else {
-            Vec::new()
-        };
+        let mut trits_vec = if gs > 256 { vec![0i8; gs] } else { Vec::new() };
         let tbuf: &mut [i8] = if gs > 256 {
             &mut trits_vec
         } else {
@@ -268,7 +276,10 @@ mod tests {
         assert_eq!(QatMode::parse("ternary").unwrap(), QatMode::TernaryPtq1);
         assert_eq!(QatMode::parse("PTQ1_0").unwrap(), QatMode::TernaryPtq1);
         assert_eq!(QatMode::parse("afq2").unwrap(), QatMode::TernaryAfq2);
-        assert_eq!(QatMode::parse("ternary-afq2").unwrap(), QatMode::TernaryAfq2);
+        assert_eq!(
+            QatMode::parse("ternary-afq2").unwrap(),
+            QatMode::TernaryAfq2
+        );
         assert_eq!(QatMode::parse("int4").unwrap(), QatMode::Int4);
         assert!(QatMode::parse("fp8").is_err());
     }
@@ -290,7 +301,10 @@ mod tests {
             .unwrap()
             .to_scalar::<f32>()
             .unwrap();
-        assert!(diff < 1e-6, "STE forward diverged from quantized weight: diff={diff}");
+        assert!(
+            diff < 1e-6,
+            "STE forward diverged from quantized weight: diff={diff}"
+        );
 
         // Each 32-element group must have at most 3 distinct values {-d, 0, +d}.
         let vals = w_ste.flatten_all().unwrap().to_vec1::<f32>().unwrap();
@@ -316,6 +330,31 @@ mod tests {
             .to_scalar::<f32>()
             .unwrap();
         assert!(grad_err < 1e-5, "STE backward not identity: err={grad_err}");
+    }
+
+    #[test]
+    fn affine_rounding_keeps_sixteen_levels_and_the_ends_of_each_group() {
+        let v: Vec<f32> = (0..128)
+            .map(|i| ((i * 37) % 101) as f32 * 0.01 - 0.3)
+            .collect();
+        let w = Tensor::from_vec(v, (2, 1, 64), &Device::Cpu).unwrap();
+        let q = round_affine4(&w, 32).unwrap();
+        assert_eq!(q.dims(), w.dims());
+        let flat = |t: &Tensor| t.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+        for (w, q) in flat(&w).chunks(32).zip(flat(&q).chunks(32)) {
+            let ends = |s: &[f32]| {
+                s.iter()
+                    .fold((f32::MAX, f32::MIN), |(l, h), &x| (l.min(x), h.max(x)))
+            };
+            let ((lo, hi), (qlo, qhi)) = (ends(w), ends(q));
+            assert!((lo - qlo).abs() < 1e-6 && (hi - qhi).abs() < 1e-6);
+            let half = (hi - lo) / 30.0 + 1e-6;
+            assert!(w.iter().zip(q).all(|(a, b)| (a - b).abs() <= half));
+            let mut levels: Vec<i64> = q.iter().map(|x| (x * 1e5).round() as i64).collect();
+            levels.sort_unstable();
+            levels.dedup();
+            assert!(levels.len() <= 16);
+        }
     }
 
     #[test]

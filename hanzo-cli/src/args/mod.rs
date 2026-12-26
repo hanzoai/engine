@@ -379,6 +379,19 @@ pub enum Command {
         #[arg(long, default_value = "./distilled")]
         out: PathBuf,
 
+        /// Also train on the states that 4-bit lower layers pass on, rounded in groups of N weights
+        /// (64 for MLX, 32 for GGUF). Needs --min-layer.
+        #[arg(long, value_name = "N")]
+        drift_group: Option<usize>,
+
+        /// Rows that are scored but never trained.
+        #[arg(long)]
+        held: Option<PathBuf>,
+
+        /// Score all rows every N steps (0 = before and after only).
+        #[arg(long, default_value_t = 0, value_name = "N")]
+        score_every: usize,
+
         /// Optional path to also export dense FP32 weight deltas (`scale * B @ A`) for `hanzo-packager fuse-delta`.
         #[arg(long)]
         export_delta: Option<PathBuf>,

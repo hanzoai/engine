@@ -27,6 +27,8 @@ use crate::model::Weights;
 use crate::qat::QatConfig;
 use crate::types::LoraConfig;
 
+mod suffix;
+
 const L2_NORM_EPS: f64 = 1e-6;
 
 fn sigmoid(x: &Tensor) -> Result<Tensor> {
@@ -173,6 +175,7 @@ fn apply_partial_rope(x: &Tensor, cos: &Tensor, sin: &Tensor, rot_dim: usize) ->
     Tensor::cat(&[&roped, &x_pass], D::Minus1)
 }
 
+#[derive(Clone)]
 struct Qwen35FullAttention {
     q_proj: LoraLinear,
     k_proj: LoraLinear,
@@ -274,6 +277,7 @@ impl Qwen35FullAttention {
     }
 }
 
+#[derive(Clone)]
 struct Qwen35GatedDeltaNet {
     in_proj_qkv: LoraLinear,
     in_proj_z: LoraLinear,
@@ -359,11 +363,13 @@ impl Qwen35GatedDeltaNet {
     }
 }
 
+#[derive(Clone)]
 enum Qwen35Mixer {
     Full(Qwen35FullAttention),
     Linear(Qwen35GatedDeltaNet),
 }
 
+#[derive(Clone)]
 struct Qwen35Mlp {
     gate_proj: LoraLinear,
     up_proj: LoraLinear,
@@ -384,6 +390,7 @@ impl Qwen35Mlp {
     }
 }
 
+#[derive(Clone)]
 struct Qwen35Moe {
     gate: Linear,
     experts_gate_up: Tensor,
@@ -465,6 +472,7 @@ impl Qwen35Moe {
     }
 }
 
+#[derive(Clone)]
 enum Qwen35FeedForward {
     Dense(Qwen35Mlp),
     Moe(Qwen35Moe),
@@ -479,6 +487,7 @@ impl Qwen35FeedForward {
     }
 }
 
+#[derive(Clone)]
 struct Qwen35Layer {
     mixer: Qwen35Mixer,
     mlp: Qwen35FeedForward,
@@ -986,6 +995,11 @@ impl Qwen35LoraModel {
         &self.adapters
     }
 
+    /// First trained layer; every layer below it is frozen.
+    pub fn min_layer(&self) -> usize {
+        self.min_layer
+    }
+
     fn causal_mask(&self, l: usize) -> Result<Option<Tensor>> {
         if l <= 1 {
             return Ok(None);
@@ -1221,6 +1235,9 @@ mod tests {
             steps: 25,
             batch_size: 2,
             out: dir.path().join("out"),
+            drift_group: None,
+            held: None,
+            score_every: 0,
             export_delta: Some(dir.path().join("out/delta_f32.safetensors")),
             seed: 13,
             sample_prompt: None,
@@ -1241,8 +1258,8 @@ mod tests {
         assert!(dir.path().join("out/delta_f32.safetensors").exists());
     }
 
-    #[test]
-    fn qwen3_5_moe_shared_expert_and_attn_lora_distills_cleanly() {
+    /// A two-layer mixture-of-experts model with random weights: one linear, one full attention.
+    pub(super) fn moe_base() -> BaseModel {
         let dev = Device::Cpu;
         let dtype = DType::F32;
         let cfg = ModelConfig {
@@ -1390,13 +1407,20 @@ mod tests {
             "decoder": null,
             "model": {"type": "WordLevel", "vocab": {"<unk>":0,"<bos>":1,"<eos>":2,"a":3,"b":4,"c":5,"d":6,"e":7}, "unk_token": "<unk>"}
         }"#;
-        let base = BaseModel {
+        BaseModel {
             config: cfg,
             tokenizer: tok_json.parse().unwrap(),
             weights: Weights::new(m, dtype, dev.clone()),
             bos_token_id: Some(1),
             eos_token_id: Some(2),
-        };
+        }
+    }
+
+    #[test]
+    fn qwen3_5_moe_shared_expert_and_attn_lora_distills_cleanly() {
+        let base = moe_base();
+        let dev = Device::Cpu;
+        let dtype = DType::F32;
         let lora = LoraConfig {
             rank: 4,
             alpha: 8.0,
@@ -1445,6 +1469,9 @@ mod tests {
             steps: 20,
             batch_size: 2,
             out: dir.path().join("out"),
+            drift_group: None,
+            held: None,
+            score_every: 0,
             export_delta: Some(delta_path.clone()),
             seed: 7,
             sample_prompt: None,
