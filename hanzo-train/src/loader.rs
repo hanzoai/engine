@@ -37,11 +37,19 @@ struct SpecialTokens {
     eos_token_id: Option<serde_json::Value>,
 }
 
-/// Whether the tokenizer puts BOS in front of a text. A config may name a BOS id that no prompt
-/// ever carries, and a model trained behind it is served without it.
-#[derive(Default, Deserialize)]
+/// What the tokenizer does with BOS. A config may name a BOS id that no prompt ever carries, and a
+/// model trained behind it is served without it.
+#[derive(Deserialize)]
 struct TokenizerRules {
     add_bos_token: Option<bool>,
+    bos_token: Option<serde_json::Value>,
+}
+
+impl TokenizerRules {
+    fn writes_bos(&self) -> bool {
+        self.add_bos_token
+            .unwrap_or(self.bos_token.as_ref().is_some_and(|t| !t.is_null()))
+    }
 }
 
 /// Fetch a file from a local directory or a Hugging Face repo, returning its path.
@@ -113,9 +121,12 @@ pub fn load_base_model(model: &str, dtype: DType, device: &Device) -> anyhow::Re
     let tokenizer_path = require(model, "tokenizer.json")?;
     let tokenizer = Tokenizer::from_file(&tokenizer_path).map_err(anyhow::Error::msg)?;
 
-    let rules: TokenizerRules = match resolve(model, "tokenizer_config.json")? {
-        Some(path) => serde_json::from_str(&std::fs::read_to_string(path)?)?,
-        None => TokenizerRules::default(),
+    let writes_bos = match resolve(model, "tokenizer_config.json")? {
+        Some(path) => {
+            let rules: TokenizerRules = serde_json::from_str(&std::fs::read_to_string(path)?)?;
+            rules.writes_bos()
+        }
+        None => true,
     };
 
     let weights = load_weights(model, dtype, device)?;
@@ -129,11 +140,30 @@ pub fn load_base_model(model: &str, dtype: DType, device: &Device) -> anyhow::Re
             .as_ref()
             .and_then(first_int)
             .or_else(|| root_special.bos_token_id.as_ref().and_then(first_int))
-            .filter(|_| rules.add_bos_token != Some(false)),
+            .filter(|_| writes_bos),
         eos_token_id: special
             .eos_token_id
             .as_ref()
             .and_then(first_int)
             .or_else(|| root_special.eos_token_id.as_ref().and_then(first_int)),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TokenizerRules;
+
+    #[test]
+    fn bos_is_written_only_when_the_tokenizer_says_so() {
+        let writes = |s: &str| {
+            serde_json::from_str::<TokenizerRules>(s)
+                .unwrap()
+                .writes_bos()
+        };
+        assert!(!writes(r#"{"add_bos_token": false, "bos_token": "<s>"}"#));
+        assert!(!writes(r#"{"bos_token": null}"#));
+        assert!(!writes("{}"));
+        assert!(writes(r#"{"bos_token": "<s>"}"#));
+        assert!(writes(r#"{"add_bos_token": true, "bos_token": "<s>"}"#));
+    }
 }
