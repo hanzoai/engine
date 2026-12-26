@@ -1,11 +1,10 @@
-//! Complete ZenLM generational registry (Zen 1 through Zen 7) inside `hanzo-engine`.
+//! Complete ZenLM generational registry (Zen 1 through Zen 8) inside `hanzo-engine`.
 //!
-//! Maps every historic and current Zen generation to its native `hanzo-engine` loader family
-//! so models from Zen 1 (Qwen2 / Qwen2-VL), Zen 2 (Qwen2.5 / Qwen2.5-VL), Zen 3 (Qwen3 / VL /
-//! Omni / ASR / TTS / Guard / Embedding / Musician), Zen 4 (Qwen3 / Qwen3-MoE / Qwen3-Next /
-//! GLM-4.7-Flash / DeepSeek-V3), Zen 5 (Qwen3-MoE / DeepSeek-V4 / Qwen3-VL / Omni), Zen 6
-//! (Qwen3.5 / Zen 7 LSA), and Zen 7 (Programmable Zen 7 + EngramEdit + MoDE) all execute
-//! natively without external runtimes.
+//! Maps every canonical Zen generation to its native `hanzo-engine` loader family:
+//! Zen 1 (7B Dense), Zen 2 (7B Dense), Zen 3 (8B Dense), Zen 4 (80B-A3B Sparse MoE),
+//! Zen 5 (35B-A3B pending weights; Nano 9B live), Zen 6 (27B Dense, Nano 0.8B–9B small dense,
+//! Mini 2B–27B true ternary), Zen 7 (35B-A3B Hybrid MoE Base / Mini / Coder / Cyber),
+//! and Zen 8 (private research — never marked public).
 
 use crate::gguf::GGUFArchitecture;
 use crate::pipeline::NormalLoaderType;
@@ -22,13 +21,13 @@ pub enum ZenGeneration {
     Zen3,
     /// Zen 4 open-weight ladder (Qwen3 4B/8B/14B, Qwen3-MoE 30B, Qwen3-Next 80B, GLM-4.7-Flash 31B, DeepSeek-V3 1T).
     Zen4,
-    /// Zen 5 MoDE generation (Qwen3-MoE, DeepSeek-V4 Pro/Max/Ultra, Qwen3-VL Nano, Qwen3-Omni).
+    /// Zen 5 generation (35B-A3B Hybrid MoE pending weights; Zen 5 Nano 9B small dense live).
     Zen5,
-    /// Zen 6 Latent Sparse Attention generation (Qwen3.5 Nano/Flash & Zen 7-class hyper-connected PLE).
+    /// Zen 6 generation (27B Dense, small dense Nano 0.8B–9B, true ternary Mini 2B–27B).
     Zen6,
-    /// Zen 7 Programmable Intelligence generation (immutable Zen 7 + EngramEdit 3-gram overlays + MoDE).
+    /// Zen 7 Flagship generation (35B-A3B Hybrid MoE Base / Mini / Coder / Cyber).
     Zen7,
-    /// Zen 8 generation (TTT-E2E + persistent memory + null-space continual edits on the unified hybrid backbone).
+    /// Zen 8 private research generation (TTT-E2E + persistent memory + null-space continual edits; never public).
     Zen8,
 }
 
@@ -232,10 +231,6 @@ mod tests {
             MultimodalLoaderType::Qwen3_5
         );
         assert_eq!(
-            MultimodalLoaderType::from_str("zen6-flash").unwrap(),
-            MultimodalLoaderType::Qwen3_5Moe
-        );
-        assert_eq!(
             AsrLoaderType::from_str("zen3-asr").unwrap(),
             AsrLoaderType::Qwen3Asr
         );
@@ -261,15 +256,15 @@ mod tests {
     fn zen1_through_zen7_published_configs_and_quant_formats_qualify() {
         use crate::models::zen7::{Zen7ActivationPolicy, Zen7ExecutionFormat, Zen7Profile};
 
-        // 1. Hugging Face repo slugs across all 7 generations resolve deterministically.
+        // 1. Hugging Face repo slugs across Zen 1 through Zen 7 resolve deterministically.
         for (repo_id, expected_gen) in [
-            ("zenlm/zen-nano", ZenGeneration::Zen1),
-            ("zenlm/zen1-eco", ZenGeneration::Zen1),
-            ("zenlm/zen2-coder", ZenGeneration::Zen2),
-            ("zenlm/zen3-vl", ZenGeneration::Zen3),
-            ("zenlm/zen4-max", ZenGeneration::Zen4),
-            ("zenlm/zen5-pro", ZenGeneration::Zen5),
-            ("zenlm/zen6-flash", ZenGeneration::Zen6),
+            ("zenlm/zen1", ZenGeneration::Zen1),
+            ("zenlm/zen2", ZenGeneration::Zen2),
+            ("zenlm/zen3", ZenGeneration::Zen3),
+            ("zenlm/zen4", ZenGeneration::Zen4),
+            ("zenlm/zen5", ZenGeneration::Zen5),
+            ("zenlm/zen6", ZenGeneration::Zen6),
+            ("zenlm/zen6-nano-9b", ZenGeneration::Zen6),
             ("zenlm/zen7-35b-a3b-nvfp4", ZenGeneration::Zen7),
             ("zenlm/zen7-coder-35b-a3b-mlx-4bit", ZenGeneration::Zen7),
             ("zenlm/zen7-cyber-35b-a3b-bf16", ZenGeneration::Zen7),

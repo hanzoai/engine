@@ -3,7 +3,7 @@
   "pins": [
     {
       "id": "zen6-nano-2b-ptq1",
-      "canonical_model": "zen6-nano-2b",
+      "canonical_model": "zen6-mini-2b",
       "format": "ptq1",
       "repo": "zenlm/zen6-nano-2b",
       "revision": "e16527916d8b4986e74e90fa77a7c98b658c8078",
@@ -31,7 +31,7 @@
     },
     {
       "id": "zen6-nano-2b-pq2",
-      "canonical_model": "zen6-nano-2b",
+      "canonical_model": "zen6-mini-2b",
       "format": "pq2",
       "repo": "zenlm/zen6-nano-2b",
       "revision": "e16527916d8b4986e74e90fa77a7c98b658c8078",
@@ -59,7 +59,7 @@
     },
     {
       "id": "zen6-nano-4b-pq2",
-      "canonical_model": "zen6-nano-4b",
+      "canonical_model": "zen6-mini-4b",
       "format": "pq2",
       "repo": "zenlm/zen6-nano-4b",
       "revision": "3ca6341be3a8de6b2d5aed4cb506cb1beb485c67",
@@ -87,7 +87,7 @@
     },
     {
       "id": "zen6-nano-9b-pq2",
-      "canonical_model": "zen6-nano-9b",
+      "canonical_model": "zen6-mini-9b",
       "format": "pq2",
       "repo": "zenlm/zen6-nano-9b",
       "revision": "2a62df6fb233a66d3c7ee5d0562316033147f517",
