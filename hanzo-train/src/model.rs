@@ -11,7 +11,7 @@
 
 use std::collections::HashMap;
 
-use hanzo_ml::{backprop::GradStore, DType, Device, Module, Result, Tensor, D};
+use hanzo_ml::{backprop::GradStore, DType, Device, Module, Result, Tensor, Var, D};
 use hanzo_nn::{rotary_emb, Embedding, Init, Linear, RmsNorm, VarMap};
 
 use crate::config::ModelConfig;
@@ -248,16 +248,17 @@ impl UpperLayers {
         }
     }
 
-    /// Gradients of the adapters for the sum of what `loss` makes of every row's logits.
+    /// Gradients of `vars` for the sum of what `loss` makes of every row's logits.
     pub fn learn(
         &self,
+        vars: &[Var],
         states: &[&Tensor],
         starts: &[usize],
         loss: &mut dyn FnMut(usize, &Tensor) -> Result<Tensor>,
     ) -> Result<GradStore> {
         match &self.0 {
-            Upper::Standard(s) => s.learn(states, starts, loss),
-            Upper::Qwen35(s) => s.learn(states, starts, loss),
+            Upper::Standard(s) => s.learn(vars, states, starts, loss),
+            Upper::Qwen35(s) => s.learn(vars, states, starts, loss),
         }
     }
 

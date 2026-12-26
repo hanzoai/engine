@@ -200,11 +200,12 @@ impl<B: Block> Suffix<B> {
         Ok(())
     }
 
-    /// Gradients of the adapters for the sum of the rows' losses. `loss` gets a row and its logits
-    /// from its `start` on. Only what enters each layer is kept; on the way back a layer runs again
-    /// and its graph is freed before the next one, so one layer's graph is alive at a time.
+    /// Gradients of `vars` for the sum of the rows' losses. `loss` gets a row and its logits from
+    /// its `start` on. Only what enters each layer is kept; on the way back a layer runs again and
+    /// its graph is freed before the next one, so one layer's graph is alive at a time.
     pub fn learn(
         &self,
+        vars: &[Var],
         states: &[&Tensor],
         starts: &[usize],
         loss: &mut dyn FnMut(usize, &Tensor) -> Result<Tensor>,
@@ -224,7 +225,7 @@ impl<B: Block> Suffix<B> {
                 pull = (pull + g)?.detach();
             }
         }
-        let mut all: Option<GradStore> = None;
+        let mut all = GradStore::default();
         for (layer, xs) in self.layers.iter().zip(entered).rev() {
             let xs = Var::from_tensor(&xs)?;
             let out = step(layer, &xs, &self.cos, &self.sin, false)?;
@@ -235,12 +236,14 @@ impl<B: Block> Suffix<B> {
                 Some(g) => g.detach(),
                 None => xs.zeros_like()?,
             };
-            match &mut all {
-                None => all = Some(grads),
-                Some(all) => all.extend(grads)?,
+            // The store also holds a gradient for every frozen weight and constant of the layer.
+            for var in vars {
+                if let Some(g) = grads.remove(var) {
+                    all.insert(var, g.detach());
+                }
             }
         }
-        all.ok_or_else(|| hanzo_ml::Error::msg("no trained layer"))
+        Ok(all)
     }
 
     /// The upper layers as a 4-bit checkpoint serves them, adapters included.
@@ -402,7 +405,9 @@ mod tests {
         let states: Vec<&Tensor> = exact.iter().collect();
         let upper = model.upper().unwrap();
         let split = upper
-            .learn(&states, &starts, &mut |r, l| score(r, l))
+            .learn(&varmap.all_vars(), &states, &starts, &mut |r, l| {
+                score(r, l)
+            })
             .unwrap();
         let mut compared = 0;
         for var in varmap.all_vars() {

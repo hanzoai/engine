@@ -160,25 +160,30 @@ impl TrainingClient {
         let states: Vec<&Tensor> = batch.iter().map(|r| r.state(exact)).collect();
         let starts: Vec<usize> = batch.iter().map(|r| r.start).collect();
         let device = &self.device;
-        let grads = upper.learn(&states, &starts, &mut |i, logits| {
-            let row = batch[i];
-            let n = row.targets.len();
-            let ones = Tensor::ones(n, DType::F32, device)?;
-            let (sum, weight) = match &row.held {
-                Some(held) => {
-                    let sum = masked_kl_div_sum(logits, held, &ones, temperature)?;
-                    kl.push(sum.detach());
-                    (sum, kl_weight)
-                }
-                None => {
-                    let targets = Tensor::from_slice(&row.targets, n, device)?;
-                    let sum = masked_nll_sum(logits, &targets, &ones)?;
-                    ce.push(sum.detach());
-                    (sum, ce_weight)
-                }
-            };
-            sum * (weight / tokens as f64)
-        })?;
+        let grads = upper.learn(
+            &self.varmap.all_vars(),
+            &states,
+            &starts,
+            &mut |i, logits| {
+                let row = batch[i];
+                let n = row.targets.len();
+                let ones = Tensor::ones(n, DType::F32, device)?;
+                let (sum, weight) = match &row.held {
+                    Some(held) => {
+                        let sum = masked_kl_div_sum(logits, held, &ones, temperature)?;
+                        kl.push(sum.detach());
+                        (sum, kl_weight)
+                    }
+                    None => {
+                        let targets = Tensor::from_slice(&row.targets, n, device)?;
+                        let sum = masked_nll_sum(logits, &targets, &ones)?;
+                        ce.push(sum.detach());
+                        (sum, ce_weight)
+                    }
+                };
+                sum * (weight / tokens as f64)
+            },
+        )?;
         match &mut self.grads {
             None => self.grads = Some(grads),
             Some(acc) => acc.extend(grads)?,
