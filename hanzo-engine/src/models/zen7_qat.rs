@@ -118,6 +118,8 @@ pub enum Commands {
     CaptureTeacher(CaptureTeacherArgs),
     /// Train pure-Rust Logit-KL + CE QAT recovery directly through a quantized Zen 7 student.
     Recover(RecoverArgs),
+    /// Score a checkpoint on every row of a teacher cache: cross-entropy, top-1, first miss.
+    Score(crate::models::zen7_score::ScoreArgs),
     /// Merge a trained adapter into a GGUF file or BF16/NVFP4 safetensors checkpoint.
     MergeGguf(MergeGgufArgs),
     /// Materialize a self-contained, hanzod-ready Zen 8 grown checkpoint directory (hardlinking immutable base shards).
@@ -4366,6 +4368,7 @@ pub fn run_cli() -> Result<()> {
     match cli.command {
         Commands::CaptureTeacher(args) => run_capture_teacher(&args),
         Commands::Recover(args) => run_recover(&args),
+        Commands::Score(args) => crate::models::zen7_score::run_score(&args),
         Commands::MergeGguf(args) => run_merge_gguf(&args),
         Commands::MaterializeGrowth(args) => {
             let manifest = run_materialize_growth(&args)?;
