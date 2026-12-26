@@ -37,6 +37,13 @@ struct SpecialTokens {
     eos_token_id: Option<serde_json::Value>,
 }
 
+/// Whether the tokenizer puts BOS in front of a text. A config may name a BOS id that no prompt
+/// ever carries, and a model trained behind it is served without it.
+#[derive(Default, Deserialize)]
+struct TokenizerRules {
+    add_bos_token: Option<bool>,
+}
+
 /// Fetch a file from a local directory or a Hugging Face repo, returning its path.
 fn resolve(model: &str, file: &str) -> anyhow::Result<Option<PathBuf>> {
     let local = std::path::Path::new(model);
@@ -106,6 +113,11 @@ pub fn load_base_model(model: &str, dtype: DType, device: &Device) -> anyhow::Re
     let tokenizer_path = require(model, "tokenizer.json")?;
     let tokenizer = Tokenizer::from_file(&tokenizer_path).map_err(anyhow::Error::msg)?;
 
+    let rules: TokenizerRules = match resolve(model, "tokenizer_config.json")? {
+        Some(path) => serde_json::from_str(&std::fs::read_to_string(path)?)?,
+        None => TokenizerRules::default(),
+    };
+
     let weights = load_weights(model, dtype, device)?;
 
     Ok(BaseModel {
@@ -116,7 +128,8 @@ pub fn load_base_model(model: &str, dtype: DType, device: &Device) -> anyhow::Re
             .bos_token_id
             .as_ref()
             .and_then(first_int)
-            .or_else(|| root_special.bos_token_id.as_ref().and_then(first_int)),
+            .or_else(|| root_special.bos_token_id.as_ref().and_then(first_int))
+            .filter(|_| rules.add_bos_token != Some(false)),
         eos_token_id: special
             .eos_token_id
             .as_ref()
