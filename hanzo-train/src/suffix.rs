@@ -7,7 +7,7 @@
 //! and part of the training runs through a copy of the upper layers whose weights carry fresh noise
 //! of the size of that rounding. The trained weights stay those of the master.
 
-use hanzo_ml::{backprop::GradStore, DType, Device, Module, Result, Tensor, Var, D};
+use hanzo_ml::{backprop::GradStore, DType, Device, Module, Result, Tensor, Var};
 use hanzo_nn::{Embedding, Linear, RmsNorm};
 
 use crate::lora::LoraLinear;
@@ -119,8 +119,8 @@ impl<B: Block> Stack<'_, B> {
             for xs in &mut states {
                 let layer = rounded.as_ref().unwrap_or(layer);
                 *xs = step(layer, xs, self.cos, self.sin, true)?.detach();
-                self.device.synchronize()?;
             }
+            self.device.synchronize()?;
         }
         let mut out = vec![None; inputs.len()];
         for (batch, xs) in batches.iter().zip(&states) {
@@ -190,7 +190,6 @@ impl<B: Block> Suffix<B> {
         let mut xs = together(states)?;
         for layer in &self.layers {
             xs = step(layer, &xs, &self.cos, &self.sin, base_only)?.detach();
-            xs.device().synchronize()?;
         }
         for (row, (state, &start)) in states.iter().zip(starts).enumerate() {
             let logits = self.head(&xs, row, start, state.dim(1)?)?;
@@ -213,9 +212,7 @@ impl<B: Block> Suffix<B> {
         for layer in &self.layers {
             let next = step(layer, &xs, &self.cos, &self.sin, false)?.detach();
             entered.push(std::mem::replace(&mut xs, next));
-            xs.device().synchronize()?;
         }
-        let device = xs.device().clone();
         let last = Var::from_tensor(&xs)?;
         let mut pull = xs.zeros_like()?;
         for (row, (state, &start)) in states.iter().zip(starts).enumerate() {
@@ -224,7 +221,6 @@ impl<B: Block> Suffix<B> {
             if let Some(g) = grads.remove(&last) {
                 pull = (pull + g)?.detach();
             }
-            device.synchronize()?;
         }
         let mut all: Option<GradStore> = None;
         for (layer, xs) in self.layers.iter().zip(entered).rev() {
@@ -241,7 +237,6 @@ impl<B: Block> Suffix<B> {
                 None => all = Some(grads),
                 Some(all) => all.extend(grads)?,
             }
-            device.synchronize()?;
         }
         all.ok_or_else(|| hanzo_ml::Error::msg("no trained layer"))
     }
@@ -299,16 +294,10 @@ fn causal_mask(l: usize, xs: &Tensor) -> Result<Option<Tensor>> {
     Ok(Some(mask.to_dtype(xs.dtype())?))
 }
 
-/// `||a - b|| / ||b||`.
-pub(crate) fn relative_shift(a: &Tensor, b: &Tensor) -> Result<f64> {
-    use hanzo_ml::DType::F32;
-    let (a, b) = (
-        a.to_dtype(F32)?.flatten_all()?,
-        b.to_dtype(F32)?.flatten_all()?,
-    );
-    let gap = (a - &b)?.sqr()?.sum(D::Minus1)?.to_scalar::<f32>()?;
-    let norm = b.sqr()?.sum(D::Minus1)?.to_scalar::<f32>()?;
-    Ok(f64::from(gap / norm.max(f32::MIN_POSITIVE)).sqrt())
+/// `||a - b||^2` and `||b||^2`, still on the device.
+pub(crate) fn squared_shift(a: &Tensor, b: &Tensor) -> Result<[Tensor; 2]> {
+    let (a, b) = (a.to_dtype(DType::F32)?, b.to_dtype(DType::F32)?);
+    Ok([(a - &b)?.sqr()?.sum_all()?, b.sqr()?.sum_all()?])
 }
 
 #[cfg(test)]

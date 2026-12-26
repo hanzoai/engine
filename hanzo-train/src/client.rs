@@ -304,23 +304,19 @@ impl TrainingClient {
             .data()
             .lock()
             .map_err(|_| anyhow::anyhow!("varmap lock poisoned"))?;
-        let mut projected = 0usize;
-        for delta in self.model.adapters() {
-            let ka = format!("{}.lora_A.weight", delta.name);
-            let kb = format!("{}.lora_B.weight", delta.name);
-            if let (Some(va), Some(vb)) = (data.get(&ka), data.get(&kb)) {
-                if crate::qat::project_frob_ball(
-                    va,
-                    vb,
-                    delta.scale,
-                    delta.base_frob,
-                    max_rel_frob,
-                )? {
-                    projected += 1;
-                }
-            }
-        }
-        Ok(projected)
+        let adapters = self.model.adapters();
+        let pairs: Vec<crate::qat::Factors> = adapters
+            .iter()
+            .filter_map(|d| {
+                Some(crate::qat::Factors {
+                    a: data.get(&format!("{}.lora_A.weight", d.name))?,
+                    b: data.get(&format!("{}.lora_B.weight", d.name))?,
+                    scale: d.scale,
+                    base_frob: d.base_frob,
+                })
+            })
+            .collect();
+        Ok(crate::qat::project_frob_balls(&pairs, max_rel_frob)?)
     }
 
     /// Apply AdamW to the accumulated gradients and clear them. The optimizer (and

@@ -252,32 +252,44 @@ pub fn pack_ternary_afq2(w: &Tensor, group_size: usize) -> Result<(Vec<u8>, Vec<
     Ok((codes, scales, biases))
 }
 
-/// Project LoRA factors `(a, b)` onto the relative Frobenius ball
-/// `||scale * B @ A||_F <= max_rel_frob * base_frob` by rescaling `B` in-place.
-/// Returns `Ok(true)` if projection triggered, `Ok(false)` if already within the ball.
-pub fn project_frob_ball(
-    a: &Var,
-    b: &Var,
-    scale: f64,
-    base_frob: f64,
-    max_rel_frob: f64,
-) -> Result<bool> {
-    if max_rel_frob <= 0.0 || base_frob <= 0.0 || !max_rel_frob.is_finite() {
-        return Ok(false);
+/// LoRA factors `(a, b)` of one projection with what bounds them.
+pub struct Factors<'a> {
+    pub a: &'a Var,
+    pub b: &'a Var,
+    pub scale: f64,
+    /// Frobenius norm of the frozen weight.
+    pub base_frob: f64,
+}
+
+/// Projects every pair onto the relative Frobenius ball
+/// `||scale * B @ A||_F <= max_rel_frob * base_frob` by rescaling its `B` in place. Returns how many
+/// were outside. All norms come back in one read: `||B @ A||_F^2` is the sum over the entries of
+/// `(B^T B) * (A A^T)`, two matrices of the size of the rank.
+pub fn project_frob_balls(pairs: &[Factors], max_rel_frob: f64) -> Result<usize> {
+    if max_rel_frob <= 0.0 || !max_rel_frob.is_finite() {
+        return Ok(0);
     }
-    let a_f32 = a.as_tensor().detach().to_dtype(DType::F32)?;
-    let b_f32 = b.as_tensor().detach().to_dtype(DType::F32)?;
-    let delta = b_f32.matmul(&a_f32)?;
-    let delta_frob = (delta.sqr()?.sum_all()?.to_scalar::<f32>()? as f64).sqrt() * scale.abs();
-    let cap = max_rel_frob * base_frob;
-    if delta_frob > cap && delta_frob > 1e-12 {
-        let shrink = cap / delta_frob;
-        let b_new = (b.as_tensor().detach() * shrink)?;
-        b.set(&b_new)?;
-        Ok(true)
-    } else {
-        Ok(false)
+    let bounded: Vec<&Factors> = pairs.iter().filter(|p| p.base_frob > 0.0).collect();
+    if bounded.is_empty() {
+        return Ok(0);
     }
+    let square = |p: &&Factors| -> Result<Tensor> {
+        let a = p.a.as_tensor().detach().to_dtype(DType::F32)?;
+        let b = p.b.as_tensor().detach().to_dtype(DType::F32)?;
+        (b.t()?.contiguous()?.matmul(&b)? * a.matmul(&a.t()?.contiguous()?)?)?.sum_all()
+    };
+    let squares: Vec<Tensor> = bounded.iter().map(square).collect::<Result<_>>()?;
+    let squares = Tensor::stack(&squares, 0)?.to_vec1::<f32>()?;
+    let mut outside = 0;
+    for (p, square) in bounded.iter().zip(squares) {
+        let norm = f64::from(square.max(0.0)).sqrt() * p.scale.abs();
+        let cap = max_rel_frob * p.base_frob;
+        if norm > cap && norm > 1e-12 {
+            p.b.set(&(p.b.as_tensor().detach() * (cap / norm))?)?;
+            outside += 1;
+        }
+    }
+    Ok(outside)
 }
 
 #[cfg(test)]
@@ -423,24 +435,28 @@ mod tests {
     }
 
     #[test]
-    fn frob_ball_projection_clamps_norm_precisely() {
+    fn projection_shrinks_only_the_pair_outside_the_ball() {
         let dev = Device::Cpu;
-        let a = Var::from_tensor(&Tensor::ones((2, 8), DType::F32, &dev).unwrap()).unwrap();
-        let b = Var::from_tensor(&Tensor::ones((4, 2), DType::F32, &dev).unwrap()).unwrap();
-        // B @ A is (4, 8) filled with 2.0 => ||B@A||_F = sqrt(32 * 4) = sqrt(128) ≈ 11.3137
-        let projected = project_frob_ball(&a, &b, 1.0, 10.0, 0.05).unwrap();
-        assert!(projected);
-        let delta = b.as_tensor().matmul(a.as_tensor()).unwrap();
-        let frob = delta
-            .sqr()
-            .unwrap()
-            .sum_all()
-            .unwrap()
-            .to_scalar::<f32>()
-            .unwrap()
-            .sqrt();
-        assert!((frob - 0.5).abs() < 1e-4, "frob={frob}, expected 0.5");
-        // Calling again should not trigger projection.
-        assert!(!project_frob_ball(&a, &b, 1.0, 10.0, 0.05).unwrap());
+        let var = |shape: (usize, usize), x: f32| {
+            Var::from_tensor(&Tensor::full(x, shape, &dev).unwrap()).unwrap()
+        };
+        // B @ A is (4, 8), all 2.0 and all 0.02: norms 11.3 and 0.113.
+        let far = (var((2, 8), 1.0), var((4, 2), 1.0));
+        let near = (var((2, 8), 1.0), var((4, 2), 0.01));
+        let pairs = [&far, &near].map(|(a, b)| Factors {
+            a,
+            b,
+            scale: 1.0,
+            base_frob: 10.0,
+        });
+        assert_eq!(project_frob_balls(&pairs, 0.05).unwrap(), 1);
+        let norm = |(a, b): &(Var, Var)| {
+            let delta = b.as_tensor().matmul(a.as_tensor()).unwrap();
+            let square = delta.sqr().unwrap().sum_all().unwrap();
+            square.to_scalar::<f32>().unwrap().sqrt()
+        };
+        assert!((norm(&far) - 0.5).abs() < 1e-4, "{}", norm(&far));
+        assert!((norm(&near) - 0.1131).abs() < 1e-3, "{}", norm(&near));
+        assert_eq!(project_frob_balls(&pairs, 0.05).unwrap(), 0);
     }
 }

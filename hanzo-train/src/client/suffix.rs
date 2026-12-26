@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use super::TrainingClient;
 use crate::loss::{masked_kl_div_sum, masked_nll_sum};
 use crate::model::{LoraModel, UpperLayers};
-use crate::suffix::{batches, relative_shift};
+use crate::suffix::{batches, squared_shift};
 use crate::types::{Datum, ForwardBackwardOutput};
 
 /// What an example teaches.
@@ -16,6 +16,14 @@ pub enum Aim {
     Answer,
     /// Stay as you were: the untrained master's distribution, on every kind of layers.
     Hold,
+}
+
+/// The numbers in `(1,)`-element tensors with one read, so that the device is waited for once.
+fn read(values: &[Tensor]) -> anyhow::Result<Vec<f32>> {
+    if values.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(Tensor::stack(values, 0)?.to_vec1::<f32>()?)
 }
 
 /// One example, ready for the trained layers.
@@ -29,6 +37,8 @@ pub struct SuffixRow {
     start: usize,
     targets: Vec<u32>,
     held: Option<Tensor>,
+    /// Norm of `rounded - exact`, relative to that of `exact`.
+    shift: f64,
 }
 
 impl SuffixRow {
@@ -105,7 +115,15 @@ impl TrainingClient {
                 start,
                 targets: datum.target_tokens[start..].to_vec(),
                 held,
+                shift: 0.0,
             });
+        }
+        let mut norms = Vec::new();
+        for row in &rows {
+            norms.extend(squared_shift(row.state(false), &row.exact)?);
+        }
+        for (row, n) in rows.iter_mut().zip(read(&norms)?.chunks(2)) {
+            row.shift = f64::from(n[0] / n[1].max(f32::MIN_POSITIVE)).sqrt();
         }
         self.device.synchronize()?;
         Ok(rows)
@@ -138,7 +156,7 @@ impl TrainingClient {
     ) -> anyhow::Result<ForwardBackwardOutput> {
         let tokens: usize = batch.iter().map(|r| r.targets.len()).sum();
         anyhow::ensure!(tokens > 0, "batch has no supervised tokens");
-        let (mut ce, mut kl) = (0f32, 0f32);
+        let (mut ce, mut kl) = (Vec::new(), Vec::new());
         let states: Vec<&Tensor> = batch.iter().map(|r| r.state(exact)).collect();
         let starts: Vec<usize> = batch.iter().map(|r| r.start).collect();
         let device = &self.device;
@@ -149,13 +167,13 @@ impl TrainingClient {
             let (sum, weight) = match &row.held {
                 Some(held) => {
                     let sum = masked_kl_div_sum(logits, held, &ones, temperature)?;
-                    kl += sum.to_scalar::<f32>()?;
+                    kl.push(sum.detach());
                     (sum, kl_weight)
                 }
                 None => {
                     let targets = Tensor::from_slice(&row.targets, n, device)?;
                     let sum = masked_nll_sum(logits, &targets, &ones)?;
-                    ce += sum.to_scalar::<f32>()?;
+                    ce.push(sum.detach());
                     (sum, ce_weight)
                 }
             };
@@ -165,6 +183,11 @@ impl TrainingClient {
             None => self.grads = Some(grads),
             Some(acc) => acc.extend(grads)?,
         }
+        let answers = ce.len();
+        ce.extend(kl);
+        let sums = read(&ce)?;
+        let ce: f32 = sums[..answers].iter().sum();
+        let kl: f32 = sums[answers..].iter().sum();
         let n = tokens as f32;
         let loss = (ce * ce_weight as f32 + kl * kl_weight as f32) / n;
         Ok(ForwardBackwardOutput {
@@ -191,22 +214,26 @@ impl TrainingClient {
             let batch: Vec<&SuffixRow> = batch.into_iter().map(|i| rows[i]).collect();
             let states: Vec<&Tensor> = batch.iter().map(|r| r.state(exact)).collect();
             let starts: Vec<usize> = batch.iter().map(|r| r.start).collect();
+            let mut found = Vec::with_capacity(2 * batch.len());
             upper.logits(&states, &starts, false, &mut |i, logits| {
-                let row = batch[i];
-                let n = row.targets.len();
-                let targets = Tensor::from_slice(&row.targets, n, &self.device)?;
+                let n = batch[i].targets.len();
+                let targets = Tensor::from_slice(&batch[i].targets, n, &self.device)?;
                 let ones = Tensor::ones(n, DType::F32, &self.device)?;
-                ce += f64::from(masked_nll_sum(logits, &targets, &ones)?.to_scalar::<f32>()?);
-                let first = logits.argmax(D::Minus1)?.to_vec1::<u32>()?;
-                let pairs = first.iter().zip(&row.targets);
-                let right = pairs.filter(|(a, b)| a == b).count();
+                found.push(masked_nll_sum(logits, &targets, &ones)?);
+                let right = logits.argmax(D::Minus1)?.eq(&targets)?;
+                found.push(right.to_dtype(DType::F32)?.sum_all()?);
+                Ok(())
+            })?;
+            for (row, found) in batch.iter().zip(read(&found)?.chunks(2)) {
+                let n = row.targets.len();
+                let right = found[1] as usize;
+                ce += f64::from(found[0]);
                 hits += right;
                 out.rows += 1;
                 out.exact_rows += usize::from(right == n);
                 out.tokens += n;
-                shift += relative_shift(row.state(exact), &row.exact)?;
-                Ok(())
-            })?;
+                shift += if exact { 0.0 } else { row.shift };
+            }
         }
         out.top1_rate = hits as f64 / out.tokens.max(1) as f64;
         out.ce = ce / out.tokens.max(1) as f64;
