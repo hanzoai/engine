@@ -7978,6 +7978,9 @@ mod tests {
             shexp_gate_had: None,
             shexp_up_had: None,
             shexp_down_had: None,
+            has_growth_hooks: std::sync::atomic::AtomicBool::new(false),
+            growth_sidecar: std::sync::Mutex::new(None),
+            growth_observer: std::sync::Mutex::new(None),
         };
 
         let run_zero_sort = |xs: &Tensor, ids: &Tensor, weights: &Tensor| -> Result<Tensor> {
@@ -8022,7 +8025,7 @@ mod tests {
         let run_sorted_steel =
             |xs: &Tensor, ids: &Tensor, weights: &Tensor, seq_len: usize| -> Result<Tensor> {
                 let shared = moe.shared_with_rot(xs, None, 1, seq_len, None)?;
-                moe.experts_with_rot(xs, None, ids, weights, Some(&shared), None)
+                moe.experts_with_rot(xs, None, ids, weights, Some(&shared), None, None)
             };
 
         for (mode, correlated) in [("dflash_correlated", true), ("uniform_random", false)] {
