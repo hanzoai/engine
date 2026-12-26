@@ -503,11 +503,15 @@ pub fn format_zen7_chat_prompt(system: Option<&str>, user_prompt: &str) -> Strin
     let mut out = String::from("<|im_start|>system\nReasoning effort is set to off.");
     if let Some(sys) = system.map(str::trim).filter(|s| !s.is_empty()) {
         if sys.starts_with("# Tools") {
-            if let Some((tools_part, rest_sys)) = sys.split_once("\n\nYou are ") {
+            // The persona follows the call example that closes the tool block. The block itself has
+            // a sentence that starts with "You are", so that is no place to split.
+            const CALL_END: &str = "</tool_call>";
+            if let Some((tools_part, persona)) = sys.split_once("</tool_call>\n\n") {
                 out.push_str("\n\n");
-                out.push_str(tools_part.trim_end());
-                out.push_str("<|im_end|>\n<|im_start|>system\nYou are ");
-                out.push_str(rest_sys);
+                out.push_str(tools_part);
+                out.push_str(CALL_END);
+                out.push_str("<|im_end|>\n<|im_start|>system\n");
+                out.push_str(persona);
                 out.push_str("<|im_end|>\n");
             } else {
                 out.push_str("\n\n");
@@ -4393,6 +4397,21 @@ mod tests {
         assert_eq!(parse_layer_range("24..36").unwrap(), 24..=35);
         assert_eq!(parse_layer_range("12").unwrap(), 12..=12);
         assert!(parse_layer_range("30..=10").is_err());
+    }
+
+    #[test]
+    fn tool_block_stays_whole_and_the_persona_gets_its_own_turn() {
+        let tools = "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n</function>\n</tool_call>";
+        let persona = "You are Zen 7.";
+        let end = "<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think></think>";
+        assert_eq!(
+            format_zen7_chat_prompt(Some(&format!("{tools}\n\n{persona}")), "Hi"),
+            format!("<|im_start|>system\nReasoning effort is set to off.\n\n{tools}<|im_end|>\n<|im_start|>system\n{persona}{end}")
+        );
+        assert_eq!(
+            format_zen7_chat_prompt(Some(tools), "Hi"),
+            format!("<|im_start|>system\nReasoning effort is set to off.\n\n{tools}{end}")
+        );
     }
 
     #[test]
