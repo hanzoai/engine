@@ -68,6 +68,7 @@ pub use policy::{
     logprob_margin_batch, logprob_margin_batch_into, rms_delta_f32, set_default_inference_policy,
     summarize_logprob_margins, InferencePolicy, LogprobMarginSummary, StepPolicyGuard,
 };
+pub mod loop_cache;
 pub mod recurrence;
 pub mod resident_registry;
 pub(crate) mod rocm;

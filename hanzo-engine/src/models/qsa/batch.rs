@@ -26,6 +26,10 @@ pub(super) struct GraphDecodeState {
 
 /// One forward's sequences, as every QSA layer reads them.
 pub(crate) struct Batch {
+    global_rows: Option<std::sync::Mutex<std::collections::BTreeMap<usize, (Tensor, Tensor)>>>,
+    // A Batch lives for exactly one forward. The physical layer repeats on
+    // extra passes, while cache indices differ. Never share across requests.
+    selections: Option<std::sync::Mutex<std::collections::BTreeMap<usize, Tensor>>>,
     pub(super) cfg: Config,
     /// Each sequence's first position in this forward and its real tokens; the rest of its row is
     /// right padding.
@@ -51,6 +55,70 @@ pub(crate) struct Batch {
 }
 
 impl Batch {
+    pub(crate) fn reuse_decode_indices(&mut self, share: bool) -> Result<()> {
+        if share {
+            if self.graph_state.is_some() {
+                hanzo_ml::bail!("shared loop rows currently require eager decode");
+            }
+            self.global_rows = Some(Default::default());
+        }
+        self.selections = Some(Default::default());
+        Ok(())
+    }
+
+    pub(super) fn has_global(&self, layer: usize) -> Result<bool> {
+        let Some(rows) = &self.global_rows else {
+            return Ok(false);
+        };
+        Ok(rows
+            .lock()
+            .map_err(|_| hanzo_ml::Error::msg("QSA KV map poisoned"))?
+            .contains_key(&layer))
+    }
+
+    pub(super) fn shared_rows(
+        &self,
+        layer: usize,
+        k: &Tensor,
+        v: &Tensor,
+    ) -> Result<Option<(Tensor, Tensor)>> {
+        let Some(rows) = &self.global_rows else {
+            return Ok(None);
+        };
+        let mut rows = rows
+            .lock()
+            .map_err(|_| hanzo_ml::Error::msg("QSA KV map poisoned"))?;
+        if let Some(pair) = rows.get(&layer) {
+            return Ok(Some(pair.clone()));
+        }
+        rows.insert(layer, (k.clone(), v.clone()));
+        Ok(None)
+    }
+
+    pub(super) fn selection(
+        &self,
+        layer: usize,
+        compute: impl FnOnce() -> Result<Option<Tensor>>,
+    ) -> Result<Option<Tensor>> {
+        let Some(map) = &self.selections else {
+            return compute();
+        };
+        let mut map = map
+            .lock()
+            .map_err(|_| hanzo_ml::Error::msg("QSA selection cache poisoned"))?;
+        if let Some(tokens) = map.get(&layer) {
+            return Ok(Some(tokens.clone()));
+        }
+        let tokens = compute()?
+            .ok_or_else(|| hanzo_ml::Error::msg("recurrent QSA selection unavailable"))?;
+        map.insert(layer, tokens.clone());
+        Ok(Some(tokens))
+    }
+
+    pub(super) fn reusing(&self) -> bool {
+        self.selections.is_some()
+    }
+
     /// Returns `true` when QSA handles attention directly via its sparse/dense-prefix path and
     /// therefore never reads the caller's `[seq, past + seq]` causal attention mask.
     pub(crate) fn is_sparse(&self) -> bool {
@@ -328,6 +396,8 @@ impl Batch {
             packed_table_gpu,
             batched_sparse_step_words,
             ends,
+            global_rows: None,
+            selections: None,
             graph_state: None,
         })
     }
@@ -343,6 +413,8 @@ impl Batch {
             packed_table_gpu: None,
             batched_sparse_step_words: None,
             ends: None,
+            global_rows: None,
+            selections: None,
             graph_state: None,
         }
     }
@@ -380,6 +452,8 @@ impl Batch {
             packed_table_gpu: None,
             batched_sparse_step_words: None,
             ends: None,
+            global_rows: None,
+            selections: None,
             graph_state: Some(GraphDecodeState {
                 closes_group: meta.closes_group,
                 sparse_out_width: meta.sparse_out_width,
@@ -460,6 +534,8 @@ impl Batch {
             packed_table_gpu: None,
             batched_sparse_step_words: None,
             ends: None,
+            global_rows: None,
+            selections: None,
             graph_state: Some(GraphDecodeState {
                 closes_group: true,
                 sparse_out_width: meta.sparse_out_width,
@@ -612,4 +688,27 @@ pub(super) fn try_run_batched_sparse_decode_cuda(
         main_scales.1,
         cfg.ratio,
     )
+}
+
+#[cfg(test)]
+mod loop_tests {
+    use super::*;
+    #[test]
+    fn first_selection_and_rows_are_scoped_to_forward_and_layer() -> Result<()> {
+        let cfg = Config::new(1, 8, 2, 4)?;
+        let mut batch = Batch::decode_single_graph(cfg, 32);
+        batch.reuse_decode_indices(true)?;
+        let t = Tensor::new(&[7u32], &Device::Cpu)?;
+        batch.selection(15, || Ok(Some(t.clone())))?;
+        let cached = batch.selection(15, || panic!("duplicate score"))?.unwrap();
+        assert_eq!(cached.to_vec1::<u32>()?, vec![7]);
+        assert!(batch.shared_rows(15, &t, &t)?.is_none());
+        assert!(batch.shared_rows(19, &t, &t)?.is_none());
+        assert!(batch.shared_rows(15, &t, &t)?.is_some());
+        let mut next = Batch::decode_single_graph(cfg, 33);
+        next.reuse_decode_indices(true)?;
+        assert!(next.shared_rows(15, &t, &t)?.is_none());
+        assert!(next.selection(15, || Ok(None)).is_err());
+        Ok(())
+    }
 }

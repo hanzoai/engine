@@ -4074,7 +4074,7 @@ impl ModelWeights {
             )?
         };
 
-        let batch = self
+        let mut batch = self
             .qsa
             .map(|cfg| {
                 let policy_top_k = crate::policy::active_qsa_top_k();
@@ -4149,6 +4149,27 @@ impl ModelWeights {
                 }
             })
             .transpose()?;
+
+        if looping.is_some() && seq_len == 1 {
+            let enabled =
+                |key: &str| std::env::var_os(key).as_deref() == Some(std::ffi::OsStr::new("1"));
+            let reuse = enabled("HANZO_LOOP_REUSE_QSA");
+            let share = enabled("HANZO_LOOP_SHARED_KV");
+            if share && !reuse {
+                hanzo_ml::bail!("shared KV currently requires HANZO_LOOP_REUSE_QSA=1");
+            }
+            if reuse {
+                if b_sz != 1 || eager_qsa_sliding_active || self.device.is_cpu() {
+                    hanzo_ml::bail!(
+                        "loop QSA reuse requires single-row GPU decode without sliding eviction"
+                    );
+                }
+                batch
+                    .as_mut()
+                    .ok_or_else(|| hanzo_ml::Error::msg("loop QSA reuse requires an indexer"))?
+                    .reuse_decode_indices(share)?;
+            }
+        }
 
         // When QSA handles attention in sparse mode (`batch.is_sparse()`) or via Unlimited QSA
         // Sliding Window, attention builds its own bounded mask and never reads `mask`, so skip

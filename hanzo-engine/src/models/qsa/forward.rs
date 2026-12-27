@@ -277,13 +277,16 @@ pub(crate) fn forward_with_deltas(
         let iq = iq_opt
             .as_ref()
             .ok_or_else(|| hanzo_ml::Error::msg("QSA graph decode: missing indexer queries"))?;
-        let iq1 = iq.get(0)?;
-        let s_gpu = scores(&iq1, &kc)?;
-        let meta_t = gs.step_words.narrow(0, 0, 3)?;
-        let tokens_gpu = hanzo_ml::dflash2_qsa::try_qsa_topk_expand(
-            &s_gpu, &meta_t, cfg.blocks, cfg.ratio, out_width,
-        )?
-        .ok_or_else(|| hanzo_ml::Error::msg("QSA graph decode: topk_expand DSL unavailable"))?;
+        let tokens_gpu = batch
+            .selection(layer_idx, || {
+                let iq1 = iq.get(0)?;
+                let s_gpu = scores(&iq1, &kc)?;
+                let meta_t = gs.step_words.narrow(0, 0, 3)?;
+                hanzo_ml::dflash2_qsa::try_qsa_topk_expand(
+                    &s_gpu, &meta_t, cfg.blocks, cfg.ratio, out_width,
+                )
+            })?
+            .ok_or_else(|| hanzo_ml::Error::msg("QSA graph decode: topk_expand DSL unavailable"))?;
         let tokens_1d = tokens_gpu.squeeze(0)?;
         let main_pair = batch.pair(0, store.kv, Some(main), attn.kv_scales(), Some(q.dtype()))?;
         let k_sel = main_pair
@@ -449,27 +452,50 @@ pub(crate) fn forward_with_deltas(
                 let tail_start = cfg.visible(a) * cfg.ratio;
                 let tail_len = (a + 1).saturating_sub(tail_start);
                 let out_width = cfg.blocks * cfg.ratio + tail_len;
-                let iq1 = iq.get(b)?.narrow(0, 0, 1)?;
-                let s_gpu = scores(&iq1, &kc.narrow(0, 0, visible_g)?)?;
-                let meta_t = Tensor::from_vec(
-                    vec![visible_g as u32, tail_start as u32, tail_len as u32],
-                    (3,),
-                    q.device(),
-                )?;
-                if let Some(tokens_gpu) = hanzo_ml::dflash2_qsa::try_qsa_topk_expand(
-                    &s_gpu, &meta_t, cfg.blocks, cfg.ratio, out_width,
-                )? {
-                    let tokens_1d = tokens_gpu.squeeze(0)?;
+                if let Some(tokens_gpu) = batch.selection(layer_idx, || {
+                    let iq1 = iq.get(b)?.narrow(0, 0, 1)?;
+                    let s_gpu = scores(&iq1, &kc.narrow(0, 0, visible_g)?)?;
+                    let meta_t = Tensor::from_vec(
+                        vec![visible_g as u32, tail_start as u32, tail_len as u32],
+                        (3,),
+                        q.device(),
+                    )?;
+                    hanzo_ml::dflash2_qsa::try_qsa_topk_expand(
+                        &s_gpu, &meta_t, cfg.blocks, cfg.ratio, out_width,
+                    )
+                })? {
+                    let tokens_1d = if batch.has_global(layer_idx)? {
+                        let end = u32::try_from(a + 1)
+                            .map_err(|_| hanzo_ml::Error::msg("QSA position overflow"))?;
+                        Tensor::arange(end.saturating_sub(128), end, q.device())?
+                    } else {
+                        tokens_gpu.squeeze(0)?
+                    };
                     if let (Some(k_sel), Some(v_sel)) = (
                         main.try_rows_by_tokens(&tokens_1d, true)?,
                         main.try_rows_by_tokens(&tokens_1d, false)?,
                     ) {
+                        // One softmax over pass-zero sparse rows and this pass's
+                        // causal suffix. Overlapping positions have different KV.
+                        // Preserve the legacy allocation layout for rollback.
+                        let (k_sel, v_sel) =
+                            if let Some((gk, gv)) = batch.shared_rows(layer_idx, &k_sel, &v_sel)? {
+                                (
+                                    Tensor::cat(&[&gk, &k_sel], 1)?,
+                                    Tensor::cat(&[&gv, &v_sel], 1)?,
+                                )
+                            } else {
+                                (k_sel, v_sel)
+                            };
                         gpu_decoded = Some(attend_single_sparse(
                             &q_seq, &k_sel, &v_sel, heads, kv_heads, head_dim,
                         )?);
                     }
                 }
             }
+        }
+        if batch.reusing() && cfg.visible(a) > cfg.blocks && gpu_decoded.is_none() {
+            hanzo_ml::bail!("loop QSA reuse requires device gather");
         }
         #[cfg(feature = "rocm")]
         let gpu_decoded = match gpu_decoded {
