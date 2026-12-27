@@ -50,11 +50,30 @@
 //! Until step 1 is taken, callers use `ZapInferenceServer` directly (it impls
 //! `super::ZapInference`), exercising the full translation path in-process.
 
-/// URL scheme for the ZAP inference endpoint. `transport::connect` in
-/// `hanzo-zap` dispatches on this (`zap`, `zap+tcp`, `zap+unix`).
+/// URL scheme for local/mesh ZAP inference endpoints (`zap://`, `zap+tcp://`, `zap+unix://`).
 pub const ZAP_SCHEME: &str = "zap";
+
+/// URL scheme for Pure-PQ TLS 1.3 ZAP inference endpoints (`zap+pq://`).
+pub const ZAP_PQ_SCHEME: &str = "zap+pq";
 
 /// Builds the default `zap://` URL for a local engine endpoint.
 pub fn default_endpoint(port: u16) -> String {
     format!("{ZAP_SCHEME}://127.0.0.1:{port}")
+}
+
+/// Builds a Pure-PQ TLS `zap+pq://` URL for a remote or mesh engine endpoint.
+pub fn default_pq_endpoint(host: &str, port: u16) -> String {
+    format!("{ZAP_PQ_SCHEME}://{host}:{port}")
+}
+
+/// Returns true if `url` addresses a ZAP transport endpoint (`zap://`, `zap+pq://`,
+/// `zaps://`, `zap+tls://`, `zap+tcp://`, or `zap+unix://`).
+pub fn is_zap_url(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    lower.starts_with("zap://")
+        || lower.starts_with("zap+pq://")
+        || lower.starts_with("zaps://")
+        || lower.starts_with("zap+tls://")
+        || lower.starts_with("zap+tcp://")
+        || lower.starts_with("zap+unix://")
 }

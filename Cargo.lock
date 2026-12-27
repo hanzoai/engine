@@ -3886,13 +3886,16 @@ dependencies = [
  "clap",
  "futures",
  "reqwest 0.13.4",
+ "rustls",
  "serde",
  "serde_json",
  "serde_yaml",
  "sha2 0.10.9",
  "tokio",
+ "tokio-rustls",
  "tracing",
  "tracing-subscriber",
+ "webpki-roots 1.0.9",
 ]
 
 [[package]]
@@ -3925,6 +3928,7 @@ dependencies = [
  "hanzo-engine",
  "hanzo-ml",
  "hanzo-server-core",
+ "http",
  "indexmap 2.14.0",
  "regex",
  "rust-mcp-sdk",
@@ -3932,6 +3936,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "tower",
  "tracing",
 ]
 
