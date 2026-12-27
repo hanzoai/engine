@@ -123,9 +123,18 @@ METAL_FUNC float4 load_f4(device const float * p) {
 METAL_FUNC float4 load_f4(device const half * p) {
     return float4(*(device const half4 *)p);
 }
+METAL_FUNC float2 load_f2(device const float * p) {
+    return *(device const float2 *)p;
+}
+METAL_FUNC float2 load_f2(device const half * p) {
+    return float2(*(device const half2 *)p);
+}
 #if defined(__HAVE_BFLOAT__)
 METAL_FUNC float4 load_f4(device const bfloat * p) {
     return float4(*(device const bfloat4 *)p);
+}
+METAL_FUNC float2 load_f2(device const bfloat * p) {
+    return float2(*(device const bfloat2 *)p);
 }
 #endif
 
@@ -286,15 +295,19 @@ METAL_FUNC void ptq1_0_mv_impl(
         float ya4[M_BATCH], yb4[M_BATCH], yc4[M_BATCH], yh[M_BATCH];
 
         const uint m0 = 2u * it;
-        const uint m1 = m0 + 1u;
 
         #pragma clang loop unroll(full)
         for (int m = 0; m < M_BATCH; ++m) {
             device const T * x = src1 + (ulong)m * (ulong)K + (ulong)ib * QK_TERNARY;
-            ya[m]   = float4((float)x[m0], (float)x[16u + m0], (float)x[32u + m0], (float)x[48u + m0]);
-            ya4[m]  = (float)x[64u + m0];
-            yb_v[m] = float4((float)x[m1], (float)x[16u + m1], (float)x[32u + m1], (float)x[48u + m1]);
-            yb4[m]  = (float)x[64u + m1];
+            const float2 p0 = load_f2(x + m0);
+            const float2 p1 = load_f2(x + 16u + m0);
+            const float2 p2 = load_f2(x + 32u + m0);
+            const float2 p3 = load_f2(x + 48u + m0);
+            const float2 p4 = load_f2(x + 64u + m0);
+            ya[m]   = float4(p0.x, p1.x, p2.x, p3.x);
+            ya4[m]  = p4.x;
+            yb_v[m] = float4(p0.y, p1.y, p2.y, p3.y);
+            yb4[m]  = p4.y;
             yc[m]   = float4((float)x[80u + it], (float)x[88u + it], (float)x[96u + it], (float)x[104u + it]);
             yc4[m]  = (float)x[112u + it];
             yh[m]   = (float)x[120u + it];

@@ -12,6 +12,7 @@
 //! - `M >= 5`: `simdgroup_float8x8` tiled prefill GEMM (`BM=32, BN=64, BK=32` for `PQ2_0`;
 //!   `BM=16, BN=32, BK=128` for `PTQ1_0`).
 
+use std::borrow::Cow;
 use std::sync::{Arc, OnceLock};
 
 use hanzo_metal_kernels::metal::{Buffer, ComputeCommandEncoder};
@@ -20,6 +21,7 @@ use hanzo_ml::{
     DType, Device, MetalDevice, MetalStorage, Result, Shape, Storage, Tensor,
 };
 use objc2_metal::MTLSize;
+use rayon::prelude::*;
 
 use crate::metal_kernels::{utils::Output, Kernels};
 use crate::set_params;
@@ -186,9 +188,20 @@ impl MetalTernaryWeight {
                 }
                 let mut qs_bytes = vec![0u8; total_blocks * 32];
                 let mut scales_bytes = vec![0u8; total_blocks * 2];
-                for (blk_idx, chunk) in raw.chunks_exact(PQ2_BLOCK_BYTES).enumerate() {
-                    scales_bytes[blk_idx * 2..blk_idx * 2 + 2].copy_from_slice(&chunk[0..2]);
-                    qs_bytes[blk_idx * 32..blk_idx * 32 + 32].copy_from_slice(&chunk[2..34]);
+                if total_blocks >= 16_384 {
+                    qs_bytes
+                        .par_chunks_exact_mut(32)
+                        .zip(scales_bytes.par_chunks_exact_mut(2))
+                        .zip(raw.par_chunks_exact(PQ2_BLOCK_BYTES))
+                        .for_each(|((qs_dst, sc_dst), chunk)| {
+                            sc_dst.copy_from_slice(&chunk[0..2]);
+                            qs_dst.copy_from_slice(&chunk[2..34]);
+                        });
+                } else {
+                    for (blk_idx, chunk) in raw.chunks_exact(PQ2_BLOCK_BYTES).enumerate() {
+                        scales_bytes[blk_idx * 2..blk_idx * 2 + 2].copy_from_slice(&chunk[0..2]);
+                        qs_bytes[blk_idx * 32..blk_idx * 32 + 32].copy_from_slice(&chunk[2..34]);
+                    }
                 }
                 let qs = metal_dev.new_buffer_with_data(&qs_bytes)?;
                 let aux = metal_dev.new_buffer_with_data(&scales_bytes)?;
@@ -200,9 +213,20 @@ impl MetalTernaryWeight {
                 }
                 let mut qs_bytes = vec![0u8; total_blocks * 24];
                 let mut qhd_bytes = vec![0u8; total_blocks * 4];
-                for (blk_idx, chunk) in raw.chunks_exact(PTQ1_BLOCK_BYTES).enumerate() {
-                    qs_bytes[blk_idx * 24..blk_idx * 24 + 24].copy_from_slice(&chunk[0..24]);
-                    qhd_bytes[blk_idx * 4..blk_idx * 4 + 4].copy_from_slice(&chunk[24..28]);
+                if total_blocks >= 16_384 {
+                    qs_bytes
+                        .par_chunks_exact_mut(24)
+                        .zip(qhd_bytes.par_chunks_exact_mut(4))
+                        .zip(raw.par_chunks_exact(PTQ1_BLOCK_BYTES))
+                        .for_each(|((qs_dst, qhd_dst), chunk)| {
+                            qs_dst.copy_from_slice(&chunk[0..24]);
+                            qhd_dst.copy_from_slice(&chunk[24..28]);
+                        });
+                } else {
+                    for (blk_idx, chunk) in raw.chunks_exact(PTQ1_BLOCK_BYTES).enumerate() {
+                        qs_bytes[blk_idx * 24..blk_idx * 24 + 24].copy_from_slice(&chunk[0..24]);
+                        qhd_bytes[blk_idx * 4..blk_idx * 4 + 4].copy_from_slice(&chunk[24..28]);
+                    }
                 }
                 let qs = metal_dev.new_buffer_with_data(&qs_bytes)?;
                 let aux = metal_dev.new_buffer_with_data(&qhd_bytes)?;
@@ -312,10 +336,10 @@ impl MetalTernaryWeight {
                 .to_dtype(dtype);
         }
 
-        let a_contig = if a.is_contiguous() {
-            a.clone()
+        let a_contig: Cow<'_, Tensor> = if a.is_contiguous() {
+            Cow::Borrowed(a)
         } else {
-            a.contiguous()?
+            Cow::Owned(a.contiguous()?)
         };
         let dims = a_contig.dims();
         if dims.len() < 2 {
