@@ -58,9 +58,9 @@ pub(crate) fn cuda_device_order_was_defaulted() -> bool {
 use args::{resolve_model_type, resolve_quantize_model_type, CacheCommand, Cli, Command};
 use commands::{
     run_bench, run_board, run_cache_delete, run_cache_list, run_calibrate, run_distill_cmd,
-    run_doctor, run_eval, run_from_config, run_interactive, run_login, run_quantize, run_server,
-    run_train, run_tune, run_tune_sweep, run_zen, BenchArgs, CalibrateArgs, DistillRunConfig,
-    TrainRunConfig,
+    run_doctor, run_eval, run_from_config, run_interactive, run_login, run_merge_lora,
+    run_quantize, run_server, run_train, run_tune, run_tune_sweep, run_zen, BenchArgs,
+    CalibrateArgs, DistillRunConfig, TrainRunConfig,
 };
 
 const LOG_TARGETS: &[&str] = &[
@@ -226,6 +226,10 @@ pub async fn run_main() -> Result<()> {
                 &report.tokenizer_sha256[..12],
                 &report.adapter_digest[..12]
             );
+        }
+
+        Command::MergeLora(args) => {
+            run_merge_lora(args)?;
         }
 
         Command::Train {

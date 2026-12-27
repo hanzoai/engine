@@ -44,6 +44,7 @@ mod cuda;
 mod device_map;
 mod engine;
 mod lora;
+pub mod lora_merge;
 mod metal;
 pub use metal::moe::{
     cpu_indexed_moe_gemv_reference, cpu_indexed_moe_q4_g64_gemv_reference,

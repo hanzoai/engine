@@ -229,6 +229,10 @@ pub enum Command {
         bind: bool,
     },
 
+    /// Merge a HuggingFace PEFT LoRA adapter into a safetensors base checkpoint (streaming, BF16-safe)
+    #[command(name = "merge-lora")]
+    MergeLora(crate::commands::MergeLoraArgs),
+
     /// LoRA fine-tune a model on {"prompt","completion"} JSONL (native, Tinker-shaped)
     Train {
         /// Base model: a Hugging Face repo id or a local directory.
