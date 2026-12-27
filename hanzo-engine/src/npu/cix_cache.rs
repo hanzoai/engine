@@ -98,8 +98,13 @@ pub(crate) fn device_ranges(maps: &str, device: &str, max_bytes: usize) -> Vec<(
 }
 
 pub(crate) fn current_ranges(max_bytes: usize) -> std::io::Result<Vec<(usize, usize)>> {
-    let maps = std::fs::read_to_string("/proc/self/maps")?;
-    Ok(device_ranges(&maps, AIPU_DEVICE, max_bytes))
+    // Other mappings may carry path names that are not UTF-8.
+    let maps = std::fs::read("/proc/self/maps")?;
+    Ok(device_ranges_from_bytes(&maps, AIPU_DEVICE, max_bytes))
+}
+
+fn device_ranges_from_bytes(maps: &[u8], device: &str, max_bytes: usize) -> Vec<(usize, usize)> {
+    device_ranges(&String::from_utf8_lossy(maps), device, max_bytes)
 }
 
 #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
@@ -165,6 +170,16 @@ ffff80a01000-ffff80a00000 rw-s 00000000 00:05 630 /dev/aipu
                 (0xffff_8050_0000, 0xffff_8060_0000),
                 (0xffff_8090_0000, 0xffff_8090_1000),
             ]
+        );
+    }
+
+    #[test]
+    fn device_ranges_ignore_a_path_that_is_not_utf8() {
+        let mut maps = b"aaaac2a50000-aaaac2a71000 r--p 00000000 103:02 9 /tmp/\xff\xfe\n".to_vec();
+        maps.extend_from_slice(MAPS.as_bytes());
+        assert_eq!(
+            device_ranges_from_bytes(&maps, AIPU_DEVICE, 1 << 20),
+            device_ranges(MAPS, AIPU_DEVICE, 1 << 20)
         );
     }
 
