@@ -59,6 +59,9 @@ pub(crate) struct LoopConfig {
     pub(crate) sha256: Option<String>,
     #[serde(default)]
     pub(crate) loop_cd_omega: f64,
+    /// Opt in only with a complete set of trained entry projections.
+    #[serde(default)]
+    pub(crate) token_entry_gate: bool,
 }
 
 fn rms_match_mode() -> String {
@@ -104,6 +107,7 @@ pub(crate) struct Zen7Loop {
     shape: Shape,
     sha256: String,
     entry: Entry,
+    token_gates: Vec<(Tensor, Tensor)>,
     mixers: Vec<Mix>,
     /// `[pass - 1][layer - core_start]`, `[experts]` f32.
     bias: Vec<Vec<Tensor>>,
@@ -132,6 +136,20 @@ fn manifest(
             shape.experts,
         ],
     );
+    if cfg.token_entry_gate {
+        for p in 1..cfg.num_passes {
+            put(
+                format!("{OPEN_CHANNEL}pass.{p}.token_gate.weight"),
+                F32,
+                vec![h],
+            );
+            put(
+                format!("{OPEN_CHANNEL}pass.{p}.token_gate.bias"),
+                F32,
+                vec![1],
+            );
+        }
+    }
     let oc = |k: &str| format!("{OPEN_CHANNEL}{k}");
     put(oc("workspace_entry.norm_a.weight"), F32, vec![n, h]);
     put(oc("workspace_entry.norm_s.weight"), F32, vec![n, h]);
@@ -301,6 +319,7 @@ pub(crate) fn default_zen7_35b_config(weights_file: String) -> LoopConfig {
         pass_bias_shape: vec![2, 16, 256],
         sha256: None,
         loop_cd_omega: 0.0,
+        token_entry_gate: false,
     }
 }
 
@@ -491,6 +510,15 @@ impl Zen7Loop {
                     .collect::<Result<_>>()?,
             });
         }
+        let mut token_gates = Vec::new();
+        if cfg.token_entry_gate {
+            for p in 1..cfg.num_passes {
+                token_gates.push((
+                    take(&oc(&format!("pass.{p}.token_gate.weight")))?,
+                    take(&oc(&format!("pass.{p}.token_gate.bias")))?,
+                ));
+            }
+        }
         let pb = take(&format!("{PREFIX}pass_bias"))?;
         let bias = (0..cfg.num_passes - 1)
             .map(|p| {
@@ -505,6 +533,7 @@ impl Zen7Loop {
             shape,
             sha256,
             entry,
+            token_gates,
             mixers,
             bias,
         })
@@ -1170,6 +1199,22 @@ impl Mixer for Zen7Loop {
         }
         let gate = (s_hat - &af)?.broadcast_mul(&e.gs[idx])?;
         let out = ((&af + gate)? + delta.broadcast_mul(&e.gm[idx])?)?;
+        // Preserve legacy arithmetic exactly when the checkpoint has no gate.
+        if let Some((weight, bias)) = self.token_gates.get(idx) {
+            let rms = af
+                .sqr()?
+                .mean_keepdim(D::Minus1)?
+                .affine(1., 1e-6)?
+                .sqrt()?;
+            let score = af
+                .broadcast_div(&rms)?
+                .broadcast_mul(weight)?
+                .sum_keepdim(D::Minus1)?
+                .broadcast_add(bias)?;
+            let mix = score.affine(0.5, 0.)?.tanh()?.affine(0.5, 0.5)?;
+            let gated = af.add(&out.sub(&af)?.broadcast_mul(&mix)?)?;
+            return gated.to_dtype(anchor.dtype());
+        }
         out.to_dtype(anchor.dtype())
     }
 
@@ -1225,6 +1270,7 @@ pub(crate) mod tests {
             pass_bias_shape: vec![passes - 1, layers.1 - layers.0, EXPERTS],
             sha256: None,
             loop_cd_omega: 0.0,
+            token_entry_gate: false,
         }
     }
 
@@ -1282,6 +1328,28 @@ pub(crate) mod tests {
             layers: 32,
             experts: EXPERTS,
         }
+    }
+
+    #[test]
+    fn token_entry_gate_requires_complete_checkpoint() -> Result<()> {
+        let mut c = cfg(3, (12, 28), &[15]);
+        let legacy = file(&c, &small(), false);
+        c.token_entry_gate = true;
+        assert!(load(&c, &legacy).is_err());
+        let mut model = load(&c, &file(&c, &small(), false))?;
+        assert_eq!(model.token_gates.len(), 2);
+        let a = Tensor::ones((1, 2, N, H), DType::F32, &Device::Cpu)?;
+        let prev = a.affine(-0.5, 0.)?;
+        model.token_gates[0] = (
+            Tensor::zeros(H, DType::F32, &Device::Cpu)?,
+            Tensor::zeros(1, DType::F32, &Device::Cpu)?,
+        );
+        let half = model.enter(&a, &prev, 1)?;
+        model.token_gates.clear();
+        let full = model.enter(&a, &prev, 1)?;
+        let expected = full.affine(0.5, 0.5)?;
+        assert!(half.sub(&expected)?.abs()?.max_all()?.to_scalar::<f32>()? < 1e-5);
+        Ok(())
     }
 
     fn load(cfg: &LoopConfig, bytes: &[u8]) -> Result<Zen7Loop> {
