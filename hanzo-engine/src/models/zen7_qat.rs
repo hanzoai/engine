@@ -209,6 +209,14 @@ pub struct RecoverArgs {
     /// `embed_tokens`, the 41 GB PLE table, and frozen layers `0..L`.
     #[arg(long)]
     pub from_hidden_layer: Option<usize>,
+    /// Teacher cache of the same prompts whose hidden states come from the 4-bit copy of the
+    /// student. Half of the steps then start from those states and put fresh noise of the size of
+    /// the 4-bit rounding on the frozen weights, so that the adapter holds in the copy too.
+    #[arg(long, requires = "from_hidden_layer")]
+    pub rounded_cache: Option<PathBuf>,
+    /// Weights that share a scale in the 4-bit copy.
+    #[arg(long, default_value_t = 64)]
+    pub round_group: usize,
     /// LoRA rank.
     #[arg(long, default_value_t = 16)]
     pub rank: usize,
@@ -2946,7 +2954,43 @@ pub fn run_qat_training_loop(
         checkpoint,
         DEFAULT_HEAD_CHUNK_TOKENS,
         seed,
+        None,
     )
+}
+
+/// What part of the steps trains against: the 4-bit copy that is served.
+pub struct Rounding<'a> {
+    /// The load whose frozen weights take the noise.
+    pub weights: &'a Training,
+    pub group: usize,
+    /// The training examples in the same order, with the states of the 4-bit copy.
+    pub states: &'a [LoadedTeacherExample],
+}
+
+impl Rounding<'_> {
+    /// Rounded steps that share one draw of the noise.
+    const DRAW: usize = 10;
+}
+
+/// The examples of `cache`, which must be those of `examples` one by one.
+fn load_rounded_states(
+    cache: &Path,
+    start_layer: Option<usize>,
+    examples: &[LoadedTeacherExample],
+) -> Result<Vec<LoadedTeacherExample>> {
+    let rounded = load_teacher_cache_for_start_layer(cache, start_layer)?;
+    let same = rounded.len() == examples.len()
+        && rounded
+            .iter()
+            .zip(examples)
+            .all(|(r, e)| r.meta.ids == e.meta.ids);
+    if !same {
+        bail!(
+            "{} holds other examples than the teacher cache",
+            cache.display()
+        );
+    }
+    Ok(rounded)
 }
 
 /// Core reusable QAT training step runner with explicit `head_chunk_tokens` micro-chunking for
@@ -2969,6 +3013,7 @@ pub fn run_qat_training_loop_with_head_chunk(
     checkpoint: bool,
     head_chunk_tokens: usize,
     seed: u64,
+    rounding: Option<&Rounding>,
 ) -> Result<QatRunMetrics> {
     let vars = adapter.params();
     if vars.is_empty() {
@@ -3014,10 +3059,25 @@ pub fn run_qat_training_loop_with_head_chunk(
     let mut final_ce_loss = 0.0f64;
     let mut final_kl_loss = 0.0f64;
     let mut total_clamps = 0usize;
+    let mut rounded_steps = 0usize;
     let t_start = Instant::now();
 
     for step in 0..steps {
         let step_t0 = Instant::now();
+        let mut from = examples;
+        if let Some(r) = rounding {
+            if next_u64() & 1 == 1 {
+                from = r.states;
+                if rounded_steps % Rounding::DRAW == 0 {
+                    r.weights.draw_noise(r.group)?;
+                } else {
+                    r.weights.use_noise(true);
+                }
+                rounded_steps += 1;
+            } else {
+                r.weights.use_noise(false);
+            }
+        }
         let mut sums: Vec<Option<Tensor>> = vec![None; vars.len()];
         let mut step_total = 0.0f64;
         let mut step_ce = 0.0f64;
@@ -3028,7 +3088,7 @@ pub fn run_qat_training_loop_with_head_chunk(
                 shuffle(&mut order, &mut next_u64);
                 cursor = 0;
             }
-            let ex = &examples[order[cursor]];
+            let ex = &from[order[cursor]];
             cursor += 1;
 
             let ce_cell = std::cell::Cell::new(0.0f64);
@@ -3199,8 +3259,13 @@ pub fn run_qat_training_loop_with_head_chunk(
         }
     }
 
+    if let Some(r) = rounding {
+        r.weights.clear_noise();
+    }
+
     Ok(QatRunMetrics {
         steps,
+        rounded_steps,
         initial_total_loss,
         initial_ce_loss,
         initial_kl_loss,
@@ -3215,6 +3280,9 @@ pub fn run_qat_training_loop_with_head_chunk(
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QatRunMetrics {
     pub steps: usize,
+    /// Steps on the states of the 4-bit copy and under noise.
+    #[serde(default)]
+    pub rounded_steps: usize,
     pub initial_total_loss: f64,
     pub initial_ce_loss: f64,
     pub initial_kl_loss: f64,
@@ -3746,6 +3814,7 @@ pub fn run_growth_child_training_loop(
 
     let metrics = QatRunMetrics {
         steps,
+        rounded_steps: 0,
         initial_total_loss,
         initial_ce_loss,
         initial_kl_loss,
@@ -3965,6 +4034,7 @@ pub fn run_recover(args: &RecoverArgs) -> Result<()> {
     let train = Training::new(spec, num_experts, device.clone())
         .with_linear_attn_out(args.linear_attn_out)
         .with_moe_gate(args.moe_gate)
+        .with_noise(args.rounded_cache.is_some())
         .with_base_norms(args.max_rel_frob > 0.0);
 
     let (model, _n_exp, _eos) = train.load(|| {
@@ -4008,6 +4078,16 @@ pub fn run_recover(args: &RecoverArgs) -> Result<()> {
         total: args.steps.max(1),
     };
 
+    let rounded = args
+        .rounded_cache
+        .as_deref()
+        .map(|cache| load_rounded_states(cache, args.from_hidden_layer, &examples))
+        .transpose()?;
+    let rounding = rounded.as_ref().map(|states| Rounding {
+        weights: &train,
+        group: args.round_group,
+        states,
+    });
     let metrics = run_qat_training_loop_with_head_chunk(
         &model,
         &adapter,
@@ -4025,6 +4105,7 @@ pub fn run_recover(args: &RecoverArgs) -> Result<()> {
         args.checkpoint,
         args.head_chunk_tokens,
         args.seed,
+        rounding.as_ref(),
     )?;
 
     fs::create_dir_all(&args.out_dir)?;
@@ -6044,9 +6125,12 @@ mod tests {
             out_dir: recover_out.clone(),
             layers: "2..=3".to_string(),
             from_hidden_layer: Some(2),
+            // The same states stand in for those of a 4-bit copy.
+            rounded_cache: Some(stacked_dir.path().join("bf16_stream_bf16")),
+            round_group: 4,
             rank: 2,
             alpha: 4.0,
-            steps: 2,
+            steps: 8,
             batch_size: 2,
             lr: 2e-3,
             warmup_steps: 1,
@@ -6076,7 +6160,13 @@ mod tests {
         };
         run_recover(&recover_args)?;
         assert!(recover_out.join(crate::models::zen7_lora::ADAPTER_FILE).is_file());
-        assert!(recover_out.join("qat_receipt.json").is_file());
+        let receipt = fs::read_to_string(recover_out.join("qat_receipt.json"))?;
+        let receipt: serde_json::Value = serde_json::from_str(&receipt)?;
+        let rounded = receipt["metrics"]["rounded_steps"].as_u64().unwrap();
+        assert!(
+            (1..8).contains(&rounded),
+            "{rounded} of 8 steps were rounded"
+        );
         let exported_deltas =
             hanzo_ml::safetensors::load(recover_out.join("delta_f32.safetensors"), &Device::Cpu)?;
         assert!(!exported_deltas.is_empty());
@@ -7481,6 +7571,8 @@ mod tests {
             out_dir: out_dir.clone(),
             layers: "38..=39".to_string(),
             from_hidden_layer: Some(38),
+            rounded_cache: None,
+            round_group: 64,
             rank: 2,
             alpha: 4.0,
             steps: 2,

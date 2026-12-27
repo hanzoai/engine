@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::ops::RangeInclusive;
 use std::path::Path;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError, RwLock, RwLockWriteGuard};
 
 use hanzo_ml::{CpuStorage, CustomOp1, DType, Device, Layout, Result, Shape, Tensor, Var};
 use hanzo_quant::projection::{self, Hook};
@@ -172,24 +172,39 @@ pub struct LoraQuant {
     base: Arc<dyn QuantMethod>,
     factors: Option<Factors>,
     scale: f64,
+    /// The same weight with noise on it, and whether it stands in for `base` now.
+    noisy: RwLock<(bool, Option<Arc<dyn QuantMethod>>)>,
 }
 
 impl LoraQuant {
     pub fn new(base: Arc<dyn QuantMethod>, factors: Factors, scale: f64) -> Arc<dyn QuantMethod> {
-        Arc::new(Self {
+        Arc::new(Self::wrap(base, Some(factors), scale))
+    }
+
+    fn wrap(base: Arc<dyn QuantMethod>, factors: Option<Factors>, scale: f64) -> Self {
+        Self {
             base,
-            factors: Some(factors),
+            factors,
             scale,
-        })
+            noisy: RwLock::default(),
+        }
+    }
+
+    /// The frozen weight the forward uses now.
+    fn frozen_now(&self) -> Arc<dyn QuantMethod> {
+        match &*self.noisy.read().unwrap_or_else(PoisonError::into_inner) {
+            (true, Some(noisy)) => noisy.clone(),
+            _ => self.base.clone(),
+        }
+    }
+
+    fn noisy(&self) -> RwLockWriteGuard<'_, (bool, Option<Arc<dyn QuantMethod>>)> {
+        self.noisy.write().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// A frozen base that passes its input gradient through, with no factors.
     pub fn frozen(base: Arc<dyn QuantMethod>) -> Arc<dyn QuantMethod> {
-        Arc::new(Self {
-            base,
-            factors: None,
-            scale: 0.0,
-        })
+        Arc::new(Self::wrap(base, None, 0.0))
     }
 
     /// scale * (x A^T) B^T, dense shape.
@@ -233,16 +248,17 @@ impl QuantMethod for LoraQuant {
         if self.factors.as_ref().is_some_and(|f| f.experts().is_some()) {
             hanzo_ml::bail!("a switch LoRA runs through gather_forward");
         }
+        let base = self.frozen_now();
         let y = if x.track_op() {
-            let y = self.base.forward(&x.detach())?;
+            let y = base.forward(&x.detach())?;
             let x_bwd = if x.dtype() == y.dtype() {
                 x.clone()
             } else {
                 x.to_dtype(y.dtype())?
             };
-            x_bwd.with_bwd(&y, Arc::new(Box::new(DenseBwd(self.base.clone()))))?
+            x_bwd.with_bwd(&y, Arc::new(Box::new(DenseBwd(base))))?
         } else {
-            self.base.forward(x)?
+            base.forward(x)?
         };
         match &self.factors {
             Some(f) => {
@@ -261,10 +277,11 @@ impl QuantMethod for LoraQuant {
         if self.factors.as_ref().is_some_and(|f| f.experts().is_none()) {
             hanzo_ml::bail!("a dense LoRA runs through forward");
         }
+        let base = self.frozen_now();
         let y = if x.track_op() {
-            let y = self.base.gather_forward(&x.detach(), ids)?;
+            let y = base.gather_forward(&x.detach(), ids)?;
             let bwd = GatherBwd {
-                base: self.base.clone(),
+                base,
                 ids: ids.clone(),
             };
             let x_bwd = if x.dtype() == y.dtype() {
@@ -274,7 +291,7 @@ impl QuantMethod for LoraQuant {
             };
             x_bwd.with_bwd(&y, Arc::new(Box::new(bwd)))?
         } else {
-            self.base.gather_forward(x, ids)?
+            base.gather_forward(x, ids)?
         };
         let Some(f) = &self.factors else {
             return Ok(y);
@@ -340,6 +357,20 @@ pub fn merge_weight(w: &Tensor, f: &Factors, scale: f64) -> Result<Tensor> {
     (w.to_dtype(DType::F32)? + delta)?.to_dtype(w.dtype())
 }
 
+/// Hands `quant` to the model and keeps a handle when noise is wanted on its weight.
+fn note(
+    quant: LoraQuant,
+    noise: &Option<Rc<RefCell<Vec<Arc<LoraQuant>>>>>,
+) -> Arc<dyn QuantMethod> {
+    let quant = Arc::new(quant);
+    if let Some(all) = noise {
+        if quant.base.unquant_weight_bias().is_some() {
+            all.borrow_mut().push(quant.clone());
+        }
+    }
+    quant
+}
+
 /// Builds the hook a model load runs under so its projections come out trainable.
 pub struct Training {
     spec: LoraSpec,
@@ -351,6 +382,8 @@ pub struct Training {
     ple_value: bool,
     ple_key: bool,
     record_base_norms: bool,
+    /// Every BF16 projection the load built, when noise is wanted.
+    noise: Option<Rc<RefCell<Vec<Arc<LoraQuant>>>>>,
     modules: Rc<RefCell<BTreeMap<String, Factors>>>,
     bases: Rc<RefCell<BTreeMap<String, Tensor>>>,
     base_norms: Rc<RefCell<BTreeMap<String, f64>>>,
@@ -368,6 +401,7 @@ impl Training {
             ple_value: false,
             ple_key: false,
             record_base_norms: false,
+            noise: None,
             modules: Rc::default(),
             bases: Rc::default(),
             base_norms: Rc::default(),
@@ -435,6 +469,47 @@ impl Training {
         self
     }
 
+    /// Lets [`Self::draw_noise`] change the frozen weights. Only an unquantised master has any that
+    /// can be changed; a rounded projection stays as it is.
+    pub fn with_noise(mut self, enabled: bool) -> Self {
+        self.noise = enabled.then(Rc::default);
+        self
+    }
+
+    /// Puts fresh noise of the size of a 4-bit rounding in groups of `group` on every frozen weight,
+    /// under the same adapters. Returns how many weights carry it.
+    pub fn draw_noise(&self, group: usize) -> Result<usize> {
+        self.clear_noise();
+        let Some(quants) = &self.noise else {
+            hanzo_ml::bail!("this load was not asked for noise");
+        };
+        // The old copies go first, so that two are never alive.
+        self.device.synchronize()?;
+        for q in quants.borrow().iter() {
+            let Some((w, bias)) = q.base.unquant_weight_bias() else {
+                hanzo_ml::bail!("noise needs an unquantised projection");
+            };
+            let moved = hanzo_nn::Linear::new(hanzo_quant::affine4::noise(&w, group)?, bias);
+            let moved = UnquantLinear::new(QuantMethodConfig::Unquantized(moved))?;
+            *q.noisy() = (true, Some(Arc::new(moved)));
+        }
+        Ok(quants.borrow().len())
+    }
+
+    /// Runs on the weights with the noise drawn last, or on the master's own.
+    pub fn use_noise(&self, on: bool) {
+        for q in self.noise.iter().flat_map(|n| n.borrow().clone()) {
+            q.noisy().0 = on;
+        }
+    }
+
+    /// Back to the master's own weights; the noisy ones are freed.
+    pub fn clear_noise(&self) {
+        for q in self.noise.iter().flat_map(|n| n.borrow().clone()) {
+            *q.noisy() = (false, None);
+        }
+    }
+
     /// Runs `load` with every projection wrapped: adapted ones get factors, the rest pass gradients.
     pub fn load<R>(&self, load: impl FnOnce() -> R) -> R {
         let (spec, experts, device) = (self.spec.clone(), self.experts, self.device.clone());
@@ -451,6 +526,7 @@ impl Training {
             self.ple_value,
             self.ple_key,
         );
+        let noise = self.noise.clone();
         let hook: Hook = Rc::new(move |prefix, in_dim, out_dim, base| {
             let base = if exact && base.unquant_weight_bias().is_none() {
                 let w = base
@@ -512,7 +588,10 @@ impl Training {
                         first.is_none(),
                         "{key} was built twice under one training scope"
                     );
-                    LoraQuant::new(base, f, spec.scale())
+                    note(LoraQuant::wrap(base, Some(f), spec.scale()), &noise)
+                }
+                None if noise.is_some() && base.unquant_weight_bias().is_some() => {
+                    note(LoraQuant::wrap(base, None, 0.0), &noise)
                 }
                 None if base.unquant_weight_bias().is_some_and(|(w, _)| w.rank() == 2) => base,
                 None => LoraQuant::frozen(base),
@@ -1069,6 +1148,32 @@ mod tests {
     }
 
     /// d(loss)/d(A, B, x) against central differences, through the frozen base's own backward.
+    #[test]
+    fn noise_moves_the_frozen_weight_by_half_a_level_and_goes_again() {
+        let dev = Device::Cpu;
+        let w = Tensor::rand(-1f32, 1f32, (3, 8), &dev).unwrap();
+        let linear = hanzo_nn::Linear::new(w.clone(), None);
+        let base = UnquantLinear::new(QuantMethodConfig::Unquantized(linear)).unwrap();
+        let train = Training::frozen_only(1, dev.clone()).with_noise(true);
+        let quant = note(LoraQuant::wrap(Arc::new(base), None, 0.0), &train.noise);
+        let one = Tensor::eye(8, DType::F32, &dev).unwrap();
+        let weight = || quant.forward(&one).unwrap().t().unwrap();
+        let far = |a: &Tensor, b: &Tensor| {
+            let gap = (a - b).unwrap().abs().unwrap().max_all().unwrap();
+            gap.to_scalar::<f32>().unwrap()
+        };
+        assert_eq!(train.draw_noise(4).unwrap(), 1);
+        let noisy = weight();
+        let moved = far(&noisy, &w);
+        assert!(moved > 0.0 && moved <= 2.0 / 30.0 + 1e-6, "{moved}");
+        train.use_noise(false);
+        assert_eq!(far(&weight(), &w), 0.0);
+        train.use_noise(true);
+        assert_eq!(far(&weight(), &noisy), 0.0);
+        train.clear_noise();
+        assert_eq!(far(&weight(), &w), 0.0);
+    }
+
     #[test]
     fn dense_gradients_match_finite_differences() -> Result<()> {
         let dev = Device::Cpu;
