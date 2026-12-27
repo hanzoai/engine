@@ -403,6 +403,82 @@ struct PeerLeaseSummary<'a> {
     excluded_self_job_bytes: usize,
 }
 
+fn is_system_vm_lease(lease: &MemoryLeaseRecord) -> bool {
+    let m = lease.model_id.trim();
+    m.starts_with("job:system-vm:") || m.starts_with("system-vm:") || m == "system-vm"
+}
+
+/// Live descendant PIDs of `supervisor_pid` running a VM binary (`hanzo-vm`).
+/// VM guest RAM is held in child `hanzo-vm` processes, not in supervisor `hanzod` RSS.
+fn live_vm_descendant_pids(supervisor_pid: u32) -> Vec<u32> {
+    if supervisor_pid == 0 {
+        return Vec::new();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::collections::{BTreeMap, BTreeSet, VecDeque};
+        let mut children: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+        let mut comms: std::collections::HashMap<u32, String> = std::collections::HashMap::new();
+        let Ok(rd) = fs::read_dir("/proc") else {
+            return Vec::new();
+        };
+        for entry in rd.flatten() {
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|s| s.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            let Ok(stat) = fs::read_to_string(entry.path().join("stat")) else {
+                continue;
+            };
+            let Some(rparen) = stat.rfind(')') else {
+                continue;
+            };
+            let comm = stat
+                .find('(')
+                .map(|lp| stat[lp + 1..rparen].to_string())
+                .unwrap_or_default();
+            let mut fields = stat[rparen + 1..].split_whitespace();
+            let _state = fields.next();
+            let Some(ppid) = fields.next().and_then(|v| v.parse::<u32>().ok()) else {
+                continue;
+            };
+            children.entry(ppid).or_default().push(pid);
+            comms.insert(pid, comm);
+        }
+        let mut out = Vec::new();
+        let mut queue = VecDeque::from([supervisor_pid]);
+        let mut seen = BTreeSet::from([supervisor_pid]);
+        while let Some(cur) = queue.pop_front() {
+            if let Some(kids) = children.get(&cur) {
+                for &kid in kids {
+                    if !seen.insert(kid) {
+                        continue;
+                    }
+                    let is_vm = comms
+                        .get(&kid)
+                        .map_or(false, |c| c.contains("hanzo-vm"))
+                        || fs::read_to_string(format!("/proc/{kid}/cmdline"))
+                            .map(|c| c.contains("hanzo-vm"))
+                            .unwrap_or(false);
+                    if is_vm {
+                        out.push(kid);
+                    }
+                    queue.push_back(kid);
+                }
+            }
+        }
+        out.sort_unstable();
+        out
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Vec::new()
+    }
+}
+
 fn summarize_peer_leases<'a, FRss, FSharedInos, FAncestor>(
     leases: &'a [MemoryLeaseRecord],
     exclude_lease_id: Option<&str>,
@@ -413,6 +489,33 @@ fn summarize_peer_leases<'a, FRss, FSharedInos, FAncestor>(
 ) -> PeerLeaseSummary<'a>
 where
     FRss: FnMut(u32) -> usize,
+    FSharedInos: FnMut(u32) -> Vec<u64>,
+    FAncestor: FnMut(u32) -> bool,
+{
+    summarize_peer_leases_with(
+        leases,
+        exclude_lease_id,
+        active_job_id,
+        rss_fn,
+        &mut live_vm_descendant_pids,
+        peer_shared_inos_fn,
+        is_ancestor_hanzod_fn,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn summarize_peer_leases_with<'a, FRss, FVmDesc, FSharedInos, FAncestor>(
+    leases: &'a [MemoryLeaseRecord],
+    exclude_lease_id: Option<&str>,
+    active_job_id: Option<&str>,
+    rss_fn: &mut FRss,
+    vm_descendants_fn: &mut FVmDesc,
+    peer_shared_inos_fn: &mut FSharedInos,
+    is_ancestor_hanzod_fn: &mut FAncestor,
+) -> PeerLeaseSummary<'a>
+where
+    FRss: FnMut(u32) -> usize,
+    FVmDesc: FnMut(u32) -> Vec<u32>,
     FSharedInos: FnMut(u32) -> Vec<u64>,
     FAncestor: FnMut(u32) -> bool,
 {
@@ -433,10 +536,29 @@ where
     let mut peer_inos_only: std::collections::HashSet<u64> = std::collections::HashSet::new();
     let mut reserved_bytes = 0usize;
     let mut reserved_by_pid: HashMap<u32, usize> = HashMap::new();
+    let mut vm_unmaterialized_bytes = 0usize;
     for peer in &other_leases {
         reserved_bytes = reserved_bytes.saturating_add(peer.total_bytes);
-        let entry = reserved_by_pid.entry(peer.pid).or_insert(0);
-        *entry = entry.saturating_add(peer.total_bytes);
+        if is_system_vm_lease(peer) {
+            if peer.pid == 0 {
+                vm_unmaterialized_bytes =
+                    vm_unmaterialized_bytes.saturating_add(peer.total_bytes);
+            } else {
+                // `MemAvailable` already excludes guest RAM resident in child `hanzo-vm`
+                // processes; credit VM RSS plus lease process RSS and reserve only the
+                // unmaterialized remainder (never negative, capped at total_bytes).
+                let mut materialized = rss_fn(peer.pid);
+                for child in vm_descendants_fn(peer.pid) {
+                    materialized = materialized.saturating_add(rss_fn(child));
+                }
+                let materialized = materialized.min(peer.total_bytes);
+                vm_unmaterialized_bytes =
+                    vm_unmaterialized_bytes.saturating_add(peer.total_bytes - materialized);
+            }
+        } else {
+            let entry = reserved_by_pid.entry(peer.pid).or_insert(0);
+            *entry = entry.saturating_add(peer.total_bytes);
+        }
         for s in &peer.shared_inodes {
             peer_dev_inos.insert((s.dev, s.ino));
             peer_inos_only.insert(s.ino);
@@ -445,10 +567,11 @@ where
             peer_inos_only.insert(ino);
         }
     }
-    let unmaterialized_bytes = reserved_by_pid
+    let non_vm_unmaterialized = reserved_by_pid
         .into_iter()
         .map(|(p, total)| total.saturating_sub(rss_fn(p)))
         .fold(0usize, usize::saturating_add);
+    let unmaterialized_bytes = vm_unmaterialized_bytes.saturating_add(non_vm_unmaterialized);
 
     PeerLeaseSummary {
         other_leases,
@@ -3252,5 +3375,129 @@ drm-memory-gtt:\t29410208 KiB
         assert_eq!(with_peer.available_headroom_bytes, 10 * GIB);
 
         let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+}
+
+#[cfg(test)]
+mod vm_lease_admission_tests {
+    use super::*;
+
+    fn make_lease(id: &str, model: &str, pid: u32, weights: usize, total: usize) -> MemoryLeaseRecord {
+        MemoryLeaseRecord {
+            lease_id: id.to_string(),
+            pid,
+            process_start_ticks: None,
+            model_id: model.to_string(),
+            weights_bytes: weights,
+            kv_bytes: 0,
+            overhead_bytes: total.saturating_sub(weights),
+            total_bytes: total,
+            updated_at_unix: 0,
+            shared_inodes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn system_vm_lease_credits_child_hanzo_vm_rss() {
+        let leases = vec![make_lease("vm1", "job:system-vm:dgx-k3s", 100, 0, 48 * GIB)];
+        let mut rss = |pid: u32| match pid {
+            100 => GIB,        // supervisor hanzod RSS
+            200 => 13 * GIB,   // child hanzo-vm guest RSS
+            _ => 0,
+        };
+        let mut vm_desc = |pid: u32| if pid == 100 { vec![200] } else { Vec::new() };
+        let mut inos = |_p: u32| Vec::new();
+        let mut anc = |_p: u32| false;
+        let summary = summarize_peer_leases_with(
+            &leases,
+            None,
+            None,
+            &mut rss,
+            &mut vm_desc,
+            &mut inos,
+            &mut anc,
+        );
+        // 48 GiB total minus (1 GiB supervisor + 13 GiB VM child) = 34 GiB unmaterialized,
+        // never the 47 GiB that ignoring the VM child RSS charged before.
+        assert_eq!(summary.unmaterialized_bytes, 34 * GIB);
+        assert_eq!(summary.reserved_bytes, 48 * GIB);
+    }
+
+    #[test]
+    fn system_vm_lease_unmaterialized_never_negative_and_pid_zero_full() {
+        let leases = vec![
+            make_lease("vm_live", "job:system-vm:dgx-k3s", 100, 0, 48 * GIB),
+            make_lease("vm_unspawned", "job:system-vm:dgx-k3s", 0, 0, 16 * GIB),
+        ];
+        // RSS larger than lease total must saturate to total (zero unmaterialized, no underflow).
+        let mut rss = |pid: u32| match pid {
+            100 => 40 * GIB,
+            201 => 20 * GIB,
+            _ => 0,
+        };
+        let mut vm_desc = |pid: u32| if pid == 100 { vec![201] } else { Vec::new() };
+        let mut inos = |_p: u32| Vec::new();
+        let mut anc = |_p: u32| false;
+        let summary = summarize_peer_leases_with(
+            &leases,
+            None,
+            None,
+            &mut rss,
+            &mut vm_desc,
+            &mut inos,
+            &mut anc,
+        );
+        // pid 100 branch saturates to 0 unmaterialized; pid 0 lease reserves full 16 GiB.
+        assert_eq!(summary.unmaterialized_bytes, 16 * GIB);
+    }
+
+    #[test]
+    fn non_vm_job_and_model_leases_keep_existing_accounting() {
+        let leases = vec![
+            make_lease("job1", "job:tasks:abc", 50, 0, 10 * GIB),
+            make_lease("m1", "some-model", 60, 12 * GIB, 20 * GIB),
+        ];
+        let mut rss = |pid: u32| match pid {
+            50 => 3 * GIB,
+            60 => 20 * GIB,
+            _ => 0,
+        };
+        let mut vm_desc = |_p: u32| vec![999]; // must be ignored for non-VM leases
+        let mut inos = |_p: u32| Vec::new();
+        let mut anc = |_p: u32| false;
+        let summary = summarize_peer_leases_with(
+            &leases,
+            None,
+            None,
+            &mut rss,
+            &mut vm_desc,
+            &mut inos,
+            &mut anc,
+        );
+        // Non-VM job: 10 - 3 = 7 GiB; model lease on pid 60: 20 - 20 = 0 GiB.
+        assert_eq!(summary.unmaterialized_bytes, 7 * GIB);
+    }
+
+    #[test]
+    fn exclude_and_own_job_filters_apply_before_vm_accounting() {
+        let leases = vec![
+            make_lease("self", "job:system-vm:dgx-k3s", 100, 0, 48 * GIB),
+            make_lease("other", "job:system-vm:van-k3s", 300, 0, 20 * GIB),
+        ];
+        let mut rss = |_p: u32| 0usize;
+        let mut vm_desc = |_p: u32| Vec::new();
+        let mut inos = |_p: u32| Vec::new();
+        let mut anc = |_p: u32| false;
+        let summary = summarize_peer_leases_with(
+            &leases,
+            Some("self"),
+            None,
+            &mut rss,
+            &mut vm_desc,
+            &mut inos,
+            &mut anc,
+        );
+        assert_eq!(summary.other_leases.len(), 1);
+        assert_eq!(summary.unmaterialized_bytes, 20 * GIB);
     }
 }
