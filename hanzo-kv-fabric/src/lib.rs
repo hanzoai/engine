@@ -23,6 +23,7 @@ pub use adapter_paging::{
     PageState, PagingStats,
 };
 pub mod composition;
+pub mod duoattn_budget;
 pub use composition::{
     ChunkMeta, CompositionDecision, CompositionPlan, CompositionPlanner, CompositionRequest,
     RecomputeReason,

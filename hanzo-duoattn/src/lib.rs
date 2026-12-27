@@ -28,6 +28,8 @@
 #![deny(missing_docs)]
 
 pub mod attention;
+/// Multi-layer causal GQA attention model.
+pub mod model;
 pub mod cache;
 pub mod calibrate;
 pub mod error;

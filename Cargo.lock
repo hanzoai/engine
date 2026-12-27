@@ -3326,6 +3326,9 @@ dependencies = [
 [[package]]
 name = "hanzo-duoattn"
 version = "1.7.121"
+dependencies = [
+ "sha2 0.10.9",
+]
 
 [[package]]
 name = "hanzo-engine"
@@ -3561,6 +3564,7 @@ name = "hanzo-kv-fabric"
 version = "1.7.121"
 dependencies = [
  "bytes",
+ "hanzo-duoattn",
  "parking_lot",
  "rustc-hash 2.1.3",
  "serde",

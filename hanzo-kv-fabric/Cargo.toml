@@ -13,6 +13,7 @@ repository.workspace = true
 description = "Epoch-fenced KV cache block directory and framed TCP/RDMA-hooked KV transport for Hanzo Engine."
 
 [dependencies]
+hanzo-duoattn = { path = "../hanzo-duoattn" }
 bytes = { workspace = true }
 parking_lot = { workspace = true }
 rustc-hash = { workspace = true }
