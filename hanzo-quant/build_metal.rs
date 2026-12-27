@@ -27,6 +27,7 @@ const METAL_SOURCES: &[&str] = &[
     "copy",
     "topk_logits",
     "lowbit_residual",
+    "ternary_gguf",
     "trellis",
 ];
 
