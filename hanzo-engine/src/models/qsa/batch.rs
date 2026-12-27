@@ -24,9 +24,23 @@ pub(super) struct GraphDecodeState {
     pub(super) batch_close_mask: Option<Tensor>,
 }
 
+// A shallow handle to the first pass's KV. For independent selection,
+// later passes recompute their indices and gather from these same tensors.
+#[derive(Clone)]
+enum GlobalBank {
+    Selected(Tensor, Tensor),
+    Eager(Tensor, Tensor),
+    Paged(
+        (Tensor, Tensor),
+        Option<Tensor>,
+        Option<Tensor>,
+        Option<DType>,
+    ),
+}
+
 /// One forward's sequences, as every QSA layer reads them.
 pub(crate) struct Batch {
-    global_rows: Option<std::sync::Mutex<std::collections::BTreeMap<usize, (Tensor, Tensor)>>>,
+    global_rows: Option<std::sync::Mutex<std::collections::BTreeMap<usize, GlobalBank>>>,
     // A Batch lives for exactly one forward. The physical layer repeats on
     // extra passes, while cache indices differ. Never share across requests.
     selections: Option<std::sync::Mutex<std::collections::BTreeMap<usize, Tensor>>>,
@@ -55,44 +69,92 @@ pub(crate) struct Batch {
 }
 
 impl Batch {
-    pub(crate) fn reuse_decode_indices(&mut self, share: bool) -> Result<()> {
+    pub(crate) fn configure_loop(&mut self, reuse: bool, share: bool) -> Result<()> {
         if share {
             if self.graph_state.is_some() {
                 hanzo_ml::bail!("shared loop rows currently require eager decode");
             }
             self.global_rows = Some(Default::default());
         }
-        self.selections = Some(Default::default());
+        if reuse {
+            self.selections = Some(Default::default());
+        }
         Ok(())
     }
 
-    pub(super) fn has_global(&self, layer: usize) -> Result<bool> {
-        let Some(rows) = &self.global_rows else {
-            return Ok(false);
-        };
-        Ok(rows
-            .lock()
-            .map_err(|_| hanzo_ml::Error::msg("QSA KV map poisoned"))?
-            .contains_key(&layer))
+    pub(super) fn remember_global(
+        &self,
+        layer: usize,
+        main: &Pair<'_>,
+        k: &Tensor,
+        v: &Tensor,
+    ) -> Result<()> {
+        if let Some(rows) = &self.global_rows {
+            let bank = if self.selections.is_some() {
+                GlobalBank::Selected(k.clone(), v.clone())
+            } else {
+                match main {
+                    Pair::Eager(k, v) => GlobalBank::Eager(k.clone(), v.clone()),
+                    Pair::Paged {
+                        k,
+                        v,
+                        k_scale,
+                        v_scale,
+                        target_dtype,
+                        ..
+                    } => GlobalBank::Paged(
+                        ((*k).clone(), (*v).clone()),
+                        k_scale.cloned(),
+                        v_scale.cloned(),
+                        *target_dtype,
+                    ),
+                }
+            };
+            rows.lock()
+                .map_err(|_| hanzo_ml::Error::msg("QSA KV map poisoned"))?
+                .insert(layer, bank);
+        }
+        Ok(())
     }
 
     pub(super) fn shared_rows(
         &self,
         layer: usize,
-        k: &Tensor,
-        v: &Tensor,
+        tokens: &Tensor,
     ) -> Result<Option<(Tensor, Tensor)>> {
         let Some(rows) = &self.global_rows else {
             return Ok(None);
         };
-        let mut rows = rows
+        let bank = rows
             .lock()
-            .map_err(|_| hanzo_ml::Error::msg("QSA KV map poisoned"))?;
-        if let Some(pair) = rows.get(&layer) {
-            return Ok(Some(pair.clone()));
-        }
-        rows.insert(layer, (k.clone(), v.clone()));
-        Ok(None)
+            .map_err(|_| hanzo_ml::Error::msg("QSA KV map poisoned"))?
+            .get(&layer)
+            .cloned();
+        let pair = match &bank {
+            None => return Ok(None),
+            Some(GlobalBank::Selected(k, v)) => return Ok(Some((k.clone(), v.clone()))),
+            Some(GlobalBank::Eager(k, v)) => Pair::Eager(k.clone(), v.clone()),
+            Some(GlobalBank::Paged(kv, ks, vs, dtype)) => {
+                let (tables, size) = self
+                    .tables
+                    .as_ref()
+                    .ok_or_else(|| hanzo_ml::Error::msg("QSA missing global block table"))?;
+                Pair::paged_with_scales(
+                    kv,
+                    (ks.as_ref(), vs.as_ref()),
+                    *dtype,
+                    &tables[0],
+                    self.tables_gpu.as_ref().and_then(|v| v.first()),
+                    *size,
+                )?
+            }
+        };
+        Ok(Some((
+            pair.try_rows_by_tokens(tokens, true)?
+                .ok_or_else(|| hanzo_ml::Error::msg("global K gather failed"))?,
+            pair.try_rows_by_tokens(tokens, false)?
+                .ok_or_else(|| hanzo_ml::Error::msg("global V gather failed"))?,
+        )))
     }
 
     pub(super) fn selection(
@@ -116,7 +178,7 @@ impl Batch {
     }
 
     pub(super) fn reusing(&self) -> bool {
-        self.selections.is_some()
+        self.selections.is_some() || self.global_rows.is_some()
     }
 
     /// Returns `true` when QSA handles attention directly via its sparse/dense-prefix path and
@@ -697,18 +759,34 @@ mod loop_tests {
     fn first_selection_and_rows_are_scoped_to_forward_and_layer() -> Result<()> {
         let cfg = Config::new(1, 8, 2, 4)?;
         let mut batch = Batch::decode_single_graph(cfg, 32);
-        batch.reuse_decode_indices(true)?;
+        batch.configure_loop(true, true)?;
         let t = Tensor::new(&[7u32], &Device::Cpu)?;
         batch.selection(15, || Ok(Some(t.clone())))?;
         let cached = batch.selection(15, || panic!("duplicate score"))?.unwrap();
         assert_eq!(cached.to_vec1::<u32>()?, vec![7]);
-        assert!(batch.shared_rows(15, &t, &t)?.is_none());
-        assert!(batch.shared_rows(19, &t, &t)?.is_none());
-        assert!(batch.shared_rows(15, &t, &t)?.is_some());
+        assert!(batch.shared_rows(15, &t)?.is_none());
+        batch.remember_global(15, &Pair::Eager(t.clone(), t.clone()), &t, &t)?;
+        assert!(batch.shared_rows(19, &t)?.is_none());
+        assert!(batch.shared_rows(15, &t)?.is_some());
         let mut next = Batch::decode_single_graph(cfg, 33);
-        next.reuse_decode_indices(true)?;
-        assert!(next.shared_rows(15, &t, &t)?.is_none());
+        next.configure_loop(true, true)?;
+        assert!(next.shared_rows(15, &t)?.is_none());
         assert!(next.selection(15, || Ok(None)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn independent_selection_gathers_first_pass_rows() -> Result<()> {
+        let mut b = Batch::decode_single_graph(Config::new(1, 8, 2, 4)?, 32);
+        b.configure_loop(false, true)?;
+        let t = Tensor::new(&[3f32, 5., 7.], &Device::Cpu)?.reshape((1, 1, 3, 1))?;
+        let main = Pair::Eager(t.clone(), t.clone());
+        b.remember_global(15, &main, &t, &t)?;
+        for (index, expected) in [(2u32, 7f32), (0, 3.)] {
+            let ids = Tensor::new(&[index], &Device::Cpu)?;
+            let (k, _) = b.shared_rows(15, &ids)?.unwrap();
+            assert_eq!(k.flatten_all()?.to_vec1::<f32>()?, vec![expected]);
+        }
         Ok(())
     }
 }

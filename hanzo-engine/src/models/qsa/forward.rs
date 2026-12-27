@@ -464,12 +464,14 @@ pub(crate) fn forward_with_deltas(
                         &s_gpu, &meta_t, cfg.blocks, cfg.ratio, out_width,
                     )
                 })? {
-                    let tokens_1d = if batch.has_global(layer_idx)? {
+                    let selection = tokens_gpu.squeeze(0)?;
+                    let global = batch.shared_rows(layer_idx, &selection)?;
+                    let tokens_1d = if global.is_some() {
                         let end = u32::try_from(a + 1)
                             .map_err(|_| hanzo_ml::Error::msg("QSA position overflow"))?;
                         Tensor::arange(end.saturating_sub(128), end, q.device())?
                     } else {
-                        tokens_gpu.squeeze(0)?
+                        selection
                     };
                     if let (Some(k_sel), Some(v_sel)) = (
                         main.try_rows_by_tokens(&tokens_1d, true)?,
@@ -478,15 +480,15 @@ pub(crate) fn forward_with_deltas(
                         // One softmax over pass-zero sparse rows and this pass's
                         // causal suffix. Overlapping positions have different KV.
                         // Preserve the legacy allocation layout for rollback.
-                        let (k_sel, v_sel) =
-                            if let Some((gk, gv)) = batch.shared_rows(layer_idx, &k_sel, &v_sel)? {
-                                (
-                                    Tensor::cat(&[&gk, &k_sel], 1)?,
-                                    Tensor::cat(&[&gv, &v_sel], 1)?,
-                                )
-                            } else {
-                                (k_sel, v_sel)
-                            };
+                        let (k_sel, v_sel) = if let Some((gk, gv)) = global {
+                            (
+                                Tensor::cat(&[&gk, &k_sel], 1)?,
+                                Tensor::cat(&[&gv, &v_sel], 1)?,
+                            )
+                        } else {
+                            batch.remember_global(layer_idx, &main, &k_sel, &v_sel)?;
+                            (k_sel, v_sel)
+                        };
                         gpu_decoded = Some(attend_single_sparse(
                             &q_seq, &k_sel, &v_sel, heads, kv_heads, head_dim,
                         )?);
