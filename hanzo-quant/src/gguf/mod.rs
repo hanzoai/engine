@@ -752,6 +752,8 @@ impl QuantizedSerde for GgufMatMul {
                     QMatMul::VulkanQuant { qtensor, .. } => Some(qtensor),
                     #[cfg(feature = "wgpu")]
                     QMatMul::WgpuQuant { qtensor, .. } => Some(qtensor),
+                    #[cfg(feature = "rocm")]
+                    QMatMul::RocmQuant { qtensor, .. } => Some(qtensor),
                     _ => None,
                 };
                 match qw_opt {
