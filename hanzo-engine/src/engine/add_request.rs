@@ -23,8 +23,8 @@ use crate::{
 
 use super::{
     add_request_helpers::{
-        check_fit_with_unlimited, resolve_passes_with_mode, should_force_serial_for_request,
-        unreadable_input,
+        check_fit_with_unlimited, resolve_passes_with_mode_and_thinking,
+        should_force_serial_for_request, unreadable_input,
     },
     agentic_loop, Engine, TERMINATE_ALL_NEXT_STEP,
 };
@@ -263,11 +263,12 @@ impl Engine {
                 .loop_passes
                 .map(|p| crate::recurrence::Passes::Count(usize::from(p)))
         });
-        let (passes, mut auto_passes, seq_loop_mode) = match resolve_passes_with_mode(
+        let (passes, mut auto_passes, seq_loop_mode) = match resolve_passes_with_mode_and_thinking(
             limits,
             trained_passes,
             requested_passes,
             req_reasoning_effort,
+            !req_thinking_disabled,
             crate::recurrence::loop_mode(),
         ) {
             Ok(triple) => triple,

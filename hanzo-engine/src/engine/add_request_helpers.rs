@@ -447,6 +447,7 @@ pub(super) fn should_force_serial_for_request(
                 .is_some_and(crate::speculative::SpeculativeAttachInfo::requires_hidden_capture))
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn resolve_passes_with_mode(
     limits: Option<crate::recurrence::Limits>,
     trained_passes: Option<usize>,
@@ -454,6 +455,27 @@ pub(super) fn resolve_passes_with_mode(
     reasoning_effort: Option<&str>,
     server_mode: crate::recurrence::LoopMode,
 ) -> Result<(usize, bool, crate::recurrence::LoopMode), String> {
+    resolve_passes_with_mode_and_thinking(
+        limits,
+        trained_passes,
+        request,
+        reasoning_effort,
+        true,
+        server_mode,
+    )
+}
+
+pub(super) fn resolve_passes_with_mode_and_thinking(
+    limits: Option<crate::recurrence::Limits>,
+    trained_passes: Option<usize>,
+    request: Option<crate::recurrence::Passes>,
+    reasoning_effort: Option<&str>,
+    thinking_enabled: bool,
+    server_mode: crate::recurrence::LoopMode,
+) -> Result<(usize, bool, crate::recurrence::LoopMode), String> {
+    if request.is_none() && !thinking_enabled {
+        return Ok((1, false, crate::recurrence::LoopMode::Fixed));
+    }
     let allow_effort_loops = crate::recurrence::effort_loops_enabled();
     match limits {
         Some(l) => l.resolve_request_with_mode(
@@ -661,6 +683,30 @@ mod tests {
             );
         }
         assert!(resolve_passes(Some(lim3), Some(3), Some(Passes::Count(9)), None).is_err());
+
+        // `enable_thinking == Some(false)` keeps 1 pass unless explicit `passes` overrides.
+        assert_eq!(
+            super::resolve_passes_with_mode_and_thinking(
+                Some(lim3),
+                Some(3),
+                None,
+                Some("high"),
+                false,
+                crate::recurrence::LoopMode::Adaptive,
+            ),
+            Ok((1, false, crate::recurrence::LoopMode::Fixed))
+        );
+        assert_eq!(
+            super::resolve_passes_with_mode_and_thinking(
+                Some(lim3),
+                Some(3),
+                Some(Passes::Count(2)),
+                Some("high"),
+                false,
+                crate::recurrence::LoopMode::Fixed,
+            ),
+            Ok((2, false, crate::recurrence::LoopMode::Fixed))
+        );
     }
 
     #[test]

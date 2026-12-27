@@ -847,6 +847,33 @@ impl Limits {
     pub fn resolve(&self, request: Option<Passes>) -> std::result::Result<usize, String> {
         self.resolve_request(request).map(|(n, _)| n)
     }
+
+    /// Resolves the pass count when a caller may supply `reasoning_effort` / `enable_thinking`
+    /// without naming an explicit `passes` count:
+    /// - Explicit `passes` always takes precedence and is strictly validated against `1..=max`.
+    /// - `enable_thinking == Some(false)` forces 1 pass (fastest non-thinking path).
+    /// - Otherwise maps `Low` -> 1, `Medium` -> `min(2, max)`, `High` -> `min(3, max)`,
+    ///   `XHigh` -> `max`, `None` -> `default`.
+    pub fn resolve_with_effort(
+        &self,
+        request: Option<Passes>,
+        reasoning_effort: Option<crate::ReasoningEffort>,
+        enable_thinking: Option<bool>,
+    ) -> std::result::Result<usize, String> {
+        if request.is_some() {
+            return self.resolve(request);
+        }
+        if enable_thinking == Some(false) {
+            return Ok(1);
+        }
+        self.resolve_request_with_policy(
+            None,
+            reasoning_effort.map(|e| e.as_str()),
+            None,
+            true,
+        )
+        .map(|(n, _)| n)
+    }
 }
 
 /// The cache layout of a looped span: `layers` decoder layers, the span `start..end`, and `passes`
@@ -1956,6 +1983,58 @@ mod tests {
                 LoopMode::Fixed
             ),
             Ok((3, true, LoopMode::Adaptive))
+        );
+    }
+
+    #[test]
+    fn passes_map_from_reasoning_effort_and_clamp_to_server_cap() {
+        use crate::ReasoningEffort;
+
+        let cap3 = Limits { default: 1, max: 3 };
+        assert_eq!(cap3.resolve_with_effort(None, None, None), Ok(1));
+        assert_eq!(
+            cap3.resolve_with_effort(None, Some(ReasoningEffort::Low), None),
+            Ok(1)
+        );
+        assert_eq!(
+            cap3.resolve_with_effort(None, Some(ReasoningEffort::Medium), None),
+            Ok(2)
+        );
+        assert_eq!(
+            cap3.resolve_with_effort(None, Some(ReasoningEffort::High), None),
+            Ok(3)
+        );
+        // Thinking explicitly disabled stays on 1 pass even if an effort default was carried
+        assert_eq!(
+            cap3.resolve_with_effort(None, Some(ReasoningEffort::High), Some(false)),
+            Ok(1)
+        );
+        // Explicit passes overrides reasoning_effort (and still enforces strict 1..=max validation)
+        assert_eq!(
+            cap3.resolve_with_effort(Some(Passes::Count(1)), Some(ReasoningEffort::High), None),
+            Ok(1)
+        );
+        assert!(cap3
+            .resolve_with_effort(Some(Passes::Count(4)), Some(ReasoningEffort::High), None)
+            .is_err());
+        assert!(cap3
+            .resolve_with_effort(Some(Passes::Auto), Some(ReasoningEffort::High), None)
+            .is_err());
+
+        // Servers with lower --num-loops caps clamp implicit effort cleanly instead of returning 400
+        let cap2 = Limits { default: 1, max: 2 };
+        assert_eq!(
+            cap2.resolve_with_effort(None, Some(ReasoningEffort::High), None),
+            Ok(2)
+        );
+        let cap1 = Limits { default: 1, max: 1 };
+        assert_eq!(
+            cap1.resolve_with_effort(None, Some(ReasoningEffort::High), None),
+            Ok(1)
+        );
+        assert_eq!(
+            cap1.resolve_with_effort(None, Some(ReasoningEffort::Medium), None),
+            Ok(1)
         );
     }
 }
