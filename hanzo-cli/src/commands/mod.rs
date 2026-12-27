@@ -1,6 +1,7 @@
 //! Command implementations for hanzo-cli
 
 pub(crate) mod advertise;
+mod autotune;
 mod bench;
 mod board;
 mod cache;
@@ -19,6 +20,7 @@ mod train;
 mod tune;
 mod zen;
 
+pub use autotune::{autoload_cached_profile_for_startup, run_autotune, AutotuneCliArgs};
 pub use bench::{run_bench, BenchArgs};
 pub use board::run_board;
 pub use cache::{run_cache_delete, run_cache_list};

@@ -148,6 +148,7 @@ pub use toml_selector::{get_toml_selected_model_device_map_params, get_toml_sele
 pub mod adaptive_recovery;
 mod amoe;
 pub mod attention;
+pub mod autotune;
 pub use attention::{
     EarlyBudget, LearnedProjection, LsaConfig, LsaGpuSessionCache, LsaSessionCache, RotaryLayout,
 };
