@@ -9,9 +9,9 @@
 
 use hanzo_ml::{backprop::GradStore, DType, Device, Module, Result, Tensor, Var};
 use hanzo_nn::{Embedding, Linear, RmsNorm};
+use hanzo_quant::affine4;
 
 use crate::lora::LoraLinear;
-use crate::qat::{noise_affine4, round_affine4};
 
 /// Tokens that run through the frozen layers in one batch.
 const TOGETHER: usize = 8192;
@@ -42,7 +42,7 @@ pub(crate) trait Block: Clone {
             *p = LoraLinear::frozen(round_linear(&p.fused()?, group)?);
         }
         for w in layer.stacks() {
-            *w = round_affine4(w, group)?;
+            *w = affine4::round(w, group)?;
         }
         Ok(layer)
     }
@@ -53,11 +53,11 @@ pub(crate) trait Block: Clone {
         let mut layer = self.clone();
         for p in layer.projections() {
             let base = p.base();
-            let weight = noise_affine4(base.weight(), group)?;
+            let weight = affine4::noise(base.weight(), group)?;
             *p = p.with_base(Linear::new(weight, base.bias().cloned()));
         }
         for w in layer.stacks() {
-            *w = noise_affine4(w, group)?;
+            *w = affine4::noise(w, group)?;
         }
         Ok(layer)
     }
@@ -65,7 +65,7 @@ pub(crate) trait Block: Clone {
 
 fn round_linear(l: &Linear, group: usize) -> Result<Linear> {
     Ok(Linear::new(
-        round_affine4(l.weight(), group)?,
+        affine4::round(l.weight(), group)?,
         l.bias().cloned(),
     ))
 }
@@ -110,7 +110,7 @@ impl<B: Block> Stack<'_, B> {
             let input = Tensor::cat(&batch.iter().map(fill).collect::<Result<Vec<_>>>()?, 0)?;
             let xs = self.embed.forward(&input)?;
             states.push(match group {
-                Some(g) => round_affine4(&xs, g)?,
+                Some(g) => affine4::round(&xs, g)?,
                 None => xs,
             });
         }
@@ -282,7 +282,7 @@ impl<B: Block> Suffix<B> {
             .iter()
             .map(|l| l.noisy(group))
             .collect::<Result<_>>()?;
-        let head = noise_affine4(self.head.weight(), group)?;
+        let head = affine4::noise(self.head.weight(), group)?;
         let head = Linear::new(head, self.head.bias().cloned());
         Ok(Self {
             layers,

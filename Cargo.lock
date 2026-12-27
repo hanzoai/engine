@@ -3934,6 +3934,7 @@ dependencies = [
  "anyhow",
  "hanzo-ml",
  "hanzo-nn",
+ "hanzo-quant",
  "hex",
  "hf-hub",
  "rand 0.9.5",

@@ -17,6 +17,7 @@ use pertensor_fp8::pertensor_fp8_linear_b;
 #[cfg(feature = "metal")]
 pub mod metal_kernels;
 
+pub mod affine4;
 mod afq;
 mod bitsandbytes;
 pub mod blockwise_fp8;
