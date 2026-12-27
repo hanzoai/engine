@@ -140,8 +140,9 @@ impl TrainingClient {
         Ok(self.device.synchronize()?)
     }
 
-    /// Mean loss per supervised token of `batch` through `upper`, and backward. Gradients accumulate
-    /// until [`Self::optim_step`].
+    /// Loss of `batch` through `upper`, and backward: the mean over the tokens of the answers plus
+    /// the mean over the tokens that are held. One mean over both would let a long held row hide a
+    /// short answer. Gradients accumulate until [`Self::optim_step`].
     pub fn forward_backward_suffix(
         &mut self,
         upper: &UpperLayers,
@@ -151,8 +152,13 @@ impl TrainingClient {
         kl_weight: f64,
         temperature: f64,
     ) -> anyhow::Result<ForwardBackwardOutput> {
-        let tokens: usize = batch.iter().map(|r| r.targets.len()).sum();
-        anyhow::ensure!(tokens > 0, "batch has no supervised tokens");
+        let tokens = |aim: Aim| -> usize {
+            let rows = batch.iter().filter(|r| r.aim == aim);
+            rows.map(|r| r.targets.len()).sum()
+        };
+        let (answered, held) = (tokens(Aim::Answer), tokens(Aim::Hold));
+        anyhow::ensure!(answered + held > 0, "batch has no supervised tokens");
+        let (answered_n, held_n) = (answered.max(1) as f64, held.max(1) as f64);
         let (mut ce, mut kl) = (Vec::new(), Vec::new());
         let lengths: Vec<usize> = batch.iter().map(|r| r.start + r.targets.len()).collect();
         let vars = self.varmap.all_vars();
@@ -168,16 +174,16 @@ impl TrainingClient {
                     Some(held) => {
                         let sum = masked_kl_div_sum(logits, &held.logits()?, &ones, temperature)?;
                         kl.push(sum.detach());
-                        (sum, kl_weight)
+                        (sum, kl_weight / held_n)
                     }
                     None => {
                         let targets = Tensor::from_slice(&row.targets, n, device)?;
                         let sum = masked_nll_sum(logits, &targets, &ones)?;
                         ce.push(sum.detach());
-                        (sum, ce_weight)
+                        (sum, ce_weight / answered_n)
                     }
                 };
-                sum * (weight / tokens as f64)
+                sum * weight
             })?;
             match &mut self.grads {
                 None => self.grads = Some(grads),
@@ -187,14 +193,13 @@ impl TrainingClient {
         let answers = ce.len();
         ce.extend(kl);
         let sums = read(&ce)?;
-        let ce: f32 = sums[..answers].iter().sum();
-        let kl: f32 = sums[answers..].iter().sum();
-        let n = tokens as f32;
-        let loss = (ce * ce_weight as f32 + kl * kl_weight as f32) / n;
+        let ce = sums[..answers].iter().sum::<f32>() / answered_n as f32;
+        let kl = sums[answers..].iter().sum::<f32>() / held_n as f32;
+        let loss = ce * ce_weight as f32 + kl * kl_weight as f32;
         Ok(ForwardBackwardOutput {
             loss,
-            num_tokens: tokens,
-            metrics: [("loss", loss), ("ce", ce / n), ("kl", kl / n)]
+            num_tokens: answered + held,
+            metrics: [("loss", loss), ("ce", ce), ("kl", kl)]
                 .map(|(k, v)| (k.to_string(), v))
                 .into(),
         })

@@ -127,6 +127,8 @@ pub(super) fn run(
         tracing::info!(
             step,
             loss = out.loss,
+            ce = out.metrics["ce"],
+            kl = out.metrics["kl"],
             exact = group.is_none(),
             secs = started.elapsed().as_secs_f64(),
             "step"
