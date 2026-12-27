@@ -2,13 +2,15 @@
 //!
 //! The checkpoint groups linear attention's value heads by key head; GGUF readers expect them
 //! tiled (`v0_k0, v0_k1, .., v1_k0, ..`), so every tensor with a value-head axis is reordered.
+//! It stores its norms as the distance from 1, which GGUF readers do not add; only the norm inside
+//! linear attention is stored as it is used.
 //! Vision and multi-token-prediction tensors are left out.
 
 use std::path::Path;
 
 use hanzo_ml::{
     quantized::{gguf_file::Value, GgmlDType},
-    Device, Error, Result, Tensor,
+    DType, Device, Error, Result, Tensor,
 };
 use serde_json::Value as Json;
 
@@ -39,6 +41,11 @@ pub(super) struct Config {
     pad: Option<u32>,
     template: Option<String>,
     name: String,
+}
+
+/// The factor that a stored norm weight stands for.
+fn scale(stored: Tensor) -> Result<Tensor> {
+    stored.to_dtype(DType::F32)? + 1.0
 }
 
 impl Config {
@@ -174,7 +181,7 @@ impl Config {
         };
         match name {
             "embed_tokens.weight" => return full("token_embd.weight".into(), load()?),
-            "norm.weight" => return full("output_norm.weight".into(), load()?),
+            "norm.weight" => return full("output_norm.weight".into(), scale(load()?)?),
             "lm_head.weight" => return full("output.weight".into(), load()?),
             _ => {}
         }
@@ -185,9 +192,17 @@ impl Config {
         let named = |part: &str| format!("blk.{layer}.{part}");
         let qk = 2 * self.keys * self.key_dim;
 
-        let plain = match part {
+        let norm = match part {
             "input_layernorm.weight" => "attn_norm.weight",
             "post_attention_layernorm.weight" => "post_attention_norm.weight",
+            "self_attn.q_norm.weight" => "attn_q_norm.weight",
+            "self_attn.k_norm.weight" => "attn_k_norm.weight",
+            _ => "",
+        };
+        if !norm.is_empty() {
+            return full(named(norm), scale(load()?)?);
+        }
+        let plain = match part {
             "mlp.gate_proj.weight" => "ffn_gate.weight",
             "mlp.up_proj.weight" => "ffn_up.weight",
             "mlp.down_proj.weight" => "ffn_down.weight",
@@ -195,8 +210,6 @@ impl Config {
             "self_attn.k_proj.weight" => "attn_k.weight",
             "self_attn.v_proj.weight" => "attn_v.weight",
             "self_attn.o_proj.weight" => "attn_output.weight",
-            "self_attn.q_norm.weight" => "attn_q_norm.weight",
-            "self_attn.k_norm.weight" => "attn_k_norm.weight",
             "linear_attn.norm.weight" => "ssm_norm.weight",
             _ => "",
         };
@@ -224,11 +237,17 @@ impl Config {
             | "linear_attn.conv1d.weight" => {
                 let t = load()?;
                 let (part, t) = match part {
-                    "linear_attn.conv1d.weight" => (
-                        "ssm_conv1d.weight",
-                        t.squeeze(1)?
-                            .index_select(&self.tiled(qk, self.value_dim)?, 0)?,
-                    ),
+                    "linear_attn.conv1d.weight" => {
+                        // MLX turns this tensor around and has added the 1 to the norms already.
+                        if t.rank() != 3 || t.dim(1)? != 1 {
+                            return Err(Error::msg(format!(
+                                "{name} has the shape {:?} of an MLX copy; export the master",
+                                t.dims()
+                            )));
+                        }
+                        let order = self.tiled(qk, self.value_dim)?;
+                        ("ssm_conv1d.weight", t.squeeze(1)?.index_select(&order, 0)?)
+                    }
                     _ => {
                         let t = t.index_select(&self.tiled(0, 1)?, 0)?;
                         match part {
@@ -427,6 +446,15 @@ mod tests {
         assert_eq!(rows("blk.0.ssm_beta.weight"), [0, 2, 1, 3]);
         assert_eq!(rows("blk.0.ssm_dt.bias"), [0, 2, 1, 3]);
         assert_eq!(rows("blk.1.attn_q.weight"), (0..64).collect::<Vec<_>>());
+        // Every norm but the one inside linear attention is stored without its 1.
+        let from = |first: u32, n: u32| (first..first + n).collect::<Vec<_>>();
+        assert_eq!(rows("output_norm.weight"), from(1, 32));
+        for name in ["blk.0.attn_norm.weight", "blk.1.post_attention_norm.weight"] {
+            assert_eq!(rows(name), from(1, 32), "{name}");
+        }
+        assert_eq!(rows("blk.1.attn_q_norm.weight"), from(1, 16));
+        assert_eq!(rows("blk.1.attn_k_norm.weight"), from(1, 16));
+        assert_eq!(rows("blk.0.ssm_norm.weight"), from(0, 8));
         let a = read("blk.0.ssm_a").to_vec1::<f32>().unwrap();
         for (a, log) in a.iter().zip([0f32, 2., 1., 3.]) {
             assert!((a + log.exp()).abs() < 1e-4);
@@ -452,5 +480,21 @@ mod tests {
             c.metadata["tokenizer.ggml.tokens"].to_vec().unwrap().len(),
             6
         );
+    }
+
+    #[test]
+    fn an_mlx_copy_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        model(tmp.path());
+        let file = tmp.path().join("model.safetensors");
+        let mut t = hanzo_ml::safetensors::load(&file, &Device::Cpu).unwrap();
+        let conv = "model.language_model.layers.0.linear_attn.conv1d.weight";
+        let turned = t[conv].transpose(1, 2).unwrap().contiguous().unwrap();
+        t.insert(conv.to_string(), turned);
+        hanzo_ml::safetensors::save(&t, &file).unwrap();
+        let out = tmp.path().join("m.gguf");
+        let err =
+            super::super::export_gguf(tmp.path().to_str().unwrap(), &out, GgufOutputType::F16);
+        assert!(err.unwrap_err().to_string().contains("MLX copy"));
     }
 }
