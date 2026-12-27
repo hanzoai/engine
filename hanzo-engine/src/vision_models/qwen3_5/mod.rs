@@ -239,7 +239,7 @@ impl Qwen3_5Model {
                 && seqlen_offsets.iter().all(|&off| off > 0)
         };
         let attention_mask = if !is_decode_step && ctx.is_first_prompt_chunk() {
-            CausalMasker.make_causal_mask(
+            CausalMasker.make_causal_mask_with_head_dim(
                 input_ids,
                 &seqlen_offsets as &dyn PastKvLenCache,
                 self.text.dtype,
@@ -247,6 +247,7 @@ impl Qwen3_5Model {
                     sliding_window: self.text.cfg.sliding_window,
                     ..Default::default()
                 },
+                self.text.cfg.k_head_dim,
             )?
         } else {
             AttentionMask::None
