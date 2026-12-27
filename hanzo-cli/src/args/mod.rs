@@ -389,7 +389,8 @@ pub enum Command {
         #[arg(long)]
         held: Option<PathBuf>,
 
-        /// Score all rows every N steps (0 = before and after only).
+        /// Score all rows every N steps and keep that step's adapter in OUT/step-N/adapter
+        /// (0 = score before and after only).
         #[arg(long, default_value_t = 0, value_name = "N")]
         score_every: usize,
 

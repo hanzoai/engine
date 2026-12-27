@@ -103,7 +103,8 @@ pub struct DistillConfig {
     pub round_group: Option<usize>,
     /// Rows that are scored and never trained.
     pub held: Option<PathBuf>,
-    /// Score all rows every so many steps (0 = before and after only).
+    /// Score all rows every so many steps and keep the adapter of that step in
+    /// `out/step-N/adapter` (0 = score before and after only).
     pub score_every: usize,
     /// Optional path to also export dense FP32 weight deltas (`scale * B @ A`) for `hanzo-packager fuse-delta`.
     pub export_delta: Option<PathBuf>,
@@ -227,6 +228,7 @@ fn sample_teacher_dataset(
             prompt: prompt.clone(),
             completion,
             use_kl: false,
+            open: false,
         });
     }
     anyhow::ensure!(
@@ -580,11 +582,13 @@ mod tests {
                 prompt: "2+2=".into(),
                 completion: "4".into(),
                 use_kl: false,
+                open: false,
             },
             Example {
                 prompt: "with \"quotes\"\nand newline".into(),
                 completion: " spaced ".into(),
                 use_kl: true,
+                open: false,
             },
         ];
         write_examples(&path, &examples).unwrap();

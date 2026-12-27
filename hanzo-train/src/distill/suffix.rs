@@ -136,6 +136,9 @@ pub(super) fn run(
             drawn = 0;
             let now = scores(&client, &upper, cfg.round_group, sets)?;
             tracing::info!(step, train = ?now[0], held_out = ?now[1], "scores");
+            // Scores do not show what a model says elsewhere, so every scored step can be served.
+            let kept = cfg.out.join(format!("step-{step}")).join("adapter");
+            client.save_weights_and_get_sampling_client(kept)?;
         }
     }
     drop(noisy);

@@ -23,6 +23,9 @@ pub struct Example {
     /// The answer only marks where the model must stay as it was; it is not to be learned.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub use_kl: bool,
+    /// The answer goes on after this text, so its end is not trained.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub open: bool,
 }
 
 /// Build a supervised next-token [`Datum`] from tokenized prompt + completion.
@@ -92,7 +95,7 @@ pub fn tokenize_example(
     let closed = completion
         .last()
         .is_some_and(|id| added.get(id).is_some_and(|t| t.special));
-    if let Some(e) = eos.filter(|_| !closed) {
+    if let Some(e) = eos.filter(|_| !closed && !ex.open) {
         completion.push(e);
     }
 
@@ -182,6 +185,32 @@ mod tests {
         let d = build_datum(&[1, 2, 3], &[9]).unwrap();
         assert_eq!(d.weights, vec![0.0, 0.0, 1.0]);
         assert_eq!(d.trained_tokens(), 1.0);
+    }
+
+    #[test]
+    fn the_end_is_added_once_and_never_to_an_open_answer() {
+        let tokenizer: Tokenizer = r#"{
+            "version": "1.0", "truncation": null, "padding": null, "normalizer": null,
+            "added_tokens": [{"id": 2, "content": "<end>", "single_word": false, "lstrip": false,
+                "rstrip": false, "normalized": false, "special": true}],
+            "pre_tokenizer": {"type": "Whitespace"}, "post_processor": null, "decoder": null,
+            "model": {"type": "WordLevel", "vocab": {"<unk>":0,"a":1,"<end>":2,"b":3}, "unk_token": "<unk>"}
+        }"#
+        .parse()
+        .unwrap();
+        let ids = |completion: &str, open: bool| {
+            let ex = Example {
+                prompt: "a".into(),
+                completion: completion.into(),
+                use_kl: false,
+                open,
+            };
+            let datum = tokenize_example(&tokenizer, &ex, None, Some(2)).unwrap();
+            datum.unwrap().target_tokens
+        };
+        assert_eq!(ids("b", false), [3, 2]);
+        assert_eq!(ids("b<end>", false), [3, 2]);
+        assert_eq!(ids("b", true), [3]);
     }
 
     #[test]

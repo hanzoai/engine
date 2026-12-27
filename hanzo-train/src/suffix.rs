@@ -474,7 +474,7 @@ mod tests {
             out: dir.path().join("out"),
             round_group: Some(32),
             held: Some(data.clone()),
-            score_every: 0,
+            score_every: 40,
             export_delta: None,
             seed: 7,
             sample_prompt: None,
@@ -482,6 +482,10 @@ mod tests {
             dtype: TrainDType::F32,
         };
         let report = run_with_client(client().unwrap(), &data, &cfg).unwrap();
+        // The scored step can be served later, and it is not the end result.
+        let read = |step: &str| std::fs::read(cfg.out.join(step).join("adapter_model.safetensors"));
+        assert_ne!(read("step-40/adapter").unwrap(), read("adapter").unwrap());
+        assert!(!cfg.out.join("step-60").exists());
         let [before, after] = report.train_scores.as_slice() else {
             panic!("two sets of scores")
         };
