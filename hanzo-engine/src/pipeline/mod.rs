@@ -10,6 +10,7 @@ mod diffusion_lm;
 mod embedding;
 mod ggml;
 mod gguf;
+pub mod graph_conformance;
 pub(crate) mod hf;
 mod inputs_processor;
 mod isq;

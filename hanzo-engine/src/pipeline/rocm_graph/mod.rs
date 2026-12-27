@@ -17,7 +17,13 @@
 //! per-token launch/scheduling overhead.
 
 use std::collections::HashMap;
+use std::fmt;
 
+use hanzo_kernel::compiler::HwProfile;
+use hanzo_kernel::graph_contract::{
+    GraphCaptureAudit, GraphNodeSpec, GraphViolation, NativeGraphContract, NativeGraphKind,
+    NATIVE_GRAPH_MAX_DISPATCHES_PER_BUFFER,
+};
 #[cfg(feature = "rocm")]
 use hanzo_ml::rocm_backend::rocm_rs::hip::bindings as hip;
 use hanzo_ml::{DType, DeviceLocation, Tensor};
@@ -46,11 +52,216 @@ pub(crate) use buffers::RocmDecodeGraphMetadataBuffers;
 /// kernel nodes and reserved out of the caching pool for the graph's lifetime
 /// (see `wrappers::PoolInner`). Under that contract AutoFreeOnLaunch makes the
 /// runtime recycle the reserved scratch/logits across launches, so the cached
-/// `logits` read back frozen data. flags = 0 keeps the baked pointers stable
-/// across replays, which is exactly the buffer-address-stability invariant this
-/// path depends on.
-#[cfg(feature = "rocm")]
-const ROCM_GRAPH_INSTANTIATE_FLAGS: ::std::os::raw::c_ulonglong = 0;
+/// `logits` read back frozen data. `flags = 0` keeps the baked pointers stable
+/// across replays, matching `NativeGraphContract::for_kind(HipGraph).forbids_auto_free_on_launch`.
+pub(crate) const ROCM_GRAPH_INSTANTIATE_FLAGS: u64 = 0;
+
+/// Maximum dispatches permitted in one captured HIP graph (matches
+/// [`NATIVE_GRAPH_MAX_DISPATCHES_PER_BUFFER`]).
+pub(crate) const ROCM_GRAPH_MAX_DISPATCHES_PER_BUFFER: usize =
+    NATIVE_GRAPH_MAX_DISPATCHES_PER_BUFFER;
+
+/// Canonical compile/plan-time native graph contract for AMD ROCm `HipGraph`.
+pub(crate) const fn rocm_graph_contract() -> NativeGraphContract {
+    NativeGraphContract::for_kind(NativeGraphKind::HipGraph)
+}
+
+/// Canonical AMD ROCm GPU targets verified for `HipGraph` capture (`Unsupported` fails closed).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum RocmGraphArch {
+    Gfx1151,
+    Gfx1201,
+    Gfx942,
+    Gfx950,
+    Unsupported(String),
+}
+
+impl RocmGraphArch {
+    pub(crate) fn parse(raw: &str) -> Self {
+        let base = raw.trim().split(':').next().unwrap_or("").trim();
+        match base.to_ascii_lowercase().as_str() {
+            "gfx1151" => Self::Gfx1151,
+            "gfx1201" => Self::Gfx1201,
+            "gfx942" => Self::Gfx942,
+            "gfx950" => Self::Gfx950,
+            _ => Self::Unsupported(raw.trim().to_string()),
+        }
+    }
+
+    pub(crate) fn canonical_name(&self) -> &str {
+        match self {
+            Self::Gfx1151 => "gfx1151",
+            Self::Gfx1201 => "gfx1201",
+            Self::Gfx942 => "gfx942",
+            Self::Gfx950 => "gfx950",
+            Self::Unsupported(s) => s.as_str(),
+        }
+    }
+
+    pub(crate) const fn is_supported(&self) -> bool {
+        !matches!(self, Self::Unsupported(_))
+    }
+
+    pub(crate) const fn is_unified_memory(&self) -> bool {
+        matches!(self, Self::Gfx1151)
+    }
+
+    pub(crate) const fn hw_profile(&self) -> Option<HwProfile> {
+        match self {
+            Self::Gfx1151 | Self::Gfx1201 => Some(HwProfile::AmdRadeon8060S),
+            Self::Gfx942 | Self::Gfx950 => Some(HwProfile::AmdInstinct),
+            Self::Unsupported(_) => None,
+        }
+    }
+
+    pub(crate) const fn contract(&self) -> Option<NativeGraphContract> {
+        if self.is_supported() {
+            Some(rocm_graph_contract())
+        } else {
+            None
+        }
+    }
+
+    #[cfg(feature = "rocm")]
+    pub(crate) fn from_rocm_device(device: &RocmDevice) -> Self {
+        let mut props = unsafe { std::mem::zeroed::<hip::hipDeviceProp_tR0600>() };
+        let status = unsafe { hip::hipGetDevicePropertiesR0600(&mut props, device.ordinal()) };
+        if status != hip::hipError_t_hipSuccess {
+            return Self::Unsupported(format!("hip_props_err:{status:?}"));
+        }
+        let end = props
+            .gcnArchName
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(props.gcnArchName.len());
+        let bytes: Vec<u8> = props.gcnArchName[..end].iter().map(|&c| c as u8).collect();
+        Self::parse(&String::from_utf8_lossy(&bytes))
+    }
+}
+
+pub(crate) fn check_rocm_arch_capture_gate(arch_name: &str) -> Result<RocmGraphArch, String> {
+    let arch = RocmGraphArch::parse(arch_name);
+    if arch.is_supported() {
+        Ok(arch)
+    } else {
+        Err(format!(
+            "unsupported ROCm arch `{}` for HipGraph capture",
+            arch_name.trim()
+        ))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RocmCapturePreconditions {
+    pub(crate) arch: RocmGraphArch,
+    pub(crate) instantiate_flags: u64,
+    pub(crate) pool_reservation_active: bool,
+    pub(crate) const_cache_pinned: bool,
+    pub(crate) device_indirect_step_meta: bool,
+    pub(crate) forbids_sync_transfers: bool,
+    pub(crate) distinct_devices: usize,
+}
+
+impl RocmCapturePreconditions {
+    pub(crate) fn for_arch(arch: RocmGraphArch) -> Self {
+        Self {
+            arch,
+            instantiate_flags: ROCM_GRAPH_INSTANTIATE_FLAGS,
+            pool_reservation_active: true,
+            const_cache_pinned: true,
+            device_indirect_step_meta: true,
+            forbids_sync_transfers: true,
+            distinct_devices: 1,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum RocmCaptureAuditError {
+    UnsupportedArch(String),
+    ZeroDispatches,
+    ContractViolations(Vec<GraphViolation>),
+}
+
+impl fmt::Display for RocmCaptureAuditError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnsupportedArch(msg) => f.write_str(msg),
+            Self::ZeroDispatches => f.write_str("ROCm HipGraph plan has zero GPU dispatches"),
+            Self::ContractViolations(vs) => write!(f, "ROCm HipGraph violations: {vs:?}"),
+        }
+    }
+}
+
+/// Compile/plan-time `NativeGraphContract::for_kind(HipGraph)` audit gate for ROCm decode plans.
+///
+/// Enforces architecture gating (`gfx1151`/`gfx1201`/`gfx942`/`gfx950`), `instantiate_flags == 0`
+/// + graph-lifetime pool reservation, pinned DSL const-cache, device-indirect step metadata,
+/// zero synchronous H2D/D2H (`HIP 906` prevention), single-device locality, and the per-buffer
+/// dispatch cap (`4096`). Fails closed on any violation.
+pub(crate) fn audit_rocm_capture_plan(
+    preconditions: &RocmCapturePreconditions,
+    nodes: &[GraphNodeSpec],
+) -> Result<GraphCaptureAudit, RocmCaptureAuditError> {
+    if !preconditions.arch.is_supported() {
+        return Err(RocmCaptureAuditError::UnsupportedArch(format!(
+            "unsupported ROCm arch `{}` for HipGraph capture",
+            preconditions.arch.canonical_name()
+        )));
+    }
+    let contract = rocm_graph_contract();
+    let mut audit = GraphCaptureAudit::new(contract);
+    let kind = NativeGraphKind::HipGraph;
+    if preconditions.instantiate_flags != ROCM_GRAPH_INSTANTIATE_FLAGS
+        || !preconditions.pool_reservation_active
+    {
+        audit
+            .violations
+            .push(GraphViolation::UnpinnedScratchInCapture {
+                kind,
+                node: "rocm_graph:pool_reservation_and_flags0".into(),
+            });
+    }
+    let checks: [(bool, GraphViolation); 3] = [
+        (
+            contract.requires_const_pinning && !preconditions.const_cache_pinned,
+            GraphViolation::UnpinnedConstMeta {
+                kind,
+                node: "rocm_graph:dsl_const_cache".into(),
+            },
+        ),
+        (
+            contract.requires_device_indirect_step_meta && !preconditions.device_indirect_step_meta,
+            GraphViolation::HostBakedDynamicScalar {
+                kind,
+                node: "rocm_graph:step_metadata".into(),
+            },
+        ),
+        (
+            contract.forbids_sync_htod_in_capture && !preconditions.forbids_sync_transfers,
+            GraphViolation::BlockingSyncHtod {
+                kind,
+                node: "rocm_graph:hip906_sync_transfer_guard".into(),
+            },
+        ),
+    ];
+    for (failed, violation) in checks {
+        if failed {
+            audit.violations.push(violation);
+        }
+    }
+    for node in nodes {
+        audit.record_node(node);
+    }
+    audit.finalize(preconditions.distinct_devices);
+    if !audit.violations.is_empty() {
+        return Err(RocmCaptureAuditError::ContractViolations(audit.violations));
+    }
+    if audit.total_dispatches == 0 {
+        return Err(RocmCaptureAuditError::ZeroDispatches);
+    }
+    Ok(audit)
+}
 
 /// Relaxed capture mode: tolerates the rocBLAS / JIT-module launches the decode
 /// forward performs without aborting capture (mirrors CUDA's RELAXED mode).
@@ -144,7 +355,11 @@ impl RocmGraphHandle {
 
         let mut exec: hip::hipGraphExec_t = std::ptr::null_mut();
         let result = unsafe {
-            hip::hipGraphInstantiateWithFlags(&mut exec, graph, ROCM_GRAPH_INSTANTIATE_FLAGS)
+            hip::hipGraphInstantiateWithFlags(
+                &mut exec,
+                graph,
+                ROCM_GRAPH_INSTANTIATE_FLAGS as ::std::os::raw::c_ulonglong,
+            )
         };
         if result != hip::hipError_t_hipSuccess {
             unsafe {
@@ -306,6 +521,38 @@ impl RocmDecodeGraphKey {
         self.personalization_gen
     }
 
+    #[allow(dead_code)]
+    pub(crate) fn recurrent_slot(&self) -> Option<usize> {
+        self.recurrent_slot
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn is_stale_for_generation(&self, pool_gen: u64, pers_gen: u64) -> bool {
+        self.recurrent_pool_gen != pool_gen || self.personalization_gen != pers_gen
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn is_single_device(&self) -> bool {
+        self.tensors.iter().all(|t| t.location == self.device)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn validate_device_locality(&self) -> Result<(), GraphViolation> {
+        let mut distinct = vec![self.device];
+        for t in &self.tensors {
+            if !distinct.contains(&t.location) {
+                distinct.push(t.location);
+            }
+        }
+        if distinct.len() > 1 {
+            return Err(GraphViolation::MultiDeviceCaptureUnsupported {
+                kind: NativeGraphKind::HipGraph,
+                distinct_devices: distinct.len(),
+            });
+        }
+        Ok(())
+    }
+
     pub(crate) fn with_qsa_mode(
         mut self,
         qsa_cfg: Option<qsa::Config>,
@@ -429,6 +676,13 @@ pub(crate) fn capture_rocm_graph(
     forward: impl FnOnce() -> hanzo_ml::Result<Tensor>,
 ) -> hanzo_ml::Result<(RocmGraphHandle, Tensor)> {
     let device = rocm_device(device)?;
+    let arch = RocmGraphArch::from_rocm_device(&device);
+    if !arch.is_supported() {
+        hanzo_ml::bail!(
+            "ROCm HipGraph capture gated off for unsupported target `{}` (supported: gfx1151, gfx1201, gfx942, gfx950)",
+            arch.canonical_name()
+        );
+    }
     device.begin_graph_capture_scope();
     struct CaptureScopeGuard<'a>(&'a RocmDevice);
     impl Drop for CaptureScopeGuard<'_> {
@@ -500,4 +754,163 @@ fn bucket_context_len(
     map.and_then(|map| map.values().next())
         .and_then(|tensor| tensor.dims().last().copied())
         .map(|blocks| blocks * block_size)
+}
+
+#[cfg(test)]
+mod contract_tests {
+    use super::*;
+    use hanzo_ml::Device;
+
+    fn assert_violation(
+        res: Result<GraphCaptureAudit, RocmCaptureAuditError>,
+        pred: impl Fn(&GraphViolation) -> bool,
+    ) {
+        assert!(matches!(
+            res,
+            Err(RocmCaptureAuditError::ContractViolations(ref vs)) if vs.iter().any(&pred)
+        ));
+    }
+
+    #[test]
+    fn rocm_contract_invariants_and_arch_gate_parity() {
+        let c = rocm_graph_contract();
+        assert_eq!(c.kind, NativeGraphKind::HipGraph);
+        assert_eq!(ROCM_GRAPH_INSTANTIATE_FLAGS, 0);
+        assert!(
+            c.forbids_auto_free_on_launch
+                && c.requires_const_pinning
+                && c.requires_device_indirect_step_meta
+                && c.forbids_sync_htod_in_capture
+                && c.coalesces_single_command_buffer
+        );
+        assert_eq!(
+            c.max_dispatches_per_buffer,
+            ROCM_GRAPH_MAX_DISPATCHES_PER_BUFFER
+        );
+
+        let cases = [
+            (
+                "gfx1151:sramecc-:xnack-",
+                RocmGraphArch::Gfx1151,
+                true,
+                HwProfile::AmdRadeon8060S,
+            ),
+            (
+                "GFX1201",
+                RocmGraphArch::Gfx1201,
+                false,
+                HwProfile::AmdRadeon8060S,
+            ),
+            (
+                "gfx942:sramecc+:xnack-",
+                RocmGraphArch::Gfx942,
+                false,
+                HwProfile::AmdInstinct,
+            ),
+            (
+                "gfx950",
+                RocmGraphArch::Gfx950,
+                false,
+                HwProfile::AmdInstinct,
+            ),
+        ];
+        for (raw, expected, uma, hw) in cases {
+            let arch = check_rocm_arch_capture_gate(raw).unwrap();
+            assert_eq!(arch, expected);
+            assert_eq!(arch.is_unified_memory(), uma);
+            assert_eq!(arch.hw_profile(), Some(hw));
+            assert_eq!(arch.contract(), Some(c));
+        }
+        for bad in ["", "gfx900", "gfx1030", "gfx1100", "unknown"] {
+            assert!(check_rocm_arch_capture_gate(bad).is_err());
+            let parsed = RocmGraphArch::parse(bad);
+            assert!(
+                !parsed.is_supported()
+                    && parsed.hw_profile().is_none()
+                    && parsed.contract().is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn rocm_capture_plan_audit_enforces_pool_const_hip906_and_budget() {
+        let clean = vec![
+            GraphNodeSpec::clean("hip_paged_attn_v2").with_dispatch_count(2),
+            GraphNodeSpec::clean("hip_gdn_step").with_dispatch_count(1),
+        ];
+        for arch in [
+            RocmGraphArch::Gfx1151,
+            RocmGraphArch::Gfx1201,
+            RocmGraphArch::Gfx942,
+            RocmGraphArch::Gfx950,
+        ] {
+            let pre = RocmCapturePreconditions::for_arch(arch);
+            let audit = audit_rocm_capture_plan(&pre, &clean).expect("clean HIP plan must pass");
+            assert!(audit.is_clean() && audit.total_dispatches == 3);
+        }
+
+        let bad_arch = RocmCapturePreconditions::for_arch(RocmGraphArch::parse("gfx1030"));
+        assert!(matches!(
+            audit_rocm_capture_plan(&bad_arch, &clean),
+            Err(RocmCaptureAuditError::UnsupportedArch(_))
+        ));
+
+        let pre = RocmCapturePreconditions::for_arch(RocmGraphArch::Gfx1151);
+        let mut p = pre.clone();
+        p.instantiate_flags = 1;
+        assert_violation(audit_rocm_capture_plan(&p, &clean), |v| {
+            matches!(v, GraphViolation::UnpinnedScratchInCapture { .. })
+        });
+        let mut p = pre.clone();
+        p.pool_reservation_active = false;
+        assert_violation(audit_rocm_capture_plan(&p, &clean), |v| {
+            matches!(v, GraphViolation::UnpinnedScratchInCapture { .. })
+        });
+        let mut p = pre.clone();
+        p.const_cache_pinned = false;
+        assert_violation(audit_rocm_capture_plan(&p, &clean), |v| {
+            matches!(v, GraphViolation::UnpinnedConstMeta { .. })
+        });
+        let mut p = pre.clone();
+        p.device_indirect_step_meta = false;
+        assert_violation(audit_rocm_capture_plan(&p, &clean), |v| {
+            matches!(v, GraphViolation::HostBakedDynamicScalar { .. })
+        });
+        let mut p = pre.clone();
+        p.distinct_devices = 2;
+        assert_violation(audit_rocm_capture_plan(&p, &clean), |v| {
+            matches!(v, GraphViolation::MultiDeviceCaptureUnsupported { .. })
+        });
+        let hip906 = [GraphNodeSpec::clean("hip_sync_htod").with_sync_htod(true)];
+        assert_violation(audit_rocm_capture_plan(&pre, &hip906), |v| {
+            matches!(v, GraphViolation::BlockingSyncHtod { .. })
+        });
+        let overflow = [GraphNodeSpec::clean("hip_huge")
+            .with_dispatch_count(ROCM_GRAPH_MAX_DISPATCHES_PER_BUFFER + 1)];
+        assert_violation(audit_rocm_capture_plan(&pre, &overflow), |v| {
+            matches!(v, GraphViolation::DispatchBudgetExceeded { .. })
+        });
+    }
+
+    #[test]
+    fn rocm_key_locality_and_generation_staleness() -> hanzo_ml::Result<()> {
+        let dev = &Device::Cpu;
+        let loc = dev.location();
+        let input = Tensor::from_vec(vec![7u32], (1, 1), dev)?;
+        let mut meta = PagedAttentionInputMetadata::dummy(dev)?;
+        meta.slot_mappings = HashMap::from([(loc, Tensor::from_vec(vec![3i64], (1, 1), dev)?)]);
+        meta.block_tables = Some(HashMap::from([(
+            loc,
+            Tensor::from_vec(vec![1u32, 0, 0, 0], (1, 4), dev)?,
+        )]));
+        let key = RocmDecodeGraphKey::new(&input, &meta, 16)?
+            .with_recurrent_slot(Some(2))
+            .with_recurrent_pool_gen(5)
+            .with_personalization(11, 3);
+        assert!(key.is_single_device() && key.validate_device_locality().is_ok());
+        assert_eq!(key.recurrent_slot(), Some(2));
+        assert!(!key.is_stale_for_generation(5, 3));
+        assert!(key.is_stale_for_generation(6, 3) && key.is_stale_for_generation(5, 4));
+        Ok(())
+    }
 }
