@@ -92,6 +92,23 @@ pub(crate) struct Suffix<B> {
     sin: Tensor,
 }
 
+/// What the untrained layers pass to the output layer for one row, with that layer. The logits
+/// themselves take a hundred times the room, so they are made again when they are needed.
+#[derive(Clone)]
+pub(crate) struct Held {
+    last: Tensor,
+    norm: RmsNorm,
+    head: Linear,
+}
+
+impl Held {
+    /// The untrained model's logits `(positions, vocabulary)`.
+    pub fn logits(&self) -> Result<Tensor> {
+        let logits = self.head.forward(&self.norm.forward_diff(&self.last)?)?;
+        Ok(logits.squeeze(0)?.detach())
+    }
+}
+
 impl<B: Block> Stack<'_, B> {
     /// What enters the first trained layer for each `(1, n)` input. With `group`, the lower layers
     /// are rounded to 4 bits in groups of that size, one layer at a time.
@@ -204,15 +221,32 @@ impl<B: Block> Suffix<B> {
         base_only: bool,
         each: &mut dyn FnMut(usize, &Tensor) -> Result<()>,
     ) -> Result<()> {
-        let mut xs = together(states)?;
-        for layer in &self.layers {
-            xs = step(layer, &xs, &self.cos, &self.sin, base_only)?.detach();
-        }
+        let xs = self.last(states, base_only)?;
         for (row, (state, &start)) in states.iter().zip(starts).enumerate() {
             let logits = self.head(&xs, row, start, state.dim(1)?)?;
             each(row, &logits.detach())?;
         }
         Ok(())
+    }
+
+    /// What the last layer gives for a batch of states. Keeps no graph.
+    fn last(&self, states: &[&Tensor], base_only: bool) -> Result<Tensor> {
+        let mut xs = together(states)?;
+        for layer in &self.layers {
+            xs = step(layer, &xs, &self.cos, &self.sin, base_only)?.detach();
+        }
+        Ok(xs)
+    }
+
+    /// The untrained model's side of one row, from position `start` on.
+    pub fn held(&self, state: &Tensor, start: usize) -> Result<Held> {
+        let last = self.last(&[state], true)?;
+        let last = last.narrow(1, start, state.dim(1)? - start)?;
+        Ok(Held {
+            last: last.force_contiguous()?,
+            norm: self.norm.clone(),
+            head: self.head.clone(),
+        })
     }
 
     /// Gradients of `vars` for the sum of the rows' losses. `loss` gets a row and its logits from
@@ -370,6 +404,10 @@ mod tests {
             (true, model.forward_base(&input)),
         ] {
             let whole = whole.unwrap().narrow(1, 2, 4).unwrap();
+            if base_only {
+                let held = upper.held(&exact[0], 2).unwrap().logits().unwrap();
+                assert!(far(&whole.squeeze(0).unwrap(), &held) < 1e-5);
+            }
             // A shorter row beside it must not change it.
             let short = exact[0].narrow(1, 0, 3).unwrap();
             let mut split = Vec::new();

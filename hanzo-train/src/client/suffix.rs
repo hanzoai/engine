@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use super::TrainingClient;
 use crate::loss::{masked_kl_div_sum, masked_nll_sum};
 use crate::model::{LoraModel, UpperLayers};
-use crate::suffix::{alike, batches, squared_shift};
+use crate::suffix::{alike, batches, squared_shift, Held};
 use crate::types::{Datum, ForwardBackwardOutput};
 
 /// What an example teaches.
@@ -36,7 +36,7 @@ pub struct SuffixRow {
     /// First supervised position; every later one is supervised too.
     start: usize,
     targets: Vec<u32>,
-    held: Option<Tensor>,
+    held: Option<Held>,
     /// Norm of `rounded - exact`, relative to that of `exact`.
     shift: f64,
 }
@@ -101,13 +101,10 @@ impl TrainingClient {
         for (((datum, aim), exact), rounded) in data.iter().zip(exact).zip(rounded.drain(..)) {
             let start = datum.weights.iter().position(|&w| w > 0.0);
             let start = start.ok_or_else(|| anyhow::anyhow!("example without an answer"))?;
-            let mut held = None;
-            if *aim == Aim::Hold {
-                upper.logits(&[&exact], &[start], true, &mut |_, logits| {
-                    held = Some(logits.force_contiguous()?);
-                    Ok(())
-                })?;
-            }
+            let held = match aim {
+                Aim::Hold => Some(upper.held(&exact, start)?),
+                Aim::Answer => None,
+            };
             rows.push(SuffixRow {
                 aim: *aim,
                 exact,
@@ -169,7 +166,7 @@ impl TrainingClient {
                 let ones = Tensor::ones(n, DType::F32, device)?;
                 let (sum, weight) = match &row.held {
                     Some(held) => {
-                        let sum = masked_kl_div_sum(logits, held, &ones, temperature)?;
+                        let sum = masked_kl_div_sum(logits, &held.logits()?, &ones, temperature)?;
                         kl.push(sum.detach());
                         (sum, kl_weight)
                     }

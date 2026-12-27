@@ -18,7 +18,7 @@ use crate::config::ModelConfig;
 use crate::lora::{LoraDelta, LoraLinear};
 use crate::qat::QatConfig;
 use crate::qwen3_5::{Qwen35Layer, Qwen35LoraModel};
-use crate::suffix::{Block, Stack, Suffix};
+use crate::suffix::{Block, Held, Stack, Suffix};
 use crate::types::LoraConfig;
 
 /// Frozen base weights keyed by Hugging Face tensor name.
@@ -245,6 +245,14 @@ impl UpperLayers {
         match &self.0 {
             Upper::Standard(s) => s.logits(states, starts, base_only, each),
             Upper::Qwen35(s) => s.logits(states, starts, base_only, each),
+        }
+    }
+
+    /// The untrained model's side of one row, from position `start` on.
+    pub(crate) fn held(&self, state: &Tensor, start: usize) -> Result<Held> {
+        match &self.0 {
+            Upper::Standard(s) => s.held(state, start),
+            Upper::Qwen35(s) => s.held(state, start),
         }
     }
 
