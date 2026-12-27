@@ -490,7 +490,7 @@ impl Qwen3_5MoeModel {
             && pixel_values.is_none()
             && pixel_values_videos.is_none();
         let has_vision_grid = rope_img_grid_thw.is_some() || rope_vid_grid_thw.is_some();
-        let cached_deltas = if is_decode {
+        let cached_deltas = if is_decode && has_vision_grid {
             self.cached_decode_mrope_deltas(batch_size, &device)?
         } else {
             None
@@ -509,6 +509,18 @@ impl Qwen3_5MoeModel {
                 let rp = Tensor::from_vec(offsets, (batch_size,), &device)?;
                 super::qwen3_5::decode_mrope_position_ids(&rp, deltas)?
             }
+        } else if !has_vision_grid {
+            if let Ok(mut guard) = self.mrope_position_deltas.lock() {
+                *guard = None;
+            }
+            if let Some(slots) = self.active_recurrent_slots() {
+                if let Ok(mut map) = self.slot_mrope_deltas.lock() {
+                    for slot in slots {
+                        map.remove(&slot);
+                    }
+                }
+            }
+            super::qwen3_5::text_mrope_position_ids(seqlen_offsets, seq_len, &device)?
         } else {
             let mut ropeidx_attn_mask_bs = Vec::new();
             let max_seqlens = *seqlens

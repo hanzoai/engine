@@ -20,6 +20,21 @@ static RECURRENT_PREFIX_SNAPSHOT_WARN_LIMITER: WarnRateLimiter =
 static KV_FALLBACK_REQUEUE_WARN_LIMITER: WarnRateLimiter =
     WarnRateLimiter::from_secs(BACKPRESSURE_WARN_INTERVAL_SECS);
 
+/// Fail-closed check ensuring no two sequences in a batch alias the same recurrent state slot.
+/// Returns the batch indices of any duplicate occurrences (after the first owner of each slot).
+pub(crate) fn find_duplicate_recurrent_slot_rows(slots: &[Option<usize>]) -> Vec<usize> {
+    let mut seen = std::collections::HashSet::with_capacity(slots.len());
+    let mut dup_rows = Vec::new();
+    for (row, &slot) in slots.iter().enumerate() {
+        if let Some(slot_idx) = slot {
+            if !seen.insert(slot_idx) {
+                dup_rows.push(row);
+            }
+        }
+    }
+    dup_rows
+}
+
 /// Walk backwards from `num_prefix_blocks` down to `1` to find the longest
 /// valid recurrent prefix snapshot whose `seqlen_offset == k * block_size`
 /// (along with any caller-supplied pool validity checks).
@@ -65,10 +80,23 @@ impl Engine {
         {
             let pipeline = get_mut_arcmutex!(self.pipeline);
             let mut hybrid_cache = pipeline.cache().hybrid();
+            let mut claimed_slots =
+                std::collections::HashSet::with_capacity(output.scheduled.len());
             for seq in output.scheduled.drain(..) {
                 let mut seq_guard = get_mut_arcmutex!(seq);
+                if let Some(existing_slot) = seq_guard.recurrent_state_idx() {
+                    if !claimed_slots.insert(existing_slot) {
+                        tracing::error!(
+                            seq_id = seq_guard.id(),
+                            slot = existing_slot,
+                            "Fail-closed: detected aliased recurrent slot across concurrent prompts; reallocating"
+                        );
+                        seq_guard.set_recurrent_state_idx(None);
+                    }
+                }
                 if seq_guard.recurrent_state_idx().is_none() {
                     if let Some(slot_idx) = hybrid_cache.allocate_seq() {
+                        claimed_slots.insert(slot_idx);
                         seq_guard.set_recurrent_state_idx(Some(slot_idx));
                         drop(seq_guard);
                         admitted.push(seq);
@@ -404,7 +432,7 @@ impl Engine {
 
 #[cfg(test)]
 mod tests {
-    use super::find_longest_recurrent_prefix_snapshot;
+    use super::{find_duplicate_recurrent_slot_rows, find_longest_recurrent_prefix_snapshot};
 
     #[test]
     fn find_longest_recurrent_prefix_snapshot_exact_partial_and_fallback() {
@@ -518,6 +546,153 @@ mod tests {
             .is_some());
         assert_eq!(kv_mgr.num_cached_blocks(2), matched_blocks);
         assert_eq!(kv_mgr.num_blocks_for_request(2), 5);
+        Ok(())
+    }
+
+    #[test]
+    fn duplicate_recurrent_slot_detection_fails_closed_for_multiseq_batches() {
+        assert_eq!(
+            find_duplicate_recurrent_slot_rows(&[Some(0), Some(1), Some(2), Some(3)]),
+            Vec::<usize>::new()
+        );
+        assert_eq!(
+            find_duplicate_recurrent_slot_rows(&[Some(2), Some(0), Some(2), Some(0)]),
+            vec![2, 3]
+        );
+        assert_eq!(
+            find_duplicate_recurrent_slot_rows(&[None, Some(1), None, Some(1)]),
+            vec![3]
+        );
+    }
+
+    #[test]
+    fn multiseq_hybrid_prefix_reuse_isolates_recurrent_slots_and_states() -> hanzo_ml::Result<()> {
+        use crate::kv_cache::{
+            HybridCache, HybridCacheConfig, HybridLayerCache, HybridLayerType, RecurrentLayerConfig,
+        };
+        use crate::models::gdn::{forward_pooled, GdnLayerCache, PoolSlots};
+        use crate::paged_attention::block_hash::compute_block_hashes;
+        use crate::prefix_cacher::{PrefixCacheManagerV2, RecurrentPrefixScope};
+        use hanzo_ml::{DType, Device, IndexOp, Tensor};
+
+        const BLOCK_SIZE: usize = 4;
+        let dev = Device::Cpu;
+        let cfg = HybridCacheConfig::uniform(
+            vec![
+                HybridLayerType::Recurrent,
+                HybridLayerType::Attention,
+                HybridLayerType::Recurrent,
+            ],
+            64,
+            RecurrentLayerConfig {
+                conv_dim: 2,
+                conv_width: 2,
+                state_dims: vec![1, 2, 2],
+                conv_dtype: DType::F32,
+                state_dtype: DType::F32,
+            },
+        );
+        let mut cache = HybridCache::new(cfg, &dev)?;
+        let mut prefix_cacher = PrefixCacheManagerV2::new(8, false, true);
+        let scope = RecurrentPrefixScope::default();
+
+        // Advance slot 0 through a 1-block shared prefix (`offset = 4`) and capture snapshot.
+        let s0 = cache.allocate_seq().expect("slot 0");
+        let s1 = cache.allocate_seq().expect("slot 1");
+        let s2 = cache.allocate_seq().expect("slot 2");
+        let s3 = cache.allocate_seq().expect("slot 3");
+        assert!(
+            find_duplicate_recurrent_slot_rows(&[Some(s0), Some(s1), Some(s2), Some(s3)])
+                .is_empty()
+        );
+
+        let step_tag =
+            |c: &mut GdnLayerCache, tag: f32, tokens: usize| -> hanzo_ml::Result<Tensor> {
+                let add_conv = Tensor::full(tag, c.conv_state.shape(), c.conv_state.device())?;
+                let add_rec = Tensor::full(
+                    tag * 2.0,
+                    c.recurrent_state.shape(),
+                    c.recurrent_state.device(),
+                )?;
+                c.conv_state = (&c.conv_state + &add_conv)?;
+                c.recurrent_state = (&c.recurrent_state + &add_rec)?;
+                c.seqlen_offset += tokens;
+                Ok(c.recurrent_state.clone())
+            };
+
+        for layer_idx in [0usize, 2] {
+            if let Some(HybridLayerCache::Recurrent(pool)) = cache.get_mut(layer_idx) {
+                forward_pooled(
+                    pool,
+                    PoolSlots::One {
+                        slot: s0,
+                        offset: 0,
+                    },
+                    layer_idx,
+                    false,
+                    |c| step_tag(c, 3.0 + layer_idx as f32, BLOCK_SIZE),
+                )?;
+            }
+        }
+        let shared_toks = vec![10u32, 11, 12, 13, 20, 21];
+        let hashes = compute_block_hashes(&shared_toks, BLOCK_SIZE, &[], &[]);
+        let snaps = cache.snapshot_recurrent_state(s0)?;
+        prefix_cacher.add_paged_recurrent_prefix(scope.clone(), hashes[..1].to_vec(), snaps);
+
+        // Restore the shared prefix into slot 1 & slot 2, leave slot 3 fresh (offset 0),
+        // then step all 4 concurrently in a permuted batch `[s2, s0, s3, s1]` and verify each
+        // slot retains its own exact isolated state + offset without cross-slot bleed.
+        let (_, restored_1) = find_longest_recurrent_prefix_snapshot(1, BLOCK_SIZE, |k, exp| {
+            prefix_cacher.get_paged_recurrent_prefix_if_valid(&scope, &hashes[..k], |s| {
+                cache.recurrent_prefix_snapshots_valid(s, exp, None)
+            })
+        })
+        .expect("prefix hit for slot 1");
+        cache.restore_recurrent_state(s1, &restored_1)?;
+        cache.restore_recurrent_state(s2, &restored_1)?;
+        assert_eq!(cache.recurrent_offset(s0), Some(BLOCK_SIZE));
+        assert_eq!(cache.recurrent_offset(s1), Some(BLOCK_SIZE));
+        assert_eq!(cache.recurrent_offset(s2), Some(BLOCK_SIZE));
+        assert_eq!(cache.recurrent_offset(s3), Some(0));
+
+        // Mutate slot 1 uniquely before batched forward to verify restored snapshots are deep-isolated.
+        if let Some(HybridLayerCache::Recurrent(pool)) = cache.get_mut(0) {
+            let bump = Tensor::full(100.0f32, (1, 1, 2, 2), &dev)?;
+            pool.recurrent_state.slice_set(&bump, 0, s1)?;
+        }
+        let batch_slots = [s2 as u32, s0 as u32, s3 as u32, s1 as u32];
+        let batch_dev = Tensor::from_slice(&batch_slots, batch_slots.len(), &dev)?;
+        for layer_idx in [0usize, 2] {
+            if let Some(HybridLayerCache::Recurrent(pool)) = cache.get_mut(layer_idx) {
+                forward_pooled(
+                    pool,
+                    PoolSlots::Many {
+                        device: &batch_dev,
+                        host: &batch_slots,
+                    },
+                    layer_idx,
+                    false,
+                    |c| step_tag(c, 1.0, 2),
+                )?;
+            }
+        }
+        assert_eq!(cache.recurrent_offset(s0), Some(BLOCK_SIZE + 2));
+        assert_eq!(cache.recurrent_offset(s1), Some(BLOCK_SIZE + 2));
+        assert_eq!(cache.recurrent_offset(s2), Some(BLOCK_SIZE + 2));
+        assert_eq!(cache.recurrent_offset(s3), Some(2));
+
+        let pool0 = cache.get(0).unwrap().as_recurrent_pool().unwrap();
+        let rec = |slot: usize| -> hanzo_ml::Result<Vec<f32>> {
+            pool0
+                .recurrent_state
+                .i(slot)?
+                .flatten_all()?
+                .to_vec1::<f32>()
+        };
+        assert_eq!(rec(s0)?, vec![8.0; 4]);
+        assert_eq!(rec(s1)?, vec![102.0; 4]);
+        assert_eq!(rec(s2)?, vec![8.0; 4]);
+        assert_eq!(rec(s3)?, vec![2.0; 4]);
         Ok(())
     }
 }

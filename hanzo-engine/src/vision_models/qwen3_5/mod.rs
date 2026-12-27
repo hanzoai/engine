@@ -80,6 +80,23 @@ pub(crate) fn decode_mrope_position_ids(
     }
 }
 
+/// Build exact `[3, batch, seq_len]` MRoPE position IDs for text-only forwards
+/// (first prompt chunk, continuing chunked prefill, multi-seq prefix-hit batches,
+/// or speculative verify) without running padded `get_rope_index`, which would
+/// subtract `-(max_seqlens - seq_len)` from shorter sequences in a multi-seq batch.
+pub(crate) fn text_mrope_position_ids(
+    seqlen_offsets: &[usize],
+    seq_len: usize,
+    device: &Device,
+) -> Result<Tensor> {
+    let len = seq_len as i64;
+    let rows = seqlen_offsets
+        .iter()
+        .map(|&off| Tensor::arange(off as i64, off as i64 + len, device))
+        .collect::<Result<Vec<_>>>()?;
+    Tensor::stack(&rows, 0)?.unsqueeze(0)?.repeat((3, 1, 1))
+}
+
 impl Qwen3_5Model {
     pub fn new(
         cfg: &Config,
@@ -525,7 +542,7 @@ impl Qwen3_5Model {
             && pixel_values.is_none()
             && pixel_values_videos.is_none();
         let has_vision_grid = rope_img_grid_thw.is_some() || rope_vid_grid_thw.is_some();
-        let cached_deltas = if is_decode {
+        let cached_deltas = if is_decode && has_vision_grid {
             self.cached_decode_mrope_deltas(batch_size, &device)?
         } else {
             None
@@ -544,6 +561,18 @@ impl Qwen3_5Model {
                 let rp = Tensor::from_vec(offsets, (batch_size,), &device)?;
                 decode_mrope_position_ids(&rp, deltas)?
             }
+        } else if !has_vision_grid {
+            if let Ok(mut guard) = self.mrope_position_deltas.lock() {
+                *guard = None;
+            }
+            if let Some(slots) = self.active_recurrent_slots() {
+                if let Ok(mut map) = self.slot_mrope_deltas.lock() {
+                    for slot in slots {
+                        map.remove(&slot);
+                    }
+                }
+            }
+            text_mrope_position_ids(seqlen_offsets, seq_len, &device)?
         } else {
             let mut ropeidx_attn_mask_bs = Vec::new();
             let max_seqlens = *seqlens
@@ -859,93 +888,4 @@ impl IsqModel for Qwen3_5Model {
 impl AnyMoeBaseModelMixin for Qwen3_5Model {}
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use hanzo_ml::Var;
-
-    #[test]
-    fn qwen35_config_resolves_27b_and_9b_hadamard_blocks() {
-        let paths = [
-            ("/data/models/zen6-source/27B-mlx-meta/config.json", 1024usize),
-            (
-                "/data/models/hf/hub/models--prism-ml--Ternary-Bonsai-2-9B-mlx-2bit/snapshots/f4e28a59531731c41b6dfac88cf271bd58f0a287/config.json",
-                4096usize,
-            ),
-        ];
-        for (path, expected_block) in paths {
-            if let Ok(raw) = std::fs::read_to_string(path) {
-                let cfg: Config = serde_json::from_str(&raw).unwrap();
-                let resolved = cfg.resolved_text_config();
-                let qcfg = resolved.quantization_config.as_ref().unwrap();
-                assert_eq!(qcfg.afq_at("language_model.lm_head"), Some((2, 128)));
-                assert_eq!(
-                    qcfg.afq_hadamard_block_at("language_model.lm_head"),
-                    Some(expected_block)
-                );
-                assert_eq!(
-                    qcfg.afq_hadamard_block_at("language_model.model.embed_tokens"),
-                    Some(expected_block)
-                );
-                assert_eq!(
-                    qcfg.afq_hadamard_block_at(
-                        "language_model.model.layers.0.linear_attn.in_proj_qkv"
-                    ),
-                    Some(expected_block)
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn qwen35_decode_mrope_position_ids_tracks_device_rope_positions() -> Result<()> {
-        let mut devices = vec![Device::Cpu];
-        #[cfg(feature = "cuda")]
-        if let Ok(cuda_dev) = Device::new_cuda(0) {
-            devices.push(cuda_dev);
-        }
-        #[cfg(feature = "metal")]
-        if let Ok(metal_dev) = Device::new_metal(0) {
-            devices.push(metal_dev);
-        }
-
-        for dev in devices {
-            let init = Tensor::from_vec(vec![10u32, 25], (2,), &dev)?;
-            let var = Var::from_tensor(&init)?;
-
-            #[cfg(feature = "metal")]
-            let p0_tensor = crate::pipeline::metal_graph::run_in_metal_graph_batch(&dev, || {
-                decode_mrope_position_ids(var.as_tensor(), None)
-            })?;
-            #[cfg(not(feature = "metal"))]
-            let p0_tensor = decode_mrope_position_ids(var.as_tensor(), None)?;
-            let p0 = p0_tensor.to_vec3::<i64>()?;
-            assert_eq!(
-                p0,
-                vec![
-                    vec![vec![10], vec![25]],
-                    vec![vec![10], vec![25]],
-                    vec![vec![10], vec![25]]
-                ]
-            );
-
-            let deltas = Tensor::from_vec(vec![-4i64, -9], (2, 1), &dev)?;
-            var.set(&Tensor::from_vec(vec![11u32, 26], (2,), &dev)?)?;
-            #[cfg(feature = "metal")]
-            let p1_tensor = crate::pipeline::metal_graph::run_in_metal_graph_batch(&dev, || {
-                decode_mrope_position_ids(var.as_tensor(), Some(&deltas))
-            })?;
-            #[cfg(not(feature = "metal"))]
-            let p1_tensor = decode_mrope_position_ids(var.as_tensor(), Some(&deltas))?;
-            let p1 = p1_tensor.to_vec3::<i64>()?;
-            assert_eq!(
-                p1,
-                vec![
-                    vec![vec![7], vec![17]],
-                    vec![vec![7], vec![17]],
-                    vec![vec![7], vec![17]]
-                ]
-            );
-        }
-        Ok(())
-    }
-}
+mod tests;
