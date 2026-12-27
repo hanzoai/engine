@@ -503,12 +503,19 @@ pub fn format_zen7_chat_prompt(system: Option<&str>, user_prompt: &str) -> Strin
     let mut out = String::from("<|im_start|>system\nReasoning effort is set to off.");
     if let Some(sys) = system.map(str::trim).filter(|s| !s.is_empty()) {
         if sys.starts_with("# Tools") {
-            if let Some((tools_part, rest_sys)) = sys.split_once("\n\nYou are ") {
+            const TOOLS_END: &str = "</tool_call>";
+            if let Some(pos) = sys.rfind(TOOLS_END) {
+                let split_at = pos + TOOLS_END.len();
+                let tools_part = sys[..split_at].trim_end();
+                let rest_sys = sys[split_at..].trim();
                 out.push_str("\n\n");
-                out.push_str(tools_part.trim_end());
-                out.push_str("<|im_end|>\n<|im_start|>system\nYou are ");
-                out.push_str(rest_sys);
+                out.push_str(tools_part);
                 out.push_str("<|im_end|>\n");
+                if !rest_sys.is_empty() {
+                    out.push_str("<|im_start|>system\n");
+                    out.push_str(rest_sys);
+                    out.push_str("<|im_end|>\n");
+                }
             } else {
                 out.push_str("\n\n");
                 out.push_str(sys);
@@ -7967,3 +7974,7 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "zen7_qat_tests.rs"]
+mod zen7_qat_tests;
