@@ -289,18 +289,19 @@ impl Net<'_> {
         // since(t) = g[0..=t]; between(t, s) = g[s+1..=t].
         let upto = self.p.mul(&g.lower, &decay);
         let since = self.p.sum(&upto, 3);
-        let between = self.p.matmul(&upto, &g.strict, false);
+        let between = self.p.matmul(&upto, &g.strict);
         let between = self.p.exp(&between);
         let since = self.p.exp(&since);
 
         let state = self.p.input(&format!("rec{i}"), &[1, h, kd, vd]);
-        let ks = self.p.matmul(&k, &state, false);
-        let qs = self.p.matmul(&q, &state, false);
+        let ks = self.p.matmul(&k, &state);
+        let qs = self.p.matmul(&q, &state);
         let decayed = self.p.mul(&ks, &since);
         let residual = self.p.sub(&v, &decayed);
         let mut d = self.p.mul(&residual, &beta_col);
 
-        let kk = self.p.matmul(&k, &k, true);
+        let k_t = self.p.transpose(&k, &[0, 1, 3, 2]);
+        let kk = self.p.matmul(&k, &k_t);
         let kk = self.p.mul(&kk, &between);
         let negated = self.p.mul(&beta_col, &g.minus);
         let a_all = self.p.mul(&kk, &negated);
@@ -312,26 +313,29 @@ impl Net<'_> {
         let mut reach = 1;
         let mut blocks_across = across;
         while reach < BLOCK.min(c) {
-            let step = self.p.matmul(&power, &d, false);
+            let step = self.p.matmul(&power, &d);
             d = self.p.add(&d, &step);
-            let step = self.p.matmul(&power, &blocks_across, false);
+            let step = self.p.matmul(&power, &blocks_across);
             blocks_across = self.p.add(&blocks_across, &step);
             reach *= 2;
             if reach < BLOCK.min(c) {
-                power = self.p.matmul(&power, &power, false);
+                // The Neural Engine compiler refuses a matmul of a tensor with itself; the
+                // block mask leaves `power` as it is and makes the right operand its own.
+                let right = self.p.mul(&power, &g.inside);
+                power = self.p.matmul(&power, &right);
             }
         }
         // `d` now solves each block alone; each pass settles one more block.
         let alone = d.clone();
         for _ in 1..c.div_ceil(BLOCK) {
-            let step = self.p.matmul(&blocks_across, &d, false);
+            let step = self.p.matmul(&blocks_across, &d);
             d = self.p.add(&alone, &step);
         }
 
-        let qk = self.p.matmul(&q, &k, true);
+        let qk = self.p.matmul(&q, &k_t);
         let weights = self.p.mul(&qk, &between);
         let weights = self.p.mul(&weights, &g.lower);
-        let added = self.p.matmul(&weights, &d, false);
+        let added = self.p.matmul(&weights, &d);
         let carried_out = self.p.mul(&qs, &since);
         let y = self.p.add(&carried_out, &added);
 
@@ -340,8 +344,7 @@ impl Net<'_> {
         let last = self.p.slice(&between, 2, c - 1, c);
         let last = self.p.transpose(&last, &[0, 1, 3, 2]);
         let scaled = self.p.mul(&d, &last);
-        let k_t = self.p.transpose(&k, &[0, 1, 3, 2]);
-        let gained = self.p.matmul(&k_t, &scaled, false);
+        let gained = self.p.matmul(&k_t, &scaled);
         let kept = self.p.mul(&state, &all);
         let next = self.p.add(&kept, &gained);
         self.p.output(&format!("next_rec{i}"), &next);
@@ -399,13 +402,14 @@ impl Net<'_> {
 
             let q = self.p.slice(&q, 1, head * group, (head + 1) * group);
             let q = self.p.reshape(&q, &[1, 1, group * c, d]);
-            let scores = self.p.matmul(&q, &keys, true);
+            let keys = self.p.transpose(&keys, &[0, 1, 3, 2]);
+            let scores = self.p.matmul(&q, &keys);
             let scores = self.p.reshape(&scores, &[1, group, c, len + c]);
             let scores = self.p.mul(&scores, &scale);
             let scores = self.p.add(&scores, g.mask()?);
             let probs = self.p.softmax(&scores, 3);
             let probs = self.p.reshape(&probs, &[1, 1, group * c, len + c]);
-            let y = self.p.matmul(&probs, &values, false);
+            let y = self.p.matmul(&probs, &values);
             heads.push(self.p.reshape(&y, &[1, group, c, d]));
         }
         let y = self.p.concat(&heads, 1);
@@ -541,7 +545,7 @@ pub fn write(weights: &Weights, dir: &Path, shape: &Shape, layers: Range<usize>)
         let w = net.load("norm.weight", &[1, s.hidden, 1, 1], 1.0)?;
         let normed = net.norm(&h, 1, &w)?;
         let normed = net.p.transpose(&normed, &[0, 2, 1, 3]);
-        h = net.p.matmul(&normed, &pick, false);
+        h = net.p.matmul(&normed, &pick);
     }
     net.p.output("hidden", &h);
     net.p.finish(dir)

@@ -293,28 +293,26 @@ impl Program {
         self.binary("real_div", x, y)
     }
 
-    /// `x @ y`, or `x @ y^T` when `ty`.
-    pub fn matmul(&mut self, x: &V, y: &V, ty: bool) -> V {
+    /// `x @ y`.
+    pub fn matmul(&mut self, x: &V, y: &V) -> V {
         let r = x.shape.len();
         let mut shape = broadcast(&x.shape[..r - 2], &y.shape[..y.shape.len() - 2]);
         shape.push(x.shape[r - 2]);
-        shape.push(y.shape[y.shape.len() - if ty { 2 } else { 1 }]);
+        shape.push(y.shape[y.shape.len() - 1]);
         let no = self.boolean(false);
-        let ty = self.boolean(ty);
         self.emit(
             "matmul",
             &[
                 Arg::One("x", &x.name),
                 Arg::One("y", &y.name),
                 Arg::One("transpose_x", &no.name),
-                Arg::One("transpose_y", &ty.name),
+                Arg::One("transpose_y", &no.name),
             ],
             &shape,
             FLOAT16,
         )
     }
 
-    /// A 2D convolution over `[1, C, 1, W]` with a `[out, in/groups, 1, k]` kernel, unpadded.
     pub fn conv(&mut self, x: &V, weight: &V, groups: usize) -> V {
         let k = weight.shape[3];
         let shape = [1, weight.shape[0], 1, x.shape[3] + 1 - k];
