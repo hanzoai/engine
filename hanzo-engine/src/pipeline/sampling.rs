@@ -107,6 +107,16 @@ fn record_group_finish_with_status(
     usage
 }
 
+/// The matcher a tool call is held to. A grammar that cannot be built ends the request
+/// with this error: a call written freely could name the wrong action.
+fn tool_grammar_matcher(
+    factory: &llguidance::ParserFactory,
+    grammar: llguidance::api::TopLevelGrammar,
+) -> Result<llguidance::Matcher> {
+    crate::pipeline::llg::constraint_from_llg_grammar(factory, grammar)
+        .map_err(|e| hanzo_ml::Error::msg(format!("Tool call grammar could not be built: {e}")))
+}
+
 pub(crate) async fn finish_or_add_toks_to_seq(
     this: &dyn Pipeline,
     prefix_cacher: &mut PrefixCacheManagerV2,
@@ -224,19 +234,13 @@ pub(crate) async fn finish_or_add_toks_to_seq(
 
         if let Some(grm) = grm {
             if let Some(ref factory) = metadata.llg_factory {
-                match crate::pipeline::llg::constraint_from_llg_grammar(factory, grm) {
-                    Ok(matcher) => {
-                        tracing::debug!("Activated tool call grammar");
-                        seq.recognizer = SequenceRecognizer::Llguidance(Box::new(matcher));
-                        seq.set_tool_grammar_active(true);
-                    }
-                    Err(e) => {
-                        tracing::warn!(
-                            "Failed to build tool call grammar: {e}. \
-                             Continuing without constraint."
-                        );
-                    }
-                }
+                let matcher = crate::handle_seq_error_stateaware_ok!(
+                    tool_grammar_matcher(factory, grm),
+                    seq
+                );
+                tracing::debug!("Activated tool call grammar");
+                seq.recognizer = SequenceRecognizer::Llguidance(Box::new(matcher));
+                seq.set_tool_grammar_active(true);
             }
         }
     }
@@ -1191,6 +1195,22 @@ mod tests {
             .await
             .unwrap()
             .token
+    }
+
+    #[test]
+    fn a_tool_grammar_that_cannot_be_built_is_an_error() {
+        let tokenizer = r#"{"version":"1.0","truncation":null,"padding":null,"added_tokens":[{"id":1,"content":"<eos>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true}],"normalizer":null,"pre_tokenizer":null,"post_processor":null,"decoder":{"type":"ByteLevel","add_prefix_space":true,"trim_offsets":true,"use_regex":true},"model":{"type":"BPE","vocab":{"a":0},"merges":[]}}"#
+            .parse()
+            .unwrap();
+        let factory = crate::pipeline::llg::build_llg_factory(tokenizer, Some(1)).unwrap();
+        let broken = llguidance::api::TopLevelGrammar::from_lark("start: missing".to_string());
+        let error = tool_grammar_matcher(&factory, broken).err().unwrap();
+        assert!(error
+            .to_string()
+            .contains("Tool call grammar could not be built"));
+
+        let sound = llguidance::api::TopLevelGrammar::from_lark("start: \"a\"".to_string());
+        assert!(tool_grammar_matcher(&factory, sound).is_ok());
     }
 
     #[tokio::test]
