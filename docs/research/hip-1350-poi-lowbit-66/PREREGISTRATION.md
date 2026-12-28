@@ -4,10 +4,10 @@
 - **Protocol/research counterpart:** [zoo-apps/papers#13](https://github.com/zoo-apps/papers/issues/13)
 - **Registered:** 2026-12-24, before the record run of the harness
 - **Branch:** `bounty-66-poi-lowbit`
-- **Implementation:** `hanzo-engine/src/poi_lowbit.rs` (exported from `hanzo-engine/src/lib.rs`), plus the byte-exposure accessor `F8Q8Linear::packed_bytes()` in `hanzo-quant/src/f8q8/mod.rs`
-- **Harness:** `scripts/poi_lowbit_prereg.py` (Python standard library plus the local Rust toolchain)
-- **Raw data (written by the harness):** `docs/research/hip-1350-poi-lowbit-66/raw_results.json`
-- **Scorecard (written by the harness):** `docs/research/hip-1350-poi-lowbit-66/scorecard.md`
+- **Implementation:** `hanzo-engine/src/poi_lowbit.rs` (exported from `hanzo-engine/src/lib.rs`), `ProofTranscript`/`verify_lowbit_opening` in `hanzo-engine/src/poi_transcript.rs`, `ProvableLowBitLinear` in `hanzo-engine/src/poi_forward.rs`, plus the byte-exposure accessor `F8Q8Linear::packed_bytes()` in `hanzo-quant/src/f8q8/mod.rs`
+- **Reproduction:** direct `cargo test`/`cargo run`/`rustc` commands in this document and `README.md`; the Python harness script was removed from the repository per the 2026-12-28 maintainer review
+- **Raw data:** `docs/research/hip-1350-poi-lowbit-66/raw_results.json`
+- **Scorecard:** `docs/research/hip-1350-poi-lowbit-66/scorecard.md`
 
 This document fixes the hypotheses, scope, metric definitions and decision rule
 before the record run. Thresholds and tests below are not tuned after seeing
@@ -84,8 +84,9 @@ no GPU/NPU, no real model weights or checkpoints. Therefore:
 - **H6 (declared limits):** verification covers one eligible matrix product
   (`C = A * B^T` in `F_p`) for the packed operands; it does not prove whole-LLM
   inference, GPU rounding semantics, data provenance, hardware attestation, or
-  economic security. It binds operands only if the caller commits them (for
-  example via an existing `ProofTranscript` or equivalent commitment) and uses
+  economic security. It binds operands when used through the real PoI path
+  (`ProofTranscript` low-bit leaves via `ProvableLowBitLinear` under `prove`,
+  or direct `ProofTranscript::lowbit_matmul`/`commit_lowbit_claimed`) and uses
   an unpredictable challenge seed fixed after commitment. Independent security
   review of any on-chain/economic deployment remains required.
 
@@ -99,6 +100,10 @@ Integration test `hanzo-engine/tests/poi_lowbit.rs`:
 - `test_detect_corrupted_results`
 - `test_exact_integer_semantics_and_fractional_rejection`
 - `test_conformance_with_existing_packed_kernels`
+- `test_real_poi_transcript_and_forward_path` (pins `ProvableLowBitLinear`
+  inside `poi_forward::prove`, low-bit leaf commitment, `open_lowbit` and
+  `verify_lowbit_opening`, tamper/swapped-output rejection and fabricated-output
+  Freivalds rejection through the real `ProofTranscript` path)
 
 Benchmark example `hanzo-engine/examples/poi_lowbit_bench.rs` measures the
 pre-registered shape `t=16, n=16, k=256` with the production `(Q8_0, Q4_0)`
@@ -119,17 +124,17 @@ measured.
 **Constrained-host fallback (declared before the record run):** the local
 Windows host has limited memory and linking the full `hanzo-engine` test/example
 binary can fail with a `rustc` allocation failure (the same limitation recorded
-on earlier engine bounties). If that happens, the harness may be invoked with
-`--test-exe` and `--bench-json` pointing to binaries/JSON produced from the same
-committed sources against the same pinned dependency rlibs (for the test:
-`hanzo-engine/src/poi_lowbit.rs`, the exact committed `tests/poi_lowbit.rs`
-source, real `hanzo-ml`/`hanzo-quant` rlibs built by the workspace, `sha3` and
-`float8`; for the benchmark: the exact committed example source compiled with
-`opt-level = 3`). `raw_results.json` records `build_mode` and the fallback
-note; the default harness path remains direct `cargo test`/`cargo run` for CI
-and normal hosts. A fallback record is still compared against the same
-pre-registered test and benchmark gates, and current-main CI receipts are
-expected to confirm the direct workspace command path before merge.
+on earlier engine bounties). If that happens, the record run may compile the
+exact committed test source and benchmark example source directly with `rustc`
+or `cargo` against the same pinned dependency rlibs at workspace dev
+optimization (`opt-level = 3`), recording that build mode and note in
+`raw_results.json`. The default reproduction path remains direct `cargo
+test`/`cargo run` for CI and normal hosts; a fallback record is still compared
+against the same pre-registered test and benchmark gates, and current-main CI
+receipts are expected to confirm the direct workspace command path before merge.
+The Python harness used to assemble the JSON in this run was removed from the
+repository per the 2026-12-28 maintainer review; `raw_results.json` and
+`scorecard.md` record the measured values and commands.
 
 - `prepare` time: validate + decode both packed matrices + eligibility record;
 - CPU reference prover time: exact `C = A * B^T` in `F_p`;
@@ -139,7 +144,7 @@ expected to confirm the direct workspace command path before merge.
 - challenge overhead: `(verify k=3 - verify k=1) / 2` and per-vector derived
   challenge size `8 * n` bytes plus 32-byte seed.
 
-The harness also runs the integration tests and checks a clean git tree
+The record run executes the integration tests and checks a clean git tree
 (`dirty=false`).
 
 ## Pre-registered decision rule
@@ -167,6 +172,30 @@ The verdict is **not** a claim of production readiness, whole-LLM proof,
 hardware attestation, economic security or freedom from implementation bugs;
 those remain unproven and require separate review and deployment evaluation.
 
+## Amendment after maintainer review (2026-12-28, before the re-run)
+
+Maintainer review of PR #403 asked to state and wire what the profile verifies
+in the real PoI path (or land it as a spec only) and to drop the Python harness.
+Before the re-recorded run:
+
+- **Wired into the real PoI path:** `ProofTranscript` now accepts packed
+  low-bit matmul leaves (`lowbit_matmul`, `commit_lowbit_claimed`,
+  `lowbit_matmul_leaf`, `is_lowbit`, `open_lowbit`, `verify_lowbit_opening`)
+  alongside existing dense integer openings, sharing one Merkle root and
+  beacon-indexed challenge space. `poi_forward::ProvableLowBitLinear` quantizes
+  weights with the real `QTensor`/`F8Q8Linear` kernels, quantizes activations to
+  `Q8_0`, computes the exact `F_p` product, commits the low-bit leaf inside
+  `poi_forward::prove`, and returns the exact `FieldMatrix` (not an f32 shadow).
+  New test `test_real_poi_transcript_and_forward_path` exercises honest
+  open/verify, tampered-output leaf failure, forged-output commitment rejection
+  by Freivalds, and F8Q8.
+- **Python harness removed:** `scripts/poi_lowbit_prereg.py` is deleted from
+  the repository. Reproduction is via the direct `cargo test`/`cargo run`
+  commands in this document and README; measured raw values remain recorded in
+  `raw_results.json`/`scorecard.md` with honest local build notes.
+- The pre-registered hypotheses, soundness/scope limits, 1,000-product and
+  corruption gates and benchmark shape are unchanged.
+
 ## Honesty rules
 
 - Synthetic packed inputs are clearly marked; conformance tests use the real
@@ -176,6 +205,6 @@ those remain unproven and require separate review and deployment evaluation.
 - A corrupted-result test on fixed seeds is reported with its measured
   1000/1000 rate and the theoretical `2^-122` (`k=2`) bound separately; the
   empirical run is not substituted for the bound.
-- The AI assistant preparing this implementation and harness does not declare
+- The AI assistant preparing this implementation and tests does not declare
   its own experiments valid; maintainers and independent reviewers decide
   acceptance.

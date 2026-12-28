@@ -5,9 +5,13 @@
 
 use float8::F8E4M3;
 use hanzo_engine::poi::P;
+use hanzo_engine::poi_forward::{prove, ProvableLowBitLinear};
 use hanzo_engine::poi_lowbit::{
     soundness_error_bits, verify_lowbit_product, FieldMatrix, LowBitError, LowBitMatrix,
     LowBitPrepared, PackedFormat, LOWBIT_PROFILE_V1,
+};
+use hanzo_engine::poi_transcript::{
+    challenge_index, verify_lowbit_opening, ProofTranscript,
 };
 use hanzo_ml::quantized::{GgmlDType, QTensor};
 use hanzo_ml::{Device, Tensor};
@@ -337,6 +341,79 @@ fn test_exact_integer_semantics_and_fractional_rejection() {
     assert!(!frac_m.all_entries_integral());
 
     let _ = verify_lowbit_product(&a, &b, &c, b"integer-profile-seed", 2).unwrap();
+}
+
+#[test]
+fn test_real_poi_transcript_and_forward_path() {
+    // Real PoI path: a packed low-bit linear layer inside `prove()` commits a
+    // low-bit leaf into the same ProofTranscript root a challenger opens with a
+    // beacon-selected index and verifies with `verify_lowbit_opening`.
+    let in_features = 64usize;
+    let out_features = 8usize;
+    let tokens = 4usize;
+    let mut rng = Rng::new(0x1350_0066_7777);
+    let weight: Vec<f32> = (0..out_features * in_features)
+        .map(|_| ((rng.next() % 2001) as f32 - 1000.0) / 500.0)
+        .collect();
+    let x: Vec<f32> = (0..tokens * in_features)
+        .map(|_| ((rng.next() % 2001) as f32 - 1000.0) / 500.0)
+        .collect();
+    let lin = ProvableLowBitLinear::from_f32(
+        &weight,
+        out_features,
+        in_features,
+        PackedFormat::Q4_0,
+    )
+    .unwrap();
+    let (c, transcript) = prove(|| lin.forward_field(&x, tokens).unwrap());
+    assert_eq!(c.rows(), tokens);
+    assert_eq!(c.cols(), out_features);
+    assert_eq!(transcript.len(), 1);
+    assert!(transcript.is_lowbit(0), "low-bit leaf must be marked low-bit");
+
+    let root = transcript.root();
+    let beacon = b"beacon:lowbit-forward-1";
+    let idx = challenge_index(beacon, &root, transcript.len());
+    assert_eq!(idx, 0);
+    let opening = transcript.open_lowbit(0).unwrap();
+    assert!(
+        verify_lowbit_opening(&root, beacon, &opening, 2),
+        "honest low-bit forward opening must verify through the real transcript path"
+    );
+
+    // (a) Tampering after commit breaks Merkle binding.
+    let mut swapped = opening.clone();
+    let old = swapped.c.get(0, 0);
+    swapped
+        .c
+        .set(0, 0, if old == P - 1 { 0 } else { old + 1 })
+        .unwrap();
+    assert!(!verify_lowbit_opening(&root, beacon, &swapped, 2));
+
+    // (b) A prover who commits a fabricated output leaf passes binding but is
+    // caught by the Freivalds check inside the real transcript challenger.
+    let mut forged = ProofTranscript::new();
+    forged
+        .commit_lowbit_claimed(opening.a.clone(), opening.b.clone(), swapped.c.clone())
+        .unwrap();
+    let forged_root = forged.root();
+    let forged_op = forged.open_lowbit(0).unwrap();
+    assert!(!verify_lowbit_opening(&forged_root, beacon, &forged_op, 2));
+
+    // (c) The same commitment path works for the other eligible weight formats.
+    let f8_lin = ProvableLowBitLinear::from_f32(
+        &weight,
+        out_features,
+        in_features,
+        PackedFormat::F8Q8,
+    )
+    .unwrap();
+    let (c_f8, t_f8) = prove(|| f8_lin.forward_field(&x, tokens).unwrap());
+    assert_eq!(c_f8.rows(), tokens);
+    assert_eq!(c_f8.cols(), out_features);
+    let root_f8 = t_f8.root();
+    let op_f8 = t_f8.open_lowbit(0).unwrap();
+    assert!(verify_lowbit_opening(&root_f8, beacon, &op_f8, 2));
 }
 
 #[test]

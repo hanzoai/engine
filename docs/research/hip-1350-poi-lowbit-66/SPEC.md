@@ -122,9 +122,12 @@ cross-language derivation: `h = keccak256(seed || BE32(j) || BE64(i))`,
 `r[j][i] = BE_u64(h[..8]) mod p`). The caller supplies a `seed` that is
 unpredictable before the prover commits the operands/output (for example
 `keccak(beacon || task || transcript_root)`); a prover that knows the seed
-before choosing the fake output can defeat any Freivalds check. The seed and
-operand commitment binding are caller responsibilities; this module is the
-challenge/verification core and does not itself provide a Merkle transcript.
+before choosing the fake output can defeat any Freivalds check. In the real PoI
+path operands/output are bound by `ProofTranscript` low-bit leaves
+(`poi_lowbit::lowbit_matmul_leaf` + `poi_transcript::{open_lowbit,
+verify_lowbit_opening}` or `poi_forward::ProvableLowBitLinear` under `prove`);
+a direct `LowBitPrepared` caller must supply its own commitment and
+post-commitment beacon seed.
 
 For one vector `r` of length `n`:
 
@@ -166,6 +169,41 @@ the assumed security of keccak.
 - Existing `hanzo_quant::f8q8::F8Q8Linear::packed_bytes(&self) -> &[u8]` exposes
   the exact 33-byte packed blocks the F8Q8 kernel reads; no new crate dependency
   is introduced.
+- **Real PoI transcript leaf:** `DOMAIN_LOWBIT_MATMUL_LEAF =
+  b"hanzo/poi/lowbit-matmul-leaf/v1"` and
+  `lowbit_matmul_leaf(&a, &b, &c) -> Result<[u8;32], LowBitError>` bind the
+  packed operands (format tag, dimensions, raw bytes) and canonical BE64 field
+  output with keccak. The domain is disjoint from dense `DOMAIN_MATMUL_LEAF`, so
+  dense and packed leaves cannot be swapped.
+
+### Real PoI path wiring (`poi_transcript`, `poi_forward`)
+
+- `poi_transcript::ProofTranscript` is now mixed-op: existing dense
+  `matmul`/`commit_claimed`/`open`/`verify_opening` behavior is preserved, and
+  packed low-bit ops are added via
+  - `lowbit_matmul(a, b) -> Result<FieldMatrix, LowBitError>` (reference exact
+    product + leaf commit),
+  - `commit_lowbit_claimed(a, b, c) -> Result<(), LowBitError>` (validates
+    eligibility/shape and binds a claimed field output),
+  - `is_lowbit(index) -> bool`, `open_lowbit(index) -> Option<LowBitOpening>`,
+  - `verify_lowbit_opening(root, beacon, &opening, k) -> bool` (Merkle binding +
+    beacon-bound `LowBitPrepared::verify`).
+  Both kinds share one Merkle root and `challenge_index(beacon, root, len)`
+  space, so a real forward pass can mix dense integer and packed low-bit layers.
+- `poi_forward::ProvableLowBitLinear` is a proof-bearing packed linear layer:
+  `from_f32(weight, out_features, in_features, format)` quantizes weights with
+  the existing kernels (`QTensor::quantize` for Q4_0/Q8_0,
+  `F8Q8Linear::from_weight` for F8Q8); `forward_field(x, tokens)` quantizes
+  activations to Q8_0 with `QTensor::quantize`, computes the exact `F_p` product
+  via `LowBitPrepared`, commits the low-bit leaf to the active transcript
+  installed by `poi_forward::prove`, and returns that exact `FieldMatrix` (not a
+  rounded f32 shadow). Its output is verified by the same
+  `open_lowbit`/`verify_lowbit_opening` challenger path.
+- The profile's accepted semantics remain exact `F_p` packed-block values; a
+  consumer needing f32 outputs from a GPU kernel must separately relate or check
+  them. `test_real_poi_transcript_and_forward_path` pins honest verification,
+  tampered-output leaf failure, forged-output commitment rejection by Freivalds,
+  and the F8Q8 format path.
 
 Errors are typed, non-panicking results for malformed input; `prepare` and
 `verify` check shapes and bounds and return `Err(..)` rather than indexing out
@@ -200,10 +238,13 @@ made.
   images in `F_p`. It does not prove a GPU kernel's f32/f16 rounding or even
   that a GPU executed this exact product unless operands/output are bound to a
   transcript and the kernel emits the claimed values.
-- **Commitment/challenge binding is caller responsibility.** `poi_lowbit`
-  verifies a supplied `(A, B, C)`; it does not build a Merkle transcript or
-  choose a beacon. The existing `poi_transcript` is the integer transcript
-  layer; a low-bit transcript leaf/wiring is future work. If the seed is known
+- **Beacon/challenge selection remains caller responsibility.** The real PoI
+  path binds operands/output through `ProofTranscript` low-bit leaves
+  (`ProvableLowBitLinear` under `poi_forward::prove`, or direct
+  `lowbit_matmul`/`commit_lowbit_claimed` with `open_lowbit` +
+  `verify_lowbit_opening`), but the caller must still choose a beacon seed that
+  is unpredictable before the transcript root is committed. A direct
+  `LowBitPrepared` caller must bind `(A, B, C)` itself. If the seed is known
   before commitment, soundness is void.
 - **Fixed-seed test detection is empirical.** The 1,000/1,000 corrupted-result
   test result is not a substitute for the `p^-k` bound; an adversary with

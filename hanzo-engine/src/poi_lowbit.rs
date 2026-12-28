@@ -49,7 +49,7 @@
 //! `k = 2` gives `2^-122`. This is a probabilistic soundness bound, not a
 //! deterministic guarantee and not a claim about any other protocol layer.
 
-use crate::poi::{derive_challenges_keccak, P};
+use crate::poi::{derive_challenges_keccak, keccak256, P};
 use float8::F8E4M3;
 use half::f16;
 use std::fmt;
@@ -754,4 +754,60 @@ pub fn soundness_error_bits(challenge_vectors: usize) -> Option<u32> {
     } else {
         Some(61 * challenge_vectors as u32)
     }
+}
+
+/// Domain tag for a low-bit packed matmul leaf in a [`crate::poi_transcript::ProofTranscript`].
+/// Kept disjoint from `DOMAIN_MATMUL_LEAF` so dense and packed openings cannot be
+/// swapped for one another.
+pub const DOMAIN_LOWBIT_MATMUL_LEAF: &[u8] = b"hanzo/poi/lowbit-matmul-leaf/v1";
+
+fn format_tag(f: PackedFormat) -> u8 {
+    match f {
+        PackedFormat::Q4_0 => 0,
+        PackedFormat::Q8_0 => 1,
+        PackedFormat::F8Q8 => 2,
+    }
+}
+
+/// The leaf binding one packed low-bit matmul in a proof transcript:
+/// `keccak(DOMAIN || A_descriptor || A_bytes || B_descriptor || B_bytes || C_descriptor || C_field)`
+/// where each descriptor is `(format_tag, rows, cols)` big-endian and C entries
+/// are canonical BE64 field elements. Committing the operands (not just a digest)
+/// is what lets a challenger open and Freivalds-check the exact committed product.
+pub fn lowbit_matmul_leaf(
+    a: &LowBitMatrix,
+    b: &LowBitMatrix,
+    c: &FieldMatrix,
+) -> Result<[u8; 32], LowBitError> {
+    if a.cols != b.cols {
+        return Err(LowBitError::ShapeMismatch(format!(
+            "leaf inner dimension mismatch: {} != {}", a.cols, b.cols
+        )));
+    }
+    if c.rows != a.rows || c.cols != b.rows {
+        return Err(LowBitError::ShapeMismatch(format!(
+            "leaf output shape {} x {} != {} x {}", c.rows, c.cols, a.rows, b.rows
+        )));
+    }
+    let mut buf = Vec::with_capacity(
+        DOMAIN_LOWBIT_MATMUL_LEAF.len()
+            + 64
+            + a.data.len()
+            + b.data.len()
+            + c.data.len() * 8,
+    );
+    buf.extend_from_slice(DOMAIN_LOWBIT_MATMUL_LEAF);
+    for m in [a, b] {
+        buf.push(format_tag(m.format));
+        buf.extend_from_slice(&(m.rows as u64).to_be_bytes());
+        buf.extend_from_slice(&(m.cols as u64).to_be_bytes());
+        buf.extend_from_slice(&(m.data.len() as u64).to_be_bytes());
+        buf.extend_from_slice(&m.data);
+    }
+    buf.extend_from_slice(&(c.rows as u64).to_be_bytes());
+    buf.extend_from_slice(&(c.cols as u64).to_be_bytes());
+    for v in &c.data {
+        buf.extend_from_slice(&v.to_be_bytes());
+    }
+    Ok(keccak256(&buf))
 }
