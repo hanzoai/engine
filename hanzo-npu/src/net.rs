@@ -20,7 +20,7 @@ use serde_json::Value;
 use crate::mil::{Program, V};
 use crate::weights::Weights;
 
-/// Added under a square root: float16's smallest normal number.
+/// Keeps a divisor from being zero: float16's smallest normal number.
 const FLOOR: f32 = 6.103_515_6e-5;
 /// Positions of the delta rule solved together by powers.
 const BLOCK: usize = 8;
@@ -95,11 +95,7 @@ impl Shape {
             chunk,
             context,
         };
-        if shape.key_heads != shape.value_heads
-            || shape.layers % shape.full != 0
-            || !chunk.is_power_of_two()
-            || context < 2 * chunk
-        {
+        if shape.key_heads != shape.value_heads || !chunk.is_power_of_two() || context < 2 * chunk {
             bail!("unsupported shape for the Neural Engine graph: {shape:?}");
         }
         Ok(shape)
@@ -114,7 +110,7 @@ impl Shape {
     pub fn parts(&self) -> impl Iterator<Item = Range<usize>> + '_ {
         (0..self.layers)
             .step_by(self.full)
-            .map(|from| from..from + self.full)
+            .map(|from| from..self.layers.min(from + self.full))
     }
 }
 
@@ -145,32 +141,38 @@ impl Net<'_> {
         Ok(self.p.conv(x, &weight, 1))
     }
 
-    /// `x` over its root mean square along `axis`. Written out, since the Neural Engine runs
-    /// neither `l2_norm` across one axis nor `reduce_l2_norm`. `x` is first divided by its
-    /// largest magnitude, which changes nothing in the result and keeps the squares of a large
-    /// residual inside float16; the floor keeps a zero vector from turning into infinity.
-    fn rms(&mut self, x: &V, axis: usize) -> Result<V> {
+    /// `x / sqrt(mean(x^2) + eps)` along `axis`. Written out, since the Neural Engine runs
+    /// neither `l2_norm` across one axis nor `reduce_l2_norm`. Numerator and denominator are
+    /// both divided by the largest magnitude `m`, which keeps the squares of a large residual
+    /// inside float16 while `eps` keeps its weight: it counts for much in a vector as small as
+    /// the delta rule's output.
+    fn rms(&mut self, x: &V, axis: usize, eps: f32) -> Result<V> {
         let size = self.p.abs(x);
         let largest = self.p.max(&size, axis);
         let floor = self.p.scalar(FLOOR)?;
         let largest = self.p.add(&largest, &floor);
         let x = self.p.div(x, &largest);
+        let root = self.p.scalar(eps.sqrt())?;
+        let root = self.p.div(&root, &largest);
+        let eps = self.p.mul(&root, &root);
         let square = self.p.mul(&x, &x);
         let mean = self.p.mean(&square, axis);
-        let inverse = self.p.rsqrt(&mean, FLOOR)?;
+        let mean = self.p.add(&mean, &eps);
+        let inverse = self.p.rsqrt(&mean, 0.0)?;
         Ok(self.p.mul(&x, &inverse))
     }
 
-    /// `x / ||x||` along `axis`.
+    /// `x / sqrt(sum(x^2) + eps)` along `axis`.
     fn unit(&mut self, x: &V, axis: usize) -> Result<V> {
-        let unit = self.rms(x, axis)?;
-        let scale = self.p.scalar((x.shape[axis] as f32).sqrt().recip())?;
+        let n = x.shape[axis] as f32;
+        let unit = self.rms(x, axis, self.s.eps / n)?;
+        let scale = self.p.scalar(n.sqrt().recip())?;
         Ok(self.p.mul(&unit, &scale))
     }
 
     /// RMS norm along `axis`, times `weight`.
     fn norm(&mut self, x: &V, axis: usize, weight: &V) -> Result<V> {
-        let scaled = self.rms(x, axis)?;
+        let scaled = self.rms(x, axis, self.s.eps)?;
         Ok(self.p.mul(&scaled, weight))
     }
 
@@ -219,9 +221,10 @@ impl Net<'_> {
         let filter = self.p.weight(&[n, 1, 1, s.kernel], &halves(filter))?;
         let mixed = self.p.conv(&joined, &filter, n);
         // The inputs that end the chunk, picked by the one-hot rows of `tail`.
+        let tail = g.tail()?;
         let slots: Vec<V> = (0..carried)
             .map(|k| {
-                let row = self.p.slice(&g.tail, 1, k, k + 1);
+                let row = self.p.slice(tail, 1, k, k + 1);
                 let picked = self.p.mul(&joined, &row);
                 self.p.sum(&picked, 3)
             })
@@ -399,7 +402,7 @@ impl Net<'_> {
             let scores = self.p.matmul(&q, &keys, true);
             let scores = self.p.reshape(&scores, &[1, group, c, len + c]);
             let scores = self.p.mul(&scores, &scale);
-            let scores = self.p.add(&scores, &g.mask);
+            let scores = self.p.add(&scores, g.mask()?);
             let probs = self.p.softmax(&scores, 3);
             let probs = self.p.reshape(&probs, &[1, 1, group * c, len + c]);
             let y = self.p.matmul(&probs, &values, false);
@@ -421,24 +424,42 @@ impl Net<'_> {
         let minus = self.p.mul(&high, &g.minus);
         let rest = self.p.slice(x, 3, 2 * half, d);
         let turned = self.p.concat(&[minus, low, rest], 3);
-        let straight = self.p.mul(x, &g.cos);
-        let crossed = self.p.mul(&turned, &g.sin);
+        let straight = self.p.mul(x, g.cos()?);
+        let crossed = self.p.mul(&turned, g.sin()?);
         Ok(self.p.add(&straight, &crossed))
     }
 }
 
 struct Consts {
     live: V,
-    cos: V,
-    sin: V,
-    mask: V,
-    tail: V,
+    cos: Option<V>,
+    sin: Option<V>,
+    mask: Option<V>,
+    tail: Option<V>,
     lower: V,
     strict: V,
     /// `col < row`, within a block and across blocks.
     inside: V,
     across: V,
     minus: V,
+}
+
+impl Consts {
+    fn cos(&self) -> Result<&V> {
+        self.cos.as_ref().context("no cos input")
+    }
+
+    fn sin(&self) -> Result<&V> {
+        self.sin.as_ref().context("no sin input")
+    }
+
+    fn mask(&self) -> Result<&V> {
+        self.mask.as_ref().context("no mask input")
+    }
+
+    fn tail(&self) -> Result<&V> {
+        self.tail.as_ref().context("no tail input")
+    }
 }
 
 /// Write `layers` of the model as a Core ML package in `dir`. Input `x` and output `hidden` are
@@ -451,10 +472,14 @@ pub fn write(weights: &Weights, dir: &Path, shape: &Shape, layers: Range<usize>)
 
     let x = p.input("x", &[1, s.hidden, 1, c]);
     let live = p.input("live", &[1, 1, 1, c]);
-    let cos = p.input("cos", &[1, 1, c, s.head_dim]);
-    let sin = p.input("sin", &[1, 1, c, s.head_dim]);
-    let mask = p.input("mask", &[1, 1, c, len + c]);
-    let tail = p.input("tail", &[1, s.kernel - 1, 1, c + s.kernel - 1]);
+    // A program may not declare an input it does not read.
+    let attends = layers.clone().any(|i| !s.linear(i));
+    let recurs = layers.clone().any(|i| s.linear(i));
+    let mut when = |used: bool, name: &str, shape: &[usize]| used.then(|| p.input(name, shape));
+    let cos = when(attends, "cos", &[1, 1, c, s.head_dim]);
+    let sin = when(attends, "sin", &[1, 1, c, s.head_dim]);
+    let mask = when(attends, "mask", &[1, 1, c, len + c]);
+    let tail = when(recurs, "tail", &[1, s.kernel - 1, 1, c + s.kernel - 1]);
     let last = layers.end == s.layers;
     let pick = last.then(|| p.input("pick", &[1, 1, c, 1]));
 

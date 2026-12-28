@@ -77,7 +77,7 @@ fn main() -> anyhow::Result<()> {
     }
 
     let mut times = Vec::new();
-    let mut one = |row: usize| -> anyhow::Result<bool> {
+    let mut one = |row: usize| -> anyhow::Result<(bool, String, Vec<f32>)> {
         let (at, question, targets, answer) = &rows[row];
         let candidates: Vec<usize> = targets.iter().map(|t| t.1).collect();
         let start = Instant::now();
@@ -86,12 +86,15 @@ fn main() -> anyhow::Result<()> {
         let best = (0..logits.len())
             .max_by(|&a, &b| logits[a].total_cmp(&logits[b]))
             .unwrap_or(0);
-        Ok(targets[best].0 == *answer && logits.iter().all(|l| l.is_finite()))
+        let right = targets[best].0 == *answer && logits.iter().all(|l| l.is_finite());
+        Ok((right, targets[best].0.clone(), logits))
     };
     mark("warm");
     let mut correct = 0;
     for row in 0..cases.len() {
-        correct += usize::from(one(row)?);
+        let (right, pick, logits) = one(row)?;
+        correct += usize::from(right);
+        println!("case {row} pick {pick} logits {logits:.2?}");
     }
     println!("correct {correct} of {}", cases.len());
     mark("busy");

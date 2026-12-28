@@ -447,18 +447,18 @@ impl Session<'_> {
         })?;
         let pick = floats(&[1, 1, c, 1], |pick| pick[n - 1] = f16::ONE)?;
 
-        let shared = [
-            ("live", live),
-            ("cos", cos),
-            ("sin", sin),
-            ("mask", mask),
-            ("tail", tail),
-        ];
+        let attention = [("cos", cos), ("sin", sin), ("mask", mask)];
         let mut x = x;
         let mut outputs = Vec::with_capacity(model.parts.len());
         for part in &model.parts {
-            let mut named: Vec<(String, Array)> = vec![("x".into(), x.clone())];
-            named.extend(shared.iter().map(|(k, v)| (k.to_string(), v.clone())));
+            let mut named: Vec<(String, Array)> =
+                vec![("x".into(), x.clone()), ("live".into(), live.clone())];
+            if part.layers.clone().any(|i| !s.linear(i)) {
+                named.extend(attention.iter().map(|(k, v)| (k.to_string(), v.clone())));
+            }
+            if part.layers.clone().any(|i| s.linear(i)) {
+                named.push(("tail".into(), tail.clone()));
+            }
             if part.layers.end == s.layers {
                 named.push(("pick".into(), pick.clone()));
             }
