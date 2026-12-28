@@ -7,9 +7,10 @@
 //! - `B * (8 * k + 16)` bytes for top-k (`k <= 64` `(token_id, scaled_logit)` pairs plus
 //!   `(denom, global_max, non_finite_flag)` per row).
 //!
-//! Shaders compile lazily via `Device::new_library_with_source` with IEEE-safe math
-//! (`MTLMathMode::Safe`), working cleanly with `METAL_PRECOMPILE=0` and preserving exact
-//! NaN/Inf fail-closed detection and smallest-token-id deterministic tie-breaking.
+//! Uses the build-time precompiled `hanzo_engine.metallib` (compiled with `-fno-fast-math`
+//! to preserve IEEE NaN/Inf fail-closed detection and smallest-token-id deterministic
+//! tie-breaking), falling back cleanly to lazy `Device::new_library_with_source` with
+//! `MTLMathMode::Safe` when built with `METAL_PRECOMPILE=0`.
 
 #![allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
 
@@ -59,6 +60,9 @@ pub struct MetalTopKRow {
 fn load_sampler_library(device: &MetalRawDevice) -> Result<Library> {
     if let Some(lib) = SAMPLER_LIBRARY.get() {
         return Ok(lib.clone());
+    }
+    if let Some(lib) = crate::metal::library::try_load_precompiled_library(device)? {
+        return Ok(SAMPLER_LIBRARY.get_or_init(|| lib).clone());
     }
     let compile_options = {
         let opts = MTLCompileOptions::new();
@@ -278,13 +282,185 @@ pub fn metal_topk_batched(
         .collect())
 }
 
+/// Exact mathematical certificate proving that the top-`k` (`k <= 64`) candidates from
+/// [`metal_topk_batched`] contain 100% of surviving tokens for unbounded (`top_k <= 0`)
+/// `top_p < 1.0` (and optional `min_p`) sampling, with zero probability distortion.
+pub(crate) fn is_topk_row_exact_for_unbounded_top_p(
+    row: &MetalTopKRow,
+    top_p: f32,
+    min_p: f32,
+    vocab: usize,
+) -> bool {
+    if row.non_finite || row.pairs.is_empty() || !row.pairs[0].1.is_finite() {
+        return false;
+    }
+    if row.denom <= 0.0 || !row.denom.is_finite() || !row.global_max.is_finite() {
+        return false;
+    }
+    let k = row.pairs.len();
+    if k >= vocab {
+        return true;
+    }
+    if !(top_p > 0.0 && top_p < 1.0) {
+        return false;
+    }
+
+    let (mut cumsum, mut first_excluded, mut p_first, mut p_last) = (0.0f32, None, 0.0f32, 0.0f32);
+    for (i, &(_, scaled)) in row.pairs.iter().enumerate() {
+        let p = (scaled - row.global_max).exp() / row.denom;
+        if !p.is_finite() {
+            return false;
+        }
+        if i == 0 {
+            p_first = p;
+        }
+        if i + 1 == k {
+            p_last = p;
+        }
+        if first_excluded.is_none() && cumsum >= top_p {
+            first_excluded = Some(i);
+        }
+        cumsum += p;
+    }
+
+    let cutoff_ok =
+        first_excluded.is_some_and(|c| c > 0 && row.pairs[c - 1].1 > row.pairs[k - 1].1);
+    let margin = (1.0f32 - top_p).min(1e-4) * 0.5;
+    (cutoff_ok && cumsum >= top_p + margin)
+        || (min_p > 0.0 && min_p < 1.0 && p_last < p_first * min_p * (1.0 - 1e-4))
+}
+
 impl Sampler {
+    /// Whether this sampler can participate in Metal device-resident batched sampling:
+    /// greedy (`temperature == None || top_k == 1`), top-k (`1..=64`), or unbounded
+    /// `top_p < 1.0` (exact top-64 nucleus/min-p certificate), optionally with sparse penalties.
+    pub(crate) fn can_batch_sample_on_metal_device(&self, return_logprobs: bool) -> bool {
+        if return_logprobs || !self.logits_processors_empty() || !self.has_no_dry_penalty() {
+            return false;
+        }
+        if self.is_argmax() {
+            return true;
+        }
+        if self.temperature().is_none() {
+            return false;
+        }
+        let top_k = self.top_k();
+        if top_k > 0 {
+            (top_k as usize) <= METAL_BATCHED_TOPK_MAX_K
+        } else {
+            self.top_p() > 0.0 && self.top_p() < 1.0
+        }
+    }
+
     /// Batched GPU sampling across `B >= 1` eligible sequences on Apple Silicon Metal.
-    ///
-    /// `logits_2d` is a `[B, vocab]` Metal tensor (`F32`, `F16`, or `BF16`).
-    /// Returns `Ok(None)` on unsupported constraints (`top_k > 64`) or non-finite logits,
-    /// leaving all RNG states untouched for clean CPU fallback.
+    /// Returns `Ok(None)` on unsupported constraints or non-finite logits, leaving RNGs untouched.
     pub fn sample_batched_on_metal(
+        samplers: &[&Sampler],
+        logits_2d: &Tensor,
+        rngs: &[Arc<Mutex<Isaac64Rng>>],
+    ) -> Result<Option<Vec<Logprobs>>> {
+        if samplers.iter().any(|s| !s.has_no_penalties()) {
+            return Ok(None);
+        }
+        Self::sample_batched_on_metal_prepared(samplers, logits_2d, rngs)
+    }
+
+    /// Batched GPU sampling across `B >= 1` Metal sequences with optional sparse penalties applied
+    /// on Metal before one batched `metal_top1_batched` / `metal_topk_batched` dispatch.
+    pub(crate) fn sample_batched_on_metal_with_contexts(
+        samplers: &[&Sampler],
+        logits_rows: &[Tensor],
+        contexts: &[&[u32]],
+        rngs: &[Arc<Mutex<Isaac64Rng>>],
+    ) -> Result<Option<Vec<Logprobs>>> {
+        let batch = samplers.len();
+        if batch == 0
+            || logits_rows.len() != batch
+            || contexts.len() != batch
+            || rngs.len() != batch
+        {
+            return Ok(None);
+        }
+        let (first_dev, first_dtype, vocab) = (
+            logits_rows[0].device(),
+            logits_rows[0].dtype(),
+            logits_rows[0].elem_count(),
+        );
+        if vocab == 0
+            || !first_dev.is_metal()
+            || !matches!(first_dtype, DType::F32 | DType::F16 | DType::BF16)
+        {
+            return Ok(None);
+        }
+        for i in 0..batch {
+            if !logits_rows[i].device().same_device(first_dev)
+                || logits_rows[i].dtype() != first_dtype
+                || logits_rows[i].elem_count() != vocab
+                || !samplers[i].can_batch_sample_on_metal_device(false)
+                || (samplers[i].has_sparse_penalties() && contexts[i].is_empty())
+            {
+                return Ok(None);
+            }
+        }
+        let mut rows = Vec::with_capacity(batch);
+        for i in 0..batch {
+            let r = logits_rows[i].reshape((vocab,))?;
+            let p = if samplers[i].has_sparse_penalties() {
+                samplers[i].apply_device_sparse_penalties_if_needed_metal(r, contexts[i])?
+            } else {
+                r
+            };
+            rows.push(p.reshape((1, vocab))?);
+        }
+        let logits_2d = if batch == 1 {
+            rows.into_iter().next().unwrap()
+        } else {
+            Tensor::cat(&rows, 0)?
+        };
+        Self::sample_batched_on_metal_prepared(samplers, &logits_2d, rngs)
+    }
+
+    /// Single-sequence Metal device-resident sampling fast path for [`Sampler::sample`].
+    pub(crate) fn try_sample_single_on_metal(
+        &self,
+        logits: &Tensor,
+        context: &[u32],
+        return_logprobs: bool,
+        rng: Arc<Mutex<Isaac64Rng>>,
+    ) -> Result<Option<Logprobs>> {
+        if return_logprobs || !self.logits_processors_empty() || !self.has_no_dry_penalty() {
+            return Ok(None);
+        }
+        if self.can_batch_sample_on_metal_device(false) {
+            return Ok(Self::sample_batched_on_metal_with_contexts(
+                &[self],
+                std::slice::from_ref(logits),
+                &[context],
+                &[rng],
+            )?
+            .and_then(|mut v| v.pop()));
+        }
+        const MAX_SINGLE_METAL_TOP_K: i64 = 128;
+        if let Some(temperature) = self.temperature() {
+            if logits.device().is_metal()
+                && matches!(logits.dtype(), DType::F32 | DType::F16 | DType::BF16)
+                && self.top_k() > METAL_BATCHED_TOPK_MAX_K as i64
+                && self.top_k() <= MAX_SINGLE_METAL_TOP_K
+                && !(self.has_sparse_penalties() && context.is_empty())
+            {
+                let penalized =
+                    self.apply_device_sparse_penalties_if_needed_metal(logits.clone(), context)?;
+                return Ok(Some(self.sample_topk_on_device_metal(
+                    penalized,
+                    temperature,
+                    rng,
+                )?));
+            }
+        }
+        Ok(None)
+    }
+
+    fn sample_batched_on_metal_prepared(
         samplers: &[&Sampler],
         logits_2d: &Tensor,
         rngs: &[Arc<Mutex<Isaac64Rng>>],
@@ -301,7 +477,7 @@ impl Sampler {
             || vocab == 0
             || samplers
                 .iter()
-                .any(|s| !s.can_batch_sample_on_device(false))
+                .any(|s| !s.can_batch_sample_on_metal_device(false))
         {
             return Ok(None);
         }
@@ -326,7 +502,15 @@ impl Sampler {
 
         let k_max = samplers
             .iter()
-            .map(|s| if s.is_argmax() { 1 } else { s.top_k() as usize })
+            .map(|s| {
+                if s.is_argmax() {
+                    1
+                } else if s.top_k() <= 0 {
+                    METAL_BATCHED_TOPK_MAX_K
+                } else {
+                    s.top_k() as usize
+                }
+            })
             .max()
             .unwrap_or(1)
             .min(vocab);
@@ -357,10 +541,20 @@ impl Sampler {
             if row.non_finite || row.pairs.is_empty() || !row.pairs[0].1.is_finite() {
                 return Ok(None);
             }
-            if !samplers[i].is_argmax()
-                && (row.denom <= 0.0 || !row.denom.is_finite() || !row.global_max.is_finite())
-            {
-                return Ok(None);
+            if !samplers[i].is_argmax() {
+                if row.denom <= 0.0 || !row.denom.is_finite() || !row.global_max.is_finite() {
+                    return Ok(None);
+                }
+                if samplers[i].top_k() <= 0
+                    && !is_topk_row_exact_for_unbounded_top_p(
+                        row,
+                        samplers[i].top_p() as f32,
+                        samplers[i].min_p() as f32,
+                        vocab,
+                    )
+                {
+                    return Ok(None);
+                }
             }
         }
 
@@ -375,7 +569,11 @@ impl Sampler {
                     bytes: None,
                 });
             } else {
-                let k_seq = (samplers[i].top_k() as usize).min(row.pairs.len());
+                let k_seq = if samplers[i].top_k() <= 0 {
+                    row.pairs.len()
+                } else {
+                    (samplers[i].top_k() as usize).min(row.pairs.len())
+                };
                 row_vals.clear();
                 row_idxs.clear();
                 for &(tok, scaled_logit) in &row.pairs[..k_seq] {
@@ -407,13 +605,25 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     fn mk_sampler(temp: Option<f64>, top_k: i64, top_p: f64, min_p: f64) -> Sampler {
+        mk_penalized_sampler(temp, None, None, None, top_k, top_p, min_p)
+    }
+
+    fn mk_penalized_sampler(
+        temp: Option<f64>,
+        freq: Option<f32>,
+        pres: Option<f32>,
+        rep: Option<f32>,
+        top_k: i64,
+        top_p: f64,
+        min_p: f64,
+    ) -> Sampler {
         Sampler::new(
             temp,
             0,
             None,
-            None,
-            None,
-            None,
+            freq,
+            pres,
+            rep,
             None,
             top_k,
             top_p,
@@ -651,5 +861,137 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn metal_batched_unbounded_top_p_min_p_penalties_and_non_contiguous_parity() {
+        let Ok(dev) = Device::new_metal(0) else {
+            return;
+        };
+
+        // 1. Standard chat (temp > 0, top_k = -1, top_p < 1.0 / min_p > 0) + sparse penalties (B=1,4,8).
+        let vocab = 8_192usize;
+        for batch in [1usize, 4, 8] {
+            let (mut samplers_owned, mut rows_gpu, mut contexts, mut expected) = (
+                Vec::with_capacity(batch),
+                Vec::with_capacity(batch),
+                Vec::with_capacity(batch),
+                Vec::with_capacity(batch),
+            );
+            for row in 0..batch {
+                let (rep, freq, pres) = match row % 3 {
+                    0 => (None, None, None),
+                    1 => (Some(1.15), None, None),
+                    _ => (Some(1.1), Some(0.25), Some(0.4)),
+                };
+                let sampler = match row % 4 {
+                    0 => mk_penalized_sampler(Some(0.7), freq, pres, rep, -1, 0.95, 0.0),
+                    1 => mk_penalized_sampler(Some(0.8), freq, pres, rep, -1, 0.9, 0.05),
+                    2 => mk_penalized_sampler(None, freq, pres, rep, -1, 1.0, 0.0),
+                    _ => mk_penalized_sampler(Some(0.75), freq, pres, rep, 32, 0.95, 0.0),
+                };
+                let mut v = vec![-12.0f32; vocab];
+                for t in 0..12usize {
+                    v[(row * 313 + t * 509 + 7) % vocab] = 9.0 - (t as f32) * 0.45;
+                }
+                let ctx = vec![
+                    ((row * 313 + 7) % vocab) as u32,
+                    ((row * 313 + 516) % vocab) as u32,
+                ];
+                let seed = 90_000 + (batch as u64) * 32 + row as u64;
+                let cpu_t = Tensor::from_vec(v.clone(), vocab, &Device::Cpu).unwrap();
+                let cpu_rng = Arc::new(Mutex::new(Isaac64Rng::seed_from_u64(seed)));
+                expected.push(
+                    sampler
+                        .sample(cpu_t, &ctx, false, cpu_rng, false, true)
+                        .unwrap()
+                        .token,
+                );
+                rows_gpu.push(Tensor::from_vec(v, (1, vocab), &dev).unwrap());
+                contexts.push(ctx);
+                samplers_owned.push(sampler);
+            }
+            let srefs: Vec<&Sampler> = samplers_owned.iter().collect();
+            let crefs: Vec<&[u32]> = contexts.iter().map(Vec::as_slice).collect();
+            let gpu_rngs = mk_rngs((0..batch).map(|r| 90_000 + (batch as u64) * 32 + r as u64));
+            let got: Vec<u32> = Sampler::sample_batched_on_metal_with_contexts(
+                &srefs, &rows_gpu, &crefs, &gpu_rngs,
+            )
+            .unwrap()
+            .expect("certified top-p/min-p + penalties batch must execute on Metal")
+            .into_iter()
+            .map(|lp| lp.token)
+            .collect();
+            assert_eq!(
+                got, expected,
+                "batch={batch} Metal top-p/penalties mismatch"
+            );
+
+            // Single-row Sampler::sample on Metal (including BF16 + multiple_sequences=true).
+            for row in 0..batch {
+                let seed = 90_000 + (batch as u64) * 32 + row as u64;
+                let rng = Arc::new(Mutex::new(Isaac64Rng::seed_from_u64(seed)));
+                let tok = samplers_owned[row]
+                    .sample(
+                        rows_gpu[row].reshape((vocab,)).unwrap(),
+                        crefs[row],
+                        false,
+                        rng,
+                        false,
+                        true,
+                    )
+                    .unwrap()
+                    .token;
+                assert_eq!(
+                    tok, expected[row],
+                    "single Metal parity batch={batch} row={row}"
+                );
+            }
+        }
+
+        // 2. Flat high-entropy top_p=0.95 must fall back cleanly with RNG untouched (zero distortion).
+        let chat_top_p = mk_sampler(Some(1.0), -1, 0.95, 0.0);
+        let flat = Tensor::from_vec(vec![0.0f32; 2 * 1024], (2, 1024), &dev).unwrap();
+        let rngs = mk_rngs([111, 222].into_iter());
+        let (mut r0, mut r1) = (
+            Isaac64Rng::seed_from_u64(111),
+            Isaac64Rng::seed_from_u64(222),
+        );
+        assert!(
+            Sampler::sample_batched_on_metal(&[&chat_top_p, &chat_top_p], &flat, &rngs)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(rngs[0].lock().unwrap().next_u64(), r0.next_u64());
+        assert_eq!(rngs[1].lock().unwrap().next_u64(), r1.next_u64());
+
+        // 3. Non-contiguous strided slice (narrow dim 1) and non-zero start_offset (narrow dim 0).
+        let (full_b, full_v) = (6usize, 2048usize);
+        let mut mat = vec![-5.0f32; full_b * full_v];
+        for r in 0..full_b {
+            let base = r * full_v + 64 + r * 37;
+            mat[base] = 14.0;
+            mat[base + 1] = 14.0;
+            mat[base + 10] = 11.0;
+        }
+        let slice = Tensor::from_vec(mat, (full_b, full_v), &dev)
+            .unwrap()
+            .narrow(0, 1, 4)
+            .unwrap()
+            .narrow(1, 64, 1024)
+            .unwrap();
+        assert!(!slice.is_contiguous());
+        let top1 = metal_top1_batched(&slice).unwrap();
+        let topk = metal_topk_batched(&slice, 8, &[1.0; 4]).unwrap();
+        for i in 0..4usize {
+            let expect = ((i + 1) * 37) as u32;
+            assert!(!top1[i].non_finite && top1[i].token_id == expect);
+            assert!(
+                !topk[i].non_finite
+                    && topk[i].pairs[0].0 == expect
+                    && topk[i].pairs[1].0 == expect + 1
+            );
+            assert_eq!(topk[i].pairs[2].0, expect + 10);
+        }
     }
 }

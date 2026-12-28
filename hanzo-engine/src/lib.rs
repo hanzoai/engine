@@ -44,6 +44,7 @@ mod cuda;
 mod device_map;
 mod engine;
 mod lora;
+pub mod lora_merge;
 mod metal;
 pub use metal::moe::{
     cpu_indexed_moe_gemv_reference, cpu_indexed_moe_q4_g64_gemv_reference,
@@ -147,6 +148,7 @@ pub use toml_selector::{get_toml_selected_model_device_map_params, get_toml_sele
 pub mod adaptive_recovery;
 mod amoe;
 pub mod attention;
+pub mod autotune;
 pub use attention::{
     EarlyBudget, LearnedProjection, LsaConfig, LsaGpuSessionCache, LsaSessionCache, RotaryLayout,
 };

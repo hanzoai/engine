@@ -509,19 +509,40 @@ impl Sampler {
         self.top_k
     }
 
-    fn has_no_penalties(&self) -> bool {
+    #[cfg(feature = "metal")]
+    pub(crate) fn top_p(&self) -> f64 {
+        self.top_p
+    }
+
+    #[cfg(feature = "metal")]
+    pub(crate) fn min_p(&self) -> f64 {
+        self.min_p
+    }
+
+    #[cfg(feature = "metal")]
+    pub(crate) fn logits_processors_empty(&self) -> bool {
+        self.logits_processors.is_empty()
+    }
+
+    pub(crate) fn has_no_dry_penalty(&self) -> bool {
+        self.dry_params
+            .as_ref()
+            .is_none_or(|params| params.multiplier.abs() <= f32::EPSILON)
+    }
+
+    pub(crate) fn has_sparse_penalties(&self) -> bool {
         self.frequency_penalty
-            .is_none_or(|p| p.abs() <= f32::EPSILON)
-            && self
+            .is_some_and(|p| p.abs() > f32::EPSILON)
+            || self
                 .presence_penalty
-                .is_none_or(|p| p.abs() <= f32::EPSILON)
-            && self
+                .is_some_and(|p| p.abs() > f32::EPSILON)
+            || self
                 .repetition_penalty
-                .is_none_or(|p| (p - 1.0).abs() <= f32::EPSILON)
-            && self
-                .dry_params
-                .as_ref()
-                .is_none_or(|params| params.multiplier.abs() <= f32::EPSILON)
+                .is_some_and(|p| (p - 1.0).abs() > f32::EPSILON)
+    }
+
+    pub(crate) fn has_no_penalties(&self) -> bool {
+        !self.has_sparse_penalties() && self.has_no_dry_penalty()
     }
 
     /// Whether this sequence can participate in batched CUDA greedy (argmax) sampling.
@@ -996,7 +1017,7 @@ impl Sampler {
         })
     }
 
-    #[cfg(any(feature = "cuda", feature = "metal"))]
+    #[cfg(feature = "cuda")]
     fn can_sample_greedy_on_device(
         &self,
         return_logprobs: bool,
@@ -1008,12 +1029,10 @@ impl Sampler {
             && !multiple_sequences
             && self.temperature.is_none()
             && self.logits_processors.is_empty()
-            && self
-                .dry_params
-                .as_ref()
-                .is_none_or(|params| params.multiplier.abs() <= f32::EPSILON)
+            && self.has_no_dry_penalty()
     }
 
+    #[cfg(feature = "cuda")]
     fn can_sample_topk_on_device(
         &self,
         return_logprobs: bool,
@@ -1029,10 +1048,7 @@ impl Sampler {
             && self.top_k > 0
             && self.top_k <= MAX_DEVICE_TOP_K
             && self.logits_processors.is_empty()
-            && self
-                .dry_params
-                .as_ref()
-                .is_none_or(|params| params.multiplier.abs() <= f32::EPSILON)
+            && self.has_no_dry_penalty()
     }
 
     #[cfg(feature = "cuda")]
@@ -1196,7 +1212,7 @@ impl Sampler {
     }
 
     #[cfg(feature = "metal")]
-    fn apply_device_sparse_penalties_if_needed_metal(
+    pub(crate) fn apply_device_sparse_penalties_if_needed_metal(
         &self,
         logits: Tensor,
         context: &[u32],
@@ -1231,14 +1247,24 @@ impl Sampler {
         let device = logits.device();
         let token_ids = Tensor::from_vec(token_ids, n_tokens, device)?;
         let token_counts = Tensor::from_vec(token_counts, n_tokens, device)?;
-        crate::ops::metal_apply_sparse_penalties(
+        let out = crate::ops::metal_apply_sparse_penalties(
             &logits,
             &token_ids,
             &token_counts,
             frequency_penalty,
             presence_penalty,
             repetition_penalty,
-        )
+        )?;
+        // `call_apply_sparse_penalties` binds `out` via `set_input_buffer` while mutating it in
+        // place, so the Metal encoder's intra-encoder RAW tracker misses the write hazard for the
+        // next dispatch (`metal_top1_batched` / `metal_topk_batched` / `Tensor::cat`). Emit an
+        // explicit buffer-scope memory barrier so all penalty writes are visible immediately.
+        if let Device::Metal(metal_dev) = device {
+            let guard = metal_dev.command_encoder()?;
+            let encoder: &hanzo_metal_kernels::metal::ComputeCommandEncoder = guard.as_ref();
+            encoder.insert_memory_barrier();
+        }
+        Ok(out)
     }
 
     /// Host fallback for the on-device Metal top-k when its softmax normalizer comes back
@@ -1258,7 +1284,11 @@ impl Sampler {
         temperature: f64,
         rng: Arc<Mutex<Isaac64Rng>>,
     ) -> Result<Logprobs> {
-        let mut probs: Vec<f32> = logits.to_vec1::<f32>()?;
+        let mut probs: Vec<f32> = if logits.dtype() == hanzo_ml::DType::F32 {
+            logits.to_vec1::<f32>()?
+        } else {
+            logits.to_dtype(hanzo_ml::DType::F32)?.to_vec1::<f32>()?
+        };
         let inv_temperature = (1.0 / temperature) as f32;
         let mut max_logit = f32::NEG_INFINITY;
         for p in probs.iter_mut() {
@@ -1289,7 +1319,7 @@ impl Sampler {
     }
 
     #[cfg(feature = "metal")]
-    fn sample_topk_on_device_metal(
+    pub(crate) fn sample_topk_on_device_metal(
         &self,
         logits: Tensor,
         temperature: f64,
@@ -1848,47 +1878,19 @@ impl Sampler {
         }
 
         #[cfg(feature = "metal")]
-        if logits.device().is_metal()
-            && self.can_sample_greedy_on_device(
-                return_logprobs,
-                sample_speculative,
-                multiple_sequences,
-            )
-        {
-            let penalized =
-                self.apply_device_sparse_penalties_if_needed_metal(logits.clone(), context)?;
-            let vocab = penalized.elem_count();
-            if vocab > 0 {
-                let row_2d = penalized.reshape((1, vocab))?;
-                if let Ok(rows) = crate::sampler_metal::metal_top1_batched(&row_2d) {
-                    if let Some(row) = rows.first() {
-                        if !row.non_finite && row.max_val.is_finite() {
-                            return Ok(Logprobs {
-                                token: row.token_id,
-                                logprob: 0.0,
-                                top_logprobs: None,
-                                bytes: None,
-                            });
-                        }
-                    }
-                }
+        if logits.device().is_metal() && !sample_speculative {
+            if let Some(sampled) =
+                self.try_sample_single_on_metal(&logits, context, return_logprobs, rng.clone())?
+            {
+                return Ok(sampled);
             }
         }
 
-        #[cfg(feature = "metal")]
-        if logits.device().is_metal()
-            && self.can_sample_topk_on_device(
-                return_logprobs,
-                sample_speculative,
-                multiple_sequences,
-            )
-        {
-            if let Some(temperature) = self.temperature {
-                let logits = self.apply_device_sparse_penalties_if_needed_metal(logits, context)?;
-                return self.sample_topk_on_device_metal(logits, temperature, rng);
-            }
-        }
-
+        let logits = if logits.dtype() == hanzo_ml::DType::F32 {
+            logits
+        } else {
+            logits.to_dtype(hanzo_ml::DType::F32)?
+        };
         let logits = logits.to_vec1()?;
         let mut logits = self.apply_penalties(logits, context)?;
         for processor in &self.logits_processors {

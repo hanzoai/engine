@@ -3,9 +3,18 @@ use std::sync::{atomic::AtomicUsize, Arc};
 use hanzo_ml::{quantized::GgmlDType, DType, Device, Result, Tensor};
 use hanzo_nn::Linear;
 
-mod ops;
-pub use ops::{fp8_blockwise_dequantize, fp8_blockwise_quantize};
 #[cfg(feature = "cuda")]
+mod cuda_ops;
+#[cfg(feature = "metal")]
+mod metal_ops;
+mod ops;
+#[cfg(test)]
+mod tests;
+
+#[cfg(feature = "metal")]
+pub(crate) use ops::fp8_quantize_act_metal;
+pub use ops::{fp8_blockwise_dequantize, fp8_blockwise_quantize};
+#[cfg(any(feature = "cuda", feature = "metal"))]
 #[allow(unused_imports)]
 pub(crate) use ops::{fp8_blockwise_matmul, fp8_indexed_moe_gemm};
 #[cfg(feature = "cuda")]
@@ -81,16 +90,19 @@ impl QuantMethod for BlockwiseFP8Linear {
     }
 
     fn forward_raw(&self, x: &Tensor) -> Result<Tensor> {
-        // Try to use native FP8 GEMM kernel on CUDA
-        #[cfg(feature = "cuda")]
+        // Use native FP8 GEMM kernel on CUDA or Metal (zero CPU round-trip).
+        #[cfg(any(feature = "cuda", feature = "metal"))]
         {
-            if matches!(x.device(), hanzo_ml::Device::Cuda(_))
-                && crate::dispatch::CompiledKernelSet::current().blockwise_fp8_simt
-            {
-                // Handle batched inputs by flattening to 2D
+            let use_native = match x.device() {
+                #[cfg(feature = "cuda")]
+                Device::Cuda(_) => crate::dispatch::CompiledKernelSet::current().blockwise_fp8_simt,
+                #[cfg(feature = "metal")]
+                Device::Metal(_) => self.weight_block_size == [128, 128],
+                _ => false,
+            };
+            if use_native {
                 let orig_dims = x.dims().to_vec();
                 let x_2d = if orig_dims.len() > 2 {
-                    // Flatten all but last dim: [batch, seq, features] -> [batch*seq, features]
                     let features = orig_dims[orig_dims.len() - 1];
                     let batch_size: usize = orig_dims[..orig_dims.len() - 1].iter().product();
                     x.reshape((batch_size, features))?
@@ -98,7 +110,6 @@ impl QuantMethod for BlockwiseFP8Linear {
                     x.clone()
                 };
 
-                // Use native FP8 GEMM kernel
                 let result = ops::fp8_blockwise_matmul(
                     &x_2d,
                     &self.weight,
@@ -107,7 +118,6 @@ impl QuantMethod for BlockwiseFP8Linear {
                     self.act,
                 )?;
 
-                // Reshape back to original batch dimensions
                 let result = if orig_dims.len() > 2 {
                     let out_features = result.dim(1)?;
                     let mut new_dims = orig_dims[..orig_dims.len() - 1].to_vec();
@@ -117,7 +127,6 @@ impl QuantMethod for BlockwiseFP8Linear {
                     result
                 };
 
-                // Apply bias if present
                 if let Some(ref bias) = self.bias {
                     return result.broadcast_add(bias);
                 }
@@ -144,13 +153,17 @@ impl QuantMethod for BlockwiseFP8Linear {
     /// If `a` is (n_tokens, 1, cols), `self` weights are (n_experts, rows, cols),
     /// then the indices are (n_tokens, n_experts_per_tok).
     fn gather_forward_raw(&self, x: &Tensor, indices: &Tensor) -> Result<Tensor> {
-        // Try to use native FP8 indexed MoE GEMM kernel on CUDA
-        #[cfg(feature = "cuda")]
+        // Use native FP8 indexed MoE GEMM kernel on CUDA or Metal (zero CPU round-trip).
+        #[cfg(any(feature = "cuda", feature = "metal"))]
         {
-            if matches!(x.device(), hanzo_ml::Device::Cuda(_))
-                && crate::dispatch::CompiledKernelSet::current().blockwise_fp8_simt
-            {
-                // Use native FP8 indexed MoE GEMM kernel (expects U32 indices)
+            let use_native = match x.device() {
+                #[cfg(feature = "cuda")]
+                Device::Cuda(_) => crate::dispatch::CompiledKernelSet::current().blockwise_fp8_simt,
+                #[cfg(feature = "metal")]
+                Device::Metal(_) => self.weight_block_size == [128, 128],
+                _ => false,
+            };
+            if use_native {
                 let result = ops::fp8_indexed_moe_gemm(
                     x,
                     &self.weight,
@@ -158,7 +171,6 @@ impl QuantMethod for BlockwiseFP8Linear {
                     indices,
                     &self.weight_block_size,
                 )?;
-                // Apply bias if present (broadcast over tokens and topk)
                 if let Some(ref bias) = self.bias {
                     return result.broadcast_add(bias);
                 }

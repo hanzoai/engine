@@ -4,6 +4,7 @@ use crate::attention::AttentionMask;
 use crate::layers_masker::CausalMaskConfig;
 use std::{
     any::Any,
+    collections::HashMap,
     sync::{Arc, Mutex},
 };
 
@@ -27,6 +28,7 @@ use crate::{
 };
 
 pub(crate) mod config;
+mod layers;
 pub mod mtp;
 mod text;
 
@@ -54,6 +56,9 @@ pub struct Qwen3_5Model {
     /// The text hyperparameters, kept so the MTP head can be loaded after the model is.
     text_config: config::TextConfig,
     mrope_position_deltas: Mutex<Option<Tensor>>,
+    /// Per-recurrent-slot MRoPE position deltas for vision prompts so continuous-batching and
+    /// Metal decode-graph replays keep exact shifted MRoPE positions without host syncs.
+    slot_mrope_deltas: Mutex<HashMap<u32, Tensor>>,
 }
 
 pub(crate) fn decode_mrope_position_ids(
@@ -61,19 +66,44 @@ pub(crate) fn decode_mrope_position_ids(
     mrope_deltas: Option<&Tensor>,
 ) -> Result<Tensor> {
     let batch = rope_positions.dim(0)?;
-    let pos = rope_positions
-        .to_dtype(DType::I64)?
-        .reshape((1, batch, 1))?;
+    let pos = if rope_positions.dtype() == DType::I64 {
+        rope_positions.reshape((1, batch, 1))?
+    } else {
+        rope_positions
+            .to_dtype(DType::I64)?
+            .reshape((1, batch, 1))?
+    };
     let pos3 = Tensor::cat(&[&pos, &pos, &pos], 0)?;
     if let Some(deltas) = mrope_deltas {
-        let deltas = deltas
-            .to_device(pos3.device())?
-            .to_dtype(DType::I64)?
-            .reshape((1, batch, 1))?;
+        let deltas = if deltas.device().same_device(pos3.device()) && deltas.dtype() == DType::I64 {
+            deltas.reshape((1, batch, 1))?
+        } else {
+            deltas
+                .to_device(pos3.device())?
+                .to_dtype(DType::I64)?
+                .reshape((1, batch, 1))?
+        };
         pos3.broadcast_add(&deltas)
     } else {
         Ok(pos3)
     }
+}
+
+/// Build exact `[3, batch, seq_len]` MRoPE position IDs for text-only forwards
+/// (first prompt chunk, continuing chunked prefill, multi-seq prefix-hit batches,
+/// or speculative verify) without running padded `get_rope_index`, which would
+/// subtract `-(max_seqlens - seq_len)` from shorter sequences in a multi-seq batch.
+pub(crate) fn text_mrope_position_ids(
+    seqlen_offsets: &[usize],
+    seq_len: usize,
+    device: &Device,
+) -> Result<Tensor> {
+    let len = seq_len as i64;
+    let rows = seqlen_offsets
+        .iter()
+        .map(|&off| Tensor::arange(off as i64, off as i64 + len, device))
+        .collect::<Result<Vec<_>>>()?;
+    Tensor::stack(&rows, 0)?.unsqueeze(0)?.repeat((3, 1, 1))
 }
 
 impl Qwen3_5Model {
@@ -116,7 +146,76 @@ impl Qwen3_5Model {
             mtp: None,
             mtp_anchors: Arc::new(Mutex::new(None)),
             mrope_position_deltas: Mutex::new(None),
+            slot_mrope_deltas: Mutex::new(HashMap::new()),
         })
+    }
+
+    fn active_recurrent_slots(&self) -> Option<Vec<u32>> {
+        match &self.text.cache {
+            EitherCache::Hybrid(hybrid) => hybrid
+                .lock()
+                .ok()
+                .and_then(|g| g.state_indices_host().map(|s| s.to_vec())),
+            _ => None,
+        }
+    }
+
+    fn cached_decode_mrope_deltas(
+        &self,
+        batch_size: usize,
+        device: &Device,
+    ) -> Result<Option<Tensor>> {
+        if let Some(slots) = self.active_recurrent_slots() {
+            if slots.len() == batch_size {
+                if let Ok(map) = self.slot_mrope_deltas.lock() {
+                    if slots.iter().all(|s| !map.contains_key(s)) {
+                        return Ok(None);
+                    }
+                    if batch_size == 1 {
+                        return Ok(map.get(&slots[0]).cloned());
+                    }
+                    let mut rows = Vec::with_capacity(batch_size);
+                    for slot in slots {
+                        if let Some(d) = map.get(&slot) {
+                            rows.push(d.to_device(device)?);
+                        } else {
+                            rows.push(Tensor::zeros((1, 1), DType::I64, device)?);
+                        }
+                    }
+                    return Tensor::cat(&rows, 0).map(Some);
+                }
+            }
+        }
+        Ok(self
+            .mrope_position_deltas
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .filter(|d| d.dims() == [batch_size, 1]))
+    }
+
+    fn record_prefill_mrope_deltas(&self, has_vision_grid: bool, deltas: &Tensor) {
+        if let Ok(mut guard) = self.mrope_position_deltas.lock() {
+            *guard = has_vision_grid.then(|| deltas.clone());
+        }
+        if let Some(slots) = self.active_recurrent_slots() {
+            if let Ok(mut map) = self.slot_mrope_deltas.lock() {
+                if has_vision_grid {
+                    let rows = deltas.dim(0).unwrap_or(0);
+                    for (b, slot) in slots.into_iter().enumerate() {
+                        if b < rows {
+                            if let Ok(row) = deltas.narrow(0, b, 1) {
+                                map.insert(slot, row);
+                            }
+                        }
+                    }
+                } else {
+                    for slot in slots {
+                        map.remove(&slot);
+                    }
+                }
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -137,18 +236,28 @@ impl Qwen3_5Model {
         ctx: &ModelForwardContext<'_>,
     ) -> Result<Tensor> {
         let seqlen_offsets = ctx.seqlen_offsets();
-        let mut attention_mask = CausalMasker.make_causal_mask(
-            input_ids,
-            &seqlen_offsets as &dyn PastKvLenCache,
-            self.text.dtype,
-            &CausalMaskConfig {
-                sliding_window: self.text.cfg.sliding_window,
-                ..Default::default()
-            },
-        )?;
-        let is_first_chunk = ctx.is_first_prompt_chunk();
-        attention_mask = if is_first_chunk {
-            attention_mask
+        let (_, seq_len_in) = input_ids.dims2()?;
+        // In non-paged mode `is_first_prompt_chunk()` is always `true`; identify single-token
+        // continuing decode steps via `seq_len == 1 && all(offset > 0)` so non-paged Metal
+        // decode skips redundant causal-mask and full-sequence `get_rope_index` work.
+        let is_decode_step = if ctx.paged_input_metadata().is_some() {
+            !ctx.is_first_prompt_chunk() && seq_len_in == 1
+        } else {
+            seq_len_in == 1
+                && !seqlen_offsets.is_empty()
+                && seqlen_offsets.iter().all(|&off| off > 0)
+        };
+        let attention_mask = if !is_decode_step && ctx.is_first_prompt_chunk() {
+            CausalMasker.make_causal_mask_with_head_dim(
+                input_ids,
+                &seqlen_offsets as &dyn PastKvLenCache,
+                self.text.dtype,
+                &CausalMaskConfig {
+                    sliding_window: self.text.cfg.sliding_window,
+                    ..Default::default()
+                },
+                self.text.cfg.k_head_dim,
+            )?
         } else {
             AttentionMask::None
         };
@@ -437,18 +546,14 @@ impl Qwen3_5Model {
             _ => (None, None),
         };
 
-        let is_decode = !is_first_chunk
+        let is_decode = is_decode_step
             && matches!(attention_mask, AttentionMask::None)
             && seq_len == 1
             && pixel_values.is_none()
             && pixel_values_videos.is_none();
         let has_vision_grid = rope_img_grid_thw.is_some() || rope_vid_grid_thw.is_some();
-        let cached_deltas = if is_decode {
-            self.mrope_position_deltas
-                .lock()
-                .ok()
-                .and_then(|g| g.clone())
-                .filter(|d| d.dims() == [batch_size, 1])
+        let cached_deltas = if is_decode && has_vision_grid {
+            self.cached_decode_mrope_deltas(batch_size, &device)?
         } else {
             None
         };
@@ -458,18 +563,32 @@ impl Qwen3_5Model {
             .and_then(|rp| rp.get(&device.location()));
 
         let position_ids = if is_decode && (!has_vision_grid || cached_deltas.is_some()) {
-            let deltas = if has_vision_grid {
-                cached_deltas.as_ref()
-            } else {
-                None
-            };
+            let deltas = cached_deltas.as_ref();
             if let Some(rp) = rope_positions {
                 decode_mrope_position_ids(rp, deltas)?
+            } else if deltas.is_none() {
+                let mut planes = Vec::with_capacity(3 * batch_size);
+                for _ in 0..3 {
+                    planes.extend(seqlen_offsets.iter().map(|&o| o as i64));
+                }
+                Tensor::from_vec(planes, (3, batch_size, 1), &device)?
             } else {
                 let offsets: Vec<u32> = seqlen_offsets.iter().map(|&o| o as u32).collect();
                 let rp = Tensor::from_vec(offsets, (batch_size,), &device)?;
                 decode_mrope_position_ids(&rp, deltas)?
             }
+        } else if !has_vision_grid {
+            if let Ok(mut guard) = self.mrope_position_deltas.lock() {
+                *guard = None;
+            }
+            if let Some(slots) = self.active_recurrent_slots() {
+                if let Ok(mut map) = self.slot_mrope_deltas.lock() {
+                    for slot in slots {
+                        map.remove(&slot);
+                    }
+                }
+            }
+            text_mrope_position_ids(seqlen_offsets, seq_len, &device)?
         } else {
             let mut ropeidx_attn_mask_bs = Vec::new();
             let max_seqlens = *seqlens
@@ -494,9 +613,7 @@ impl Qwen3_5Model {
                 self.vision_start_token_id,
                 self.vision_end_token_id,
             )?;
-            if let Ok(mut guard) = self.mrope_position_deltas.lock() {
-                *guard = Some(mrope_position_deltas.clone());
-            }
+            self.record_prefill_mrope_deltas(has_vision_grid, &mrope_position_deltas);
             if !matches!(attention_mask, AttentionMask::None) {
                 let full_len = position_ids.dim(2)?;
                 let trimmed_len = input_ids.dim(1)?;
@@ -518,6 +635,7 @@ impl Qwen3_5Model {
             &attention_mask,
             &position_ids,
             seqlen_offsets,
+            has_vision_grid,
             ctx,
             visual_pos_masks.as_ref(),
             deepstack_visual_embeds.as_deref(),
@@ -600,28 +718,38 @@ impl crate::speculative::SpeculativeTargetMixin for Qwen3_5Model {
         let capture = self.text.last_spec().ok_or_else(|| {
             hanzo_ml::Error::msg("Qwen3.5 MTP: the target stashed no hidden state to draft from")
         })?;
-        let (batch, row_count, _) = capture.hidden.dims3()?;
-        let positions = capture
-            .positions
-            .contiguous()?
-            .to_dtype(DType::U32)?
-            .to_vec3::<u32>()?;
-        let mut hiddens = Vec::with_capacity(rows.len());
-        let mut anchors = Vec::with_capacity(rows.len());
-        for &(batch_idx, row) in rows {
-            if batch_idx >= batch || row >= row_count {
-                hanzo_ml::bail!(
-                    "Qwen3.5 MTP row ({batch_idx}, {row}) is outside the stashed {batch}x{row_count} hidden state"
-                );
+        match &capture.positions {
+            text::SpecPositions::Host(positions) => crate::models::qwen3_5_mtp::anchor_rows(
+                &capture.hidden,
+                positions,
+                rows,
+                &self.mtp_anchors,
+            )
+            .map(Some),
+            text::SpecPositions::Device(pos_tensor) => {
+                let (batch, row_count, _) = capture.hidden.dims3()?;
+                let positions = pos_tensor
+                    .contiguous()?
+                    .to_dtype(DType::U32)?
+                    .to_vec3::<u32>()?;
+                let mut hiddens = Vec::with_capacity(rows.len());
+                let mut anchors = Vec::with_capacity(rows.len());
+                for &(batch_idx, row) in rows {
+                    if batch_idx >= batch || row >= row_count {
+                        hanzo_ml::bail!(
+                            "Qwen3.5 MTP row ({batch_idx}, {row}) is outside the stashed {batch}x{row_count} hidden state"
+                        );
+                    }
+                    hiddens.push(capture.hidden.narrow(0, batch_idx, 1)?.narrow(1, row, 1)?);
+                    let position = &positions[batch_idx][row];
+                    anchors.push([position[0], position[1], position[2]]);
+                }
+                if let Ok(mut slot) = self.mtp_anchors.lock() {
+                    *slot = Some(anchors);
+                }
+                Tensor::cat(&hiddens, 0).map(Some)
             }
-            hiddens.push(capture.hidden.narrow(0, batch_idx, 1)?.narrow(1, row, 1)?);
-            let position = &positions[batch_idx][row];
-            anchors.push([position[0], position[1], position[2]]);
         }
-        if let Ok(mut slot) = self.mtp_anchors.lock() {
-            *slot = Some(anchors);
-        }
-        Tensor::cat(&hiddens, 0).map(Some)
     }
 
     fn note_speculative_forward(&self, seq_ids: &[usize]) {
@@ -722,18 +850,36 @@ impl MultimodalModel for Qwen3_5Model {
         self.text.model_config_like()
     }
     fn default_model_specific_args(&self, input_ids: &Tensor) -> Box<dyn Any> {
-        assert_eq!(input_ids.dims()[0], 1);
+        let (batch, seq_len) = input_ids.dims2().unwrap_or((1, input_ids.dims()[1]));
         Box::new(Qwen3VLVisionSpecificArgs {
             input_ids_full: input_ids.clone(),
             image_grid_thw: None,
             video_grid_thw: None,
             rope_img_grid_thw: None,
             rope_vid_grid_thw: None,
-            seqlens: vec![input_ids.dims()[1]],
+            seqlens: vec![seq_len; batch],
             continuous_img_pad: vec![],
             continuous_vid_pad: vec![],
             image_hashes: vec![],
         })
+    }
+    fn reset_model_specific_state(&self) {
+        if let Ok(mut guard) = self.mrope_position_deltas.lock() {
+            *guard = None;
+        }
+        if let Ok(mut map) = self.slot_mrope_deltas.lock() {
+            map.clear();
+        }
+    }
+    fn supports_metal_decode_graphs(&self) -> bool {
+        #[cfg(feature = "metal")]
+        {
+            crate::pipeline::metal_graph::zen6_metal_decode_graphs_enabled()
+        }
+        #[cfg(not(feature = "metal"))]
+        {
+            false
+        }
     }
     fn encoder_cache_counters(
         &self,
@@ -769,82 +915,4 @@ impl IsqModel for Qwen3_5Model {
 impl AnyMoeBaseModelMixin for Qwen3_5Model {}
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use hanzo_ml::Var;
-
-    #[test]
-    fn qwen35_config_resolves_27b_and_9b_hadamard_blocks() {
-        let paths = [
-            ("/data/models/zen6-source/27B-mlx-meta/config.json", 1024usize),
-            (
-                "/data/models/hf/hub/models--prism-ml--Ternary-Bonsai-2-9B-mlx-2bit/snapshots/f4e28a59531731c41b6dfac88cf271bd58f0a287/config.json",
-                4096usize,
-            ),
-        ];
-        for (path, expected_block) in paths {
-            if let Ok(raw) = std::fs::read_to_string(path) {
-                let cfg: Config = serde_json::from_str(&raw).unwrap();
-                let resolved = cfg.resolved_text_config();
-                let qcfg = resolved.quantization_config.as_ref().unwrap();
-                assert_eq!(qcfg.afq_at("language_model.lm_head"), Some((2, 128)));
-                assert_eq!(
-                    qcfg.afq_hadamard_block_at("language_model.lm_head"),
-                    Some(expected_block)
-                );
-                assert_eq!(
-                    qcfg.afq_hadamard_block_at("language_model.model.embed_tokens"),
-                    Some(expected_block)
-                );
-                assert_eq!(
-                    qcfg.afq_hadamard_block_at(
-                        "language_model.model.layers.0.linear_attn.in_proj_qkv"
-                    ),
-                    Some(expected_block)
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn qwen35_decode_mrope_position_ids_tracks_device_rope_positions() -> Result<()> {
-        #[cfg(feature = "cuda")]
-        let devices = {
-            let mut devices = vec![Device::Cpu];
-            if let Ok(cuda_dev) = Device::new_cuda(0) {
-                devices.push(cuda_dev);
-            }
-            devices
-        };
-        #[cfg(not(feature = "cuda"))]
-        let devices = vec![Device::Cpu];
-
-        for dev in devices {
-            let init = Tensor::from_vec(vec![10u32, 25], (2,), &dev)?;
-            let var = Var::from_tensor(&init)?;
-
-            let p0 = decode_mrope_position_ids(var.as_tensor(), None)?.to_vec3::<i64>()?;
-            assert_eq!(
-                p0,
-                vec![
-                    vec![vec![10], vec![25]],
-                    vec![vec![10], vec![25]],
-                    vec![vec![10], vec![25]]
-                ]
-            );
-
-            let deltas = Tensor::from_vec(vec![-4i64, -9], (2, 1), &dev)?;
-            var.set(&Tensor::from_vec(vec![11u32, 26], (2,), &dev)?)?;
-            let p1 = decode_mrope_position_ids(var.as_tensor(), Some(&deltas))?.to_vec3::<i64>()?;
-            assert_eq!(
-                p1,
-                vec![
-                    vec![vec![7], vec![17]],
-                    vec![vec![7], vec![17]],
-                    vec![vec![7], vec![17]]
-                ]
-            );
-        }
-        Ok(())
-    }
-}
+mod tests;

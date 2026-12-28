@@ -42,6 +42,8 @@ pub fn initialize_hanzo_logging(verbosity: LogVerbosity) {
 }
 
 pub fn initialize_logging_with_filter(filter: EnvFilter) {
+    #[cfg(all(feature = "metal", not(test)))]
+    crate::pipeline::metal_graph_multimodal::init_default_metal_graph_compute_budget();
     DEBUG.store(is_debug_env(), std::sync::atomic::Ordering::Relaxed);
     LOGGER.get_or_init(|| {
         let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();

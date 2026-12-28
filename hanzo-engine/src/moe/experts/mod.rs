@@ -5,6 +5,7 @@
 //! canonical ENK), and [`backends`] (materialize + forward). [`forward`] holds the per-call shapes.
 
 mod backends;
+mod backends_slow;
 mod checkpoint;
 mod config;
 mod forward;

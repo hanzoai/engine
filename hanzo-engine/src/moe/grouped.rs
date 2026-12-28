@@ -1,15 +1,45 @@
-#![cfg(feature = "cuda")]
-
+#[cfg(feature = "cuda")]
 use hanzo_ml::cuda::cudarc::driver::DevicePtr;
+#[cfg(feature = "cuda")]
 use hanzo_ml::quantized::QTensor;
+#[cfg(feature = "cuda")]
 use hanzo_ml::{DType, Result, Storage, Tensor};
 
+#[cfg(feature = "cuda")]
 use crate::layers::Activation;
 
 /// Grouped-prefill is only worth its host-side counting sort past this many routed tokens; below it
 /// the per-slot matvec (decode kernel) wins. Matches the MoE experts fast-path threshold.
 pub(crate) const GROUPED_MIN_TOKENS: usize = 32;
 
+/// Minimum allowed value for `ENGINE_MOE_STACKED_THRESHOLD` / `HANZO_MOE_STACKED_THRESHOLD`.
+pub(crate) const MOE_STACKED_THRESHOLD_MIN: usize = 1;
+
+/// Maximum allowed value for `ENGINE_MOE_STACKED_THRESHOLD` / `HANZO_MOE_STACKED_THRESHOLD`.
+pub(crate) const MOE_STACKED_THRESHOLD_MAX: usize = 4096;
+
+/// Parse a raw MoE stacked/grouped threshold string, falling back to [`GROUPED_MIN_TOKENS`] on
+/// absent or invalid input and clamping valid integers into `1..=4096`.
+pub(crate) fn parse_moe_stacked_threshold(raw: Option<&str>) -> usize {
+    raw.and_then(|s| s.trim().parse::<usize>().ok())
+        .map_or(GROUPED_MIN_TOKENS, |v| {
+            v.clamp(MOE_STACKED_THRESHOLD_MIN, MOE_STACKED_THRESHOLD_MAX)
+        })
+}
+
+/// Resolve the active MoE stacked/grouped prefill token threshold from
+/// `ENGINE_MOE_STACKED_THRESHOLD` (falling back to `HANZO_MOE_STACKED_THRESHOLD`, then
+/// [`GROUPED_MIN_TOKENS`] = 32), clamped to `1..=4096`.
+pub(crate) fn resolve_moe_stacked_threshold() -> usize {
+    let raw = crate::engine_env_var(
+        "ENGINE_MOE_STACKED_THRESHOLD",
+        "HANZO_MOE_STACKED_THRESHOLD",
+    )
+    .ok();
+    parse_moe_stacked_threshold(raw.as_deref())
+}
+
+#[cfg(feature = "cuda")]
 fn glu_activation(act: Activation) -> Option<hanzo_quant::GluActivationType> {
     Some(match act {
         Activation::Silu | Activation::Swish => hanzo_quant::GluActivationType::Silu,
@@ -26,6 +56,7 @@ fn glu_activation(act: Activation) -> Option<hanzo_quant::GluActivationType> {
 /// shares one dispatch/quantize across the three projections. Returns `[num_tokens, hidden]` in
 /// `out_dtype`, or `None` when the shapes/dtypes are outside the fused path (caller falls back).
 /// `topk_weights` must already carry the router's scaling (norm + routed_scaling_factor).
+#[cfg(feature = "cuda")]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn moe_grouped_prefill(
     gate_w: &QTensor,
@@ -53,6 +84,9 @@ pub(crate) fn moe_grouped_prefill(
     }
     let dev = xs_flat.device().as_cuda_device()?;
     let num_tokens = xs_flat.dim(0)?;
+    if num_tokens < resolve_moe_stacked_threshold() {
+        return Ok(None);
+    }
     let total_assignments = num_tokens * topk;
 
     let topk_ids_flat = topk_ids.flatten_all()?.to_dtype(DType::U32)?.contiguous()?;
@@ -117,5 +151,59 @@ pub(crate) fn moe_grouped_prefill(
         Ok(Some(reduced))
     } else {
         Ok(Some(reduced.to_dtype(out_dtype)?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn parse_moe_stacked_threshold_clamps_and_handles_invalid() {
+        assert_eq!(parse_moe_stacked_threshold(None), GROUPED_MIN_TOKENS);
+        assert_eq!(parse_moe_stacked_threshold(Some("")), GROUPED_MIN_TOKENS);
+        assert_eq!(parse_moe_stacked_threshold(Some("abc")), GROUPED_MIN_TOKENS);
+        assert_eq!(parse_moe_stacked_threshold(Some("-4")), GROUPED_MIN_TOKENS);
+        assert_eq!(parse_moe_stacked_threshold(Some("0")), 1);
+        assert_eq!(parse_moe_stacked_threshold(Some("1")), 1);
+        assert_eq!(parse_moe_stacked_threshold(Some("16")), 16);
+        assert_eq!(parse_moe_stacked_threshold(Some(" 64 ")), 64);
+        assert_eq!(parse_moe_stacked_threshold(Some("4096")), 4096);
+        assert_eq!(parse_moe_stacked_threshold(Some("99999")), 4096);
+    }
+
+    #[test]
+    fn resolve_moe_stacked_threshold_env_precedence() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_e = std::env::var_os("ENGINE_MOE_STACKED_THRESHOLD");
+        let prev_h = std::env::var_os("HANZO_MOE_STACKED_THRESHOLD");
+
+        std::env::remove_var("ENGINE_MOE_STACKED_THRESHOLD");
+        std::env::remove_var("HANZO_MOE_STACKED_THRESHOLD");
+        assert_eq!(resolve_moe_stacked_threshold(), GROUPED_MIN_TOKENS);
+
+        std::env::set_var("HANZO_MOE_STACKED_THRESHOLD", "8");
+        assert_eq!(resolve_moe_stacked_threshold(), 8);
+
+        std::env::set_var("ENGINE_MOE_STACKED_THRESHOLD", "24");
+        assert_eq!(resolve_moe_stacked_threshold(), 24);
+
+        std::env::set_var("ENGINE_MOE_STACKED_THRESHOLD", "100000");
+        assert_eq!(resolve_moe_stacked_threshold(), 4096);
+
+        std::env::set_var("ENGINE_MOE_STACKED_THRESHOLD", "invalid");
+        assert_eq!(resolve_moe_stacked_threshold(), GROUPED_MIN_TOKENS);
+
+        match prev_e {
+            Some(v) => std::env::set_var("ENGINE_MOE_STACKED_THRESHOLD", v),
+            None => std::env::remove_var("ENGINE_MOE_STACKED_THRESHOLD"),
+        }
+        match prev_h {
+            Some(v) => std::env::set_var("HANZO_MOE_STACKED_THRESHOLD", v),
+            None => std::env::remove_var("HANZO_MOE_STACKED_THRESHOLD"),
+        }
     }
 }

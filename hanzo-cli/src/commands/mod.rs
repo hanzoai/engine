@@ -1,6 +1,7 @@
 //! Command implementations for hanzo-cli
 
 pub(crate) mod advertise;
+mod autotune;
 mod bench;
 mod board;
 mod cache;
@@ -10,6 +11,7 @@ mod distill;
 mod doctor;
 mod eval;
 mod login;
+mod merge_lora;
 pub(crate) mod quant;
 mod quantize;
 mod run;
@@ -18,6 +20,7 @@ mod train;
 mod tune;
 mod zen;
 
+pub use autotune::{autoload_cached_profile_for_startup, run_autotune, AutotuneCliArgs};
 pub use bench::{run_bench, BenchArgs};
 pub use board::run_board;
 pub use cache::{run_cache_delete, run_cache_list};
@@ -27,6 +30,7 @@ pub use distill::{run_distill_cmd, DistillRunConfig};
 pub use doctor::run_doctor;
 pub use eval::run_eval;
 pub use login::run_login;
+pub use merge_lora::{run_merge_lora, MergeLoraArgs};
 pub use quantize::run_quantize;
 pub use run::run_interactive;
 pub use serve::run_server;

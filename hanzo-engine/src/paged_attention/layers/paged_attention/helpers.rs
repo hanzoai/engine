@@ -285,6 +285,119 @@ pub(super) fn supports_packed_varlen_sdpa(query: &Tensor) -> bool {
     crate::attention::fused_varlen(query.device(), query.dtype())
 }
 
+/// Format a 4D head-major SDPA output `[B, H, S, D]` to match the caller's mask-keyed reshape:
+/// - `!matches!(attention_mask, AttentionMask::None)` (`Custom` | `CausalFlash`): callers apply
+///   `y.transpose(1, 2)?.reshape((b_sz, seq_len, ()))?`, so return `[B, H, S, D]`.
+/// - `AttentionMask::None`: callers apply `y.reshape((b_sz, seq_len, ()))?` directly, so return
+///   3D token-major `[B * S, H, D]`.
+pub(super) fn format_sdpa_output_for_mask(
+    out: Tensor,
+    attention_mask: &AttentionMask,
+    batch_size: usize,
+    seq_len: usize,
+    attention_heads: usize,
+    head_size: usize,
+) -> Result<Tensor> {
+    if !matches!(attention_mask, AttentionMask::None) {
+        Ok(out)
+    } else if seq_len == 1 {
+        out.reshape((batch_size, attention_heads, head_size))
+    } else {
+        out.transpose(1, 2)?.contiguous()?.reshape((
+            batch_size * seq_len,
+            attention_heads,
+            head_size,
+        ))
+    }
+}
+
+/// Format a 3D token-major kernel output `[B * S, H, D]` (e.g. FlashInfer prefill) to match the
+/// caller's mask-keyed reshape:
+/// - `!matches!(attention_mask, AttentionMask::None)` (`Custom` | `CausalFlash`): return 4D
+///   head-major `[B, H, S, D]` so `y.transpose(1, 2)?.reshape((b_sz, seq_len, ()))?` is exact.
+/// - `AttentionMask::None`: keep 3D token-major `[B * S, H, D]`.
+#[cfg_attr(not(all(feature = "cuda", target_family = "unix")), allow(dead_code))]
+pub(super) fn format_token_major_output_for_mask(
+    out: Tensor,
+    attention_mask: &AttentionMask,
+    batch_size: usize,
+    seq_len: usize,
+    attention_heads: usize,
+    head_size: usize,
+) -> Result<Tensor> {
+    if !matches!(attention_mask, AttentionMask::None) {
+        out.reshape((batch_size, seq_len, attention_heads, head_size))?
+            .transpose(1, 2)?
+            .contiguous()
+    } else {
+        Ok(out)
+    }
+}
+
+/// Build the exact attention mask for non-packed gathered-KV SDPA (`[B, H, seq_len, max_kv]`).
+///
+/// When a multi-sequence batch has heterogeneous `kv_lens` or `query_lens`, a shared 2D mask
+/// cannot mask each row's distinct causal boundary and right-padded zero KV slots, so this emits
+/// an exact 4D per-row mask `[B, 1, seq_len, max_kv]`. For uniform single- or multi-sequence
+/// batches it preserves an existing custom mask or synthesizes a 2D causal/SWA mask when the
+/// caller passed `AttentionMask::None` on a continuing chunk (`seq_len > 1`).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_gathered_causal_mask(
+    existing_mask: AttentionMask,
+    kv_lens: &[usize],
+    query_lens: &[usize],
+    seq_len: usize,
+    max_kv: usize,
+    sliding_window: Option<usize>,
+    causal: bool,
+    device: &Device,
+    dtype: DType,
+) -> Result<AttentionMask> {
+    let batch_size = kv_lens.len();
+    let heterogeneous = batch_size > 1
+        && (kv_lens.iter().any(|&len| len != max_kv)
+            || query_lens.iter().any(|&q_len| q_len != seq_len));
+    if heterogeneous && max_kv > 0 {
+        let mut data = Vec::with_capacity(batch_size * seq_len * max_kv);
+        for (&kv_len, &q_len) in kv_lens.iter().zip(query_lens.iter()) {
+            let past_len = kv_len.saturating_sub(q_len);
+            let max_valid_q = q_len.saturating_sub(1);
+            for q_idx in 0..seq_len {
+                let eff_q = q_idx.min(max_valid_q);
+                let q_pos = past_len + eff_q;
+                let min_k = sliding_window.map_or(0, |w| (q_pos + 1).saturating_sub(w));
+                for k_idx in 0..max_kv {
+                    let valid_k = k_idx < kv_len;
+                    let causal_ok = !causal || k_idx <= q_pos;
+                    let swa_ok = k_idx >= min_k;
+                    if valid_k && causal_ok && swa_ok {
+                        data.push(0.0f32);
+                    } else {
+                        data.push(f32::NEG_INFINITY);
+                    }
+                }
+            }
+        }
+        let mask = Tensor::from_vec(data, (batch_size, 1, seq_len, max_kv), &Device::Cpu)?
+            .to_device(device)?
+            .to_dtype(dtype)?;
+        return Ok(AttentionMask::Custom(mask));
+    }
+    if matches!(existing_mask, AttentionMask::None) && seq_len > 1 && causal {
+        let past_len = max_kv.saturating_sub(seq_len);
+        return crate::layers_masker::CausalMasker.make_causal_mask(
+            &Tensor::zeros((batch_size, seq_len), DType::U32, device)?,
+            &[past_len].as_slice(),
+            dtype,
+            &crate::layers_masker::CausalMaskConfig {
+                sliding_window,
+                force_custom: true,
+            },
+        );
+    }
+    Ok(existing_mask)
+}
+
 pub(super) fn resolve_decode_kv_len(
     input_metadata: &PagedAttentionInputMetadata,
     use_full: bool,
@@ -444,13 +557,13 @@ pub(super) fn try_paged_lsa(
         lsa_cfg,
     )?;
 
-    if !matches!(attention_mask, AttentionMask::None) {
-        Ok(Some(out))
-    } else {
-        Ok(Some(out.transpose(1, 2)?.contiguous()?.reshape((
-            seq_len,
-            attention_heads,
-            head_size,
-        ))?))
-    }
+    format_sdpa_output_for_mask(
+        out,
+        attention_mask,
+        batch_size,
+        seq_len,
+        attention_heads,
+        head_size,
+    )
+    .map(Some)
 }

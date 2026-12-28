@@ -2789,6 +2789,11 @@ impl GatedFullAttention {
         self.stateless
     }
 
+    /// Whether this block's K/V lives in the paged cache.
+    pub(crate) fn is_paged(&self) -> bool {
+        self.paged_attn.is_some()
+    }
+
     /// Attend with the QSA kernel's math (zen6's attention in both formats).
     pub(crate) fn qsa(self) -> Self {
         Self { qsa: true, ..self }

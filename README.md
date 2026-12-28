@@ -208,7 +208,7 @@ Weights take about their file size in memory. Weight files of Zen models in GB (
 | `zenlm/zen-embedding-0.6B` | 0.60 B | 1.19 | 0.64 | |
 | `zenlm/zen-eco-4b-instruct` | 4.02 B | 8.04 | | |
 | `zenlm/zen-embedding-8B` | 7.57 B | 15.13 | | 4.68 |
-| `zenlm/zen-vl-8b-instruct` | 8.77 B | 17.53 | | |
+| `zenlm/zen6` | 27.3 B | 54.6 | | |
 
 That is about 2.0 GB per billion parameters at 16 bits, 1.07 GB at Q8_0 and 0.62 GB at Q4_K_M, so a 14B model needs roughly 28, 15 or 8.7 GB for weights. `hanzoai --isq q8_0` or `--isq q4k` quantizes a 16-bit model as it loads.
 

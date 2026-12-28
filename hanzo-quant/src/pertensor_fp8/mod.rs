@@ -501,16 +501,16 @@ pub fn pertensor_fp8_linear_b(
         .map(|name| vb.get_with_hints_dtype((), name, Default::default(), DType::F32))
         .transpose()?;
 
-    let bias = if bias && vb.contains_tensor("bias") {
-        Some(vb.get((out_dim,), "bias")?)
-    } else {
-        None
-    };
+    let stored_bias = vb
+        .contains_tensor("bias")
+        .then(|| vb.get((out_dim,), "bias"))
+        .transpose()?;
 
     // Determine the output dtype for dequantization.
     // We can't use vb.dtype() as that returns F8E4M3 (the storage type).
-    // Use the bias dtype if available, otherwise default to BF16.
-    let dequant_dtype = bias.as_ref().map(|b| b.dtype()).unwrap_or(DType::BF16);
+    // It follows the stored bias, whichever layer adds it, otherwise BF16.
+    let dequant_dtype = stored_bias.as_ref().map_or(DType::BF16, |b| b.dtype());
+    let bias = stored_bias.filter(|_| bias);
 
     Ok(Arc::new(PerTensorFP8Linear::new(
         QuantMethodConfig::PerTensorFP8 {

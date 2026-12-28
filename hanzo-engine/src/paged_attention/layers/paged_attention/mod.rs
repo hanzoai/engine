@@ -21,11 +21,14 @@ pub(crate) const KV_SCALE_UPDATE_ITERATION: i32 = 128;
 #[cfg(all(feature = "cuda", target_family = "unix"))]
 static FLASHINFER_DECODE_FELL_BACK: AtomicBool = AtomicBool::new(false);
 
+#[cfg(all(feature = "cuda", target_family = "unix"))]
+use self::helpers::format_token_major_output_for_mask;
 use self::helpers::{
-    adjust_kv_mask, block_aligned_window_len_for_query, cache_block_size, cache_input_is_packed,
-    cache_kv_shape, cumulative_seqlens_from_lengths, gather_kv_cache_for_layout,
-    new_token_lens_from_slot_mapping, resolve_decode_kv_len, resolve_tensor_for_device,
-    supports_packed_varlen_sdpa, try_paged_lsa, unpack_gathered_kv, write_kv_cache,
+    adjust_kv_mask, block_aligned_window_len_for_query, build_gathered_causal_mask,
+    cache_block_size, cache_input_is_packed, cache_kv_shape, cumulative_seqlens_from_lengths,
+    format_sdpa_output_for_mask, gather_kv_cache_for_layout, new_token_lens_from_slot_mapping,
+    resolve_decode_kv_len, resolve_tensor_for_device, supports_packed_varlen_sdpa, try_paged_lsa,
+    unpack_gathered_kv, write_kv_cache,
 };
 use crate::{
     attention::{AttentionMask, SdpaParams},
@@ -309,12 +312,6 @@ impl PagedAttention {
                 &cu_kv,
                 query.dtype(),
             )?;
-            let max_kv = kv_lens.iter().copied().max().unwrap_or(0);
-            let adjusted_mask = match attention_mask {
-                AttentionMask::Custom(t) => AttentionMask::Custom(adjust_kv_mask(t, max_kv)?),
-                other => other.clone(),
-            };
-
             // Fix corner chunking case for paged-attn SWA prefill (#2183): the
             // packed-varlen path also needs the KV-length-adjusted mask, not the
             // raw attention mask. Compute it once, up front, for both branches.
@@ -361,13 +358,21 @@ impl PagedAttention {
                         && flash_params.map_or(true, |fp| fp.causal),
                 };
 
-                return Sdpa.run_attention(
+                let out = Sdpa.run_attention(
                     query,
                     &k_4d,
                     &v_4d,
                     &adjusted_mask,
                     Some(&prefix_flash_params),
                     sdpa_params,
+                )?;
+                return format_sdpa_output_for_mask(
+                    out,
+                    attention_mask,
+                    batch_size,
+                    seq_len,
+                    attention_heads,
+                    head_size,
                 );
             }
 
@@ -375,35 +380,35 @@ impl PagedAttention {
                 unpack_gathered_kv(&k_gathered, &kv_lens, key_value_heads, head_size, device)?;
             let v_batched =
                 unpack_gathered_kv(&v_gathered, &kv_lens, key_value_heads, head_size, device)?;
-            // Non-packed SDPA (Metal/Vulkan/CPU) has no flash_params causal flag; if a model
-            // omitted its explicit mask on a continuing prefill chunk (`!is_first_prompt_chunk`),
-            // synthesize the exact causal mask over `(seq_len, max_kv)` so chunked prefill stays
-            // mathematically identical across all models and backends.
-            let adjusted_mask = if matches!(adjusted_mask, AttentionMask::None)
-                && seq_len > 1
-                && flash_params.map_or(true, |fp| fp.causal)
-            {
-                let past_len = max_kv.saturating_sub(seq_len);
-                crate::layers_masker::CausalMasker.make_causal_mask(
-                    &Tensor::zeros((batch_size, seq_len), DType::U32, device)?,
-                    &[past_len].as_slice(),
-                    query.dtype(),
-                    &crate::layers_masker::CausalMaskConfig {
-                        sliding_window: sdpa_params.sliding_window,
-                        force_custom: true,
-                    },
-                )?
-            } else {
-                adjusted_mask
-            };
+            // Non-packed SDPA (Metal/Vulkan/CPU) has no flash_params causal flag; build the exact
+            // causal + valid-KV mask (per-row 4D when multi-seq kv_lens differ, 2D when uniform).
+            let adjusted_mask = build_gathered_causal_mask(
+                adjusted_mask,
+                &kv_lens,
+                &query_lens,
+                seq_len,
+                max_kv,
+                sdpa_params.sliding_window,
+                flash_params.map_or(true, |fp| fp.causal),
+                device,
+                query.dtype(),
+            )?;
 
-            return Sdpa.run_attention(
+            let out = Sdpa.run_attention(
                 query,
                 &k_batched,
                 &v_batched,
                 &adjusted_mask,
                 None,
                 sdpa_params,
+            )?;
+            return format_sdpa_output_for_mask(
+                out,
+                attention_mask,
+                batch_size,
+                seq_len,
+                attention_heads,
+                head_size,
             );
         }
 
@@ -518,14 +523,14 @@ impl PagedAttention {
                         sdpa_params.softcap,
                         FlashInferKvLayout::Hnd,
                     )?;
-                    return if attention_mask.is_custom() {
-                        Ok(out
-                            .reshape((batch_size, seq_len, attention_heads, head_size))?
-                            .transpose(1, 2)?
-                            .contiguous()?)
-                    } else {
-                        Ok(out)
-                    };
+                    return format_token_major_output_for_mask(
+                        out,
+                        attention_mask,
+                        batch_size,
+                        seq_len,
+                        attention_heads,
+                        head_size,
+                    );
                 }
             }
         }
@@ -574,8 +579,15 @@ impl PagedAttention {
                     slot_mapping,
                 )?;
             }
-            // Return result in prefill or first prefix chunk
-            return Ok(att);
+            // Return result in prefill or first prefix chunk matching caller's mask-keyed reshape.
+            return format_sdpa_output_for_mask(
+                att,
+                attention_mask,
+                batch_size,
+                seq_len,
+                attention_heads,
+                head_size,
+            );
         }
 
         // === Decode path ===

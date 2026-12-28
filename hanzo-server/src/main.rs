@@ -23,6 +23,7 @@ use hanzo_server_core::{
 mod interactive_mode;
 use interactive_mode::interactive_mode;
 mod mcp_server;
+mod zap_server;
 
 #[derive(Parser)]
 #[command(version, about, long_about = None)]
@@ -185,6 +186,11 @@ struct Args {
     /// Port to serve MCP protocol on
     #[arg(long)]
     mcp_port: Option<u16>,
+
+    /// Optional native ZAP bind address (e.g. `127.0.0.1:9999`), dispatching directly in-process.
+    /// Env fallback: `HANZO_ZAP_ADDR`.
+    #[arg(long)]
+    zap_addr: Option<String>,
 
     /// MCP client configuration file path
     #[arg(long)]
@@ -594,6 +600,21 @@ async fn main() -> Result<()> {
             .with_kai_optional(kai_runtime)
             .build()
             .await?;
+
+        let zap_bind = args
+            .zap_addr
+            .clone()
+            .or_else(|| std::env::var("HANZO_ZAP_ADDR").ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if let Some(zap_addr) = zap_bind {
+            let zap_app = app.clone();
+            tokio::spawn(async move {
+                if let Err(e) = zap_server::start_zap_server(&zap_addr, zap_app).await {
+                    error!("Engine ZAP server error: {e}");
+                }
+            });
+        }
 
         info!("OpenAI-compatible server listening on http://{ip}:{port}.");
 

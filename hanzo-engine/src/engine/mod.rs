@@ -63,6 +63,7 @@ mod async_detokenize_tests;
 mod file_tools;
 mod hybrid_prefix;
 mod logger;
+mod non_paged_prefill;
 pub mod overlap_scheduler;
 #[cfg(test)]
 mod overlap_tests;
@@ -704,47 +705,21 @@ impl Engine {
                         }
 
                         self.logger.beat(Phase::Prefill);
-                        let prompt_exec_time = {
-                            let mut pipeline = get_mut_arcmutex!(self.pipeline);
-                            let post_op = if !self.no_kv_cache {
-                                CacheInstruction::Out
-                            } else {
-                                CacheInstruction::Reset {
-                                    load_preallocated_cache: false,
-                                    reset_non_granular: false,
-                                }
-                            };
-
-                            let return_raw_logits = scheduled.prompt[0].return_raw_logits;
-                            assert!(
-                                scheduled
-                                    .prompt
-                                    .iter()
-                                    .all(|seq| seq.return_raw_logits == return_raw_logits),
-                                "All sequences must either return raw logits, or not."
-                            );
-
-                            let pre_op = if scheduled.prompt[0].token_offset() != 0 {
-                                CacheInstruction::In
-                            } else {
-                                CacheInstruction::Reset {
-                                    load_preallocated_cache: true,
-                                    reset_non_granular: false,
-                                }
-                            };
-
-                            pipeline
-                                .step(
-                                    &mut scheduled.prompt,
-                                    true,
-                                    return_raw_logits,
-                                    &mut *get_mut_arcmutex!(self.prefix_cacher),
-                                    self.disable_eos_stop,
-                                    rng.clone(),
-                                    CacheBackendMetadata::DefaultInstructions { pre_op, post_op },
-                                )
-                                .await
-                        };
+                        let return_raw_logits = scheduled.prompt[0].return_raw_logits;
+                        assert!(
+                            scheduled
+                                .prompt
+                                .iter()
+                                .all(|seq| seq.return_raw_logits == return_raw_logits),
+                            "All sequences must either return raw logits, or not."
+                        );
+                        let prompt_exec_time = self
+                            .execute_non_paged_prompt_step(
+                                &mut scheduled.prompt,
+                                return_raw_logits,
+                                rng.clone(),
+                            )
+                            .await;
 
                         let prompt_exec_time = handle_pipeline_forward_error!(
                             "prompt step",
