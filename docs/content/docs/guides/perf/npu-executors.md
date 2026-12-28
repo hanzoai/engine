@@ -106,7 +106,23 @@ The model directory holds `config.json`, `tokenizer.json`, `model.safetensors` o
 
 `cargo run --release -p hanzo-engine --features xdna-npu --example xdna_check -- MODEL_DIR REFERENCE.jsonl OUT.json` compares every kernel and the embeddings with the CPU and times them.
 
-Future targets: Qualcomm Hexagon, Apple ANE.
+Future targets: Qualcomm Hexagon.
+
+## Apple Neural Engine (`hanzo-npu`)
+
+`hanzo-npu` writes a Qwen3.5-family or Gemma 4 text model as a Core ML program and runs it on the Apple Neural Engine. It is a crate of its own, not a `GraphExecutor`, and the server does not load it yet.
+
+`cargo run --release -p hanzo-npu --example gemma -- MODEL_DIR CACHE_DIR CASES.json neural 32` runs `google/gemma-4-E2B-it-qat-mobile-transformers`. There is one form of it: the checkpoint's integers held as float16, with activations, keys and values rounded to the checkpoint's own scales. Without that rounding it is right on 9 of 40 cases. Keeping the weights as 2 and 4 bit palettes gave the same answers and a slower choice (144 ms median, p95 167 ms).
+
+A desktop-control choice among 8 candidates, 40 cases, M4 Max 128 GB, shared machine, provisional:
+
+| runtime | right of 40 | same pick as LiteRT CPU | same pick as LiteRT Neural Engine | median ms | p95 ms |
+|---|---|---|---|---|---|
+| `hanzo-npu`, Neural Engine | 29 | 35 | 33 | 103 | 112 |
+| LiteRT-LM 0.21.0, Neural Engine | 31 | 36 | 40 | 49 | 57 |
+| LiteRT-LM 0.21.0, CPU | 30 | 40 | 36 | 313 | 547 |
+
+The outputs are not yet identical: LiteRT's two builds agree with each other on 36 picks of 40. LiteRT runs Google's own packed builds of the model (`litert-community`), and `hanzo-bench/step` drives it.
 
 ## Numerics Fingerprint Rule
 
