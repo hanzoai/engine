@@ -402,6 +402,9 @@ pub fn gather_kv_cache_tail_into(
             v_out.dtype()
         );
     }
+    if !key_cache.is_contiguous() || !value_cache.is_contiguous() {
+        hanzo_ml::bail!("gather_kv_cache_tail_into expects contiguous key_cache and value_cache");
+    }
     if !k_out.is_contiguous() || !v_out.is_contiguous() {
         hanzo_ml::bail!("gather_kv_cache_tail_into expects contiguous k_out and v_out");
     }
@@ -413,6 +416,11 @@ pub fn gather_kv_cache_tail_into(
     let block_size = k_dims.3;
     let x = k_dims.4;
     let head_size = head_size_over_x * x;
+    if num_kv_heads == 0 || head_size == 0 || block_size == 0 || x == 0 {
+        hanzo_ml::bail!(
+            "gather_kv_cache_tail_into expects non-zero dimensions (got num_kv_heads={num_kv_heads}, head_size={head_size}, block_size={block_size}, x={x})"
+        );
+    }
     if v_dims.0 != k_dims.0
         || v_dims.1 != num_kv_heads
         || v_dims.2 != head_size
@@ -481,6 +489,11 @@ pub fn gather_kv_cache_tail_into(
             "gather_kv_cache_tail_into only supports f16, bf16, f32, f8e4m3 cache (got {other:?})"
         ),
     };
+    if cache_dtype != DType::F8E4M3 && cache_dtype != out_dtype {
+        hanzo_ml::bail!(
+            "gather_kv_cache_tail_into expects matching cache and output dtypes for non-FP8 cache, got cache={cache_dtype:?} and out={out_dtype:?}"
+        );
+    }
     if cache_dtype_code == 3 && (k_scale.is_none() || v_scale.is_none()) {
         hanzo_ml::bail!(
             "gather_kv_cache_tail_into requires k_scale and v_scale for F8E4M3 cache"

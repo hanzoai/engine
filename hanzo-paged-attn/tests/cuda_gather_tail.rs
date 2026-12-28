@@ -517,3 +517,113 @@ fn gather_kv_cache_tail_into_f16_bf16_and_cuda_graph() {
     run_parity_and_padding_bf16(&dev).expect("bf16 parity and padding failed");
     run_cuda_graph_replay(&dev).expect("CUDA graph replay failed");
 }
+
+#[test]
+fn gather_kv_cache_tail_into_rejects_invalid_inputs() {
+    let dev = Device::new_cuda(0).expect("CUDA device 0 required");
+    let block_table = Tensor::from_vec(vec![0u32], (1, 1), &dev).unwrap();
+    let tail_step = Tensor::from_vec(vec![0u32, 1u32], 2, &dev).unwrap();
+
+    // 1. Non-FP8 cache_dtype != out_dtype (F32 cache with F16 output)
+    let kc_f32 = Tensor::zeros((1, 2, 2, 4, 4), DType::F32, &dev).unwrap();
+    let vc_f32 = Tensor::zeros((1, 2, 8, 4), DType::F32, &dev).unwrap();
+    let ko_f16 = Tensor::zeros((1, 2, 4, 8), DType::F16, &dev).unwrap();
+    let vo_f16 = Tensor::zeros((1, 2, 4, 8), DType::F16, &dev).unwrap();
+    let err = gather_kv_cache_tail_into(
+        &kc_f32,
+        &vc_f32,
+        &ko_f16,
+        &vo_f16,
+        None,
+        None,
+        &block_table,
+        &tail_step,
+        4,
+    )
+    .expect_err("expected error for mismatched non-FP8 cache and output dtypes");
+    assert!(
+        err.to_string().contains("matching cache and output dtypes"),
+        "unexpected error: {err}"
+    );
+
+    // 2. Non-contiguous key_cache / value_cache
+    let kc_nc = Tensor::zeros((1, 2, 4, 2, 4), DType::F16, &dev)
+        .unwrap()
+        .transpose(2, 3)
+        .unwrap();
+    let vc_c = Tensor::zeros((1, 2, 8, 4), DType::F16, &dev).unwrap();
+    let err = gather_kv_cache_tail_into(
+        &kc_nc,
+        &vc_c,
+        &ko_f16,
+        &vo_f16,
+        None,
+        None,
+        &block_table,
+        &tail_step,
+        4,
+    )
+    .expect_err("expected error for non-contiguous key_cache");
+    assert!(
+        err.to_string().contains("contiguous key_cache and value_cache"),
+        "unexpected error: {err}"
+    );
+
+    let kc_c = Tensor::zeros((1, 2, 2, 4, 4), DType::F16, &dev).unwrap();
+    let vc_nc = Tensor::zeros((1, 2, 4, 8), DType::F16, &dev)
+        .unwrap()
+        .transpose(2, 3)
+        .unwrap();
+    let err = gather_kv_cache_tail_into(
+        &kc_c,
+        &vc_nc,
+        &ko_f16,
+        &vo_f16,
+        None,
+        None,
+        &block_table,
+        &tail_step,
+        4,
+    )
+    .expect_err("expected error for non-contiguous value_cache");
+    assert!(
+        err.to_string().contains("contiguous key_cache and value_cache"),
+        "unexpected error: {err}"
+    );
+
+    // 3. Zero dimensions (block_size == 0, x == 0, num_kv_heads == 0, head_size == 0)
+    for (num_kv_heads, head_size_over_x, block_size, x) in [
+        (2usize, 2usize, 0usize, 4usize),
+        (2, 2, 4, 0),
+        (0, 2, 4, 4),
+        (2, 0, 4, 4),
+    ] {
+        let head_size = head_size_over_x * x;
+        let kc_z = Tensor::zeros(
+            (1, num_kv_heads, head_size_over_x, block_size, x),
+            DType::F16,
+            &dev,
+        )
+        .unwrap();
+        let vc_z = Tensor::zeros((1, num_kv_heads, head_size, block_size), DType::F16, &dev)
+            .unwrap();
+        let ko_z = Tensor::zeros((1, num_kv_heads, 4, head_size), DType::F16, &dev).unwrap();
+        let vo_z = Tensor::zeros((1, num_kv_heads, 4, head_size), DType::F16, &dev).unwrap();
+        let err = gather_kv_cache_tail_into(
+            &kc_z,
+            &vc_z,
+            &ko_z,
+            &vo_z,
+            None,
+            None,
+            &block_table,
+            &tail_step,
+            4,
+        )
+        .expect_err("expected error for zero dimension");
+        assert!(
+            err.to_string().contains("non-zero dimensions"),
+            "unexpected error for ({num_kv_heads}, {head_size_over_x}, {block_size}, {x}): {err}"
+        );
+    }
+}
