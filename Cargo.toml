@@ -25,6 +25,7 @@ members = [
     "hanzo-kv-fabric",
     "hanzo-receipt",
     "hanzo-wgpu",
+    "hanzo-npu",
 ]
 resolver = "2"
 
