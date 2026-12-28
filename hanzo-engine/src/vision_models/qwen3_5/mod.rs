@@ -29,6 +29,7 @@ use crate::{
 
 pub(crate) mod config;
 pub mod mtp;
+pub(crate) mod point;
 mod text;
 
 pub(crate) use config::Config;

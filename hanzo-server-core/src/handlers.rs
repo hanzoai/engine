@@ -11,7 +11,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Extension;
 use hanzo_engine::{
     auto_tune, collect_system_info, ledger, parse_isq_value, run_doctor, AutoDeviceMapParams,
-    AutoTuneRequest, AutoTuneResult, Error, Hanzo, ModelDType, ModelSelected,
+    AutoTuneRequest, AutoTuneResult, Error, Hanzo, ModelCategory, ModelDType, ModelSelected,
     ModelStatus as CoreModelStatus, Request, SerializedSession, TokenSource, TuneProfile,
 };
 use serde::{Deserialize, Serialize};
@@ -72,6 +72,7 @@ pub async fn models(
             mcp_servers_connected: None,
             description: None,
             backbone: None,
+            modalities: None,
         });
     }
 
@@ -94,6 +95,10 @@ pub async fn models(
                 (None, None, None)
             };
 
+        let points = state
+            .config(Some(&model_id))
+            .is_ok_and(|c| c.category == ModelCategory::Point);
+
         model_objects.push(ModelObject {
             id: model_id,
             object: "model",
@@ -105,6 +110,7 @@ pub async fn models(
             mcp_servers_connected,
             description: None,
             backbone: None,
+            modalities: points.then(|| vec!["point"]),
         });
     }
 
@@ -136,6 +142,7 @@ pub async fn models(
                     mcp_servers_connected: None,
                     description: None,
                     backbone: None,
+                    modalities: None,
                 },
             };
             model_objects.push(obj);
@@ -159,6 +166,7 @@ pub async fn models(
                 mcp_servers_connected: None,
                 description: km.description.clone(),
                 backbone: km.backbone.clone(),
+                modalities: None,
             });
         }
     }
@@ -184,6 +192,7 @@ pub async fn models(
             mcp_servers_connected: None,
             description: Some("Local Zen 7 model routing".into()),
             backbone: None,
+            modalities: None,
         });
     }
     Json(ModelObjects {

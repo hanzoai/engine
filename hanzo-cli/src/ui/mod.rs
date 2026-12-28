@@ -99,6 +99,7 @@ fn modality_label(m: &SupportedModality) -> String {
         SupportedModality::Vision => "vision",
         SupportedModality::Video => "video",
         SupportedModality::Embedding => "embedding",
+        SupportedModality::Point => "point",
     }
     .to_string()
 }
@@ -116,6 +117,7 @@ fn build_model_list(hanzo: &Arc<Hanzo>) -> IndexMap<String, UiModelInfo> {
                     ModelCategory::Embedding => "embedding",
                     ModelCategory::Diffusion => "diffusion",
                     ModelCategory::Animation => "animation",
+                    ModelCategory::Point => "point",
                 };
                 if matches!(kind, "text" | "multimodal" | "speech") {
                     let cfg = hanzo.config(Some(&model_id)).ok();

@@ -258,6 +258,46 @@ impl FullAttention {
         .map(Some)
     }
 
+    /// One pass over a whole sequence with no cache and no mask: every position reads every
+    /// other. `[batch, seq, hidden]` in and out.
+    fn attend(&self, x: &Tensor, cos_sin: &(Tensor, Tensor)) -> Result<Tensor> {
+        let (b_sz, seq_len, _) = x.dims3()?;
+        let (q_gate, k, v) =
+            crate::ops::qkv_projections(x, &*self.q_proj, &*self.k_proj, &*self.v_proj)?;
+        let q_gate = q_gate.reshape((b_sz, seq_len, self.num_heads, self.head_dim * 2))?;
+        let gate = q_gate
+            .narrow(D::Minus1, self.head_dim, self.head_dim)?
+            .reshape((b_sz, seq_len, self.num_heads * self.head_dim))?;
+        let q = q_gate
+            .narrow(D::Minus1, 0, self.head_dim)?
+            .transpose(1, 2)?;
+        let shape = (b_sz, seq_len, self.num_kv_heads, self.head_dim);
+        let k = k.reshape(shape)?.transpose(1, 2)?;
+        let v = v.reshape(shape)?.transpose(1, 2)?;
+        let (q, k) = self.rotary_emb.forward_qk_norm(
+            cos_sin,
+            &q,
+            &k,
+            self.q_norm.weight(),
+            self.k_norm.weight(),
+            self.q_norm.eps(),
+            self.k_norm.eps(),
+        )?;
+        let y = Sdpa
+            .run_attention(
+                &q,
+                &k,
+                &v,
+                &AttentionMask::None,
+                Some(&FlashParams::empty(false)),
+                &self.sdpa_params,
+            )?
+            .transpose(1, 2)?
+            .reshape((b_sz, seq_len, ()))?;
+        self.o_proj
+            .forward(&crate::models::zen_dsl::mul_sigmoid(&y, &gate)?)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn forward_from_qkv(
         &self,
@@ -1229,5 +1269,134 @@ impl IsqModel for Qwen3_5TextModel {
         }
 
         uvb.to_safetensors()
+    }
+}
+
+// ====================== Encoder ======================
+
+/// The decoder stack read once, whole, with no cache: full-attention layers see the sequence in
+/// both directions and linear-attention layers run from an empty state.
+pub(super) struct Encoder {
+    embed: Embedding,
+    layers: Vec<EncoderLayer>,
+    norm: GemmaRmsNorm,
+    rotary: Arc<Qwen3VLRotaryEmbedding>,
+    cfg: TextConfig,
+}
+
+struct EncoderLayer {
+    norm: GemmaRmsNorm,
+    block: LayerImpl,
+    /// `None` for a layer whose checkpoint carries attention alone.
+    feed: Option<(GemmaRmsNorm, Mlp)>,
+}
+
+impl Encoder {
+    /// `vb` is the decoder stack; `norms` is the same place read at the final norm's precision.
+    pub(super) fn load(
+        cfg: &TextConfig,
+        vb: ShardedVarBuilder,
+        norms: ShardedVarBuilder,
+        mapper: &dyn DeviceMapper,
+        device: &Device,
+    ) -> Result<Self> {
+        let rotary = Arc::new(Qwen3VLRotaryEmbedding::new(
+            cfg.rope_theta() as f32,
+            cfg.rot_dim(),
+            device,
+            cfg.mrope_section().to_vec(),
+        )?);
+        let embed = hanzo_nn::Embedding::new(
+            vb.pp("embed_tokens")
+                .get((cfg.vocab_size, cfg.hidden_size), "weight")?,
+            cfg.hidden_size,
+        );
+        let norm_at = |vb: ShardedVarBuilder| {
+            GemmaRmsNorm::new_with_offset(cfg.hidden_size, cfg.rms_norm_eps, true, vb)
+        };
+        let layers = cfg
+            .layer_types()
+            .into_iter()
+            .enumerate()
+            .map(|(i, kind)| {
+                let vb = vb.pp("layers").pp(i);
+                let comm = mapper.get_comm_for(i)?;
+                let block = match kind {
+                    LayerType::FullAttention => {
+                        LayerImpl::FullAttention(FullAttention::load_parts(
+                            vb.clone(),
+                            vb.clone(),
+                            cfg,
+                            rotary.clone(),
+                            None,
+                            &comm,
+                            true,
+                        )?)
+                    }
+                    LayerType::LinearAttention => LayerImpl::LinearAttention(GatedDeltaNet::load(
+                        vb.clone(),
+                        cfg as &dyn GdnConfig,
+                        mapper,
+                        i,
+                        false,
+                        &comm,
+                        GdnWeightMode::MergedWithFallback,
+                    )?),
+                };
+                let feed = if vb.pp("mlp").pp("gate_proj").contains_tensor("weight") {
+                    Some((
+                        norm_at(vb.pp("post_attention_layernorm"))?,
+                        Mlp::new(
+                            vb.pp("mlp"),
+                            cfg.hidden_size,
+                            cfg.intermediate_size,
+                            &cfg.quantization_config,
+                            cfg.hidden_act,
+                            &comm,
+                        )?,
+                    ))
+                } else {
+                    None
+                };
+                Ok(EncoderLayer {
+                    norm: norm_at(vb.pp("input_layernorm"))?,
+                    block,
+                    feed,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self {
+            embed,
+            layers,
+            norm: norm_at(norms.pp("norm"))?,
+            rotary,
+            cfg: cfg.clone(),
+        })
+    }
+
+    /// Token ids `[1, n]` to embeddings `[1, n, hidden]`.
+    pub(super) fn embed(&self, ids: &Tensor) -> Result<Tensor> {
+        self.embed.forward(ids)
+    }
+
+    /// Embeddings and their `[3, 1, n]` positions to the normed hidden states.
+    pub(super) fn forward(&self, mut xs: Tensor, positions: &Tensor) -> Result<Tensor> {
+        let cos_sin = self.rotary.compute_cos_sin(positions, xs.dtype())?;
+        for layer in &self.layers {
+            let x = layer.norm.forward(&xs)?;
+            let out = match &layer.block {
+                LayerImpl::FullAttention(attn) => attn.attend(&x, &cos_sin)?,
+                LayerImpl::LinearAttention(gdn) => {
+                    let mut state =
+                        GdnLayerCache::new(&self.cfg as &dyn GdnConfig, DType::F32, x.device())?;
+                    gdn.forward(&x, &mut state)?
+                }
+            };
+            xs = (xs + out)?;
+            if let Some((norm, mlp)) = &layer.feed {
+                xs = (mlp.forward(&norm.forward(&xs)?)? + &xs)?;
+            }
+        }
+        self.norm.forward(&xs)
     }
 }

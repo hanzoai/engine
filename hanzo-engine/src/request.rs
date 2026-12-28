@@ -135,6 +135,13 @@ pub enum RequestMessage {
         #[serde(skip)]
         images: Vec<image::DynamicImage>,
     },
+    /// Where to click in `image` for `instruction`. Answered as an embedding `[x, y, score]`
+    /// with `x` and `y` in the image's pixels.
+    Point {
+        #[serde(skip)]
+        image: image::DynamicImage,
+        instruction: String,
+    },
 }
 
 fn default_responder<T>() -> Sender<T> {

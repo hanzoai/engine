@@ -21,6 +21,7 @@ use crate::{
         ResponsesOutputTokensDetails, ResponsesUsage, SpeechGenerationRequest, StopTokens,
         ToolCall,
     },
+    point::{__path_point, PointRequest, PointResponse},
     responses::{__path_create_response, __path_delete_response, __path_get_response},
     speech_generation::__path_speech_generation,
     training::{
@@ -83,7 +84,7 @@ use hanzo_train::{
 pub fn get_openapi_doc(base_path: Option<&str>) -> utoipa::openapi::OpenApi {
     #[derive(OpenApi)]
     #[openapi(
-        paths(models, health, chatcompletions, completions, embeddings, re_isq, image_generation, speech_generation, music_generation, create_response, get_response, delete_response, create_training_client, list_training_clients, get_training_client, delete_training_client, training_forward_backward, training_optim_step, training_sample, training_save_weights),
+        paths(models, health, chatcompletions, completions, embeddings, point, re_isq, image_generation, speech_generation, music_generation, create_response, get_response, delete_response, create_training_client, list_training_clients, get_training_client, delete_training_client, training_forward_backward, training_optim_step, training_sample, training_save_weights),
         components(schemas(
             AdamParams,
             CreateTrainingClientRequest,
@@ -115,6 +116,8 @@ pub fn get_openapi_doc(base_path: Option<&str>) -> utoipa::openapi::OpenApi {
             EmbeddingInput,
             EmbeddingRequest,
             EmbeddingResponse,
+            PointRequest,
+            PointResponse,
             EmbeddingUsage,
             EmbeddingVector,
             Function,
