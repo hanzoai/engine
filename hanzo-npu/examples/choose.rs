@@ -64,7 +64,7 @@ fn main() -> anyhow::Result<()> {
             }
         };
         let question = ids(&format!(
-            "<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+            "<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n[",
             text(&case["user"])
         ))?;
         let targets = case["targets"]
