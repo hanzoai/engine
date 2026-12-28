@@ -22,6 +22,10 @@ use crate::weights::Weights;
 
 /// Keeps a divisor from being zero: float16's smallest normal number.
 const FLOOR: f32 = 6.103_515_6e-5;
+/// The delta rule runs on values this many times the checkpoint's: the Neural Engine flushes
+/// what is below float16's smallest normal to zero, and most of the rule's values are near it.
+/// The state is linear in them, and the output is normalized, so the result is the same.
+const GAIN: f32 = 64.0;
 /// Positions of the delta rule solved together by powers.
 const BLOCK: usize = 8;
 
@@ -151,11 +155,20 @@ impl Net<'_> {
         let largest = self.p.max(&size, axis);
         let floor = self.p.scalar(FLOOR)?;
         let largest = self.p.add(&largest, &floor);
+        // `m^-1 x`, computed twice over: the Neural Engine squares a tensor coarsely when both
+        // operands of the product are the same one.
+        let one = self.p.scalar(1.0)?;
+        let reciprocal = self.p.div(&one, &largest);
+        let again = self.p.mul(x, &reciprocal);
         let x = self.p.div(x, &largest);
+        // `eps / m^2` as one root over its reciprocal: the Neural Engine gets the square of a
+        // small number wrong, and `m^2` alone underflows.
         let root = self.p.scalar(eps.sqrt())?;
-        let root = self.p.div(&root, &largest);
-        let eps = self.p.mul(&root, &root);
-        let square = self.p.mul(&x, &x);
+        let over = self.p.div(&root, &largest);
+        let inverse = self.p.scalar(eps.sqrt().recip())?;
+        let under = self.p.mul(&largest, &inverse);
+        let eps = self.p.div(&over, &under);
+        let square = self.p.mul(&x, &again);
         let mean = self.p.mean(&square, axis);
         let mean = self.p.add(&mean, &eps);
         let inverse = self.p.rsqrt(&mean, 0.0)?;
@@ -268,10 +281,11 @@ impl Net<'_> {
         let q = split(self, &q, kd);
         let k = split(self, &k, kd);
         let v = split(self, &v, vd);
+        // The rule's `q / sqrt(d)` is left unscaled and `v` is multiplied up instead.
         let q = self.unit(&q, 3)?;
-        let scale = self.p.scalar((kd as f32).sqrt().recip())?;
-        let q = self.p.mul(&q, &scale);
         let k = self.unit(&k, 3)?;
+        let gain = self.p.scalar(GAIN)?;
+        let v = self.p.mul(&v, &gain);
 
         // Gates: beta and the log decay, both zero past the end of the input.
         let beta = self.p.sigmoid(&b);
@@ -350,7 +364,9 @@ impl Net<'_> {
         self.p.output(&format!("next_rec{i}"), &next);
 
         let weight = self.load(&format!("{base}.norm.weight"), &[1, 1, 1, vd], 0.0)?;
-        let y = self.norm(&y, 3, &weight)?;
+        let gain = GAIN * (kd as f32).sqrt();
+        let y = self.rms(&y, 3, s.eps * gain * gain)?;
+        let y = self.p.mul(&y, &weight);
         let z = split(self, &z, vd);
         let z = self.p.silu(&z);
         let y = self.p.mul(&y, &z);

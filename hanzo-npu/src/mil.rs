@@ -228,8 +228,11 @@ impl Program {
         self.emit(kind, &[Arg::One("x", &x.name)], &x.shape, FLOAT16)
     }
 
+    /// `x * sigmoid(x)`, written out: the Neural Engine's own `silu` returns about half the
+    /// value for inputs near zero.
     pub fn silu(&mut self, x: &V) -> V {
-        self.unary("silu", x)
+        let gate = self.sigmoid(x);
+        self.mul(x, &gate)
     }
 
     pub fn sigmoid(&mut self, x: &V) -> V {
