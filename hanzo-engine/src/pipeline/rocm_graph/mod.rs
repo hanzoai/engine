@@ -420,6 +420,7 @@ pub(crate) struct RocmDecodeGraphKey {
     passes: usize,
     personalization_sig: u64,
     personalization_gen: u64,
+    kv_generation: u64,
     qsa_mode: Option<qsa::DecodeGraphMode>,
     tensors: Vec<RocmGraphTensorKey>,
 }
@@ -478,6 +479,8 @@ impl RocmDecodeGraphKey {
             passes: 1,
             personalization_sig: 0,
             personalization_gen: 0,
+            kv_generation: crate::paged_attention::KV_GENERATION
+                .load(std::sync::atomic::Ordering::Acquire),
             qsa_mode: None,
             tensors,
         })

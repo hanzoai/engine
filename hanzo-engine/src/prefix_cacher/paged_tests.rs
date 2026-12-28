@@ -302,7 +302,11 @@ fn paged_recurrent_prefix_shares_host_tiered_arc_zero_copy_across_10_users() -> 
 }
 
 #[test]
-fn paged_recurrent_snapshots_stay_inside_the_byte_budget() -> anyhow::Result<()> {
+fn paged_recurrent_snapshots_stay_inside_the_byte_budget() -> Result<()> {
+    use super::PAGED_RECURRENT_BUDGET_BYTES;
+    use crate::paged_attention::block_hash::compute_block_hashes;
+    use hanzo_ml::DType;
+
     let mut mgr = PrefixCacheManagerV2::new(16, false, true);
     let scope = RecurrentPrefixScope {
         model_fingerprint: 0x7777,

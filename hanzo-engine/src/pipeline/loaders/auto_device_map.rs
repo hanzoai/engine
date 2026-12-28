@@ -252,7 +252,9 @@ pub fn get_device_layers(
                 Some(max_seq_len * max_batch_size),
             )?;
             (
-                cache.num_gpu_blocks * cache.block_size,
+                // What the cache holds at load; it grows from there as it is used.
+                (cache.num_gpu_blocks * cache.block_size)
+                    .min(crate::paged_attention::STARTING_KV_TOKENS),
                 cfg.cache_type.to_dtype(dtype).size_in_bytes(),
             )
         }

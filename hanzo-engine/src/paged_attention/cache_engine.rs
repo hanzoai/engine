@@ -1,8 +1,8 @@
 use std::{
     str::FromStr,
     sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc, Mutex, MutexGuard,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+        Arc, Mutex, MutexGuard, OnceLock,
     },
 };
 
@@ -10,6 +10,7 @@ use hanzo_ml::{DType, Device, Result, Tensor};
 use serde::{Deserialize, Serialize};
 
 use super::config::{KvCacheLayout, ModelConfigLike};
+use crate::MemoryUsage;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Default)]
 #[cfg_attr(feature = "pyo3_macros", pyo3::pyclass(eq, eq_int))]
@@ -118,11 +119,22 @@ impl FromStr for PagedCacheType {
     }
 }
 
+/// Tokens of KV a paged cache holds from the start. It grows as more are live at once, up to the
+/// context limit: a limit costs nothing until it is used.
+pub const STARTING_KV_TOKENS: usize = 65_536;
+
+/// Counts the times any paged cache moved to larger buffers. A recorded decode graph binds the
+/// buffers it was recorded over, so this is part of every graph's key.
+pub(crate) static KV_GENERATION: AtomicU64 = AtomicU64::new(0);
+
 #[derive(Clone, Debug)]
 pub struct CacheConfig {
     pub block_size: usize,
+    /// The most blocks the cache may hold.
     pub num_gpu_blocks: usize,
     pub cache_type: PagedCacheType,
+    /// The cache engine built from this config, which the scheduler's block pool grows.
+    pub backing: Arc<OnceLock<CacheEngine>>,
 }
 
 pub type KVCache = (Tensor, Tensor);
@@ -153,12 +165,21 @@ struct LazyLayerSpec {
     allocated: bool,
 }
 
+#[derive(Clone)]
 pub struct CacheEngine {
+    /// Blocks the entries hold now.
+    blocks: Arc<AtomicUsize>,
     gpu_cache: Arc<Mutex<Vec<KVCache>>>,
     layer_specs: Arc<Mutex<Vec<LazyLayerSpec>>>,
     /// Number of passes (1-based count: `1` = pass 0 allocated, `k` = passes `0..k` allocated)
     /// already backed by real device storage. Checked lock-free on every forward.
     materialized_passes: Arc<AtomicUsize>,
+}
+
+impl std::fmt::Debug for CacheEngine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "CacheEngine({} blocks)", self.blocks())
+    }
 }
 
 impl CacheEngine {
@@ -171,9 +192,15 @@ impl CacheEngine {
     ) -> Result<Self> {
         let act_dtype = dtype;
         let dtype = cache_config.cache_type.to_dtype(dtype);
+        let starting = CacheConfig {
+            num_gpu_blocks: cache_config
+                .num_gpu_blocks
+                .min((STARTING_KV_TOKENS / cache_config.block_size.max(1)).max(1)),
+            ..cache_config.clone()
+        };
         let (gpu_cache, layer_specs) = Self::allocate_gpu_cache(
             model_config,
-            cache_config,
+            &starting,
             act_dtype,
             dtype,
             device,
@@ -181,11 +208,92 @@ impl CacheEngine {
         )?;
         let has_lazy = layer_specs.iter().any(|s| !s.allocated);
         let materialized_passes = if has_lazy { 1 } else { usize::MAX };
-        Ok(Self {
+        let engine = Self {
+            blocks: Arc::new(AtomicUsize::new(starting.num_gpu_blocks)),
             gpu_cache: Arc::new(Mutex::new(gpu_cache)),
             layer_specs: Arc::new(Mutex::new(layer_specs)),
             materialized_passes: Arc::new(AtomicUsize::new(materialized_passes)),
-        })
+        };
+        // A config that already has a cache keeps that one.
+        let _ = cache_config.backing.set(engine.clone());
+        Ok(engine)
+    }
+
+    /// Blocks every materialized entry holds.
+    pub fn blocks(&self) -> usize {
+        self.blocks.load(Ordering::Acquire)
+    }
+
+    /// Hold `blocks` blocks, keeping what is cached. One entry moves at a time, so the peak is
+    /// the cache plus one entry. An error leaves [`Self::blocks`] as it was.
+    pub fn grow(&self, blocks: usize) -> Result<()> {
+        if blocks <= self.blocks() {
+            return Ok(());
+        }
+        let mut specs = self
+            .layer_specs
+            .lock()
+            .expect("KV layer specs mutex was poisoned");
+        let mut cache = self.gpu_cache.lock().expect("KV cache mutex was poisoned");
+        // A unified pool swaps before it refuses, so ask first.
+        if let Some(spec) = specs.iter().find(|s| s.allocated) {
+            let held_bytes: usize = cache
+                .iter()
+                .map(|(k, v)| {
+                    k.elem_count() * k.dtype().size_in_bytes()
+                        + v.elem_count() * v.dtype().size_in_bytes()
+                })
+                .sum();
+            let added = held_bytes / self.blocks() * (blocks - self.blocks());
+            let available = MemoryUsage
+                .query(&spec.device)
+                .map_err(hanzo_ml::Error::msg)?
+                .available();
+            if added > available {
+                hanzo_ml::bail!("{added} more bytes of KV, {available} available");
+            }
+        }
+        for (entry, spec) in cache.iter_mut().zip(specs.iter_mut()) {
+            let held = spec.num_gpu_blocks;
+            spec.num_gpu_blocks = blocks.max(held);
+            if !spec.allocated || held >= blocks {
+                continue;
+            }
+            let grown = Self::allocate_layer(spec).and_then(|grown| {
+                grown.0.slice_set(&entry.0, 0, 0)?;
+                grown.1.slice_set(&entry.1, 0, 0)?;
+                spec.device.synchronize()?;
+                Ok(grown)
+            });
+            match grown {
+                Ok(grown) => {
+                    let old = std::mem::replace(entry, grown);
+                    Self::release(&spec.device, &old)?;
+                }
+                Err(e) => {
+                    spec.num_gpu_blocks = held;
+                    return Err(e);
+                }
+            }
+        }
+        self.blocks.store(blocks, Ordering::Release);
+        KV_GENERATION.fetch_add(1, Ordering::AcqRel);
+        Ok(())
+    }
+
+    /// Let a replaced entry's memory go. Metal keeps KV buffers in the device's residency set,
+    /// which holds them until they are taken out.
+    #[allow(unused_variables)]
+    fn release(device: &Device, entry: &KVCache) -> Result<()> {
+        #[cfg(feature = "metal")]
+        if let Device::Metal(dev) = device {
+            for tensor in [&entry.0, &entry.1] {
+                if let hanzo_ml::Storage::Metal(storage) = &*tensor.storage_and_layout().0 {
+                    dev.unregister_buffers([storage.buffer()]);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Ensure paged KV blocks for passes `0..passes` are allocated on their target devices.

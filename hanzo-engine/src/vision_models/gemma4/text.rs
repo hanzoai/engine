@@ -2388,6 +2388,7 @@ mod tests {
             block_size: 32,
             num_gpu_blocks: 3,
             cache_type: PagedCacheType::Auto,
+            backing: Default::default(),
         };
         let engine = CacheEngine::new(&config, &cache, DType::BF16, &Device::Cpu, vec![]).unwrap();
         let held: usize = engine

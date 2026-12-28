@@ -13,6 +13,7 @@
 use std::collections::HashMap;
 
 use super::block_hash::{BlockHash, BlockHashWithGroupId};
+use super::cache_engine::CacheEngine;
 
 /// Sentinel value for "no link" in the doubly-linked free list.
 const NO_LINK: usize = usize::MAX;
@@ -121,6 +122,18 @@ impl FreeKVCacheBlockQueue {
             fake_head,
             fake_tail,
         }
+    }
+
+    /// Put a block at the head of the free list, to be handed out first.
+    fn prepend(&mut self, blocks: &mut [KVCacheBlock], block_id: usize) {
+        let first_id = blocks[self.fake_head].next_free;
+
+        blocks[first_id].prev_free = block_id;
+        blocks[block_id].next_free = first_id;
+        blocks[block_id].prev_free = self.fake_head;
+        blocks[self.fake_head].next_free = block_id;
+
+        self.num_free_blocks += 1;
     }
 
     /// Pop the first (least recently used) block from the free list.
@@ -276,6 +289,11 @@ pub struct BlockPool {
     enable_caching: bool,
     /// Total number of real GPU blocks (excludes sentinels and null block).
     num_gpu_blocks: usize,
+    /// Blocks `0..backed` have storage and are in use or in the free list. The rest, up to
+    /// `num_gpu_blocks`, are free and get storage when first needed.
+    backed: usize,
+    /// The storage, grown as blocks are first needed. None: every block has storage.
+    engine: Option<CacheEngine>,
     /// The null block ID (block 0). Used as a placeholder, never freed.
     null_block_id: usize,
     /// The block size (number of tokens per block) for hash computation.
@@ -313,6 +331,8 @@ impl BlockPool {
             cached_block_hash_to_block: BlockHashToBlockMap::new(),
             enable_caching,
             num_gpu_blocks,
+            backed: num_gpu_blocks,
+            engine: None,
             null_block_id: 0, // Will be set below
             hash_block_size,
             stored: 0,
@@ -330,6 +350,46 @@ impl BlockPool {
         pool
     }
 
+    /// Hand out only blocks `engine` holds, growing it as more are needed. Call before any
+    /// block but the null one is taken.
+    pub fn back_with(&mut self, engine: CacheEngine) {
+        let backed = engine.blocks().clamp(1, self.num_gpu_blocks);
+        for block_id in backed..self.backed {
+            self.free_queue.remove(&mut self.blocks, block_id);
+        }
+        self.backed = backed;
+        self.engine = Some(engine);
+    }
+
+    /// Give storage to at least `more` further blocks, doubling where the device allows.
+    fn grow(&mut self, more: usize) -> bool {
+        let Some(engine) = &self.engine else {
+            return false;
+        };
+        let least = self.backed + more;
+        let double = (self.backed * 2).max(least).min(self.num_gpu_blocks);
+        let target = match engine.grow(double) {
+            Ok(()) => double,
+            Err(e) => {
+                tracing::warn!("KV cache cannot grow to {double} blocks: {e}");
+                if least == double || engine.grow(least).is_err() {
+                    return false;
+                }
+                least
+            }
+        };
+        tracing::info!(
+            "PagedAttention KV cache grew to {} of {} blocks",
+            target,
+            self.num_gpu_blocks
+        );
+        for block_id in (self.backed..target).rev() {
+            self.free_queue.prepend(&mut self.blocks, block_id);
+        }
+        self.backed = target;
+        true
+    }
+
     /// Get the null block ID (placeholder for skipped/unused slots).
     pub fn null_block_id(&self) -> usize {
         self.null_block_id
@@ -337,7 +397,7 @@ impl BlockPool {
 
     /// Get the number of free blocks available for allocation.
     pub fn num_free_blocks(&self) -> usize {
-        self.free_queue.num_free_blocks
+        self.free_queue.num_free_blocks + (self.num_gpu_blocks - self.backed)
     }
 
     /// Get total number of GPU blocks (excluding sentinels, including null block).
@@ -427,7 +487,11 @@ impl BlockPool {
     ///
     /// Returns `None` if not enough free blocks are available.
     pub fn get_new_blocks(&mut self, num_blocks: usize) -> Option<Vec<usize>> {
-        if num_blocks > self.free_queue.num_free_blocks {
+        if num_blocks > self.num_free_blocks() {
+            return None;
+        }
+        let held = self.free_queue.num_free_blocks;
+        if num_blocks > held && !self.grow(num_blocks - held) {
             return None;
         }
 

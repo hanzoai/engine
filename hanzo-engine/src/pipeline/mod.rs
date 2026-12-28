@@ -145,47 +145,55 @@ use self::text_models_inputs_processor::{
     FlashParams, PagedAttentionInputMetadata, PagedAttentionMeta,
 };
 
-/// Tokens left after the last recurrent checkpoint inside a prompt. The next request over the
-/// same context differs only in its tail (the words asked and the reply header), and recurrent
-/// state cannot be rewound, so it resumes here instead of at an earlier stop.
-pub(crate) const TAIL_STRIDE: usize = 64;
+/// Spacing of recurrent-state boundaries below [`RECURRENT_COARSE_FROM`] tokens.
+const RECURRENT_STRIDE: usize = 128;
+/// Spacing past it, so that a long prompt is not read in many small forwards.
+const RECURRENT_COARSE_STRIDE: usize = 1024;
+const RECURRENT_COARSE_FROM: usize = 4096;
+
+fn recurrent_stride(pos: usize) -> usize {
+    if pos < RECURRENT_COARSE_FROM {
+        RECURRENT_STRIDE
+    } else {
+        RECURRENT_COARSE_STRIDE
+    }
+}
+
+/// Whether a hybrid prefill ends a forward at `len` and keeps the recurrent state there.
+pub(crate) fn is_recurrent_boundary(len: usize) -> bool {
+    len > 0 && len % recurrent_stride(len - 1) == 0
+}
 
 /// Compute the next paged prefill chunk end position for `start..total`.
 ///
-/// For hybrid (recurrent + attention) models, forces block-aligned stops at:
-/// 1. `snapshot_target` (when set to a valid block-aligned shared prefix boundary `< total`,
-///    e.g. a KV prefix hit like `1248` that missed the recurrent snapshot cache), and
-/// 2. the block boundary `TAIL_STRIDE` tokens before the end, and
-/// 3. `aligned = ((total - 1) / block_size) * block_size` (the longest reusable block boundary
-///    before the final token),
-/// so every hybrid prefill captures recurrent snapshots at both hot shared-prefix boundaries
-/// and the prompt's own aligned boundary — on all backends, not only CUDA/ROCm.
+/// A recurrent layer's state depends on where its forwards were cut: the sums inside a forward
+/// round differently when the same tokens are split elsewhere, and the difference grows with
+/// depth. A hybrid prefill therefore cuts at positions that depend on the position alone, never
+/// on the prompt's length or on what was cached, and keeps the state only there. A request that
+/// resumes from kept state then runs the same forwards a request from scratch runs, and answers
+/// the same.
+///
+/// `max_chunk` of `usize::MAX` is a multimodal prompt, which is kept as whole as it can be: one
+/// cut, at the last boundary before its end.
 pub(crate) fn next_hybrid_prefill_chunk_end(
     start: usize,
     total: usize,
     max_chunk_size: usize,
     block_size: usize,
     has_hybrid: bool,
-    snapshot_target: Option<usize>,
 ) -> usize {
     let raw_end = start.saturating_add(max_chunk_size).min(total);
-    if !has_hybrid || block_size == 0 || total <= block_size {
+    if !has_hybrid || block_size == 0 {
         return raw_end;
     }
-    if let Some(target) = snapshot_target {
-        if target > 0 && target % block_size == 0 && start < target && target < raw_end {
-            return target;
-        }
+    if max_chunk_size == usize::MAX {
+        let end = total.saturating_sub(1);
+        let last = end - end % recurrent_stride(end);
+        return if start < last { last } else { total };
     }
-    let tail = (total.saturating_sub(TAIL_STRIDE) / block_size) * block_size;
-    if start < tail && tail < raw_end {
-        return tail;
-    }
-    let aligned = (total.saturating_sub(1) / block_size) * block_size;
-    if start < aligned && aligned < raw_end {
-        return aligned;
-    }
-    raw_end
+    let fits = (max_chunk_size / block_size).max(1) * block_size;
+    let stride = recurrent_stride(start).min(fits);
+    (start / stride + 1).saturating_mul(stride).min(total)
 }
 
 /// Tokens `start..end` of input sequence `seq`, one row of a prefill forward.
@@ -196,8 +204,8 @@ pub(crate) struct PrefillChunk {
     pub end: usize,
 }
 
-/// One sequence's prompt as the prefill sees it: cached prefix, total tokens, snapshot target.
-pub(crate) type PrefillSpan = (usize, usize, Option<usize>);
+/// One sequence's prompt as the prefill sees it: cached prefix and total tokens.
+pub(crate) type PrefillSpan = (usize, usize);
 
 /// The next single prefill round for `spans`: at most one chunk per unfinished sequence
 /// (`max_chunk` None: the rest of it).
@@ -220,10 +228,10 @@ pub(crate) fn next_prefill_round(
     let round: Vec<PrefillChunk> = spans
         .iter()
         .enumerate()
-        .filter(|&(_, &(start, total, _))| start < total)
-        .map(|(seq, &(start, total, target))| {
+        .filter(|&(_, &(start, total))| start < total)
+        .map(|(seq, &(start, total))| {
             let end = max_chunk.map_or(total, |chunk| {
-                next_hybrid_prefill_chunk_end(start, total, chunk, block_size, has_hybrid, target)
+                next_hybrid_prefill_chunk_end(start, total, chunk, block_size, has_hybrid)
             });
             PrefillChunk { seq, start, end }
         })
@@ -2080,7 +2088,6 @@ pub trait Pipeline:
                     prefix_cache_len: usize,
                     start_offset: usize,
                     total_len: usize,
-                    snapshot_target: Option<usize>,
                     prefill_started_before: bool,
                 }
                 let originals = if is_prompt {
@@ -2099,7 +2106,6 @@ pub trait Pipeline:
                                 prefix_cache_len,
                                 start_offset,
                                 total_len,
-                                snapshot_target: seq.recurrent_snapshot_target(),
                                 prefill_started_before: seq.prefill_started(),
                             }
                         })
@@ -2113,7 +2119,7 @@ pub trait Pipeline:
                 let round_forwards = if is_prompt {
                     let spans = originals
                         .iter()
-                        .map(|o| (o.start_offset, o.total_len, o.snapshot_target))
+                        .map(|o| (o.start_offset, o.total_len))
                         .collect::<Vec<_>>();
                     next_prefill_round(&spans, max_chunk_size, pa_block_size, has_hybrid)
                 } else {
@@ -2233,20 +2239,12 @@ pub trait Pipeline:
                                     let seq = &mut input_seqs[chunk.seq];
                                     seq.set_prefill_started(true);
                                     seq.set_prefill_chunk_offset(chunk.end);
-                                    if seq
-                                        .recurrent_snapshot_target()
-                                        .is_some_and(|target| chunk.end >= target)
-                                        || chunk.end >= originals[chunk.seq].total_len
-                                    {
-                                        seq.set_recurrent_snapshot_target(None);
-                                    }
                                 }
                             } else {
                                 for &seq_idx in &seq_indices {
                                     let seq = &mut input_seqs[seq_idx];
                                     seq.set_prefill_started(true);
                                     seq.set_prefill_chunk_offset(originals[seq_idx].total_len);
-                                    seq.set_recurrent_snapshot_target(None);
                                 }
                             }
                         }
@@ -2267,7 +2265,7 @@ pub trait Pipeline:
                                 let Some(orig) = originals.get(seq_idx) else {
                                     continue;
                                 };
-                                if seq_len == 0
+                                if !is_recurrent_boundary(seq_len)
                                     || seq_len % pa_block_size != 0
                                     || seq_len > orig.tokens.len()
                                 {
@@ -2854,24 +2852,12 @@ mod tests {
     }
 
     #[test]
-    fn hybrid_prefill_chunk_plan_hits_demand_snapshot_target_1248_and_aligned_1280() {
-        let collect_chunks = |start: usize,
-                              total: usize,
-                              max_chunk_size: usize,
-                              block_size: usize,
-                              has_hybrid: bool,
-                              target: Option<usize>| {
+    fn hybrid_prefill_cuts_by_position_alone() {
+        let chunks = |start: usize, total: usize, max: usize, has_hybrid: bool| {
             let mut cur = start;
             let mut chunks = Vec::new();
             while cur < total {
-                let end = super::next_hybrid_prefill_chunk_end(
-                    cur,
-                    total,
-                    max_chunk_size,
-                    block_size,
-                    has_hybrid,
-                    target,
-                );
+                let end = super::next_hybrid_prefill_chunk_end(cur, total, max, 32, has_hybrid);
                 assert!(end > cur && end <= total);
                 chunks.push((cur, end));
                 cur = end;
@@ -2879,35 +2865,31 @@ mod tests {
             chunks
         };
 
-        // 1,310-token prompt after a miss at cached prefix length 1,248 (39 * 32):
-        // splits at 1248 (demand target) AND 1280 (aligned prompt boundary) on both CUDA and Metal/CPU.
         assert_eq!(
-            collect_chunks(0, 1310, 4096, 32, true, Some(1248)),
-            vec![(0, 1248), (1248, 1280), (1280, 1310)]
+            chunks(0, 300, 4096, true),
+            vec![(0, 128), (128, 256), (256, 300)]
         );
+        // A resumed prompt, longer or shorter, is cut where a request from scratch cuts it.
+        assert_eq!(chunks(128, 290, 4096, true), vec![(128, 256), (256, 290)]);
+        assert_eq!(chunks(160, 290, 4096, true), vec![(160, 256), (256, 290)]);
+        // A chunk size below the stride cuts more often, still by position.
+        assert_eq!(chunks(64, 200, 64, true), vec![(64, 128), (128, 192), (192, 200)]);
+        // Coarser past 4,096 tokens.
         assert_eq!(
-            collect_chunks(0, 1310, usize::MAX, 32, true, Some(1248)),
-            vec![(0, 1248), (1248, 1280), (1280, 1310)]
+            chunks(3968, 6000, 4096, true),
+            vec![(3968, 4096), (4096, 5120), (5120, 6000)]
         );
+        // A multimodal prompt gets one cut, at its last boundary.
+        assert_eq!(chunks(0, 300, usize::MAX, true), vec![(0, 256), (256, 300)]);
+        assert_eq!(chunks(0, 100, usize::MAX, true), vec![(0, 100)]);
+        assert_eq!(chunks(0, 1310, 4096, false), vec![(0, 1310)]);
 
-        // Partial hit at 576 when KV prefix matched 1248: advances 576 -> 1248 -> 1280 -> 1310.
-        assert_eq!(
-            collect_chunks(576, 1310, 4096, 32, true, Some(1248)),
-            vec![(576, 1248), (1248, 1280), (1280, 1310)]
-        );
-
-        // Initial cold 1,310-token prompt (no target yet): splits at the tail boundary 1216 and
-        // at aligned 1280.
-        assert_eq!(
-            collect_chunks(0, 1310, 4096, 32, true, None),
-            vec![(0, 1216), (1216, 1280), (1280, 1310)]
-        );
-
-        // Non-hybrid model stays single-chunk within max_chunk_size.
-        assert_eq!(
-            collect_chunks(0, 1310, 4096, 32, false, Some(1248)),
-            vec![(0, 1310)]
-        );
+        for len in [128, 256, 4096, 5120] {
+            assert!(super::is_recurrent_boundary(len), "{len}");
+        }
+        for len in [0, 32, 192, 300, 4224] {
+            assert!(!super::is_recurrent_boundary(len), "{len}");
+        }
     }
 
     #[test]
@@ -2918,25 +2900,25 @@ mod tests {
         // A fresh 32-token prompt beside a prompt that hit 320 cached tokens of 352: the
         // scheduler buckets them together (32 uncached tokens each), the recurrent layers cannot.
         assert_eq!(
-            prefill_forwards(&[(0, 32, None), (320, 352, None)], Some(4096), 32, true),
+            prefill_forwards(&[(0, 32), (320, 352)], Some(4096), 32, true),
             vec![vec![chunk(0, 0, 32)], vec![chunk(1, 320, 352)]]
         );
         assert_eq!(
-            prefill_forwards(&[(0, 32, None), (320, 352, None)], Some(4096), 32, false),
+            prefill_forwards(&[(0, 32), (320, 352)], Some(4096), 32, false),
             vec![vec![chunk(0, 0, 32), chunk(1, 320, 352)]]
         );
         // Equal fresh prompts still share every forward.
         assert_eq!(
-            prefill_forwards(&[(0, 1310, None), (0, 1310, None)], Some(4096), 32, true),
+            prefill_forwards(&[(0, 300), (0, 300)], Some(4096), 32, true),
             vec![
-                vec![chunk(0, 0, 1216), chunk(1, 0, 1216)],
-                vec![chunk(0, 1216, 1280), chunk(1, 1216, 1280)],
-                vec![chunk(0, 1280, 1310), chunk(1, 1280, 1310)],
+                vec![chunk(0, 0, 128), chunk(1, 0, 128)],
+                vec![chunk(0, 128, 256), chunk(1, 128, 256)],
+                vec![chunk(0, 256, 300), chunk(1, 256, 300)],
             ]
         );
         // Without a chunk size (raw logits) a hybrid batch is still split, never padded.
         assert_eq!(
-            prefill_forwards(&[(0, 40, None), (0, 72, None)], None, 32, true),
+            prefill_forwards(&[(0, 40), (0, 72)], None, 32, true),
             vec![vec![chunk(0, 0, 40)], vec![chunk(1, 0, 72)]]
         );
 
@@ -2948,8 +2930,7 @@ mod tests {
                     let x = seed.wrapping_mul(2654435761).rotate_left(7 * i as u32 + 3);
                     let prefix = (x % 5) * 32 * (x % 3);
                     let total = prefix + 1 + (x >> 8) % 300;
-                    let target = (x % 7 == 0).then_some(((prefix + total) / 64) * 32);
-                    (prefix, total, target)
+                    (prefix, total)
                 })
                 .collect()
         };
@@ -2981,10 +2962,10 @@ mod tests {
         // Regression test for 4 x ~65k-token prompts + 16 short (128-token) prompts.
         let mut spans: Vec<super::PrefillSpan> = Vec::with_capacity(20);
         for _ in 0..4 {
-            spans.push((0, 65_536, None));
+            spans.push((0, 65_536));
         }
         for _ in 0..16 {
-            spans.push((0, 128, None));
+            spans.push((0, 128));
         }
 
         const ZEN7_VOCAB: usize = 248_320;
@@ -3015,7 +2996,7 @@ mod tests {
             }
             // The 16 short prompts (16 * 128 = 2048 <= 4096) still batch efficiently together.
             assert!(
-                round.iter().any(|fwd| fwd.len() == 16),
+                round.iter().any(|fwd| fwd.len() >= 16),
                 "has_hybrid={has_hybrid}: 16 short 128-token prompts should pack into one forward"
             );
 
@@ -3063,6 +3044,7 @@ mod tests {
                 block_size: 32,
                 num_gpu_blocks: 256,
                 cache_type,
+                backing: Default::default(),
             }),
             cache_engine: None,
             model_metadata: None,
@@ -3767,13 +3749,12 @@ mod resumable_chunked_prefill_tests {
     }
 
     #[tokio::test]
-    async fn paged_step_multi_chunk_preserves_prefix_hit_and_hybrid_snapshot_target() {
-        const PROMPT_LEN: usize = 200;
+    async fn paged_step_multi_chunk_preserves_prefix_hit_and_keeps_state_at_boundaries() {
+        const PROMPT_LEN: usize = 300;
         const PREFIX_HIT: usize = 64;
-        const SNAPSHOT_TARGET: usize = 128;
         const BLOCK_SIZE: usize = 32;
 
-        // Hybrid model splits at snapshot_target (128) and aligned boundary (192) across yielded steps.
+        // A hybrid model cuts at 128 and 256, whatever was cached, across yielded steps.
         let mut pipeline = MockChunkedPipeline::new(4096, true);
         let slot_b = pipeline
             .cache
@@ -3804,7 +3785,6 @@ mod resumable_chunked_prefill_tests {
         seq.set_recurrent_state_idx(Some(slot_b));
         seq.set_prefix_cache_len(PREFIX_HIT);
         seq.set_prefill_chunk_offset(PREFIX_HIT);
-        seq.set_recurrent_snapshot_target(Some(SNAPSHOT_TARGET));
         let seq_id = *seq.id();
         {
             let mut mgr = kv_mgr.lock().await;
@@ -3834,7 +3814,7 @@ mod resumable_chunked_prefill_tests {
             },
         };
 
-        // Step 1: 64..128 (hits snapshot_target=128 and clears it; preserves prefix_cache_len=64).
+        // Step 1: 64..128 (preserves prefix_cache_len=64).
         pipeline
             .step(
                 &mut [&mut seq],
@@ -3848,7 +3828,6 @@ mod resumable_chunked_prefill_tests {
             .await
             .unwrap();
         assert_eq!(seq.prefill_chunk_offset(), 128);
-        assert_eq!(seq.recurrent_snapshot_target(), None);
         assert_eq!(seq.prefix_cache_len(), PREFIX_HIT);
         assert!(seq.is_prefill_in_progress());
         assert!(pipeline.sampled_tokens.lock().unwrap().is_empty());
@@ -3874,7 +3853,7 @@ mod resumable_chunked_prefill_tests {
             "interleaved decode on slot_a must preserve slot_b recurrent state bit-identically"
         );
 
-        // Step 2: 128..192 (hits aligned block boundary 192).
+        // Step 2: 128..256.
         pipeline
             .step(
                 &mut [&mut seq],
@@ -3887,7 +3866,7 @@ mod resumable_chunked_prefill_tests {
             )
             .await
             .unwrap();
-        assert_eq!(seq.prefill_chunk_offset(), 192);
+        assert_eq!(seq.prefill_chunk_offset(), 256);
         assert_eq!(seq.prefix_cache_len(), PREFIX_HIT);
         assert!(seq.is_prefill_in_progress());
         // Only seq_a's interleaved decode emitted a token; B has still emitted none on chunk 2.
@@ -3896,7 +3875,7 @@ mod resumable_chunked_prefill_tests {
             vec![(seq_a_id, 42)]
         );
 
-        // Step 3: 192..200 (final chunk -> emits token, prefix_cache_len still 64 for Usage).
+        // Step 3: 256..300 (final chunk -> emits token, prefix_cache_len still 64 for Usage).
         pipeline
             .step(
                 &mut [&mut seq],
@@ -3917,7 +3896,7 @@ mod resumable_chunked_prefill_tests {
             pipeline.cache.hybrid().recurrent_offset(slot_b),
             Some(PROMPT_LEN)
         );
-        // Verify recurrent snapshots were captured at both 128 (4 blocks) and 192 (6 blocks).
+        // Verify recurrent snapshots were captured at both 128 (4 blocks) and 256 (8 blocks).
         let hashes = crate::paged_attention::block_hash::compute_block_hashes(
             &tokens,
             BLOCK_SIZE,
@@ -3927,17 +3906,17 @@ mod resumable_chunked_prefill_tests {
         let scope = recurrent_prefix_scope(&pipeline, &seq);
         assert_eq!(
             prefix_cacher
-                .get_longest_paged_recurrent_prefix(&scope, &hashes[..6])
+                .get_longest_paged_recurrent_prefix(&scope, &hashes[..8])
                 .map(|(n, _)| n),
-            Some(6),
-            "recurrent snapshot at aligned boundary 192 (6 blocks) must be captured"
+            Some(8),
+            "recurrent snapshot at 256 (8 blocks) must be captured"
         );
         assert_eq!(
             prefix_cacher
                 .get_longest_paged_recurrent_prefix(&scope, &hashes[..4])
                 .map(|(n, _)| n),
             Some(4),
-            "recurrent snapshot at demand target 128 (4 blocks) must be captured"
+            "recurrent snapshot at 128 (4 blocks) must be captured"
         );
 
         let recorded = pipeline.recorded.lock().unwrap();
@@ -3947,10 +3926,10 @@ mod resumable_chunked_prefill_tests {
                 .map(|r| (r.seqlen_offsets[0], r.input_len, r.is_first_prompt_chunk))
                 .collect::<Vec<_>>(),
             vec![
-                (64, 64, false),  // B chunk 1 (64..128)
-                (10, 1, false),   // A interleaved decode
-                (128, 64, false), // B chunk 2 (128..192)
-                (192, 8, false),  // B chunk 3 (192..200)
+                (64, 64, false),   // B chunk 1 (64..128)
+                (10, 1, false),    // A interleaved decode
+                (128, 128, false), // B chunk 2 (128..256)
+                (256, 44, false),  // B chunk 3 (256..300)
             ]
         );
     }

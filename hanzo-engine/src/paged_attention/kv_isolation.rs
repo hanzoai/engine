@@ -83,6 +83,7 @@ impl Sim {
                 block_size: BLOCK,
                 num_gpu_blocks: blocks + 1,
                 cache_type: PagedCacheType::default(),
+                backing: Default::default(),
             },
         );
         sched.set_prefix_caching_enabled_sync(true);

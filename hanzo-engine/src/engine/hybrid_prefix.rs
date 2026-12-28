@@ -248,7 +248,6 @@ impl Engine {
                                 }
 
                                 if !kv_ready {
-                                    seq.set_recurrent_snapshot_target(Some(cached_prefix_len));
                                     fallback_to_full_prompt = true;
                                 } else if let Err(e) =
                                     hybrid_cache.restore_recurrent_state(slot_idx, &snapshots)
@@ -257,7 +256,6 @@ impl Engine {
                                         "Failed restoring paged recurrent prefix state for sequence {}: {e}",
                                         seq.id()
                                     );
-                                    seq.set_recurrent_snapshot_target(Some(cached_prefix_len));
                                     fallback_to_full_prompt = true;
                                 } else if matched_blocks < num_prefix_blocks {
                                     tracing::debug!(
@@ -272,9 +270,6 @@ impl Engine {
                                         matched_len
                                     );
                                     seq.set_prefix_cache_len(matched_len);
-                                    seq.set_recurrent_snapshot_target(Some(cached_prefix_len));
-                                } else {
-                                    seq.set_recurrent_snapshot_target(None);
                                 }
                             } else {
                                 if let Some(suppressed) =
@@ -284,22 +279,19 @@ impl Engine {
                                         seq_id = seq.id(),
                                         cached_prefix_len,
                                         suppressed,
-                                        "No recurrent prefix snapshot for sequence {} at cached prefix length {}; recomputing full prompt and capturing snapshot at {}.",
+                                        "No recurrent prefix snapshot for sequence {} at cached prefix length {}; recomputing full prompt.",
                                         seq.id(),
-                                        cached_prefix_len,
                                         cached_prefix_len
                                     );
                                 } else {
                                     tracing::debug!(
                                         seq_id = seq.id(),
                                         cached_prefix_len,
-                                        "No recurrent prefix snapshot for sequence {} at cached prefix length {}; recomputing full prompt and capturing snapshot at {}.",
+                                        "No recurrent prefix snapshot for sequence {} at cached prefix length {}; recomputing full prompt.",
                                         seq.id(),
-                                        cached_prefix_len,
                                         cached_prefix_len
                                     );
                                 }
-                                seq.set_recurrent_snapshot_target(Some(cached_prefix_len));
                                 fallback_to_full_prompt = true;
                             }
                         }
@@ -367,66 +359,6 @@ impl Engine {
             }
         }
         true
-    }
-
-    /// Capture recurrent states at full-block boundaries so hybrid models can reuse recurrent
-    /// prefix state when paged prefix caching hits.
-    pub(super) fn capture_hybrid_recurrent_snapshots(
-        &self,
-        scheduler: &dyn Scheduler,
-        guards_mut: &[&mut Sequence],
-    ) {
-        let pipeline = get_mut_arcmutex!(self.pipeline);
-        if !pipeline.has_hybrid_cache() {
-            return;
-        }
-        let block_size = scheduler.block_size().unwrap();
-        let hybrid_cache = pipeline.cache().hybrid();
-        let mut prefix_cacher = get_mut_arcmutex!(self.prefix_cacher);
-
-        for seq in guards_mut.iter() {
-            if seq.narrowed_from_budget() {
-                continue;
-            }
-            let Some(slot_idx) = seq.recurrent_state_idx() else {
-                continue;
-            };
-            let Some(seq_len) = hybrid_cache.recurrent_offset(slot_idx) else {
-                continue;
-            };
-            if seq_len == 0 || seq_len % block_size != 0 || seq_len > seq.get_toks().len() {
-                continue;
-            }
-            let snapshots = match hybrid_cache.snapshot_recurrent_state(slot_idx) {
-                Ok(snapshots) => snapshots,
-                Err(e) => {
-                    tracing::warn!(
-                        "Failed snapshotting recurrent state for sequence {}: {e}",
-                        seq.id()
-                    );
-                    continue;
-                }
-            };
-            if snapshots.is_empty() {
-                continue;
-            }
-            let num_blocks = seq_len / block_size;
-            let block_hashes = compute_block_hashes(
-                seq.get_toks(),
-                block_size,
-                seq.mm_features(),
-                &seq.prefix_hash_keys(),
-            );
-            if block_hashes.len() < num_blocks {
-                continue;
-            }
-            let scope = crate::pipeline::recurrent_prefix_scope(&*pipeline, seq);
-            prefix_cacher.add_paged_recurrent_prefix(
-                scope,
-                block_hashes[..num_blocks].to_vec(),
-                snapshots,
-            );
-        }
     }
 }
 

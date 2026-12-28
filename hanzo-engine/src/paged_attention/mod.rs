@@ -36,7 +36,8 @@ pub use attention_backend::{
     FLASHINFER_PREFILL_MAX_HEAD_SIZE, FLASHINFER_TENSOR_CORE_DECODE_ENABLED,
     FLASHINFER_TENSOR_CORE_DECODE_MAX_HEAD_SIZE,
 };
-pub use cache_engine::{CacheConfig, CacheEngine, PagedCacheType};
+pub(crate) use cache_engine::KV_GENERATION;
+pub use cache_engine::{CacheConfig, CacheEngine, PagedCacheType, STARTING_KV_TOKENS};
 pub use config::{IndexEntries, KvCacheLayout, KvLayers, ModelConfigLike, ModelConfigMetadata};
 pub use disagg_snapshot::{
     allocate_and_import_paged_kv_blocks, export_paged_kv_blocks, import_paged_kv_blocks,
@@ -150,8 +151,10 @@ pub(crate) fn plan_unified(
             return Ok(want);
         }
     };
-    if (need as i128) > room {
-        return Err(short(need));
+    // The cache takes its memory as it is used, so only its start has to fit now.
+    let now = need.min(STARTING_KV_TOKENS * per_token);
+    if (now as i128) > room {
+        return Err(short(now));
     }
     Ok(need)
 }
@@ -325,7 +328,9 @@ pub fn calculate_cache_config(
     if model_weight_size_in_bytes.is_none() {
         // Post-weight-load actual KV cache allocation: atomically enforce physical-memory
         // admission (never counting swap) and update the process lease BEFORE allocating tensors.
-        crate::utils::memory_admission::admit_kv_allocation(device, mem_gpu * SIZE_IN_MB)?;
+        // The cache starts small; what is taken now is what is admitted now.
+        let starting = (STARTING_KV_TOKENS * per_token_bytes).min(mem_gpu * SIZE_IN_MB);
+        crate::utils::memory_admission::admit_kv_allocation(device, starting)?;
     }
 
     if !silent {
@@ -337,6 +342,7 @@ pub fn calculate_cache_config(
         block_size,
         num_gpu_blocks,
         cache_type,
+        backing: Default::default(),
     })
 }
 
@@ -395,10 +401,17 @@ mod tests {
         );
     }
 
+    /// Only the cache's start has to fit at load: a 1M limit is taken where 1M of KV would not
+    /// fit, and refused where not even the start does.
     #[test]
-    fn unified_plan_refuses_1m_at_085() {
-        let err = gb10(0.85).expect_err("1M must not fit at 0.85").to_string();
-        assert!(err.contains("1.91 GiB short"), "{err}");
+    fn unified_plan_admits_a_limit_by_its_start() {
+        let gib = 1usize << 30;
+        let plan = |ceiling| {
+            plan_unified(ceiling, 20 * gib, 0, KvRequest::Tokens(1_048_576), 20_000)
+        };
+        assert_eq!(plan(24 * gib).unwrap(), 1_048_576 * 20_000);
+        let err = plan(21 * gib).expect_err("the start must not fit").to_string();
+        assert!(err.contains("GiB short"), "{err}");
     }
 
     #[test]
@@ -636,6 +649,7 @@ mod tests {
             block_size: 32,
             num_gpu_blocks: 3,
             cache_type: PagedCacheType::Auto,
+            backing: Default::default(),
         };
         let engine = CacheEngine::new(&Indexed, &cache, DType::BF16, &Device::Cpu, vec![]).unwrap();
         let held: usize = engine
@@ -644,6 +658,42 @@ mod tests {
             .map(|(k, v)| k.elem_count() + v.elem_count())
             .sum();
         assert_eq!(held, 3 * 32 * row);
+    }
+
+    #[test]
+    fn the_cache_grows_as_blocks_are_first_needed_and_keeps_what_it_held() {
+        // Blocks of 16,384 tokens: the starting size is 4 of the 16 the limit allows.
+        let cache = CacheConfig {
+            block_size: STARTING_KV_TOKENS / 4,
+            num_gpu_blocks: 16,
+            cache_type: PagedCacheType::Auto,
+            backing: Default::default(),
+        };
+        let engine = CacheEngine::new(&Indexed, &cache, DType::F32, &Device::Cpu, vec![]).unwrap();
+        let held = |engine: &CacheEngine| engine.get_kv_cache()[3].0.dim(0).unwrap();
+        assert_eq!((engine.blocks(), held(&engine)), (4, 4));
+
+        let mut pool = block_pool::BlockPool::new(16, true, cache.block_size);
+        pool.back_with(engine.clone());
+        assert_eq!(pool.num_free_blocks(), 15);
+        let first = pool.get_new_blocks(3).unwrap();
+        assert!(first.iter().all(|&b| b < 4), "{first:?}");
+        assert_eq!(engine.blocks(), 4);
+
+        let mark = engine.get_kv_cache()[3].0.narrow(0, 1, 1).unwrap().ones_like().unwrap();
+        engine.get_kv_cache()[3].0.slice_set(&mark, 0, 1).unwrap();
+
+        let next = pool.get_new_blocks(2).unwrap();
+        assert!(next.iter().all(|&b| (4..8).contains(&b)), "{next:?}");
+        assert_eq!((engine.blocks(), held(&engine)), (8, 8));
+        assert_eq!(pool.num_free_blocks(), 10);
+        let kept = engine.get_kv_cache()[3].0.narrow(0, 1, 1).unwrap();
+        let sum: f32 = kept.sum_all().unwrap().to_scalar().unwrap();
+        assert_eq!(sum, mark.elem_count() as f32);
+
+        assert!(pool.get_new_blocks(11).is_none());
+        assert_eq!(pool.get_new_blocks(10).unwrap().len(), 10);
+        assert_eq!((engine.blocks(), pool.num_free_blocks()), (16, 0));
     }
 
     #[test]
@@ -694,6 +744,7 @@ mod tests {
             block_size: 32,
             num_gpu_blocks: 4,
             cache_type: PagedCacheType::Auto,
+            backing: Default::default(),
         };
         let engine = CacheEngine::new(&cfg, &cache, DType::BF16, &Device::Cpu, vec![]).unwrap();
         let tokens = cache.num_gpu_blocks * cache.block_size;
@@ -776,6 +827,7 @@ mod tests {
                 block_size: 32,
                 num_gpu_blocks: 4,
                 cache_type,
+                backing: Default::default(),
             };
             let engine = CacheEngine::new(&zen7, &cfg, DType::BF16, &Device::Cpu, vec![]).unwrap();
             assert_eq!(engine.allocated_bytes(), 4 * 32 * expected_bpt);

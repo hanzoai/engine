@@ -277,6 +277,7 @@ fn lookahead_respects_hybrid_recurrent_slots_and_prefix_cache_boundaries() {
             block_size: BLOCK_SIZE,
             num_gpu_blocks: 8,
             cache_type: PagedCacheType::default(),
+            backing: Default::default(),
         },
     );
     pa_sched.set_prefix_caching_enabled_sync(true);

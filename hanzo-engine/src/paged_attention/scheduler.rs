@@ -188,16 +188,20 @@ pub struct PagedAttentionScheduler {
 
 impl PagedAttentionScheduler {
     pub fn new(config: PagedAttentionSchedulerConfig, cache_config: CacheConfig) -> Self {
+        let mut kv_cache_manager = KVCacheManager::new(
+            cache_config.num_gpu_blocks,
+            cache_config.block_size,
+            true, // Default enabled, will be configured by Engine
+            vec![0],
+        );
+        if let Some(engine) = cache_config.backing.get() {
+            kv_cache_manager.block_pool_mut().back_with(engine.clone());
+        }
         Self {
             waiting: VecDeque::new(),
             prefilling: VecDeque::new(),
             running: VecDeque::new(),
-            kv_cache_manager: Arc::new(tokio::sync::Mutex::new(KVCacheManager::new(
-                cache_config.num_gpu_blocks,
-                cache_config.block_size,
-                true, // Default enabled, will be configured by Engine
-                vec![0],
-            ))),
+            kv_cache_manager: Arc::new(tokio::sync::Mutex::new(kv_cache_manager)),
             block_size: cache_config.block_size,
             config,
             prefix_caching_enabled: true,
@@ -1281,6 +1285,7 @@ mod continuous_batching_tests {
                 block_size: BLOCK_SIZE,
                 num_gpu_blocks,
                 cache_type: PagedCacheType::default(),
+                backing: Default::default(),
             },
         );
         // Isolate the batching decision from prefix-cache effects: with distinct
@@ -1730,6 +1735,7 @@ mod continuous_batching_tests {
                 block_size: LARGE_BLOCK_SIZE,
                 num_gpu_blocks: 8192,
                 cache_type: PagedCacheType::default(),
+                backing: Default::default(),
             },
         );
         sched.set_prefix_caching_enabled_sync(false);
@@ -1880,6 +1886,7 @@ mod continuous_batching_tests {
                 block_size: BLOCK_SIZE,
                 num_gpu_blocks: 32,
                 cache_type: PagedCacheType::default(),
+                backing: Default::default(),
             },
         );
         sched.set_prefix_caching_enabled_sync(true);
@@ -1969,6 +1976,7 @@ mod continuous_batching_tests {
                 block_size: BLOCK_SIZE,
                 num_gpu_blocks: 11,
                 cache_type: PagedCacheType::default(),
+                backing: Default::default(),
             },
         );
         sched.set_prefix_caching_enabled_sync(true);
@@ -2502,6 +2510,7 @@ mod continuous_batching_tests {
                 block_size: BLOCK_SIZE,
                 num_gpu_blocks: 64,
                 cache_type: PagedCacheType::default(),
+                backing: Default::default(),
             },
         );
         sched.set_prefix_caching_enabled_sync(true);
@@ -2606,6 +2615,7 @@ mod continuous_batching_tests {
                 block_size: BLOCK_SIZE,
                 num_gpu_blocks: 64,
                 cache_type: PagedCacheType::default(),
+                backing: Default::default(),
             },
         );
         let (tx, _rx) = channel::<Response>(1);
@@ -2675,6 +2685,7 @@ mod continuous_batching_tests {
                 block_size: BS,
                 num_gpu_blocks: 4096, // 131K tokens capacity
                 cache_type: PagedCacheType::default(),
+                backing: Default::default(),
             },
         );
         sched.set_prefix_caching_enabled_sync(false);
@@ -2788,6 +2799,7 @@ mod continuous_batching_tests {
                 block_size: BS,
                 num_gpu_blocks: 4096,
                 cache_type: PagedCacheType::default(),
+                backing: Default::default(),
             },
         );
         sched.set_prefix_caching_enabled_sync(false);
@@ -2967,6 +2979,7 @@ mod continuous_batching_tests {
                 block_size: BS,
                 num_gpu_blocks: 4096,
                 cache_type: PagedCacheType::default(),
+                backing: Default::default(),
             },
         );
         sched.set_prefix_caching_enabled_sync(false);
@@ -3145,6 +3158,7 @@ mod continuous_batching_tests {
                 block_size: BS,
                 num_gpu_blocks: 12_000, // 384K tokens: all 4 × 70K would fit simultaneously!
                 cache_type: PagedCacheType::default(),
+                backing: Default::default(),
             },
         );
         sched.set_prefix_caching_enabled_sync(false);
@@ -3207,6 +3221,7 @@ mod continuous_batching_tests {
                 block_size: BS,
                 num_gpu_blocks: 4096,
                 cache_type: PagedCacheType::default(),
+                backing: Default::default(),
             },
         );
         sched.set_prefix_caching_enabled_sync(false);

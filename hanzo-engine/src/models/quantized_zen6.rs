@@ -4971,6 +4971,7 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::device_map::DummyDeviceMapper;
+    use crate::kv_cache::RecurrentStateSnapshot;
     use crate::utils::model_config::FromGGUF;
 
     // A tiny zen6: 4 layers (three gated delta-nets, then attention), 2 streams, and the
@@ -5303,6 +5304,60 @@ pub(crate) mod tests {
                 worst <= 1e-5,
                 "chunks {chunks:?}: worst relative error {worst:e}"
             );
+        }
+        Ok(())
+    }
+
+    /// The engine's own cuts: a request that resumes from state kept at a boundary runs the
+    /// forwards a request from scratch runs, so it scores the same, to the bit. Two requests in
+    /// turn share their first 200 tokens; the second resumes at the boundary the first left.
+    #[test]
+    fn resumed_prefill_scores_as_from_scratch() -> Result<()> {
+        use crate::pipeline::{is_recurrent_boundary, next_hybrid_prefill_chunk_end};
+
+        /// Feeds `toks[from..]` as the engine cuts it, returning the last logits and the state
+        /// kept at each boundary.
+        fn prefill(
+            model: &ModelWeights,
+            toks: &[u32],
+            from: usize,
+        ) -> Result<(Vec<f32>, Vec<(usize, Vec<RecurrentStateSnapshot>)>)> {
+            let (mut at, mut logits, mut kept) = (from, None, Vec::new());
+            while at < toks.len() {
+                let end = next_hybrid_prefill_chunk_end(at, toks.len(), 4096, 32, true);
+                let ids = Tensor::new(&toks[at..end], &Device::Cpu)?.unsqueeze(0)?;
+                let prior = vec![toks[at.saturating_sub(2)..at].to_vec()];
+                logits = Some(model.forward(&ids, &prior, &[at], vec![(end - at - 1, 1)], None)?);
+                at = end;
+                if is_recurrent_boundary(at) {
+                    kept.push((at, model.cache.hybrid().snapshot_recurrent_state(0)?));
+                }
+            }
+            let logits = logits.expect("a chunk").flatten_all()?.to_vec1()?;
+            Ok((logits, kept))
+        }
+
+        let bytes = gguf(17)?;
+        let fresh = || model_with(&bytes, Some(8.0));
+        let token = |i: usize| (i * 7 % (VOCAB - 1)) as u32;
+        let first: Vec<u32> = (0..300).map(token).collect();
+        let mut second: Vec<u32> = first[..200].to_vec();
+        second.extend((0..90).map(|i| token(i * 3 + 1)));
+
+        let server = fresh()?;
+        let (_, kept) = prefill(&server, &first, 0)?;
+        assert_eq!(kept.iter().map(|k| k.0).collect::<Vec<_>>(), [128, 256]);
+
+        for (prompt, resume) in [(&second, 128), (&first, 256), (&second, 128)] {
+            let (scratch, _) = prefill(&fresh()?, prompt, 0)?;
+            let (_, snapshots) = kept.iter().find(|k| k.0 == resume).expect("kept");
+            {
+                let mut cache = server.cache.hybrid();
+                cache.truncate_attention_to(resume)?;
+                cache.restore_recurrent_state(0, snapshots)?;
+            }
+            let (reused, _) = prefill(&server, prompt, resume)?;
+            assert_eq!(reused, scratch, "resumed at {resume}");
         }
         Ok(())
     }

@@ -595,10 +595,6 @@ pub struct Sequence {
     latent_edit: Option<Arc<crate::latent_edit::LatentEditPlan>>,
     /// Per-sequence applied-effect recorder for `latent_edit`.
     latent_edit_recorder: Option<Arc<crate::latent_edit::LatentEditReceiptBuilder>>,
-    /// Optional block-aligned prefix length where a hybrid model's paged prefill should
-    /// split and capture a recurrent prefix snapshot (set when a KV prefix cache hit
-    /// misses or partially hits the recurrent snapshot cache so subsequent requests reuse it).
-    recurrent_snapshot_target: Option<usize>,
 
     // Cache
     normal_cache: Vec<Option<KvCache>>,
@@ -760,7 +756,6 @@ impl Sequence {
             adapter_sku: None,
             latent_edit: None,
             latent_edit_recorder: None,
-            recurrent_snapshot_target: None,
             suffix,
             prefix,
             cumulative_logprob: 0.,
@@ -998,21 +993,9 @@ impl Sequence {
     pub fn reset_prefill_progress(&mut self) {
         self.prefill_chunk_offset = 0;
         self.prefill_started = false;
-        self.recurrent_snapshot_target = None;
         self.prefill_prompt_toks = None;
         self.step_start_instant = None;
     }
-
-    /// Block-aligned prefix length requested for hybrid recurrent snapshot capture during prefill.
-    pub fn recurrent_snapshot_target(&self) -> Option<usize> {
-        self.recurrent_snapshot_target
-    }
-
-    /// Record a block-aligned prefix length where hybrid prefill should capture a recurrent snapshot.
-    pub fn set_recurrent_snapshot_target(&mut self, len: Option<usize>) {
-        self.recurrent_snapshot_target = len;
-    }
-
     pub fn set_cache_salt(&mut self, salt: Option<String>) {
         self.cache_salt = salt;
     }

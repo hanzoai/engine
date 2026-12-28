@@ -1751,6 +1751,9 @@ impl NormalPipeline {
             memory_scope,
         )?;
 
+        state
+            .entries
+            .retain(|entry| entry.key.kv_generation == key.kv_generation);
         if let Some(pos) = state.entries.iter().position(|entry| entry.key == key) {
             let mut entry = state.entries.remove(pos);
             entry.input_ids.set(input_ids)?;
@@ -1990,6 +1993,11 @@ impl NormalPipeline {
         if state.disabled {
             return Ok(None);
         }
+
+        // A recording over buffers the cache has left would hold them.
+        state
+            .entries
+            .retain(|entry| entry.key.kv_generation == key.kv_generation);
 
         if let Some(pos) = state.entries.iter().position(|entry| entry.key == key) {
             // Replay: refresh the stable device buffers + CPU mirror fields in place, then re-run.

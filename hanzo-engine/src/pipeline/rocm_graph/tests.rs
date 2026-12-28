@@ -70,6 +70,7 @@ fn dummy_cache_config() -> CacheConfig {
         block_size: 16,
         num_gpu_blocks: 32,
         cache_type: crate::paged_attention::PagedCacheType::Auto,
+        backing: Default::default(),
     }
 }
 

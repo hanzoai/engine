@@ -286,6 +286,7 @@ mod tests {
             block_size: 16,
             num_gpu_blocks: 64,
             cache_type,
+            backing: Default::default(),
         }
     }
 

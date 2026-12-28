@@ -92,12 +92,16 @@ impl DisaggRuntimeEngine {
             block_size,
             num_gpu_blocks,
             cache_type,
+            backing: Default::default(),
         };
         let cache_engine = CacheEngine::new(&model_cfg, &cache_cfg, kv_dtype, &Device::Cpu, vec![])
             .map_err(|e| DisaggError::StateIo {
                 reason: format!("CacheEngine::new failed: {e}"),
             })?;
-        let kv_manager = KVCacheManager::new(num_gpu_blocks, block_size, false, vec![0]);
+        let mut kv_manager = KVCacheManager::new(num_gpu_blocks, block_size, false, vec![0]);
+        kv_manager
+            .block_pool_mut()
+            .back_with(cache_engine.clone());
 
         let hybrid_cache = if num_gdn_layers > 0 {
             let rec_cfg = RecurrentLayerConfig {

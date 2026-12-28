@@ -380,8 +380,6 @@ impl Engine {
             .sum();
         self.logger.add_tokens_processed(total_processed_tokens);
 
-        self.capture_hybrid_recurrent_snapshots(scheduler, &guards_mut);
-
         if self.is_debug {
             let ms_from_last_run = run_start.elapsed().as_secs_f64();
             if !guards.is_empty() {
