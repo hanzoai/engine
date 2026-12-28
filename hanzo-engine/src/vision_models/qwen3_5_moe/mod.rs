@@ -28,6 +28,9 @@ use crate::{
 };
 
 pub(crate) mod config;
+mod layers;
+mod moe;
+pub mod mtp;
 mod text;
 
 pub(crate) use config::Config;
@@ -43,6 +46,12 @@ pub struct Qwen3_5MoeModel {
     vision_start_token_id: u32,
     vision_end_token_id: u32,
     encoder_cache: Arc<Mutex<EncoderCacheManager>>,
+    /// The attached MTP head, if any: the checkpoint's own draft, loaded on demand.
+    mtp: Option<Box<dyn crate::speculative::SpeculativeProposer + Send + Sync>>,
+    /// The MRoPE positions of the target rows the MTP head drafts from.
+    mtp_anchors: crate::models::qwen3_5_mtp::AnchorPositions,
+    /// The text hyperparameters, kept so the MTP head can be loaded after the model is.
+    text_config: config::TextConfig,
     mrope_position_deltas: Mutex<Option<Tensor>>,
     /// Per-recurrent-slot MRoPE position deltas for vision prompts so continuous-batching and
     /// Metal decode-graph replays keep exact shifted MRoPE positions without host syncs.
@@ -77,6 +86,7 @@ impl Qwen3_5MoeModel {
         )?;
         Ok(Self {
             text,
+            text_config,
             vision,
             spatial_merge_size: cfg.vision_config.spatial_merge_size,
             image_token_id: cfg.image_token_id,
@@ -84,6 +94,8 @@ impl Qwen3_5MoeModel {
             vision_start_token_id: cfg.vision_start_token_id,
             vision_end_token_id: cfg.vision_end_token_id,
             encoder_cache: Arc::new(Mutex::new(EncoderCacheManager::new(32))),
+            mtp: None,
+            mtp_anchors: Arc::new(Mutex::new(None)),
             mrope_position_deltas: Mutex::new(None),
             slot_mrope_deltas: Mutex::new(HashMap::new()),
         })
@@ -505,6 +517,12 @@ impl Qwen3_5MoeModel {
             let deltas = cached_deltas.as_ref();
             if let Some(rp) = rope_positions {
                 super::qwen3_5::decode_mrope_position_ids(rp, deltas)?
+            } else if deltas.is_none() {
+                let mut planes = Vec::with_capacity(3 * batch_size);
+                for _ in 0..3 {
+                    planes.extend(seqlen_offsets.iter().map(|&o| o as i64));
+                }
+                Tensor::from_vec(planes, (3, batch_size, 1), &device)?
             } else {
                 let offsets: Vec<u32> = seqlen_offsets.iter().map(|&o| o as u32).collect();
                 let rp = Tensor::from_vec(offsets, (batch_size,), &device)?;
@@ -568,6 +586,7 @@ impl Qwen3_5MoeModel {
             &attention_mask,
             &position_ids,
             seqlen_offsets,
+            has_vision_grid,
             ctx,
             visual_pos_masks.as_ref(),
             deepstack_visual_embeds.as_deref(),
@@ -576,7 +595,92 @@ impl Qwen3_5MoeModel {
     }
 }
 
-impl crate::speculative::SpeculativeTargetMixin for Qwen3_5MoeModel {}
+impl crate::speculative::SpeculativeTargetMixin for Qwen3_5MoeModel {
+    fn attach_speculative(
+        &mut self,
+        config: crate::speculative::SpeculativeConfig,
+    ) -> Result<Option<crate::speculative::SpeculativeAttachInfo>> {
+        use crate::speculative::{SelfSpeculative, SpeculativeConfig};
+        self.mtp = None;
+        self.text.set_store_spec(false);
+        match config {
+            SpeculativeConfig::Off => Ok(None),
+            SpeculativeConfig::Mtp(config) => {
+                let proposer = self.mtp_proposer(&config)?;
+                let info = crate::speculative::SpeculativeAttachInfo::mtp(
+                    config.model.clone(),
+                    proposer.proposal_len(),
+                );
+                self.mtp = Some(proposer);
+                Ok(Some(info))
+            }
+            _ => hanzo_ml::bail!(
+                "Qwen3.5 MoE speculates through its built-in MTP head (--mtp); it hosts no other proposer."
+            ),
+        }
+    }
+
+    fn has_speculative_proposer(&self) -> bool {
+        self.mtp.is_some()
+    }
+
+    fn speculative_proposal_len(&self) -> Option<usize> {
+        self.mtp.as_ref().map(|head| head.proposal_len())
+    }
+
+    fn speculative_propose(
+        &mut self,
+        ctx: crate::speculative::SpeculativeProposeBatchCtx<'_>,
+    ) -> Result<Option<crate::speculative::SpeculativeProposalBatch>> {
+        match self.mtp.as_mut() {
+            Some(head) => head.propose(ctx, None).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    fn speculative_target_hiddens(&self, rows: &[(usize, usize)]) -> Result<Option<Tensor>> {
+        if self.mtp.is_none() || rows.is_empty() {
+            return Ok(None);
+        }
+        let capture = self.text.last_spec().ok_or_else(|| {
+            hanzo_ml::Error::msg(
+                "Qwen3.5 MoE MTP: the target stashed no hidden state to draft from",
+            )
+        })?;
+        match &capture.positions {
+            text::SpecPositions::Host(positions) => crate::models::qwen3_5_mtp::anchor_rows(
+                &capture.hidden,
+                positions,
+                rows,
+                &self.mtp_anchors,
+            )
+            .map(Some),
+            text::SpecPositions::Device(pos_tensor) => {
+                let (batch, row_count, _) = capture.hidden.dims3()?;
+                let positions = pos_tensor
+                    .contiguous()?
+                    .to_dtype(DType::U32)?
+                    .to_vec3::<u32>()?;
+                let mut hiddens = Vec::with_capacity(rows.len());
+                let mut anchors = Vec::with_capacity(rows.len());
+                for &(batch_idx, row) in rows {
+                    if batch_idx >= batch || row >= row_count {
+                        hanzo_ml::bail!(
+                            "Qwen3.5 MoE MTP row ({batch_idx}, {row}) is outside the stashed {batch}x{row_count} hidden state"
+                        );
+                    }
+                    hiddens.push(capture.hidden.narrow(0, batch_idx, 1)?.narrow(1, row, 1)?);
+                    let position = &positions[batch_idx][row];
+                    anchors.push([position[0], position[1], position[2]]);
+                }
+                if let Ok(mut slot) = self.mtp_anchors.lock() {
+                    *slot = Some(anchors);
+                }
+                Tensor::cat(&hiddens, 0).map(Some)
+            }
+        }
+    }
+}
 
 impl MultimodalModel for Qwen3_5MoeModel {
     fn forward(
@@ -707,3 +811,6 @@ impl IsqModel for Qwen3_5MoeModel {
 }
 
 impl AnyMoeBaseModelMixin for Qwen3_5MoeModel {}
+
+#[cfg(test)]
+mod tests;
