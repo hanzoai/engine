@@ -954,7 +954,7 @@ fn live_pid_shared_inodes(pid: u32) -> Vec<u64> {
     }
 }
 
-/// Best-effort live physical footprint of `pid` (Linux `/proc/<pid>/status` `VmRSS` plus
+/// Best-effort live physical footprint of `pid` (macOS `phys_footprint`; Linux `/proc/<pid>/status` `VmRSS` plus
 /// AMD/DRM `drm-resident-gtt`/`drm-resident-vram` from `/proc/<pid>/fdinfo/*` plus `MAP_SHARED`
 /// `.gguf` mappings from `/proc/<pid>/maps`), used so already-wired GPU/unified memory (including
 /// ROCm GTT allocations that do not appear in `VmRSS`) and shared page-cache mappings are not
@@ -994,7 +994,43 @@ fn live_pid_rss_bytes(pid: u32) -> usize {
         rss.saturating_add(drm_bytes)
             .saturating_add(shared_gguf_bytes)
     }
-    #[cfg(not(target_os = "linux"))]
+    // macOS: the physical footprint, which holds the Metal memory that RSS does not show.
+    #[cfg(target_os = "macos")]
+    {
+        let Some(pid) = libc::c_int::try_from(pid).ok().filter(|&p| p > 0) else {
+            return 0;
+        };
+        // SAFETY: proc_pid_rusage fills the v4 record it is given.
+        let mut ri: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            libc::proc_pid_rusage(
+                pid,
+                libc::RUSAGE_INFO_V4,
+                (&mut ri as *mut libc::rusage_info_v4).cast::<libc::rusage_info_t>(),
+            )
+        };
+        if rc == 0 {
+            return ri.ri_phys_footprint.max(ri.ri_resident_size) as usize;
+        }
+        // Another account's process: the task record still gives its resident size.
+        let mut info = std::mem::MaybeUninit::<libc::proc_taskinfo>::uninit();
+        let size = std::mem::size_of::<libc::proc_taskinfo>() as libc::c_int;
+        // SAFETY: libproc fills an aligned proc_taskinfo; only a whole one is read.
+        unsafe {
+            let n = libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDTASKINFO,
+                0,
+                info.as_mut_ptr().cast(),
+                size,
+            );
+            if n != size {
+                return 0;
+            }
+            info.assume_init().pti_resident_size as usize
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = pid;
         0
@@ -2004,6 +2040,16 @@ mod tests {
             available_bytes: available_gib * GIB,
             swap_used_bytes: swap_used_gib * GIB,
         }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_process_that_holds_memory_reports_at_least_that_much() {
+        const HELD: usize = 256 << 20;
+        // Written, not only reserved, so that every page is really taken.
+        let held = std::hint::black_box(vec![1u8; HELD]);
+        let seen = live_pid_rss_bytes(std::process::id());
+        assert!(seen >= held.len(), "{seen} < {}", held.len());
     }
 
     fn temp_ledger(name: &str) -> PathBuf {
