@@ -28,9 +28,9 @@ weights. Per issue #52 triage, a valid negative result completes the bounty.
 | machine | AMD64 |
 | processor | Intel64 Family 6 Model 94 Stepping 3, GenuineIntel |
 | python | 3.12.8 |
-| commit | `94e8732` (dirty=False) |
+| commit | `3e84c37` (dirty=False) |
 | seed / trials | 1346 / 5 |
-| elapsed_ms | 131.2 |
+| elapsed_ms | 142.413 |
 
 ## Classifier results (measured, synthetic telemetry)
 
@@ -65,6 +65,6 @@ false-streaming 40 heads (rate 0.200).
 
 - Synthetic per-head access telemetry, not real attention weights from a Zen checkpoint.
 - No 4B/9B/27B model matrix, no 20-turn coding-agent benchmark, no GPU/NPU timing, memory or energy.
-- `cache_selection.rs` integration uses `context_lens` and a uniform old-key proxy, not measured head attention.
+- Production classifier/paged-attention integration code is not shipped (removed per 2026-12-28 review); this record evaluates the threshold rule on synthetic telemetry only.
 - Result is a **negative result** for the threshold heuristic as a universal rule; per-model offline
   calibration on train/held-out splits remains required before any production eviction path.
