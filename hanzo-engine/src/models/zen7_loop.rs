@@ -320,15 +320,28 @@ pub(crate) fn default_zen7_35b_config(weights_file: String) -> LoopConfig {
     }
 }
 
+/// Whether there is something at `path`. A dangling link or a directory is there, so loading it
+/// fails with the reason instead of passing for a model without a loop.
+pub(crate) fn present(path: &Path) -> Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => hanzo_ml::bail!("zen7 loop {}: {e}", path.display()),
+    }
+}
+
 /// Discover a sibling `zen7_loop` config in `dir` for checkpoints without an embedded config
 /// (e.g., GGUF):
 /// 1. `dir/config.json["zen7_loop"]`,
 /// 2. `dir/zen7_loop.json`,
 /// 3. Zen 7 35B default schema when `dir/zen7_loop_weights.safetensors` sits beside a 40-layer,
 ///    256-expert model.
+///
+/// `None` only when none of these is there. A file that is there and cannot be read or parsed, or
+/// default weights beside a model of another shape, is an error.
 pub(crate) fn discover_in_dir(dir: &Path, shape: &Shape) -> Result<Option<LoopConfig>> {
     let config_json = dir.join("config.json");
-    if config_json.is_file() {
+    if present(&config_json)? {
         let raw = read_text(&config_json).map_err(|e| {
             hanzo_ml::Error::Msg(format!("zen7 loop config {}: {e}", config_json.display()))
         })?;
@@ -349,7 +362,7 @@ pub(crate) fn discover_in_dir(dir: &Path, shape: &Shape) -> Result<Option<LoopCo
     }
 
     let sidecar_json = dir.join("zen7_loop.json");
-    if sidecar_json.is_file() {
+    if present(&sidecar_json)? {
         let raw = read_text(&sidecar_json).map_err(|e| {
             hanzo_ml::Error::Msg(format!("zen7 loop config {}: {e}", sidecar_json.display()))
         })?;
@@ -359,10 +372,16 @@ pub(crate) fn discover_in_dir(dir: &Path, shape: &Shape) -> Result<Option<LoopCo
         return Ok(Some(cfg));
     }
 
-    if dir.join("zen7_loop_weights.safetensors").is_file()
-        && shape.layers == 40
-        && shape.experts == 256
-    {
+    let weights = dir.join("zen7_loop_weights.safetensors");
+    if present(&weights)? {
+        if shape.layers != 40 || shape.experts != 256 {
+            hanzo_ml::bail!(
+                "zen7 loop {}: no zen7_loop config names it, and the default schema is for 40 layers and 256 experts, not {} and {}",
+                weights.display(),
+                shape.layers,
+                shape.experts
+            );
+        }
         return Ok(Some(default_zen7_35b_config(
             "zen7_loop_weights.safetensors".into(),
         )));
@@ -442,17 +461,20 @@ pub(crate) fn discover_for_weights_file(
 
 impl Zen7Loop {
     /// Loads and validates `path` (names, dtypes, shapes, the closed set of tensors, and the
-    /// recorded SHA-256 when the config carries one) onto `device`.
+    /// recorded SHA-256 when the config carries one) onto `device`. An error names `path`.
     pub(crate) fn load(
         path: &Path,
         cfg: &LoopConfig,
         shape: Shape,
         device: &Device,
     ) -> Result<Self> {
+        Self::read(path, cfg, shape, device)
+            .map_err(|e| hanzo_ml::Error::Msg(format!("zen7 loop {}: {e}", path.display())))
+    }
+
+    fn read(path: &Path, cfg: &LoopConfig, shape: Shape, device: &Device) -> Result<Self> {
         cfg.check(&shape)?;
-        let bytes = hanzo_quant::pinned::read(path).map_err(|e| {
-            hanzo_ml::Error::Msg(format!("zen7 loop weights {}: {e}", path.display()))
-        })?;
+        let bytes = hanzo_quant::pinned::read(path).map_err(hanzo_ml::Error::msg)?;
         let sha256 = hex(&Sha256::digest(&bytes));
         if let Some(want) = &cfg.sha256 {
             if !want.eq_ignore_ascii_case(&sha256) {

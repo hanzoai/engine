@@ -759,13 +759,15 @@ fn resolve_pass_limits(has_loop_weights: bool) -> Result<Limits> {
 }
 
 /// Whether `cfg` declares a `zen7_loop` block whose weights file is present beside `weights`.
-fn has_loop_weights(cfg: &crate::models::zen6::Config, weights: &[std::path::PathBuf]) -> bool {
-    cfg.zen7_loop.as_ref().is_some_and(|lc| {
-        weights
-            .first()
-            .and_then(|w| w.parent())
-            .is_some_and(|dir| dir.join(&lc.weights_file).is_file())
-    })
+fn has_loop_weights(
+    cfg: &crate::models::zen6::Config,
+    weights: &[std::path::PathBuf],
+) -> Result<bool> {
+    let dir = weights.first().and_then(|w| w.parent());
+    match (&cfg.zen7_loop, dir) {
+        (Some(lc), Some(dir)) => crate::models::zen7_loop::present(&dir.join(&lc.weights_file)),
+        _ => Ok(false),
+    }
 }
 
 /// The hybrid cache: one pool per gated delta-net layer (f32 state, conv history in `dtype`),
@@ -842,7 +844,7 @@ impl ModelWeights {
             mapper,
             attention_mechanism,
             dtype,
-            resolve_pass_limits(has_loop_weights(cfg, weights))?,
+            resolve_pass_limits(has_loop_weights(cfg, weights)?)?,
         )
     }
 
@@ -865,7 +867,7 @@ impl ModelWeights {
             mapper,
             attention_mechanism,
             dtype,
-            resolve_pass_limits(has_loop_weights(cfg, weights))?,
+            resolve_pass_limits(has_loop_weights(cfg, weights)?)?,
             adapter_layers,
         )
     }
@@ -2041,17 +2043,14 @@ impl ModelWeights {
     ///
     /// Returns `Ok(false)` when single-pass (`limits.max <= 1`, zero overhead), `Ok(true)` when a
     /// loop sidecar is loaded and its per-pass KV/QSA/GDN banks are wired, or `Err` when multi-pass
-    /// was requested without a valid sidecar.
+    /// was requested without a valid sidecar, or when a loop file is there and cannot be read or
+    /// validated.
     pub fn attach_loop_from_dir(&mut self, dir: &std::path::Path) -> Result<bool> {
-        let has_sidecar = self
-            .gguf_loop_shape()
-            .ok()
-            .and_then(|shape| {
-                crate::models::zen7_loop::discover_in_dir(dir, &shape)
-                    .ok()
-                    .flatten()
-            })
-            .is_some_and(|lc| dir.join(&lc.weights_file).is_file());
+        let shape = self.gguf_loop_shape()?;
+        let has_sidecar = match crate::models::zen7_loop::discover_in_dir(dir, &shape)? {
+            Some(lc) => crate::models::zen7_loop::present(&dir.join(&lc.weights_file))?,
+            None => false,
+        };
         let limits = resolve_pass_limits(has_sidecar)?;
         self.attach_loop_from_dir_with_limits(dir, limits)
     }
@@ -7078,6 +7077,134 @@ pub(crate) mod tests {
             .unwrap()
             .to_string();
         assert!(err.contains("holds cache for 9"), "{err}");
+        Ok(())
+    }
+
+    /// A loop directory for the tiny GGUF: `files` by name, and the loop block and weights they
+    /// are made from.
+    fn loop_dir(files: &[(&str, &[u8])]) -> Result<tempfile::TempDir> {
+        let dir = tempfile::tempdir().map_err(hanzo_ml::Error::msg)?;
+        for (name, bytes) in files {
+            std::fs::write(dir.path().join(name), bytes).map_err(hanzo_ml::Error::msg)?;
+        }
+        Ok(dir)
+    }
+
+    fn gguf_loop_fixture() -> (serde_json::Value, Vec<u8>) {
+        let mut lc = loop_fixture::cfg(3, (2, 4), &[3]);
+        lc.pass_bias_shape = vec![2, 2, EXPERTS];
+        let shape = LoopShape {
+            streams: STREAMS,
+            hidden: HIDDEN,
+            layers: 4,
+            experts: EXPERTS,
+        };
+        let weights = loop_fixture::file(&lc, &shape, false);
+        (serde_json::json!(lc), weights)
+    }
+
+    const LOOP_WEIGHTS: &str = "zen7_loop_weights.safetensors";
+
+    /// The error of attaching the loop of `dir` to the tiny GGUF, as a load does.
+    fn attach_error(dir: &std::path::Path) -> Result<String> {
+        let mut m = model(&gguf(73)?)?;
+        let err = m.attach_loop_from_dir(dir).expect_err("refused");
+        Ok(err.to_string())
+    }
+
+    #[test]
+    fn gguf_loop_bad_token_gate_fails_to_load() -> Result<()> {
+        let (block, weights) = gguf_loop_fixture();
+        for (gate, file, reason) in [
+            (serde_json::json!({"mode": "token"}), "config.json", "token"),
+            (
+                serde_json::json!({"mode": "scalar", "size": 2}),
+                "config.json",
+                "size",
+            ),
+            (
+                serde_json::json!({"mode": "group", "group": 3}),
+                LOOP_WEIGHTS,
+                "token_gate.group",
+            ),
+            (
+                serde_json::json!({"mode": "scalar"}),
+                LOOP_WEIGHTS,
+                "missing zen7_loop.token_gate.1.",
+            ),
+        ] {
+            let mut block = block.clone();
+            block["token_gate"] = gate;
+            let config = serde_json::json!({ "zen7_loop": block }).to_string();
+            let dir = loop_dir(&[("config.json", config.as_bytes()), (LOOP_WEIGHTS, &weights)])?;
+            let err = attach_error(dir.path())?;
+            assert!(err.contains(file) && err.contains(reason), "{err}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn gguf_loop_malformed_config_fails_to_load() -> Result<()> {
+        let (block, weights) = gguf_loop_fixture();
+        let config = serde_json::json!({ "zen7_loop": block }).to_string();
+        let short =
+            serde_json::json!({ "zen7_loop": { "weights_file": LOOP_WEIGHTS } }).to_string();
+        for (name, text) in [
+            ("config.json", "{"),
+            ("config.json", short.as_str()),
+            ("zen7_loop.json", "{"),
+        ] {
+            let dir = loop_dir(&[(name, text.as_bytes()), (LOOP_WEIGHTS, &weights)])?;
+            let err = attach_error(dir.path())?;
+            assert!(err.contains(name), "{err}");
+            // The config alone is enough: it is there and cannot be read.
+            let dir = loop_dir(&[(name, text.as_bytes())])?;
+            assert!(attach_error(dir.path())?.contains(name));
+        }
+        // Weights that are not a safetensors file, and weights no config names on this shape.
+        let dir = loop_dir(&[("config.json", config.as_bytes()), (LOOP_WEIGHTS, b"no")])?;
+        assert!(attach_error(dir.path())?.contains(LOOP_WEIGHTS));
+        let dir = loop_dir(&[(LOOP_WEIGHTS, &weights)])?;
+        let err = attach_error(dir.path())?;
+        assert!(
+            err.contains(LOOP_WEIGHTS) && err.contains("default schema"),
+            "{err}"
+        );
+        // Weights that are there and unreadable: a directory, and a link to nothing.
+        let dir = loop_dir(&[("config.json", config.as_bytes())])?;
+        let path = dir.path().join(LOOP_WEIGHTS);
+        std::fs::create_dir(&path).map_err(hanzo_ml::Error::msg)?;
+        assert!(attach_error(dir.path())?.contains(LOOP_WEIGHTS));
+        #[cfg(unix)]
+        {
+            std::fs::remove_dir(&path).map_err(hanzo_ml::Error::msg)?;
+            std::os::unix::fs::symlink(dir.path().join("gone"), &path)
+                .map_err(hanzo_ml::Error::msg)?;
+            assert!(attach_error(dir.path())?.contains(LOOP_WEIGHTS));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn gguf_loop_absent_loads_at_one_pass() -> Result<()> {
+        let bytes = gguf(73)?;
+        let stock = passes_logits(&model(&bytes)?, &LOOP_TOKS, &[7], &[])?;
+        let (block, _) = gguf_loop_fixture();
+        let declared = serde_json::json!({ "zen7_loop": block }).to_string();
+        for files in [
+            vec![],
+            vec![("config.json", "{}")],
+            vec![("config.json", r#"{"zen7_loop": null}"#)],
+            // A block whose weights file is not there.
+            vec![("config.json", declared.as_str())],
+        ] {
+            let files: Vec<_> = files.iter().map(|(n, t)| (*n, t.as_bytes())).collect();
+            let dir = loop_dir(&files)?;
+            let mut m = model(&bytes)?;
+            assert!(!m.attach_loop_from_dir(dir.path())?);
+            assert!(m.recurrence_limits().is_none());
+            assert_eq!(passes_logits(&m, &LOOP_TOKS, &[7], &[])?, stock);
+        }
         Ok(())
     }
 
