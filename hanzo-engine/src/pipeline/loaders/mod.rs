@@ -3,6 +3,7 @@ pub(crate) mod auto_device_map;
 mod diffusion_loaders;
 mod embedding_loaders;
 mod multimodal_loaders;
+mod nomic_bert_loader;
 mod normal_loaders;
 pub use auto_device_map::AutoDeviceMapParams;
 use auto_device_map::NonMappedSubModel;
@@ -39,11 +40,12 @@ pub use multimodal_loaders::{
     Qwen3_5Loader, Qwen3_5MoeLoader, VLlama4Loader, VLlamaLoader, VoxtralLoader,
 };
 
+pub use nomic_bert_loader::NomicBertLoader;
+
 pub use embedding_loaders::{
     AutoEmbeddingLoader, BertLoader, EmbeddingGemma2Loader, EmbeddingGemmaLoader,
     EmbeddingLoaderType, EmbeddingModel, EmbeddingModelLoader, EmbeddingModule,
-    EmbeddingModulePaths, EmbeddingModuleType, NomicBertLoader, Qwen3EmbeddingLoader,
-    XLMRobertaLoader,
+    EmbeddingModulePaths, EmbeddingModuleType, Qwen3EmbeddingLoader, XLMRobertaLoader,
 };
 
 pub use animation_loaders::{
