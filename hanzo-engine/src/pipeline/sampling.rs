@@ -757,62 +757,34 @@ pub(crate) fn can_batch_sample_on_metal(
     if seqs.is_empty() || seqs.len() != results.len() {
         return false;
     }
-    let mut expected_device: Option<hanzo_ml::Device> = None;
-    let mut expected_dtype: Option<DType> = None;
-    let mut expected_vocab: Option<usize> = None;
-    let mut max_topk = 1usize;
-
+    let Some(ForwardInputsResult::CausalGeneration { logits: first }) = &results[0] else {
+        return false;
+    };
+    let first_dev = first.device();
+    let first_dtype = first.dtype();
+    if !first_dev.is_metal() || !matches!(first_dtype, DType::F32 | DType::BF16 | DType::F16) {
+        return false;
+    }
+    let Some(first_vocab) = single_row_vocab(first) else {
+        return false;
+    };
     for (seq, res) in seqs.iter().zip(results.iter()) {
         let Some(ForwardInputsResult::CausalGeneration { logits }) = res else {
             return false;
         };
-        if !logits.device().is_metal() {
-            return false;
-        }
-        let dtype = logits.dtype();
-        if !matches!(dtype, DType::F32 | DType::BF16 | DType::F16) {
-            return false;
-        }
-        let Some(vocab) = single_row_vocab(logits) else {
-            return false;
-        };
-        if let Some(ref dev) = expected_device {
-            if !logits.device().same_device(dev) {
-                return false;
-            }
-        } else {
-            expected_device = Some(logits.device().clone());
-        }
-        if let Some(dt) = expected_dtype {
-            if dt != dtype {
-                return false;
-            }
-        } else {
-            expected_dtype = Some(dtype);
-        }
-        if let Some(v) = expected_vocab {
-            if v != vocab {
-                return false;
-            }
-        } else {
-            expected_vocab = Some(vocab);
-        }
-        if seq.forced_token().is_some() {
-            return false;
-        }
-        if matches!(seq.recognizer, SequenceRecognizer::Llguidance(_)) && seq.grammar_binds() {
-            return false;
-        }
         let sampler = seq.sampler();
-        if !sampler.can_batch_sample_on_device(seq.return_logprobs()) {
+        if !logits.device().same_device(first_dev)
+            || logits.dtype() != first_dtype
+            || single_row_vocab(logits) != Some(first_vocab)
+            || seq.forced_token().is_some()
+            || (matches!(seq.recognizer, SequenceRecognizer::Llguidance(_)) && seq.grammar_binds())
+            || !sampler.can_batch_sample_on_metal_device(seq.return_logprobs())
+            || (sampler.has_sparse_penalties() && seq.get_toks().is_empty())
+        {
             return false;
-        }
-        if !sampler.is_argmax() {
-            max_topk = max_topk.max(sampler.top_k() as usize);
         }
     }
-
-    max_topk <= crate::sampler_metal::METAL_BATCHED_TOPK_MAX_K
+    true
 }
 
 #[cfg(not(feature = "metal"))]
@@ -842,37 +814,32 @@ fn try_sample_batch_on_metal(
         return Ok(None);
     };
     for (seq, logits) in seqs.iter().zip(logits_seq.iter()) {
+        let sampler = seq.sampler();
         if !logits.device().same_device(first_dev)
             || logits.dtype() != first_dtype
             || single_row_vocab(logits) != Some(vocab)
             || seq.forced_token().is_some()
             || (matches!(seq.recognizer, SequenceRecognizer::Llguidance(_)) && seq.grammar_binds())
-            || !seq
-                .sampler()
-                .can_batch_sample_on_device(seq.return_logprobs())
+            || !sampler.can_batch_sample_on_metal_device(seq.return_logprobs())
+            || (sampler.has_sparse_penalties() && seq.get_toks().is_empty())
         {
             return Ok(None);
         }
     }
 
-    let logits_2d = if logits_seq.len() == 1 {
-        logits_seq[0].reshape((1, vocab))?
-    } else {
-        let rows: Vec<Tensor> = logits_seq
-            .iter()
-            .map(|t| t.reshape((1, vocab)))
-            .collect::<Result<Vec<_>>>()?;
-        Tensor::cat(&rows, 0)?
-    };
-
     let sampler_arcs: Vec<Arc<crate::sampler::Sampler>> =
         seqs.iter().map(|s| s.sampler()).collect();
     let sampler_refs: Vec<&crate::sampler::Sampler> =
         sampler_arcs.iter().map(|s| s.as_ref()).collect();
+    let contexts: Vec<&[u32]> = seqs.iter().map(|s| s.get_toks()).collect();
     let rngs: Vec<Arc<std::sync::Mutex<Isaac64Rng>>> = seqs.iter().map(|s| s.rng(rng)).collect();
 
-    let Some(sampled) =
-        crate::sampler::Sampler::sample_batched_on_metal(&sampler_refs, &logits_2d, &rngs)?
+    let Some(sampled) = crate::sampler::Sampler::sample_batched_on_metal_with_contexts(
+        &sampler_refs,
+        logits_seq,
+        &contexts,
+        &rngs,
+    )?
     else {
         return Ok(None);
     };
@@ -1036,7 +1003,14 @@ pub async fn sample_sequence(
     sample_speculative: bool,
     multiple_sequences: bool,
 ) -> Result<Logprobs> {
-    let logits = logits.squeeze(0)?.squeeze(0)?.to_dtype(DType::F32)?;
+    let logits = logits.squeeze(0)?.squeeze(0)?;
+    let logits = if logits.device().is_metal()
+        && matches!(logits.dtype(), DType::F32 | DType::F16 | DType::BF16)
+    {
+        logits
+    } else {
+        logits.to_dtype(DType::F32)?
+    };
 
     // The engine is closing the think block: its token, not the model's draw.
     if let Some(token) = seq.forced_token() {
@@ -1105,7 +1079,13 @@ pub async fn sample_sequence(
     };
     let second_logprobs_response = match bias_if_not_allowed {
         Some(acc) => {
-            let new_logits = (&logits + Tensor::from_slice(&acc, acc.len(), logits.device())?)?;
+            let logits_f32 = if logits.dtype() == DType::F32 {
+                logits
+            } else {
+                logits.to_dtype(DType::F32)?
+            };
+            let new_logits =
+                (&logits_f32 + Tensor::from_slice(&acc, acc.len(), logits_f32.device())?)?;
 
             let ctx_clone = seq.get_toks().to_vec();
             let rng_clone = rng.clone();

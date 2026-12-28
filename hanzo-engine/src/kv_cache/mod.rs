@@ -1402,6 +1402,7 @@ impl<T: CacheManagerMixin + MetadataMixin + ?Sized> CacheManager<T> for HybridCa
 
         // Attention layers' and side K/V caches still need batching.
         for layer_idx in 0..hybrid_cache.caches.len() {
+            let past_stock = hybrid_cache.past_stock_layers(layer_idx);
             let layer_cache = hybrid_cache.caches.get_mut(layer_idx).unwrap();
 
             if let HybridLayerCache::Attention(kv_cache) = layer_cache {
@@ -1443,6 +1444,8 @@ impl<T: CacheManagerMixin + MetadataMixin + ?Sized> CacheManager<T> for HybridCa
                 let mut k_tensors = Vec::new();
                 let mut v_tensors = Vec::new();
                 let mut template_cache: Option<KvCache> = None;
+                // The tokens each row's cache has seen.
+                let mut seen = Vec::with_capacity(seqs.len());
 
                 for seq in seqs.iter_mut() {
                     let seq_cache = if modify_draft_cache {
@@ -1450,6 +1453,8 @@ impl<T: CacheManagerMixin + MetadataMixin + ?Sized> CacheManager<T> for HybridCa
                     } else {
                         seq.normal_cache()
                     };
+                    let held = seq_cache.get(layer_idx).and_then(Option::as_ref);
+                    seen.push(held.map_or(0, KvCache::current_seq_len));
                     if let Some(Some(ref kv)) = seq_cache.get(layer_idx) {
                         if template_cache.is_none() {
                             template_cache = Some(kv.clone());
@@ -1459,6 +1464,14 @@ impl<T: CacheManagerMixin + MetadataMixin + ?Sized> CacheManager<T> for HybridCa
                             v_tensors.push(v);
                         }
                     }
+                }
+
+                // A sliding bank keeps one token count for the batch: rows that saw different
+                // counts would be read at row 0's, or not concatenate. Emptied, the forward
+                // refuses them.
+                if past_stock && kv_cache.is_rotating() && seen.windows(2).any(|w| w[0] != w[1]) {
+                    kv_cache.reset();
+                    continue;
                 }
 
                 if !k_tensors.is_empty() {

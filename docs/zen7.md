@@ -40,14 +40,115 @@ Engine #263, #264, #269. The core span, layers 12-27, re-runs up to 3 passes.
 
 - Four cross-pass mixers before layers 15, 19, 23, 27.
 - A per-pass router bias, `pass_bias`, added to the span layers' router logits on passes >= 1.
-- Per-pass KV, QSA and GDN state: each pass owns its caches.
+- Per-pass KV, QSA and GDN state: each pass owns its caches, unless the checkpoint asks for K/V
+  sharing (below).
 - Weights: `zen7_loop_weights.safetensors`; config: `config.json["zen7_loop"]`
   (`weights_file`, `num_passes`, `core_start`, `core_end`, `mixer_layers`, `pass_bias_shape`).
 - Default passes is **1**: no loop, bit-exact with the stock network (`--num-loops`, default 1).
   Requests may ask for fewer passes than the server's cap, never more.
 - `auto` is refused. Passes are an explicit count.
+- `token_gate` (optional) gates what each pass writes; see below.
 - Contrastive decoding across passes (`loop_cd_omega`) is not implemented; a checkpoint that sets
   it non-zero is refused.
+
+### Per-token write gates
+
+Optional. `config.json["zen7_loop"]["token_gate"]` is `{"mode": "scalar"}`, `{"mode": "stream"}`
+or `{"mode": "group", "group": G}`, with `G` a divisor of the hidden size. For each pass `p >= 1`
+and token `t`, with `s_raw` the exit state of the span on that pass, over `n` streams of `h`
+channels:
+
+```text
+x = RMSNorm_p(s_raw)                x / rms(x) * (1 + norm_p) per stream
+g = sigmoid(w_p . x + b_p)          one value per gated block, the dot over that block
+s_p = s_{p-1} + g * (s_raw - s_{p-1})
+```
+
+| mode | block a gate reads and writes | `w_p`, `norm_p` | `b_p` |
+|---|---|---|---|
+| `scalar` | the whole token | `[n, h]` | `[1]` |
+| `stream` | one stream | `[n, h]` | `[n]` |
+| `group` | `G` consecutive channels of one stream | `[n, h]` | `[n, h / G]` |
+
+The tensors are `zen7_loop.token_gate.<p>.{norm,weight,bias}` (F32) in the loop weights file, for
+every `p` in `1..num_passes`; passes beyond the trained ones use the deepest gate. A missing,
+misshapen, non-finite or undeclared gate tensor is refused at load. Pass 0 has no gate, so one pass
+is unchanged, and without the field a pass writes `s_raw` itself. The next pass enters from `s_p`,
+and the convergence measures behind halting compare gated states: a gate near zero reads as
+converged.
+
+### Before gate weights are served
+
+No checkpoint ships gates yet. None of the following has been run: the gates are tested on the CPU
+alone.
+
+- Early halting (`auto`, adaptive) is disabled when gates exist, or shown safe. Each pass has its
+  own gate, so a shut pass-1 gate can halt before an open pass-2 gate, and only the last tokens are
+  measured.
+- On Metal and on CUDA:
+  - gated output against the CPU for BF16, F16 and quantized weights, in all three modes, at 3 and
+    9 passes, with prefill below and above 64 tokens;
+  - the decode graph against eager, with batched and mixed pass counts;
+  - repeated long prefills for determinism (on Metal with and without the synchronize after the
+    gate);
+  - prefill and decode latency, and peak memory.
+
+### K/V sharing across passes
+
+Opt-in, per checkpoint, in `zen7_loop`. With both fields absent every pass owns a full bank, as
+above.
+
+```json
+"kv_share": {"window": 128},
+"index_reuse": true
+```
+
+A query at position `t` on pass `p >= 1`, in an attention layer `l` of the span, takes keys and
+values from two parts under one softmax:
+
+- global: pass 0's K/V of layer `l` at positions `<= t`;
+- local: pass `p`'s own K/V of layer `l` at positions in `(t - window, t]`.
+
+These are this engine's definitions:
+
+- The two parts are concatenated. A position in both is scored twice, once with each pass's K/V,
+  with no merging, gate or re-weighting.
+- The current token is in both parts. Both parts are causal.
+- The global part is sparse as pass 0 is: every position up to `t` while no more key groups are
+  visible than the indexer keeps, else the selected groups and `t`'s open group. The local part is
+  always dense.
+- `index_reuse: true` ranks with pass 0's indexer queries, so pass `p` runs no indexer. The
+  selection is ranked once per forward and layer, from pass 0's queries and compressed keys, and
+  every further pass uses it. `index_reuse: false` projects pass `p`'s own queries and ranks pass
+  0's compressed keys with them. `index_reuse` without `kv_share` is refused.
+- Pass `p` writes no index entries. Its K/V bank of a span attention layer is a sliding cache of at
+  most `window` positions, which each sequence carries with it.
+- Gated delta-net layers keep independent state per pass.
+- `token_gate` reads and mixes exit states only, never K/V. Sharing changes what a later pass
+  computes, so the gate sees a different `s_raw`, by the same rule.
+- `window` must be at least 1. An unknown key inside `kv_share` is an error.
+
+Memory per extra pass, for `A` span attention layers, `K` K/V heads of width `D`, `I` indexer
+width and `b` bytes per element: independent banks hold `A * (2 * K * D + 2 * I) * b` bytes per
+token; shared banks hold at most `A * 2 * K * D * b * window` bytes per sequence, whatever its
+length.
+
+Not supported yet, and refused: paged attention, the unlimited QSA sliding window, training
+attention, and eager batches whose rows are padded or at different positions. A batch whose rows'
+pass banks have seen different counts is refused too. A prefix-cache hit is taken as a miss when a
+pass bank the request reads does not hold the prefix, or would have to be cut after it slid. Unknown
+keys in `zen7_loop` are a load error.
+
+Before a `kv_share` checkpoint is served, run these on Metal, and on CUDA through the job queue,
+with paged attention off and the engine revision pinned:
+
+- prefill and decode parity, quantized and BF16;
+- prefix-cache hits across changes of pass count;
+- concurrent batches;
+- speculative rollback;
+- a long-context memory check.
+
+None of them has been run.
 
 ## Quant variants
 

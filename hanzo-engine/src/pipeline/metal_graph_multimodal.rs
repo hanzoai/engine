@@ -10,8 +10,9 @@ use hanzo_ml::{Device, Tensor, Var};
 use tracing::{info, warn};
 
 use crate::pipeline::metal_graph::{
-    metal_decode_graphs_enabled, run_in_metal_graph_batch, MetalDecodeGraphKey,
-    MetalDecodeGraphMetadataBuffers, METAL_DECODE_GRAPH_CACHE_CAPACITY,
+    metal_decode_graphs_enabled, run_in_metal_graph_batch, unpaged_metal_graph_batch_enabled,
+    MetalDecodeGraphKey, MetalDecodeGraphMetadataBuffers,
+    DEFAULT_METAL_GRAPH_MAX_COMPUTE_PER_BUFFER, METAL_DECODE_GRAPH_CACHE_CAPACITY,
 };
 use crate::pipeline::text_models_inputs_processor::{FlashParams, PagedAttentionInputMetadata};
 use crate::pipeline::{
@@ -45,61 +46,16 @@ pub(crate) fn multimodal_metal_decode_graph_eligible(
     unique_device_count <= 1 && model_supports_metal_graphs
 }
 
-/// Safe pipelined command-buffer dispatch budget for unpaged Metal multimodal decode graphs.
-///
-/// Full 24+ layer VLM decode emits ~700+ Metal dispatches per token. Holding all of them inside
-/// `hanzo-ml`'s 4096-dispatch graph command buffer delays GPU start until the entire forward
-/// finishes encoding (~4.5 ms idle bubble on M1 Max, dropping Zen 6 Nano 0.8B BF16 from
-/// ~103 tok/s to ~78 tok/s). Using a pipelined 64-dispatch budget overlaps CPU encoding with
-/// GPU execution and flushes the tail buffer cleanly at scope exit (+6.2% decode tok/s on M1 Max,
-/// 2.6x lower variance). Overridable via `METAL_GRAPH_MAX_COMPUTE_PER_BUFFER` (`1..=128` enables
-/// with a custom budget; `0` or `>128` disables unpaged Metal graph batching).
-pub(crate) const DEFAULT_UNPAGED_METAL_GRAPH_MAX_COMPUTE_PER_BUFFER: usize = 64;
+/// Re-export of [`DEFAULT_METAL_GRAPH_MAX_COMPUTE_PER_BUFFER`] for multimodal callers/tests.
+#[allow(dead_code)]
+pub(crate) const DEFAULT_UNPAGED_METAL_GRAPH_MAX_COMPUTE_PER_BUFFER: usize =
+    DEFAULT_METAL_GRAPH_MAX_COMPUTE_PER_BUFFER;
 
-/// Ensures `METAL_GRAPH_MAX_COMPUTE_PER_BUFFER` defaults to the pipelined `64`-dispatch budget
-/// before `Device::new_metal(...)` initializes `hanzo-ml`'s `Commands`, unless the caller has
-/// explicitly configured `METAL_GRAPH_MAX_COMPUTE_PER_BUFFER`.
+/// Re-export of [`crate::pipeline::metal_graph::init_default_metal_graph_compute_budget`] for
+/// existing call sites (`utils/debug.rs`, `topology/mod.rs`).
 #[cfg(not(test))]
 pub(crate) fn init_default_metal_graph_compute_budget() {
-    static INIT: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-    INIT.get_or_init(|| {
-        let needs_default = match std::env::var("METAL_GRAPH_MAX_COMPUTE_PER_BUFFER") {
-            Err(_) => true,
-            Ok(v) => v.trim().is_empty(),
-        };
-        if needs_default {
-            std::env::set_var(
-                "METAL_GRAPH_MAX_COMPUTE_PER_BUFFER",
-                DEFAULT_UNPAGED_METAL_GRAPH_MAX_COMPUTE_PER_BUFFER.to_string(),
-            );
-        }
-    });
-}
-
-/// Returns whether unpaged multimodal decode (default on Apple Silicon when PagedAttention is
-/// off) should enter a `MetalGraphBatchGuard` scope.
-///
-/// Defaults to enabled with the pipelined `64`-dispatch command-buffer budget unless
-/// `METAL_GRAPH_MAX_COMPUTE_PER_BUFFER` is explicitly set to `0` or `>128`.
-fn unpaged_metal_graph_batch_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        parse_unpaged_metal_graph_batch_cap(
-            std::env::var("METAL_GRAPH_MAX_COMPUTE_PER_BUFFER")
-                .ok()
-                .as_deref(),
-        )
-    })
-}
-
-fn parse_unpaged_metal_graph_batch_cap(raw: Option<&str>) -> bool {
-    match raw.map(str::trim) {
-        None | Some("") => true,
-        Some(v) => v
-            .parse::<usize>()
-            .ok()
-            .is_some_and(|cap| (1..=128).contains(&cap)),
-    }
+    crate::pipeline::metal_graph::init_default_metal_graph_compute_budget();
 }
 
 /// Attempts to satisfy a multimodal text-decode step (`pixel_values.is_none()`) via the Metal
@@ -299,9 +255,9 @@ where
         .with_recurrent_pool_gen(pool_gen);
     let mut state = state_mutex.lock().expect("Metal graph mutex poisoned");
     // Drop cached entries tied to a reallocated recurrent pool generation.
-    state
-        .entries
-        .retain(|entry| entry.key.recurrent_pool_gen() == pool_gen);
+    state.entries.retain(|entry| {
+        entry.key.recurrent_pool_gen() == pool_gen && entry.key.kv_generation == key.kv_generation
+    });
     if state.disabled {
         return Ok(None);
     }
@@ -723,20 +679,23 @@ mod tests {
 
     #[test]
     fn multimodal_metal_decode_graph_unpaged_cap_defaults_to_pipelined_budget() {
+        use crate::pipeline::metal_graph::parse_unpaged_metal_graph_batch_cap;
         assert_eq!(
             super::DEFAULT_UNPAGED_METAL_GRAPH_MAX_COMPUTE_PER_BUFFER,
             64
         );
-        assert!(super::parse_unpaged_metal_graph_batch_cap(None));
-        assert!(super::parse_unpaged_metal_graph_batch_cap(Some("")));
-        assert!(super::parse_unpaged_metal_graph_batch_cap(Some("   ")));
-        assert!(!super::parse_unpaged_metal_graph_batch_cap(Some("0")));
-        assert!(!super::parse_unpaged_metal_graph_batch_cap(Some("4096")));
-        assert!(!super::parse_unpaged_metal_graph_batch_cap(Some("256")));
-        assert!(!super::parse_unpaged_metal_graph_batch_cap(Some("invalid")));
-        assert!(super::parse_unpaged_metal_graph_batch_cap(Some("64")));
-        assert!(super::parse_unpaged_metal_graph_batch_cap(Some("100")));
-        assert!(super::parse_unpaged_metal_graph_batch_cap(Some("128")));
+        assert!(parse_unpaged_metal_graph_batch_cap(None, None));
+        assert!(parse_unpaged_metal_graph_batch_cap(Some(""), None));
+        assert!(parse_unpaged_metal_graph_batch_cap(Some("   "), None));
+        assert!(!parse_unpaged_metal_graph_batch_cap(Some("0"), None));
+        assert!(!parse_unpaged_metal_graph_batch_cap(Some("4096"), None));
+        assert!(!parse_unpaged_metal_graph_batch_cap(Some("256"), None));
+        assert!(!parse_unpaged_metal_graph_batch_cap(Some("invalid"), None));
+        assert!(parse_unpaged_metal_graph_batch_cap(Some("64"), None));
+        assert!(parse_unpaged_metal_graph_batch_cap(Some("100"), None));
+        assert!(parse_unpaged_metal_graph_batch_cap(Some("128"), None));
+        assert!(parse_unpaged_metal_graph_batch_cap(None, Some("64")));
+        assert!(!parse_unpaged_metal_graph_batch_cap(None, Some("0")));
     }
 
     #[test]

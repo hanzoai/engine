@@ -107,13 +107,13 @@ impl FromStr for PagedCacheType {
     type Err = String;
     fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "auto" => Ok(Self::Auto),
+            "auto" | "bf16" => Ok(Self::Auto),
             "f8e4m3" | "fp8" => Ok(Self::F8E4M3),
-            "int8" | "q8" => Ok(Self::Int8),
+            "int8" | "q8" | "q8_0" => Ok(Self::Int8),
             "q4" | "int4" => Ok(Self::Q4),
             "q3" | "turboquant" | "polar" => Ok(Self::Q3),
             other => Err(format!(
-                "Unexpected `PagedCacheType`, got `{other}` but expected `auto`, `fp8`/`f8e4m3`, `int8`, `q4`/`int4`, or `q3`/`turboquant`/`polar`."
+                "Unexpected `PagedCacheType`, got `{other}` but expected `auto`/`bf16`, `fp8`/`f8e4m3`, `int8`/`q8_0`, `q4`/`int4`, or `q3`/`turboquant`/`polar`."
             )),
         }
     }

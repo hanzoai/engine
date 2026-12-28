@@ -14,9 +14,11 @@ use super::discovery::{
     parse_macos_ifconfig_max_gbps, BackendKind, HwDiscovery, HwIdentity, HwMicroProbe,
 };
 use super::profile::{
-    apply_with_env_hooks, clear_cached_profile, load_cached_profile, profile_path,
-    save_cached_profile, AutotuneEntry, AutotuneProfile, AutotuneSettings, CliOverrides, GraphMode,
-    KvCacheDtype, PROFILE_SCHEMA_VERSION,
+    apply_with_env_hooks, autoload_profile_or_prior_with_env_hooks, clear_cached_profile,
+    load_cached_profile, parse_disagg_prompt_threshold_tokens, profile_path,
+    resolve_disagg_prompt_threshold_tokens, save_cached_profile, synthesize_physics_prior_settings,
+    AutotuneEntry, AutotuneProfile, AutotuneSettings, CliOverrides, GraphMode, KvCacheDtype,
+    PROFILE_SCHEMA_VERSION,
 };
 use super::search::{
     compute_disagg_prompt_threshold, compute_token_hash, AutotuneCandidate, AutotuneConfig,
@@ -603,6 +605,288 @@ fn live_hardware_discovery_and_dry_run_search_complete_cleanly() {
     prof.upsert_entry(report.winner);
     let json = serde_json::to_string(&prof).unwrap();
     assert!(json.contains(&disc.hw_fp));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn disagg_prompt_threshold_env_resolver_handles_disabled_int_invalid_and_precedence() {
+    use std::sync::Mutex;
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    // Pure parser checks.
+    assert_eq!(parse_disagg_prompt_threshold_tokens(None), None);
+    assert_eq!(parse_disagg_prompt_threshold_tokens(Some("")), None);
+    assert_eq!(parse_disagg_prompt_threshold_tokens(Some("disabled")), None);
+    assert_eq!(parse_disagg_prompt_threshold_tokens(Some("DISABLED")), None);
+    assert_eq!(parse_disagg_prompt_threshold_tokens(Some("off")), None);
+    assert_eq!(parse_disagg_prompt_threshold_tokens(Some("none")), None);
+    assert_eq!(parse_disagg_prompt_threshold_tokens(Some("0")), None);
+    assert_eq!(parse_disagg_prompt_threshold_tokens(Some("bogus")), None);
+    assert_eq!(
+        parse_disagg_prompt_threshold_tokens(Some(" 8192 ")),
+        Some(8192)
+    );
+
+    let prev_e = std::env::var_os("ENGINE_DISAGG_PROMPT_THRESHOLD_TOKENS");
+    let prev_h = std::env::var_os("HANZO_DISAGG_PROMPT_THRESHOLD_TOKENS");
+
+    std::env::remove_var("ENGINE_DISAGG_PROMPT_THRESHOLD_TOKENS");
+    std::env::remove_var("HANZO_DISAGG_PROMPT_THRESHOLD_TOKENS");
+    assert_eq!(resolve_disagg_prompt_threshold_tokens(), None);
+
+    std::env::set_var("HANZO_DISAGG_PROMPT_THRESHOLD_TOKENS", "4096");
+    assert_eq!(resolve_disagg_prompt_threshold_tokens(), Some(4096));
+
+    std::env::set_var("ENGINE_DISAGG_PROMPT_THRESHOLD_TOKENS", "12288");
+    assert_eq!(resolve_disagg_prompt_threshold_tokens(), Some(12288));
+
+    std::env::set_var("ENGINE_DISAGG_PROMPT_THRESHOLD_TOKENS", "disabled");
+    assert_eq!(resolve_disagg_prompt_threshold_tokens(), None);
+
+    match prev_e {
+        Some(v) => std::env::set_var("ENGINE_DISAGG_PROMPT_THRESHOLD_TOKENS", v),
+        None => std::env::remove_var("ENGINE_DISAGG_PROMPT_THRESHOLD_TOKENS"),
+    }
+    match prev_h {
+        Some(v) => std::env::set_var("HANZO_DISAGG_PROMPT_THRESHOLD_TOKENS", v),
+        None => std::env::remove_var("HANZO_DISAGG_PROMPT_THRESHOLD_TOKENS"),
+    }
+}
+
+#[test]
+fn rocm_graph_mode_covers_hip_graphs_alias_and_env_precedence() {
+    let dir = temp_cache_dir("rocm_hip");
+    let rocm_id = HwIdentity {
+        backend: BackendKind::Rocm,
+        device_name: "AMD Radeon 8060S".to_string(),
+        arch: "gfx1151".to_string(),
+        driver: "rocm-linux-6.12".to_string(),
+        vram_bytes: 96 * GIB,
+        engine_rev: "v1.7.101+test".to_string(),
+        unified_memory: true,
+    };
+    let hw_fp = compute_hw_fingerprint(&rocm_id);
+
+    // Cold-start ROCm prior writes both ENGINE_ROCM_GRAPHS=1 and ENGINE_HIP_GRAPHS=1.
+    let env_map: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
+    let report = autoload_profile_or_prior_with_env_hooks(
+        &dir,
+        &rocm_id,
+        &hw_fp,
+        72 * GIB,
+        "qwen3_5",
+        "bf16",
+        0,
+        &CliOverrides::default(),
+        |k| env_map.borrow().contains_key(k),
+        |k, v| {
+            env_map.borrow_mut().insert(k.to_string(), v.to_string());
+        },
+        |_| {},
+    );
+    let env_map = env_map.into_inner();
+    assert!(report.loaded && report.from_physics_prior);
+    assert_eq!(
+        env_map.get("ENGINE_ROCM_GRAPHS").map(String::as_str),
+        Some("1")
+    );
+    assert_eq!(
+        env_map.get("ENGINE_HIP_GRAPHS").map(String::as_str),
+        Some("1")
+    );
+
+    // Explicit ENGINE_HIP_GRAPHS=0 MUST block autotune from setting ENGINE_ROCM_GRAPHS.
+    let env_hip: RefCell<HashMap<String, String>> =
+        RefCell::new(HashMap::from([("ENGINE_HIP_GRAPHS".into(), "0".into())]));
+    let report_hip = autoload_profile_or_prior_with_env_hooks(
+        &dir,
+        &rocm_id,
+        &hw_fp,
+        72 * GIB,
+        "qwen3_5",
+        "bf16",
+        0,
+        &CliOverrides::default(),
+        |k| env_hip.borrow().contains_key(k),
+        |k, v| {
+            env_hip.borrow_mut().insert(k.to_string(), v.to_string());
+        },
+        |_| {},
+    );
+    let env_hip = env_hip.into_inner();
+    assert_eq!(env_hip.get("ENGINE_ROCM_GRAPHS"), None);
+    assert_eq!(
+        env_hip.get("ENGINE_HIP_GRAPHS").map(String::as_str),
+        Some("0")
+    );
+    assert!(report_hip
+        .skipped_overrides
+        .iter()
+        .any(|(k, r)| k == "graph_mode" && r == "env"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cold_start_physics_prior_autoload_is_sub_millisecond_and_respects_overrides() {
+    let dir = temp_cache_dir("cold_prior");
+    let metal_id = sample_identity();
+    let metal_fp = compute_hw_fingerprint(&metal_id);
+
+    // Case 1: Empty cache directory -> synthesizes & applies `<1 ms` physics-first Metal prior
+    // without touching disk (zero cache files created).
+    let env_map: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
+    let mut chunk_set: Option<usize> = None;
+    let report = autoload_profile_or_prior_with_env_hooks(
+        &dir,
+        &metal_id,
+        &metal_fp,
+        48 * GIB,
+        "qwen3_5",
+        "bf16",
+        24 * GIB,
+        &CliOverrides::default(),
+        |k| env_map.borrow().contains_key(k),
+        |k, v| {
+            env_map.borrow_mut().insert(k.to_string(), v.to_string());
+        },
+        |c| chunk_set = Some(c),
+    );
+    let env_map = env_map.into_inner();
+    assert!(report.loaded);
+    assert!(report.from_physics_prior);
+    assert!(report.profile_path.is_none());
+    // Pure analytical synthesis + autoload must stay strictly `< 1 ms` (sample best-of-5 to
+    // filter one-time OS preemption / debug-binary page-fault spikes on busy CI hosts).
+    let synth_t0 = std::time::Instant::now();
+    let _ = synthesize_physics_prior_settings(&metal_id, 48 * GIB, 24 * GIB);
+    let synth_us = u64::try_from(synth_t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+    assert!(
+        synth_us < 1_000,
+        "synthesize_physics_prior_settings exceeded 1 ms budget: {synth_us} us"
+    );
+    let min_autoload_us = (0..5)
+        .map(|_| {
+            let m: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
+            autoload_profile_or_prior_with_env_hooks(
+                &dir,
+                &metal_id,
+                &metal_fp,
+                48 * GIB,
+                "qwen3_5",
+                "bf16",
+                24 * GIB,
+                &CliOverrides::default(),
+                |k| m.borrow().contains_key(k),
+                |k, v| {
+                    m.borrow_mut().insert(k.to_string(), v.to_string());
+                },
+                |_| {},
+            )
+            .load_elapsed_us
+        })
+        .min()
+        .unwrap_or(u64::MAX);
+    assert!(
+        min_autoload_us < 1_000,
+        "cold-start physics prior autoload exceeded 1 ms budget: {min_autoload_us} us"
+    );
+    // Must not create any JSON file on disk during cold start.
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    assert_eq!(
+        env_map.get("ENGINE_METAL_GRAPHS").map(String::as_str),
+        Some("1")
+    );
+    assert_eq!(
+        env_map
+            .get("METAL_GRAPH_MAX_COMPUTE_PER_BUFFER")
+            .map(String::as_str),
+        Some("64")
+    );
+    assert_eq!(
+        env_map.get("ENGINE_PREFILL_CHUNK_SIZE").map(String::as_str),
+        Some("1024")
+    );
+    assert_eq!(chunk_set, Some(1024));
+    assert_eq!(
+        env_map
+            .get("ENGINE_MOE_STACKED_THRESHOLD")
+            .map(String::as_str),
+        Some("16")
+    );
+    assert_eq!(
+        env_map
+            .get("ENGINE_SPECULATIVE_DRAFT_K")
+            .map(String::as_str),
+        Some("4")
+    );
+    assert!(env_map.contains_key("ENGINE_SAFE_PA_CONTEXT_LEN"));
+
+    // Case 2: Pressured DGX GB10 UMA host gets strict UMA OOM guard on cold start.
+    let dgx_id = HwIdentity {
+        backend: BackendKind::Cuda,
+        device_name: "NVIDIA GB10".to_string(),
+        arch: "sm_121a".to_string(),
+        driver: "cuda-570.1".to_string(),
+        vram_bytes: 122 * GIB,
+        engine_rev: "v1.7.101+test".to_string(),
+        unified_memory: true,
+    };
+    let dgx_prior = synthesize_physics_prior_settings(&dgx_id, 48 * GIB, 30 * GIB);
+    assert_eq!(dgx_prior.graph_mode, GraphMode::CudaGraph);
+    assert_eq!(dgx_prior.safe_pa_context_len, Some(2048));
+    assert_eq!(dgx_prior.moe_stacked_threshold, 32);
+
+    // Case 3: Explicit CLI + user env vars ALWAYS override cold-start priors.
+    let env_ov: RefCell<HashMap<String, String>> = RefCell::new(HashMap::from([
+        ("METAL_GRAPH_MAX_COMPUTE_PER_BUFFER".into(), "128".into()),
+        ("ENGINE_MOE_STACKED_THRESHOLD".into(), "8".into()),
+        ("HANZO_SPECULATIVE_DRAFT_K".into(), "6".into()),
+    ]));
+    let cli_ov = CliOverrides {
+        prefill_chunk_size: true,
+        kv_cache_dtype: true,
+        paged_block_size: true,
+        safe_pa_context_len: true,
+        ..CliOverrides::default()
+    };
+    let mut chunk_ov: Option<usize> = None;
+    let report_ov = autoload_profile_or_prior_with_env_hooks(
+        &dir,
+        &metal_id,
+        &metal_fp,
+        48 * GIB,
+        "qwen3_5",
+        "bf16",
+        24 * GIB,
+        &cli_ov,
+        |k| env_ov.borrow().contains_key(k),
+        |k, v| {
+            env_ov.borrow_mut().insert(k.to_string(), v.to_string());
+        },
+        |c| chunk_ov = Some(c),
+    );
+    let env_ov = env_ov.into_inner();
+    assert!(report_ov.loaded && report_ov.from_physics_prior);
+    assert_eq!(chunk_ov, None);
+    assert_eq!(
+        env_ov
+            .get("METAL_GRAPH_MAX_COMPUTE_PER_BUFFER")
+            .map(String::as_str),
+        Some("128")
+    );
+    assert_eq!(
+        env_ov
+            .get("ENGINE_MOE_STACKED_THRESHOLD")
+            .map(String::as_str),
+        Some("8")
+    );
+    assert_eq!(env_ov.get("ENGINE_SPECULATIVE_DRAFT_K"), None);
+    assert_eq!(env_ov.get("ENGINE_KV_CACHE_DTYPE"), None);
+    assert_eq!(env_ov.get("ENGINE_PAGED_BLOCK_SIZE"), None);
+    assert_eq!(env_ov.get("ENGINE_SAFE_PA_CONTEXT_LEN"), None);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

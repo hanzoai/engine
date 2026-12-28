@@ -28,6 +28,7 @@ use crate::{
 };
 
 pub(crate) mod config;
+mod layers;
 pub mod mtp;
 pub(crate) mod point;
 mod text;
@@ -66,15 +67,23 @@ pub(crate) fn decode_mrope_position_ids(
     mrope_deltas: Option<&Tensor>,
 ) -> Result<Tensor> {
     let batch = rope_positions.dim(0)?;
-    let pos = rope_positions
-        .to_dtype(DType::I64)?
-        .reshape((1, batch, 1))?;
+    let pos = if rope_positions.dtype() == DType::I64 {
+        rope_positions.reshape((1, batch, 1))?
+    } else {
+        rope_positions
+            .to_dtype(DType::I64)?
+            .reshape((1, batch, 1))?
+    };
     let pos3 = Tensor::cat(&[&pos, &pos, &pos], 0)?;
     if let Some(deltas) = mrope_deltas {
-        let deltas = deltas
-            .to_device(pos3.device())?
-            .to_dtype(DType::I64)?
-            .reshape((1, batch, 1))?;
+        let deltas = if deltas.device().same_device(pos3.device()) && deltas.dtype() == DType::I64 {
+            deltas.reshape((1, batch, 1))?
+        } else {
+            deltas
+                .to_device(pos3.device())?
+                .to_dtype(DType::I64)?
+                .reshape((1, batch, 1))?
+        };
         pos3.broadcast_add(&deltas)
     } else {
         Ok(pos3)
@@ -558,6 +567,12 @@ impl Qwen3_5Model {
             let deltas = cached_deltas.as_ref();
             if let Some(rp) = rope_positions {
                 decode_mrope_position_ids(rp, deltas)?
+            } else if deltas.is_none() {
+                let mut planes = Vec::with_capacity(3 * batch_size);
+                for _ in 0..3 {
+                    planes.extend(seqlen_offsets.iter().map(|&o| o as i64));
+                }
+                Tensor::from_vec(planes, (3, batch_size, 1), &device)?
             } else {
                 let offsets: Vec<u32> = seqlen_offsets.iter().map(|&o| o as u32).collect();
                 let rp = Tensor::from_vec(offsets, (batch_size,), &device)?;
@@ -621,6 +636,7 @@ impl Qwen3_5Model {
             &attention_mask,
             &position_ids,
             seqlen_offsets,
+            has_vision_grid,
             ctx,
             visual_pos_masks.as_ref(),
             deepstack_visual_embeds.as_deref(),
@@ -703,28 +719,38 @@ impl crate::speculative::SpeculativeTargetMixin for Qwen3_5Model {
         let capture = self.text.last_spec().ok_or_else(|| {
             hanzo_ml::Error::msg("Qwen3.5 MTP: the target stashed no hidden state to draft from")
         })?;
-        let (batch, row_count, _) = capture.hidden.dims3()?;
-        let positions = capture
-            .positions
-            .contiguous()?
-            .to_dtype(DType::U32)?
-            .to_vec3::<u32>()?;
-        let mut hiddens = Vec::with_capacity(rows.len());
-        let mut anchors = Vec::with_capacity(rows.len());
-        for &(batch_idx, row) in rows {
-            if batch_idx >= batch || row >= row_count {
-                hanzo_ml::bail!(
-                    "Qwen3.5 MTP row ({batch_idx}, {row}) is outside the stashed {batch}x{row_count} hidden state"
-                );
+        match &capture.positions {
+            text::SpecPositions::Host(positions) => crate::models::qwen3_5_mtp::anchor_rows(
+                &capture.hidden,
+                positions,
+                rows,
+                &self.mtp_anchors,
+            )
+            .map(Some),
+            text::SpecPositions::Device(pos_tensor) => {
+                let (batch, row_count, _) = capture.hidden.dims3()?;
+                let positions = pos_tensor
+                    .contiguous()?
+                    .to_dtype(DType::U32)?
+                    .to_vec3::<u32>()?;
+                let mut hiddens = Vec::with_capacity(rows.len());
+                let mut anchors = Vec::with_capacity(rows.len());
+                for &(batch_idx, row) in rows {
+                    if batch_idx >= batch || row >= row_count {
+                        hanzo_ml::bail!(
+                            "Qwen3.5 MTP row ({batch_idx}, {row}) is outside the stashed {batch}x{row_count} hidden state"
+                        );
+                    }
+                    hiddens.push(capture.hidden.narrow(0, batch_idx, 1)?.narrow(1, row, 1)?);
+                    let position = &positions[batch_idx][row];
+                    anchors.push([position[0], position[1], position[2]]);
+                }
+                if let Ok(mut slot) = self.mtp_anchors.lock() {
+                    *slot = Some(anchors);
+                }
+                Tensor::cat(&hiddens, 0).map(Some)
             }
-            hiddens.push(capture.hidden.narrow(0, batch_idx, 1)?.narrow(1, row, 1)?);
-            let position = &positions[batch_idx][row];
-            anchors.push([position[0], position[1], position[2]]);
         }
-        if let Ok(mut slot) = self.mtp_anchors.lock() {
-            *slot = Some(anchors);
-        }
-        Tensor::cat(&hiddens, 0).map(Some)
     }
 
     fn note_speculative_forward(&self, seq_ids: &[usize]) {

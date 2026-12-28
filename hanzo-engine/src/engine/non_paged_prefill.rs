@@ -360,6 +360,9 @@ impl Engine {
 }
 
 #[cfg(test)]
+mod model_tests;
+
+#[cfg(test)]
 mod tests {
     use super::plan_non_paged_hybrid_chunks;
 

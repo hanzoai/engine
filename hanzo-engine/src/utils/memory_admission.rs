@@ -421,19 +421,28 @@ fn is_system_vm_lease(lease: &MemoryLeaseRecord) -> bool {
     m.starts_with("job:system-vm:") || m.starts_with("system-vm:") || m == "system-vm"
 }
 
-/// Live descendant PIDs of `supervisor_pid` running a VM binary (`hanzo-vm`).
-/// VM guest RAM is held in child `hanzo-vm` processes, not in supervisor `hanzod` RSS.
-fn live_vm_descendant_pids(supervisor_pid: u32) -> Vec<u32> {
-    if supervisor_pid == 0 {
-        return Vec::new();
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ProcEntry {
+    ppid: u32,
+    is_vm: bool,
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn is_vm_process_name(name: &str) -> bool {
+    name.contains("hanzo-vm")
+        || name.contains("qemu-system")
+        || name.contains("cloud-hypervisor")
+        || name.contains("firecracker")
+        || name.contains("crosvm")
+}
+
+/// Reads a single snapshot of the Linux `/proc` process tree (`pid -> (ppid, is_vm)`).
+fn read_linux_proc_tree() -> HashMap<u32, ProcEntry> {
     #[cfg(target_os = "linux")]
     {
-        use std::collections::{BTreeMap, BTreeSet, VecDeque};
-        let mut children: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
-        let mut comms: std::collections::HashMap<u32, String> = std::collections::HashMap::new();
+        let mut table = HashMap::new();
         let Ok(rd) = fs::read_dir("/proc") else {
-            return Vec::new();
+            return table;
         };
         for entry in rd.flatten() {
             let Some(pid) = entry
@@ -446,55 +455,111 @@ fn live_vm_descendant_pids(supervisor_pid: u32) -> Vec<u32> {
             let Ok(stat) = fs::read_to_string(entry.path().join("stat")) else {
                 continue;
             };
-            let Some(rparen) = stat.rfind(')') else {
+            let Some((comm, ppid)) = parse_linux_proc_stat_comm_and_ppid(&stat) else {
                 continue;
             };
-            let comm = stat
-                .find('(')
-                .map(|lp| stat[lp + 1..rparen].to_string())
-                .unwrap_or_default();
-            let mut fields = stat[rparen + 1..].split_whitespace();
-            let _state = fields.next();
-            let Some(ppid) = fields.next().and_then(|v| v.parse::<u32>().ok()) else {
-                continue;
-            };
-            children.entry(ppid).or_default().push(pid);
-            comms.insert(pid, comm);
+            let is_vm = is_vm_process_name(comm)
+                || fs::read_to_string(format!("/proc/{pid}/cmdline"))
+                    .map(|c| is_vm_process_name(&c))
+                    .unwrap_or(false);
+            table.insert(pid, ProcEntry { ppid, is_vm });
         }
-        let mut out = Vec::new();
-        let mut queue = VecDeque::from([supervisor_pid]);
-        let mut seen = BTreeSet::from([supervisor_pid]);
-        while let Some(cur) = queue.pop_front() {
-            if let Some(kids) = children.get(&cur) {
-                for &kid in kids {
-                    if !seen.insert(kid) {
-                        continue;
-                    }
-                    let is_vm = comms
-                        .get(&kid)
-                        .map_or(false, |c| c.contains("hanzo-vm"))
-                        || fs::read_to_string(format!("/proc/{kid}/cmdline"))
-                            .map(|c| c.contains("hanzo-vm"))
-                            .unwrap_or(false);
-                    if is_vm {
-                        out.push(kid);
-                    }
-                    queue.push_back(kid);
-                }
-            }
-        }
-        out.sort_unstable();
-        out
+        table
     }
     #[cfg(not(target_os = "linux"))]
     {
-        Vec::new()
+        HashMap::new()
     }
 }
 
+/// Collects `(vm_descendants, non_vm_descendants)` of `owner_pid` from a process-tree snapshot.
+///
+/// Excludes:
+/// 1. `self_pid` and (when `owner_pid != self_pid`) the entire branch from `owner_pid` leading to
+///    `self_pid`, so our own process/job RSS is never double-credited to an ancestor supervisor.
+/// 2. Any descendant `kid != owner_pid` that holds its own lease in `other_leased_pids` (and its
+///    subtree), so separately-leased child processes are accounted strictly under their own leases.
+fn collect_owner_descendants(
+    owner_pid: u32,
+    self_pid: u32,
+    other_leased_pids: &std::collections::HashSet<u32>,
+    proc_table: &HashMap<u32, ProcEntry>,
+) -> (Vec<u32>, Vec<u32>) {
+    if owner_pid == 0 || proc_table.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+
+    use std::collections::{BTreeSet, VecDeque};
+
+    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+    for (&pid, entry) in proc_table {
+        if entry.ppid != 0 && entry.ppid != pid {
+            children.entry(entry.ppid).or_default().push(pid);
+        }
+    }
+
+    // If `self_pid` is a descendant of `owner_pid` (e.g. `hanzod -> sh -> hanzo-engine`),
+    // exclude the entire branch rooted at the direct child of `owner_pid` on the path to
+    // `self_pid`. This ensures neither `self_pid` nor our parent shell/job helpers can be
+    // falsely credited to `owner_pid`'s peer leases.
+    let mut self_branch_root: Option<u32> = None;
+    if owner_pid != self_pid && self_pid != 0 {
+        let mut cursor = self_pid;
+        let mut visited = BTreeSet::from([cursor]);
+        for _ in 0..64 {
+            let Some(entry) = proc_table.get(&cursor) else {
+                break;
+            };
+            if entry.ppid == owner_pid {
+                self_branch_root = Some(cursor);
+                break;
+            }
+            if entry.ppid == 0 || entry.ppid == 1 || !visited.insert(entry.ppid) {
+                break;
+            }
+            cursor = entry.ppid;
+        }
+    }
+
+    let mut vm_descendants = Vec::new();
+    let mut non_vm_descendants = Vec::new();
+    let mut queue = VecDeque::from([(owner_pid, false)]);
+    let mut seen = BTreeSet::from([owner_pid]);
+
+    while let Some((cur, in_vm_subtree)) = queue.pop_front() {
+        let Some(kids) = children.get(&cur) else {
+            continue;
+        };
+        for &kid in kids {
+            if !seen.insert(kid) {
+                continue;
+            }
+            if owner_pid != self_pid && (kid == self_pid || Some(kid) == self_branch_root) {
+                continue;
+            }
+            if kid != owner_pid && other_leased_pids.contains(&kid) {
+                continue;
+            }
+            let kid_is_vm = in_vm_subtree || proc_table.get(&kid).is_some_and(|e| e.is_vm);
+            if kid_is_vm {
+                vm_descendants.push(kid);
+            } else {
+                non_vm_descendants.push(kid);
+            }
+            queue.push_back((kid, kid_is_vm));
+        }
+    }
+
+    vm_descendants.sort_unstable();
+    non_vm_descendants.sort_unstable();
+    (vm_descendants, non_vm_descendants)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn summarize_peer_leases<'a, FRss, FSharedInos, FAncestor>(
     leases: &'a [MemoryLeaseRecord],
     exclude_lease_id: Option<&str>,
+    self_pid: u32,
     active_job_id: Option<&str>,
     rss_fn: &mut FRss,
     peer_shared_inos_fn: &mut FSharedInos,
@@ -505,30 +570,35 @@ where
     FSharedInos: FnMut(u32) -> Vec<u64>,
     FAncestor: FnMut(u32) -> bool,
 {
+    let proc_tree = read_linux_proc_tree();
+    let mut descendants_fn =
+        |owner_pid: u32, other_leased_pids: &std::collections::HashSet<u32>| {
+            collect_owner_descendants(owner_pid, self_pid, other_leased_pids, &proc_tree)
+        };
     summarize_peer_leases_with(
         leases,
         exclude_lease_id,
         active_job_id,
         rss_fn,
-        &mut live_vm_descendant_pids,
+        &mut descendants_fn,
         peer_shared_inos_fn,
         is_ancestor_hanzod_fn,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn summarize_peer_leases_with<'a, FRss, FVmDesc, FSharedInos, FAncestor>(
+fn summarize_peer_leases_with<'a, FRss, FDesc, FSharedInos, FAncestor>(
     leases: &'a [MemoryLeaseRecord],
     exclude_lease_id: Option<&str>,
     active_job_id: Option<&str>,
     rss_fn: &mut FRss,
-    vm_descendants_fn: &mut FVmDesc,
+    descendants_fn: &mut FDesc,
     peer_shared_inos_fn: &mut FSharedInos,
     is_ancestor_hanzod_fn: &mut FAncestor,
 ) -> PeerLeaseSummary<'a>
 where
     FRss: FnMut(u32) -> usize,
-    FVmDesc: FnMut(u32) -> Vec<u32>,
+    FDesc: FnMut(u32, &std::collections::HashSet<u32>) -> (Vec<u32>, Vec<u32>),
     FSharedInos: FnMut(u32) -> Vec<u64>,
     FAncestor: FnMut(u32) -> bool,
 {
@@ -548,29 +618,21 @@ where
     let mut peer_dev_inos: std::collections::HashSet<(u64, u64)> = std::collections::HashSet::new();
     let mut peer_inos_only: std::collections::HashSet<u64> = std::collections::HashSet::new();
     let mut reserved_bytes = 0usize;
-    let mut reserved_by_pid: HashMap<u32, usize> = HashMap::new();
-    let mut vm_unmaterialized_bytes = 0usize;
+    // Group per unique lease PID into `(vm_reserved, non_vm_reserved)` so supervisor RSS and
+    // descendant RSS are never double-credited across multiple leases owned by the same PID.
+    let mut by_pid: std::collections::BTreeMap<u32, (usize, usize)> =
+        std::collections::BTreeMap::new();
+    let mut all_peer_pids: std::collections::HashSet<u32> = std::collections::HashSet::new();
     for peer in &other_leases {
         reserved_bytes = reserved_bytes.saturating_add(peer.total_bytes);
+        if peer.pid != 0 {
+            all_peer_pids.insert(peer.pid);
+        }
+        let entry = by_pid.entry(peer.pid).or_insert((0, 0));
         if is_system_vm_lease(peer) {
-            if peer.pid == 0 {
-                vm_unmaterialized_bytes =
-                    vm_unmaterialized_bytes.saturating_add(peer.total_bytes);
-            } else {
-                // `MemAvailable` already excludes guest RAM resident in child `hanzo-vm`
-                // processes; credit VM RSS plus lease process RSS and reserve only the
-                // unmaterialized remainder (never negative, capped at total_bytes).
-                let mut materialized = rss_fn(peer.pid);
-                for child in vm_descendants_fn(peer.pid) {
-                    materialized = materialized.saturating_add(rss_fn(child));
-                }
-                let materialized = materialized.min(peer.total_bytes);
-                vm_unmaterialized_bytes =
-                    vm_unmaterialized_bytes.saturating_add(peer.total_bytes - materialized);
-            }
+            entry.0 = entry.0.saturating_add(peer.total_bytes);
         } else {
-            let entry = reserved_by_pid.entry(peer.pid).or_insert(0);
-            *entry = entry.saturating_add(peer.total_bytes);
+            entry.1 = entry.1.saturating_add(peer.total_bytes);
         }
         for s in &peer.shared_inodes {
             peer_dev_inos.insert((s.dev, s.ino));
@@ -580,11 +642,46 @@ where
             peer_inos_only.insert(ino);
         }
     }
-    let non_vm_unmaterialized = reserved_by_pid
-        .into_iter()
-        .map(|(p, total)| total.saturating_sub(rss_fn(p)))
-        .fold(0usize, usize::saturating_add);
-    let unmaterialized_bytes = vm_unmaterialized_bytes.saturating_add(non_vm_unmaterialized);
+
+    let mut unmaterialized_bytes = 0usize;
+    for (pid, (vm_total, non_vm_total)) in by_pid {
+        if pid == 0 {
+            unmaterialized_bytes = unmaterialized_bytes
+                .saturating_add(vm_total)
+                .saturating_add(non_vm_total);
+            continue;
+        }
+        // Credit supervisor `owner_rss` at most once across all leases owned by `pid`, and credit
+        // VM descendants strictly to `system-vm` leases (capped at `vm_total` so excess VM RSS
+        // never masks an unmaterialized peer job) and non-VM descendants to non-VM leases.
+        let mut remaining_owner_rss = rss_fn(pid);
+        let (vm_desc, non_vm_desc) = descendants_fn(pid, &all_peer_pids);
+
+        if vm_total > 0 {
+            let vm_children_rss = vm_desc
+                .into_iter()
+                .map(&mut *rss_fn)
+                .fold(0usize, usize::saturating_add);
+            let vm_from_owner = vm_total
+                .saturating_sub(vm_children_rss)
+                .min(remaining_owner_rss);
+            remaining_owner_rss -= vm_from_owner;
+            let vm_materialized = vm_children_rss.saturating_add(vm_from_owner).min(vm_total);
+            unmaterialized_bytes = unmaterialized_bytes.saturating_add(vm_total - vm_materialized);
+        }
+
+        if non_vm_total > 0 {
+            let non_vm_children_rss = non_vm_desc
+                .into_iter()
+                .map(&mut *rss_fn)
+                .fold(0usize, usize::saturating_add);
+            let non_vm_materialized = non_vm_children_rss
+                .saturating_add(remaining_owner_rss)
+                .min(non_vm_total);
+            unmaterialized_bytes =
+                unmaterialized_bytes.saturating_add(non_vm_total - non_vm_materialized);
+        }
+    }
 
     PeerLeaseSummary {
         other_leases,
@@ -729,11 +826,22 @@ fn parse_linux_proc_stat_comm_and_ppid(stat: &str) -> Option<(&str, u32)> {
 
 #[cfg(any(target_os = "linux", test))]
 fn is_hanzod_comm(comm: &str) -> bool {
-    matches!(comm, "hanzod" | "luxd" | "zood")
+    matches!(
+        comm,
+        "hanzod" | "hanzo-daemon" | "hanzo-node" | "luxd" | "zood"
+    ) || comm.starts_with("hanzod-")
+        || comm.starts_with("hanzod.")
 }
 
-fn resolve_job_id_from(hanzo_job_id: Option<&str>, job_id: Option<&str>) -> Option<String> {
-    for raw in [hanzo_job_id, job_id].into_iter().flatten() {
+fn resolve_admission_job_hint_from(
+    hanzo_admission_lease_id: Option<&str>,
+    hanzo_job_id: Option<&str>,
+    job_id: Option<&str>,
+) -> Option<String> {
+    for raw in [hanzo_admission_lease_id, hanzo_job_id, job_id]
+        .into_iter()
+        .flatten()
+    {
         let trimmed = raw.trim();
         if !trimmed.is_empty() {
             return Some(trimmed.to_string());
@@ -742,71 +850,110 @@ fn resolve_job_id_from(hanzo_job_id: Option<&str>, job_id: Option<&str>) -> Opti
     None
 }
 
-fn current_job_id() -> Option<String> {
-    let hanzo_job_id = std::env::var("HANZO_JOB_ID").ok();
-    let job_id = std::env::var("JOB_ID").ok();
-    resolve_job_id_from(hanzo_job_id.as_deref(), job_id.as_deref())
+#[cfg(test)]
+fn resolve_job_id_from(hanzo_job_id: Option<&str>, job_id: Option<&str>) -> Option<String> {
+    resolve_admission_job_hint_from(None, hanzo_job_id, job_id)
 }
 
-/// Returns `true` iff `candidate_pid` is a strict ancestor of `current_pid` whose executable
-/// comm is `hanzod` (`luxd`/`zood`). Fails closed (`false`) on any lookup error or non-Linux OS.
-fn is_ancestor_hanzod_pid(current_pid: u32, candidate_pid: u32) -> bool {
+fn current_job_id() -> Option<String> {
+    let hanzo_admission_lease_id = std::env::var("HANZO_ADMISSION_LEASE_ID").ok();
+    let hanzo_job_id = std::env::var("HANZO_JOB_ID").ok();
+    let job_id = std::env::var("JOB_ID").ok();
+    resolve_admission_job_hint_from(
+        hanzo_admission_lease_id.as_deref(),
+        hanzo_job_id.as_deref(),
+        job_id.as_deref(),
+    )
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn is_ancestor_hanzod_with_lookup<FLookup>(
+    current_pid: u32,
+    candidate_pid: u32,
+    mut lookup_stat_fn: FLookup,
+) -> bool
+where
+    FLookup: FnMut(u32) -> Option<String>,
+{
     if candidate_pid == 0 || current_pid == 0 || candidate_pid == current_pid {
         return false;
     }
+    let mut cursor = current_pid;
+    for _ in 0..64 {
+        let Some(stat) = lookup_stat_fn(cursor) else {
+            return false;
+        };
+        let Some((_, ppid)) = parse_linux_proc_stat_comm_and_ppid(&stat) else {
+            return false;
+        };
+        if ppid == 0 || ppid == cursor {
+            return false;
+        }
+        if ppid == candidate_pid {
+            let Some(cand_stat) = lookup_stat_fn(candidate_pid) else {
+                return false;
+            };
+            return parse_linux_proc_stat_comm_and_ppid(&cand_stat)
+                .is_some_and(|(comm, _)| is_hanzod_comm(comm));
+        }
+        if ppid == 1 {
+            return false;
+        }
+        cursor = ppid;
+    }
+    false
+}
+
+/// Returns `true` iff `candidate_pid` is a strict ancestor of `current_pid` whose executable
+/// comm is `hanzod` (`hanzo-daemon`/`hanzo-node`/`luxd`/`zood`). Fails closed (`false`) on any
+/// lookup error or non-Linux OS.
+fn is_ancestor_hanzod_pid(current_pid: u32, candidate_pid: u32) -> bool {
     #[cfg(target_os = "linux")]
     {
-        let mut cursor = current_pid;
-        for _ in 0..64 {
-            let Ok(stat) = fs::read_to_string(format!("/proc/{cursor}/stat")) else {
-                return false;
-            };
-            let Some((_, ppid)) = parse_linux_proc_stat_comm_and_ppid(&stat) else {
-                return false;
-            };
-            if ppid == 0 || ppid == cursor {
-                return false;
-            }
-            if ppid == candidate_pid {
-                let Ok(cand_stat) = fs::read_to_string(format!("/proc/{candidate_pid}/stat"))
-                else {
-                    return false;
-                };
-                return parse_linux_proc_stat_comm_and_ppid(&cand_stat)
-                    .is_some_and(|(comm, _)| is_hanzod_comm(comm));
-            }
-            if ppid == 1 {
-                return false;
-            }
-            cursor = ppid;
-        }
-        false
+        is_ancestor_hanzod_with_lookup(current_pid, candidate_pid, |pid| {
+            fs::read_to_string(format!("/proc/{pid}/stat")).ok()
+        })
     }
     #[cfg(not(target_os = "linux"))]
     {
+        let _ = (current_pid, candidate_pid);
         false
     }
 }
 
-/// Returns `true` iff `lease` is the job reservation held by this process's own ancestor `hanzod`
-/// for the currently active `HANZO_JOB_ID` / `JOB_ID`. Only job leases (`weights_bytes == 0`,
-/// `model_id == "job:<active_job_id>"`) owned by an ancestor `hanzod` match; every other peer
-/// lease fails closed.
+/// Returns `true` iff `lease` is the non-VM job reservation held by this process's own ancestor
+/// `hanzod` matching `HANZO_ADMISSION_LEASE_ID`, `HANZO_JOB_ID`, or `JOB_ID`.
+///
+/// Safety invariants:
+/// - `job:system-vm:*` leases are NEVER exempted (they are accounted via VM process-tree RSS).
+/// - Model weight leases (`weights_bytes != 0`) and non-`job:*` leases are NEVER exempted.
+/// - Non-ancestor lease PIDs fail closed so unrelated processes cannot spoof env vars.
 fn is_own_parent_job_lease<FAncestor>(
     lease: &MemoryLeaseRecord,
-    active_job_id: Option<&str>,
+    active_job_hint: Option<&str>,
     is_ancestor_hanzod_fn: &mut FAncestor,
 ) -> bool
 where
     FAncestor: FnMut(u32) -> bool,
 {
-    let Some(job_id) = active_job_id.map(str::trim).filter(|s| !s.is_empty()) else {
+    let Some(hint) = active_job_hint.map(str::trim).filter(|s| !s.is_empty()) else {
         return false;
     };
+    if is_system_vm_lease(lease) {
+        return false;
+    }
     if lease.weights_bytes != 0 {
         return false;
     }
-    if lease.model_id.strip_prefix("job:") != Some(job_id) {
+    let model = lease.model_id.trim();
+    let Some(lease_job_id) = model.strip_prefix("job:") else {
+        return false;
+    };
+    let matches_hint = lease.lease_id.trim() == hint
+        || model == hint
+        || lease_job_id == hint
+        || hint.strip_prefix("job:") == Some(lease_job_id);
+    if !matches_hint {
         return false;
     }
     is_ancestor_hanzod_fn(lease.pid)
@@ -1279,7 +1426,56 @@ impl AdmissionController {
         phys: PhysicalMemory,
         policy: AdmissionPolicy,
         alive_fn: FAlive,
+        rss_fn: FRss,
+        peer_shared_inos_fn: FSharedInos,
+        active_job_id: Option<&str>,
+        is_ancestor_hanzod_fn: FAncestor,
+    ) -> anyhow::Result<MemoryLeaseRecord>
+    where
+        FAlive: FnMut(u32, Option<u64>) -> bool,
+        FRss: FnMut(u32) -> usize,
+        FSharedInos: FnMut(u32) -> Vec<u64>,
+        FAncestor: FnMut(u32) -> bool,
+    {
+        let proc_tree = read_linux_proc_tree();
+        self.acquire_with_proc_tree_probes(
+            lease_id,
+            pid,
+            start_ticks,
+            model_id,
+            private_weights_bytes,
+            shared_inodes,
+            kv_bytes,
+            overhead_bytes,
+            phys,
+            policy,
+            alive_fn,
+            rss_fn,
+            |owner_pid, other_leased_pids| {
+                collect_owner_descendants(owner_pid, pid, other_leased_pids, &proc_tree)
+            },
+            peer_shared_inos_fn,
+            active_job_id,
+            is_ancestor_hanzod_fn,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn acquire_with_proc_tree_probes<FAlive, FRss, FDesc, FSharedInos, FAncestor>(
+        &self,
+        lease_id: String,
+        pid: u32,
+        start_ticks: Option<u64>,
+        model_id: String,
+        private_weights_bytes: usize,
+        shared_inodes: Vec<SharedWeightInode>,
+        kv_bytes: usize,
+        overhead_bytes: usize,
+        phys: PhysicalMemory,
+        policy: AdmissionPolicy,
+        alive_fn: FAlive,
         mut rss_fn: FRss,
+        mut descendants_fn: FDesc,
         mut peer_shared_inos_fn: FSharedInos,
         active_job_id: Option<&str>,
         mut is_ancestor_hanzod_fn: FAncestor,
@@ -1287,6 +1483,7 @@ impl AdmissionController {
     where
         FAlive: FnMut(u32, Option<u64>) -> bool,
         FRss: FnMut(u32) -> usize,
+        FDesc: FnMut(u32, &std::collections::HashSet<u32>) -> (Vec<u32>, Vec<u32>),
         FSharedInos: FnMut(u32) -> Vec<u64>,
         FAncestor: FnMut(u32) -> bool,
     {
@@ -1301,11 +1498,12 @@ impl AdmissionController {
             .find(|l| l.lease_id == lease_id)
             .cloned();
 
-        let peer_summary = summarize_peer_leases(
+        let peer_summary = summarize_peer_leases_with(
             &ledger.leases,
             Some(&lease_id),
             active_job_id,
             &mut rss_fn,
+            &mut descendants_fn,
             &mut peer_shared_inos_fn,
             &mut is_ancestor_hanzod_fn,
         );
@@ -1543,6 +1741,7 @@ impl AdmissionController {
         let peer_summary = summarize_peer_leases(
             &ledger.leases,
             None,
+            std::process::id(),
             active_job_id,
             &mut rss_fn,
             &mut peer_shared_inos_fn,
@@ -2081,7 +2280,9 @@ mod tests {
                 14_881 + 6_765_110 + 4_266,
             ),
             (
-                vm_stat(30_248, 3_823_598, 3_826_628, 1_401, 4_153, 6_758_438, 893_189),
+                vm_stat(
+                    30_248, 3_823_598, 3_826_628, 1_401, 4_153, 6_758_438, 893_189,
+                ),
                 30_248 + 6_758_438 + 4_153,
             ),
         ] {
@@ -2900,7 +3101,8 @@ drm-memory-gtt:\t29410208 KiB
         let made: Vec<_> = tensors
             .iter()
             .map(|(name, dims)| {
-                let zeros = hanzo_ml::Tensor::zeros(*dims, hanzo_ml::DType::F32, &Device::Cpu).unwrap();
+                let zeros =
+                    hanzo_ml::Tensor::zeros(*dims, hanzo_ml::DType::F32, &Device::Cpu).unwrap();
                 (*name, QTensor::quantize(&zeros, GgmlDType::F32).unwrap())
             })
             .collect();
@@ -2960,7 +3162,10 @@ drm-memory-gtt:\t29410208 KiB
         let one = admit("zen7", first, 90, 0);
         assert_eq!(one.weights_bytes, 11 * GIB);
         let second = weight_footprint(&[linked, table, unique], None, None);
-        assert_eq!(admit("variant", second, 78, one.total_bytes).weights_bytes, 2 * GIB);
+        assert_eq!(
+            admit("variant", second, 78, one.total_bytes).weights_bytes,
+            2 * GIB
+        );
     }
 
     #[test]
@@ -3009,16 +3214,19 @@ drm-memory-gtt:\t29410208 KiB
     fn a_zen7_release_is_charged_everything_but_its_table() {
         let models = Path::new("/data/models");
         let size = |p: &Path| to_gib(fs::metadata(p).unwrap().len() as usize);
-        let held = |paths: &[PathBuf], cache| {
-            to_gib(weight_footprint(paths, None, cache).total_bytes())
-        };
+        let held =
+            |paths: &[PathBuf], cache| to_gib(weight_footprint(paths, None, cache).total_bytes());
 
         // The first shard of the NVFP4 release is the table and nothing else.
         let nvfp4 = models.join("zen7-35b-a3b-v2g-hardortho-a085-nvfp4-clean");
         let shards = collect_local_weight_paths(&nvfp4);
         let table = nvfp4.join("model-00001-of-00011.safetensors");
         assert!(size(&table) > 19.0);
-        let rest: f64 = shards.iter().filter(|p| **p != table).map(|p| size(p)).sum();
+        let rest: f64 = shards
+            .iter()
+            .filter(|p| **p != table)
+            .map(|p| size(p))
+            .sum();
         let whole = held(&shards, None);
         println!("nvfp4: {whole:.2} GiB held, {:.2} on disk", size(&table));
         assert!((whole - rest).abs() < 0.1, "{whole} vs {rest}");
@@ -3028,7 +3236,10 @@ drm-memory-gtt:\t29410208 KiB
         let ple = mini.join("Zen7-Mini-35B-A3B-PLE-Q4_0.gguf");
         let files = [main.clone(), ple.clone()];
         let (whole, streamed) = (held(&files, None), held(&files, Some(2 * GIB)));
-        println!("mini: {whole:.2} GiB held, {streamed:.2} with a 2 GiB cache, {:.2} on disk", size(&ple));
+        println!(
+            "mini: {whole:.2} GiB held, {streamed:.2} with a 2 GiB cache, {:.2} on disk",
+            size(&ple)
+        );
         assert!((whole - size(&main)).abs() < 0.1);
         assert!((streamed - held(&files, Some(0)) - 2.0).abs() < 0.01);
         assert!(streamed < whole);
@@ -3040,7 +3251,11 @@ drm-memory-gtt:\t29410208 KiB
         for name in ["torn.safetensors", "torn.gguf"] {
             let path = tmp.path().join(name);
             File::create(&path).unwrap().set_len(GIB as u64).unwrap();
-            assert_eq!(weight_footprint(&[path], None, None).total_bytes(), GIB, "{name}");
+            assert_eq!(
+                weight_footprint(&[path], None, None).total_bytes(),
+                GIB,
+                "{name}"
+            );
         }
     }
 
@@ -3347,7 +3562,10 @@ drm-memory-gtt:\t29410208 KiB
             resolve_job_id_from(Some("   "), Some(" job-2 ")).as_deref(),
             Some("job-2")
         );
-        assert_eq!(resolve_job_id_from(None, Some("job-2")).as_deref(), Some("job-2"));
+        assert_eq!(
+            resolve_job_id_from(None, Some("job-2")).as_deref(),
+            Some("job-2")
+        );
         assert_eq!(resolve_job_id_from(None, None), None);
     }
 
@@ -3454,7 +3672,13 @@ drm-memory-gtt:\t29410208 KiB
 mod vm_lease_admission_tests {
     use super::*;
 
-    fn make_lease(id: &str, model: &str, pid: u32, weights: usize, total: usize) -> MemoryLeaseRecord {
+    fn make_lease(
+        id: &str,
+        model: &str,
+        pid: u32,
+        weights: usize,
+        total: usize,
+    ) -> MemoryLeaseRecord {
         MemoryLeaseRecord {
             lease_id: id.to_string(),
             pid,
@@ -3473,21 +3697,21 @@ mod vm_lease_admission_tests {
     fn system_vm_lease_credits_child_hanzo_vm_rss() {
         let leases = vec![make_lease("vm1", "job:system-vm:dgx-k3s", 100, 0, 48 * GIB)];
         let mut rss = |pid: u32| match pid {
-            100 => GIB,        // supervisor hanzod RSS
-            200 => 13 * GIB,   // child hanzo-vm guest RSS
+            100 => GIB,      // supervisor hanzod RSS
+            200 => 13 * GIB, // child hanzo-vm guest RSS
             _ => 0,
         };
-        let mut vm_desc = |pid: u32| if pid == 100 { vec![200] } else { Vec::new() };
+        let mut desc = |pid: u32, _: &std::collections::HashSet<u32>| {
+            if pid == 100 {
+                (vec![200], Vec::new())
+            } else {
+                (Vec::new(), Vec::new())
+            }
+        };
         let mut inos = |_p: u32| Vec::new();
         let mut anc = |_p: u32| false;
         let summary = summarize_peer_leases_with(
-            &leases,
-            None,
-            None,
-            &mut rss,
-            &mut vm_desc,
-            &mut inos,
-            &mut anc,
+            &leases, None, None, &mut rss, &mut desc, &mut inos, &mut anc,
         );
         // 48 GiB total minus (1 GiB supervisor + 13 GiB VM child) = 34 GiB unmaterialized,
         // never the 47 GiB that ignoring the VM child RSS charged before.
@@ -3507,17 +3731,17 @@ mod vm_lease_admission_tests {
             201 => 20 * GIB,
             _ => 0,
         };
-        let mut vm_desc = |pid: u32| if pid == 100 { vec![201] } else { Vec::new() };
+        let mut desc = |pid: u32, _: &std::collections::HashSet<u32>| {
+            if pid == 100 {
+                (vec![201], Vec::new())
+            } else {
+                (Vec::new(), Vec::new())
+            }
+        };
         let mut inos = |_p: u32| Vec::new();
         let mut anc = |_p: u32| false;
         let summary = summarize_peer_leases_with(
-            &leases,
-            None,
-            None,
-            &mut rss,
-            &mut vm_desc,
-            &mut inos,
-            &mut anc,
+            &leases, None, None, &mut rss, &mut desc, &mut inos, &mut anc,
         );
         // pid 100 branch saturates to 0 unmaterialized; pid 0 lease reserves full 16 GiB.
         assert_eq!(summary.unmaterialized_bytes, 16 * GIB);
@@ -3532,19 +3756,14 @@ mod vm_lease_admission_tests {
         let mut rss = |pid: u32| match pid {
             50 => 3 * GIB,
             60 => 20 * GIB,
+            999 => 50 * GIB, // VM descendant must be ignored for non-VM leases
             _ => 0,
         };
-        let mut vm_desc = |_p: u32| vec![999]; // must be ignored for non-VM leases
+        let mut desc = |_p: u32, _: &std::collections::HashSet<u32>| (vec![999], Vec::new());
         let mut inos = |_p: u32| Vec::new();
         let mut anc = |_p: u32| false;
         let summary = summarize_peer_leases_with(
-            &leases,
-            None,
-            None,
-            &mut rss,
-            &mut vm_desc,
-            &mut inos,
-            &mut anc,
+            &leases, None, None, &mut rss, &mut desc, &mut inos, &mut anc,
         );
         // Non-VM job: 10 - 3 = 7 GiB; model lease on pid 60: 20 - 20 = 0 GiB.
         assert_eq!(summary.unmaterialized_bytes, 7 * GIB);
@@ -3557,7 +3776,7 @@ mod vm_lease_admission_tests {
             make_lease("other", "job:system-vm:van-k3s", 300, 0, 20 * GIB),
         ];
         let mut rss = |_p: u32| 0usize;
-        let mut vm_desc = |_p: u32| Vec::new();
+        let mut desc = |_p: u32, _: &std::collections::HashSet<u32>| (Vec::new(), Vec::new());
         let mut inos = |_p: u32| Vec::new();
         let mut anc = |_p: u32| false;
         let summary = summarize_peer_leases_with(
@@ -3565,11 +3784,564 @@ mod vm_lease_admission_tests {
             Some("self"),
             None,
             &mut rss,
-            &mut vm_desc,
+            &mut desc,
             &mut inos,
             &mut anc,
         );
         assert_eq!(summary.other_leases.len(), 1);
         assert_eq!(summary.unmaterialized_bytes, 20 * GIB);
+    }
+
+    #[test]
+    fn supervisor_pid_deduplicates_owner_and_vm_rss_across_multiple_leases() {
+        // Two system-vm leases on the same supervisor PID (30 + 20 = 50 GiB) with one 30 GiB
+        // hanzo-vm child and 1 GiB supervisor RSS must NOT double-credit the 30 GiB VM child:
+        // 50 - 30 - 1 = 19 GiB unmaterialized.
+        let leases = vec![
+            make_lease("vm-a", "job:system-vm:k3s-a", 100, 0, 30 * GIB),
+            make_lease("vm-b", "job:system-vm:k3s-b", 100, 0, 20 * GIB),
+        ];
+        let mut rss = |pid: u32| match pid {
+            100 => GIB,
+            200 => 30 * GIB,
+            _ => 0,
+        };
+        let mut desc = |pid: u32, _: &std::collections::HashSet<u32>| {
+            if pid == 100 {
+                (vec![200], Vec::new())
+            } else {
+                (Vec::new(), Vec::new())
+            }
+        };
+        let mut inos = |_p: u32| Vec::new();
+        let mut anc = |_p: u32| false;
+        let summary = summarize_peer_leases_with(
+            &leases, None, None, &mut rss, &mut desc, &mut inos, &mut anc,
+        );
+        assert_eq!(summary.unmaterialized_bytes, 19 * GIB);
+
+        // One system-vm lease (48 GiB, hanzo-vm = 13 GiB) plus one unmaterialized peer job
+        // (24 GiB, 0 child RSS) on the SAME supervisor PID (1 GiB RSS): supervisor's 1 GiB is
+        // credited once to system-vm (48 - 13 - 1 = 34 GiB), leaving 0 owner RSS for the peer job
+        // (full 24 GiB unmaterialized) => 58 GiB total (never 57 GiB).
+        let mixed = vec![
+            make_lease("vm-a", "job:system-vm:k3s-a", 100, 0, 48 * GIB),
+            make_lease("peer-job", "job:peer-beta", 100, 0, 24 * GIB),
+        ];
+        let mut rss_mixed = |pid: u32| match pid {
+            100 => GIB,
+            200 => 13 * GIB,
+            _ => 0,
+        };
+        let summary_mixed = summarize_peer_leases_with(
+            &mixed,
+            None,
+            None,
+            &mut rss_mixed,
+            &mut desc,
+            &mut inos,
+            &mut anc,
+        );
+        assert_eq!(summary_mixed.unmaterialized_bytes, 58 * GIB);
+
+        // Excess VM RSS (40 GiB > 36 GiB system-vm lease) must NEVER spill over to reduce an
+        // unmaterialized peer job lease (24 GiB) on the same supervisor PID.
+        let overflow_vm = vec![
+            make_lease("vm-a", "job:system-vm:k3s-a", 100, 0, 36 * GIB),
+            make_lease("peer-job", "job:peer-beta", 100, 0, 24 * GIB),
+        ];
+        let mut rss_overflow = |pid: u32| match pid {
+            100 => 0,
+            200 => 40 * GIB,
+            _ => 0,
+        };
+        let summary_overflow = summarize_peer_leases_with(
+            &overflow_vm,
+            None,
+            None,
+            &mut rss_overflow,
+            &mut desc,
+            &mut inos,
+            &mut anc,
+        );
+        assert_eq!(summary_overflow.unmaterialized_bytes, 24 * GIB);
+    }
+
+    #[test]
+    fn process_tree_excludes_self_subtree_and_separately_leased_children() {
+        // Process tree under hanzod (1522611):
+        //   1522611 (hanzod)
+        //   ├── 1522985 (hanzo-vm, is_vm=true)
+        //   │   └── 1522986 (qemu-system-aarch64, child of hanzo-vm)
+        //   ├── 1523100 (hanzo-engine serve, holds its OWN lease)
+        //   │   └── 1523101 (child of leased engine)
+        //   ├── 1524000 (sh for peer job beta)
+        //   │   └── 1524001 (peer worker)
+        //   └── 1525000 (sh for OUR job alpha)
+        //       ├── 1525001 (our sibling helper)
+        //       └── 1525002 (our hanzo-engine = self_pid)
+        //           └── 1525003 (our child)
+        let mut proc_table = HashMap::new();
+        proc_table.insert(
+            1522611,
+            ProcEntry {
+                ppid: 1,
+                is_vm: false,
+            },
+        );
+        proc_table.insert(
+            1522985,
+            ProcEntry {
+                ppid: 1522611,
+                is_vm: true,
+            },
+        );
+        proc_table.insert(
+            1522986,
+            ProcEntry {
+                ppid: 1522985,
+                is_vm: false,
+            },
+        );
+        proc_table.insert(
+            1523100,
+            ProcEntry {
+                ppid: 1522611,
+                is_vm: false,
+            },
+        );
+        proc_table.insert(
+            1523101,
+            ProcEntry {
+                ppid: 1523100,
+                is_vm: false,
+            },
+        );
+        proc_table.insert(
+            1524000,
+            ProcEntry {
+                ppid: 1522611,
+                is_vm: false,
+            },
+        );
+        proc_table.insert(
+            1524001,
+            ProcEntry {
+                ppid: 1524000,
+                is_vm: false,
+            },
+        );
+        proc_table.insert(
+            1525000,
+            ProcEntry {
+                ppid: 1522611,
+                is_vm: false,
+            },
+        );
+        proc_table.insert(
+            1525001,
+            ProcEntry {
+                ppid: 1525000,
+                is_vm: false,
+            },
+        );
+        proc_table.insert(
+            1525002,
+            ProcEntry {
+                ppid: 1525000,
+                is_vm: false,
+            },
+        );
+        proc_table.insert(
+            1525003,
+            ProcEntry {
+                ppid: 1525002,
+                is_vm: false,
+            },
+        );
+
+        let other_leased = std::collections::HashSet::from([1522611, 1523100]);
+        let (vm_desc, non_vm_desc) =
+            collect_owner_descendants(1522611, 1525002, &other_leased, &proc_table);
+
+        assert_eq!(vm_desc, vec![1522985, 1522986]);
+        // Only peer job beta's subtree (1524000, 1524001) appears in non_vm_desc:
+        // - our own branch (1525000, 1525001, 1525002, 1525003) is excluded!
+        // - separately-leased hanzo-engine (1523100, 1523101) is excluded!
+        assert_eq!(non_vm_desc, vec![1524000, 1524001]);
+
+        // End-to-end check: peer job beta (24 GiB) credits its child worker 1524001 (15 GiB) +
+        // supervisor hanzod (1 GiB) = 16 GiB materialized -> 8 GiB unmaterialized, while ignoring
+        // our own 20 GiB engine RSS and separately-leased engine 1523100 (25 GiB).
+        let leases = vec![
+            make_lease("peer-beta", "job:peer-beta", 1522611, 0, 24 * GIB),
+            make_lease("served", "zen7-serve", 1523100, 20 * GIB, 25 * GIB),
+        ];
+        let mut rss = |pid: u32| match pid {
+            1522611 => GIB,
+            1523100 => 25 * GIB,
+            1524001 => 15 * GIB,
+            1525002 => 20 * GIB, // our own RSS must NEVER be credited to hanzod
+            _ => 0,
+        };
+        let mut desc = |owner: u32, leased: &std::collections::HashSet<u32>| {
+            collect_owner_descendants(owner, 1525002, leased, &proc_table)
+        };
+        let mut inos = |_p: u32| Vec::new();
+        let mut anc = |_p: u32| false;
+        let summary = summarize_peer_leases_with(
+            &leases, None, None, &mut rss, &mut desc, &mut inos, &mut anc,
+        );
+        // 1522611: 24 - (1 + 15) = 8 GiB; 1523100: 25 - 25 = 0 GiB.
+        assert_eq!(summary.unmaterialized_bytes, 8 * GIB);
+    }
+
+    #[test]
+    fn dgx_live_incident_system_vm_plus_ancestor_job_lease_admits_cleanly_and_enforces_peers() {
+        // Reproduces the exact live DGX failure (2026-12-28T10:38Z):
+        //   - Host: 121.7 GiB GB10, MemAvailable = 46.23 GiB, infra_reserve = 7.61 GiB
+        //   - hanzod (pid=1522611, RSS=1.71 GiB) holds:
+        //       1) job:system-vm:dgx-k3s = 36.25 GiB (child hanzo-vm pid=1522985 holds 36.57 GiB RSS)
+        //       2) job:zen7-v2h-s1-corpus-20261228 = 28.00 GiB (OUR ancestor job lease)
+        //   - Calling hanzo-engine (pid=1523510 under sh=1523500 under hanzod=1522611) needs
+        //     21.22 GiB weights+overhead (+ 7.61 GiB infra_reserve = 28.83 GiB total).
+        let dir = std::env::temp_dir().join(format!(
+            "hanzo-dgx-live-incident-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let ledger_path = dir.join("memory-admission.json");
+
+        let hanzod_pid = 1_522_611u32;
+        let vm_pid = 1_522_985u32;
+        let job_sh_pid = 1_523_500u32;
+        let engine_pid = 1_523_510u32;
+        let job_id = "zen7-v2h-s1-corpus-20261228";
+
+        let seed_ledger = AdmissionLedgerFile {
+            version: 1,
+            host_total_bytes: (121.7 * GIB as f64) as usize,
+            host_budget_bytes: (103.45 * GIB as f64) as usize,
+            infra_reserve_bytes: (7.61 * GIB as f64) as usize,
+            ceiling_bytes: None,
+            leases: vec![
+                make_lease(
+                    "job-system-vm:dgx-k3s-1522611",
+                    "job:system-vm:dgx-k3s",
+                    hanzod_pid,
+                    0,
+                    (36.25 * GIB as f64) as usize,
+                ),
+                make_lease(
+                    "job-zen7-v2h-s1-corpus-20261228-1522611",
+                    &format!("job:{job_id}"),
+                    hanzod_pid,
+                    0,
+                    28 * GIB,
+                ),
+            ],
+        };
+        fs::write(
+            &ledger_path,
+            serde_json::to_vec_pretty(&seed_ledger).unwrap(),
+        )
+        .unwrap();
+
+        let mut proc_table = HashMap::new();
+        proc_table.insert(
+            hanzod_pid,
+            ProcEntry {
+                ppid: 1,
+                is_vm: false,
+            },
+        );
+        proc_table.insert(
+            vm_pid,
+            ProcEntry {
+                ppid: hanzod_pid,
+                is_vm: true,
+            },
+        );
+        proc_table.insert(
+            job_sh_pid,
+            ProcEntry {
+                ppid: hanzod_pid,
+                is_vm: false,
+            },
+        );
+        proc_table.insert(
+            engine_pid,
+            ProcEntry {
+                ppid: job_sh_pid,
+                is_vm: false,
+            },
+        );
+
+        let phys = PhysicalMemory {
+            total_bytes: (121.7 * GIB as f64) as usize,
+            available_bytes: (46.23 * GIB as f64) as usize,
+            swap_used_bytes: 0,
+        };
+        let default_reserve = AdmissionPolicy::default_linux_infra_reserve_bytes(phys.total_bytes);
+        let policy =
+            AdmissionPolicy::for_host_with_overrides(phys, default_reserve, None, None, None, None);
+        let model_weights = (19.22 * GIB as f64) as usize;
+        let model_overhead = DEFAULT_RUNTIME_OVERHEAD_BYTES;
+
+        let ctrl = AdmissionController::with_path(ledger_path.clone());
+
+        // 1. With HANZO_ADMISSION_LEASE_ID="job:<job_id>" and resident hanzo-vm (36.57 GiB),
+        //    both double-counts disappear and the 21.22 GiB model admits cleanly!
+        let admitted = ctrl
+            .acquire_with_proc_tree_probes(
+                "engine-run-1".into(),
+                engine_pid,
+                Some(100),
+                "zen7-35b-a3b".into(),
+                model_weights,
+                Vec::new(),
+                0,
+                model_overhead,
+                phys,
+                policy,
+                |_, _| true,
+                |p| match p {
+                    p if p == hanzod_pid => (1.71 * GIB as f64) as usize,
+                    p if p == vm_pid => (36.57 * GIB as f64) as usize,
+                    p if p == engine_pid => 20 * GIB, // own RSS must never be credited to hanzod
+                    _ => 0,
+                },
+                |owner, leased| collect_owner_descendants(owner, engine_pid, leased, &proc_table),
+                |_| Vec::new(),
+                Some(&format!("job:{job_id}")),
+                |cand| cand == hanzod_pid,
+            )
+            .expect("DGX job with resident hanzo-vm and own ancestor job lease MUST admit");
+        assert_eq!(admitted.total_bytes, model_weights + model_overhead);
+        // Reset ledger back to the seeded hanzod leases before step 2 (avoid calling `release`,
+        // which runs real OS `is_pid_alive` on synthetic test PIDs).
+        fs::write(
+            &ledger_path,
+            serde_json::to_vec_pretty(&seed_ledger).unwrap(),
+        )
+        .unwrap();
+
+        // 2. Exact lease_id form of HANZO_ADMISSION_LEASE_ID also matches and admits cleanly.
+        ctrl.acquire_with_proc_tree_probes(
+            "engine-run-2".into(),
+            engine_pid,
+            Some(100),
+            "zen7-35b-a3b".into(),
+            model_weights,
+            Vec::new(),
+            0,
+            model_overhead,
+            phys,
+            policy,
+            |_, _| true,
+            |p| match p {
+                p if p == hanzod_pid => (1.71 * GIB as f64) as usize,
+                p if p == vm_pid => (36.57 * GIB as f64) as usize,
+                _ => 0,
+            },
+            |owner, leased| collect_owner_descendants(owner, engine_pid, leased, &proc_table),
+            |_| Vec::new(),
+            Some("job-zen7-v2h-s1-corpus-20261228-1522611"),
+            |cand| cand == hanzod_pid,
+        )
+        .expect("HANZO_ADMISSION_LEASE_ID matching exact lease_id must admit");
+        fs::write(
+            &ledger_path,
+            serde_json::to_vec_pretty(&seed_ledger).unwrap(),
+        )
+        .unwrap();
+
+        // 3. Attempting to exempt job:system-vm:* via HANZO_ADMISSION_LEASE_ID MUST fail closed:
+        //    system-vm is NEVER exempted, and when hanzo-vm has 0 GiB resident RSS, the
+        //    unmaterialized 34.54 GiB VM lease MUST deny admission!
+        let unmaterialized_vm_err = ctrl
+            .acquire_with_proc_tree_probes(
+                "engine-run-3".into(),
+                engine_pid,
+                Some(100),
+                "zen7-35b-a3b".into(),
+                model_weights,
+                Vec::new(),
+                0,
+                model_overhead,
+                phys,
+                policy,
+                |_, _| true,
+                |p| match p {
+                    p if p == hanzod_pid => (1.71 * GIB as f64) as usize,
+                    _ => 0, // hanzo-vm has NOT materialized its 36.25 GiB yet!
+                },
+                |owner, leased| collect_owner_descendants(owner, engine_pid, leased, &proc_table),
+                |_| Vec::new(),
+                Some(&format!("job:{job_id}")),
+                |cand| cand == hanzod_pid,
+            )
+            .expect_err("genuinely unmaterialized system-vm lease MUST still deny admission")
+            .to_string();
+        assert!(
+            unmaterialized_vm_err.contains("ERR_UNIFIED_MEMORY_ADMISSION_DENIED"),
+            "{unmaterialized_vm_err}"
+        );
+        assert!(
+            unmaterialized_vm_err.contains("job:system-vm:dgx-k3s"),
+            "{unmaterialized_vm_err}"
+        );
+
+        let vm_exempt_attempt = ctrl
+            .acquire_with_proc_tree_probes(
+                "engine-run-4".into(),
+                engine_pid,
+                Some(100),
+                "zen7-35b-a3b".into(),
+                model_weights,
+                Vec::new(),
+                0,
+                model_overhead,
+                phys,
+                policy,
+                |_, _| true,
+                |_| 0,
+                |owner, leased| collect_owner_descendants(owner, engine_pid, leased, &proc_table),
+                |_| Vec::new(),
+                Some("job:system-vm:dgx-k3s"),
+                |cand| cand == hanzod_pid,
+            )
+            .expect_err("HANZO_ADMISSION_LEASE_ID must NEVER exempt job:system-vm:*")
+            .to_string();
+        assert!(
+            vm_exempt_attempt.contains("job:system-vm:dgx-k3s"),
+            "{vm_exempt_attempt}"
+        );
+
+        // 4. A genuinely unmaterialized sibling peer job on the same hanzod PID MUST still be
+        //    strictly enforced and denied, even when hanzo-vm is resident at 36.57 GiB AND our
+        //    own engine_pid holds 20 GiB RSS (our own RSS must NOT be credited to the peer job!).
+        let mut ledger_with_peer: AdmissionLedgerFile =
+            serde_json::from_str(&fs::read_to_string(&ledger_path).unwrap()).unwrap();
+        ledger_with_peer.leases.push(make_lease(
+            "job-peer-train-1522611",
+            "job:peer-train",
+            hanzod_pid,
+            0,
+            28 * GIB,
+        ));
+        fs::write(
+            &ledger_path,
+            serde_json::to_vec_pretty(&ledger_with_peer).unwrap(),
+        )
+        .unwrap();
+
+        let peer_denied = ctrl
+            .acquire_with_proc_tree_probes(
+                "engine-run-5".into(),
+                engine_pid,
+                Some(100),
+                "zen7-35b-a3b".into(),
+                model_weights,
+                Vec::new(),
+                0,
+                model_overhead,
+                phys,
+                policy,
+                |_, _| true,
+                |p| match p {
+                    p if p == hanzod_pid => (1.71 * GIB as f64) as usize,
+                    p if p == vm_pid => (36.57 * GIB as f64) as usize,
+                    p if p == engine_pid => 20 * GIB,
+                    _ => 0,
+                },
+                |owner, leased| collect_owner_descendants(owner, engine_pid, leased, &proc_table),
+                |_| Vec::new(),
+                Some(&format!("job:{job_id}")),
+                |cand| cand == hanzod_pid,
+            )
+            .expect_err("unmaterialized peer job MUST still be denied even when own RSS is 20 GiB")
+            .to_string();
+        assert!(
+            peer_denied.contains("ERR_UNIFIED_MEMORY_ADMISSION_DENIED"),
+            "{peer_denied}"
+        );
+        assert!(peer_denied.contains("job:peer-train"), "{peer_denied}");
+        assert!(
+            !peer_denied.contains(job_id),
+            "own exempted job lease must not be listed as a peer holder: {peer_denied}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ancestor_ppid_chain_and_admission_lease_id_env_precedence() {
+        let mut stats = HashMap::new();
+        stats.insert(1522611u32, "1522611 (hanzod) S 1 1522611 1522611 0 -1 0 0");
+        stats.insert(
+            1523500u32,
+            "1523500 (sh) S 1522611 1523500 1523500 0 -1 0 0",
+        );
+        stats.insert(
+            1523505u32,
+            "1523505 (python (eval)) S 1523500 1523505 1523505 0 -1 0 0",
+        );
+        stats.insert(
+            1523510u32,
+            "1523510 (hanzo-engine) S 1523505 1523510 1523510 0 -1 0 0",
+        );
+        stats.insert(1999999u32, "1999999 (hanzod) S 1 1999999 1999999 0 -1 0 0");
+        stats.insert(
+            1888888u32,
+            "1888888 (hanzod-linux-ar) S 1 1888888 1888888 0 -1 0 0",
+        );
+        stats.insert(
+            1888889u32,
+            "1888889 (hanzo-engine) S 1888888 1888889 1888889 0 -1 0 0",
+        );
+
+        let lookup = |pid: u32| stats.get(&pid).map(|s| (*s).to_string());
+
+        // Multi-hop ancestor chain: hanzo-engine -> python -> sh -> hanzod.
+        assert!(is_ancestor_hanzod_with_lookup(1523510, 1522611, lookup));
+        // Versioned hanzod binary name (`hanzod-linux-arm64` truncated to 15 chars in comm).
+        assert!(is_ancestor_hanzod_with_lookup(1888889, 1888888, lookup));
+        // Direct parent `sh` is NOT hanzod.
+        assert!(!is_ancestor_hanzod_with_lookup(1523510, 1523500, lookup));
+        // Unrelated hanzod PID is NOT an ancestor.
+        assert!(!is_ancestor_hanzod_with_lookup(1523510, 1999999, lookup));
+        // Self PID is NOT a strict ancestor.
+        assert!(!is_ancestor_hanzod_with_lookup(1522611, 1522611, lookup));
+
+        assert!(is_vm_process_name("hanzo-vm"));
+        assert!(is_vm_process_name("/usr/bin/qemu-system-aarch64"));
+        assert!(is_vm_process_name("cloud-hypervisor"));
+        assert!(is_vm_process_name("firecracker"));
+        assert!(is_vm_process_name("crosvm"));
+        assert!(!is_vm_process_name("hanzo-engine"));
+        assert!(!is_vm_process_name("hanzod"));
+
+        // Precedence: HANZO_ADMISSION_LEASE_ID > HANZO_JOB_ID > JOB_ID.
+        assert_eq!(
+            resolve_admission_job_hint_from(
+                Some("job:zen7-v2h-s1-corpus-20261228"),
+                Some("other-job"),
+                Some("fallback-job"),
+            )
+            .as_deref(),
+            Some("job:zen7-v2h-s1-corpus-20261228")
+        );
+        assert_eq!(
+            resolve_admission_job_hint_from(Some("  "), Some("hanzo-job-1"), Some("job-2"))
+                .as_deref(),
+            Some("hanzo-job-1")
+        );
+        assert_eq!(
+            resolve_admission_job_hint_from(None, None, Some("job-2")).as_deref(),
+            Some("job-2")
+        );
+        assert_eq!(resolve_admission_job_hint_from(None, None, None), None);
     }
 }

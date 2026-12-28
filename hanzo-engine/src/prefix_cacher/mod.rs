@@ -100,14 +100,14 @@ impl CacheElement {
 
         if let Some(snaps) = self.recurrent_snapshots.as_deref() {
             let consumed = snapshot_consumed_len(snaps);
-            if consumed > best_len && consumed <= shared && self.can_rewind_to(consumed) {
+            if consumed > best_len && consumed <= shared && self.can_rewind_to(consumed, &[]) {
                 best_len = consumed;
                 best_snaps = Some(snaps);
             }
         }
         for ckpt in &self.recurrent_checkpoints {
             let consumed = snapshot_consumed_len(ckpt);
-            if consumed > best_len && consumed <= shared && self.can_rewind_to(consumed) {
+            if consumed > best_len && consumed <= shared && self.can_rewind_to(consumed, &[]) {
                 best_len = consumed;
                 best_snaps = Some(ckpt.as_slice());
             }
@@ -123,7 +123,15 @@ impl CacheElement {
         self.best_recurrent_match(shared).0
     }
 
-    fn can_rewind_to(&self, len: usize) -> bool {
+    /// Whether every layer can rewind to `len` and each of `banks` ([`HybridCache::pass_banks`])
+    /// holds that much: a bank of a loop pass that did not run over the prefix cannot be filled in.
+    fn can_rewind_to(&self, len: usize, banks: &[(usize, usize)]) -> bool {
+        let held = |i: usize| self.cache.get(i).and_then(Option::as_ref);
+        if banks.iter().any(|&(bank, stock)| {
+            held(stock).is_some() && held(bank).map_or(0, KvCache::current_seq_len) < len
+        }) {
+            return false;
+        }
         let mut has_layers = false;
         let mut any_active = false;
         for layer in self.cache.iter().flatten() {
@@ -710,8 +718,8 @@ impl PrefixCacheManagerV2 {
             .map(|(len, arc)| (len, (*arc).clone()))
     }
 
-    /// Search for a matching cache given some tokens. Image-containing sequences are now cached too.
-    /// Only prefixes stored under the same `salt` match.
+    /// [`Self::search_for_matching_cache_with_banks`] of a model without a loop.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn search_for_matching_cache(
         &mut self,
         toks: &[u32],
@@ -719,6 +727,28 @@ impl PrefixCacheManagerV2 {
         image_hashes: Option<&[u64]>,
         audio_hashes: Option<&[u64]>,
         video_hashes: Option<&[u64]>,
+    ) -> Result<Option<MatchingCache>> {
+        self.search_for_matching_cache_with_banks(
+            toks,
+            salt,
+            image_hashes,
+            audio_hashes,
+            video_hashes,
+            &[],
+        )
+    }
+
+    /// Search for a matching cache given some tokens. Image-containing sequences are now cached too.
+    /// Only prefixes stored under the same `salt` match, and only those whose `banks`
+    /// ([`HybridCache::pass_banks`] of the request) cover the match.
+    pub fn search_for_matching_cache_with_banks(
+        &mut self,
+        toks: &[u32],
+        salt: Option<&str>,
+        image_hashes: Option<&[u64]>,
+        audio_hashes: Option<&[u64]>,
+        video_hashes: Option<&[u64]>,
+        banks: &[(usize, usize)],
     ) -> Result<Option<MatchingCache>> {
         if self.no_prefix_cache || toks.is_empty() {
             return Ok(None);
@@ -806,7 +836,7 @@ impl PrefixCacheManagerV2 {
                 continue;
             }
 
-            if !v.can_rewind_to(match_len) {
+            if !v.can_rewind_to(match_len, banks) {
                 continue;
             }
 

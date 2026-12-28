@@ -271,16 +271,26 @@ impl Engine {
         has_memory_session: bool,
         response: &Sender<Response>,
     ) -> Option<Sequence> {
+        // The loop banks this request reads, which a restored prefix must cover.
+        let banks = {
+            let pipeline = get_mut_arcmutex!(self.pipeline);
+            if !pipeline.get_metadata().no_kv_cache && pipeline.has_hybrid_cache() {
+                pipeline.cache().hybrid().pass_banks(seq.passes())
+            } else {
+                Vec::new()
+            }
+        };
         let (prefill_cache, looked_up) = if has_memory_session {
             (None, false)
         } else {
             let mut prefix_cacher = get_mut_arcmutex!(self.prefix_cacher);
-            let found = match prefix_cacher.search_for_matching_cache(
+            let found = match prefix_cacher.search_for_matching_cache_with_banks(
                 seq.get_toks(),
                 seq.cache_salt(),
                 seq.image_hashes(),
                 seq.audio_hashes(),
                 seq.video_hashes(),
+                &banks,
             ) {
                 Ok(v) => v,
                 Err(e) => {

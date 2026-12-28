@@ -36,6 +36,7 @@ use crate::models::quantized_qwen3_5_moe::{
     QGatedDeltaNet,
 };
 use crate::models::zen7_loop::{Shape as LoopShape, Zen7Loop};
+use crate::models::zen7_share::{self, Share};
 use crate::paged_attention::{AttentionImplementation, PagedAttention};
 use crate::pipeline::text_models_inputs_processor::PagedAttentionInputMetadata;
 use crate::pipeline::{extract_logits, EitherCache};
@@ -155,6 +156,8 @@ struct Step<'a> {
     /// continuous batch mixes different pass depths (e.g. `rows = [1, 3]`). Inactive rows
     /// (`false`) must never mutate or advance their higher-pass recurrent pool slots.
     active_rows: Option<Vec<bool>>,
+    /// The K/V sharing of this forward's loop, when the checkpoint asks for it.
+    share: Option<zen7_share::Carry>,
     /// Optional Zen 8 Eviction-to-TTT-MLP config & loaded overlay (active on eager QSA sliding
     /// window when [`crate::kv_cache::Zen8TttConfig::global`] is enabled).
     zen8_ttt: Option<(
@@ -349,7 +352,36 @@ impl Layer {
                     } else {
                         None
                     };
-                    let out = if let Some(sw_cfg) = eager_sliding_cfg {
+                    let shared = step.share.as_ref().and_then(zen7_share::Carry::shared);
+                    let out = if let Some(stock) = shared {
+                        // A shared pass reads pass 0's K/V and index and writes its own bank,
+                        // which follows every stock cache.
+                        let (Some(carry), false) = (step.share.as_mut(), paged.is_some()) else {
+                            hanzo_ml::bail!("zen7 kv_share does not run paged");
+                        };
+                        let (layers, sides) = step.cache.caches.split_at_mut(index.eager);
+                        let (below, above) = layers.split_at_mut(i);
+                        let (
+                            Some(HybridLayerCache::Attention(kv)),
+                            Some(HybridLayerCache::Attention(local)),
+                            Some(HybridLayerCache::Attention(rows)),
+                        ) = (below.get(phys), above.first_mut(), sides.get(stock))
+                        else {
+                            hanzo_ml::bail!("hybrid cache layer {i} has no shared K/V");
+                        };
+                        let (cos_sin, batch) = (step.cos_sin, index.batch);
+                        self.attn.apply_deferred(x, pending, |u| {
+                            if let Some(slot) = capture_slot {
+                                *slot = Some(u.clone());
+                            }
+                            let u = &BlockTap::enter(tap_block.as_deref_mut(), u)?;
+                            let r = zen7_share::forward(
+                                attn, indexer, u, cos_sin, batch, carry, kv, rows, local, phys,
+                                deltas,
+                            )?;
+                            BlockTap::leave(tap_block.as_deref_mut(), r)
+                        })?
+                    } else if let Some(sw_cfg) = eager_sliding_cfg {
                         let ratio = indexer.cfg().ratio();
                         let zones = sw_cfg.aligned_zones(ratio)?;
                         if step.cache.qsa_sliding.len() <= ordinal {
@@ -424,6 +456,7 @@ impl Layer {
                             kv,
                             index: rows,
                             paged,
+                            keep: step.share.as_mut().and_then(zen7_share::Carry::keep),
                         };
                         self.attn.apply_deferred(x, pending, |u| {
                             if let Some(slot) = capture_slot {
@@ -759,13 +792,15 @@ fn resolve_pass_limits(has_loop_weights: bool) -> Result<Limits> {
 }
 
 /// Whether `cfg` declares a `zen7_loop` block whose weights file is present beside `weights`.
-fn has_loop_weights(cfg: &crate::models::zen6::Config, weights: &[std::path::PathBuf]) -> bool {
-    cfg.zen7_loop.as_ref().is_some_and(|lc| {
-        weights
-            .first()
-            .and_then(|w| w.parent())
-            .is_some_and(|dir| dir.join(&lc.weights_file).is_file())
-    })
+fn has_loop_weights(
+    cfg: &crate::models::zen6::Config,
+    weights: &[std::path::PathBuf],
+) -> Result<bool> {
+    let dir = weights.first().and_then(|w| w.parent());
+    match (&cfg.zen7_loop, dir) {
+        (Some(lc), Some(dir)) => crate::models::zen7_loop::present(&dir.join(&lc.weights_file)),
+        _ => Ok(false),
+    }
 }
 
 /// The hybrid cache: one pool per gated delta-net layer (f32 state, conv history in `dtype`),
@@ -842,7 +877,7 @@ impl ModelWeights {
             mapper,
             attention_mechanism,
             dtype,
-            resolve_pass_limits(has_loop_weights(cfg, weights))?,
+            resolve_pass_limits(has_loop_weights(cfg, weights)?)?,
         )
     }
 
@@ -865,7 +900,7 @@ impl ModelWeights {
             mapper,
             attention_mechanism,
             dtype,
-            resolve_pass_limits(has_loop_weights(cfg, weights))?,
+            resolve_pass_limits(has_loop_weights(cfg, weights)?)?,
             adapter_layers,
         )
     }
@@ -1061,6 +1096,12 @@ impl ModelWeights {
                     experts: text.num_experts,
                 };
                 let mixer = Zen7Loop::load(&path, lc, shape, &device)?.with_max_passes(max);
+                if mixer.share().is_some() {
+                    Share::check_serving(matches!(
+                        attention_mechanism,
+                        AttentionImplementation::PagedAttention
+                    ))?;
+                }
                 tracing::info!(
                     "zen7 loop: {} passes held of {}, span {}..{}, weights {} sha256 {}",
                     max,
@@ -1097,6 +1138,12 @@ impl ModelWeights {
             dtype,
             &device,
         )?;
+        if let Some(u) = unroll {
+            cache.hybrid().set_loop_banks(u.start, u.width(), u.layers);
+        }
+        if let Some(share) = looped.as_ref().and_then(|l| l.mixer.share()) {
+            share.window_banks(&mut cache.hybrid(), props.block_count, cache_layers);
+        }
         let zen8_ttt_overlay = load_zen8_ttt_overlay_if_active(&layers, text.hidden_size, &device)?;
         Ok(Self {
             tok_embeddings: TokenEmbedding::dense(tok_embeddings, text.hidden_size),
@@ -2041,17 +2088,23 @@ impl ModelWeights {
     ///
     /// Returns `Ok(false)` when single-pass (`limits.max <= 1`, zero overhead), `Ok(true)` when a
     /// loop sidecar is loaded and its per-pass KV/QSA/GDN banks are wired, or `Err` when multi-pass
-    /// was requested without a valid sidecar.
+    /// was requested without a valid sidecar, or when a loop file is there and cannot be read or
+    /// validated. A directory without loop files loads as a model without a loop, whether or not
+    /// the model has the shape a loop needs.
     pub fn attach_loop_from_dir(&mut self, dir: &std::path::Path) -> Result<bool> {
-        let has_sidecar = self
-            .gguf_loop_shape()
-            .ok()
-            .and_then(|shape| {
-                crate::models::zen7_loop::discover_in_dir(dir, &shape)
-                    .ok()
-                    .flatten()
-            })
-            .is_some_and(|lc| dir.join(&lc.weights_file).is_file());
+        let shape = match self.gguf_loop_shape() {
+            Ok(shape) => shape,
+            Err(e) => {
+                if let Some(file) = crate::models::zen7_loop::loop_file(dir)? {
+                    hanzo_ml::bail!("zen7 loop {}: {e}", file.display());
+                }
+                return self.attach_loop_from_dir_with_limits(dir, resolve_pass_limits(false)?);
+            }
+        };
+        let has_sidecar = match crate::models::zen7_loop::discover_in_dir(dir, &shape)? {
+            Some(lc) => crate::models::zen7_loop::present(&dir.join(&lc.weights_file))?,
+            None => false,
+        };
         let limits = resolve_pass_limits(has_sidecar)?;
         self.attach_loop_from_dir_with_limits(dir, limits)
     }
@@ -2151,6 +2204,13 @@ impl ModelWeights {
             );
         }
         let mixer = Zen7Loop::load(path, lc, shape, &self.device)?.with_max_passes(limits.max);
+        if mixer.share().is_some() {
+            Share::check_serving(
+                self.layers
+                    .iter()
+                    .any(|l| matches!(&l.mix, LayerImpl::FullAttention(attn) if attn.is_paged())),
+            )?;
+        }
         let unroll = Unroll::new(props.block_count, lc.core_start, lc.core_end, limits.max)?;
         let cache_layers = unroll.total();
         let attention = |i: usize| matches!(self.layers[i].mix, LayerImpl::FullAttention(_));
@@ -2180,6 +2240,12 @@ impl ModelWeights {
             self.dtype,
             &self.device,
         )?;
+        self.cache
+            .hybrid()
+            .set_loop_banks(unroll.start, unroll.width(), unroll.layers);
+        if let Some(share) = mixer.share() {
+            share.window_banks(&mut self.cache.hybrid(), props.block_count, cache_layers);
+        }
         self.cache_layers = cache_layers;
         if let Some(qsa) = self.qsa {
             self.meta = Some(
@@ -2681,6 +2747,7 @@ impl ModelWeights {
             adapters: &[],
             deltas: &[],
             active_rows: None,
+            share: None,
             zen8_ttt: None,
         };
         let mut pending: Option<crate::models::hyper::PendingWrite> = None;
@@ -3139,6 +3206,7 @@ impl ModelWeights {
             adapters: &[],
             deltas: &[],
             active_rows: None,
+            share: None,
             zen8_ttt: None,
         };
         let mut pending: Option<crate::models::hyper::PendingWrite> = None;
@@ -3538,6 +3606,13 @@ impl ModelWeights {
         } else {
             None
         };
+        step.share = match lp.mixer.share() {
+            Some(share) => {
+                Share::check_serving(step.paged.is_some())?;
+                Some(zen7_share::Carry::new(share))
+            }
+            None => None,
+        };
         let (states, mut trace) = recurrence::run_observed_adaptive(
             Some(&lp.mixer),
             u,
@@ -3566,6 +3641,11 @@ impl ModelWeights {
                 if let Some(ref mapper) = self.mapper {
                     h = mapper.map(h, call.layer)?;
                 }
+                if let Some(carry) = step.share.as_mut() {
+                    if let Some(stock) = order.iter().position(|&o| o == call.layer) {
+                        carry.at(call.pass, stock);
+                    }
+                }
                 let h = {
                     let layer = &self.layers[call.layer];
                     step.router_bias = call.bias.map(|b| b.to_device(h.device())).transpose()?;
@@ -3584,6 +3664,7 @@ impl ModelWeights {
             },
         )?;
         step.kv_layer = resume + in_span;
+        step.share = None;
         let executed = states.len();
         trace.trained_passes = Some(lp.mixer.trained_passes());
         recurrence::record_step_trace(trace);
@@ -4217,6 +4298,7 @@ impl ModelWeights {
             adapters: &row_adapters,
             deltas: &row_deltas,
             active_rows: None,
+            share: None,
             zen8_ttt: zen8_ttt_active.as_ref().map(|(cfg, ov)| (cfg, ov.as_ref())),
         };
         // Hidden-state capture for DFlash/DSpark drafts is single-pass only; looped forwards
@@ -4979,15 +5061,15 @@ pub(crate) mod tests {
     // layer's indexer keeps 2 groups of 4 tokens, a width of 11.
     const VOCAB: usize = 24;
     // Hidden and FFN widths are Q8_0 blocks (32): expert banks are quantized, as in real files.
-    const HIDDEN: usize = 32;
-    const STREAMS: usize = 2;
+    pub(crate) const HIDDEN: usize = 32;
+    pub(crate) const STREAMS: usize = 2;
     const RANK: usize = 4;
     const HEADS: usize = 2;
     const HEAD_DIM: usize = 8;
     const GDN_V_HEADS: usize = 2;
     const GDN_DIM: usize = 4;
     const CONV: usize = 4;
-    const EXPERTS: usize = 4;
+    pub(crate) const EXPERTS: usize = 4;
     const FFN: usize = 32;
     const ROW: usize = 2;
     const EOS: u32 = 9;
@@ -6572,10 +6654,51 @@ pub(crate) mod tests {
 
     /// The tiny checkpoint with a loop over layers 2..4 (a delta-net, then attention) and mixers at
     /// layer 3, holding cache for `limits.max` of its 3 passes.
-    fn looped_model(
+    pub(crate) fn looped_model(
         dtype: DType,
         limits: Limits,
         zero: bool,
+    ) -> Result<(ModelWeights, tempfile::TempDir)> {
+        looped_with(dtype, limits, zero, |_| {}, AttentionImplementation::Eager)
+    }
+
+    /// [`looped_model`] with scalar token gates of the given bias, when one is given.
+    fn gated_model(
+        dtype: DType,
+        limits: Limits,
+        zero: bool,
+        gate_bias: Option<f32>,
+    ) -> Result<(ModelWeights, tempfile::TempDir)> {
+        built(
+            dtype,
+            limits,
+            zero,
+            gate_bias,
+            |_| {},
+            AttentionImplementation::Eager,
+        )
+    }
+
+    /// [`looped_model`] with `edit` applied to its loop config, attending by `attention`.
+    pub(crate) fn looped_with(
+        dtype: DType,
+        limits: Limits,
+        zero: bool,
+        edit: impl FnOnce(&mut crate::models::zen7_loop::LoopConfig),
+        attention: AttentionImplementation,
+    ) -> Result<(ModelWeights, tempfile::TempDir)> {
+        built(dtype, limits, zero, None, edit, attention)
+    }
+
+    /// The looped tiny model with both kinds of option: token gates of `gate_bias` in the loop
+    /// file, and `edit` applied to the config.
+    pub(crate) fn built(
+        dtype: DType,
+        limits: Limits,
+        zero: bool,
+        gate_bias: Option<f32>,
+        edit: impl FnOnce(&mut crate::models::zen7_loop::LoopConfig),
+        attention: AttentionImplementation,
     ) -> Result<(ModelWeights, tempfile::TempDir)> {
         let dev = Device::Cpu;
         let dir = tempfile::tempdir().map_err(hanzo_ml::Error::msg)?;
@@ -6589,11 +6712,12 @@ pub(crate) mod tests {
             layers: 4,
             experts: 8,
         };
-        std::fs::write(
-            dir.path().join(&lc.weights_file),
-            loop_fixture::file(&lc, &shape, zero),
-        )
-        .map_err(hanzo_ml::Error::msg)?;
+        let mut bytes = loop_fixture::file(&lc, &shape, zero);
+        if let Some(bias) = gate_bias {
+            (lc.token_gate, bytes) = loop_fixture::with_scalar_gates(&lc, &shape, zero, bias);
+        }
+        std::fs::write(dir.path().join(&lc.weights_file), bytes).map_err(hanzo_ml::Error::msg)?;
+        edit(&mut lc);
         cfg.zen7_loop = Some(lc);
         let (vb, _) = Recorder::over(&files, dtype, &dev)?;
         let model = ModelWeights::with_limits(
@@ -6603,7 +6727,7 @@ pub(crate) mod tests {
             Box::new(DummyDeviceMapper {
                 nm_device: dev.clone(),
             }),
-            AttentionImplementation::Eager,
+            attention,
             dtype,
             limits,
         )?;
@@ -6616,7 +6740,7 @@ pub(crate) mod tests {
         Ok((model, dir))
     }
 
-    fn passes_logits(
+    pub(crate) fn passes_logits(
         model: &ModelWeights,
         toks: &[u32],
         chunks: &[usize],
@@ -6647,7 +6771,24 @@ pub(crate) mod tests {
 
     const LOOP_TOKS: [u32; 7] = [1, 5, 9, 3, 7, 2, 11];
 
-    fn worst(a: &[f32], b: &[f32]) -> f32 {
+    /// Times each layer's indexer has run.
+    pub(crate) fn indexer_runs(model: &ModelWeights) -> Vec<usize> {
+        model
+            .layers
+            .iter()
+            .filter_map(|l| l.index.as_ref().map(qsa::Indexer::runs))
+            .collect()
+    }
+
+    pub(crate) fn cache_of(model: &ModelWeights) -> &EitherCache {
+        &model.cache
+    }
+
+    pub(crate) fn hybrid_of(model: &ModelWeights) -> std::sync::MutexGuard<'_, HybridCache> {
+        model.cache.hybrid()
+    }
+
+    pub(crate) fn worst(a: &[f32], b: &[f32]) -> f32 {
         a.iter()
             .zip(b)
             .map(|(a, b)| (a - b).abs() / (1.0 + b.abs()))
@@ -6668,6 +6809,24 @@ pub(crate) mod tests {
             passes_logits(&m, &LOOP_TOKS, &[3, 4], &[1])?.len(),
             stock.len()
         );
+        Ok(())
+    }
+
+    /// Gates that write nothing keep the state of pass 0, so any pass count is the stock network
+    /// whatever the loop weights are; open gates are the loop without gates.
+    #[test]
+    fn loop_token_gates_bound_what_a_pass_writes() -> Result<()> {
+        let limits = Limits { default: 1, max: 3 };
+        let stock = tiny_last_logits(&LOOP_TOKS, &[7], DType::F32)?;
+        let (m, _d) = gated_model(DType::F32, limits, false, Some(-200.0))?;
+        assert_eq!(passes_logits(&m, &LOOP_TOKS, &[7], &[3])?, stock);
+        let (m, _d) = looped_model(DType::F32, limits, false)?;
+        let ungated = passes_logits(&m, &LOOP_TOKS, &[7], &[3])?;
+        assert_ne!(ungated, stock);
+        let (m, _d) = gated_model(DType::F32, limits, false, Some(200.0))?;
+        assert_eq!(passes_logits(&m, &LOOP_TOKS, &[7], &[3])?, ungated);
+        let (m, _d) = gated_model(DType::F32, limits, false, Some(200.0))?;
+        assert_eq!(passes_logits(&m, &LOOP_TOKS, &[7], &[1])?, stock);
         Ok(())
     }
 
@@ -7108,9 +7267,212 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    /// A loop directory for the tiny GGUF: `files` by name, and the loop block and weights they
+    /// are made from.
+    fn loop_dir(files: &[(&str, &[u8])]) -> Result<tempfile::TempDir> {
+        let dir = tempfile::tempdir().map_err(hanzo_ml::Error::msg)?;
+        for (name, bytes) in files {
+            std::fs::write(dir.path().join(name), bytes).map_err(hanzo_ml::Error::msg)?;
+        }
+        Ok(dir)
+    }
+
+    fn gguf_loop_fixture() -> (serde_json::Value, Vec<u8>) {
+        let mut lc = loop_fixture::cfg(3, (2, 4), &[3]);
+        lc.pass_bias_shape = vec![2, 2, EXPERTS];
+        let shape = LoopShape {
+            streams: STREAMS,
+            hidden: HIDDEN,
+            layers: 4,
+            experts: EXPERTS,
+        };
+        let weights = loop_fixture::file(&lc, &shape, false);
+        (serde_json::json!(lc), weights)
+    }
+
+    const LOOP_WEIGHTS: &str = "zen7_loop_weights.safetensors";
+
+    /// The error of attaching the loop of `dir` to the tiny GGUF, as a load does.
+    fn attach_error(dir: &std::path::Path) -> Result<String> {
+        let mut m = model(&gguf(73)?)?;
+        let err = m.attach_loop_from_dir(dir).expect_err("refused");
+        Ok(err.to_string())
+    }
+
+    #[test]
+    fn gguf_loop_bad_token_gate_fails_to_load() -> Result<()> {
+        let (block, weights) = gguf_loop_fixture();
+        for (gate, file, reason) in [
+            (serde_json::json!({"mode": "token"}), "config.json", "token"),
+            (
+                serde_json::json!({"mode": "scalar", "size": 2}),
+                "config.json",
+                "size",
+            ),
+            (
+                serde_json::json!({"mode": "group", "group": 3}),
+                LOOP_WEIGHTS,
+                "token_gate.group",
+            ),
+            (
+                serde_json::json!({"mode": "scalar"}),
+                LOOP_WEIGHTS,
+                "missing zen7_loop.token_gate.1.",
+            ),
+        ] {
+            let mut block = block.clone();
+            block["token_gate"] = gate;
+            let config = serde_json::json!({ "zen7_loop": block }).to_string();
+            let dir = loop_dir(&[("config.json", config.as_bytes()), (LOOP_WEIGHTS, &weights)])?;
+            let err = attach_error(dir.path())?;
+            assert!(err.contains(file) && err.contains(reason), "{err}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn gguf_loop_malformed_config_fails_to_load() -> Result<()> {
+        let (block, weights) = gguf_loop_fixture();
+        let config = serde_json::json!({ "zen7_loop": block }).to_string();
+        let short =
+            serde_json::json!({ "zen7_loop": { "weights_file": LOOP_WEIGHTS } }).to_string();
+        for (name, text) in [
+            ("config.json", r#"{"zen7_loop": {"#),
+            ("config.json", short.as_str()),
+            ("zen7_loop.json", "{"),
+        ] {
+            let dir = loop_dir(&[(name, text.as_bytes()), (LOOP_WEIGHTS, &weights)])?;
+            let err = attach_error(dir.path())?;
+            assert!(err.contains(name), "{err}");
+            // The config alone is enough: it is there and cannot be read.
+            let dir = loop_dir(&[(name, text.as_bytes())])?;
+            assert!(attach_error(dir.path())?.contains(name));
+        }
+        // A config that does not parse fails beside loop weights, though it names no loop.
+        let dir = loop_dir(&[("config.json", b"{"), (LOOP_WEIGHTS, &weights)])?;
+        assert!(attach_error(dir.path())?.contains("config.json"));
+        // Weights that are not a safetensors file, and weights no config names on this shape.
+        let dir = loop_dir(&[("config.json", config.as_bytes()), (LOOP_WEIGHTS, b"no")])?;
+        assert!(attach_error(dir.path())?.contains(LOOP_WEIGHTS));
+        let dir = loop_dir(&[(LOOP_WEIGHTS, &weights)])?;
+        let err = attach_error(dir.path())?;
+        assert!(
+            err.contains(LOOP_WEIGHTS) && err.contains("default schema"),
+            "{err}"
+        );
+        // Weights that are there and unreadable: a directory, and a link to nothing.
+        let dir = loop_dir(&[("config.json", config.as_bytes())])?;
+        let path = dir.path().join(LOOP_WEIGHTS);
+        std::fs::create_dir(&path).map_err(hanzo_ml::Error::msg)?;
+        assert!(attach_error(dir.path())?.contains(LOOP_WEIGHTS));
+        #[cfg(unix)]
+        {
+            std::fs::remove_dir(&path).map_err(hanzo_ml::Error::msg)?;
+            std::os::unix::fs::symlink(dir.path().join("gone"), &path)
+                .map_err(hanzo_ml::Error::msg)?;
+            assert!(attach_error(dir.path())?.contains(LOOP_WEIGHTS));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn gguf_loop_absent_loads_at_one_pass() -> Result<()> {
+        let bytes = gguf(73)?;
+        let stock = passes_logits(&model(&bytes)?, &LOOP_TOKS, &[7], &[])?;
+        let (block, _) = gguf_loop_fixture();
+        let declared = serde_json::json!({ "zen7_loop": block }).to_string();
+        for files in [
+            vec![],
+            vec![("config.json", "{}")],
+            vec![("config.json", r#"{"zen7_loop": null}"#)],
+            // A config that does not parse and names no loop.
+            vec![("config.json", "{")],
+            // A block whose weights file is not there.
+            vec![("config.json", declared.as_str())],
+        ] {
+            let files: Vec<_> = files.iter().map(|(n, t)| (*n, t.as_bytes())).collect();
+            let dir = loop_dir(&files)?;
+            let mut m = model(&bytes)?;
+            assert!(!m.attach_loop_from_dir(dir.path())?);
+            assert!(m.recurrence_limits().is_none());
+            assert_eq!(passes_logits(&m, &LOOP_TOKS, &[7], &[])?, stock);
+        }
+        Ok(())
+    }
+
     /// GGUF door: sibling `config.json["zen7_loop"]` + `zen7_loop_weights.safetensors` auto-attach,
     /// expanded paged metadata, `passes` forwarding (`1` bit-exact, `2`/`3` chunked parity, `4`
     /// refused), and rejection of non-finite sidecars.
+    /// The loader reads `expert_count`, so a GGUF without it is no model, loop or no loop.
+    #[test]
+    fn gguf_without_expert_count_does_not_load() -> Result<()> {
+        let bytes = gguf(73)?;
+        let mut file = Cursor::new(bytes);
+        let content = gguf_file::Content::read(&mut file)?;
+        let key = format!("{ARCH}.expert_count");
+        let kv: Vec<(&str, &gguf_file::Value)> = content
+            .metadata
+            .iter()
+            .filter(|(k, _)| **k != key)
+            .map(|(k, v)| (k.as_str(), v))
+            .collect();
+        let tensors = content
+            .tensor_infos
+            .keys()
+            .map(|name| {
+                Ok((
+                    name.as_str(),
+                    content.tensor(&mut file, name, &Device::Cpu)?,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let named: Vec<(&str, &QTensor)> = tensors.iter().map(|(n, t)| (*n, t)).collect();
+        let mut out = Cursor::new(Vec::new());
+        gguf_file::write(&mut out, &kv, &named)?;
+        let err = model(&out.into_inner()).err().expect("refused").to_string();
+        assert!(err.contains("expert_count"), "{err}");
+        Ok(())
+    }
+
+    /// A model the loop shape cannot be read from: without loop files it loads as it is, with one it
+    /// fails and names the file.
+    #[test]
+    fn gguf_loop_without_a_shape_fails_only_beside_a_loop() -> Result<()> {
+        let bytes = gguf(73)?;
+        let stock = passes_logits(&model(&bytes)?, &LOOP_TOKS, &[7], &[])?;
+        let shapeless = || -> Result<ModelWeights> {
+            let mut m = model(&bytes)?;
+            m.gguf_props.as_mut().expect("gguf").num_experts = None;
+            Ok(m)
+        };
+        for files in [
+            vec![],
+            vec![("config.json", "{}")],
+            vec![("config.json", "{")],
+        ] {
+            let files: Vec<_> = files.iter().map(|(n, t)| (*n, t.as_bytes())).collect();
+            let dir = loop_dir(&files)?;
+            let mut m = shapeless()?;
+            assert!(!m.attach_loop_from_dir(dir.path())?);
+            assert_eq!(passes_logits(&m, &LOOP_TOKS, &[7], &[])?, stock);
+        }
+        let (block, weights) = gguf_loop_fixture();
+        let declared = serde_json::json!({ "zen7_loop": block }).to_string();
+        for (name, bytes) in [
+            ("config.json", declared.as_bytes()),
+            ("zen7_loop.json", b"{".as_slice()),
+            (LOOP_WEIGHTS, weights.as_slice()),
+        ] {
+            let dir = loop_dir(&[(name, bytes)])?;
+            let err = shapeless()?
+                .attach_loop_from_dir(dir.path())
+                .expect_err("refused")
+                .to_string();
+            assert!(err.contains(name) && err.contains("expert_count"), "{err}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn gguf_loop_attach_from_dir_and_pass_forwarding() -> Result<()> {
         let bytes = gguf(73)?;
@@ -8108,6 +8470,7 @@ pub(crate) mod tests {
                     adapters: &[],
                     deltas: &[],
                     active_rows: None,
+                    share: None,
                     zen8_ttt: None,
                 };
                 let (xi_out, pend) = layer.forward(i, xi, None, &mut step)?;

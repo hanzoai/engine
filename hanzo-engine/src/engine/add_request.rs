@@ -863,15 +863,8 @@ impl Engine {
             // and equal content-addressed delta bundles share prefix/KV/recurrent cache.
             let salt =
                 crate::memory::combine_cache_salt(request.cache_salt.clone(), memory_salt_tag);
-            let salt = if seq_loop_mode == crate::recurrence::LoopMode::Adaptive {
-                crate::memory::combine_cache_salt(salt, Some(format!("passes:adaptive:{passes}")))
-            } else if auto_passes {
-                crate::memory::combine_cache_salt(salt, Some(format!("passes:auto:{passes}")))
-            } else if passes > 1 {
-                crate::memory::combine_cache_salt(salt, Some(format!("passes:{passes}")))
-            } else {
-                salt
-            };
+            let adaptive = seq_loop_mode == crate::recurrence::LoopMode::Adaptive;
+            let salt = crate::memory::pass_salt(salt, adaptive, auto_passes, passes);
             let salt = if has_switch_adapter {
                 if let Some(ref sku) = active_adapter_sku {
                     let norm = crate::models::zen7_adapters::normalize_adapter_sku(sku);

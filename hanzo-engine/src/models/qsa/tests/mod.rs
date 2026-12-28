@@ -14,14 +14,14 @@ pub(super) use hanzo_ml::quantized::{gguf_file, GgmlDType, QTensor};
 pub(super) use rand::{rngs::StdRng, Rng, SeedableRng};
 pub(super) use std::collections::HashMap;
 
-pub(super) const HIDDEN: usize = 24;
+pub(crate) const HIDDEN: usize = 24;
 pub(super) const ROT: usize = 8;
 pub(super) const THETA: f32 = 1e7;
 pub(super) const EPS: f32 = 1e-6;
 
 /// Multiples of `1/steps` in [-1, 1]. With a small `steps` they are bf16-exact and every dot
 /// product of them is exact in f32, so the f64 references rank the very same values.
-pub(super) fn grid(rng: &mut StdRng, n: usize, steps: i32) -> Vec<f32> {
+pub(crate) fn grid(rng: &mut StdRng, n: usize, steps: i32) -> Vec<f32> {
     (0..n)
         .map(|_| rng.random_range(-steps..=steps) as f32 / steps as f32)
         .collect()
@@ -31,12 +31,12 @@ pub(super) fn wide(x: &[f32]) -> Vec<f64> {
     x.iter().map(|&v| f64::from(v)).collect()
 }
 
-pub(super) fn f64s(t: &Tensor) -> Result<Vec<f64>> {
+pub(crate) fn f64s(t: &Tensor) -> Result<Vec<f64>> {
     t.to_dtype(DType::F64)?.flatten_all()?.to_vec1::<f64>()
 }
 
 /// Max error within `tol` of the reference's largest magnitude (at least 1).
-pub(super) fn within(got: &Tensor, want: &[f64], tol: f64, what: &str) -> Result<()> {
+pub(crate) fn within(got: &Tensor, want: &[f64], tol: f64, what: &str) -> Result<()> {
     let got = f64s(got)?;
     assert_eq!(got.len(), want.len(), "{what}: length");
     let scale = want.iter().fold(1f64, |m, v| m.max(v.abs()));
@@ -71,7 +71,7 @@ pub(super) fn rounded_once(got: &Tensor, want: &[f64], what: &str) -> Result<()>
 }
 
 /// `[3, 1, S]` MRoPE position ids with the three planes equal, as for text.
-pub(super) fn planes(pos: &[usize], dev: &Device) -> Result<Tensor> {
+pub(crate) fn planes(pos: &[usize], dev: &Device) -> Result<Tensor> {
     let p: Vec<u32> = pos.iter().map(|&p| p as u32).collect();
     Tensor::from_vec(p.repeat(3), (3, 1, pos.len()), dev)
 }
@@ -201,18 +201,19 @@ pub(super) fn paged(
 
 /// The layer shape: 4 query heads over 2 K/V heads of 16, 8 of them rotary, and an indexer of
 /// 2 heads of 16 keeping 2 groups of 4, a width of 11 tokens.
-pub(super) const LAYER: (usize, usize, usize) = (4, 2, 16);
-pub(super) const LAYER_QSA: Config = Config {
+pub(crate) const LAYER: (usize, usize, usize) = (4, 2, 16);
+pub(crate) const LAYER_QSA: Config = Config {
     heads: 2,
     dim: 16,
     ratio: 4,
     blocks: 2,
 };
 
+/// The layer [`layer`] builds.
+pub(crate) type Layer = (GatedFullAttention, Indexer, Qwen3VLRotaryEmbedding);
+
 /// One attention block `blk.3` with its indexer, eager, and the rotary it shares with it.
-pub(super) fn layer(
-    dir: &std::path::Path,
-) -> Result<(GatedFullAttention, Indexer, Qwen3VLRotaryEmbedding)> {
+pub(crate) fn layer(dir: &std::path::Path) -> Result<Layer> {
     use crate::models::quantized_qwen3_5_moe::PropsGGUF;
     let (heads, kv_heads, hd) = LAYER;
     let path = dir.join("layer.gguf");
@@ -341,6 +342,7 @@ pub(super) fn run(
                 kv: &mut kv,
                 index: &mut index,
                 paged: None,
+                keep: None,
             };
             forward(attn, indexer, &x, &mask, &cos_sin, &batch, store)?
         } else {

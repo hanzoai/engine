@@ -136,7 +136,7 @@ impl Qwen3_5MtpHead {
         let hidden = self.pre_fc_norm_hidden.forward(target_hidden)?;
         let xs = self
             .fc
-            .forward(&Tensor::cat(&[embeds, hidden], D::Minus1)?.contiguous()?)?;
+            .forward(&Tensor::cat(&[embeds, hidden], D::Minus1)?)?;
         let cos_sin = self
             .layer
             .rotary_emb()
@@ -475,6 +475,69 @@ mod tests {
         // Each round consumes its anchor positions, so a stale draft is impossible.
         assert!(anchors.lock().expect("anchors").is_none());
         assert!(propose(&mut proposer, Some(hidden)).is_err());
+        Ok(())
+    }
+
+    #[cfg(feature = "metal")]
+    #[test]
+    fn mtp_proposal_device_resident_metal_matches_cpu() -> Result<()> {
+        const N_PREDICT: usize = 3;
+        let Ok(metal_dev) = Device::new_metal(0) else {
+            return Ok(());
+        };
+        let dir = tempfile::tempdir().map_err(hanzo_ml::Error::msg)?;
+        let path = write_head(dir.path(), &Device::Cpu)?;
+
+        let run_on = |device: &Device| -> Result<Vec<Vec<u32>>> {
+            let vb = from_mmaped_safetensors(
+                vec![path.clone()],
+                Vec::new(),
+                Some(DType::F32),
+                device,
+                Vec::new(),
+                true,
+                None,
+                |name: String| name.starts_with("mtp."),
+                Arc::new(|_| DeviceForLoadTensor::Base),
+            )?;
+            let mapper = DummyDeviceMapper {
+                nm_device: device.clone(),
+            };
+            let head = Qwen3_5MtpHead::load(vb, &tiny_config(), &mapper, device, N_PREDICT)?;
+            let anchors: AnchorPositions =
+                Arc::new(Mutex::new(Some(vec![[7, 7, 7], [11, 11, 11]])));
+            let mut proposer = Qwen3_5MtpProposer::new(
+                Box::new(head),
+                shared_heads(VOCAB, HIDDEN, device)?,
+                N_PREDICT,
+                anchors,
+            );
+            let hidden = synthetic(2, HIDDEN, 41, device)?.reshape((2, 1, HIDDEN))?;
+            let (first, second) = (test_sequence(vec![1], None), test_sequence(vec![2], None));
+            let sampled = [5u32, 11];
+            let base_lens = [8usize, 12];
+            let seq_ids = [0usize, 1];
+            let rng = Arc::new(Mutex::new(Isaac64Rng::seed_from_u64(0)));
+            let out = proposer.propose(
+                SpeculativeProposeBatchCtx {
+                    sampled_tokens: &sampled,
+                    sampled_tokens_emitted: true,
+                    seq_ids: &seq_ids,
+                    base_lens: &base_lens,
+                    sequences: &[&first, &second],
+                    cache: SpeculativeKvCache::Normal,
+                    target_hiddens: Some(hidden),
+                    target_hidden_layers: None,
+                    rng,
+                },
+                None,
+            )?;
+            Ok(out.proposals.into_iter().map(|p| p.tokens).collect())
+        };
+
+        let cpu_toks = run_on(&Device::Cpu)?;
+        let metal_toks = run_on(&metal_dev)?;
+        assert_eq!(metal_toks, cpu_toks);
         Ok(())
     }
 }

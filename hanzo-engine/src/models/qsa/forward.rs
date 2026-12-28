@@ -61,7 +61,7 @@ pub(crate) fn forward_with_deltas(
                 let (iq, raw) = indexer.project(u, cos_sin)?;
                 (Some(iq), raw)
             } else {
-                (None, indexer.k.forward(u)?)
+                (None, indexer.keys(u)?)
             };
             let raw = raw.to_dtype(k.dtype())?;
             let close_mask = gs.batch_close_mask.as_ref().ok_or_else(|| {
@@ -203,7 +203,7 @@ pub(crate) fn forward_with_deltas(
             let (iq, raw) = indexer.project(u, cos_sin)?;
             (Some(iq), raw)
         } else {
-            (None, indexer.k.forward(u)?)
+            (None, indexer.keys(u)?)
         };
         let raw = raw.to_dtype(k.dtype())?;
         let index_pair = batch.pair(
@@ -304,8 +304,11 @@ pub(crate) fn forward_with_deltas(
         let (iq, raw) = indexer.project(u, cos_sin)?;
         (Some(iq), raw)
     } else {
-        (None, indexer.k.forward(u)?)
+        (None, indexer.keys(u)?)
     };
+    if let Some(keep) = store.keep {
+        *keep = iq_opt.clone();
+    }
     // Raw keys in the attention dtype, as the index cache holds them: an open group's head read
     // back from the cache and the keys that close it then pool at one precision whatever the
     // projection returned (a quantized prefill GEMM and the decode matvec differ in dtype).
@@ -725,7 +728,7 @@ pub(crate) fn forward_sliding_with_deltas(
             let (iq, raw) = indexer.project(&u_sub, &sub_cos_sin)?;
             (Some(iq), raw)
         } else {
-            (None, indexer.k.forward(&u_sub)?)
+            (None, indexer.keys(&u_sub)?)
         };
         let raw = raw.to_dtype(k.dtype())?;
 

@@ -1,6 +1,8 @@
 use std::{fmt::Debug, fs::File, sync::Barrier};
 
 use hanzo_ml::Result;
+#[cfg(test)]
+mod bias_tests;
 pub mod layers;
 pub mod pipeline;
 pub mod socket;

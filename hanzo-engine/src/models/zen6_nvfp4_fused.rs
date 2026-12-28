@@ -246,15 +246,16 @@ pub(crate) fn try_fused_rms_norm_project(
     try_fused_rms_norm_project_with_policy(x, residual, norm, projs, true)
 }
 
-pub(crate) fn try_fused_rms_norm_qkv(
+pub(crate) fn try_fused_rms_norm_qkv_with_policy(
     x: &Tensor,
     norm: NormSpec<'_>,
     q: &dyn QuantMethod,
     k: &dyn QuantMethod,
     v: &dyn QuantMethod,
+    require_native: bool,
 ) -> Result<Option<(Tensor, Tensor, Tensor)>> {
     let Some((_, mut outs)) =
-        try_fused_rms_norm_project_with_policy(x, None, norm, &[q, k, v], true)?
+        try_fused_rms_norm_project_with_policy(x, None, norm, &[q, k, v], require_native)?
     else {
         return Ok(None);
     };
@@ -264,6 +265,34 @@ pub(crate) fn try_fused_rms_norm_qkv(
     Ok(Some((q_out, k_out, v_out)))
 }
 
+pub(crate) fn try_fused_rms_norm_qkv(
+    x: &Tensor,
+    norm: NormSpec<'_>,
+    q: &dyn QuantMethod,
+    k: &dyn QuantMethod,
+    v: &dyn QuantMethod,
+) -> Result<Option<(Tensor, Tensor, Tensor)>> {
+    try_fused_rms_norm_qkv_with_policy(x, norm, q, k, v, true)
+}
+
+pub(crate) fn try_fused_rms_norm_pair_with_policy(
+    x: &Tensor,
+    residual: Option<&Tensor>,
+    norm: NormSpec<'_>,
+    a: &dyn QuantMethod,
+    b: &dyn QuantMethod,
+    require_native: bool,
+) -> Result<Option<(Option<Tensor>, Tensor, Tensor)>> {
+    let Some((res_out, mut outs)) =
+        try_fused_rms_norm_project_with_policy(x, residual, norm, &[a, b], require_native)?
+    else {
+        return Ok(None);
+    };
+    let b_out = outs.pop().unwrap();
+    let a_out = outs.pop().unwrap();
+    Ok(Some((res_out, a_out, b_out)))
+}
+
 pub(crate) fn try_fused_rms_norm_pair(
     x: &Tensor,
     residual: Option<&Tensor>,
@@ -271,14 +300,7 @@ pub(crate) fn try_fused_rms_norm_pair(
     a: &dyn QuantMethod,
     b: &dyn QuantMethod,
 ) -> Result<Option<(Option<Tensor>, Tensor, Tensor)>> {
-    let Some((res_out, mut outs)) =
-        try_fused_rms_norm_project_with_policy(x, residual, norm, &[a, b], true)?
-    else {
-        return Ok(None);
-    };
-    let b_out = outs.pop().unwrap();
-    let a_out = outs.pop().unwrap();
-    Ok(Some((res_out, a_out, b_out)))
+    try_fused_rms_norm_pair_with_policy(x, residual, norm, a, b, true)
 }
 
 pub(crate) fn try_fused_rms_norm_pair_with_norm_and_policy(
@@ -421,18 +443,29 @@ pub(crate) fn try_shared_nvfp4_qkv(
 }
 
 /// Share one NVFP4 activation quantization across two sibling projections (`gate`/`up`,
+/// GDN `in_proj_qkv`/`in_proj_z`, QSA indexer `q`/`k`) with explicit native-kernel policy.
+pub(crate) fn try_shared_nvfp4_pair_with_policy(
+    x: &Tensor,
+    a: &dyn QuantMethod,
+    b: &dyn QuantMethod,
+    require_native: bool,
+) -> Result<Option<(Tensor, Tensor)>> {
+    let Some(mut outs) = try_shared_nvfp4_project_with_policy(x, &[a, b], require_native)? else {
+        return Ok(None);
+    };
+    let b_out = outs.pop().unwrap();
+    let a_out = outs.pop().unwrap();
+    Ok(Some((a_out, b_out)))
+}
+
+/// Share one NVFP4 activation quantization across two sibling projections (`gate`/`up`,
 /// GDN `in_proj_qkv`/`in_proj_z`, QSA indexer `q`/`k`).
 pub(crate) fn try_shared_nvfp4_pair(
     x: &Tensor,
     a: &dyn QuantMethod,
     b: &dyn QuantMethod,
 ) -> Result<Option<(Tensor, Tensor)>> {
-    let Some(mut outs) = try_shared_nvfp4_project_with_policy(x, &[a, b], true)? else {
-        return Ok(None);
-    };
-    let b_out = outs.pop().unwrap();
-    let a_out = outs.pop().unwrap();
-    Ok(Some((a_out, b_out)))
+    try_shared_nvfp4_pair_with_policy(x, a, b, true)
 }
 
 /// Share one NVFP4 activation quantization across four GDN projections (`qkv`/`z`/`b`/`a`).

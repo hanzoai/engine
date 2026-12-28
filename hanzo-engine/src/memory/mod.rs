@@ -983,6 +983,26 @@ pub fn combine_cache_salt(user_salt: Option<String>, memory_tag: Option<String>)
     }
 }
 
+/// The cache salt of a request that runs `passes` loop passes. A prefix holds the K/V of the passes
+/// that wrote it, so only requests of the same kind and pass count share one.
+pub(crate) fn pass_salt(
+    salt: Option<String>,
+    adaptive: bool,
+    auto: bool,
+    passes: usize,
+) -> Option<String> {
+    let tag = if adaptive {
+        format!("passes:adaptive:{passes}")
+    } else if auto {
+        format!("passes:auto:{passes}")
+    } else if passes > 1 {
+        format!("passes:{passes}")
+    } else {
+        return salt;
+    };
+    combine_cache_salt(salt, Some(tag))
+}
+
 /// Lazily materialized device tensors for one bank's `LowRankWeightDelta` (`U` and `V`),
 /// avoiding host-side copies of `e` on GPU decode/prefill steps.
 struct DeviceLowRankCache {

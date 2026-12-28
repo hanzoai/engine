@@ -71,9 +71,13 @@ pub(crate) mod zen6_nvfp4_fused;
 pub mod zen6_trellis;
 pub mod zen7;
 pub mod zen7_adapters;
+pub(crate) mod zen7_gate;
 pub(crate) mod zen7_loop;
 pub mod zen7_lora;
 pub mod zen7_merge;
+#[cfg(test)]
+mod zen7_prefix_tests;
+pub(crate) mod zen7_share;
 pub mod zen7_telemetry;
 pub mod zen7_tier2;
 pub mod zen7_train;

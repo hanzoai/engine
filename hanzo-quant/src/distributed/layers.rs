@@ -311,7 +311,16 @@ impl RowParallelLayer {
         // Quantized GPTQ/AWQ loads `bias` inside `gptq_linear` itself; all other inner layers pass `bias = false`.
         let inner_owns_bias = matches!(config, Some(QuantizedConfig::GptqAwq { .. }))
             && (vb.contains_tensor("qweight") || vb.contains_tensor("B"));
-        let bias = if bias && !inner_owns_bias && vb.contains_tensor("bias") {
+        // These loaders require a declared bias, so its absence stays a load error here.
+        let required = matches!(
+            config,
+            Some(
+                QuantizedConfig::Afq { .. }
+                    | QuantizedConfig::Bitsandbytes { .. }
+                    | QuantizedConfig::MXFP4 {}
+            )
+        );
+        let bias = if bias && !inner_owns_bias && (required || vb.contains_tensor("bias")) {
             Some(vb.get((out_dim,), "bias")?)
         } else {
             None
@@ -657,7 +666,16 @@ impl ColumnParallelLayer {
         // Quantized GPTQ/AWQ loads `bias` inside `gptq_linear` itself; all other inner layers pass `bias = false`.
         let inner_owns_bias = matches!(config, Some(QuantizedConfig::GptqAwq { .. }))
             && (vb.contains_tensor("qweight") || vb.contains_tensor("B"));
-        let bias = if bias && !inner_owns_bias && vb.contains_tensor("bias") {
+        // These loaders require a declared bias, so its absence stays a load error here.
+        let required = matches!(
+            config,
+            Some(
+                QuantizedConfig::Afq { .. }
+                    | QuantizedConfig::Bitsandbytes { .. }
+                    | QuantizedConfig::MXFP4 {}
+            )
+        );
+        let bias = if bias && !inner_owns_bias && (required || vb.contains_tensor("bias")) {
             Some(vb.get_with_hints((out_dim,), "bias", shard)?)
         } else {
             None

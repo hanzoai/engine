@@ -690,6 +690,7 @@ fn cuda_fp8_qsa_paged_short_and_long_context_parity() -> Result<()> {
                     kv: &mut kv_dummy,
                     index: &mut idx_dummy,
                     paged: Some((&main_cache, &index_cache, &meta)),
+                    keep: None,
                 },
             )?;
             outs.push(out.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?);
