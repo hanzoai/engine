@@ -145,12 +145,18 @@ use self::text_models_inputs_processor::{
     FlashParams, PagedAttentionInputMetadata, PagedAttentionMeta,
 };
 
+/// Tokens left after the last recurrent checkpoint inside a prompt. The next request over the
+/// same context differs only in its tail (the words asked and the reply header), and recurrent
+/// state cannot be rewound, so it resumes here instead of at an earlier stop.
+pub(crate) const TAIL_STRIDE: usize = 64;
+
 /// Compute the next paged prefill chunk end position for `start..total`.
 ///
 /// For hybrid (recurrent + attention) models, forces block-aligned stops at:
 /// 1. `snapshot_target` (when set to a valid block-aligned shared prefix boundary `< total`,
 ///    e.g. a KV prefix hit like `1248` that missed the recurrent snapshot cache), and
-/// 2. `aligned = ((total - 1) / block_size) * block_size` (the longest reusable block boundary
+/// 2. the block boundary `TAIL_STRIDE` tokens before the end, and
+/// 3. `aligned = ((total - 1) / block_size) * block_size` (the longest reusable block boundary
 ///    before the final token),
 /// so every hybrid prefill captures recurrent snapshots at both hot shared-prefix boundaries
 /// and the prompt's own aligned boundary — on all backends, not only CUDA/ROCm.
@@ -170,6 +176,10 @@ pub(crate) fn next_hybrid_prefill_chunk_end(
         if target > 0 && target % block_size == 0 && start < target && target < raw_end {
             return target;
         }
+    }
+    let tail = (total.saturating_sub(TAIL_STRIDE) / block_size) * block_size;
+    if start < tail && tail < raw_end {
+        return tail;
     }
     let aligned = (total.saturating_sub(1) / block_size) * block_size;
     if start < aligned && aligned < raw_end {
@@ -2886,10 +2896,11 @@ mod tests {
             vec![(576, 1248), (1248, 1280), (1280, 1310)]
         );
 
-        // Initial cold 1,310-token prompt (no target yet): splits at aligned 1280.
+        // Initial cold 1,310-token prompt (no target yet): splits at the tail boundary 1216 and
+        // at aligned 1280.
         assert_eq!(
             collect_chunks(0, 1310, 4096, 32, true, None),
-            vec![(0, 1280), (1280, 1310)]
+            vec![(0, 1216), (1216, 1280), (1280, 1310)]
         );
 
         // Non-hybrid model stays single-chunk within max_chunk_size.
@@ -2918,7 +2929,8 @@ mod tests {
         assert_eq!(
             prefill_forwards(&[(0, 1310, None), (0, 1310, None)], Some(4096), 32, true),
             vec![
-                vec![chunk(0, 0, 1280), chunk(1, 0, 1280)],
+                vec![chunk(0, 0, 1216), chunk(1, 0, 1216)],
+                vec![chunk(0, 1216, 1280), chunk(1, 1216, 1280)],
                 vec![chunk(0, 1280, 1310), chunk(1, 1280, 1310)],
             ]
         );

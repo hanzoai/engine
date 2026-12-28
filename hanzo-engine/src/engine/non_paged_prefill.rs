@@ -23,7 +23,7 @@ use crate::{
     get_mut_arcmutex,
     pipeline::{
         resolve_paged_prefill_chunk_size, CacheBackendMetadata, CacheInstruction,
-        ForwardInputsResult, InputProcessorOutput, Pipeline,
+        ForwardInputsResult, InputProcessorOutput, Pipeline, TAIL_STRIDE,
     },
     prefix_cacher::PrefixCacheManagerV2,
     sequence::Sequence,
@@ -45,6 +45,7 @@ const MEDIUM_CHECKPOINT_LIMIT: usize = 4096;
 /// Aligns early boundaries to `256` (`< 2048`) and `512` (`< 4096`) tokens so warm requests
 /// sharing common system/repo prefixes immediately hit a nearby recurrent checkpoint, then steps
 /// by `max_chunk` (default `4096`) for long contexts so 129.5K prefills stay fast and bounded.
+/// One more boundary falls `TAIL_STRIDE` tokens before the end.
 pub(crate) fn plan_non_paged_hybrid_chunks(
     start: usize,
     total: usize,
@@ -68,6 +69,15 @@ pub(crate) fn plan_non_paged_hybrid_chunks(
         let end = next_aligned.min(total);
         chunks.push((pos, end));
         pos = end;
+    }
+    let tail = total.saturating_sub(TAIL_STRIDE);
+    if let Some(at) = chunks
+        .iter()
+        .position(|&(from, to)| from < tail && tail < to)
+    {
+        let (from, to) = chunks[at];
+        chunks[at] = (from, tail);
+        chunks.insert(at + 1, (tail, to));
     }
     chunks
 }
@@ -365,9 +375,13 @@ mod tests {
 
     #[test]
     fn non_paged_hybrid_chunk_plan_short_2000_warm_and_129k() {
-        // Short prompt (<= 256): single chunk, zero overhead.
-        assert_eq!(plan_non_paged_hybrid_chunks(0, 200, 4096), vec![(0, 200)]);
-        assert_eq!(plan_non_paged_hybrid_chunks(0, 256, 4096), vec![(0, 256)]);
+        // No longer than the tail: one chunk.
+        assert_eq!(plan_non_paged_hybrid_chunks(0, 64, 4096), vec![(0, 64)]);
+        // Otherwise one boundary `TAIL_STRIDE` before the end.
+        assert_eq!(
+            plan_non_paged_hybrid_chunks(0, 200, 4096),
+            vec![(0, 136), (136, 200)]
+        );
 
         // Gate 8 cold prompt (2,000 shared + 100 Q1 = 2,100): hits 1792 and 2048 boundaries.
         let cold = plan_non_paged_hybrid_chunks(0, 2100, 4096);
@@ -381,15 +395,27 @@ mod tests {
                 (1024, 1280),
                 (1280, 1536),
                 (1536, 1792),
-                (1792, 2048),
+                (1792, 2036),
+                (2036, 2048),
                 (2048, 2100),
             ]
         );
 
-        // Gate 8 warm hit starting at 1792 for 2,080-token prompt: only 2 small chunks!
+        // Gate 8 warm hit starting at 1792 for 2,080-token prompt: only small chunks.
         assert_eq!(
             plan_non_paged_hybrid_chunks(1792, 2080, 4096),
-            vec![(1792, 2048), (2048, 2080)]
+            vec![(1792, 2016), (2016, 2048), (2048, 2080)]
+        );
+
+        // The same context asked twice: the second request resumes at the first one's tail
+        // boundary and reads only what follows.
+        assert_eq!(
+            plan_non_paged_hybrid_chunks(0, 900, 4096).last(),
+            Some(&(836, 900))
+        );
+        assert_eq!(
+            plan_non_paged_hybrid_chunks(836, 904, 4096),
+            vec![(836, 840), (840, 904)]
         );
 
         // Gate 10 129.5K prompt: every chunk <= 4096 tokens, contiguous and exhaustive.
