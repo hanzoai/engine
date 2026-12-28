@@ -135,6 +135,30 @@ impl PhysicalMemory {
         Ok(phys)
     }
 
+    /// Bytes a new allocation can take, from `vm_stat`: free pages, the file cache (dropped on
+    /// demand, on the active list as much as the inactive one) and purgeable pages. Memory in
+    /// use is anonymous or wired and is in none of the three. `File-backed pages` counts the
+    /// speculative pages, which `Pages free` leaves out.
+    #[cfg(any(target_os = "macos", test))]
+    fn macos_available(vm_stat: &str) -> usize {
+        let page_size = vm_stat
+            .lines()
+            .next()
+            .and_then(|l| l.split("page size of ").nth(1))
+            .and_then(|s| s.split_whitespace().next())
+            .and_then(|n| n.parse::<usize>().ok())
+            .unwrap_or(16384);
+        let pages = |name: &str| -> usize {
+            vm_stat
+                .lines()
+                .find_map(|l| l.strip_prefix(name)?.strip_prefix(':'))
+                .and_then(|n| n.trim().trim_end_matches('.').parse::<usize>().ok())
+                .unwrap_or(0)
+        };
+        (pages("Pages free") + pages("File-backed pages") + pages("Pages purgeable"))
+            .saturating_mul(page_size)
+    }
+
     #[cfg(target_os = "macos")]
     fn read_macos_physical() -> anyhow::Result<Self> {
         let total_out = std::process::Command::new("sysctl")
@@ -146,29 +170,8 @@ impl PhysicalMemory {
 
         // Read reclaimable/free physical pages via `vm_stat` (excludes swap).
         let vm_out = std::process::Command::new("vm_stat").output()?;
-        let text = String::from_utf8_lossy(&vm_out.stdout);
-        let page_size = text
-            .lines()
-            .next()
-            .and_then(|l| l.split("page size of ").nth(1))
-            .and_then(|s| s.split_whitespace().next())
-            .and_then(|n| n.parse::<usize>().ok())
-            .unwrap_or(16384);
-
-        let parse_pages = |prefix: &str| -> usize {
-            text.lines()
-                .find(|l| l.starts_with(prefix))
-                .and_then(|l| l.split(':').nth(1))
-                .map(|s| s.trim().trim_end_matches('.'))
-                .and_then(|n| n.parse::<usize>().ok())
-                .unwrap_or(0)
-        };
-
-        let free_pages = parse_pages("Pages free")
-            + parse_pages("Pages inactive")
-            + parse_pages("Pages speculative")
-            + parse_pages("Pages purgeable");
-        let available_bytes = free_pages.saturating_mul(page_size).min(total_bytes);
+        let available_bytes =
+            Self::macos_available(&String::from_utf8_lossy(&vm_out.stdout)).min(total_bytes);
 
         let swap_out = std::process::Command::new("sysctl")
             .args(["-n", "vm.swapusage"])
@@ -2012,6 +2015,32 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir.join("memory-admission.json")
+    }
+
+    /// Two `vm_stat` captures of a 128 GiB Mac with the file cache on the active list: the pages
+    /// an allocation can take are the free, file-backed and purgeable ones.
+    #[test]
+    fn macos_counts_the_file_cache_on_either_list_as_available() {
+        let vm_stat = |free, active, inactive, speculative, purgeable, file, anonymous| {
+            format!(
+                "Mach Virtual Memory Statistics: (page size of 16384 bytes)\n\
+                 Pages free: {free}.\nPages active: {active}.\nPages inactive: {inactive}.\n\
+                 Pages speculative: {speculative}.\nPages purgeable: {purgeable}.\n\
+                 File-backed pages: {file}.\nAnonymous pages: {anonymous}.\n"
+            )
+        };
+        for (text, pages) in [
+            (
+                vm_stat(14_881, 3_840_597, 3_832_794, 260, 4_266, 6_765_110, 908_541),
+                14_881 + 6_765_110 + 4_266,
+            ),
+            (
+                vm_stat(30_248, 3_823_598, 3_826_628, 1_401, 4_153, 6_758_438, 893_189),
+                30_248 + 6_758_438 + 4_153,
+            ),
+        ] {
+            assert_eq!(PhysicalMemory::macos_available(&text), pages * 16_384);
+        }
     }
 
     #[test]
