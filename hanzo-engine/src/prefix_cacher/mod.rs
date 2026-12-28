@@ -195,7 +195,13 @@ pub enum MatchingCache {
 }
 
 /// Device bytes the recurrent-prefix snapshots may hold in total.
-pub(crate) const PAGED_RECURRENT_BUDGET_BYTES: usize = 2 << 30;
+/// On Apple Silicon the snapshots share memory with the weights, so the budget is what one
+/// person's desktop reuses: a Zen 7 snapshot is about 30 MiB, and 512 MiB holds 16 of them.
+pub(crate) const PAGED_RECURRENT_BUDGET_BYTES: usize = if cfg!(feature = "metal") {
+    512 << 20
+} else {
+    2 << 30
+};
 
 impl PrefixCacheManagerV2 {
     pub fn new(n_on_device: usize, no_prefix_cache: bool, has_paged_attention: bool) -> Self {

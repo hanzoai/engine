@@ -300,3 +300,30 @@ fn paged_recurrent_prefix_shares_host_tiered_arc_zero_copy_across_10_users() -> 
     assert_eq!(Arc::strong_count(&refs[0]), 11);
     Ok(())
 }
+
+#[test]
+fn paged_recurrent_snapshots_stay_inside_the_byte_budget() -> anyhow::Result<()> {
+    let mut mgr = PrefixCacheManagerV2::new(16, false, true);
+    let scope = RecurrentPrefixScope {
+        model_fingerprint: 0x7777,
+        quantization: None,
+        adapter: None,
+        cache_salt: None,
+    };
+    // One 64 MiB state shared by every entry: each entry is charged for it.
+    let snapshot = RecurrentStateSnapshot {
+        conv_state: Tensor::zeros((1, 1, 1), DType::F32, &Device::Cpu)?,
+        recurrent_state: Tensor::zeros((1, 16, 1024, 1024), DType::F32, &Device::Cpu)?,
+        seqlen_offset: 16,
+    };
+    let entry = snapshot.bytes();
+    for first in 0..40u32 {
+        let tokens: Vec<u32> = (first..first + 16).collect();
+        let hashes = compute_block_hashes(&tokens, 16, &[], &[]);
+        mgr.add_paged_recurrent_prefix(scope.clone(), hashes, vec![snapshot.clone()]);
+    }
+    let held = mgr.paged_recurrent_gpu_bytes() + mgr.paged_recurrent_host_bytes();
+    assert!(held <= PAGED_RECURRENT_BUDGET_BYTES);
+    assert!(held + entry > PAGED_RECURRENT_BUDGET_BYTES);
+    Ok(())
+}
