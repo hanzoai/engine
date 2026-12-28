@@ -6,13 +6,14 @@ use std::time::Instant;
 
 use anyhow::{bail, Result};
 use clap::{Args, ValueEnum};
-use hanzo_engine::autotune::profile::autoload_profile_for_current_host;
+use hanzo_engine::autotune::profile::autoload_profile_for_current_host_with_model_bytes;
 use hanzo_engine::autotune::{
     clear_cached_profile, compute_hw_fingerprint, compute_safe_pa_context_len, default_cache_dir,
-    discover_hardware, discover_hardware_identity, load_cached_profile, profile_path,
-    unified_memory_safe_pa_context_len, AppliedProfileReport, AutotuneCandidate, AutotuneConfig,
-    AutotuneEvalResult, AutotuneEvaluator, AutotuneObjective, AutotuneProfile, AutotuneReport,
-    AutotuneSearch, AutotuneSettings, CliOverrides, DryRunEvaluator, HwDiscovery,
+    discover_hardware, discover_hardware_identity, load_cached_profile, parse_kv_cache_dtype_env,
+    parse_paged_block_size_env, profile_path, unified_memory_safe_pa_context_len,
+    AppliedProfileReport, AutotuneCandidate, AutotuneConfig, AutotuneEvalResult, AutotuneEvaluator,
+    AutotuneObjective, AutotuneProfile, AutotuneReport, AutotuneSearch, AutotuneSettings,
+    CliOverrides, DryRunEvaluator, HwDiscovery,
 };
 use hanzo_engine::{
     initialize_logging, set_paged_prefill_chunk_size, AutoDeviceMapParams, Constraint, Hanzo,
@@ -236,6 +237,10 @@ async fn run_live_autotune(
 }
 
 /// Automatic `<1 ms` zero-env-var startup profile loader wired into `serve`, `run`, and `bench`.
+///
+/// Loads a verified cached [`AutotuneProfile`] when present on disk; otherwise synthesizes and
+/// applies `<1 ms` zero-disk physics-first analytical priors. Explicit CLI flags and user env vars
+/// always take strict precedence over both cached profiles and cold-start priors.
 pub fn autoload_cached_profile_for_startup(
     model_type: &mut ModelType,
     runtime_prefill_chunk_size: &mut Option<usize>,
@@ -249,22 +254,55 @@ pub fn autoload_cached_profile_for_startup(
     let (model_arch, quant_format, est_bytes) =
         infer_model_metadata(&model_id, explicit_quant.as_deref());
     let cli = build_cli_overrides(model_type, *runtime_prefill_chunk_size);
-    let (identity, hw_fp, report) =
-        autoload_profile_for_current_host(force_cpu, &model_arch, &quant_format, &cli);
+    let (identity, hw_fp, report) = autoload_profile_for_current_host_with_model_bytes(
+        force_cpu,
+        &model_arch,
+        &quant_format,
+        est_bytes,
+        &cli,
+    );
 
     if let Some(s) = &report.effective_settings {
-        if !cli.prefill_chunk_size && runtime_prefill_chunk_size.is_none() {
+        let env_skipped = |field: &str| {
+            report
+                .skipped_overrides
+                .iter()
+                .any(|(k, why)| k == field && why == "env")
+        };
+        if !cli.prefill_chunk_size
+            && !env_skipped("prefill_chunk_size")
+            && runtime_prefill_chunk_size.is_none()
+        {
             *runtime_prefill_chunk_size = Some(s.prefill_chunk_size);
         }
-        apply_paged_attn_defaults(
-            model_type,
-            &cli,
-            Some(s.paged_block_size),
-            Some(s.kv_cache_dtype.to_paged_cache_type()),
-            s.safe_pa_context_len,
-        );
+        let blk = if env_skipped("paged_block_size") {
+            let raw =
+                hanzo_engine::engine_env_var("ENGINE_PAGED_BLOCK_SIZE", "HANZO_PAGED_BLOCK_SIZE")
+                    .ok();
+            parse_paged_block_size_env(raw.as_deref())
+        } else {
+            Some(s.paged_block_size)
+        };
+        let kv = if env_skipped("kv_cache_dtype") {
+            let raw =
+                hanzo_engine::engine_env_var("ENGINE_KV_CACHE_DTYPE", "HANZO_KV_CACHE_DTYPE").ok();
+            parse_kv_cache_dtype_env(raw.as_deref())
+        } else {
+            Some(s.kv_cache_dtype.to_paged_cache_type())
+        };
+        let cap = if env_skipped("safe_pa_context_len") {
+            None
+        } else {
+            s.safe_pa_context_len
+        };
+        apply_paged_attn_defaults(model_type, &cli, blk, kv, cap);
+        let source = if report.from_physics_prior {
+            "physics-prior"
+        } else {
+            "cached"
+        };
         info!(
-            "[autotune] loaded {} (hw_fp={}, {} us, applied={}, skipped={})",
+            "[autotune] loaded {} ({source}, hw_fp={}, {} us, applied={}, skipped={})",
             report.entry_key.as_deref().unwrap_or("default"),
             &hw_fp[..12.min(hw_fp.len())],
             report.load_elapsed_us,
@@ -666,5 +704,163 @@ fn print_report_human(d: &HwDiscovery, r: &AutotuneReport) {
             "  rejected #{}: {:?} (cb={})",
             o.candidate.id, o.verdict, o.candidate.settings.graph_max_compute_per_buffer
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::args::{
+        AdapterOptions, CacheOptions, DeviceOptions, FormatOptions, ModelSourceOptions,
+        QuantizationOptions,
+    };
+    use std::sync::Mutex;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    fn sample_text_model(cpu: bool) -> ModelType {
+        let mut device = DeviceOptions::default();
+        device.cpu = cpu;
+        ModelType::Text {
+            model: ModelSourceOptions {
+                model_id: "qwen3_5-bf16".to_string(),
+                tokenizer: None,
+                arch: None,
+                dtype: ModelDType::Auto,
+            },
+            format: FormatOptions::default(),
+            adapter: AdapterOptions::default(),
+            quantization: QuantizationOptions::default(),
+            device,
+            cache: CacheOptions::default(),
+        }
+    }
+
+    fn save_and_clear_env(keys: &[&str]) -> Vec<(String, Option<std::ffi::OsString>)> {
+        keys.iter()
+            .map(|&k| {
+                let prev = std::env::var_os(k);
+                std::env::remove_var(k);
+                (k.to_string(), prev)
+            })
+            .collect()
+    }
+
+    fn restore_env(saved: Vec<(String, Option<std::ffi::OsString>)>) {
+        for (k, v) in saved {
+            match v {
+                Some(val) => std::env::set_var(k, val),
+                None => std::env::remove_var(k),
+            }
+        }
+    }
+
+    #[test]
+    fn startup_autoload_respects_no_autotune_cache_flag() {
+        let mut mt = sample_text_model(true);
+        let mut chunk = None;
+        let report = autoload_cached_profile_for_startup(&mut mt, &mut chunk, true);
+        assert!(report.is_none());
+        assert_eq!(chunk, None);
+    }
+
+    #[test]
+    fn startup_autoload_cold_start_applies_physics_prior_and_respects_cli_and_env() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let env_keys = [
+            "XDG_CACHE_HOME",
+            "ENGINE_METAL_GRAPHS",
+            "METAL_GRAPH_MAX_COMPUTE_PER_BUFFER",
+            "ENGINE_GRAPH_MAX_COMPUTE_PER_BUFFER",
+            "ENGINE_KV_CACHE_DTYPE",
+            "HANZO_KV_CACHE_DTYPE",
+            "ENGINE_PAGED_BLOCK_SIZE",
+            "HANZO_PAGED_BLOCK_SIZE",
+            "ENGINE_PREFILL_CHUNK_SIZE",
+            "HANZO_PREFILL_CHUNK_SIZE",
+            "ENGINE_MOE_STACKED_THRESHOLD",
+            "HANZO_MOE_STACKED_THRESHOLD",
+            "ENGINE_SPECULATIVE_DRAFT_K",
+            "HANZO_SPECULATIVE_DRAFT_K",
+            "ENGINE_DISAGG_PROMPT_THRESHOLD_TOKENS",
+            "HANZO_DISAGG_PROMPT_THRESHOLD_TOKENS",
+            "ENGINE_SAFE_PA_CONTEXT_LEN",
+            "HANZO_SAFE_PA_CONTEXT_LEN",
+        ];
+        let saved = save_and_clear_env(&env_keys);
+        let empty_cache =
+            std::env::temp_dir().join(format!("hanzo_cli_autotune_cold_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&empty_cache);
+        std::fs::create_dir_all(&empty_cache).unwrap();
+        std::env::set_var("XDG_CACHE_HOME", &empty_cache);
+
+        // 1. Cold start with no CLI/env overrides -> synthesizes & applies `<1 ms` physics prior.
+        let mut mt = sample_text_model(false);
+        let mut chunk = None;
+        let report = autoload_cached_profile_for_startup(&mut mt, &mut chunk, false)
+            .expect("cold-start physics prior must apply");
+        assert!(report.loaded);
+        assert!(report.from_physics_prior);
+        // Sample best-of-5 to filter one-time OS preemption / debug page-fault jitter under load.
+        let min_us = (0..5)
+            .map(|_| {
+                let mut mt_lat = sample_text_model(false);
+                let mut chunk_lat = None;
+                autoload_cached_profile_for_startup(&mut mt_lat, &mut chunk_lat, false)
+                    .map_or(u64::MAX, |r| r.load_elapsed_us)
+            })
+            .min()
+            .unwrap_or(report.load_elapsed_us)
+            .min(report.load_elapsed_us);
+        assert!(
+            min_us < 1_000,
+            "cold-start prior took {min_us} us (>= 1 ms)"
+        );
+        assert!(chunk.is_some());
+        if let ModelType::Text { cache, .. } = &mt {
+            assert!(cache.paged_attn.block_size.is_some());
+        }
+
+        // 2. Explicit user env vars win over cold-start prior.
+        for k in &env_keys[1..] {
+            std::env::remove_var(k);
+        }
+        std::env::set_var("ENGINE_KV_CACHE_DTYPE", "q8_0");
+        std::env::set_var("ENGINE_PAGED_BLOCK_SIZE", "16");
+        std::env::set_var("ENGINE_PREFILL_CHUNK_SIZE", "256");
+        let mut mt_env = sample_text_model(false);
+        let mut chunk_env = None;
+        let report_env = autoload_cached_profile_for_startup(&mut mt_env, &mut chunk_env, false)
+            .expect("cold-start prior with env overrides");
+        assert!(report_env.from_physics_prior);
+        assert_eq!(
+            chunk_env, None,
+            "env prefill_chunk_size must not be clobbered"
+        );
+        if let ModelType::Text { cache, .. } = &mt_env {
+            assert_eq!(cache.paged_attn.block_size, Some(16));
+            assert_eq!(cache.paged_attn.cache_type, PagedCacheType::Int8);
+        }
+
+        // 3. Explicit CLI flags win over both cold-start prior and env vars.
+        let mut mt_cli = sample_text_model(false);
+        if let ModelType::Text { cache, .. } = &mut mt_cli {
+            cache.paged_attn.block_size = Some(8);
+            cache.paged_attn.cache_type = PagedCacheType::F8E4M3;
+            cache.paged_attn.context_len = Some(16_384);
+        }
+        let mut chunk_cli = Some(2048);
+        let report_cli = autoload_cached_profile_for_startup(&mut mt_cli, &mut chunk_cli, false)
+            .expect("cold-start prior with CLI overrides");
+        assert!(report_cli.from_physics_prior);
+        assert_eq!(chunk_cli, Some(2048));
+        if let ModelType::Text { cache, .. } = &mt_cli {
+            assert_eq!(cache.paged_attn.block_size, Some(8));
+            assert_eq!(cache.paged_attn.cache_type, PagedCacheType::F8E4M3);
+            assert_eq!(cache.paged_attn.context_len, Some(16_384));
+        }
+
+        let _ = std::fs::remove_dir_all(&empty_cache);
+        restore_env(saved);
     }
 }
