@@ -776,6 +776,8 @@ fn build_bank_from_facts(
         tokenizer_mode: Some("exact-hf-bpe".into()),
         ple_hash_fingerprint: Some(ple_fp.to_string()),
         corpus_sha256: Some(corpus_sha256.to_string()),
+        base_model_sha256: None,
+        project_id: None,
     };
     Ok((bank, collisions))
 }
