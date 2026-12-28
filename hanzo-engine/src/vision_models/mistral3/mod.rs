@@ -365,6 +365,9 @@ impl MultimodalModel for Mistral3Model {
     fn default_model_specific_args(&self, _input_ids: &Tensor) -> Box<dyn std::any::Any> {
         Box::new(Mistral3SpecificArgs::default())
     }
+    fn supports_metal_decode_graphs(&self) -> bool {
+        true
+    }
     fn cache(&self) -> &EitherCache {
         self.text_model.cache()
     }

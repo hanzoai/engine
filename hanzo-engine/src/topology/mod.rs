@@ -127,7 +127,11 @@ impl Topology {
                     let device = device.split('[').collect::<Vec<_>>()[0];
                     match device {
                         "cuda" => Device::new_cuda(ord)?,
-                        "metal" => Device::new_metal(ord)?,
+                        "metal" => {
+                            #[cfg(all(feature = "metal", not(test)))]
+                            crate::pipeline::metal_graph_multimodal::init_default_metal_graph_compute_budget();
+                            Device::new_metal(ord)?
+                        }
                         _ => unreachable!(),
                     }
                 } else {

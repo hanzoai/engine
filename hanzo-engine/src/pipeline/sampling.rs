@@ -652,7 +652,7 @@ pub(crate) async fn finish_or_add_toks_to_seq(
 }
 
 /// Extract vocabulary size if `logits` represents a single token row (`[V]`, `[1, V]`, or `[1, 1, V]`).
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "metal"))]
 fn single_row_vocab(logits: &Tensor) -> Option<usize> {
     match logits.dims() {
         [v] | [1, v] | [1, 1, v] if *v > 0 => Some(*v),
@@ -743,6 +743,105 @@ pub(crate) fn can_batch_sample_on_cuda(
     false
 }
 
+/// Returns `true` when the entire batch can be sampled directly on Metal without
+/// moving `B x vocab` logits to host memory.
+#[cfg(feature = "metal")]
+pub(crate) fn can_batch_sample_on_metal(
+    seqs: &[&mut Sequence],
+    results: &[Option<ForwardInputsResult>],
+) -> bool {
+    if seqs.is_empty() || seqs.len() != results.len() {
+        return false;
+    }
+    let Some(ForwardInputsResult::CausalGeneration { logits: first }) = &results[0] else {
+        return false;
+    };
+    let first_dev = first.device();
+    let first_dtype = first.dtype();
+    if !first_dev.is_metal() || !matches!(first_dtype, DType::F32 | DType::BF16 | DType::F16) {
+        return false;
+    }
+    let Some(first_vocab) = single_row_vocab(first) else {
+        return false;
+    };
+    for (seq, res) in seqs.iter().zip(results.iter()) {
+        let Some(ForwardInputsResult::CausalGeneration { logits }) = res else {
+            return false;
+        };
+        let sampler = seq.sampler();
+        if !logits.device().same_device(first_dev)
+            || logits.dtype() != first_dtype
+            || single_row_vocab(logits) != Some(first_vocab)
+            || seq.forced_token().is_some()
+            || (matches!(seq.recognizer, SequenceRecognizer::Llguidance(_)) && seq.grammar_binds())
+            || !sampler.can_batch_sample_on_metal_device(seq.return_logprobs())
+            || (sampler.has_sparse_penalties() && seq.get_toks().is_empty())
+        {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(not(feature = "metal"))]
+pub(crate) fn can_batch_sample_on_metal(
+    _seqs: &[&mut Sequence],
+    _results: &[Option<ForwardInputsResult>],
+) -> bool {
+    false
+}
+
+/// Attempt to sample an entire Metal batch in one GPU kernel launch + one tiny D2H read.
+#[cfg(feature = "metal")]
+fn try_sample_batch_on_metal(
+    seqs: &[&mut Sequence],
+    logits_seq: &[Tensor],
+    rng: &Arc<std::sync::Mutex<Isaac64Rng>>,
+) -> Result<Option<Vec<Result<Logprobs>>>> {
+    if seqs.is_empty() || seqs.len() != logits_seq.len() {
+        return Ok(None);
+    }
+    let first_dev = logits_seq[0].device();
+    let first_dtype = logits_seq[0].dtype();
+    if !first_dev.is_metal() || !matches!(first_dtype, DType::F32 | DType::BF16 | DType::F16) {
+        return Ok(None);
+    }
+    let Some(vocab) = single_row_vocab(&logits_seq[0]) else {
+        return Ok(None);
+    };
+    for (seq, logits) in seqs.iter().zip(logits_seq.iter()) {
+        let sampler = seq.sampler();
+        if !logits.device().same_device(first_dev)
+            || logits.dtype() != first_dtype
+            || single_row_vocab(logits) != Some(vocab)
+            || seq.forced_token().is_some()
+            || (matches!(seq.recognizer, SequenceRecognizer::Llguidance(_)) && seq.grammar_binds())
+            || !sampler.can_batch_sample_on_metal_device(seq.return_logprobs())
+            || (sampler.has_sparse_penalties() && seq.get_toks().is_empty())
+        {
+            return Ok(None);
+        }
+    }
+
+    let sampler_arcs: Vec<Arc<crate::sampler::Sampler>> =
+        seqs.iter().map(|s| s.sampler()).collect();
+    let sampler_refs: Vec<&crate::sampler::Sampler> =
+        sampler_arcs.iter().map(|s| s.as_ref()).collect();
+    let contexts: Vec<&[u32]> = seqs.iter().map(|s| s.get_toks()).collect();
+    let rngs: Vec<Arc<std::sync::Mutex<Isaac64Rng>>> = seqs.iter().map(|s| s.rng(rng)).collect();
+
+    let Some(sampled) = crate::sampler::Sampler::sample_batched_on_metal_with_contexts(
+        &sampler_refs,
+        logits_seq,
+        &contexts,
+        &rngs,
+    )?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(sampled.into_iter().map(Ok).collect()))
+}
+
 /// Attempt to sample an entire CUDA batch in one GPU kernel launch + one tiny D2H read.
 #[cfg(feature = "cuda")]
 fn try_sample_batch_on_cuda(
@@ -813,16 +912,26 @@ pub async fn sample_and_add_toks(
     let use_async_pool = seqs_len > 1;
 
     #[cfg(feature = "cuda")]
-    let batched_cuda = try_sample_batch_on_cuda(seqs, &logits_seq, &rng)?;
+    let batched_device = try_sample_batch_on_cuda(seqs, &logits_seq, &rng)?;
     #[cfg(not(feature = "cuda"))]
-    let batched_cuda: Option<Vec<Result<Logprobs>>> = None;
+    let batched_device: Option<Vec<Result<Logprobs>>> = None;
 
-    let mut sampled_vec = if let Some(sampled) = batched_cuda {
+    #[cfg(feature = "metal")]
+    let batched_device = match batched_device {
+        Some(sampled) => Some(sampled),
+        None => try_sample_batch_on_metal(seqs, &logits_seq, &rng)?,
+    };
+
+    let mut sampled_vec = if let Some(sampled) = batched_device {
         sampled
     } else {
-        // If we stayed on CUDA for batched eligibility and fell back (e.g. non-finite logits),
+        // If we stayed on CUDA/Metal for batched eligibility and fell back (e.g. non-finite logits),
         // move multi-sequence logits to CPU before dispatching to the rayon pool.
-        let logits_seq = if seqs_len > 1 && logits_seq.iter().any(|l| l.device().is_cuda()) {
+        let logits_seq = if seqs_len > 1
+            && logits_seq
+                .iter()
+                .any(|l| l.device().is_cuda() || l.device().is_metal())
+        {
             logits_seq
                 .into_iter()
                 .map(|l| l.to_device(&hanzo_ml::Device::Cpu))
@@ -890,7 +999,14 @@ pub async fn sample_sequence(
     sample_speculative: bool,
     multiple_sequences: bool,
 ) -> Result<Logprobs> {
-    let logits = logits.squeeze(0)?.squeeze(0)?.to_dtype(DType::F32)?;
+    let logits = logits.squeeze(0)?.squeeze(0)?;
+    let logits = if logits.device().is_metal()
+        && matches!(logits.dtype(), DType::F32 | DType::F16 | DType::BF16)
+    {
+        logits
+    } else {
+        logits.to_dtype(DType::F32)?
+    };
 
     // The engine is closing the think block: its token, not the model's draw.
     if let Some(token) = seq.forced_token() {
@@ -959,7 +1075,13 @@ pub async fn sample_sequence(
     };
     let second_logprobs_response = match bias_if_not_allowed {
         Some(acc) => {
-            let new_logits = (&logits + Tensor::from_slice(&acc, acc.len(), logits.device())?)?;
+            let logits_f32 = if logits.dtype() == DType::F32 {
+                logits
+            } else {
+                logits.to_dtype(DType::F32)?
+            };
+            let new_logits =
+                (&logits_f32 + Tensor::from_slice(&acc, acc.len(), logits_f32.device())?)?;
 
             let ctx_clone = seq.get_toks().to_vec();
             let rng_clone = rng.clone();

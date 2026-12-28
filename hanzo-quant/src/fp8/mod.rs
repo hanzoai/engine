@@ -156,20 +156,15 @@ impl QuantMethod for FP8Linear {
         self: Arc<Self>,
         dtype: Option<IsqType>,
         device: Device,
-        _n_quantized: &AtomicUsize,
-        _imatrix_weight: Option<Vec<f32>>,
+        n_quantized: &AtomicUsize,
+        imatrix_weight: Option<Vec<f32>>,
         guard: QuantizeOntoGuard,
     ) -> Result<Arc<dyn QuantMethod>> {
-        match dtype {
-            Some(IsqType::F8Q8) => {
-                let _acquired_quantize_guard = guard.acquire(&device);
-                let dequant = self.dequantize(DType::F32)?;
-                let w = dequant.weight().to_device(&device)?;
-                let b = dequant.bias().map(|b| b.to_device(&device)).transpose()?;
-                Ok(Arc::new(crate::F8Q8Linear::from_weight(&w, b)?))
-            }
-            _ => todo!(),
-        }
+        let dequant = self.dequantize(DType::F32)?;
+        let unquant = Arc::new(crate::UnquantLinear::new(QuantMethodConfig::Unquantized(
+            dequant,
+        ))?);
+        unquant.apply_isq(dtype, device, n_quantized, imatrix_weight, guard)
     }
 }
 

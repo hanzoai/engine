@@ -14,7 +14,7 @@ const ALLOWED: [&str; 9] = [
     "hanzo-engine/src/legacy.rs",
     "scripts/zen7_convert.py",
     "scripts/zen7_oracle/",
-    ".github/workflows/zenlm-qualify.yml",
+    ".hanzo/workflows/zenlm-qualify.yml",
     "hanzo-engine/tests/zen7_names.rs",
 ];
 

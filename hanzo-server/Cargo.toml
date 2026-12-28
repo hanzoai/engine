@@ -14,8 +14,11 @@ license.workspace = true
 homepage.workspace = true
 
 [dependencies]
+hanzo-ml.workspace = true
 anyhow.workspace = true
 axum = { workspace = true, features = ["tokio"] }
+http.workspace = true
+tower = { version = "0.5", features = ["util"] }
 clap.workspace = true
 ctrlc.workspace = true
 directories.workspace = true

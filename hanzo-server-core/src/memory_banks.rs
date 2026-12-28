@@ -7,7 +7,7 @@
 //! - `POST /v1/memory/banks/unmount` — unmount a bank by `bank_id` (and optional `namespace`)
 //! - `POST /v1/memory/banks/rollback` — roll back to any retained MVCC rev (`0` = pure base)
 //!
-//! All mutating endpoints fail closed behind Hanzo IAM (`hanzo.id`) JWKS JWT verification
+//! All mutating endpoints fail closed behind Hanzo IAM (`hanzo.ai`) JWKS JWT verification
 //! (`owner == "admin"` SuperAdmin or allowed IAM service app in `ENGINE_ADMIN_APPS`, default
 //! `admin/hanzo-cloud`). Optional `HANZO_MEMORY_BANK_DIR` / `ENGINE_MEMORY_BANK_DIR` restricts
 //! mountable `.hmem` paths to a canonicalized directory tree.

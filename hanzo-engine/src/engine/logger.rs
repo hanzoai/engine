@@ -7,6 +7,8 @@ use std::time::{Duration, Instant};
 
 use tracing::info;
 
+use super::overlap_scheduler::{OverlapStats, OverlapTelemetry};
+
 pub struct IntervalLogger {
     enable_logging: Arc<AtomicBool>,
     prefix_cache_hits: Arc<AtomicUsize>,
@@ -25,6 +27,7 @@ pub struct IntervalLogger {
     kv_used: AtomicUsize,
     kv_positions: AtomicUsize,
     prefix: PrefixCounters,
+    overlap: Arc<OverlapTelemetry>,
 }
 
 /// What the engine loop is doing, for the liveness probe behind `/health`.
@@ -172,16 +175,22 @@ impl IntervalLogger {
         };
         let t_enc_hits = encoder_cache_hits.clone();
         let t_enc_misses = encoder_cache_misses.clone();
+        let overlap = Arc::new(OverlapTelemetry::default());
+        let t_overlap = Arc::clone(&overlap);
         thread::spawn(move || {
             // Speculative counters are cumulative; the line reports each window's share, so
             // the previous reading is kept and advanced every interval, logged or not.
             let mut drafts = crate::speculative::stats::snapshot();
+            let mut prev_overlap = t_overlap.snapshot();
             // Start the actual logging
             loop {
                 thread::sleep(interval);
                 let drafts_now = crate::speculative::stats::snapshot();
                 let draft_info = draft_window(drafts, drafts_now);
                 drafts = drafts_now;
+                let overlap_now = t_overlap.snapshot();
+                let overlap_info = overlap_window(prev_overlap, overlap_now);
+                prev_overlap = overlap_now;
                 if !t_enable_logging.load(Ordering::Relaxed) {
                     continue;
                 }
@@ -215,7 +224,7 @@ impl IntervalLogger {
                     // swapped to 0 each interval, so the metric reflects only the current
                     // window and is not cumulative.
                     info!(
-                        "Throughput (T/s) {:.2}, Prefix cache hitrate {:.2}%{enc_cache_info}{draft_info}, {num_running} running, {num_waiting} waiting",
+                        "Throughput (T/s) {:.2}, Prefix cache hitrate {:.2}%{enc_cache_info}{draft_info}{overlap_info}, {num_running} running, {num_waiting} waiting",
                         tokens_processed as f64 / interval.as_secs_f64(),
                         100. * prefix_cache_hits as f64 / total_new_seqs as f64,
                     );
@@ -238,6 +247,7 @@ impl IntervalLogger {
             kv_used: AtomicUsize::new(0),
             kv_positions: AtomicUsize::new(0),
             prefix: PrefixCounters::default(),
+            overlap,
         }
     }
 
@@ -260,6 +270,17 @@ impl IntervalLogger {
         if let Some(ref misses) = self.encoder_cache_misses {
             misses.store(0, Ordering::Relaxed);
         }
+        self.overlap.reset();
+    }
+
+    /// Shared lock-free telemetry handle for the overlap scheduler & async detokenize worker.
+    pub fn overlap_telemetry(&self) -> Arc<OverlapTelemetry> {
+        Arc::clone(&self.overlap)
+    }
+
+    /// Point-in-time snapshot of overlap scheduling and async detokenize metrics.
+    pub fn overlap_stats(&self) -> OverlapStats {
+        self.overlap.snapshot()
     }
 
     pub fn add_tokens_processed(&self, num_tokens: usize) {
@@ -421,6 +442,27 @@ fn draft_window(
         window.mean_accepted(),
         window.mean_proposed(),
         window.mean_accepted() + 1.,
+    )
+}
+
+/// Format overlap scheduler and async detokenize activity over one logging window.
+fn overlap_window(before: OverlapStats, now: OverlapStats) -> String {
+    let steps = if now.overlapped_steps < before.overlapped_steps {
+        now.overlapped_steps
+    } else {
+        now.overlapped_steps - before.overlapped_steps
+    };
+    let detok_done = if now.async_detok_completed < before.async_detok_completed {
+        now.async_detok_completed
+    } else {
+        now.async_detok_completed - before.async_detok_completed
+    };
+    if steps == 0 && detok_done == 0 && now.async_detok_queue_depth == 0 {
+        return String::new();
+    }
+    format!(
+        ", Overlap {steps} steps (detok q={} max={})",
+        now.async_detok_queue_depth, now.async_detok_max_queue_depth
     )
 }
 

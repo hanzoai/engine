@@ -12,6 +12,9 @@
 use hanzo_ml::{DType, Result};
 use serde::{Deserialize, Serialize};
 
+/// Unified Safetensors (BF16/FP8/NVFP4/AFQ) and GGUF Zen 6 / Zen 7 causal LM model.
+pub use crate::models::quantized_zen6::ModelWeights as Model;
+
 /// Everything under this prefix except `lm_head.weight`.
 pub(crate) const PREFIX: &str = "model.language_model.";
 
@@ -87,6 +90,10 @@ pub(crate) struct TextConfig {
     pub(crate) seed: u64,
     #[serde(default)]
     pub(crate) tie_word_embeddings: bool,
+    #[serde(default)]
+    pub(crate) mtp_num_hidden_layers: Option<usize>,
+    #[serde(default)]
+    pub(crate) mtp_use_dedicated_embeddings: bool,
 }
 
 fn default_ple_seed() -> u64 {

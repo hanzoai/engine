@@ -268,22 +268,30 @@ impl RowParallelLayer {
                     }
                 }
                 QuantizedConfig::Bitsandbytes { .. } => {
-                    Arc::new(BnbLinear::linear_b(in_dim, out_dim, bias, vb.clone())?) as Arc<_>
+                    // NOTE: bias is owned and applied once by RowParallelLayer after all-reduce.
+                    Arc::new(BnbLinear::linear_b(in_dim, out_dim, false, vb.clone())?) as Arc<_>
                 }
                 QuantizedConfig::Afq { .. } => {
-                    AfqLayer::afq_linear_b(in_dim, out_dim, quant_conf, bias, vb.clone())?
+                    AfqLayer::afq_linear_b(in_dim, out_dim, quant_conf, false, vb.clone())?
                 }
                 QuantizedConfig::MXFP4 {} => {
-                    MXFP4Layer::linear_b(in_dim, out_dim, quant_conf, bias, vb.clone())?
+                    MXFP4Layer::linear_b(in_dim, out_dim, quant_conf, false, vb.clone())?
                 }
                 QuantizedConfig::ModelOpt {
                     quantized_layers, ..
                 } => {
-                    load_modelopt_linear(in_dim, out_dim, bias, quant_conf, quantized_layers, &vb)?
+                    load_modelopt_linear(in_dim, out_dim, false, quant_conf, quantized_layers, &vb)?
                 }
                 QuantizedConfig::CompressedTensors { .. } => {
-                    load_compressed_tensors_linear(in_dim, out_dim, bias, quant_conf, &vb)?
+                    load_compressed_tensors_linear(in_dim, out_dim, false, quant_conf, &vb)?
                 }
+                QuantizedConfig::OqhTrellis { .. } => crate::TrellisLayer::trellis_linear_b(
+                    in_dim,
+                    out_dim,
+                    quant_conf,
+                    false,
+                    vb.clone(),
+                )?,
             }
         } else {
             if !vb.contains_tensor("weight") {
@@ -300,7 +308,19 @@ impl RowParallelLayer {
         };
 
         // Handle the case where the layer is dummy (no tensors) during UQFF loading. Deserialize will handle it.
-        let bias = if bias && vb.contains_tensor("bias") {
+        // Quantized GPTQ/AWQ loads `bias` inside `gptq_linear` itself; all other inner layers pass `bias = false`.
+        let inner_owns_bias = matches!(config, Some(QuantizedConfig::GptqAwq { .. }))
+            && (vb.contains_tensor("qweight") || vb.contains_tensor("B"));
+        // These loaders require a declared bias, so its absence stays a load error here.
+        let required = matches!(
+            config,
+            Some(
+                QuantizedConfig::Afq { .. }
+                    | QuantizedConfig::Bitsandbytes { .. }
+                    | QuantizedConfig::MXFP4 {}
+            )
+        );
+        let bias = if bias && !inner_owns_bias && (required || vb.contains_tensor("bias")) {
             Some(vb.get((out_dim,), "bias")?)
         } else {
             None
@@ -468,6 +488,31 @@ impl QuantMethod for RowParallelLayer {
     fn is_distributed(&self) -> Option<DistributedKind> {
         Some(DistributedKind::RowParallel)
     }
+
+    fn nvfp4_input_scale(&self) -> Option<f32> {
+        self.weight.nvfp4_input_scale()
+    }
+
+    fn supports_nvfp4_prequant(&self, act_dtype: hanzo_ml::DType, k: usize) -> bool {
+        self.weight.supports_nvfp4_prequant(act_dtype, k)
+    }
+
+    fn can_nvfp4_prequant(&self, act_dtype: hanzo_ml::DType, k: usize) -> bool {
+        self.weight.can_nvfp4_prequant(act_dtype, k)
+    }
+
+    fn nvfp4_activation_global(&self) -> Option<&Tensor> {
+        self.weight.nvfp4_activation_global()
+    }
+
+    fn forward_prequantized(&self, input: &crate::PreQuantizedNvfp4Input) -> Result<Tensor> {
+        let mut xs = self.weight.forward_prequantized(input)?;
+        xs = self.all_reduce.sum_all_reduce(&xs.contiguous()?)?;
+        if let Some(bias) = &self.bias {
+            xs = xs.broadcast_add(bias)?;
+        }
+        Ok(xs)
+    }
 }
 
 impl QuantizedSerde for RowParallelLayer {
@@ -578,22 +623,30 @@ impl ColumnParallelLayer {
                     }
                 }
                 QuantizedConfig::Bitsandbytes { .. } => {
-                    Arc::new(BnbLinear::linear_b(in_dim, out_dim, bias, vb.clone())?) as Arc<_>
+                    // NOTE: bias is owned and applied once by ColumnParallelLayer (sharded along out_dim).
+                    Arc::new(BnbLinear::linear_b(in_dim, out_dim, false, vb.clone())?) as Arc<_>
                 }
                 QuantizedConfig::Afq { .. } => {
-                    AfqLayer::afq_linear_b(in_dim, out_dim, quant_conf, bias, vb.clone())?
+                    AfqLayer::afq_linear_b(in_dim, out_dim, quant_conf, false, vb.clone())?
                 }
                 QuantizedConfig::MXFP4 {} => {
-                    MXFP4Layer::linear_b(in_dim, out_dim, quant_conf, bias, vb.clone())?
+                    MXFP4Layer::linear_b(in_dim, out_dim, quant_conf, false, vb.clone())?
                 }
                 QuantizedConfig::ModelOpt {
                     quantized_layers, ..
                 } => {
-                    load_modelopt_linear(in_dim, out_dim, bias, quant_conf, quantized_layers, &vb)?
+                    load_modelopt_linear(in_dim, out_dim, false, quant_conf, quantized_layers, &vb)?
                 }
                 QuantizedConfig::CompressedTensors { .. } => {
-                    load_compressed_tensors_linear(in_dim, out_dim, bias, quant_conf, &vb)?
+                    load_compressed_tensors_linear(in_dim, out_dim, false, quant_conf, &vb)?
                 }
+                QuantizedConfig::OqhTrellis { .. } => crate::TrellisLayer::trellis_linear_b(
+                    in_dim,
+                    out_dim,
+                    quant_conf,
+                    false,
+                    vb.clone(),
+                )?,
             }
         } else {
             if !vb.contains_tensor("weight") {
@@ -610,7 +663,19 @@ impl ColumnParallelLayer {
         };
 
         // Handle the case where the layer is dummy (no tensors) during UQFF loading. Deserialize will handle it.
-        let bias = if bias && vb.contains_tensor("bias") {
+        // Quantized GPTQ/AWQ loads `bias` inside `gptq_linear` itself; all other inner layers pass `bias = false`.
+        let inner_owns_bias = matches!(config, Some(QuantizedConfig::GptqAwq { .. }))
+            && (vb.contains_tensor("qweight") || vb.contains_tensor("B"));
+        // These loaders require a declared bias, so its absence stays a load error here.
+        let required = matches!(
+            config,
+            Some(
+                QuantizedConfig::Afq { .. }
+                    | QuantizedConfig::Bitsandbytes { .. }
+                    | QuantizedConfig::MXFP4 {}
+            )
+        );
+        let bias = if bias && !inner_owns_bias && (required || vb.contains_tensor("bias")) {
             Some(vb.get_with_hints((out_dim,), "bias", shard)?)
         } else {
             None
@@ -809,6 +874,38 @@ impl QuantMethod for ColumnParallelLayer {
     fn is_distributed(&self) -> Option<DistributedKind> {
         Some(DistributedKind::ColumnParallel)
     }
+
+    fn as_nvfp4(&self) -> Option<&crate::NVFP4Layer> {
+        if self.bias.is_none() {
+            self.weight.as_nvfp4()
+        } else {
+            None
+        }
+    }
+
+    fn nvfp4_input_scale(&self) -> Option<f32> {
+        self.weight.nvfp4_input_scale()
+    }
+
+    fn supports_nvfp4_prequant(&self, act_dtype: hanzo_ml::DType, k: usize) -> bool {
+        self.weight.supports_nvfp4_prequant(act_dtype, k)
+    }
+
+    fn can_nvfp4_prequant(&self, act_dtype: hanzo_ml::DType, k: usize) -> bool {
+        self.weight.can_nvfp4_prequant(act_dtype, k)
+    }
+
+    fn nvfp4_activation_global(&self) -> Option<&Tensor> {
+        self.weight.nvfp4_activation_global()
+    }
+
+    fn forward_prequantized(&self, input: &crate::PreQuantizedNvfp4Input) -> Result<Tensor> {
+        let mut xs = self.weight.forward_prequantized(input)?;
+        if let Some(bias) = &self.bias {
+            xs = xs.broadcast_add(bias)?;
+        }
+        Ok(xs)
+    }
 }
 
 impl QuantizedSerde for ColumnParallelLayer {
@@ -963,6 +1060,13 @@ impl ReplicatedLayer {
                 QuantizedConfig::CompressedTensors { .. } => {
                     load_compressed_tensors_linear(in_dim, out_dim, bias, quant_conf, &vb)?
                 }
+                QuantizedConfig::OqhTrellis { .. } => crate::TrellisLayer::trellis_linear_b(
+                    in_dim,
+                    out_dim,
+                    quant_conf,
+                    bias,
+                    vb.clone(),
+                )?,
             }
         } else {
             if !vb.contains_tensor("weight") {
@@ -1052,6 +1156,13 @@ impl ReplicatedLayer {
                 QuantizedConfig::CompressedTensors { .. } => {
                     load_compressed_tensors_linear(in_dim, out_dim, bias, quant_conf, &vb)?
                 }
+                QuantizedConfig::OqhTrellis { .. } => crate::TrellisLayer::trellis_linear_b(
+                    in_dim,
+                    out_dim,
+                    quant_conf,
+                    bias,
+                    vb.clone(),
+                )?,
             }
         } else {
             if !vb.contains_tensor("weight") {
@@ -1159,6 +1270,30 @@ impl QuantMethod for ReplicatedLayer {
 
     fn is_distributed(&self) -> Option<DistributedKind> {
         Some(DistributedKind::Replicated)
+    }
+
+    fn as_nvfp4(&self) -> Option<&crate::NVFP4Layer> {
+        self.0.as_nvfp4()
+    }
+
+    fn nvfp4_input_scale(&self) -> Option<f32> {
+        self.0.nvfp4_input_scale()
+    }
+
+    fn supports_nvfp4_prequant(&self, act_dtype: hanzo_ml::DType, k: usize) -> bool {
+        self.0.supports_nvfp4_prequant(act_dtype, k)
+    }
+
+    fn can_nvfp4_prequant(&self, act_dtype: hanzo_ml::DType, k: usize) -> bool {
+        self.0.can_nvfp4_prequant(act_dtype, k)
+    }
+
+    fn nvfp4_activation_global(&self) -> Option<&Tensor> {
+        self.0.nvfp4_activation_global()
+    }
+
+    fn forward_prequantized(&self, input: &crate::PreQuantizedNvfp4Input) -> Result<Tensor> {
+        self.0.forward_prequantized(input)
     }
 }
 
@@ -2438,5 +2573,280 @@ mod tests {
     fn tp_head_layout_rejects_replicated_kv_remainder() {
         let err = validate_tp_head_layout(24, 2, 3).unwrap_err();
         assert!(err.to_string().contains("Tensor parallel size (3)"));
+    }
+
+    mod bias_once {
+        use std::collections::HashMap;
+        use std::sync::Arc;
+
+        use hanzo_ml::{DType, Device, Result, Tensor};
+        use hanzo_nn::Linear;
+
+        use crate::afq::{ops::afq_quantize_op, AfqBits, AfqGroupSize};
+        use crate::{
+            ColumnParallelLayer, Comm, Id, QuantMethod, QuantMethodConfig, QuantizedConfig,
+            ReplicatedLayer, RowParallelLayer, ShardedSafeTensors, UnquantLinear,
+        };
+
+        fn test_devices() -> Vec<Device> {
+            let mut devs = vec![Device::Cpu];
+            #[cfg(feature = "metal")]
+            if let Ok(metal) = Device::new_metal(0) {
+                devs.push(metal);
+            }
+            devs
+        }
+
+        fn deterministic_weight(n: usize, k: usize, dev: &Device) -> Result<Tensor> {
+            let vals: Vec<f32> = (0..(n * k))
+                .map(|i| (((i * 37 + 13) % 997) as f32 / 997.0 - 0.5) * 0.4)
+                .collect();
+            Tensor::from_vec(vals, (n, k), dev)
+        }
+
+        fn deterministic_input(m: usize, k: usize, dev: &Device) -> Result<Tensor> {
+            let vals: Vec<f32> = (0..(m * k))
+                .map(|i| (((i * 53 + 7) % 509) as f32 / 509.0 - 0.5) * 2.0)
+                .collect();
+            Tensor::from_vec(vals, (m, k), dev)
+        }
+
+        fn deterministic_bias(n: usize, dev: &Device) -> Result<Tensor> {
+            let vals: Vec<f32> = (0..n).map(|i| 10.0 + (i as f32) * 0.05).collect();
+            Tensor::from_vec(vals, (n,), dev)
+        }
+
+        fn max_abs_diff(a: &Tensor, b: &Tensor) -> Result<f32> {
+            (a.to_dtype(DType::F32)? - b.to_dtype(DType::F32)?)?
+                .abs()?
+                .flatten_all()?
+                .max(0)?
+                .to_scalar::<f32>()
+        }
+
+        #[test]
+        fn afq_column_and_row_parallel_add_bias_once() -> Result<()> {
+            let k = 64usize;
+            let n = 64usize;
+            let m = 4usize;
+
+            let afq_cfg = Some(QuantizedConfig::Afq {
+                bits: 4,
+                group_size: 64,
+                hadamard_block: 0,
+                modules: HashMap::new(),
+                hadamard_blocks: HashMap::new(),
+            });
+
+            for dev in test_devices() {
+                let dtype = if dev.is_metal() {
+                    DType::F16
+                } else {
+                    DType::F32
+                };
+                let comm = Arc::new(Comm::from_device(Id::new(), &dev, 0, 1)?);
+
+                let w = deterministic_weight(n, k, &dev)?.to_dtype(dtype)?;
+                let b = deterministic_bias(n, &dev)?.to_dtype(dtype)?;
+                let x = deterministic_input(m, k, &dev)?.to_dtype(dtype)?;
+                let zeros = Tensor::zeros((m, k), dtype, &dev)?;
+
+                let (w_q, scales, biases) = afq_quantize_op(&w, AfqGroupSize::Med, AfqBits::Four)?;
+
+                let mut map = HashMap::new();
+                map.insert("proj.weight".to_string(), w_q);
+                map.insert("proj.scales".to_string(), scales);
+                map.insert("proj.biases".to_string(), biases);
+                map.insert("proj.bias".to_string(), b.clone());
+
+                let vb = ShardedSafeTensors::wrap_with_dummy_regexes(
+                    Box::new(map),
+                    dtype,
+                    dev.clone(),
+                    None,
+                )
+                .pp("proj");
+
+                let unquant_ref = UnquantLinear::new(QuantMethodConfig::Unquantized(Linear::new(
+                    w.clone(),
+                    Some(b.clone()),
+                )))?;
+                let want_x = unquant_ref.forward(&x)?;
+                let want_zero = unquant_ref.forward(&zeros)?;
+
+                let layers: [(&str, Arc<dyn QuantMethod>); 3] = [
+                    (
+                        "ColumnParallelLayer",
+                        ColumnParallelLayer::new(k, n, &afq_cfg, true, &comm, vb.clone())?,
+                    ),
+                    (
+                        "RowParallelLayer",
+                        RowParallelLayer::new(k, n, &afq_cfg, true, &comm, vb.clone())?,
+                    ),
+                    (
+                        "ReplicatedLayer",
+                        ReplicatedLayer::new(k, n, &afq_cfg, true, vb.clone())?,
+                    ),
+                ];
+
+                for (name, layer) in layers {
+                    if name != "ReplicatedLayer" {
+                        assert!(layer.has_bias(), "{name} on {dev:?} must report has_bias");
+                    }
+
+                    let got_zero = layer.forward(&zeros)?;
+                    let zero_err = max_abs_diff(&got_zero, &want_zero)?;
+                    assert!(
+                        zero_err < 1e-2,
+                        "{name} on {dev:?}: zero input should equal 1x bias (~10.0), got max_err={zero_err}"
+                    );
+
+                    let got_x = layer.forward(&x)?;
+                    let x_err = max_abs_diff(&got_x, &want_x)?;
+                    // 4-bit AFQ error on small weights is well under 0.25, whereas double bias shifts by >= 10.0.
+                    assert!(
+                        x_err < 0.25,
+                        "{name} on {dev:?}: forward should match UnquantLinear reference (1x bias), got max_err={x_err}"
+                    );
+                }
+            }
+
+            Ok(())
+        }
+
+        #[test]
+        fn afq_unquantized_fallback_parallel_layers_add_bias_once() -> Result<()> {
+            let k = 64usize;
+            let n = 64usize;
+            let m = 3usize;
+            let dev = Device::Cpu;
+            let comm = Arc::new(Comm::from_device(Id::new(), &dev, 0, 1)?);
+
+            let afq_cfg = Some(QuantizedConfig::Afq {
+                bits: 4,
+                group_size: 64,
+                hadamard_block: 0,
+                modules: HashMap::new(),
+                hadamard_blocks: HashMap::new(),
+            });
+
+            let w = deterministic_weight(n, k, &dev)?;
+            let b = deterministic_bias(n, &dev)?;
+            let x = deterministic_input(m, k, &dev)?;
+
+            // No `scales` tensor -> triggers AfqLayer::afq_linear_b unquantized fallback.
+            let mut map = HashMap::new();
+            map.insert("proj.weight".to_string(), w.clone());
+            map.insert("proj.bias".to_string(), b.clone());
+            let vb = ShardedSafeTensors::wrap_with_dummy_regexes(
+                Box::new(map),
+                DType::F32,
+                dev.clone(),
+                None,
+            )
+            .pp("proj");
+
+            let want = UnquantLinear::new(QuantMethodConfig::Unquantized(Linear::new(w, Some(b))))?
+                .forward(&x)?;
+
+            for (name, layer) in [
+                (
+                    "ColumnParallelLayer",
+                    ColumnParallelLayer::new(k, n, &afq_cfg, true, &comm, vb.clone())?,
+                ),
+                (
+                    "RowParallelLayer",
+                    RowParallelLayer::new(k, n, &afq_cfg, true, &comm, vb.clone())?,
+                ),
+            ] {
+                let got = layer.forward(&x)?;
+                let err = max_abs_diff(&got, &want)?;
+                assert!(
+                    err < 1e-4,
+                    "{name} AFQ unquantized fallback should add bias 1x, got max_err={err}"
+                );
+            }
+
+            Ok(())
+        }
+
+        #[test]
+        fn modelopt_and_trellis_parallel_layers_add_bias_once() -> Result<()> {
+            let k = 64usize;
+            let n = 64usize;
+            let m = 3usize;
+            let dev = Device::Cpu;
+            let comm = Arc::new(Comm::from_device(Id::new(), &dev, 0, 1)?);
+
+            let w = deterministic_weight(n, k, &dev)?;
+            let b = deterministic_bias(n, &dev)?;
+            let x = deterministic_input(m, k, &dev)?;
+            let zeros = Tensor::zeros((m, k), DType::F32, &dev)?;
+
+            let mut map = HashMap::new();
+            map.insert("proj.weight".to_string(), w.clone());
+            map.insert("proj.bias".to_string(), b.clone());
+            let vb = ShardedSafeTensors::wrap_with_dummy_regexes(
+                Box::new(map),
+                DType::F32,
+                dev.clone(),
+                None,
+            )
+            .pp("proj");
+
+            let want = UnquantLinear::new(QuantMethodConfig::Unquantized(Linear::new(
+                w.clone(),
+                Some(b.clone()),
+            )))?
+            .forward(&x)?;
+            let want_zero =
+                UnquantLinear::new(QuantMethodConfig::Unquantized(Linear::new(w, Some(b))))?
+                    .forward(&zeros)?;
+
+            let modelopt_cfg = Some(QuantizedConfig::ModelOpt {
+                quant_algo: Some("MIXED_PRECISION".into()),
+                quantized_layers: HashMap::new(),
+                config_groups: HashMap::new(),
+                ignore: Vec::new(),
+            });
+            let trellis_cfg: Option<QuantizedConfig> = Some(
+                serde_json::from_str(
+                    r#"{"quant_method": "omlx_oqh", "bits": 4, "hadamard_block": 0}"#,
+                )
+                .unwrap(),
+            );
+
+            for (label, cfg, tol) in [
+                ("ModelOpt", &modelopt_cfg, 1e-4f32),
+                ("OqhTrellis", &trellis_cfg, 0.5f32),
+            ] {
+                for (wrap_name, layer) in [
+                    (
+                        "ColumnParallelLayer",
+                        ColumnParallelLayer::new(k, n, cfg, true, &comm, vb.clone())?,
+                    ),
+                    (
+                        "RowParallelLayer",
+                        RowParallelLayer::new(k, n, cfg, true, &comm, vb.clone())?,
+                    ),
+                ] {
+                    let got_zero = layer.forward(&zeros)?;
+                    let zero_err = max_abs_diff(&got_zero, &want_zero)?;
+                    assert!(
+                        zero_err < 1e-3,
+                        "{label}/{wrap_name}: zero input must equal 1x bias, got max_err={zero_err}"
+                    );
+
+                    let got = layer.forward(&x)?;
+                    let err = max_abs_diff(&got, &want)?;
+                    assert!(
+                        err < tol,
+                        "{label}/{wrap_name}: forward must add bias 1x, got max_err={err}"
+                    );
+                }
+            }
+
+            Ok(())
+        }
     }
 }

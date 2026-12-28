@@ -102,9 +102,50 @@ mod tests {
     use super::*;
     use axum::{routing::post, Router};
     use hanzo_worlds::{AdmissibilityPolicy, GenerativeModel, WorldInference};
+    use std::ffi::OsString;
+    use std::sync::MutexGuard;
     use tokio::net::TcpListener;
 
     use crate::route_registry::WORLDS_INFERENCE_ROUTE;
+
+    /// Serialize `worlds` route tests against crate-wide env-mutating tests (`tenant::tests`,
+    /// `learning::tests`, `memory_banks::tests`) that toggle `ENGINE_GATEWAY_SHARED_SECRET` /
+    /// `HANZO_GATEWAY_SHARED_SECRET`, and restore any host-set gateway secrets on drop.
+    struct WorldsEnvGuard {
+        _lock: MutexGuard<'static, ()>,
+        prev_engine_gw: Option<OsString>,
+        prev_hanzo_gw: Option<OsString>,
+    }
+
+    impl WorldsEnvGuard {
+        fn acquire() -> Self {
+            let lock = crate::memory_banks::tests::ENV_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let prev_engine_gw = std::env::var_os("ENGINE_GATEWAY_SHARED_SECRET");
+            let prev_hanzo_gw = std::env::var_os("HANZO_GATEWAY_SHARED_SECRET");
+            std::env::remove_var("ENGINE_GATEWAY_SHARED_SECRET");
+            std::env::remove_var("HANZO_GATEWAY_SHARED_SECRET");
+            Self {
+                _lock: lock,
+                prev_engine_gw,
+                prev_hanzo_gw,
+            }
+        }
+    }
+
+    impl Drop for WorldsEnvGuard {
+        fn drop(&mut self) {
+            match &self.prev_engine_gw {
+                Some(v) => std::env::set_var("ENGINE_GATEWAY_SHARED_SECRET", v),
+                None => std::env::remove_var("ENGINE_GATEWAY_SHARED_SECRET"),
+            }
+            match &self.prev_hanzo_gw {
+                Some(v) => std::env::set_var("HANZO_GATEWAY_SHARED_SECRET", v),
+                None => std::env::remove_var("HANZO_GATEWAY_SHARED_SECRET"),
+            }
+        }
+    }
 
     fn sample_registry() -> WorldRegistry {
         let id = vec![vec![1.0, 0.0], vec![0.0, 1.0]];
@@ -138,6 +179,7 @@ mod tests {
 
     #[tokio::test]
     async fn authenticated_inference_enforces_admissibility_and_no_execution() {
+        let _env = WorldsEnvGuard::acquire();
         let base = spawn_worlds_app(sample_registry()).await;
         let client = reqwest::Client::new();
         let res = client
@@ -168,6 +210,7 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_unauthenticated_and_cross_tenant_requests() {
+        let _env = WorldsEnvGuard::acquire();
         let base = spawn_worlds_app(sample_registry()).await;
         let client = reqwest::Client::new();
         let payload = json!({"belief": [0.5, 0.5], "policies": [[1]]});
@@ -194,6 +237,7 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_malformed_inputs_and_override_attempts_with_400_and_inadmissible_with_422() {
+        let _env = WorldsEnvGuard::acquire();
         let base = spawn_worlds_app(sample_registry()).await;
         let client = reqwest::Client::new();
 

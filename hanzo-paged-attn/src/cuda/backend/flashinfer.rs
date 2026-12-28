@@ -1,9 +1,14 @@
+use crate::cuda::backend::flashinfer_fp8::{flashinfer_decode_fp8, flashinfer_prefill_fp8};
+use crate::cuda::backend::flashinfer_fp8_cache::{
+    gather_kv_cache_flashinfer_fp8, reshape_and_cache_flashinfer_fp8,
+};
 use crate::cuda::backend::slice_ptr;
 use crate::cuda::ffi::{
     flashinfer_decode as ffi_flashinfer_decode, flashinfer_prefill as ffi_flashinfer_prefill,
     gather_kv_cache_flashinfer as ffi_gather_kv_cache_flashinfer,
     reshape_and_cache_flashinfer as ffi_reshape_and_cache_flashinfer,
 };
+use crate::fp8_flashinfer::{is_flashinfer_fp8_kv_dtype, FlashInferKvLayout};
 use hanzo_ml::backend::BackendStorage;
 use hanzo_ml::{DType, IndexOp, Result, Storage, Tensor};
 
@@ -32,6 +37,20 @@ pub fn reshape_and_cache_flashinfer(
     value_cache: &Tensor,
     slot_mapping: &Tensor,
 ) -> Result<()> {
+    if is_flashinfer_fp8_kv_dtype(key_cache.dtype())
+        || is_flashinfer_fp8_kv_dtype(value_cache.dtype())
+    {
+        return reshape_and_cache_flashinfer_fp8(
+            key,
+            value,
+            None,
+            None,
+            key_cache,
+            value_cache,
+            slot_mapping,
+            FlashInferKvLayout::Hnd,
+        );
+    }
     let dtype = key.dtype();
     if value.dtype() != dtype || key_cache.dtype() != dtype || value_cache.dtype() != dtype {
         hanzo_ml::bail!(
@@ -188,6 +207,30 @@ pub fn flashinfer_decode(
     logits_soft_cap: Option<f32>,
     use_tensor_cores: bool,
 ) -> Result<Tensor> {
+    if is_flashinfer_fp8_kv_dtype(key_cache.dtype())
+        || is_flashinfer_fp8_kv_dtype(value_cache.dtype())
+    {
+        return flashinfer_decode_fp8(
+            query,
+            key_cache,
+            value_cache,
+            None,
+            None,
+            paged_kv_indptr,
+            paged_kv_indices,
+            paged_kv_last_page_len,
+            request_indices,
+            kv_tile_indices,
+            o_indptr,
+            kv_chunk_size,
+            block_valid_mask,
+            sm_scale,
+            window_left,
+            logits_soft_cap,
+            FlashInferKvLayout::Hnd,
+            use_tensor_cores,
+        );
+    }
     let dtype = query.dtype();
     if key_cache.dtype() != dtype || value_cache.dtype() != dtype {
         hanzo_ml::bail!("flashinfer_decode expects query/cache dtypes to match");
@@ -461,6 +504,32 @@ pub fn flashinfer_prefill(
     window_left: Option<usize>,
     logits_soft_cap: Option<f32>,
 ) -> Result<Tensor> {
+    if is_flashinfer_fp8_kv_dtype(key_cache.dtype())
+        || is_flashinfer_fp8_kv_dtype(value_cache.dtype())
+    {
+        return flashinfer_prefill_fp8(
+            query,
+            key_cache,
+            value_cache,
+            None,
+            None,
+            paged_kv_indptr,
+            paged_kv_indices,
+            paged_kv_last_page_len,
+            q_indptr,
+            request_indices,
+            qo_tile_indices,
+            kv_tile_indices,
+            o_indptr,
+            kv_chunk_size,
+            block_valid_mask,
+            batch_size,
+            sm_scale,
+            window_left,
+            logits_soft_cap,
+            FlashInferKvLayout::Hnd,
+        );
+    }
     let dtype = query.dtype();
     if dtype == DType::F32 {
         hanzo_ml::bail!("flashinfer_prefill only supports f16/bf16 query tensors");
@@ -676,6 +745,20 @@ pub fn gather_kv_cache_flashinfer(
     cu_seq_lens: &Tensor,
     out_dtype: DType,
 ) -> Result<(Tensor, Tensor)> {
+    if is_flashinfer_fp8_kv_dtype(key_cache.dtype())
+        || is_flashinfer_fp8_kv_dtype(value_cache.dtype())
+    {
+        return gather_kv_cache_flashinfer_fp8(
+            key_cache,
+            value_cache,
+            None,
+            None,
+            block_table,
+            cu_seq_lens,
+            out_dtype,
+            FlashInferKvLayout::Hnd,
+        );
+    }
     let dtype = key_cache.dtype();
     if value_cache.dtype() != dtype || out_dtype != dtype {
         hanzo_ml::bail!("gather_kv_cache_flashinfer expects matching cache/output dtypes");

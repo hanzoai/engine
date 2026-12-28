@@ -274,6 +274,67 @@ impl FullAttention {
         let (b_sz, seq_len, _) = x.dims3()?;
         let (q_gate, k, v) =
             crate::ops::qkv_projections(x, &*self.q_proj, &*self.k_proj, &*self.v_proj)?;
+        self.forward_from_qkv(
+            q_gate,
+            k,
+            v,
+            b_sz,
+            seq_len,
+            attention_mask,
+            kv_cache,
+            ctx,
+            kv_layer,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_with_fused_norm(
+        &self,
+        x: &Tensor,
+        norm: crate::models::zen6_nvfp4_fused::NormSpec<'_>,
+        attention_mask: &AttentionMask,
+        kv_cache: &mut KvCache,
+        ctx: &mut ModelForwardContext<'_>,
+        kv_layer: usize,
+    ) -> Result<Option<Tensor>> {
+        let (b_sz, seq_len, _) = x.dims3()?;
+        let Some((q_gate, k, v)) = crate::models::zen6_nvfp4_fused::try_fused_rms_norm_qkv(
+            x,
+            norm,
+            &*self.q_proj,
+            &*self.k_proj,
+            &*self.v_proj,
+        )?
+        else {
+            return Ok(None);
+        };
+        self.forward_from_qkv(
+            q_gate,
+            k,
+            v,
+            b_sz,
+            seq_len,
+            attention_mask,
+            kv_cache,
+            ctx,
+            kv_layer,
+        )
+        .map(Some)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_from_qkv(
+        &self,
+        q_gate: Tensor,
+        k: Tensor,
+        v: Tensor,
+        b_sz: usize,
+        seq_len: usize,
+        attention_mask: &AttentionMask,
+        kv_cache: &mut KvCache,
+        ctx: &mut ModelForwardContext<'_>,
+        kv_layer: usize,
+    ) -> Result<Tensor> {
         // Split q_gate into q and gate: first reshape to per-head (head_dim*2), then chunk
         // Reference: view(*input_shape, -1, head_dim*2), chunk(2, dim=-1)
         let q_gate = q_gate.reshape((b_sz, seq_len, self.num_heads, self.head_dim * 2))?;
@@ -423,8 +484,24 @@ impl Mlp {
     }
 
     fn forward(&self, xs: &Tensor) -> Result<Tensor> {
-        let gate = self.gate_proj.forward(xs)?;
-        let up = self.up_proj.forward(xs)?;
+        let (gate, up) = if let Some(gu) = crate::models::zen6_nvfp4_fused::try_shared_nvfp4_pair(
+            xs,
+            &*self.gate_proj,
+            &*self.up_proj,
+        )? {
+            gu
+        } else {
+            (self.gate_proj.forward(xs)?, self.up_proj.forward(xs)?)
+        };
+        if matches!(self.act_fn, crate::layers::Activation::Silu) {
+            if let Some(out) = crate::models::zen6_nvfp4_fused::try_fused_swiglu_nvfp4_down(
+                &gate,
+                &up,
+                &*self.down_proj,
+            )? {
+                return Ok(out);
+            }
+        }
         let activated = crate::ops::mul_and_act(&gate, &up, self.act_fn)?;
         let res = self.down_proj.forward(&activated)?;
         Ok(res)
@@ -587,8 +664,19 @@ impl DecoderLayer {
             _ => hanzo_ml::bail!("Expected full attention layer"),
         };
         let residual = x;
-        let x = self.input_layernorm.forward(x)?;
-        let attn_out = attn.forward(&x, attention_mask, kv_cache, ctx, kv_layer)?;
+        let attn_out = if let Some(out) = attn.forward_with_fused_norm(
+            x,
+            crate::models::zen6_nvfp4_fused::NormSpec::from_gemma(&self.input_layernorm),
+            attention_mask,
+            kv_cache,
+            ctx,
+            kv_layer,
+        )? {
+            out
+        } else {
+            let x = self.input_layernorm.forward(x)?;
+            attn.forward(&x, attention_mask, kv_cache, ctx, kv_layer)?
+        };
         let x = (attn_out + residual)?;
         let residual = &x;
         let normed = self.post_attention_layernorm.forward(&x)?;
@@ -604,15 +692,24 @@ impl DecoderLayer {
         &self,
         x: &Tensor,
         cache: &mut GdnLayerCache,
-        zen8_hook: Option<(&mut crate::zen8::Zen8GdnForwardHook, usize)>,
+        mut zen8_hook: Option<(&mut crate::zen8::Zen8GdnForwardHook, usize)>,
     ) -> Result<Tensor> {
         let gdn = match &self.layer_impl {
             LayerImpl::LinearAttention(gdn) => gdn,
             _ => hanzo_ml::bail!("Expected linear attention layer"),
         };
         let residual = x;
-        let x = self.input_layernorm.forward(x)?;
-        let gdn_out = gdn.forward_with_zen8_hook(&x, cache, zen8_hook)?;
+        let gdn_out = if let Some(out) = gdn.forward_with_fused_norm_and_zen8_hook(
+            x,
+            crate::models::zen6_nvfp4_fused::NormSpec::from_gemma(&self.input_layernorm),
+            cache,
+            zen8_hook.as_mut().map(|(h, idx)| (&mut **h, *idx)),
+        )? {
+            out
+        } else {
+            let x = self.input_layernorm.forward(x)?;
+            gdn.forward_with_zen8_hook(&x, cache, zen8_hook)?
+        };
         let x = (gdn_out + residual)?;
         let residual = &x;
         let normed = self.post_attention_layernorm.forward(&x)?;
@@ -990,19 +1087,28 @@ impl Model {
         }
 
         let x = x.to_device(&self.device)?;
-        let x = self.norm.forward(&x)?;
-        let x = if let Some(ref hook_mtx) = self.zen8_hook {
+        let logits = if let Some(ref hook_mtx) = self.zen8_hook {
+            let x = self.norm.forward(&x)?;
             let hook = hook_mtx
                 .lock()
                 .map_err(|_| hanzo_ml::Error::msg("Zen8GdnForwardHook mutex poisoned"))?;
-            hook.apply_pre_lm_head_residual_tensor(&x)?
+            let x = hook.apply_pre_lm_head_residual_tensor(&x)?;
+            let x = ctx.logits(&x)?;
+            self.lm_head.forward(&x)?
         } else {
-            x
+            let x = ctx.logits(&x)?;
+            if let Some((_, logits)) = crate::models::zen6_nvfp4_fused::try_fused_rms_norm_single(
+                &x,
+                None,
+                crate::models::zen6_nvfp4_fused::NormSpec::from_gemma(&self.norm),
+                self.lm_head.as_ref(),
+            )? {
+                logits
+            } else {
+                let x = self.norm.forward(&x)?;
+                self.lm_head.forward(&x)?
+            }
         };
-
-        let x = ctx.logits(&x)?;
-
-        let logits = self.lm_head.forward(&x)?;
 
         Ok(logits)
     }

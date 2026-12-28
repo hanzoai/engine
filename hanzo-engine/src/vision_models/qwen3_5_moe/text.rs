@@ -2,513 +2,74 @@
 
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
 };
 
 use hanzo_ml::{DType, Device, Module, Result, Tensor, D};
-use hanzo_nn::{Embedding, Linear};
-use hanzo_quant::{
-    ColumnParallelLayer, QuantMethod, QuantizedConfig, ReplicatedLayer, RowParallelLayer,
-    ShardedVarBuilder,
-};
+use hanzo_nn::Embedding;
+use hanzo_quant::{QuantMethod, ReplicatedLayer, ShardedVarBuilder};
 
-use super::config::{LayerType, TextConfig};
+pub(super) use super::layers::{DecoderLayer, FullAttention, LayerImpl};
+
+use super::{
+    config::{LayerType, TextConfig},
+    moe::{Mlp, MoeOrMlp, SparseMoeBlock},
+};
 use crate::{
-    attention::{AttentionMask, SdpaParams},
+    attention::AttentionMask,
     device_map::{DeviceMappedMask, DeviceMapper},
     kv_cache::{
         HybridCache, HybridCacheConfig, HybridLayerCache, HybridLayerType, RecurrentLayerConfig,
     },
-    layers::{self, GemmaRmsNorm, Qwen3VLRotaryEmbedding, Sdpa},
-    models::gdn::{
-        forward_pooled, GatedDeltaNet, GdnConfig, GdnLayerCache, GdnWeightMode, PoolSlots,
+    layers::{self, GemmaRmsNorm, Qwen3VLRotaryEmbedding},
+    models::{
+        gdn::{forward_pooled, GatedDeltaNet, GdnConfig, GdnWeightMode, PoolSlots},
+        zen6_nvfp4_fused::{
+            try_fused_rms_norm_single, try_fused_rms_norm_single_with_norm, NormSpec,
+        },
     },
-    moe::{MoEExperts, MoEExpertsConfig},
     paged_attention::{
         AttentionImplementation, KvLayers, ModelConfigLike, ModelConfigMetadata, PagedAttention,
     },
-    pipeline::{
-        text_models_inputs_processor::{FlashParams, PagedAttentionInputMetadata},
-        EitherCache, IsqModel, KvCache, ModelForwardContext, NormalLoadingMetadata,
-    },
+    pipeline::{EitherCache, IsqModel, ModelForwardContext, NormalLoadingMetadata},
     utils::{progress::NiceProgressBar, unvarbuilder::UnVarBuilder},
 };
 
-impl GdnConfig for TextConfig {
-    fn hidden_size(&self) -> usize {
-        self.hidden_size
-    }
-    fn rms_norm_eps(&self) -> f64 {
-        self.rms_norm_eps
-    }
-    fn linear_conv_kernel_dim(&self) -> usize {
-        self.linear_conv_kernel_dim
-    }
-    fn linear_key_head_dim(&self) -> usize {
-        self.linear_key_head_dim
-    }
-    fn linear_value_head_dim(&self) -> usize {
-        self.linear_value_head_dim
-    }
-    fn linear_num_key_heads(&self) -> usize {
-        self.linear_num_key_heads
-    }
-    fn linear_num_value_heads(&self) -> usize {
-        self.linear_num_value_heads
-    }
-    fn quantization_config(&self) -> &Option<QuantizedConfig> {
-        &self.quantization_config
-    }
+/// Host-side text positions (zero GPU->CPU sync in MTP) or device MRoPE positions for vision.
+#[derive(Clone)]
+pub(super) enum SpecPositions {
+    Host(Vec<Vec<usize>>),
+    Device(Tensor),
 }
 
-// ====================== Full Attention layer with MRoPE ======================
-
-#[allow(dead_code)]
-struct FullAttention {
-    q_proj: Arc<dyn QuantMethod>,
-    k_proj: Arc<dyn QuantMethod>,
-    v_proj: Arc<dyn QuantMethod>,
-    o_proj: Arc<dyn QuantMethod>,
-    q_norm: GemmaRmsNorm,
-    k_norm: GemmaRmsNorm,
-    num_heads: usize,
-    num_kv_heads: usize,
-    head_dim: usize,
-    rotary_emb: Arc<Qwen3VLRotaryEmbedding>,
-    paged_attn: Option<PagedAttention>,
-    sdpa_params: SdpaParams,
+/// What the MTP head reads from the target: the final-norm hidden state of every logit row of
+/// the last forward, `[batch, rows, hidden]`, and those rows' positions.
+#[derive(Clone)]
+pub(super) struct SpecCapture {
+    pub(super) hidden: Tensor,
+    pub(super) positions: SpecPositions,
 }
-
-impl FullAttention {
-    #[allow(clippy::too_many_arguments)]
-    fn load(
-        vb: ShardedVarBuilder,
-        cfg: &TextConfig,
-        mapper: &dyn DeviceMapper,
-        layer_idx: usize,
-        loading_isq: bool,
-        rotary_emb: Arc<Qwen3VLRotaryEmbedding>,
-        paged_attn: Option<PagedAttention>,
-        comm: &Arc<hanzo_quant::Comm>,
-    ) -> Result<Self> {
-        let vb_sa = mapper.set_device(layer_idx, vb.pp("self_attn"), loading_isq);
-        let num_heads = cfg.num_attention_heads;
-        let num_kv_heads = cfg.num_key_value_heads;
-        let head_dim = cfg.head_dim;
-
-        // q_proj outputs num_heads * head_dim * 2 (doubled for gate)
-        let q_proj = ColumnParallelLayer::new(
-            cfg.hidden_size,
-            num_heads * head_dim * 2,
-            &cfg.quantization_config,
-            false,
-            comm,
-            vb_sa.pp("q_proj"),
-        )?;
-        let kv_shard = hanzo_quant::compute_kv_shard(num_kv_heads, head_dim, comm)?;
-        let k_proj = ColumnParallelLayer::new_with_shard(
-            cfg.hidden_size,
-            num_kv_heads * head_dim,
-            &cfg.quantization_config,
-            false,
-            comm,
-            kv_shard,
-            vb_sa.pp("k_proj"),
-        )?;
-        let v_proj = ColumnParallelLayer::new_with_shard(
-            cfg.hidden_size,
-            num_kv_heads * head_dim,
-            &cfg.quantization_config,
-            false,
-            comm,
-            kv_shard,
-            vb_sa.pp("v_proj"),
-        )?;
-        let o_proj = RowParallelLayer::new(
-            num_heads * head_dim,
-            cfg.hidden_size,
-            &cfg.quantization_config,
-            false,
-            comm,
-            vb_sa.pp("o_proj"),
-        )?;
-
-        let vb_sa_norms = mapper.set_device(layer_idx, vb.pp("self_attn"), false);
-        let q_norm = GemmaRmsNorm::new(head_dim, cfg.rms_norm_eps, vb_sa_norms.pp("q_norm"))?;
-        let k_norm = GemmaRmsNorm::new(head_dim, cfg.rms_norm_eps, vb_sa_norms.pp("k_norm"))?;
-
-        Ok(Self {
-            q_proj,
-            k_proj,
-            v_proj,
-            o_proj,
-            q_norm,
-            k_norm,
-            num_heads: num_heads / comm.world_size(),
-            num_kv_heads: (num_kv_heads / comm.world_size()).max(1),
-            head_dim,
-            rotary_emb,
-            paged_attn,
-            sdpa_params: SdpaParams {
-                n_kv_groups: hanzo_quant::compute_n_kv_groups(num_kv_heads, num_heads, comm)?,
-                softcap: None,
-                softmax_scale: 1.0 / (head_dim as f32).sqrt(),
-                sliding_window: None,
-                sinks: None,
-            },
-        })
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn forward(
-        &self,
-        x: &Tensor,
-        attention_mask: &AttentionMask,
-        cos_sin: &(Tensor, Tensor),
-        kv_cache: &mut KvCache,
-        metadata: Option<((Tensor, Tensor), &PagedAttentionInputMetadata)>,
-        flash_params: &FlashParams,
-    ) -> Result<Tensor> {
-        let (b_sz, seq_len, _) = x.dims3()?;
-        let (q_gate, k, v) =
-            crate::ops::qkv_projections(x, &*self.q_proj, &*self.k_proj, &*self.v_proj)?;
-        // Split q_gate into q and gate
-        let q_gate = q_gate.reshape((b_sz, seq_len, self.num_heads, self.head_dim * 2))?;
-        let q = q_gate.narrow(D::Minus1, 0, self.head_dim)?;
-        let gate = q_gate.narrow(D::Minus1, self.head_dim, self.head_dim)?;
-        let gate = gate.reshape((b_sz, seq_len, self.num_heads * self.head_dim))?;
-
-        // Reshape to (batch, heads, seq, head_dim)
-        let (mut q, mut k, v) = if seq_len != 1 {
-            let q = q.transpose(1, 2)?;
-            let k = k
-                .reshape((b_sz, seq_len, self.num_kv_heads, self.head_dim))?
-                .transpose(1, 2)?;
-            let v = v
-                .reshape((b_sz, seq_len, self.num_kv_heads, self.head_dim))?
-                .transpose(1, 2)?;
-            (q, k, v)
-        } else {
-            let q = q.reshape((b_sz, self.num_heads, seq_len, self.head_dim))?;
-            let k = k.reshape((b_sz, self.num_kv_heads, seq_len, self.head_dim))?;
-            let v = v.reshape((b_sz, self.num_kv_heads, seq_len, self.head_dim))?;
-            (q, k, v)
-        };
-
-        (q, k) = self.rotary_emb.forward_qk_norm(
-            cos_sin,
-            &q,
-            &k,
-            self.q_norm.weight(),
-            self.k_norm.weight(),
-            self.q_norm.eps(),
-            self.k_norm.eps(),
-        )?;
-
-        // Standard attention
-        let mut y = match &self.paged_attn {
-            Some(paged_attn) => match metadata {
-                Some(((key_cache, value_cache), input_metadata)) => paged_attn.forward(
-                    &q,
-                    &k,
-                    &v,
-                    attention_mask,
-                    Some(key_cache),
-                    Some(value_cache),
-                    input_metadata,
-                    &self.sdpa_params,
-                    Some(flash_params),
-                )?,
-                None => {
-                    let input_metadata = PagedAttentionInputMetadata::dummy(q.device())?;
-                    assert!(!matches!(attention_mask, AttentionMask::None));
-                    paged_attn.forward(
-                        &q,
-                        &k,
-                        &v,
-                        attention_mask,
-                        None,
-                        None,
-                        &input_metadata,
-                        &self.sdpa_params,
-                        Some(flash_params),
-                    )?
-                }
-            },
-            None => {
-                let (cache_k, cache_v) = kv_cache.append(&k, &v)?;
-                Sdpa.run_attention(
-                    &q,
-                    &cache_k,
-                    &cache_v,
-                    attention_mask,
-                    Some(flash_params),
-                    &self.sdpa_params,
-                )?
-            }
-        };
-
-        y = if !matches!(attention_mask, AttentionMask::None) {
-            y.transpose(1, 2)?.reshape((b_sz, seq_len, ()))?
-        } else {
-            y.reshape((b_sz, seq_len, ()))?
-        };
-
-        // Apply output gate: y = y * sigmoid(gate) via canonical Hanzo DSL.
-        y = crate::models::zen_dsl::mul_sigmoid(&y, &gate)?;
-
-        let res = self.o_proj.forward(&y)?;
-        Ok(res)
-    }
-}
-
-// ====================== MoE ======================
 
 #[derive(Clone)]
-struct Mlp {
-    gate_proj: Arc<dyn QuantMethod>,
-    up_proj: Arc<dyn QuantMethod>,
-    down_proj: Arc<dyn QuantMethod>,
-    act_fn: crate::layers::Activation,
+enum TextEmbedding {
+    Dense(Embedding),
+    Afq(Arc<hanzo_quant::AfqLayer>),
 }
 
-impl Mlp {
-    fn new(
-        vb: ShardedVarBuilder,
-        hidden_size: usize,
-        intermediate_size: usize,
-        quant_config: &Option<hanzo_quant::QuantizedConfig>,
-        act_fn: crate::layers::Activation,
-        comm: &Arc<hanzo_quant::Comm>,
-    ) -> Result<Self> {
-        let gate_proj = ColumnParallelLayer::new(
-            hidden_size,
-            intermediate_size,
-            quant_config,
-            false,
-            comm,
-            vb.pp("gate_proj"),
-        )?;
-        let up_proj = ColumnParallelLayer::new(
-            hidden_size,
-            intermediate_size,
-            quant_config,
-            false,
-            comm,
-            vb.pp("up_proj"),
-        )?;
-        let down_proj = RowParallelLayer::new(
-            intermediate_size,
-            hidden_size,
-            quant_config,
-            false,
-            comm,
-            vb.pp("down_proj"),
-        )?;
-        Ok(Self {
-            gate_proj,
-            up_proj,
-            down_proj,
-            act_fn,
-        })
-    }
-
-    fn forward(&self, xs: &Tensor) -> Result<Tensor> {
-        let gate = self.gate_proj.forward(xs)?;
-        let up = self.up_proj.forward(xs)?;
-        let activated = crate::ops::mul_and_act(&gate, &up, self.act_fn)?;
-        let res = self.down_proj.forward(&activated)?;
-        Ok(res)
-    }
-
-    fn get_isq_layers(&mut self) -> Vec<&mut Arc<dyn QuantMethod>> {
-        vec![&mut self.gate_proj, &mut self.up_proj, &mut self.down_proj]
-    }
-}
-
-struct SparseMoeBlock {
-    gate: Linear,
-    experts: MoEExperts,
-    shared_expert: Mlp,
-    shared_expert_gate: Linear,
-    num_experts_per_tok: usize,
-    norm_topk_prob: bool,
-}
-
-impl SparseMoeBlock {
-    #[allow(clippy::too_many_arguments)]
-    fn new(
-        cfg: &TextConfig,
-        vb: ShardedVarBuilder,
-        mapper: &dyn DeviceMapper,
-        layer_idx: usize,
-        loading_isq: bool,
-        comm: &Arc<hanzo_quant::Comm>,
-        real_device: Device,
-    ) -> Result<Self> {
-        let layer_device = mapper
-            .device_for(layer_idx, false)
-            .cloned()
-            .unwrap_or(real_device);
-
-        let gate = layers::linear_no_bias(
-            cfg.hidden_size,
-            cfg.num_experts,
-            vb.pp("gate").set_device(layer_device.clone()),
-        )?;
-
-        let moe_cfg = MoEExpertsConfig {
-            num_experts: cfg.num_experts,
-            num_experts_per_tok: cfg.num_experts_per_tok,
-            hidden_size: cfg.hidden_size,
-            moe_intermediate_size: cfg.moe_intermediate_size,
-        };
-
-        let experts = MoEExperts::new(
-            &moe_cfg,
-            vb.clone(),
-            layer_device.clone(),
-            comm,
-            loading_isq,
-            &cfg.quantization_config,
-            cfg.hidden_act,
-        )?;
-
-        let shared_expert = Mlp::new(
-            vb.pp("shared_expert"),
-            cfg.hidden_size,
-            cfg.shared_expert_intermediate_size,
-            &cfg.quantization_config,
-            cfg.hidden_act,
-            comm,
-        )?;
-
-        let mut seg_w = vb
-            .pp("shared_expert_gate")
-            .get((1, cfg.hidden_size), "weight")?;
-        if loading_isq {
-            seg_w = seg_w.to_device(&layer_device)?;
+impl TextEmbedding {
+    fn forward(&self, input_ids: &Tensor, dtype: DType) -> Result<Tensor> {
+        match self {
+            Self::Dense(emb) => emb.forward(input_ids),
+            Self::Afq(afq) => afq.embed(input_ids, dtype),
         }
-        let shared_expert_gate = Linear::new(seg_w, None);
-
-        Ok(Self {
-            gate,
-            experts,
-            shared_expert,
-            shared_expert_gate,
-            num_experts_per_tok: cfg.num_experts_per_tok,
-            norm_topk_prob: cfg.norm_topk_prob,
-        })
-    }
-
-    fn forward(&self, xs: &Tensor) -> Result<Tensor> {
-        let (b_size, seq_len, hidden_dim) = xs.dims3()?;
-        let xs_flat = xs.reshape(((), hidden_dim))?;
-
-        let router_logits = self.gate.forward(&xs_flat)?;
-        let topk = crate::ops::moe_router_topk(
-            &router_logits,
-            crate::ops::MoeRouterTopKConfig {
-                top_k: self.num_experts_per_tok,
-                score_function: crate::ops::MoeRouterScoreFunction::Softmax,
-                selected_weight: crate::ops::MoeRouterSelectedWeight::Score,
-                renormalize: self.norm_topk_prob,
-                norm_min: 0.0,
-                output_scale: 1.0,
-                logit_clip: None,
-            },
-            None,
-            None,
-        )?;
-
-        let mut y = self.experts.forward(xs, topk.values, &topk.indices)?;
-        y = y.reshape((b_size, seq_len, hidden_dim))?;
-
-        let shared_out = self.shared_expert.forward(xs)?;
-        let shared_gate = hanzo_nn::ops::sigmoid(
-            &self
-                .shared_expert_gate
-                .forward(&xs.reshape(((), hidden_dim))?)?,
-        )?;
-        let shared_gate = shared_gate.reshape((b_size, seq_len, 1))?;
-        let shared_out = shared_out.broadcast_mul(&shared_gate)?;
-
-        y + shared_out
-    }
-
-    fn get_isq_layers(&mut self) -> Vec<&mut Arc<dyn QuantMethod>> {
-        let mut layers = self.experts.get_isq_layers();
-        layers.extend(self.shared_expert.get_isq_layers());
-        layers
     }
 }
-
-// ====================== Decoder Layer ======================
-
-enum LayerImpl {
-    FullAttention(FullAttention),
-    LinearAttention(GatedDeltaNet),
-}
-
-struct DecoderLayer {
-    layer_impl: LayerImpl,
-    input_layernorm: GemmaRmsNorm,
-    post_attention_layernorm: GemmaRmsNorm,
-    moe: SparseMoeBlock,
-}
-
-impl DecoderLayer {
-    #[allow(clippy::too_many_arguments)]
-    fn forward_attention(
-        &self,
-        x: &Tensor,
-        attention_mask: &AttentionMask,
-        cos_sin: &(Tensor, Tensor),
-        kv_cache: &mut KvCache,
-        metadata: Option<((Tensor, Tensor), &PagedAttentionInputMetadata)>,
-        flash_params: &FlashParams,
-    ) -> Result<Tensor> {
-        let attn = match &self.layer_impl {
-            LayerImpl::FullAttention(attn) => attn,
-            _ => hanzo_ml::bail!("Expected full attention layer"),
-        };
-        let residual = x;
-        let x = self.input_layernorm.forward(x)?;
-        let attn_out = attn.forward(
-            &x,
-            attention_mask,
-            cos_sin,
-            kv_cache,
-            metadata,
-            flash_params,
-        )?;
-        let x = (attn_out + residual)?;
-        let residual = &x;
-        let normed = self.post_attention_layernorm.forward(&x)?;
-        let ffn_out = self.moe.forward(&normed)?;
-        ffn_out + residual
-    }
-
-    fn forward_linear(&self, x: &Tensor, cache: &mut GdnLayerCache) -> Result<Tensor> {
-        let gdn = match &self.layer_impl {
-            LayerImpl::LinearAttention(gdn) => gdn,
-            _ => hanzo_ml::bail!("Expected linear attention layer"),
-        };
-        let residual = x;
-        let x = self.input_layernorm.forward(x)?;
-        let gdn_out = gdn.forward(&x, cache)?;
-        let x = (gdn_out + residual)?;
-        let residual = &x;
-        let normed = self.post_attention_layernorm.forward(&x)?;
-        let ffn_out = self.moe.forward(&normed)?;
-        ffn_out + residual
-    }
-}
-
-// ====================== Text Model ======================
 
 pub struct Qwen3_5MoeTextModel {
-    embed_tokens: Embedding,
+    embed_tokens: TextEmbedding,
     pub(super) norm: GemmaRmsNorm,
     layers: Vec<DecoderLayer>,
     layer_types: Vec<LayerType>,
@@ -520,6 +81,8 @@ pub struct Qwen3_5MoeTextModel {
     pub(super) device: Device,
     pub(super) dtype: DType,
     pub(super) max_seq_len: usize,
+    last_spec: Mutex<Option<SpecCapture>>,
+    store_spec: AtomicBool,
 }
 
 impl Qwen3_5MoeTextModel {
@@ -540,16 +103,41 @@ impl Qwen3_5MoeTextModel {
             (vb.clone(), vb.pp("model").pp("language_model"))
         };
 
-        let embed_tokens = layers::embedding(
-            cfg.vocab_size,
-            cfg.hidden_size,
-            mapper.set_nm_device(vb_m.pp("embed_tokens"), false),
-            &cfg.quantization_config,
-        )?;
+        // Pre-sanitized MLX checkpoints store channels-last `[conv_dim, kernel, 1]` Conv1d weights
+        // and have already added `+1.0` to all Gemma-style RMSNorm weights.
+        let add_unit_offset = vb_m
+            .pp("layers.0.linear_attn")
+            .get(
+                (cfg.linear_conv_dim(), cfg.linear_conv_kernel_dim, 1),
+                "conv1d.weight",
+            )
+            .is_err();
 
-        if !cfg.mlp_only_layers.is_empty() {
-            hanzo_ml::bail!("Qwen3.5 MoE `mlp_only_layers` is not implemented yet in hanzo.");
+        let mut cfg = cfg.clone();
+        if let Some(ref mut qcfg) = cfg.quantization_config {
+            qcfg.with_afq_module_specs(&cfg.modules);
         }
+        let cfg = &cfg;
+
+        let vb_embed = mapper.set_nm_device(vb_m.pp("embed_tokens"), false);
+        let embed_tokens = match cfg.quantization_config.as_ref() {
+            Some(q)
+                if q.afq_at(&vb_embed.prefix()).is_some() && vb_embed.contains_tensor("scales") =>
+            {
+                TextEmbedding::Afq(hanzo_quant::AfqLayer::afq_embed(
+                    cfg.vocab_size,
+                    cfg.hidden_size,
+                    q,
+                    vb_embed,
+                )?)
+            }
+            _ => TextEmbedding::Dense(layers::embedding(
+                cfg.vocab_size,
+                cfg.hidden_size,
+                vb_embed,
+                &cfg.quantization_config,
+            )?),
+        };
 
         let layer_types = cfg.layer_types();
 
@@ -609,6 +197,7 @@ impl Qwen3_5MoeTextModel {
                         rotary_emb,
                         paged_attn,
                         &comm,
+                        add_unit_offset,
                     )?)
                 }
                 LayerType::LinearAttention => LayerImpl::LinearAttention(GatedDeltaNet::load(
@@ -622,14 +211,16 @@ impl Qwen3_5MoeTextModel {
                 )?),
             };
 
-            let input_layernorm = GemmaRmsNorm::new(
+            let input_layernorm = GemmaRmsNorm::new_with_offset(
                 cfg.hidden_size,
                 cfg.rms_norm_eps,
+                add_unit_offset,
                 mapper.set_device(layer_idx, vb_l.pp(layer_idx).pp("input_layernorm"), false),
             )?;
-            let post_attention_layernorm = GemmaRmsNorm::new(
+            let post_attention_layernorm = GemmaRmsNorm::new_with_offset(
                 cfg.hidden_size,
                 cfg.rms_norm_eps,
+                add_unit_offset,
                 mapper.set_device(
                     layer_idx,
                     vb_l.pp(layer_idx).pp("post_attention_layernorm"),
@@ -637,34 +228,50 @@ impl Qwen3_5MoeTextModel {
                 ),
             )?;
 
-            let moe = SparseMoeBlock::new(
-                cfg,
-                mapper.set_device(
-                    layer_idx,
-                    vb_l.pp(layer_idx).pp("mlp"),
-                    normal_loading_metadata.loading_isq,
-                ),
-                &*mapper,
+            let vb_mlp = mapper.set_device(
                 layer_idx,
+                vb_l.pp(layer_idx).pp("mlp"),
                 normal_loading_metadata.loading_isq,
-                &comm,
-                normal_loading_metadata.real_device.clone(),
-            )?;
+            );
+            let mlp = if cfg.mlp_only_layers.contains(&layer_idx) {
+                let inter = cfg
+                    .intermediate_size
+                    .unwrap_or(cfg.shared_expert_intermediate_size);
+                MoeOrMlp::Mlp(Mlp::new(
+                    vb_mlp,
+                    cfg.hidden_size,
+                    inter,
+                    &cfg.quantization_config,
+                    cfg.hidden_act,
+                    &comm,
+                )?)
+            } else {
+                MoeOrMlp::Moe(SparseMoeBlock::new(
+                    cfg,
+                    vb_mlp,
+                    &*mapper,
+                    layer_idx,
+                    normal_loading_metadata.loading_isq,
+                    &comm,
+                    normal_loading_metadata.real_device.clone(),
+                )?)
+            };
 
             Ok(DecoderLayer {
                 layer_impl,
                 input_layernorm,
                 post_attention_layernorm,
-                moe,
+                mlp,
             })
         })?;
 
-        let norm = GemmaRmsNorm::new(
+        let norm = GemmaRmsNorm::new_with_offset(
             cfg.hidden_size,
             cfg.rms_norm_eps,
+            add_unit_offset,
             mapper.set_nm_device(vb_m.pp("norm"), false),
         )?;
-        let lm_head = if !tie {
+        let lm_head: Arc<dyn QuantMethod> = if !tie {
             ReplicatedLayer::new(
                 cfg.hidden_size,
                 cfg.vocab_size,
@@ -673,16 +280,15 @@ impl Qwen3_5MoeTextModel {
                 mapper.set_nm_device(vb_lm.pp("lm_head"), normal_loading_metadata.loading_isq),
             )?
         } else {
-            ReplicatedLayer::from_linear(hanzo_nn::Linear::new(
-                mapper.cast_nm_device(
-                    embed_tokens.embeddings(),
-                    normal_loading_metadata.loading_isq,
-                )?,
-                None,
-            ))?
+            match &embed_tokens {
+                TextEmbedding::Afq(afq) => afq.clone() as Arc<dyn QuantMethod>,
+                TextEmbedding::Dense(emb) => ReplicatedLayer::from_linear(hanzo_nn::Linear::new(
+                    mapper.cast_nm_device(emb.embeddings(), normal_loading_metadata.loading_isq)?,
+                    None,
+                ))?,
+            }
         };
 
-        // Create pipeline hybrid cache
         let pipeline_layer_types: Vec<HybridLayerType> = layer_types
             .iter()
             .map(|lt| match lt {
@@ -722,6 +328,8 @@ impl Qwen3_5MoeTextModel {
             lm_head,
             cache: EitherCache::Hybrid(pipeline_cache),
             max_seq_len: cfg.max_position_embeddings,
+            last_spec: Mutex::new(None),
+            store_spec: AtomicBool::new(false),
             cfg: ModelConfigMetadata {
                 max_seq_len: cfg.max_position_embeddings,
                 num_layers: cfg.num_hidden_layers,
@@ -741,11 +349,41 @@ impl Qwen3_5MoeTextModel {
     }
 
     pub fn embed_tokens(&self, input_ids: &Tensor) -> Result<Tensor> {
-        self.embed_tokens.forward(input_ids)
+        self.embed_tokens.forward(input_ids, self.dtype)
     }
 
     pub(super) fn model_config_like(&self) -> Arc<dyn ModelConfigLike + Send + Sync> {
         Arc::new(KvLayers::new(self.cfg.clone(), self.kv_layers.clone()))
+    }
+
+    fn build_spec_positions(
+        has_vision_grid: bool,
+        seqlen_offsets: &[usize],
+        seq_len: usize,
+        position_ids: &Tensor,
+        ctx: &ModelForwardContext<'_>,
+    ) -> Result<SpecPositions> {
+        if !has_vision_grid && !seqlen_offsets.is_empty() {
+            let positions = if ctx.context_lens().is_empty() {
+                seqlen_offsets
+                    .iter()
+                    .map(|&off| (off..off + seq_len).collect())
+                    .collect()
+            } else {
+                ctx.context_lens()
+                    .iter()
+                    .enumerate()
+                    .map(|(seq, &(start, len))| {
+                        let offset = seqlen_offsets.get(seq).copied().unwrap_or(0) + start;
+                        (offset..offset + len).collect()
+                    })
+                    .collect()
+            };
+            Ok(SpecPositions::Host(positions))
+        } else {
+            let positions = ctx.logits(&position_ids.permute((1, 2, 0))?.contiguous()?)?;
+            Ok(SpecPositions::Device(positions))
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -754,13 +392,15 @@ impl Qwen3_5MoeTextModel {
         mut xs: Tensor,
         attention_mask: &AttentionMask,
         position_ids: &Tensor,
-        _seqlen_offsets: &[usize],
+        seqlen_offsets: &[usize],
+        has_vision_grid: bool,
         ctx: &ModelForwardContext<'_>,
         visual_pos_masks: Option<&Tensor>,
         deepstack_visual_embeds: Option<&[Tensor]>,
     ) -> Result<Tensor> {
+        let (b_sz, seq_len, _) = xs.dims3()?;
         let mut hybrid_cache = self.cache.hybrid();
-        let trail = hybrid_cache.records_trail(xs.dim(1)?);
+        let trail = hybrid_cache.records_trail(seq_len);
         let state_indices = hybrid_cache.state_indices().cloned();
         let state_indices_host: Option<Vec<u32>> =
             hybrid_cache.state_indices_host().map(|s| s.to_vec());
@@ -808,7 +448,7 @@ impl Qwen3_5MoeTextModel {
             if indices.is_empty() {
                 None
             } else {
-                let hidden = xs.dim(hanzo_ml::D::Minus1)?;
+                let hidden = xs.dim(D::Minus1)?;
                 let n = indices.len();
                 let idx = Tensor::from_vec(indices, (n,), &self.device)?;
                 let idx_expanded = idx.unsqueeze(1)?.repeat((1, hidden))?;
@@ -840,11 +480,37 @@ impl Qwen3_5MoeTextModel {
                 }
                 LayerType::LinearAttention => {
                     if let Some(HybridLayerCache::Recurrent(pool)) = hybrid_cache.get_mut(i) {
-                        let slots =
-                            PoolSlots::many(state_indices.as_ref(), state_indices_host.as_deref())?;
-                        xs = forward_pooled(pool, slots, i, trail, |cache| {
-                            layer.forward_linear(&xs, cache)
-                        })?;
+                        // Single-sequence zero-sync PoolSlots::One path (unlocks Metal/CUDA graph
+                        // capture and avoids gather/scatter overhead on single-token decode).
+                        if b_sz == 1 {
+                            if let Some(slot) =
+                                state_indices_host.as_ref().and_then(|s| s.first().copied())
+                            {
+                                let slots = PoolSlots::One {
+                                    slot: slot as usize,
+                                    offset: seqlen_offsets.first().copied().unwrap_or(0),
+                                };
+                                xs = forward_pooled(pool, slots, i, trail, |cache| {
+                                    layer.forward_linear(&xs, cache)
+                                })?;
+                            } else {
+                                let slots = PoolSlots::many(
+                                    state_indices.as_ref(),
+                                    state_indices_host.as_deref(),
+                                )?;
+                                xs = forward_pooled(pool, slots, i, trail, |cache| {
+                                    layer.forward_linear(&xs, cache)
+                                })?;
+                            }
+                        } else {
+                            let slots = PoolSlots::many(
+                                state_indices.as_ref(),
+                                state_indices_host.as_deref(),
+                            )?;
+                            xs = forward_pooled(pool, slots, i, trail, |cache| {
+                                layer.forward_linear(&xs, cache)
+                            })?;
+                        }
                     } else {
                         hanzo_ml::bail!(
                             "Hybrid cache layer {i} is not recurrent for a linear-attention layer."
@@ -863,9 +529,77 @@ impl Qwen3_5MoeTextModel {
             }
         }
         let xs = xs.to_device(&self.device)?;
-        let xs = xs.apply(&self.norm)?;
         let xs = ctx.logits(&xs)?;
+        let store_spec = self.store_spec.load(Ordering::Relaxed);
+        let norm_spec = NormSpec::from_gemma(&self.norm);
+        if !store_spec {
+            if let Some((_, logits)) =
+                try_fused_rms_norm_single(&xs, None, norm_spec, self.lm_head.as_ref())?
+            {
+                return Ok(logits);
+            }
+        } else if let Some((_, normed, logits)) =
+            try_fused_rms_norm_single_with_norm(&xs, None, norm_spec, self.lm_head.as_ref())?
+        {
+            let positions = Self::build_spec_positions(
+                has_vision_grid,
+                seqlen_offsets,
+                seq_len,
+                position_ids,
+                ctx,
+            )?;
+            if let Ok(mut slot) = self.last_spec.lock() {
+                *slot = Some(SpecCapture {
+                    hidden: normed,
+                    positions,
+                });
+            }
+            return Ok(logits);
+        }
+        let xs = xs.apply(&self.norm)?;
+        if store_spec {
+            let positions = Self::build_spec_positions(
+                has_vision_grid,
+                seqlen_offsets,
+                seq_len,
+                position_ids,
+                ctx,
+            )?;
+            if let Ok(mut slot) = self.last_spec.lock() {
+                *slot = Some(SpecCapture {
+                    hidden: xs.clone(),
+                    positions,
+                });
+            }
+        }
         self.lm_head.forward(&xs)
+    }
+
+    pub(super) fn set_store_spec(&self, store: bool) {
+        self.store_spec.store(store, Ordering::Relaxed);
+        if !store {
+            if let Ok(mut slot) = self.last_spec.lock() {
+                *slot = None;
+            }
+        }
+    }
+
+    pub(super) fn last_spec(&self) -> Option<SpecCapture> {
+        self.last_spec.lock().ok().and_then(|slot| slot.clone())
+    }
+
+    pub(super) fn mapper(&self) -> &dyn DeviceMapper {
+        &*self.mapper
+    }
+
+    pub(super) fn shared_heads(&self) -> crate::speculative::SpeculativeSharedHeads {
+        let embed_tokens = self.embed_tokens.clone();
+        let dtype = self.dtype;
+        let lm_head = Arc::clone(&self.lm_head);
+        crate::speculative::SpeculativeSharedHeads {
+            embed: Arc::new(move |ids: &Tensor| embed_tokens.forward(ids, dtype)),
+            lm_head: Arc::new(move |hidden: &Tensor| lm_head.forward(hidden)),
+        }
     }
 
     fn deepstack_process(
@@ -917,7 +651,7 @@ impl IsqModel for Qwen3_5MoeTextModel {
                     tensors.push((&mut gdn.out_proj, Some(i)));
                 }
             }
-            for l in layer.moe.get_isq_layers() {
+            for l in layer.mlp.get_isq_layers() {
                 tensors.push((l, Some(i)));
             }
         }
@@ -927,7 +661,16 @@ impl IsqModel for Qwen3_5MoeTextModel {
     fn residual_tensors(&self) -> Vec<(String, Tensor)> {
         let uvb = UnVarBuilder::new();
         let uvb_lm = uvb.pp("model").pp("language_model");
-        uvb_lm.pp("embed_tokens").add(&self.embed_tokens);
+        match &self.embed_tokens {
+            TextEmbedding::Dense(emb) => {
+                uvb_lm.pp("embed_tokens").add(emb);
+            }
+            TextEmbedding::Afq(afq) => {
+                if let Ok(w) = afq.dequantize_w() {
+                    uvb_lm.pp("embed_tokens").add_tensor("weight", w);
+                }
+            }
+        }
         uvb_lm.pp("norm").add(&self.norm);
 
         for (layer_idx, layer) in self.layers.iter().enumerate() {
@@ -947,14 +690,7 @@ impl IsqModel for Qwen3_5MoeTextModel {
                 }
             }
 
-            uvb_l
-                .pp("mlp")
-                .pp("gate")
-                .add_tensor("weight", layer.moe.gate.weight().clone());
-            uvb_l
-                .pp("mlp")
-                .pp("shared_expert_gate")
-                .add_tensor("weight", layer.moe.shared_expert_gate.weight().clone());
+            layer.mlp.add_residual_tensors(&uvb_l.pp("mlp"));
         }
 
         uvb.to_safetensors()

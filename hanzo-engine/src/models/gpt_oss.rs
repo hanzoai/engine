@@ -846,7 +846,7 @@ impl NormalModel for Model {
         &self.cfg_metadata
     }
 
-    #[cfg(any(feature = "cuda", feature = "metal"))]
+    #[cfg(any(feature = "cuda", feature = "metal", feature = "rocm", test))]
     fn supports_cuda_decode_graphs(&self) -> bool {
         true
     }

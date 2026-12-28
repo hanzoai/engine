@@ -151,6 +151,9 @@ pub enum Command {
         json: bool,
     },
 
+    /// Closed-loop hardware autodiscovery & parity-gated runtime autotuner
+    Autotune(crate::commands::AutotuneCliArgs),
+
     /// Recommend quantization + device mapping for a model.
     /// Rejects `--quant auto`; pass `--quant <level>` or `--isq <level>` to bias
     /// the recommendation toward a specific quantization target.
@@ -228,6 +231,10 @@ pub enum Command {
         #[arg(long)]
         bind: bool,
     },
+
+    /// Merge a HuggingFace PEFT LoRA adapter into a safetensors base checkpoint (streaming, BF16-safe)
+    #[command(name = "merge-lora")]
+    MergeLora(crate::commands::MergeLoraArgs),
 
     /// LoRA fine-tune a model on {"prompt","completion"} JSONL (native, Tinker-shaped)
     Train {
@@ -916,6 +923,11 @@ pub struct GlobalOptions {
     #[arg(short = 'v', long, global = true, action = clap::ArgAction::Count)]
     #[serde(default)]
     pub verbose: u8,
+
+    /// Skip `<1 ms` startup autoloading of cached `hanzo-engine autotune` profile defaults.
+    #[arg(long = "no-autotune-cache", global = true, default_value_t = false)]
+    #[serde(default)]
+    pub no_autotune_cache: bool,
 }
 
 /// Runtime options for inference
@@ -1725,6 +1737,7 @@ impl Default for GlobalOptions {
             log: None,
             token_source: TokenSource::CacheToken,
             verbose: 0,
+            no_autotune_cache: false,
         }
     }
 }

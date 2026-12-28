@@ -151,6 +151,7 @@ impl Kernels {
             "lowbit_residual.metal",
             include_str!("lowbit_residual.metal"),
         );
+        file_system.insert("trellis.metal", include_str!("trellis.metal"));
 
         // Recursive include preprocessor
         fn preprocess_includes(
@@ -280,6 +281,7 @@ impl Kernels {
             "rmsnorm_residual.metal", // Fused RMSNorm + residual
             "topk_logits.metal", // Two-stage top-k + softmax stats
             "lowbit_residual.metal", // Fused sparse CSR residual accumulation
+            "trellis.metal", // Fused Hadamard-rotated trellis decode matvec (oQh v2)
         ];
 
         for file in main_files {
@@ -5685,6 +5687,68 @@ pub fn call_csr_residual_add(
     };
     let grid = MTLSize {
         width: n_out.div_ceil(group_w),
+        height: m_rows,
+        depth: 1,
+    };
+    encoder.dispatch_thread_groups(grid, group);
+    Ok(())
+}
+
+/// Fused Metal decode matvec for Hadamard-rotated trellis quantization (`oQh v2`).
+#[allow(clippy::too_many_arguments)]
+pub fn call_trellis_decode_mv(
+    device: &Device,
+    ep: impl EncoderProvider,
+    kernels: &Kernels,
+    dtype: DType,
+    x: (&Buffer, usize),
+    packed_tiles: (&Buffer, usize),
+    row_scales: (&Buffer, usize),
+    codebook: (&Buffer, usize),
+    y: &Buffer,
+    m_rows: usize,
+    n_out: usize,
+    k_in: usize,
+    tiles_k: usize,
+    mode_id: u32,
+) -> Result<(), MetalKernelError> {
+    if m_rows == 0 || n_out == 0 || k_in == 0 {
+        return Ok(());
+    }
+    let name = match dtype {
+        DType::F32 => "trellis_decode_mv_f32",
+        DType::F16 => "trellis_decode_mv_f16",
+        DType::BF16 => "trellis_decode_mv_bf16",
+        other => {
+            return Err(MetalKernelError::DTypeMismatch {
+                expected: vec![DType::F32, DType::F16, DType::BF16],
+                got: other,
+            })
+        }
+    };
+    let pipeline = kernels.load_pipeline(device, name)?;
+    let encoder = ep.encoder();
+    let encoder: &ComputeCommandEncoderRef = encoder.as_ref();
+    encoder.set_compute_pipeline_state(&pipeline);
+    encoder.set_input_buffer(0, Some(x.0), x.1);
+    encoder.set_input_buffer(1, Some(packed_tiles.0), packed_tiles.1);
+    encoder.set_input_buffer(2, Some(row_scales.0), row_scales.1);
+    encoder.set_input_buffer(3, Some(codebook.0), codebook.1);
+    encoder.set_output_buffer(4, Some(y), 0);
+    <u32 as EncoderParam>::set_param(encoder, 5, m_rows as u32);
+    <u32 as EncoderParam>::set_param(encoder, 6, n_out as u32);
+    <u32 as EncoderParam>::set_param(encoder, 7, k_in as u32);
+    <u32 as EncoderParam>::set_param(encoder, 8, tiles_k as u32);
+    <u32 as EncoderParam>::set_param(encoder, 9, mode_id);
+
+    // 4 simdgroups (32 lanes each = 128 threads) per threadgroup, 1 simdgroup per output row.
+    let group = MTLSize {
+        width: 32,
+        height: 4,
+        depth: 1,
+    };
+    let grid = MTLSize {
+        width: n_out.div_ceil(4),
         height: m_rows,
         depth: 1,
     };

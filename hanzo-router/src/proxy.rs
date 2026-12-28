@@ -430,6 +430,44 @@ async fn dispatch(
             }
             _ => body_bytes.clone(),
         };
+        if crate::zap_upstream::is_zap_url(lease.url()) {
+            let send = crate::zap_upstream::send_zap_request(
+                lease.url(),
+                &parts.method,
+                &path_q,
+                &fwd,
+                &wire_body,
+                None,
+            )
+            .await;
+            match send {
+                Ok(resp) => {
+                    if debug_on() {
+                        tracing::info!(
+                            target: "router.debug",
+                            rid = %rid,
+                            replica = %lease.id(),
+                            status = %resp.status.as_str(),
+                            headers_ms = started.elapsed().as_millis() as u64,
+                            transport = "zap",
+                            "upstream zap response",
+                        );
+                    }
+                    return zap_response(resp, lease, set.clone(), hints, started);
+                }
+                Err(e) => {
+                    let id = lease.id().to_string();
+                    excluded.insert(id.clone());
+                    drop(lease);
+                    tracing::warn!(
+                        "ZAP replica {id} failed ({e}), evicting and trying next replica"
+                    );
+                    set.mark_unhealthy(&id);
+                    failures += 1;
+                    continue;
+                }
+            }
+        }
         let url = format!("{}{}", lease.url().trim_end_matches('/'), path_q);
         let send = state
             .client
@@ -541,6 +579,47 @@ async fn response_with_progress(
     response
         .headers_mut()
         .insert("x-accel-buffering", HeaderValue::from_static("no"));
+    response
+}
+
+/// Build an axum [`Response`] from a completed native ZAP upstream reply,
+/// observing TTFT, cache hits, and releasing the [`Lease`] cleanly.
+fn zap_response(
+    resp: crate::zap_upstream::ZapUpstreamResponse,
+    lease: Lease,
+    set: Arc<ReplicaSet>,
+    hints: RoutingHints,
+    started: Instant,
+) -> Response {
+    let status = resp.status;
+    let replica = HeaderValue::from_str(lease.id()).ok();
+    let sample_ttft = hints.required_tokens(lease.id()) <= TTFT_SAMPLE_CEILING;
+    if status.is_success() {
+        if sample_ttft {
+            set.observe_ttft(lease.id(), started.elapsed());
+        }
+        let mut cache = CacheScan::default();
+        cache.scan(&resp.body);
+        set.observe_completion(lease.id(), &hints, cache.tokens, Instant::now());
+    }
+    let mut response = Response::new(Body::from(resp.body));
+    *response.status_mut() = status;
+    let dst = response.headers_mut();
+    for (k, v) in resp.headers.iter() {
+        if !SKIP_RESPONSE_HEADERS.contains(&k.as_str()) {
+            dst.append(k.clone(), v.clone());
+        }
+    }
+    if !dst.contains_key(axum::http::header::CONTENT_TYPE) {
+        dst.insert(
+            axum::http::header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+    }
+    if let Some(replica) = replica {
+        dst.insert(REPLICA_HEADER, replica);
+    }
+    drop(lease);
     response
 }
 
@@ -1077,20 +1156,41 @@ async fn count_prompt_tokens(
         }
         normalize_reasoning_effort(&mut request);
         normalize_messages(&mut request);
-        let response = state
-            .client
-            .post(format!(
-                "{}/v1/messages/count_tokens",
-                worker.url.trim_end_matches('/')
-            ))
-            .headers(forward_headers(headers))
-            .timeout(Duration::from_secs(15))
-            .json(&request)
-            .send()
+        let value: Value = if crate::zap_upstream::is_zap_url(&worker.url) {
+            let body_bytes = serde_json::to_vec(&request).ok()?;
+            let mut hdrs = forward_headers(headers);
+            hdrs.insert(
+                axum::http::header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            );
+            let resp = crate::zap_upstream::send_zap_request(
+                &worker.url,
+                &axum::http::Method::POST,
+                "/v1/messages/count_tokens",
+                &hdrs,
+                &body_bytes,
+                Some(Duration::from_secs(15)),
+            )
             .await
             .ok()
-            .filter(|r| r.status().is_success())?;
-        let value = response.json::<Value>().await.ok()?;
+            .filter(|r| r.status.is_success())?;
+            serde_json::from_slice(&resp.body).ok()?
+        } else {
+            let response = state
+                .client
+                .post(format!(
+                    "{}/v1/messages/count_tokens",
+                    worker.url.trim_end_matches('/')
+                ))
+                .headers(forward_headers(headers))
+                .timeout(Duration::from_secs(15))
+                .json(&request)
+                .send()
+                .await
+                .ok()
+                .filter(|r| r.status().is_success())?;
+            response.json::<Value>().await.ok()?
+        };
         let tokens = usize::try_from(value.get("input_tokens")?.as_u64()?).ok()?;
         Some((worker.id, tokens.saturating_add(output_tokens(body))))
     }))
@@ -1295,12 +1395,27 @@ async fn probe_loop(state: Arc<ProxyState>, interval: Duration) {
             .collect();
         let health: HashMap<String, bool> =
             futures::future::join_all(urls.into_iter().map(|url| async {
-                let probe = format!("{}{}", url.trim_end_matches('/'), HEALTH_PATH);
                 let answers = || async {
-                    matches!(
-                        state.client.get(&probe).timeout(PROBE_TIMEOUT).send().await,
-                        Ok(r) if r.status().is_success()
-                    )
+                    if crate::zap_upstream::is_zap_url(&url) {
+                        matches!(
+                            crate::zap_upstream::send_zap_request(
+                                &url,
+                                &axum::http::Method::GET,
+                                HEALTH_PATH,
+                                &HeaderMap::new(),
+                                &[],
+                                Some(PROBE_TIMEOUT),
+                            )
+                            .await,
+                            Ok(r) if r.status.is_success()
+                        )
+                    } else {
+                        let probe = format!("{}{}", url.trim_end_matches('/'), HEALTH_PATH);
+                        matches!(
+                            state.client.get(&probe).timeout(PROBE_TIMEOUT).send().await,
+                            Ok(r) if r.status().is_success()
+                        )
+                    }
                 };
                 // One dropped connection is not a dead server: ask twice.
                 let ok = answers().await || answers().await;
@@ -2475,5 +2590,90 @@ mod e2e {
         custom_headers.insert("x-agent-role", HeaderValue::from_static("reviewer"));
         let hints = routing_hints(&custom_headers, Some(&body_opus));
         assert_eq!(hints.role.as_deref(), Some("reviewer"));
+    }
+
+    #[tokio::test]
+    async fn proxy_dispatches_to_live_zap_replica_url() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let zap_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let zap_addr = zap_listener.local_addr().unwrap();
+
+        let zap_srv = tokio::spawn(async move {
+            let (mut conn, _) = zap_listener.accept().await.unwrap();
+            let mut pfx = [0u8; 4];
+            conn.read_exact(&mut pfx).await.unwrap();
+            let n = u32::from_be_bytes(pfx) as usize;
+            let mut req_frame = vec![0u8; n];
+            conn.read_exact(&mut req_frame).await.unwrap();
+
+            // Build a valid ZAP-HTTP v2 response frame with JSON body.
+            let body = br#"{"id":"chatcmpl-zap","object":"chat.completion","via":"zap"}"#;
+            let mut resp = Vec::new();
+            resp.extend_from_slice(b"ZAP\0");
+            resp.extend_from_slice(&2u16.to_le_bytes());
+            resp.extend_from_slice(&(0x02u16 << 8).to_le_bytes());
+            resp.extend_from_slice(&16u32.to_le_bytes());
+            resp.extend_from_slice(&0u32.to_le_bytes());
+            let obj = resp.len();
+            resp.resize(obj + 48, 0);
+            resp[obj..obj + 2].copy_from_slice(&200u16.to_le_bytes());
+            let body_start = resp.len();
+            resp.extend_from_slice(body);
+            let rel = (body_start - (obj + 32)) as u32;
+            let len = body.len() as u32;
+            resp[obj + 32..obj + 36].copy_from_slice(&rel.to_le_bytes());
+            resp[obj + 36..obj + 40].copy_from_slice(&len.to_le_bytes());
+            let total = resp.len() as u32;
+            resp[12..16].copy_from_slice(&total.to_le_bytes());
+
+            conn.write_all(&(resp.len() as u32).to_be_bytes())
+                .await
+                .unwrap();
+            conn.write_all(&resp).await.unwrap();
+            req_frame
+        });
+
+        let balancer = Balancer::new(4);
+        let replica_url = format!("zap://127.0.0.1:{}", zap_addr.port());
+        balancer.register("zen7", Replica::new(replica_url.clone()));
+
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = serve_listener(
+                proxy_listener,
+                balancer,
+                Duration::from_secs(60),
+                None,
+            )
+            .await;
+        });
+
+        let resp = reqwest::Client::new()
+            .post(format!("http://{proxy_addr}/v1/chat/completions"))
+            .header("x-org-id", "hanzo")
+            .json(&serde_json::json!({
+                "model": "zen7",
+                "messages": [{"role": "user", "content": "ping"}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(REPLICA_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some(replica_url.as_str())
+        );
+        let json: Value = resp.json().await.unwrap();
+        assert_eq!(json["via"], "zap");
+
+        let req_frame = zap_srv.await.unwrap();
+        assert_eq!(&req_frame[0..4], b"ZAP\0");
+        assert!(String::from_utf8_lossy(&req_frame).contains("/v1/chat/completions"));
+        server.abort();
     }
 }

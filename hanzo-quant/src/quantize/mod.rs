@@ -64,6 +64,8 @@ pub fn fp8(x: &Tensor, mode: Fp8Mode) -> Result<(Tensor, Tensor)> {
     match x.device() {
         #[cfg(feature = "cuda")]
         Device::Cuda(_) => ffi::fp8(&x.contiguous()?, mode),
+        #[cfg(feature = "metal")]
+        Device::Metal(_) => crate::blockwise_fp8::fp8_quantize_act_metal(x, mode),
         _ => fp8_cpu(x, m, k, mode),
     }
 }

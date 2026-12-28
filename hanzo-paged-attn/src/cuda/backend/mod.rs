@@ -2,6 +2,8 @@ mod cache;
 mod context_attention_mla;
 mod flash_attn_sinks;
 mod flashinfer;
+mod flashinfer_fp8;
+mod flashinfer_fp8_cache;
 mod gather_kv;
 mod mla;
 mod paged_attention;
@@ -12,6 +14,10 @@ pub use flash_attn_sinks::{flash_attn_sinks, flash_attn_sinks_varlen};
 pub use flashinfer::{
     flashinfer_decode, flashinfer_prefill, gather_kv_cache_flashinfer, is_flashinfer_cache,
     reshape_and_cache_flashinfer,
+};
+pub use flashinfer_fp8::{flashinfer_decode_scaled, flashinfer_prefill_scaled};
+pub use flashinfer_fp8_cache::{
+    gather_kv_cache_flashinfer_scaled, reshape_and_cache_flashinfer_scaled,
 };
 pub use gather_kv::gather_kv_cache;
 use hanzo_ml::cuda::cudarc::{

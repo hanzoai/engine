@@ -1,3 +1,6 @@
+#[cfg(feature = "metal")]
+mod build_metal;
+
 #[cfg(feature = "cuda")]
 #[allow(unused)]
 fn cuda_version_from_build_system() -> (usize, usize) {
@@ -216,6 +219,7 @@ fn main() -> Result<(), String> {
     println!("cargo::rustc-check-cfg=cfg(has_mxfp4_wmma_kernels)");
     println!("cargo::rustc-check-cfg=cfg(has_nvfp4_kernels)");
     println!("cargo::rustc-check-cfg=cfg(has_nvfp4_wmma_kernels)");
+    println!("cargo::rustc-check-cfg=cfg(has_trellis_kernels)");
     println!("cargo::rustc-check-cfg=cfg(has_nvfp4_cutlass_kernels)");
     println!("cargo::rustc-check-cfg=cfg(has_nvfp4_cutlass_sm120)");
     println!("cargo::rustc-check-cfg=cfg(has_nvfp4_cutlass_sm121)");
@@ -231,6 +235,9 @@ fn main() -> Result<(), String> {
         const CUDA_NVCC_FLAGS: Option<&'static str> = option_env!("CUDA_NVCC_FLAGS");
 
         println!("cargo:rerun-if-changed=build.rs");
+        println!("cargo:rerun-if-changed=kernels/trellis/trellis.cu");
+        println!("cargo:rerun-if-changed=kernels/trellis/trellis_moe.cu");
+        println!("cargo:rerun-if-changed=kernels/trellis/trellis_common.cuh");
         println!("cargo:rerun-if-env-changed=CUDA_NVCC_FLAGS");
         ensure_real_nvcc();
         let build_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
@@ -280,9 +287,10 @@ fn main() -> Result<(), String> {
             println!("cargo:rustc-cfg=has_mxfp4_wmma_kernels");
             println!("cargo:rustc-cfg=has_nvfp4_wmma_kernels");
         }
-        // MXFP4 and NVFP4 are always enabled with CUDA (LUT-based dequantization in registers)
+        // MXFP4, NVFP4, and Hadamard-Trellis kernels are always enabled with CUDA.
         println!("cargo:rustc-cfg=has_mxfp4_kernels");
         println!("cargo:rustc-cfg=has_nvfp4_kernels");
+        println!("cargo:rustc-cfg=has_trellis_kernels");
 
         let mut excluded_files = if cc_over_80 {
             vec!["dummy_*.cu", "*_dummy.cu"]
@@ -292,6 +300,8 @@ fn main() -> Result<(), String> {
         // The block-scaled path needs CUTLASS headers and sm_120a/sm_121a, so it has its own builder.
         excluded_files.push("nvfp4_cutlass.cu");
         excluded_files.push("nvfp4_quantize.cu");
+        excluded_files.push("nvfp4_fused_rmsnorm.cu");
+        excluded_files.push("nvfp4_fused_swiglu.cu");
         // The activation quantizers must not take --use_fast_math: they have their own builder.
         excluded_files.push("quantize/*");
         excluded_files.push("blockwise_fp8_cutlass/*");
@@ -396,6 +406,8 @@ fn main() -> Result<(), String> {
                 let mut nvfp4_builder = cudaforge::KernelBuilder::new()
                     .source_files([
                         "kernels/nvfp4_cutlass/nvfp4_cutlass.cu",
+                        "kernels/nvfp4_cutlass/nvfp4_fused_rmsnorm.cu",
+                        "kernels/nvfp4_cutlass/nvfp4_fused_swiglu.cu",
                         "kernels/moe/nvfp4.cu",
                         "kernels/moe/fp8.cu",
                     ])
@@ -528,182 +540,7 @@ fn main() -> Result<(), String> {
 
     #[cfg(feature = "metal")]
     {
-        use std::path::PathBuf;
-        use std::process::Command;
-        use std::{env, str};
-
-        const METAL_SOURCES: &[&str] = &[
-            "bitwise",
-            "blockwise_fp8",
-            "bnb_dequantize",
-            "f8q8",
-            "flash_attn",
-            "fused_glu",
-            "hqq_dequantize",
-            "hqq_bitpack",
-            "moe",
-            "mxfp4",
-            "quantized",
-            "rotary",
-            "rmsnorm_residual",
-            "scalar_fp8",
-            "scan",
-            "sdpa_with_sinks",
-            "softcap",
-            "softmax_with_sinks",
-            "sort",
-            "copy",
-            "topk_logits",
-            "lowbit_residual",
-        ];
-        const HEADER_SOURCES: [&str; 5] = ["utils", "bf16", "scan_impl", "sort_impl", "copy_impl"];
-        // Include-only headers (not compiled directly, just tracked for changes)
-        const INCLUDE_ONLY: [&str; 2] = ["float8", "float4"];
-        for src in METAL_SOURCES {
-            println!("cargo::rerun-if-changed=src/metal_kernels/{src}.metal");
-        }
-        for src in HEADER_SOURCES {
-            println!("cargo::rerun-if-changed=src/metal_kernels/{src}.metal");
-        }
-        for src in INCLUDE_ONLY {
-            println!("cargo::rerun-if-changed=src/metal_kernels/{src}.metal");
-        }
-        println!("cargo::rerun-if-changed=build.rs");
-
-        // Check if precompilation should be skipped
-        // https://github.com/hanzoai/engine/pull/1311#issuecomment-3001309885
-        println!("cargo:rerun-if-env-changed=METAL_PRECOMPILE");
-        let skip_precompile = env::var("METAL_PRECOMPILE")
-            .map(|v| v == "0" || v.to_lowercase() == "false")
-            .unwrap_or(false);
-
-        if skip_precompile {
-            println!("cargo:warning=Skipping Metal kernel precompilation (METAL_PRECOMPILE=0)");
-            // Write a dummy metallib file to satisfy the include_bytes! macro
-            let out_dir = PathBuf::from(std::env::var("OUT_DIR").map_err(|_| "OUT_DIR not set")?);
-            std::fs::write(out_dir.join("hanzo_quant.metallib"), []).unwrap();
-            std::fs::write(out_dir.join("hanzo_quant_ios.metallib"), []).unwrap();
-            std::fs::write(out_dir.join("hanzo_quant_tvos.metallib"), []).unwrap();
-            return Ok(());
-        }
-
-        /// The iOS simulator runs AIR built for its own platform, not the device's.
-        fn ios_simulator() -> bool {
-            std::env::var("TARGET").is_ok_and(|t| t.ends_with("-sim"))
-        }
-
-        enum Platform {
-            MacOS,
-            Ios,
-            TvOS,
-        }
-
-        impl Platform {
-            fn sdk(&self) -> &str {
-                match self {
-                    Platform::MacOS => "macosx",
-                    Platform::Ios if ios_simulator() => "iphonesimulator",
-                    Platform::Ios => "iphoneos",
-                    Platform::TvOS => "appletvos",
-                }
-            }
-
-            /// The oldest OS the library must load on. Without it the toolchain stamps the SDK's own
-            /// version (Xcode 27 emits AIR v2.9 for iOS 27.2), which an iOS 26 device cannot load.
-            fn min_os(&self) -> Option<&str> {
-                match self {
-                    Platform::MacOS => Some("-mmacosx-version-min=14.0"),
-                    Platform::Ios if ios_simulator() => Some("-mios-simulator-version-min=18.0"),
-                    Platform::Ios => Some("-mios-version-min=18.0"),
-                    Platform::TvOS => Some("-mtvos-version-min=18.0"),
-                }
-            }
-
-            fn metal_std(&self) -> &str {
-                // Use Metal 3.1 unified standard for all platforms.
-                // This fixes Xcode 26+ where the default Metal standard may be too low.
-                // https://github.com/hanzoai/engine/issues/1844
-                //
-                // Note: tvOS devices with A15+ (Apple TV 4K 3rd gen) support Metal 3.1.
-                match self {
-                    Platform::MacOS | Platform::Ios | Platform::TvOS => "metal3.1",
-                }
-            }
-        }
-
-        fn compile(platform: Platform) -> Result<(), String> {
-            let current_dir = env::current_dir().expect("Failed to get current directory");
-            let out_dir = PathBuf::from(std::env::var("OUT_DIR").map_err(|_| "OUT_DIR not set")?);
-            let working_directory = out_dir.to_string_lossy().to_string();
-            let sources = current_dir.join("src").join("metal_kernels");
-
-            // Compile metal to air
-            let mut compile_air_cmd = Command::new("xcrun");
-            compile_air_cmd
-                .arg("--sdk")
-                .arg(platform.sdk())
-                .arg("metal")
-                .arg(format!("-std={}", platform.metal_std()))
-                .args(platform.min_os())
-                .arg(format!("-working-directory={working_directory}"))
-                .arg("-Wall")
-                .arg("-Wextra")
-                .arg("-O3")
-                .arg("-c")
-                .arg("-w");
-            for metal_file in METAL_SOURCES {
-                compile_air_cmd.arg(sources.join(format!("{metal_file}.metal")));
-            }
-            for metal_file in HEADER_SOURCES {
-                compile_air_cmd.arg(sources.join(format!("{metal_file}.metal")));
-            }
-            // Run the Metal compiler once and fail the build on a nonzero exit.
-            let status = compile_air_cmd
-                .status()
-                .expect("Failed to invoke metal compiler (metal -> air)");
-            if !status.success() {
-                panic!("Compiling metal -> air failed. Exit with status: {status}")
-            }
-
-            // Compile air to metallib
-            let lib_name = match platform {
-                Platform::MacOS => "hanzo_quant.metallib",
-                Platform::Ios => "hanzo_quant_ios.metallib",
-                Platform::TvOS => "hanzo_quant_tvos.metallib",
-            };
-            let metallib = out_dir.join(lib_name);
-            let mut compile_metallib_cmd = Command::new("xcrun");
-            // Keep the link step on the same SDK/std as the AIR compile step.
-            compile_metallib_cmd
-                .arg("--sdk")
-                .arg(platform.sdk())
-                .arg("metal")
-                .arg(format!("-std={}", platform.metal_std()))
-                .args(platform.min_os())
-                .arg("-o")
-                .arg(&metallib);
-
-            for metal_file in METAL_SOURCES {
-                compile_metallib_cmd.arg(out_dir.join(format!("{metal_file}.air")));
-            }
-            for metal_file in HEADER_SOURCES {
-                compile_metallib_cmd.arg(out_dir.join(format!("{metal_file}.air")));
-            }
-
-            let status = compile_metallib_cmd
-                .status()
-                .expect("Failed to invoke metal linker (air -> metallib)");
-            if !status.success() {
-                panic!("Compiling air -> metallib failed. Exit with status: {status}")
-            }
-
-            Ok(())
-        }
-
-        compile(Platform::MacOS)?;
-        compile(Platform::Ios)?;
-        compile(Platform::TvOS)?;
-
+        build_metal::compile()?;
         Ok(())
     }
 

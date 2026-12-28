@@ -11,6 +11,9 @@ pub mod quant;
 // Polar-128 V) packed KV-cache reference, packing contract, and portable CPU fallback.
 pub mod kv_quant;
 
+// Native FP8 (F8E4M3) FlashInfer KV-cache contract, architecture gating, and CPU oracle.
+pub mod fp8_flashinfer;
+
 // Grow-only per-(device, stream) scratch buffer pool for partitioned PagedAttention decode.
 pub mod scratch_pool;
 

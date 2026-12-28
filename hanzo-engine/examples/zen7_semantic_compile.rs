@@ -1204,6 +1204,8 @@ fn main() -> Result<()> {
         tokenizer_mode: Some("hf".to_string()),
         ple_hash_fingerprint: Some(ple_fp.clone()),
         corpus_sha256: Some(corpus_sha256.clone()),
+        base_model_sha256: None,
+        project_id: None,
     };
     for sf in &solved_facts {
         for (h_idx, &row_id) in sf.cue_rows.iter().enumerate() {

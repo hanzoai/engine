@@ -7,6 +7,8 @@ pub mod fast_mmq;
 pub mod fast_mmvq;
 #[cfg(feature = "cuda")]
 mod ffi;
+#[cfg(feature = "metal")]
+pub(crate) mod metal_ternary;
 
 use std::{
     borrow::Cow,
@@ -31,9 +33,42 @@ use crate::{
 pub struct GgufMatMul {
     pub(crate) w: QMatMul,
     pub(crate) b: Option<Tensor>,
+    #[cfg(feature = "metal")]
+    pub(crate) metal_ternary: Option<metal_ternary::MetalTernaryWeight>,
 }
 
 impl GgufMatMul {
+    fn from_qtensor_arc(q_weight: Arc<QTensor>, b: Option<Tensor>) -> Result<Self> {
+        #[cfg(feature = "metal")]
+        if let Some(mt) = metal_ternary::MetalTernaryWeight::try_from_qtensor(&q_weight)? {
+            // Release the duplicate GGUF Metal buffer immediately once repacked into our
+            // zero-overhead SoA Metal buffers (unless another owner such as `tok_embeddings`
+            // shares it, in which case `mt` keeps a handle for `gguf_qtensor()`).
+            drop(q_weight);
+            let placeholder = QMatMul::Tensor(Tensor::zeros((0,), DType::F32, &Device::Cpu)?);
+            return Ok(Self {
+                w: placeholder,
+                b,
+                metal_ternary: Some(mt),
+            });
+        }
+        Ok(Self {
+            w: QMatMul::from_arc(q_weight)?,
+            b,
+            #[cfg(feature = "metal")]
+            metal_ternary: None,
+        })
+    }
+
+    fn from_qmatmul(w: QMatMul, b: Option<Tensor>) -> Self {
+        Self {
+            w,
+            b,
+            #[cfg(feature = "metal")]
+            metal_ternary: None,
+        }
+    }
+
     fn add_bias(&self, x: Tensor) -> Result<Tensor> {
         if let Some(ref b) = self.b {
             // GGUF biases dequantize to F32; the single-dtype (bf16/f16) residual feeds a matching
@@ -168,10 +203,7 @@ impl QuantMethod for GgufMatMul {
         Self: Sized,
     {
         match method {
-            QuantMethodConfig::Gguf { q_weight, b } => Ok(Self {
-                w: QMatMul::from_arc(q_weight)?,
-                b,
-            }),
+            QuantMethodConfig::Gguf { q_weight, b } => Self::from_qtensor_arc(q_weight, b),
             QuantMethodConfig::GptqAwq { .. }
             | QuantMethodConfig::Unquantized(_)
             | QuantMethodConfig::Hqq { .. }
@@ -187,7 +219,25 @@ impl QuantMethod for GgufMatMul {
     }
 
     fn dequantize_w(&self) -> Result<Tensor> {
+        #[cfg(feature = "metal")]
+        if let Some(ref mt) = self.metal_ternary {
+            return mt.dequantize_f32();
+        }
         self.w.dequantize_f16()?.to_dtype(DType::F32)
+    }
+
+    fn gguf_qtensor(&self) -> Option<Arc<QTensor>> {
+        if self.b.is_some() {
+            return None;
+        }
+        #[cfg(feature = "metal")]
+        if let Some(ref mt) = self.metal_ternary {
+            return mt.shared_qtensor();
+        }
+        match &self.w {
+            QMatMul::QTensor(qt) => Some(qt.clone()),
+            _ => None,
+        }
     }
 
     /// The default `QuantMethod::forward` casts the activation to `quantized_act_type()` (F32 here)
@@ -197,6 +247,9 @@ impl QuantMethod for GgufMatMul {
     fn forward(&self, a: &Tensor) -> Result<Tensor> {
         #[cfg(feature = "metal")]
         {
+            if let Some(ref mt) = self.metal_ternary {
+                return self.add_bias(mt.forward(a)?);
+            }
             if let Some(out) = self.try_metal_bf16(a)? {
                 return self.add_bias(out);
             }
@@ -210,6 +263,10 @@ impl QuantMethod for GgufMatMul {
     }
 
     fn forward_raw(&self, a: &Tensor) -> Result<Tensor> {
+        #[cfg(feature = "metal")]
+        if let Some(ref mt) = self.metal_ternary {
+            return self.add_bias(mt.forward(a)?);
+        }
         #[cfg(feature = "cuda")]
         {
             if let Some(out) = self.try_fast_forward(a)? {
@@ -315,6 +372,10 @@ impl QuantMethod for GgufMatMul {
     }
 
     fn quantized_act_type(&self) -> Option<DType> {
+        #[cfg(feature = "metal")]
+        if self.metal_ternary.is_some() {
+            return None;
+        }
         #[cfg(feature = "cuda")]
         {
             if self.uses_fast_mmvq() || self.uses_native_cuda_iquant() {
@@ -338,65 +399,71 @@ impl QuantMethod for GgufMatMul {
     }
 
     fn add_delta_w(&self, delta: &Tensor) -> Result<Arc<dyn QuantMethod>> {
-        match self {
-            Self {
-                w: QMatMul::Tensor(w),
-                b,
-            } => Ok(Arc::new(Self {
-                w: QMatMul::Tensor((w + delta)?),
-                b: b.clone(),
-            })),
-            Self {
-                w: QMatMul::TensorF16(w),
-                b,
-            } => Ok(Arc::new(Self {
-                w: QMatMul::TensorF16((w + delta)?),
-                b: b.clone(),
-            })),
-            Self {
-                w: QMatMul::QTensor(w),
-                b,
-            } => {
+        #[cfg(feature = "metal")]
+        if let Some(ref mt) = self.metal_ternary {
+            let wd = mt.dequantize_f32()?;
+            let qt = Arc::new(QTensor::quantize(&(wd + delta)?, mt.dtype())?);
+            return Ok(Arc::new(Self::from_qtensor_arc(qt, self.b.clone())?));
+        }
+        match &self.w {
+            QMatMul::Tensor(w) => Ok(Arc::new(Self::from_qmatmul(
+                QMatMul::Tensor((w + delta)?),
+                self.b.clone(),
+            ))),
+            QMatMul::TensorF16(w) => Ok(Arc::new(Self::from_qmatmul(
+                QMatMul::TensorF16((w + delta)?),
+                self.b.clone(),
+            ))),
+            QMatMul::QTensor(w) => {
                 let (w, dtype) = (w.dequantize(&w.device())?, w.dtype());
                 let w = QMatMul::QTensor(std::sync::Arc::new(
                     hanzo_ml::quantized::QTensor::quantize(&(w + delta)?, dtype)?,
                 ));
-                Ok(Arc::new(Self { w, b: b.clone() }))
+                Ok(Arc::new(Self::from_qmatmul(w, self.b.clone())))
             }
             #[cfg(feature = "rocm")]
-            Self {
-                w: QMatMul::RocmQuant { qtensor, .. },
-                b,
-            } => {
+            QMatMul::RocmQuant { qtensor, .. } => {
                 let (wd, dtype) = (qtensor.dequantize(&qtensor.device())?, qtensor.dtype());
                 let w = QMatMul::from_qtensor(hanzo_ml::quantized::QTensor::quantize(
                     &(wd + delta)?,
                     dtype,
                 )?)?;
-                Ok(Arc::new(Self { w, b: b.clone() }))
+                Ok(Arc::new(Self::from_qmatmul(w, self.b.clone())))
             }
             #[cfg(feature = "vulkan")]
-            Self {
-                w: QMatMul::VulkanQuant { qtensor, .. },
-                b,
-            } => {
+            QMatMul::VulkanQuant { qtensor, .. } => {
                 let (wd, dtype) = (qtensor.dequantize(&qtensor.device())?, qtensor.dtype());
                 let w = QMatMul::from_qtensor(hanzo_ml::quantized::QTensor::quantize(
                     &(wd + delta)?,
                     dtype,
                 )?)?;
-                Ok(Arc::new(Self { w, b: b.clone() }))
+                Ok(Arc::new(Self::from_qmatmul(w, self.b.clone())))
+            }
+            #[cfg(feature = "wgpu")]
+            QMatMul::WgpuQuant { qtensor, .. } => {
+                let (wd, dtype) = (qtensor.dequantize(&qtensor.device())?, qtensor.dtype());
+                let w = QMatMul::from_qtensor(hanzo_ml::quantized::QTensor::quantize(
+                    &(wd + delta)?,
+                    dtype,
+                )?)?;
+                Ok(Arc::new(Self::from_qmatmul(w, self.b.clone())))
             }
         }
     }
 
     fn dtype_and_device(&self) -> (DType, hanzo_ml::Device) {
+        #[cfg(feature = "metal")]
+        if let Some(ref mt) = self.metal_ternary {
+            return (DType::F32, mt.device());
+        }
         match &self.w {
             QMatMul::QTensor(q) => (DType::F32, q.device()),
             #[cfg(feature = "rocm")]
             QMatMul::RocmQuant { qtensor, .. } => (DType::F32, qtensor.device()),
             #[cfg(feature = "vulkan")]
             QMatMul::VulkanQuant { qtensor, .. } => (DType::F32, qtensor.device()),
+            #[cfg(feature = "wgpu")]
+            QMatMul::WgpuQuant { qtensor, .. } => (DType::F32, qtensor.device()),
             QMatMul::Tensor(t) | QMatMul::TensorF16(t) => (t.dtype(), t.device().clone()),
         }
     }
@@ -410,33 +477,32 @@ impl QuantMethod for GgufMatMul {
         guard: QuantizeOntoGuard,
     ) -> Result<Arc<dyn QuantMethod>> {
         if let Some(dtype) = dtype {
+            let deq_w = || -> Result<Tensor> {
+                #[cfg(feature = "metal")]
+                if let Some(ref mt) = self.metal_ternary {
+                    return mt.dequantize_f32();
+                }
+                match &self.w {
+                    QMatMul::QTensor(q) => q.dequantize(&q.device()),
+                    #[cfg(feature = "rocm")]
+                    QMatMul::RocmQuant { qtensor, .. } => qtensor.dequantize(&qtensor.device()),
+                    #[cfg(feature = "vulkan")]
+                    QMatMul::VulkanQuant { qtensor, .. } => qtensor.dequantize(&qtensor.device()),
+                    #[cfg(feature = "wgpu")]
+                    QMatMul::WgpuQuant { qtensor, .. } => qtensor.dequantize(&qtensor.device()),
+                    QMatMul::TensorF16(t) | QMatMul::Tensor(t) => Ok(t.clone()),
+                }
+            };
             // F8Q8 is not a GgmlDType, so intercept before try_into()
             if dtype == IsqType::F8Q8 {
-                let t = match &self.w {
-                    QMatMul::QTensor(q) => q.dequantize(&q.device())?,
-                    #[cfg(feature = "rocm")]
-                    QMatMul::RocmQuant { qtensor, .. } => qtensor.dequantize(&qtensor.device())?,
-                    #[cfg(feature = "vulkan")]
-                    QMatMul::VulkanQuant { qtensor, .. } => {
-                        qtensor.dequantize(&qtensor.device())?
-                    }
-                    QMatMul::TensorF16(t) | QMatMul::Tensor(t) => t.clone(),
-                };
-                let t = t.to_device(&device)?;
+                let t = deq_w()?.to_device(&device)?;
                 n_quantized.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 return Ok(Arc::new(crate::F8Q8Linear::from_weight(
                     &t,
                     self.b.clone(),
                 )?));
             }
-            let t = match &self.w {
-                QMatMul::QTensor(q) => q.dequantize(&q.device())?,
-                #[cfg(feature = "rocm")]
-                QMatMul::RocmQuant { qtensor, .. } => qtensor.dequantize(&qtensor.device())?,
-                #[cfg(feature = "vulkan")]
-                QMatMul::VulkanQuant { qtensor, .. } => qtensor.dequantize(&qtensor.device())?,
-                QMatMul::TensorF16(t) | QMatMul::Tensor(t) => t.clone(),
-            };
+            let t = deq_w()?;
             let dtype = dtype.try_into()?;
             let res = if let Some(imatrix_weight) = imatrix_weight {
                 generate_isq_imatrix!(t, imatrix_weight, device, dtype, n_quantized, guard)
@@ -448,6 +514,18 @@ impl QuantMethod for GgufMatMul {
                 b: self.b.clone(),
             })?))
         } else {
+            #[cfg(feature = "metal")]
+            if let Some(ref mt) = self.metal_ternary {
+                let qt = Arc::new(QTensor::quantize(
+                    &mt.dequantize_f32()?.to_device(&device)?,
+                    mt.dtype(),
+                )?);
+                let b = match &self.b {
+                    Some(b) => Some(b.to_device(&device)?),
+                    None => None,
+                };
+                return Ok(Arc::new(Self::from_qtensor_arc(qt, b)?));
+            }
             let w =
                 match &self.w {
                     QMatMul::QTensor(q) => QMatMul::QTensor(Arc::new(QTensor::quantize(
@@ -462,6 +540,10 @@ impl QuantMethod for GgufMatMul {
                     QMatMul::VulkanQuant { qtensor, .. } => QMatMul::from_qtensor(
                         QTensor::quantize(&qtensor.dequantize(&device)?, qtensor.dtype())?,
                     )?,
+                    #[cfg(feature = "wgpu")]
+                    QMatMul::WgpuQuant { qtensor, .. } => QMatMul::from_qtensor(
+                        QTensor::quantize(&qtensor.dequantize(&device)?, qtensor.dtype())?,
+                    )?,
                     QMatMul::Tensor(t) => QMatMul::Tensor(t.to_device(&device)?),
                     QMatMul::TensorF16(t) => QMatMul::TensorF16(t.to_device(&device)?),
                 };
@@ -470,7 +552,7 @@ impl QuantMethod for GgufMatMul {
             } else {
                 None
             };
-            Ok(Arc::new(GgufMatMul { w, b }))
+            Ok(Arc::new(Self::from_qmatmul(w, b)))
         }
     }
 }
@@ -512,26 +594,39 @@ impl QuantizedSerde for GgufMatMul {
         self.serialize_with_bias(self.b.clone())
     }
     fn serialize_with_bias(&self, bias: Option<Tensor>) -> Result<Cow<'_, [u8]>> {
-        // VulkanQuant carries the same quantized QTensor; serialize it identically.
-        #[cfg(feature = "vulkan")]
-        let qw_opt = match &self.w {
-            QMatMul::QTensor(qw) => Some(qw),
-            QMatMul::VulkanQuant { qtensor, .. } => Some(qtensor),
-            _ => None,
-        };
-        #[cfg(not(feature = "vulkan"))]
-        let qw_opt = match &self.w {
-            QMatMul::QTensor(qw) => Some(qw),
-            _ => None,
-        };
-        let mut buffer = if let Some(qw) = qw_opt {
-            {
-                let w = qw.data()?.to_vec();
-                let w_shape = qw.shape().dims();
-                // The GGML type id is hanzo-ml's: `to_u32` reads the one
-                // `for_each_quant!` table, so every dtype it decodes serializes.
-                let dtype: u32 = qw.dtype().to_u32();
+        // VulkanQuant / WgpuQuant / MetalTernary carry the same quantized tensor bytes.
+        let serialized_parts: Option<(Vec<u8>, Vec<usize>, u32)> = {
+            #[cfg(feature = "metal")]
+            let mt_parts = self.metal_ternary.as_ref().map(|mt| -> Result<_> {
+                let (n, k) = mt.shape();
+                Ok((mt.to_gguf_bytes()?, vec![n, k], mt.dtype().to_u32()))
+            });
+            #[cfg(not(feature = "metal"))]
+            let mt_parts: Option<Result<(Vec<u8>, Vec<usize>, u32)>> = None;
 
+            if let Some(parts) = mt_parts {
+                Some(parts?)
+            } else {
+                let qw_opt = match &self.w {
+                    QMatMul::QTensor(qw) => Some(qw),
+                    #[cfg(feature = "vulkan")]
+                    QMatMul::VulkanQuant { qtensor, .. } => Some(qtensor),
+                    #[cfg(feature = "wgpu")]
+                    QMatMul::WgpuQuant { qtensor, .. } => Some(qtensor),
+                    _ => None,
+                };
+                match qw_opt {
+                    Some(qw) => Some((
+                        qw.data()?.to_vec(),
+                        qw.shape().dims().to_vec(),
+                        qw.dtype().to_u32(),
+                    )),
+                    None => None,
+                }
+            }
+        };
+        let mut buffer = if let Some((w, w_shape, dtype)) = serialized_parts {
+            {
                 let mut buffer = Vec::new();
 
                 // Version is always first!
@@ -552,7 +647,7 @@ impl QuantizedSerde for GgufMatMul {
                 // Shape
                 buffer.extend((w_shape.len() as u32).to_le_bytes());
                 for dim in w_shape {
-                    buffer.extend((*dim as u32).to_le_bytes());
+                    buffer.extend((dim as u32).to_le_bytes());
                 }
 
                 // Quantized W Vec<u8> (just append it)
@@ -620,12 +715,9 @@ impl QuantizedSerde for GgufMatMul {
         };
 
         let w = qtensor_from_ggml(dtype, &tensor_data, dims, device)?;
-        // `from_arc` keeps Q8_0 weights quantized in VRAM on Vulkan (native Q8 decode matvec);
-        // on every other backend it is identical to `QMatMul::QTensor` for a quantized weight.
-        Ok(Arc::new(Self {
-            w: QMatMul::from_arc(w.into())?,
-            b,
-        }))
+        // `from_qtensor_arc` keeps Q8_0 weights quantized in VRAM on Vulkan and repacks
+        // Metal PQ2_0/PTQ1_0 into zero-overhead SoA buffers.
+        Ok(Arc::new(Self::from_qtensor_arc(w.into(), b)?))
     }
     fn deserialize_ext_bias(
         data: Cow<[u8]>,
@@ -673,13 +765,7 @@ impl QuantizedSerde for GgufMatMul {
         };
 
         let w = qtensor_from_ggml(dtype, &tensor_data, dims, device)?;
-        Ok((
-            Arc::new(Self {
-                w: QMatMul::from_arc(w.into())?,
-                b: None,
-            }),
-            b,
-        ))
+        Ok((Arc::new(Self::from_qtensor_arc(w.into(), None)?), b))
     }
 }
 

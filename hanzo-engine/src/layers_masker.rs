@@ -90,6 +90,25 @@ impl PastKvLenCache for Vec<Option<(Tensor, Tensor)>> {
     }
 }
 
+/// Whether Metal's fused `steel_attention` SDPA kernel handles full-causal masking natively
+/// (`do_causal = true`, `mask = None`, `qL_off = kL - qL`) without materializing an `O(tgt * kv)`
+/// dense additive mask tensor.
+pub(crate) fn metal_supports_causal_flash_sdpa(
+    device: &Device,
+    dtype: DType,
+    head_dim: usize,
+    sliding_window: Option<usize>,
+) -> bool {
+    device.is_metal()
+        && sliding_window.is_none()
+        && match dtype {
+            DType::BF16 | DType::F16 => matches!(head_dim, 32 | 64 | 72 | 80 | 96 | 128 | 256),
+            // `steel_attention` with `bd=256` in F32 exceeds Metal's 32 KiB threadgroup memory.
+            DType::F32 => matches!(head_dim, 32 | 64 | 72 | 80 | 96 | 128),
+            _ => false,
+        }
+}
+
 impl CausalMasker {
     fn make_mask(&self, tgt_len: usize, past_kv_len: usize, device: &Device) -> Result<Tensor> {
         let offset = tgt_len + past_kv_len;
@@ -239,6 +258,35 @@ impl CausalMasker {
         };
 
         Ok(crate::attention::AttentionMask::Custom(mask))
+    }
+
+    /// Build a causal attention mask, emitting `AttentionMask::CausalFlash` on Metal when
+    /// `steel_attention` handles full-causal masking natively (`head_dim` in
+    /// `{32, 64, 72, 80, 96, 128, 256}`, no sliding window, no `force_custom`), avoiding
+    /// `O(tgt * kv)` dense mask allocation on long-context prefills (e.g. 129.5K tokens).
+    pub fn make_causal_mask_with_head_dim(
+        &self,
+        input_ids: &Tensor,
+        cache: &dyn PastKvLenCache,
+        dtype: DType,
+        cfg: &CausalMaskConfig,
+        head_dim: usize,
+    ) -> Result<crate::attention::AttentionMask> {
+        let (_b_sz, tgt_len) = input_ids.dims2()?;
+        if tgt_len == 1 {
+            return Ok(crate::attention::AttentionMask::None);
+        }
+        if !cfg.force_custom
+            && metal_supports_causal_flash_sdpa(
+                input_ids.device(),
+                dtype,
+                head_dim,
+                cfg.sliding_window,
+            )
+        {
+            return Ok(crate::attention::AttentionMask::CausalFlash);
+        }
+        self.make_causal_mask(input_ids, cache, dtype, cfg)
     }
 
     pub fn make_chunked_mask_matrix(

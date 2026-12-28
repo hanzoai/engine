@@ -10,9 +10,18 @@
 //!   across heterogeneous CUDA / ROCm / Metal / CPU nodes with deterministic coordinator
 //!   election and straggler protection keeping slow laptops off synchronous critical paths.
 
+pub mod disagg;
 pub mod hybrid_state;
 pub mod topology;
 
+pub use disagg::{
+    export_hzhs_state, import_hzhs_state, import_hzhs_state_allocating, verify_hzhs_envelope,
+    DisaggBreakEvenPolicy, DisaggContractBinding, DisaggDecision, DisaggError,
+    DisaggKeepLocalReason, DisaggRuntimeEngine, DisaggWorkloadProfile, HzhsExportParams,
+    HzhsExportResult, HzhsHydrationResult, HzhsImportParams, HzhsVerifiedEnvelope,
+    LinkBreakEvenThreshold, LocalEngineContract, DEFAULT_DISAGG_MAX_PAYLOAD_BYTES,
+    STANDARD_DISAGG_LINK_GBPS,
+};
 pub use hybrid_state::{
     hash_token_ids, AdapterStateBinding, AttentionKvLayerState, AttentionKvPlane, Conv1dLayerState,
     Conv1dStatePlane, DistributedHybridStateStore, GdnRecurrentLayerState, GdnRecurrentPlane,

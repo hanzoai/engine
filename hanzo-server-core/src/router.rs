@@ -20,6 +20,7 @@ use crate::{
     chat_completion::chatcompletions,
     completions::completions,
     decisions::{decisions, KaiExtension, KaiRuntime},
+    disagg::{disagg_decode, disagg_policy, disagg_prefill, DisaggExtension},
     embeddings::embeddings,
     files::{delete_file, get_file, get_file_content, list_files},
     handlers::{
@@ -35,8 +36,9 @@ use crate::{
         AGENT_APPROVAL_ROUTE, AI_CHAT_COMPLETIONS_ROUTE, AI_DECISIONS_ROUTE, AI_MODELS_ROUTE,
         ANIMATE_ROUTE, ANTHROPIC_COUNT_TOKENS_ROUTE, ANTHROPIC_MESSAGES_ROUTE,
         AUDIO_TRANSCRIPTION_ROUTE, CACHE_ROUTE, CANCEL_RESPONSE_ROUTE, CHAT_COMPLETIONS_ROUTE,
-        COMPLETIONS_ROUTE, DECISIONS_ROUTE, EMBEDDINGS_ROUTE, FILES_ROUTE, FILE_CONTENT_ROUTE,
-        FILE_ROUTE, HEALTH_ROUTE, IMAGE_GENERATION_ROUTE, LATENT_EDIT_CAPABILITIES_ROUTE,
+        COMPLETIONS_ROUTE, DECISIONS_ROUTE, DISAGG_DECODE_ROUTE, DISAGG_POLICY_ROUTE,
+        DISAGG_PREFILL_ROUTE, EMBEDDINGS_ROUTE, FILES_ROUTE, FILE_CONTENT_ROUTE, FILE_ROUTE,
+        HEALTH_ROUTE, IMAGE_GENERATION_ROUTE, LATENT_EDIT_CAPABILITIES_ROUTE,
         LATENT_EDIT_HANDLES_ROUTE, LATENT_EDIT_HANDLE_ROUTE, LEARNING_ACTIVATE_ROUTE,
         LEARNING_CHECKPOINTS_EXPORT_ROUTE, LEARNING_CHECKPOINTS_IMPORT_ROUTE,
         LEARNING_CHECKPOINTS_ROLLBACK_ROUTE, LEARNING_CHECKPOINTS_ROUTE, LEARNING_COMPILE_ROUTE,
@@ -133,6 +135,8 @@ pub struct RouterBuilder {
     worlds: WorldRegistry,
     /// Optional in-process Kai decisions runtime for `/v1/decisions` and `/v1/ai/decisions`
     kai: KaiExtension,
+    /// Disaggregated prefill/decode policy and optional runtime for `/v1/internal/disagg/*`
+    disagg: DisaggExtension,
 }
 
 impl Default for RouterBuilder {
@@ -150,6 +154,7 @@ impl Default for RouterBuilder {
             defaults: crate::defaults::Defaults::default(),
             worlds: WorldRegistry::new(),
             kai: KaiExtension::default(),
+            disagg: DisaggExtension::default(),
         }
     }
 }
@@ -282,6 +287,13 @@ impl RouterBuilder {
         self
     }
 
+    /// Configures the disaggregated prefill/decode policy and optional runtime for
+    /// `/v1/internal/disagg/{prefill,decode,policy}`.
+    pub fn with_disagg(mut self, disagg: DisaggExtension) -> Self {
+        self.disagg = disagg;
+        self
+    }
+
     /// Builds the configured axum router.
     ///
     /// ### Examples
@@ -308,6 +320,7 @@ impl RouterBuilder {
             self.defaults,
             self.worlds,
             self.kai,
+            self.disagg,
         )?;
 
         #[cfg(feature = "swagger-ui")]
@@ -336,6 +349,7 @@ fn init_router(
     defaults: crate::defaults::Defaults,
     worlds: WorldRegistry,
     kai: KaiExtension,
+    disagg: DisaggExtension,
 ) -> Result<Router> {
     let allow_origin = if let Some(origins) = allowed_origins {
         let parsed_origins: Result<Vec<_>, _> = origins.into_iter().map(|o| o.parse()).collect();
@@ -556,6 +570,9 @@ fn init_router(
             post(training_save_weights),
         )
         .route(WORLDS_INFERENCE_ROUTE.path, post(world_inference))
+        .route(DISAGG_PREFILL_ROUTE.path, post(disagg_prefill))
+        .route(DISAGG_DECODE_ROUTE.path, post(disagg_decode))
+        .route(DISAGG_POLICY_ROUTE.path, get(disagg_policy))
         .layer(cors_layer)
         .layer(DefaultBodyLimit::max(router_max_body_limit))
         .layer(Extension(agentic_defaults.approval_broker.clone()))
@@ -564,6 +581,7 @@ fn init_router(
         .layer(Extension(TrainingState::default()))
         .layer(Extension(worlds))
         .layer(Extension(kai))
+        .layer(Extension(disagg))
         .with_state(state);
 
     Ok(router)

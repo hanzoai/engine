@@ -20,7 +20,9 @@
 //!
 //! with `s` still the previous pass's exit state at the same token. Each pass has its own KV and
 //! recurrent state ([`crate::recurrence::Unroll`]). Router logits of span layers get `pass_bias[p - 1,
-//! layer - core_start]` on passes `p >= 1`. Pass 0 and `T = 1` touch none of it.
+//! layer - core_start]` on passes `p >= 1`. When the config declares `token_gate`, the exit state of
+//! pass `p >= 1` is mixed with that of pass `p - 1` per token ([`crate::models::zen7_gate`]). Pass 0
+//! and `T = 1` touch none of it.
 //!
 //! Not implemented: contrastive decoding across passes (`loop_cd_omega`); a checkpoint that sets it
 //! non-zero is refused.
@@ -32,6 +34,8 @@ use hanzo_ml::{DType, Device, Result, Tensor, D};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::models::zen7_gate::{TokenGateConfig, TokenGates};
+use crate::models::zen7_share::{KvShare, Share};
 use crate::recurrence::{rms_match, Mixer, RMS_EPS};
 
 const PREFIX: &str = "zen7_loop.";
@@ -43,6 +47,7 @@ pub(crate) const MAX_LOOP_PASSES: usize = 9;
 
 /// `config.json["zen7_loop"]`.
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct LoopConfig {
     pub(crate) weights_file: String,
     pub(crate) num_passes: usize,
@@ -59,6 +64,15 @@ pub(crate) struct LoopConfig {
     pub(crate) sha256: Option<String>,
     #[serde(default)]
     pub(crate) loop_cd_omega: f64,
+    /// Per-token write gates; absent, a pass writes the span's exit state whole.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) token_gate: Option<TokenGateConfig>,
+    /// Passes `p >= 1` attend to pass 0's K/V and a window of their own ([`crate::models::zen7_share`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) kv_share: Option<KvShare>,
+    /// Passes `p >= 1` take pass 0's sparse selection.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) index_reuse: bool,
 }
 
 fn rms_match_mode() -> String {
@@ -107,6 +121,7 @@ pub(crate) struct Zen7Loop {
     mixers: Vec<Mix>,
     /// `[pass - 1][layer - core_start]`, `[experts]` f32.
     bias: Vec<Vec<Tensor>>,
+    gates: Option<TokenGates>,
 }
 
 /// What the file must hold: tensor name (without the prefix of the file) -> dtype and shape.
@@ -165,6 +180,11 @@ fn manifest(
             }
         }
     }
+    if let Some(gate) = &cfg.token_gate {
+        for (name, dims) in gate.tensors(cfg.num_passes, n, h) {
+            m.insert(name, (F32, dims));
+        }
+    }
     m
 }
 
@@ -213,6 +233,10 @@ impl LoopConfig {
         if self.loop_cd_omega != 0.0 {
             hanzo_ml::bail!("zen7_loop.loop_cd_omega {} is not supported; contrastive decoding is not implemented", self.loop_cd_omega);
         }
+        if let Some(gate) = &self.token_gate {
+            gate.check(shape.hidden)?;
+        }
+        Share::new(self.kv_share, self.index_reuse)?;
         Ok(())
     }
 }
@@ -301,7 +325,68 @@ pub(crate) fn default_zen7_35b_config(weights_file: String) -> LoopConfig {
         pass_bias_shape: vec![2, 16, 256],
         sha256: None,
         loop_cd_omega: 0.0,
+        token_gate: None,
+        kv_share: None,
+        index_reuse: false,
     }
+}
+
+/// Whether there is something at `path`. A dangling link or a directory is there, so loading it
+/// fails with the reason instead of passing for a model without a loop.
+pub(crate) fn present(path: &Path) -> Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => hanzo_ml::bail!("zen7 loop {}: {e}", path.display()),
+    }
+}
+
+const LOOP_JSON: &str = "zen7_loop.json";
+const LOOP_WEIGHTS: &str = "zen7_loop_weights.safetensors";
+
+/// The `zen7_loop` block of `dir/config.json`. A config that cannot be read or parsed is an error
+/// when it names a loop or a loop file lies beside it (`has_loop`, `zen7_loop.json`, default
+/// weights). Otherwise it says nothing of a loop, and there is none.
+fn config_block(dir: &Path, has_loop: bool) -> Result<Option<serde_json::Value>> {
+    let path = dir.join("config.json");
+    if !present(&path)? {
+        return Ok(None);
+    }
+    let raw = read_text(&path);
+    let err = match &raw {
+        Ok(text) => match serde_json::from_str::<serde_json::Value>(text) {
+            Ok(mut v) => {
+                return Ok(v
+                    .get_mut("zen7_loop")
+                    .map(serde_json::Value::take)
+                    .filter(|v| !v.is_null()))
+            }
+            Err(e) => e.to_string(),
+        },
+        Err(e) => e.to_string(),
+    };
+    if has_loop
+        || raw.is_ok_and(|text| text.contains("zen7_loop"))
+        || present(&dir.join(LOOP_JSON))?
+        || present(&dir.join(LOOP_WEIGHTS))?
+    {
+        hanzo_ml::bail!("zen7 loop config {}: {err}", path.display());
+    }
+    Ok(None)
+}
+
+/// The file that gives `dir` a loop, whatever the model: a config block or a loop file.
+pub(crate) fn loop_file(dir: &Path) -> Result<Option<PathBuf>> {
+    if config_block(dir, false)?.is_some() {
+        return Ok(Some(dir.join("config.json")));
+    }
+    for name in [LOOP_JSON, LOOP_WEIGHTS] {
+        let path = dir.join(name);
+        if present(&path)? {
+            return Ok(Some(path));
+        }
+    }
+    Ok(None)
 }
 
 /// Discover a sibling `zen7_loop` config in `dir` for checkpoints without an embedded config
@@ -310,30 +395,27 @@ pub(crate) fn default_zen7_35b_config(weights_file: String) -> LoopConfig {
 /// 2. `dir/zen7_loop.json`,
 /// 3. Zen 7 35B default schema when `dir/zen7_loop_weights.safetensors` sits beside a 40-layer,
 ///    256-expert model.
+///
+/// `None` only when none of these is there. A file that is there and cannot be read or parsed, or
+/// default weights beside a model of another shape, is an error.
 pub(crate) fn discover_in_dir(dir: &Path, shape: &Shape) -> Result<Option<LoopConfig>> {
-    let config_json = dir.join("config.json");
-    if config_json.is_file() {
-        let raw = read_text(&config_json).map_err(|e| {
-            hanzo_ml::Error::Msg(format!("zen7 loop config {}: {e}", config_json.display()))
+    discover(dir, shape, false)
+}
+
+/// [`discover_in_dir`]; with `has_loop` the caller holds loop weights, so `config.json` must read.
+fn discover(dir: &Path, shape: &Shape, has_loop: bool) -> Result<Option<LoopConfig>> {
+    if let Some(block) = config_block(dir, has_loop)? {
+        let cfg: LoopConfig = serde_json::from_value(block).map_err(|e| {
+            hanzo_ml::Error::Msg(format!(
+                "zen7_loop section in {}: {e}",
+                dir.join("config.json").display()
+            ))
         })?;
-        let val: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
-            hanzo_ml::Error::Msg(format!("zen7 loop config {}: {e}", config_json.display()))
-        })?;
-        if let Some(loop_val) = val.get("zen7_loop") {
-            if !loop_val.is_null() {
-                let cfg: LoopConfig = serde_json::from_value(loop_val.clone()).map_err(|e| {
-                    hanzo_ml::Error::Msg(format!(
-                        "zen7_loop section in {}: {e}",
-                        config_json.display()
-                    ))
-                })?;
-                return Ok(Some(cfg));
-            }
-        }
+        return Ok(Some(cfg));
     }
 
-    let sidecar_json = dir.join("zen7_loop.json");
-    if sidecar_json.is_file() {
+    let sidecar_json = dir.join(LOOP_JSON);
+    if present(&sidecar_json)? {
         let raw = read_text(&sidecar_json).map_err(|e| {
             hanzo_ml::Error::Msg(format!("zen7 loop config {}: {e}", sidecar_json.display()))
         })?;
@@ -343,13 +425,17 @@ pub(crate) fn discover_in_dir(dir: &Path, shape: &Shape) -> Result<Option<LoopCo
         return Ok(Some(cfg));
     }
 
-    if dir.join("zen7_loop_weights.safetensors").is_file()
-        && shape.layers == 40
-        && shape.experts == 256
-    {
-        return Ok(Some(default_zen7_35b_config(
-            "zen7_loop_weights.safetensors".into(),
-        )));
+    let weights = dir.join(LOOP_WEIGHTS);
+    if present(&weights)? {
+        if shape.layers != 40 || shape.experts != 256 {
+            hanzo_ml::bail!(
+                "zen7 loop {}: no zen7_loop config names it, and the default schema is for 40 layers and 256 experts, not {} and {}",
+                weights.display(),
+                shape.layers,
+                shape.experts
+            );
+        }
+        return Ok(Some(default_zen7_35b_config(LOOP_WEIGHTS.into())));
     }
 
     Ok(None)
@@ -410,7 +496,7 @@ pub(crate) fn discover_for_weights_file(
         .unwrap_or("zen7_loop_weights.safetensors")
         .to_string();
     if let Some(parent) = weights_path.parent() {
-        if let Some(mut cfg) = discover_in_dir(parent, shape)? {
+        if let Some(mut cfg) = discover(parent, shape, true)? {
             if cfg.weights_file != file_name {
                 cfg.weights_file = file_name;
                 cfg.sha256 = None;
@@ -426,17 +512,20 @@ pub(crate) fn discover_for_weights_file(
 
 impl Zen7Loop {
     /// Loads and validates `path` (names, dtypes, shapes, the closed set of tensors, and the
-    /// recorded SHA-256 when the config carries one) onto `device`.
+    /// recorded SHA-256 when the config carries one) onto `device`. An error names `path`.
     pub(crate) fn load(
         path: &Path,
         cfg: &LoopConfig,
         shape: Shape,
         device: &Device,
     ) -> Result<Self> {
+        Self::read(path, cfg, shape, device)
+            .map_err(|e| hanzo_ml::Error::Msg(format!("zen7 loop {}: {e}", path.display())))
+    }
+
+    fn read(path: &Path, cfg: &LoopConfig, shape: Shape, device: &Device) -> Result<Self> {
         cfg.check(&shape)?;
-        let bytes = hanzo_quant::pinned::read(path).map_err(|e| {
-            hanzo_ml::Error::Msg(format!("zen7 loop weights {}: {e}", path.display()))
-        })?;
+        let bytes = hanzo_quant::pinned::read(path).map_err(hanzo_ml::Error::msg)?;
         let sha256 = hex(&Sha256::digest(&bytes));
         if let Some(want) = &cfg.sha256 {
             if !want.eq_ignore_ascii_case(&sha256) {
@@ -499,6 +588,11 @@ impl Zen7Loop {
                     .collect::<Result<Vec<_>>>()
             })
             .collect::<Result<Vec<_>>>()?;
+        let gates = cfg
+            .token_gate
+            .as_ref()
+            .map(|_| TokenGates::load(cfg.num_passes, &mut take))
+            .transpose()?;
         Ok(Self {
             max_passes: cfg.num_passes,
             cfg: cfg.clone(),
@@ -507,6 +601,7 @@ impl Zen7Loop {
             entry,
             mixers,
             bias,
+            gates,
         })
     }
 
@@ -516,6 +611,13 @@ impl Zen7Loop {
     pub(crate) fn with_max_passes(mut self, max_passes: usize) -> Self {
         self.max_passes = max_passes.clamp(self.cfg.num_passes, MAX_LOOP_PASSES);
         self
+    }
+
+    /// The K/V sharing the checkpoint asks for. `load` has validated it.
+    pub(crate) fn share(&self) -> Option<Share> {
+        Share::new(self.cfg.kv_share, self.cfg.index_reuse)
+            .ok()
+            .flatten()
     }
 
     pub(crate) fn trained_passes(&self) -> usize {
@@ -1195,6 +1297,13 @@ impl Mixer for Zen7Loop {
         Ok(Some(out.to_dtype(h.dtype())?))
     }
 
+    fn exit(&self, prev: &Tensor, raw: Tensor, pass: usize) -> Result<Tensor> {
+        match &self.gates {
+            Some(gates) => gates.apply(prev, &raw, pass),
+            None => Ok(raw),
+        }
+    }
+
     fn router_bias(&self, layer: usize, pass: usize) -> Option<&Tensor> {
         let idx = (pass - 1).min(self.bias.len().saturating_sub(1));
         self.bias
@@ -1206,6 +1315,7 @@ impl Mixer for Zen7Loop {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::models::zen7_gate::GateMode;
     use half::bf16;
 
     pub(crate) const N: usize = 2;
@@ -1225,6 +1335,9 @@ pub(crate) mod tests {
             pass_bias_shape: vec![passes - 1, layers.1 - layers.0, EXPERTS],
             sha256: None,
             loop_cd_omega: 0.0,
+            token_gate: None,
+            kv_share: None,
+            index_reuse: false,
         }
     }
 
@@ -1273,6 +1386,49 @@ pub(crate) mod tests {
             ));
         }
         safetensors::serialize(tensors, None).unwrap()
+    }
+
+    /// [`file`] for `cfg` with scalar token gates of bias `bias`, and the block that declares them.
+    pub(crate) fn with_scalar_gates(
+        cfg: &LoopConfig,
+        shape: &Shape,
+        zero: bool,
+        bias: f32,
+    ) -> (Option<TokenGateConfig>, Vec<u8>) {
+        let mut cfg = cfg.clone();
+        cfg.token_gate = Some(TokenGateConfig {
+            mode: GateMode::Scalar,
+            group: None,
+        });
+        let bytes = file(&cfg, shape, zero);
+        (cfg.token_gate.clone(), with_bias(&bytes, bias))
+    }
+
+    /// `bytes` with every token-gate bias set to `bias`.
+    pub(crate) fn with_bias(bytes: &[u8], bias: f32) -> Vec<u8> {
+        rewrite(bytes, |name, data| {
+            if name.ends_with(".bias") && name.contains("token_gate") {
+                for b in data.chunks_exact_mut(4) {
+                    b.copy_from_slice(&bias.to_le_bytes());
+                }
+            }
+        })
+    }
+
+    /// `bytes` with `edit` applied to the data of every tensor.
+    pub(crate) fn rewrite(bytes: &[u8], mut edit: impl FnMut(&str, &mut [u8])) -> Vec<u8> {
+        let st = safetensors::SafeTensors::deserialize(bytes).unwrap();
+        let mut owned = Vec::new();
+        for (name, view) in st.tensors() {
+            let mut data = view.data().to_vec();
+            edit(&name, &mut data);
+            owned.push((name, view.dtype(), view.shape().to_vec(), data));
+        }
+        let views = owned.iter().map(|(n, d, s, b)| {
+            let view = safetensors::tensor::TensorView::new(*d, s.clone(), b).unwrap();
+            (n.clone(), view)
+        });
+        safetensors::serialize(views, None).unwrap()
     }
 
     pub(crate) fn small() -> Shape {

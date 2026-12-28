@@ -310,7 +310,7 @@ impl Attention {
                     // Generating the dummy metadata with the assumption that we are not generating text (only processing prompts).
                     let input_metadata = PagedAttentionInputMetadata::dummy(q.device())?;
                     // Sanity check.
-                    assert!(mask.is_custom());
+                    assert!(!matches!(mask, AttentionMask::None));
                     paged_attn.forward(
                         &q,
                         &k,
@@ -338,7 +338,7 @@ impl Attention {
             }
         };
 
-        attn_output = if mask.is_custom() {
+        attn_output = if !matches!(mask, AttentionMask::None) {
             attn_output
                 .transpose(1, 2)?
                 .reshape((b_size, seq_len, ()))?
@@ -652,8 +652,12 @@ impl NormalModel for Model {
     fn config(&self) -> &ModelConfigMetadata {
         &self.cfg
     }
-    #[cfg(any(feature = "cuda", feature = "metal"))]
+    #[cfg(any(feature = "cuda", feature = "metal", feature = "rocm", test))]
     fn supports_cuda_decode_graphs(&self) -> bool {
+        true
+    }
+    #[cfg(feature = "vulkan")]
+    fn supports_vulkan_decode_graphs(&self) -> bool {
         true
     }
 }

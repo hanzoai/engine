@@ -57,10 +57,10 @@ pub(crate) fn cuda_device_order_was_defaulted() -> bool {
 
 use args::{resolve_model_type, resolve_quantize_model_type, CacheCommand, Cli, Command};
 use commands::{
-    run_bench, run_board, run_cache_delete, run_cache_list, run_calibrate, run_distill_cmd,
-    run_doctor, run_eval, run_from_config, run_interactive, run_login, run_quantize, run_server,
-    run_train, run_tune, run_tune_sweep, run_zen, BenchArgs, CalibrateArgs, DistillRunConfig,
-    TrainRunConfig,
+    autoload_cached_profile_for_startup, run_autotune, run_bench, run_board, run_cache_delete,
+    run_cache_list, run_calibrate, run_distill_cmd, run_doctor, run_eval, run_from_config,
+    run_interactive, run_login, run_merge_lora, run_quantize, run_server, run_train, run_tune,
+    run_tune_sweep, run_zen, BenchArgs, CalibrateArgs, DistillRunConfig, TrainRunConfig,
 };
 
 const LOG_TARGETS: &[&str] = &[
@@ -89,11 +89,16 @@ pub async fn run_main() -> Result<()> {
             model_type,
             default_model,
             server,
-            runtime,
+            mut runtime,
             agent_options,
             sandbox,
         } => {
-            let model_type = resolve_model_type(model_type, default_model)?;
+            let mut model_type = resolve_model_type(model_type, default_model)?;
+            autoload_cached_profile_for_startup(
+                &mut model_type,
+                &mut runtime.prefill_chunk_size,
+                cli.global.no_autotune_cache,
+            );
             run_server(
                 model_type,
                 server,
@@ -108,7 +113,7 @@ pub async fn run_main() -> Result<()> {
         Command::Run {
             model_type,
             default_model,
-            runtime,
+            mut runtime,
             agent_options,
             sandbox,
             thinking,
@@ -117,7 +122,12 @@ pub async fn run_main() -> Result<()> {
             video,
             audio,
         } => {
-            let model_type = resolve_model_type(model_type, default_model)?;
+            let mut model_type = resolve_model_type(model_type, default_model)?;
+            autoload_cached_profile_for_startup(
+                &mut model_type,
+                &mut runtime.prefill_chunk_size,
+                cli.global.no_autotune_cache,
+            );
             run_interactive(
                 model_type,
                 runtime,
@@ -177,6 +187,10 @@ pub async fn run_main() -> Result<()> {
             run_doctor(json)?;
         }
 
+        Command::Autotune(autotune_args) => {
+            run_autotune(autotune_args, cli.global).await?;
+        }
+
         Command::Tune {
             model_type,
             default_model,
@@ -226,6 +240,10 @@ pub async fn run_main() -> Result<()> {
                 &report.tokenizer_sha256[..12],
                 &report.adapter_digest[..12]
             );
+        }
+
+        Command::MergeLora(args) => {
+            run_merge_lora(args)?;
         }
 
         Command::Train {
@@ -311,7 +329,7 @@ pub async fn run_main() -> Result<()> {
         Command::Bench {
             model_type,
             default_model,
-            runtime,
+            mut runtime,
             prompt_len,
             gen_len,
             repetitions,
@@ -319,7 +337,12 @@ pub async fn run_main() -> Result<()> {
             stochastic,
             json,
         } => {
-            let model_type = resolve_model_type(model_type, default_model)?;
+            let mut model_type = resolve_model_type(model_type, default_model)?;
+            autoload_cached_profile_for_startup(
+                &mut model_type,
+                &mut runtime.prefill_chunk_size,
+                cli.global.no_autotune_cache,
+            );
             let args = BenchArgs {
                 prompt_len,
                 gen_len,

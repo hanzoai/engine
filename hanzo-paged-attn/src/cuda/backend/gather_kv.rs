@@ -1,8 +1,10 @@
-use crate::cuda::backend::flashinfer::{gather_kv_cache_flashinfer, is_flashinfer_cache};
+use crate::cuda::backend::flashinfer::is_flashinfer_cache;
+use crate::cuda::backend::flashinfer_fp8_cache::gather_kv_cache_flashinfer_scaled;
 use crate::cuda::backend::slice_ptr;
 use crate::cuda::ffi::{
     gather_kv_cache as ffi_gather_kv_cache, gather_kv_cache_packed as ffi_gather_kv_cache_packed,
 };
+use crate::fp8_flashinfer::FlashInferKvLayout;
 use crate::kv_quant::PackedKvFormat;
 use float8::F8E4M3;
 use hanzo_ml::backend::BackendStorage;
@@ -18,12 +20,15 @@ pub fn gather_kv_cache(
     out_dtype: DType,
 ) -> Result<(Tensor, Tensor)> {
     if is_flashinfer_cache(key_cache, value_cache) {
-        return gather_kv_cache_flashinfer(
+        return gather_kv_cache_flashinfer_scaled(
             key_cache,
             value_cache,
+            k_scale,
+            v_scale,
             block_table,
             cu_seq_lens,
             out_dtype,
+            FlashInferKvLayout::Hnd,
         );
     }
 

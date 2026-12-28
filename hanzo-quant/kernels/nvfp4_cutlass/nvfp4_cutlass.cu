@@ -432,6 +432,11 @@ extern "C" int HANZO_NVFP4_SYM(hanzo_nvfp4_gemm)(
              : gemm<F16Kernel>(*launch);
 }
 
+extern "C" int HANZO_NVFP4_SYM(hanzo_nvfp4_gemm_prequant)(
+    const hanzo_nvfp4_launch *launch) {
+  return HANZO_NVFP4_SYM(hanzo_nvfp4_gemm)(launch);
+}
+
 extern "C" int HANZO_NVFP4_SYM(hanzo_nvfp4_scale_bytes)(int32_t rows, int32_t k,
                                                         size_t *bytes) {
   size_t cols = 0, padded_cols = 0;

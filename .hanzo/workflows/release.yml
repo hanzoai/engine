@@ -76,6 +76,9 @@ jobs:
           command -v cargo-zigbuild >/dev/null 2>&1 || cargo install --locked cargo-zigbuild@0.23.0
 
       - name: Build hanzo-engine (${{ matrix.id }})
+        env:
+          HANZO_ENGINE_COMMIT: ${{ github.sha }}
+          HANZO_ENGINE_VERSION: ${{ inputs.version || github.ref_name }}
         run: |
           set -euo pipefail
           export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
@@ -143,6 +146,8 @@ jobs:
           TOKEN: ${{ secrets.GH_PAT }}
           TAG: ${{ inputs.version || github.ref_name }}
           REPO: ${{ github.repository }}
+          HANZO_ENGINE_COMMIT: ${{ github.sha }}
+          HANZO_ENGINE_VERSION: ${{ inputs.version || github.ref_name }}
         run: |
           set -euo pipefail
           export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:$PATH"
