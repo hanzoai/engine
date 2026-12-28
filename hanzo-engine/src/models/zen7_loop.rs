@@ -35,6 +35,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::models::zen7_gate::{TokenGateConfig, TokenGates};
+use crate::models::zen7_share::{KvShare, Share};
 use crate::recurrence::{rms_match, Mixer, RMS_EPS};
 
 const PREFIX: &str = "zen7_loop.";
@@ -46,6 +47,7 @@ pub(crate) const MAX_LOOP_PASSES: usize = 9;
 
 /// `config.json["zen7_loop"]`.
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct LoopConfig {
     pub(crate) weights_file: String,
     pub(crate) num_passes: usize,
@@ -65,6 +67,12 @@ pub(crate) struct LoopConfig {
     /// Per-token write gates; absent, a pass writes the span's exit state whole.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) token_gate: Option<TokenGateConfig>,
+    /// Passes `p >= 1` attend to pass 0's K/V and a window of their own ([`crate::models::zen7_share`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) kv_share: Option<KvShare>,
+    /// Passes `p >= 1` take pass 0's sparse selection.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) index_reuse: bool,
 }
 
 fn rms_match_mode() -> String {
@@ -228,6 +236,7 @@ impl LoopConfig {
         if let Some(gate) = &self.token_gate {
             gate.check(shape.hidden)?;
         }
+        Share::new(self.kv_share, self.index_reuse)?;
         Ok(())
     }
 }
@@ -317,6 +326,8 @@ pub(crate) fn default_zen7_35b_config(weights_file: String) -> LoopConfig {
         sha256: None,
         loop_cd_omega: 0.0,
         token_gate: None,
+        kv_share: None,
+        index_reuse: false,
     }
 }
 
@@ -600,6 +611,13 @@ impl Zen7Loop {
     pub(crate) fn with_max_passes(mut self, max_passes: usize) -> Self {
         self.max_passes = max_passes.clamp(self.cfg.num_passes, MAX_LOOP_PASSES);
         self
+    }
+
+    /// The K/V sharing the checkpoint asks for. `load` has validated it.
+    pub(crate) fn share(&self) -> Option<Share> {
+        Share::new(self.cfg.kv_share, self.cfg.index_reuse)
+            .ok()
+            .flatten()
     }
 
     pub(crate) fn trained_passes(&self) -> usize {
@@ -1318,6 +1336,8 @@ pub(crate) mod tests {
             sha256: None,
             loop_cd_omega: 0.0,
             token_gate: None,
+            kv_share: None,
+            index_reuse: false,
         }
     }
 

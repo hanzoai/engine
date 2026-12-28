@@ -51,6 +51,16 @@ pub(crate) struct Batch {
 }
 
 impl Batch {
+    pub(crate) fn cfg(&self) -> Config {
+        self.cfg
+    }
+    pub(crate) fn rows(&self) -> usize {
+        self.spans.len()
+    }
+    /// Row `b`'s first position and real token count.
+    pub(crate) fn span(&self, b: usize) -> (usize, usize) {
+        self.spans[b]
+    }
     /// Returns `true` when QSA handles attention directly via its sparse/dense-prefix path and
     /// therefore never reads the caller's `[seq, past + seq]` causal attention mask.
     pub(crate) fn is_sparse(&self) -> bool {
@@ -525,6 +535,9 @@ pub(crate) struct Store<'a> {
     /// The eager index.
     pub index: &'a mut KvCache,
     pub paged: Option<Paged<'a>>,
+    /// Where an eager forward that selects leaves its indexer queries, for a later loop pass
+    /// that reuses the selection ([`crate::models::zen7_share`]).
+    pub keep: Option<&'a mut Option<Tensor>>,
 }
 
 /// Zero-sync single-launch batched paged QSA sparse+dense decode on CUDA:

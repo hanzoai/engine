@@ -36,6 +36,7 @@ use crate::models::quantized_qwen3_5_moe::{
     QGatedDeltaNet,
 };
 use crate::models::zen7_loop::{Shape as LoopShape, Zen7Loop};
+use crate::models::zen7_share::{self, Share};
 use crate::paged_attention::{AttentionImplementation, PagedAttention};
 use crate::pipeline::text_models_inputs_processor::PagedAttentionInputMetadata;
 use crate::pipeline::{extract_logits, EitherCache};
@@ -155,6 +156,8 @@ struct Step<'a> {
     /// continuous batch mixes different pass depths (e.g. `rows = [1, 3]`). Inactive rows
     /// (`false`) must never mutate or advance their higher-pass recurrent pool slots.
     active_rows: Option<Vec<bool>>,
+    /// The K/V sharing of this forward's loop, when the checkpoint asks for it.
+    share: Option<zen7_share::Carry>,
     /// Optional Zen 8 Eviction-to-TTT-MLP config & loaded overlay (active on eager QSA sliding
     /// window when [`crate::kv_cache::Zen8TttConfig::global`] is enabled).
     zen8_ttt: Option<(
@@ -349,7 +352,36 @@ impl Layer {
                     } else {
                         None
                     };
-                    let out = if let Some(sw_cfg) = eager_sliding_cfg {
+                    let shared = step.share.as_ref().and_then(zen7_share::Carry::shared);
+                    let out = if let Some(stock) = shared {
+                        // A shared pass reads pass 0's K/V and index and writes its own bank,
+                        // which follows every stock cache.
+                        let (Some(carry), false) = (step.share.as_mut(), paged.is_some()) else {
+                            hanzo_ml::bail!("zen7 kv_share does not run paged");
+                        };
+                        let (layers, sides) = step.cache.caches.split_at_mut(index.eager);
+                        let (below, above) = layers.split_at_mut(i);
+                        let (
+                            Some(HybridLayerCache::Attention(kv)),
+                            Some(HybridLayerCache::Attention(local)),
+                            Some(HybridLayerCache::Attention(rows)),
+                        ) = (below.get(phys), above.first_mut(), sides.get(stock))
+                        else {
+                            hanzo_ml::bail!("hybrid cache layer {i} has no shared K/V");
+                        };
+                        let (cos_sin, batch) = (step.cos_sin, index.batch);
+                        self.attn.apply_deferred(x, pending, |u| {
+                            if let Some(slot) = capture_slot {
+                                *slot = Some(u.clone());
+                            }
+                            let u = &BlockTap::enter(tap_block.as_deref_mut(), u)?;
+                            let r = zen7_share::forward(
+                                attn, indexer, u, cos_sin, batch, carry, kv, rows, local, phys,
+                                deltas,
+                            )?;
+                            BlockTap::leave(tap_block.as_deref_mut(), r)
+                        })?
+                    } else if let Some(sw_cfg) = eager_sliding_cfg {
                         let ratio = indexer.cfg().ratio();
                         let zones = sw_cfg.aligned_zones(ratio)?;
                         if step.cache.qsa_sliding.len() <= ordinal {
@@ -424,6 +456,7 @@ impl Layer {
                             kv,
                             index: rows,
                             paged,
+                            keep: step.share.as_mut().and_then(zen7_share::Carry::keep),
                         };
                         self.attn.apply_deferred(x, pending, |u| {
                             if let Some(slot) = capture_slot {
@@ -1063,6 +1096,12 @@ impl ModelWeights {
                     experts: text.num_experts,
                 };
                 let mixer = Zen7Loop::load(&path, lc, shape, &device)?.with_max_passes(max);
+                if mixer.share().is_some() {
+                    Share::check_serving(matches!(
+                        attention_mechanism,
+                        AttentionImplementation::PagedAttention
+                    ))?;
+                }
                 tracing::info!(
                     "zen7 loop: {} passes held of {}, span {}..{}, weights {} sha256 {}",
                     max,
@@ -1101,6 +1140,9 @@ impl ModelWeights {
         )?;
         if let Some(u) = unroll {
             cache.hybrid().set_loop_banks(u.start, u.width(), u.layers);
+        }
+        if let Some(share) = looped.as_ref().and_then(|l| l.mixer.share()) {
+            share.window_banks(&mut cache.hybrid(), props.block_count, cache_layers);
         }
         let zen8_ttt_overlay = load_zen8_ttt_overlay_if_active(&layers, text.hidden_size, &device)?;
         Ok(Self {
@@ -2162,6 +2204,13 @@ impl ModelWeights {
             );
         }
         let mixer = Zen7Loop::load(path, lc, shape, &self.device)?.with_max_passes(limits.max);
+        if mixer.share().is_some() {
+            Share::check_serving(
+                self.layers
+                    .iter()
+                    .any(|l| matches!(&l.mix, LayerImpl::FullAttention(attn) if attn.is_paged())),
+            )?;
+        }
         let unroll = Unroll::new(props.block_count, lc.core_start, lc.core_end, limits.max)?;
         let cache_layers = unroll.total();
         let attention = |i: usize| matches!(self.layers[i].mix, LayerImpl::FullAttention(_));
@@ -2194,6 +2243,9 @@ impl ModelWeights {
         self.cache
             .hybrid()
             .set_loop_banks(unroll.start, unroll.width(), unroll.layers);
+        if let Some(share) = mixer.share() {
+            share.window_banks(&mut self.cache.hybrid(), props.block_count, cache_layers);
+        }
         self.cache_layers = cache_layers;
         if let Some(qsa) = self.qsa {
             self.meta = Some(
@@ -2695,6 +2747,7 @@ impl ModelWeights {
             adapters: &[],
             deltas: &[],
             active_rows: None,
+            share: None,
             zen8_ttt: None,
         };
         let mut pending: Option<crate::models::hyper::PendingWrite> = None;
@@ -3153,6 +3206,7 @@ impl ModelWeights {
             adapters: &[],
             deltas: &[],
             active_rows: None,
+            share: None,
             zen8_ttt: None,
         };
         let mut pending: Option<crate::models::hyper::PendingWrite> = None;
@@ -3552,6 +3606,13 @@ impl ModelWeights {
         } else {
             None
         };
+        step.share = match lp.mixer.share() {
+            Some(share) => {
+                Share::check_serving(step.paged.is_some())?;
+                Some(zen7_share::Carry::new(share))
+            }
+            None => None,
+        };
         let (states, mut trace) = recurrence::run_observed_adaptive(
             Some(&lp.mixer),
             u,
@@ -3580,6 +3641,11 @@ impl ModelWeights {
                 if let Some(ref mapper) = self.mapper {
                     h = mapper.map(h, call.layer)?;
                 }
+                if let Some(carry) = step.share.as_mut() {
+                    if let Some(stock) = order.iter().position(|&o| o == call.layer) {
+                        carry.at(call.pass, stock);
+                    }
+                }
                 let h = {
                     let layer = &self.layers[call.layer];
                     step.router_bias = call.bias.map(|b| b.to_device(h.device())).transpose()?;
@@ -3598,6 +3664,7 @@ impl ModelWeights {
             },
         )?;
         step.kv_layer = resume + in_span;
+        step.share = None;
         let executed = states.len();
         trace.trained_passes = Some(lp.mixer.trained_passes());
         recurrence::record_step_trace(trace);
@@ -4231,6 +4298,7 @@ impl ModelWeights {
             adapters: &row_adapters,
             deltas: &row_deltas,
             active_rows: None,
+            share: None,
             zen8_ttt: zen8_ttt_active.as_ref().map(|(cfg, ov)| (cfg, ov.as_ref())),
         };
         // Hidden-state capture for DFlash/DSpark drafts is single-pass only; looped forwards
@@ -4992,15 +5060,15 @@ pub(crate) mod tests {
     // layer's indexer keeps 2 groups of 4 tokens, a width of 11.
     const VOCAB: usize = 24;
     // Hidden and FFN widths are Q8_0 blocks (32): expert banks are quantized, as in real files.
-    const HIDDEN: usize = 32;
-    const STREAMS: usize = 2;
+    pub(crate) const HIDDEN: usize = 32;
+    pub(crate) const STREAMS: usize = 2;
     const RANK: usize = 4;
     const HEADS: usize = 2;
     const HEAD_DIM: usize = 8;
     const GDN_V_HEADS: usize = 2;
     const GDN_DIM: usize = 4;
     const CONV: usize = 4;
-    const EXPERTS: usize = 4;
+    pub(crate) const EXPERTS: usize = 4;
     const FFN: usize = 32;
     const ROW: usize = 2;
     const EOS: u32 = 9;
@@ -6536,7 +6604,7 @@ pub(crate) mod tests {
         limits: Limits,
         zero: bool,
     ) -> Result<(ModelWeights, tempfile::TempDir)> {
-        gated_model(dtype, limits, zero, None)
+        looped_with(dtype, limits, zero, |_| {}, AttentionImplementation::Eager)
     }
 
     /// [`looped_model`] with scalar token gates of the given bias, when one is given.
@@ -6545,6 +6613,37 @@ pub(crate) mod tests {
         limits: Limits,
         zero: bool,
         gate_bias: Option<f32>,
+    ) -> Result<(ModelWeights, tempfile::TempDir)> {
+        built(
+            dtype,
+            limits,
+            zero,
+            gate_bias,
+            |_| {},
+            AttentionImplementation::Eager,
+        )
+    }
+
+    /// [`looped_model`] with `edit` applied to its loop config, attending by `attention`.
+    pub(crate) fn looped_with(
+        dtype: DType,
+        limits: Limits,
+        zero: bool,
+        edit: impl FnOnce(&mut crate::models::zen7_loop::LoopConfig),
+        attention: AttentionImplementation,
+    ) -> Result<(ModelWeights, tempfile::TempDir)> {
+        built(dtype, limits, zero, None, edit, attention)
+    }
+
+    /// The looped tiny model with both kinds of option: token gates of `gate_bias` in the loop
+    /// file, and `edit` applied to the config.
+    pub(crate) fn built(
+        dtype: DType,
+        limits: Limits,
+        zero: bool,
+        gate_bias: Option<f32>,
+        edit: impl FnOnce(&mut crate::models::zen7_loop::LoopConfig),
+        attention: AttentionImplementation,
     ) -> Result<(ModelWeights, tempfile::TempDir)> {
         let dev = Device::Cpu;
         let dir = tempfile::tempdir().map_err(hanzo_ml::Error::msg)?;
@@ -6563,6 +6662,7 @@ pub(crate) mod tests {
             (lc.token_gate, bytes) = loop_fixture::with_scalar_gates(&lc, &shape, zero, bias);
         }
         std::fs::write(dir.path().join(&lc.weights_file), bytes).map_err(hanzo_ml::Error::msg)?;
+        edit(&mut lc);
         cfg.zen7_loop = Some(lc);
         let (vb, _) = Recorder::over(&files, dtype, &dev)?;
         let model = ModelWeights::with_limits(
@@ -6572,7 +6672,7 @@ pub(crate) mod tests {
             Box::new(DummyDeviceMapper {
                 nm_device: dev.clone(),
             }),
-            AttentionImplementation::Eager,
+            attention,
             dtype,
             limits,
         )?;
@@ -6585,11 +6685,7 @@ pub(crate) mod tests {
         Ok((model, dir))
     }
 
-    pub(crate) fn hybrid_of(model: &ModelWeights) -> std::sync::MutexGuard<'_, HybridCache> {
-        model.cache.hybrid()
-    }
-
-    fn passes_logits(
+    pub(crate) fn passes_logits(
         model: &ModelWeights,
         toks: &[u32],
         chunks: &[usize],
@@ -6620,7 +6716,24 @@ pub(crate) mod tests {
 
     const LOOP_TOKS: [u32; 7] = [1, 5, 9, 3, 7, 2, 11];
 
-    fn worst(a: &[f32], b: &[f32]) -> f32 {
+    /// Times each layer's indexer has run.
+    pub(crate) fn indexer_runs(model: &ModelWeights) -> Vec<usize> {
+        model
+            .layers
+            .iter()
+            .filter_map(|l| l.index.as_ref().map(qsa::Indexer::runs))
+            .collect()
+    }
+
+    pub(crate) fn cache_of(model: &ModelWeights) -> &EitherCache {
+        &model.cache
+    }
+
+    pub(crate) fn hybrid_of(model: &ModelWeights) -> std::sync::MutexGuard<'_, HybridCache> {
+        model.cache.hybrid()
+    }
+
+    pub(crate) fn worst(a: &[f32], b: &[f32]) -> f32 {
         a.iter()
             .zip(b)
             .map(|(a, b)| (a - b).abs() / (1.0 + b.abs()))
@@ -8302,6 +8415,7 @@ pub(crate) mod tests {
                     adapters: &[],
                     deltas: &[],
                     active_rows: None,
+                    share: None,
                     zen8_ttt: None,
                 };
                 let (xi_out, pend) = layer.forward(i, xi, None, &mut step)?;

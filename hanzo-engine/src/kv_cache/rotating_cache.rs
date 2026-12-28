@@ -199,6 +199,13 @@ impl RotatingCache {
     }
 
     pub fn try_set_len(&self, len: usize) -> hanzo_ml::Result<()> {
+        // Tokens never appended have no data to move onto.
+        if len > self.current_seq_len {
+            hanzo_ml::bail!(
+                "Sliding KV cache cannot move forward (current_seq_len {}, requested len {len})",
+                self.current_seq_len,
+            );
+        }
         // Once the retained window has dropped old tokens, rollback would require
         // data that is no longer present.
         if self.current_seq_len > self.max_seq_len && len < self.current_seq_len {

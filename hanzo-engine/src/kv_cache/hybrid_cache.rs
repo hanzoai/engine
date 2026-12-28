@@ -970,6 +970,11 @@ impl HybridCache {
             .collect()
     }
 
+    /// Whether cache entry `i` lies past the stock layers of a looped model.
+    pub(crate) fn past_stock_layers(&self, i: usize) -> bool {
+        self.loop_banks.is_some_and(|(_, _, layers)| i >= layers)
+    }
+
     /// Announce the next forward: `Some(n)` when it verifies staged drafts, `n` tokens per
     /// sequence with the anchor. Set before every forward, so it never describes an older one.
     pub fn expect_verify(&mut self, verify_len: Option<usize>) {

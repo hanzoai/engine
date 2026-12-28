@@ -644,6 +644,21 @@ pub(super) fn union(a: &[u32], b: &[u32]) -> Vec<u32> {
 /// gathers the union's rows once, with the `heads / kv_heads` query heads sharing a K/V head
 /// folded into its rows, so no K/V row is repeated.
 pub(super) fn sparse(q: &Tensor, sel: &[Vec<u32>], main: &Pair, kv_heads: usize) -> Result<Tensor> {
+    let gather = |tokens: &[u32]| {
+        let at = main.at(tokens)?;
+        Ok((main.keys(&at)?, main.values(&at)?))
+    };
+    sparse_rows(q, sel, &gather, kv_heads)
+}
+
+/// [`sparse`] over any source of rows: `gather` returns the `(K, V)` rows
+/// `[kv_heads, u, head_dim]` of ascending token ids.
+pub(crate) fn sparse_rows(
+    q: &Tensor,
+    sel: &[Vec<u32>],
+    gather: &dyn Fn(&[u32]) -> Result<(Tensor, Tensor)>,
+    kv_heads: usize,
+) -> Result<Tensor> {
     let (heads, n, head_dim) = q.dims3()?;
     let fold = heads / kv_heads;
     let mut out = Vec::new();
@@ -661,8 +676,7 @@ pub(super) fn sparse(q: &Tensor, sel: &[Vec<u32>], main: &Pair, kv_heads: usize)
         }
         let rows = j - i;
         let width = tokens.len();
-        let at = main.at(&tokens)?;
-        let (k, v) = (main.keys(&at)?, main.values(&at)?);
+        let (k, v) = gather(&tokens)?;
         // Single-query decode: every gathered token in `tokens` is selected (all-1s mask), so
         // skip CPU mask allocation/upload and dispatch directly to Metal `sdpa_vector`, DSL
         // Split-KV FlashAttention, CUDA FlashAttention-2, or unmasked `softmax_pv_unmasked`.

@@ -74,7 +74,7 @@ pub(super) fn scores(q: &[f64], kc: &[Vec<f64>], p: usize, ratio: usize) -> Vec<
 /// Brute-force selection of a query at `p`: a visible group is kept when fewer than `blocks`
 /// groups outrank it, outranking meaning a higher score or an equal one at a lower index;
 /// kept groups expand to their tokens, then the tail.
-pub(super) fn select(
+pub(crate) fn select(
     q: &[f64],
     kc: &[Vec<f64>],
     p: usize,
@@ -97,7 +97,7 @@ pub(super) fn select(
 
 /// Sparse GQA of one query `[heads·dim]` over the rows `tokens` of `k` and `v`
 /// `[token, kv_heads, dim]`: softmax of `scale·q·k` over them.
-pub(super) fn attend(
+pub(crate) fn attend(
     q: &[f64],
     k: &[f64],
     v: &[f64],

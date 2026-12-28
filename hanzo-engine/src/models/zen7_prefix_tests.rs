@@ -1,15 +1,22 @@
 //! A looped model behind the sequence-level prefix cache, one request after another: a request
 //! reuses a prefix only when the passes it runs have their K/V for it.
 
+use std::sync::Arc;
+
 use hanzo_ml::{DType, Device, Result, Tensor};
 
-use crate::kv_cache::HybridLayerCache;
+use crate::device_map::DeviceMapper;
+use crate::kv_cache::{CacheManager, HybridCacheManager, HybridLayerCache, KvCache};
 use crate::memory::{pass_salt, RequestMemoryScope};
-use crate::models::quantized_zen6::tests::{hybrid_of, looped_model};
+use crate::models::quantized_zen6::tests::{cache_of, hybrid_of, looped_model, looped_with};
 use crate::models::quantized_zen6::ModelWeights;
+use crate::models::zen7_share::KvShare;
+use crate::paged_attention::AttentionImplementation;
+use crate::pipeline::{CacheManagerMixin, EitherCache, GeneralMetadata, MetadataMixin};
 use crate::prefix_cacher::{MatchingCache, PrefixCacheManagerV2};
 use crate::recurrence::Limits;
-use crate::sequence::test_sequence;
+use crate::sequence::{test_sequence, Sequence};
+use tokenizers::Tokenizer;
 
 fn toks(n: u32) -> Vec<u32> {
     (0..n).map(|i| (i * 7 + i / 5) % 512).collect()
@@ -156,5 +163,129 @@ fn a_prefix_without_the_pass_banks_is_a_miss() -> Result<()> {
     let guarded = run(true)?;
     assert_eq!(guarded.cached, 0);
     assert_eq!(guarded.logits, want);
+    Ok(())
+}
+
+/// [`model`] sharing K/V across passes, with a window far shorter than the prompts.
+fn sharing() -> Result<(ModelWeights, tempfile::TempDir)> {
+    looped_with(
+        DType::F32,
+        Limits { default: 1, max: 3 },
+        false,
+        |lc| {
+            lc.kv_share = Some(KvShare { window: 8 });
+            lc.index_reuse = true;
+        },
+        AttentionImplementation::Eager,
+    )
+}
+
+/// Pass counts 1, 3, 1, 3 and 3, 1, 3 over growing prompts: a slid bank is restored from the
+/// prefix of its own pass count, and a 1-pass prefix never serves a 3-pass request.
+#[test]
+fn sharing_survives_requests_at_other_pass_counts() -> Result<()> {
+    let cold = |prompt: &[u32], passes: usize| -> Result<Vec<f32>> {
+        let (m, _d) = sharing()?;
+        let mut cacher = PrefixCacheManagerV2::new(16, false, false);
+        Ok(request(&m, &mut cacher, prompt, passes, (true, true))?.logits)
+    };
+    let (short, long, longer) = (toks(30), toks(40), toks(50));
+    let on = (true, true);
+    for order in [[1usize, 3, 1], [3, 1, 3]] {
+        let (m, _d) = sharing()?;
+        let mut cacher = PrefixCacheManagerV2::new(16, false, false);
+        let mut seen: Vec<(usize, usize)> = Vec::new();
+        for (passes, prompt) in order.into_iter().zip([&short, &long, &longer]) {
+            let got = request(&m, &mut cacher, prompt, passes, on)?;
+            let want = seen
+                .iter()
+                .rev()
+                .find(|&&(p, _)| p == passes)
+                .map_or(0, |&(_, len)| len);
+            assert_eq!(got.cached, want, "{order:?} at {passes} passes");
+            let w = worst(&got.logits, &cold(prompt, passes)?);
+            assert!(w <= 1e-4, "{order:?} at {passes} passes: {w:e}");
+            seen.push((passes, prompt.len()));
+        }
+    }
+
+    // Without the pass count in the salt the 1-pass prefix is found and refused for its banks.
+    let (m, _d) = sharing()?;
+    let mut cacher = PrefixCacheManagerV2::new(16, false, false);
+    request(&m, &mut cacher, &short, 1, (false, true))?;
+    let got = request(&m, &mut cacher, &long, 3, (false, true))?;
+    assert_eq!(got.cached, 0);
+    assert_eq!(got.logits, cold(&long, 3)?);
+    Ok(())
+}
+
+/// A pipeline that is nothing but a model's cache, which is all the cache manager reads.
+struct Holder<'a>(&'a EitherCache);
+
+impl CacheManagerMixin for Holder<'_> {
+    fn clone_in_cache(&self, _: &mut [&mut Sequence]) {
+        unreachable!()
+    }
+    fn clone_out_cache(&self, _: &mut [&mut Sequence]) {
+        unreachable!()
+    }
+    fn set_none_cache(&self, _: &mut [&mut Sequence], _: bool, _: bool, _: bool) {
+        unreachable!()
+    }
+    fn cache(&self) -> &EitherCache {
+        self.0
+    }
+}
+
+impl MetadataMixin for Holder<'_> {
+    fn device(&self) -> Device {
+        Device::Cpu
+    }
+    fn tokenizer(&self) -> Option<Arc<Tokenizer>> {
+        None
+    }
+    fn name(&self) -> String {
+        unreachable!()
+    }
+    fn reset_non_granular_state(&self) {}
+    fn get_metadata(&self) -> Arc<GeneralMetadata> {
+        unreachable!()
+    }
+    fn device_mapper(&self) -> Option<&dyn DeviceMapper> {
+        None
+    }
+}
+
+/// Two sliding pass banks of one retained length but different counts would batch under row 0's
+/// count; the batch empties the bank instead, and the forward refuses it.
+#[test]
+fn a_batch_of_uneven_pass_banks_is_emptied() -> Result<()> {
+    // The tiny model's one span attention layer keeps pass 1 at entry 5.
+    const BANK: usize = 5;
+    let (m, _d) = sharing()?;
+    let entries = hybrid_of(&m).caches.len();
+    let row = |seen: usize| -> Result<Sequence> {
+        let mut bank = KvCache::new_rotating(2, 8, 64);
+        let t = Tensor::zeros((1, 2, seen, 16), DType::F32, &Device::Cpu)?;
+        bank.append(&t, &t)?;
+        let mut seq = test_sequence(vec![0; 20], None);
+        *seq.normal_cache() = (0..entries)
+            .map(|i| (i == BANK).then(|| bank.clone()))
+            .collect();
+        Ok(seq)
+    };
+    let batched = |seen: [usize; 2]| -> Result<usize> {
+        let (mut a, mut b) = (row(seen[0])?, row(seen[1])?);
+        let holder = Holder(cache_of(&m));
+        HybridCacheManager.clone_in_cache(&holder, &mut [&mut a, &mut b], false);
+        let state = hybrid_of(&m);
+        let HybridLayerCache::Attention(bank) = &state.caches[BANK] else {
+            hanzo_ml::bail!("entry {BANK} is not K/V");
+        };
+        Ok(bank.current_seq_len())
+    };
+    assert_eq!(batched([20, 20])?, 20);
+    assert_eq!(batched([20, 12])?, 0);
+    assert_eq!(batched([20, 0])?, 0);
     Ok(())
 }
