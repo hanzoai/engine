@@ -530,4 +530,49 @@ mod tests {
         }
         Ok(())
     }
+
+    #[cfg(feature = "metal")]
+    #[test]
+    fn mtp_proposer_device_resident_metal_top1_matches_cpu() -> Result<()> {
+        const N_PREDICT: usize = 3;
+        let Ok(metal_dev) = Device::new_metal(0) else {
+            return Ok(());
+        };
+        let run_on = |device: &Device| -> Result<Vec<Vec<u32>>> {
+            let heads = shared_heads(VOCAB, HIDDEN, device)?;
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let mut proposer = Qwen3_5MtpProposer::new(
+                Box::new(Split {
+                    seen,
+                    device: device.clone(),
+                }),
+                heads,
+                N_PREDICT,
+                Arc::new(Mutex::new(Some(vec![[4, 4, 4], [6, 6, 6]]))),
+            );
+            let hidden = synthetic(2, HIDDEN, 51, device)?.reshape((2, 1, HIDDEN))?;
+            let (first, second) = (test_sequence(vec![1], None), test_sequence(vec![2], None));
+            let sampled = [3u32, 9];
+            let out = proposer.propose(
+                SpeculativeProposeBatchCtx {
+                    sampled_tokens: &sampled,
+                    sampled_tokens_emitted: true,
+                    seq_ids: &[0, 1],
+                    base_lens: &[5, 7],
+                    sequences: &[&first, &second],
+                    cache: SpeculativeKvCache::Normal,
+                    target_hiddens: Some(hidden),
+                    target_hidden_layers: None,
+                    rng: Arc::new(Mutex::new(Isaac64Rng::seed_from_u64(0))),
+                },
+                None,
+            )?;
+            Ok(out.proposals.into_iter().map(|p| p.tokens).collect())
+        };
+
+        let cpu_toks = run_on(&Device::Cpu)?;
+        let metal_toks = run_on(&metal_dev)?;
+        assert_eq!(metal_toks, cpu_toks);
+        Ok(())
+    }
 }

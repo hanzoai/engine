@@ -260,13 +260,17 @@ impl QuantMethod for BnbLinear {
 
     fn apply_isq(
         self: Arc<Self>,
-        _dtype: Option<IsqType>,
-        _device: Device,
-        _n_quantized: &AtomicUsize,
-        _imatrix_weight: Option<Vec<f32>>,
-        _guard: QuantizeOntoGuard,
+        dtype: Option<IsqType>,
+        device: Device,
+        n_quantized: &AtomicUsize,
+        imatrix_weight: Option<Vec<f32>>,
+        guard: QuantizeOntoGuard,
     ) -> Result<Arc<dyn QuantMethod>> {
-        todo!()
+        let w = self.dequantize_w()?;
+        let unquant = Arc::new(crate::UnquantLinear::new(QuantMethodConfig::Unquantized(
+            hanzo_nn::Linear::new(w, self.bias.clone()),
+        ))?);
+        unquant.apply_isq(dtype, device, n_quantized, imatrix_weight, guard)
     }
 }
 

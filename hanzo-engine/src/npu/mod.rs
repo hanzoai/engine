@@ -1,4 +1,6 @@
 pub(crate) mod cix;
+#[cfg(feature = "cix-npu")]
+pub(crate) mod cix_cache;
 pub mod executor;
 #[cfg(feature = "xdna-npu")]
 pub(crate) mod hybrid_encoder;

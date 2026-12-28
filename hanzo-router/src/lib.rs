@@ -54,6 +54,8 @@ pub mod route;
 #[cfg(feature = "proxy")]
 mod pool_file;
 #[cfg(feature = "proxy")]
+mod zap_upstream;
+#[cfg(feature = "proxy")]
 pub mod proxy;
 
 pub use bidaw::{BidawCostModel, KvTierResidency, TieredEstimate};

@@ -210,6 +210,7 @@ impl GlobalOptionsToml {
             log: self.log.clone(),
             token_source,
             verbose: 0,
+            no_autotune_cache: false,
         })
     }
 }

@@ -41,6 +41,9 @@ fn load_ssm_library(device: &MetalRawDevice) -> Result<Library> {
     if let Some(lib) = SSM_LIBRARY.get() {
         return Ok(lib.clone());
     }
+    if let Some(lib) = super::library::try_load_precompiled_library(device)? {
+        return Ok(SSM_LIBRARY.get_or_init(|| lib).clone());
+    }
     let compile_options = {
         let opts = MTLCompileOptions::new();
         opts.setMathMode(MTLMathMode::Fast);

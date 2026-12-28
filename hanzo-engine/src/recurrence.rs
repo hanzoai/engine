@@ -11,8 +11,8 @@
 //! - [`Unroll`]: the cache layout. Pass 0 uses the stock layer indices; pass `p >= 1` gets its own
 //!   bank of cache layers appended after them, so each pass keeps independent KV and recurrent
 //!   state and no token is ever inserted twice into one cache.
-//! - [`Mixer`]: how a pass enters the span, what it carries into individual layers, and any
-//!   router bias. [`LowRank`] is the generic single-stream mixer.
+//! - [`Mixer`]: how a pass enters the span, what it carries into individual layers, how much of
+//!   the span's exit state it writes, and any router bias. [`LowRank`] is the generic single-stream mixer.
 //! - [`run`]: the pass loop. With one pass it calls the layers and nothing else: the mixer, its
 //!   norms included, is bypassed, so `T = 1` is bit-exact with a model that has no recurrence.
 
@@ -928,6 +928,13 @@ pub trait Mixer: Send + Sync {
         Ok(None)
     }
 
+    /// The state of pass `p >= 1`, from `prev`, the state of pass `p - 1`, and `raw`, the span's
+    /// exit state on pass `p`. It is what the next pass enters from, what halting measures and
+    /// what [`select`] returns.
+    fn exit(&self, _prev: &Tensor, raw: Tensor, _pass: usize) -> Result<Tensor> {
+        Ok(raw)
+    }
+
     /// Bias `[experts]` added to `layer`'s router logits on pass `p >= 1`.
     fn router_bias(&self, _layer: usize, _pass: usize) -> Option<&Tensor> {
         None
@@ -1108,6 +1115,10 @@ pub fn run_observed_adaptive(
                 },
                 h,
             )?;
+        }
+        if pass > 0 {
+            let m = mixer.expect("mixer checked above");
+            h = m.exit(&states[pass - 1], h, pass)?;
         }
         let (delta_rms, cosine_sim) = if pass == 0 {
             if adaptive_mode && passes > 1 {

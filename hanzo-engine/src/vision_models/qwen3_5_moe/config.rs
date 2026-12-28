@@ -60,8 +60,16 @@ pub struct TextConfig {
     pub linear_num_key_heads: usize,
     pub linear_num_value_heads: usize,
     // Other
+    #[serde(default)]
+    pub intermediate_size: Option<usize>,
     #[serde(default = "default_mlp_only_layers")]
     pub mlp_only_layers: Vec<usize>,
+    /// Decoder layers in the checkpoint's built-in MTP head (`mtp.*`); 0 when it carries none.
+    #[serde(default)]
+    pub mtp_num_hidden_layers: usize,
+    /// Whether the MTP head embeds tokens itself instead of sharing `embed_tokens`.
+    #[serde(default)]
+    pub mtp_use_dedicated_embeddings: bool,
     #[serde(default)]
     pub tie_word_embeddings: bool,
     #[serde(default, alias = "quantization")]

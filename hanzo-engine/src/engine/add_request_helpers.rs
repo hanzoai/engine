@@ -271,16 +271,26 @@ impl Engine {
         has_memory_session: bool,
         response: &Sender<Response>,
     ) -> Option<Sequence> {
+        // The loop banks this request reads, which a restored prefix must cover.
+        let banks = {
+            let pipeline = get_mut_arcmutex!(self.pipeline);
+            if !pipeline.get_metadata().no_kv_cache && pipeline.has_hybrid_cache() {
+                pipeline.cache().hybrid().pass_banks(seq.passes())
+            } else {
+                Vec::new()
+            }
+        };
         let (prefill_cache, looked_up) = if has_memory_session {
             (None, false)
         } else {
             let mut prefix_cacher = get_mut_arcmutex!(self.prefix_cacher);
-            let found = match prefix_cacher.search_for_matching_cache(
+            let found = match prefix_cacher.search_for_matching_cache_with_banks(
                 seq.get_toks(),
                 seq.cache_salt(),
                 seq.image_hashes(),
                 seq.audio_hashes(),
                 seq.video_hashes(),
+                &banks,
             ) {
                 Ok(v) => v,
                 Err(e) => {
@@ -302,12 +312,14 @@ impl Engine {
             Some(MatchingCache::Normal {
                 normal,
                 recurrent_snapshots,
+                prefix_checkpoints,
                 images_to_keep,
                 audios_to_keep,
                 videos_to_keep,
                 toks,
                 offset,
             }) => {
+                let mut restore_ok = true;
                 if let Some(snapshots) = recurrent_snapshots {
                     let pipeline = get_mut_arcmutex!(self.pipeline);
                     if !pipeline.get_metadata().no_kv_cache && pipeline.has_hybrid_cache() {
@@ -324,17 +336,32 @@ impl Engine {
                                 hybrid_cache.restore_recurrent_state(slot_idx, &snapshots)
                             {
                                 tracing::warn!(
-                                    "Failed to restore recurrent state from prefix cache: {e}"
+                                    "Failed to restore recurrent state from prefix cache: {e}; falling back to full prefill"
                                 );
+                                restore_ok = false;
                             }
+                        } else {
+                            tracing::warn!(
+                                "No recurrent state slot available for prefix-cache hit on sequence {}; falling back to full prefill",
+                                seq.id()
+                            );
+                            restore_ok = false;
                         }
                     }
                 }
 
-                seq.keep_num_images(images_to_keep);
-                seq.keep_num_audios(audios_to_keep);
-                seq.keep_num_videos(videos_to_keep);
-                seq.prefill_v2_normal(normal, toks, offset)
+                if restore_ok {
+                    if !prefix_checkpoints.is_empty() {
+                        get_mut_arcmutex!(self.prefix_cacher)
+                            .stage_shared_recurrent_checkpoints(*seq.id(), prefix_checkpoints);
+                    }
+                    seq.keep_num_images(images_to_keep);
+                    seq.keep_num_audios(audios_to_keep);
+                    seq.keep_num_videos(videos_to_keep);
+                    seq.prefill_v2_normal(normal, toks, offset)
+                } else {
+                    seq
+                }
             }
             None => seq,
         };

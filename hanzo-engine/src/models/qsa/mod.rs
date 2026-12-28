@@ -46,9 +46,9 @@ mod forward;
 mod layout;
 mod prefill;
 #[cfg(test)]
-mod reference;
+pub(crate) mod reference;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 #[allow(unused_imports)]
 pub(crate) use batch::{Batch, Paged, Store};
@@ -57,6 +57,7 @@ pub(crate) use forward::{
     forward, forward_sliding, forward_sliding_with_deltas, forward_sliding_with_ttt,
     forward_with_deltas,
 };
+pub(crate) use layout::sparse_rows;
 pub(crate) use layout::{At, Layout};
 pub(crate) use prefill::select;
 
@@ -72,6 +73,8 @@ use prefill::try_sparse_prefill_rocm;
 use prefill::{rope, scores, try_dense_prefix_gpu, try_sparse_prefill_gpu};
 
 use std::io::{Read, Seek};
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use hanzo_ml::{DType, Device, Result, Tensor, D};
@@ -80,7 +83,7 @@ use hanzo_quant::{QuantMethod, QuantMethodConfig, ShardedVarBuilder, UnquantLine
 
 use crate::gguf::Content;
 use crate::layers::QRmsNorm;
-use crate::models::quantized_qwen3_5_moe::{gguf_qmm, GatedFullAttention};
+pub(crate) use crate::models::quantized_qwen3_5_moe::{gguf_qmm, GatedFullAttention};
 use crate::paged_attention::PagedAttention;
 use crate::pipeline::text_models_inputs_processor::PagedAttentionInputMetadata;
 use crate::utils::gguf_metadata::ContentMetadata;
@@ -231,13 +234,13 @@ pub(super) fn attend_single_sparse(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Config {
     /// Query heads.
-    heads: usize,
+    pub(crate) heads: usize,
     /// Width of each query head and of the single key head.
-    dim: usize,
+    pub(crate) dim: usize,
     /// Tokens pooled into one compressed key.
-    ratio: usize,
+    pub(crate) ratio: usize,
     /// Groups kept per query.
-    blocks: usize,
+    pub(crate) blocks: usize,
 }
 
 impl Config {
@@ -505,6 +508,8 @@ pub(crate) struct Indexer {
     pub(super) k_norm: QRmsNorm,
     pub(super) paged: Option<PagedAttention>,
     pub(super) cfg: Config,
+    #[cfg(test)]
+    pub(super) runs: AtomicUsize,
 }
 
 impl Indexer {
@@ -525,6 +530,8 @@ impl Indexer {
             k_norm: QRmsNorm::new(tensor("k_norm")?, eps)?,
             paged: PagedAttention::new(cfg.dim, dev, None).ok(),
             cfg,
+            #[cfg(test)]
+            runs: AtomicUsize::new(0),
         })
     }
 
@@ -615,6 +622,8 @@ impl Indexer {
             k_norm: norm("k_layernorm")?,
             paged: PagedAttention::new(cfg.dim, vb.device(), None).ok(),
             cfg,
+            #[cfg(test)]
+            runs: AtomicUsize::new(0),
         })
     }
 
@@ -653,7 +662,8 @@ impl Indexer {
         u: &Tensor,
         cos_sin: &(Tensor, Tensor),
     ) -> Result<(Tensor, Tensor)> {
-        let (b, s, _) = u.dims3()?;
+        #[cfg(test)]
+        self.runs.fetch_add(2, Ordering::Relaxed);
         let (q_raw, k_raw) = if let Some((q_raw, k_raw)) =
             crate::models::zen6_nvfp4_fused::try_shared_nvfp4_pair(u, &*self.q, &*self.k)?
         {
@@ -661,6 +671,32 @@ impl Indexer {
         } else {
             (self.q.forward(u)?, self.k.forward(u)?)
         };
+        Ok((self.head(q_raw, cos_sin)?, k_raw))
+    }
+
+    /// Times either projection of this indexer has run.
+    #[cfg(test)]
+    pub(crate) fn runs(&self) -> usize {
+        self.runs.load(Ordering::Relaxed)
+    }
+
+    /// The raw keys `[B, S, dim]` of `u`.
+    pub(crate) fn keys(&self, u: &Tensor) -> Result<Tensor> {
+        #[cfg(test)]
+        self.runs.fetch_add(1, Ordering::Relaxed);
+        self.k.forward(u)
+    }
+
+    /// The queries [`Self::project`] returns.
+    pub(crate) fn queries(&self, u: &Tensor, cos_sin: &(Tensor, Tensor)) -> Result<Tensor> {
+        #[cfg(test)]
+        self.runs.fetch_add(1, Ordering::Relaxed);
+        self.head(self.q.forward(u)?, cos_sin)
+    }
+
+    /// Query rows `[B, S, heads·dim]` as the queries: normed in f32, rounded once and roped.
+    fn head(&self, q_raw: Tensor, cos_sin: &(Tensor, Tensor)) -> Result<Tensor> {
+        let (b, s, _) = q_raw.dims3()?;
         let q = q_raw
             .reshape((b, s, self.cfg.heads, self.cfg.dim))?
             .transpose(1, 2)?;
@@ -668,8 +704,7 @@ impl Indexer {
             .q_norm
             .forward(&q.to_dtype(DType::F32)?)?
             .to_dtype(q.dtype())?;
-        let q = rope(&normed, cos_sin)?.transpose(1, 2)?;
-        Ok((q, k_raw))
+        rope(&normed, cos_sin)?.transpose(1, 2)
     }
 
     /// Compressed keys `[G, dim]` of raw keys `[G·ratio, dim]` taken group by group: the f32

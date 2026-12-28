@@ -34,23 +34,23 @@ impl QuantMethod for GptqLayer {
     }
 
     fn dequantize_w(&self) -> Result<Tensor> {
-        todo!()
+        hanzo_ml::bail!("GPTQ dequantize_w is only supported on CUDA.")
     }
 
     fn forward_raw(&self, _a: &Tensor) -> Result<Tensor> {
-        todo!()
+        hanzo_ml::bail!("GPTQ forward_raw is only supported on CUDA.")
     }
 
     fn quantized_act_type(&self) -> Option<DType> {
-        todo!()
+        None
     }
 
     fn add_delta_w(&self, _delta: &Tensor) -> Result<Arc<dyn QuantMethod>> {
-        todo!()
+        hanzo_ml::bail!("GPTQ add_delta_w is only supported on CUDA.")
     }
 
     fn dtype_and_device(&self) -> (DType, hanzo_ml::Device) {
-        todo!()
+        (DType::F32, Device::Cpu)
     }
 
     fn apply_isq(
@@ -61,7 +61,7 @@ impl QuantMethod for GptqLayer {
         _imatrix_weight: Option<Vec<f32>>,
         _guard: QuantizeOntoGuard,
     ) -> Result<Arc<dyn QuantMethod>> {
-        todo!()
+        hanzo_ml::bail!("GPTQ apply_isq is only supported on CUDA.")
     }
 }
 
