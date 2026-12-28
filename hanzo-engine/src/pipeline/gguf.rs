@@ -29,11 +29,15 @@ use crate::pipeline::cuda_graph::{
 };
 use crate::pipeline::loaders::DeviceMappedModelLoader;
 #[cfg(feature = "metal")]
-use crate::pipeline::metal_graph::{metal_decode_graphs_enabled, zen6_metal_decode_graphs_enabled};
+use crate::pipeline::metal_graph::{
+    init_default_metal_graph_compute_budget, metal_decode_graphs_enabled,
+    zen6_metal_decode_graphs_enabled,
+};
 #[cfg(feature = "metal")]
 use crate::pipeline::metal_graph_gguf::{
     cleanup_gguf_metal_decode_graph, disable_gguf_metal_decode_graph,
-    try_gguf_metal_decode_graph_forward, GgufMetalDecodeGraphState, GgufMetalDecodeStep,
+    try_gguf_metal_decode_graph_forward, try_gguf_metal_decode_graph_unpaged_forward,
+    GgufMetalDecodeGraphState, GgufMetalDecodeStep, GgufMetalUnpagedDecodeStep,
 };
 #[cfg(feature = "rocm")]
 use crate::pipeline::rocm_graph::{
@@ -1435,14 +1439,17 @@ impl Loader for GGUFLoader {
             model.graph_single_seq_only(),
         );
         #[cfg(feature = "metal")]
-        info!(
-            "metal_decode_graph eligibility: model={} eligible={} enabled={} single_seq_only={}",
-            model.variant_name(),
-            pipeline_mapper.get_unique_devices().len() <= 1
-                && model.variant_supports_decode_graph_static(),
-            metal_decode_graphs_enabled(),
-            model.graph_single_seq_only(),
-        );
+        {
+            init_default_metal_graph_compute_budget();
+            info!(
+                "metal_decode_graph eligibility: model={} eligible={} enabled={} single_seq_only={}",
+                model.variant_name(),
+                pipeline_mapper.get_unique_devices().len() <= 1
+                    && model.variant_supports_decode_graph_static(),
+                metal_decode_graphs_enabled(),
+                model.graph_single_seq_only(),
+            );
+        }
         #[cfg(feature = "vulkan")]
         info!(
             "vulkan_decode_graph eligibility: model={} eligible={} enabled={} single_seq_only={}",
@@ -2947,6 +2954,76 @@ impl GGUFPipeline {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn try_unpaged_metal_decode_graph_forward(
+        &self,
+        input_ids: &Tensor,
+        prior: &[Vec<u32>],
+        seqlen_offsets: &[usize],
+        context_lens: &[(usize, usize)],
+        flash_meta: &FlashParams,
+        memory_scopes: &[crate::memory::RequestMemoryScope],
+        memory_snapshots: &[Option<Arc<crate::memory::OverlaySnapshot>>],
+        passes: &[usize],
+        adapter_skus: &[Option<String>],
+        latent_edits: &[Option<Arc<crate::latent_edit::LatentEditPlan>>],
+        latent_edit_recorders: &[Option<Arc<crate::latent_edit::LatentEditReceiptBuilder>>],
+    ) -> Result<Option<Tensor>, hanzo_ml::Error> {
+        let step = GgufMetalUnpagedDecodeStep {
+            input_ids,
+            seqlen_offsets,
+            context_lens,
+            model_supported: self.model_supports_decode_graph(),
+            draft_needs_target_hiddens: self.draft_needs_target_hiddens(),
+        };
+        try_gguf_metal_decode_graph_unpaged_forward(
+            &self.metal_decode_graph,
+            step,
+            &self.forward_telemetry,
+            || match self.model {
+                Model::Llama(ref m) => {
+                    m.forward(input_ids, seqlen_offsets, context_lens.to_vec(), None)
+                }
+                Model::Qwen(ref m) => {
+                    m.forward(input_ids, seqlen_offsets, context_lens.to_vec(), None)
+                }
+                Model::Qwen3(ref m) => m.forward(
+                    input_ids,
+                    seqlen_offsets,
+                    context_lens.to_vec(),
+                    flash_meta,
+                    None,
+                ),
+                Model::Qwen3MoE(ref m) => {
+                    m.forward(input_ids, seqlen_offsets, context_lens.to_vec(), None)
+                }
+                Model::Qwen35(ref m) => {
+                    m.forward(input_ids, seqlen_offsets, context_lens.to_vec(), None)
+                }
+                Model::Zen6(ref m) => m.forward_with_batch_memory_adapters_and_latent_edits(
+                    input_ids,
+                    prior,
+                    seqlen_offsets,
+                    context_lens.to_vec(),
+                    None,
+                    memory_scopes,
+                    memory_snapshots,
+                    passes,
+                    adapter_skus,
+                    latent_edits,
+                    latent_edit_recorders,
+                ),
+                Model::Deepseek2(ref m) => {
+                    m.forward(input_ids, seqlen_offsets, context_lens.to_vec(), None)
+                }
+                Model::Deepseek4(ref m) => {
+                    m.forward(input_ids, seqlen_offsets, context_lens.to_vec(), None)
+                }
+                _ => hanzo_ml::bail!("unpaged metal decode graph: unsupported model variant"),
+            },
+        )
+    }
+
     fn disable_metal_decode_graph(&self, err: &hanzo_ml::Error) {
         disable_gguf_metal_decode_graph(&self.metal_decode_graph, err);
     }
@@ -3662,13 +3739,13 @@ impl Pipeline for GGUFPipeline {
                 }
             }
         }
-        // Metal decode graph fast path. Reuses stable in-place device metadata buffers
-        // (and refreshes CPU mirror fields) for steady-state single-token decode; fails closed
-        // back to eager on any error so stale logits can never be returned.
+        // Metal decode graph fast path (paged stable-buffer replay + unpaged pipelined cap=64
+        // command-buffer batching); fails closed back to eager on any error so stale logits can
+        // never be returned.
         #[cfg(feature = "metal")]
         if !latent_edits.iter().any(Option::is_some) {
-            if let Some((ref kv_cache, meta)) = paged_attn_meta {
-                match self.try_metal_decode_graph_forward(
+            let graph_res = if let Some((ref kv_cache, meta)) = paged_attn_meta {
+                self.try_metal_decode_graph_forward(
                     &input_ids,
                     &prior,
                     &seqlen_offsets,
@@ -3679,17 +3756,32 @@ impl Pipeline for GGUFPipeline {
                     graph_memory_scope,
                     &passes,
                     &adapter_skus,
-                ) {
-                    Ok(Some(logits)) => {
-                        return if return_raw_logits {
-                            Ok(ForwardInputsResult::RawLogits { logits })
-                        } else {
-                            Ok(ForwardInputsResult::CausalGeneration { logits })
-                        };
-                    }
-                    Ok(None) => {}
-                    Err(err) => self.disable_metal_decode_graph(&err),
+                )
+            } else {
+                self.try_unpaged_metal_decode_graph_forward(
+                    &input_ids,
+                    &prior,
+                    &seqlen_offsets,
+                    &context_lens,
+                    &flash_meta,
+                    &memory_scopes,
+                    &memory_snapshots,
+                    &passes,
+                    &adapter_skus,
+                    &latent_edits,
+                    &latent_edit_recorders,
+                )
+            };
+            match graph_res {
+                Ok(Some(logits)) => {
+                    return if return_raw_logits {
+                        Ok(ForwardInputsResult::RawLogits { logits })
+                    } else {
+                        Ok(ForwardInputsResult::CausalGeneration { logits })
+                    };
                 }
+                Ok(None) => {}
+                Err(err) => self.disable_metal_decode_graph(&err),
             }
         }
         // Vulkan paged decode command-graph fast path (Zen 6 / Zen 7 / Zen 7 Mini, Llama,
