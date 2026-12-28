@@ -2792,6 +2792,14 @@ pub fn load_teacher_cache_for_start_layer(
     let raw = fs::read_to_string(&manifest_path)
         .with_context(|| format!("read {}", manifest_path.display()))?;
     let manifest: TeacherCacheManifest = serde_json::from_str(&raw)?;
+    if manifest.num_examples != manifest.examples.len() {
+        bail!(
+            "FAIL-CLOSED: teacher cache prompt count mismatch in {}: manifest.num_examples={} != examples.len()={}",
+            manifest_path.display(),
+            manifest.num_examples,
+            manifest.examples.len()
+        );
+    }
     let tensors = hanzo_ml::safetensors::load(
         cache_dir.join("teacher_logits.safetensors"),
         &Device::Cpu,
@@ -2950,6 +2958,80 @@ pub fn run_qat_training_loop(
     )
 }
 
+/// Fail-closed pre-flight guard for `--kl-beta > 0.0` before step 1 begins.
+///
+/// Ensures:
+/// 1. `kl_beta` is finite and non-negative.
+/// 2. When `kl_beta > 0.0`, at least one loaded teacher example has `use_kl == true`
+///    and no example sets `kl_lock == true` with `use_kl == false` (which would
+///    silently disable KL locking).
+pub fn validate_teacher_cache_kl_config(
+    examples: &[LoadedTeacherExample],
+    kl_beta: f64,
+) -> Result<()> {
+    if !kl_beta.is_finite() || kl_beta < 0.0 {
+        bail!("FAIL-CLOSED: --kl-beta must be finite and >= 0.0, got {kl_beta}");
+    }
+    if examples.is_empty() {
+        bail!("FAIL-CLOSED: teacher cache contains 0 examples");
+    }
+    if kl_beta > 0.0 {
+        let mut kl_enabled = 0usize;
+        for ex in examples {
+            if ex.meta.kl_lock && !ex.meta.use_kl {
+                bail!(
+                    "FAIL-CLOSED: teacher cache example '{}' sets kl_lock=true with use_kl=false; refusing to train with KL lock silently disabled",
+                    ex.meta.id
+                );
+            }
+            if ex.meta.use_kl {
+                kl_enabled += 1;
+            }
+        }
+        if kl_enabled == 0 {
+            bail!(
+                "FAIL-CLOSED: --kl-beta={kl_beta} > 0.0 but 0/{} teacher cache examples have use_kl=true; refusing to train with KL silently disabled",
+                examples.len()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Fail-closed runtime step guard for `--kl-beta > 0.0`:
+/// - Aborts immediately on ANY step if `step_kl` is non-finite (`NaN`/`Inf`).
+/// - Aborts immediately on step 1 (`step == 0`) if `step_kl == 0.0` (preventing
+///   silent `KL = 0.0` training collapse across an entire GPU run).
+/// - Aborts on any subsequent step where KL-enabled examples ran yet `step_kl == 0.0`.
+pub fn validate_step_kl_guard(
+    step: usize,
+    kl_beta: f64,
+    step_kl: f64,
+    batch_kl_examples: usize,
+) -> Result<()> {
+    if kl_beta <= 0.0 {
+        return Ok(());
+    }
+    if !step_kl.is_finite() {
+        bail!(
+            "FAIL-CLOSED: non-finite kl_loss ({step_kl}) at QAT step {} with --kl-beta={kl_beta}",
+            step + 1
+        );
+    }
+    if step == 0 && step_kl == 0.0 {
+        bail!(
+            "FAIL-CLOSED: kl_loss == 0.0 on step 1 with --kl-beta={kl_beta} > 0.0 (batch_kl_examples={batch_kl_examples}); aborting immediately instead of wasting GPU minutes with KL lock silently disabled"
+        );
+    }
+    if batch_kl_examples > 0 && step_kl == 0.0 {
+        bail!(
+            "FAIL-CLOSED: kl_loss == 0.0 at QAT step {} with --kl-beta={kl_beta} > 0.0 across {batch_kl_examples} KL-enabled example(s)",
+            step + 1
+        );
+    }
+    Ok(())
+}
+
 /// Core reusable QAT training step runner with explicit `head_chunk_tokens` micro-chunking for
 /// `head` + `lm_head` + loss backprop when `checkpoint == true`.
 #[allow(clippy::too_many_arguments)]
@@ -2975,6 +3057,7 @@ pub fn run_qat_training_loop_with_head_chunk(
     if vars.is_empty() {
         bail!("adapter has 0 trainable parameters — check --layers / --attention / --shared flags");
     }
+    validate_teacher_cache_kl_config(examples, kl_beta)?;
     let dev = vars[0].device().clone();
     let mut m_buf: Vec<Var> = Vec::with_capacity(vars.len());
     let mut v_buf: Vec<Var> = Vec::with_capacity(vars.len());
@@ -3006,6 +3089,11 @@ pub fn run_qat_training_loop_with_head_chunk(
         }
     };
     shuffle(&mut order, &mut next_u64);
+    if kl_beta > 0.0 && !order[..bs].iter().any(|&idx| examples[idx].meta.use_kl) {
+        if let Some(pos) = order.iter().position(|&idx| examples[idx].meta.use_kl) {
+            order.swap(0, pos);
+        }
+    }
 
     let mut cursor = 0usize;
     let mut initial_total_loss = 0.0f64;
@@ -3023,6 +3111,7 @@ pub fn run_qat_training_loop_with_head_chunk(
         let mut step_total = 0.0f64;
         let mut step_ce = 0.0f64;
         let mut step_kl = 0.0f64;
+        let mut batch_kl_examples = 0usize;
 
         for _ in 0..bs {
             if cursor >= n {
@@ -3031,6 +3120,9 @@ pub fn run_qat_training_loop_with_head_chunk(
             }
             let ex = &examples[order[cursor]];
             cursor += 1;
+            if ex.meta.use_kl {
+                batch_kl_examples += 1;
+            }
 
             let ce_cell = std::cell::Cell::new(0.0f64);
             let kl_cell = std::cell::Cell::new(0.0f64);
@@ -3134,6 +3226,7 @@ pub fn run_qat_training_loop_with_head_chunk(
         step_total *= inv_bs;
         step_ce *= inv_bs;
         step_kl *= inv_bs;
+        validate_step_kl_guard(step, kl_beta, step_kl, batch_kl_examples)?;
 
         let mut grads: Vec<Tensor> = Vec::with_capacity(vars.len());
         let mut sq_norm = 0.0f64;
@@ -3530,7 +3623,13 @@ pub fn run_growth_child_training_loop(
             arr.swap(i, j);
         }
     };
+    validate_teacher_cache_kl_config(examples, kl_beta)?;
     shuffle(&mut order, &mut next_u64);
+    if kl_beta > 0.0 && !order[..bs].iter().any(|&idx| examples[idx].meta.use_kl) {
+        if let Some(pos) = order.iter().position(|&idx| examples[idx].meta.use_kl) {
+            order.swap(0, pos);
+        }
+    }
 
     let mut cursor = 0usize;
     let mut initial_total_loss = 0.0f64;
@@ -3546,6 +3645,7 @@ pub fn run_growth_child_training_loop(
         let mut step_total = 0.0f64;
         let mut step_ce = 0.0f64;
         let mut step_kl = 0.0f64;
+        let mut batch_kl_examples = 0usize;
 
         for _ in 0..bs {
             if cursor >= n {
@@ -3554,6 +3654,9 @@ pub fn run_growth_child_training_loop(
             }
             let ex = &examples[order[cursor]];
             cursor += 1;
+            if ex.meta.use_kl {
+                batch_kl_examples += 1;
+            }
 
             let ce_cell = std::cell::Cell::new(0.0f64);
             let kl_cell = std::cell::Cell::new(0.0f64);
@@ -3658,6 +3761,7 @@ pub fn run_growth_child_training_loop(
         step_total *= inv_bs;
         step_ce *= inv_bs;
         step_kl *= inv_bs;
+        validate_step_kl_guard(step, kl_beta, step_kl, batch_kl_examples)?;
 
         let mut grads: Vec<Tensor> = Vec::with_capacity(vars.len());
         let mut sq_norm = 0.0f64;
