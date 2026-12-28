@@ -1211,11 +1211,11 @@ impl Loader for GGUFLoader {
         // Atomic physical-memory admission BEFORE allocating GPU weight tensors (prevents
         // concurrent/duplicate model loads from exhausting unified RAM; deduplicates MAP_SHARED
         // host-resident PLE GGUF inodes already opened by peer processes; swap excluded).
-        let admission_lease = crate::utils::memory_admission::ScopedLoadLease::acquire_for_files(
+        let admission_lease = crate::utils::memory_admission::ScopedLoadLease::acquire(
             device,
             &model_name_for_admission,
             &weight_filenames,
-            0,
+            None,
         )?;
 
         // Config into model:

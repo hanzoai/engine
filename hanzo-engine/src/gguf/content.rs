@@ -77,8 +77,13 @@ fn parse_gguf_value(value: &Value) -> String {
 /// -- AND named `*_exps` (`ffn_{gate,up,down}_exps`). The name guard matters: split-MLA attention
 /// weights (`attn_k_b` / `attn_v_b`) are ALSO rank-3 but are dense, always-active, and dequantized
 /// whole at load, so rank alone would misclassify them as streamable and break their load.
-fn is_routed_expert_bank(name: &str, dims: usize) -> bool {
+pub(crate) fn is_routed_expert_bank(name: &str, dims: usize) -> bool {
     dims == 3 && name.contains("_exps")
+}
+
+/// The size of a tensor in the file.
+pub(crate) fn tensor_bytes(info: &gguf_file::TensorInfo) -> usize {
+    info.shape.elem_count() / info.ggml_dtype.block_size() * info.ggml_dtype.type_size()
 }
 
 // Internal invariant: contents and readers must be paired.
@@ -285,8 +290,7 @@ impl<'a, R: std::io::Seek + std::io::Read> Content<'a, R> {
                     if streaming && is_routed_expert_bank(name, info.shape.dims().len()) {
                         continue;
                     }
-                    total += info.shape.elem_count() / info.ggml_dtype.block_size()
-                        * info.ggml_dtype.type_size();
+                    total += tensor_bytes(info);
                 }
             }
         }

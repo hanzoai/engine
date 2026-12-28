@@ -896,6 +896,16 @@ impl AfqTable {
     }
 }
 
+/// The table of a GGUF checkpoint.
+const TABLE: &str = "per_layer_token_embd.weight";
+
+/// Whether a checkpoint tensor is part of an n-gram table: [`TABLE`] in a GGUF, the
+/// `ngram_embedding` tensors in safetensors. A table is never loaded. Its rows are read from a map
+/// of the file, so the pages it touches are page cache, which the kernel takes back when it needs to.
+pub(crate) fn is_table(name: &str) -> bool {
+    name == TABLE || name.split('.').any(|part| part == "ngram_embedding")
+}
+
 /// The table rows the hash picks from.
 pub(crate) enum Table {
     /// `per_layer_token_embd`, (rows, width), shared across models via `Weak<QTensor>`.
@@ -1011,11 +1021,11 @@ impl Ngram {
         eps: f64,
         dev: &Device,
     ) -> Result<Self> {
-        let ple_range = ct.tensor_mmap_range("per_layer_token_embd.weight");
+        let ple_range = ct.tensor_mmap_range(TABLE);
         if let Some((ref map, first, end)) = ple_range {
-            advise_ple_mmap_resident(map, first, end, "per_layer_token_embd.weight");
+            advise_ple_mmap_resident(map, first, end, TABLE);
         }
-        let table = ct.tensor_shared("per_layer_token_embd.weight", &Device::Cpu)?;
+        let table = ct.tensor_shared(TABLE, &Device::Cpu)?;
         let (rows, head_width) = table.shape().dims2()?;
         let row_bytes = (head_width / table.dtype().block_size()) * table.dtype().type_size();
         let ple_mmap = ple_range.map(|(map, first, _)| (map, first, row_bytes));

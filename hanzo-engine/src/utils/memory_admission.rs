@@ -25,9 +25,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use hanzo_ml::quantized::gguf_file;
 use hanzo_ml::Device;
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
+
+use crate::gguf::{is_routed_expert_bank, tensor_bytes};
+use crate::models::ngram::is_table;
 
 const GIB: usize = 1024 * 1024 * 1024;
 const MIB: usize = 1024 * 1024;
@@ -39,11 +43,6 @@ pub const LARGE_MODEL_THRESHOLD_BYTES: usize = 8 * GIB;
 
 /// Default runtime/activation overhead added to each admitted model's weight + KV reservation.
 pub const DEFAULT_RUNTIME_OVERHEAD_BYTES: usize = 2 * GIB;
-
-/// Conservative resident working-set estimate for demand-paged SSD-mmapped PLE tables
-/// (`*-ple-*.gguf`, `ple-*.safetensors`). Host `MAP_SHARED` PLE tables are never wired wholesale
-/// into GPU RAM; active touched pages are ~0.2 GiB rather than the full ~20 GiB on-disk file.
-pub const PLE_MMAP_RESIDENT_ESTIMATE_BYTES: usize = 256 * MIB;
 
 /// Minimum infrastructure reserve enforced on >=16 GiB unified-memory hosts so an environment
 /// override cannot silently zero out OS/database headroom.
@@ -307,6 +306,14 @@ impl AdmissionPolicy {
             max_concurrent_large_models,
         }
     }
+
+    /// The same policy with the budget held to `ceiling`.
+    fn within(mut self, ceiling: Option<usize>) -> Self {
+        if let Some(c) = ceiling {
+            self.host_budget_bytes = self.host_budget_bytes.min(c);
+        }
+        self
+    }
 }
 
 /// Backing file identity for a `MAP_SHARED`-mmapped host weight file (e.g. a shared
@@ -361,6 +368,9 @@ pub struct AdmissionLedgerFile {
     pub host_total_bytes: usize,
     pub host_budget_bytes: usize,
     pub infra_reserve_bytes: usize,
+    /// The most memory the owner lets engines on this node reserve together, written by `hanzod`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ceiling_bytes: Option<usize>,
     pub leases: Vec<MemoryLeaseRecord>,
 }
 
@@ -1243,6 +1253,7 @@ impl AdmissionController {
     {
         let _guard = FlockGuard::lock(&self.ledger_path)?;
         let mut ledger = self.read_ledger_unlocked();
+        let policy = policy.within(ledger.ceiling_bytes);
         Self::reap_dead_leases(&mut ledger.leases, alive_fn);
 
         let prior_self = ledger
@@ -1487,6 +1498,7 @@ impl AdmissionController {
     {
         let _guard = FlockGuard::lock(&self.ledger_path)?;
         let mut ledger = self.read_ledger_unlocked();
+        let policy = policy.within(ledger.ceiling_bytes);
         Self::reap_dead_leases(&mut ledger.leases, alive_fn);
 
         let peer_summary = summarize_peer_leases(
@@ -1533,9 +1545,9 @@ impl AdmissionController {
     /// Returns a live snapshot of physical memory, policy, and active reservations.
     pub fn snapshot(&self) -> anyhow::Result<AdmissionSnapshot> {
         let phys = PhysicalMemory::read_host()?;
-        let policy = AdmissionPolicy::for_host(phys);
         let _guard = FlockGuard::lock(&self.ledger_path)?;
         let mut ledger = self.read_ledger_unlocked();
+        let policy = AdmissionPolicy::for_host(phys).within(ledger.ceiling_bytes);
         Self::reap_dead_leases(&mut ledger.leases, is_pid_alive);
         let reserved_total_bytes = ledger
             .leases
@@ -1628,64 +1640,6 @@ fn process_leases() -> &'static Mutex<ActiveProcessLeases> {
     })
 }
 
-/// Sums the on-disk size in bytes of model weight files.
-pub fn sum_weight_file_bytes(paths: &[PathBuf]) -> usize {
-    paths
-        .iter()
-        .filter_map(|p| fs::metadata(p).ok().map(|m| m.len() as usize))
-        .fold(0usize, usize::saturating_add)
-}
-
-/// Returns `true` for host-resident `MAP_SHARED`-mmapped PLE shards (`*-ple-*.gguf`,
-/// `*_ple_*.gguf`, `ple-*.safetensors`, `ple_*.safetensors`, `*_ple.safetensors`) OR any
-/// `.safetensors` shard whose header declares `ngram_embedding` (such as NVFP4's
-/// `model-00001-of-00011.safetensors` 20.48 GiB FP8 PLE table) whose pages are
-/// demand-paged from SSD and deduplicated by `(dev, ino)` across co-resident models/processes.
-pub(crate) fn is_shared_ple_file(path: &Path) -> bool {
-    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
-        return false;
-    };
-    let lower = name.to_ascii_lowercase();
-    if lower.ends_with(".gguf") {
-        lower.contains("-ple-") || lower.contains("_ple_") || lower.starts_with("ple-")
-    } else if lower.ends_with(".safetensors") {
-        lower.starts_with("ple-")
-            || lower.starts_with("ple_")
-            || lower.contains("-ple-")
-            || lower.contains("_ple_")
-            || lower.ends_with("_ple.safetensors")
-            || lower.ends_with("-ple.safetensors")
-            || safetensors_header_is_ple(path)
-    } else {
-        false
-    }
-}
-
-/// Inspects a `.safetensors` file's JSON header (8-byte LE length prefix) for
-/// `"ngram_embedding"` (the FP8 PLE table in `model-00001-of-00011.safetensors`).
-fn safetensors_header_is_ple(path: &Path) -> bool {
-    use std::io::Read;
-    let Ok(mut f) = fs::File::open(path) else {
-        return false;
-    };
-    let mut len_buf = [0u8; 8];
-    if f.read_exact(&mut len_buf).is_err() {
-        return false;
-    }
-    let header_len = u64::from_le_bytes(len_buf);
-    if header_len == 0 || header_len > 16 * 1024 * 1024 {
-        return false;
-    }
-    let to_read = (header_len as usize).min(512 * 1024);
-    let mut buf = vec![0u8; to_read];
-    if f.read_exact(&mut buf).is_err() {
-        return false;
-    }
-    std::str::from_utf8(&buf)
-        .map(|s| s.contains("ngram_embedding"))
-        .unwrap_or(false)
-}
-
 /// Conservative post-ISQ weight footprint multiplier for unquantized BF16/F16 `.safetensors`
 /// shards quantized on load (`--isq q8_0`, `q4k`, etc.). Keeps a 15% unquantized floor for
 /// embeddings, `lm_head`, norms, and routers while dividing the remaining 85% by
@@ -1695,61 +1649,117 @@ pub fn isq_weight_ratio(isq: hanzo_quant::IsqType) -> f64 {
     (0.15 + 0.85 / pack).min(1.0)
 }
 
-/// Splits model weight files into private wired bytes vs. inode-deduplicated shared weight files:
-/// - Host-mmapped PLE files (`*-ple-*.gguf`, `ple-*.safetensors`, etc.) are demand-paged from SSD
-///   and capped at [`PLE_MMAP_RESIDENT_ESTIMATE_BYTES`] on first open (0 on duplicate inodes).
-/// - Regular `.safetensors` / `.gguf` shards record their `(dev, ino, bytes)` in `shared_inodes`
-///   so hardlinked or identical checkpoint shards shared via `ResidentRegistry` / `hanzo_ml::resident`
-///   are charged once on first load and 0 on subsequent co-resident models.
-pub fn classify_weight_files(paths: &[PathBuf]) -> WeightFootprint {
-    classify_weight_files_with_isq(paths, None)
+/// The tensors of one weight file that take memory, by what holds them.
+#[derive(Default)]
+struct Held {
+    /// Loaded whole.
+    loaded: usize,
+    /// Routed-expert banks of a GGUF, which streaming leaves on disk behind a cache.
+    experts: usize,
 }
 
-/// Variant of [`classify_weight_files`] that applies [`isq_weight_ratio`] to non-PLE,
-/// non-GGUF weight shards when in-situ quantization (`--isq`) quantizes weights on load.
+impl Held {
+    /// Read from the file's header, with the rules the loaders place tensors by.
+    fn read(path: &Path) -> anyhow::Result<Self> {
+        let mut held = Self::default();
+        if is_gguf(path) {
+            let (content, _) = gguf_file::Content::read_mmap(path)?;
+            for (name, info) in &content.tensor_infos {
+                if is_table(name) {
+                    continue;
+                }
+                if is_routed_expert_bank(name, info.shape.dims().len()) {
+                    held.experts += tensor_bytes(info);
+                } else {
+                    held.loaded += tensor_bytes(info);
+                }
+            }
+        } else {
+            let map = unsafe { memmap2::Mmap::map(&File::open(path)?)? };
+            let (_, header) = safetensors::SafeTensors::read_metadata(&map)?;
+            for (name, info) in header.tensors() {
+                if !is_table(&name) {
+                    held.loaded += info.data_offsets.1 - info.data_offsets.0;
+                }
+            }
+        }
+        Ok(held)
+    }
+}
+
+fn is_gguf(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+}
+
+/// The bytes the expert cache is given, or `None` when experts are loaded whole. A cache with no
+/// budget sizes itself to what is free once the rest of the model is loaded, so it is given nothing.
+fn expert_cache() -> Option<usize> {
+    use hanzo_ml::quantized::expert_stream::{budget_bytes, enabled};
+    enabled().then(|| budget_bytes().map_or(0, |b| usize::try_from(b).unwrap_or(usize::MAX)))
+}
+
+/// What `paths` take from memory once loaded:
+///
+/// - an n-gram table takes nothing ([`is_table`]);
+/// - the routed experts of a GGUF take the cache that streams them, when there is one, and never
+///   more than their own size;
+/// - every other tensor takes its size in the file, scaled by [`isq_weight_ratio`] when a
+///   safetensors file is quantized as it loads.
+///
+/// A file whose header does not parse counts whole. Each inode is counted once, and by inode, so
+/// shards that several models share are charged to the first.
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-pub fn classify_weight_files_with_isq(
+pub fn weight_footprint(
     paths: &[PathBuf],
     in_situ_quant: Option<hanzo_quant::IsqType>,
+    expert_cache: Option<usize>,
 ) -> WeightFootprint {
-    let isq_ratio = in_situ_quant.map(isq_weight_ratio);
     let mut footprint = WeightFootprint::default();
-    let mut seen_shared: std::collections::HashSet<(u64, u64)> = std::collections::HashSet::new();
-    for p in paths {
-        let Ok(meta) = fs::metadata(p) else {
+    let mut experts = 0usize;
+    #[cfg(unix)]
+    let mut seen = std::collections::HashSet::new();
+    for path in paths {
+        let Ok(meta) = fs::metadata(path) else {
             continue;
-        };
-        let raw_bytes = meta.len() as usize;
-        let is_ple = is_shared_ple_file(p);
-        let is_gguf = p
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("gguf"));
-        let charge_bytes = if is_ple {
-            raw_bytes.min(PLE_MMAP_RESIDENT_ESTIMATE_BYTES)
-        } else if let (false, Some(ratio)) = (is_gguf, isq_ratio) {
-            ((raw_bytes as f64) * ratio).ceil() as usize
-        } else {
-            raw_bytes
         };
         #[cfg(unix)]
-        {
+        let (dev, ino) = {
             use std::os::unix::fs::MetadataExt;
-            let key = (meta.dev(), meta.ino());
-            if seen_shared.insert(key) {
-                footprint.shared_inodes.push(SharedWeightInode {
-                    dev: key.0,
-                    ino: key.1,
-                    bytes: charge_bytes,
-                });
-            }
+            (meta.dev(), meta.ino())
+        };
+        #[cfg(unix)]
+        if !seen.insert((dev, ino)) {
             continue;
         }
+        let held = Held::read(path).unwrap_or_else(|e| {
+            warn!("counting {} whole: {e}", path.display());
+            Held {
+                loaded: meta.len() as usize,
+                experts: 0,
+            }
+        });
+        let mut bytes = held.loaded;
+        if expert_cache.is_some() {
+            experts = experts.saturating_add(held.experts);
+        } else {
+            bytes = bytes.saturating_add(held.experts);
+        }
+        if let (false, Some(isq)) = (is_gguf(path), in_situ_quant) {
+            bytes = (bytes as f64 * isq_weight_ratio(isq)).ceil() as usize;
+        }
+        #[cfg(unix)]
+        footprint
+            .shared_inodes
+            .push(SharedWeightInode { dev, ino, bytes });
         #[cfg(not(unix))]
         {
-            footprint.private_bytes = footprint.private_bytes.saturating_add(charge_bytes);
+            footprint.private_bytes = footprint.private_bytes.saturating_add(bytes);
         }
     }
+    footprint.private_bytes = footprint
+        .private_bytes
+        .saturating_add(experts.min(expert_cache.unwrap_or(0)));
     footprint
 }
 
@@ -1801,7 +1811,7 @@ pub fn probe_unified_memory_headroom(
     if !is_unified_memory_device(device) {
         return Ok(None);
     }
-    let footprint = classify_weight_files_with_isq(primary_weight_paths, in_situ_quant);
+    let footprint = weight_footprint(primary_weight_paths, in_situ_quant, expert_cache());
     let controller = AdmissionController::default_host();
     Ok(Some(controller.unified_memory_headroom(
         &footprint,
@@ -1809,37 +1819,21 @@ pub fn probe_unified_memory_headroom(
     )?))
 }
 
-/// Acquires an atomic unified-memory admission lease BEFORE GPU weight allocation starts.
+/// Acquires an atomic unified-memory admission lease BEFORE GPU weight allocation starts, charging
+/// a shared inode only when no live peer lease on this host already holds it.
 ///
 /// No-op (`Ok(None)`) on discrete-VRAM GPUs (where dedicated VRAM is isolated from system RAM).
 /// On unified-memory devices, enforces physical RAM + cross-process ledger ceilings unconditionally.
-pub fn admit_model_load(
+fn admit_model_load(
     device: &Device,
     model_id: &str,
-    weights_bytes: usize,
-    initial_kv_bytes: usize,
-) -> anyhow::Result<Option<Arc<AdmissionGuard>>> {
-    admit_model_load_with_shared(
-        device,
-        model_id,
-        weights_bytes,
-        Vec::new(),
-        initial_kv_bytes,
-    )
-}
-
-/// Variant of [`admit_model_load`] that deduplicates `MAP_SHARED` weight inodes already resident
-/// in live peer leases on the same host.
-pub fn admit_model_load_with_shared(
-    device: &Device,
-    model_id: &str,
-    private_weights_bytes: usize,
-    shared_inodes: Vec<SharedWeightInode>,
-    initial_kv_bytes: usize,
+    paths: &[PathBuf],
+    in_situ_quant: Option<hanzo_quant::IsqType>,
 ) -> anyhow::Result<Option<Arc<AdmissionGuard>>> {
     if !is_unified_memory_device(device) {
         return Ok(None);
     }
+    let footprint = weight_footprint(paths, in_situ_quant, expert_cache());
     let controller = AdmissionController::default_host();
     let lease_id = format!(
         "pid-{}-{}-{}",
@@ -1850,9 +1844,9 @@ pub fn admit_model_load_with_shared(
     let rec = controller.acquire_with_shared_inodes(
         lease_id.clone(),
         model_id.to_string(),
-        private_weights_bytes,
-        shared_inodes,
-        initial_kv_bytes,
+        footprint.private_bytes,
+        footprint.shared_inodes,
+        0,
         DEFAULT_RUNTIME_OVERHEAD_BYTES,
     )?;
     info!(
@@ -1934,56 +1928,15 @@ pub struct ScopedLoadLease {
 }
 
 impl ScopedLoadLease {
+    /// Acquires a unified-memory lease for what a set of weight files takes ([`weight_footprint`]).
     pub fn acquire(
-        device: &Device,
-        model_id: &str,
-        weights_bytes: usize,
-        initial_kv_bytes: usize,
-    ) -> anyhow::Result<Self> {
-        let guard = admit_model_load(device, model_id, weights_bytes, initial_kv_bytes)?;
-        Ok(Self {
-            guard,
-            committed: false,
-        })
-    }
-
-    /// Acquires a unified-memory lease for a set of weight files, deduplicating `MAP_SHARED`
-    /// host-resident PLE GGUF inodes already opened by live peer leases on the same host.
-    pub fn acquire_for_files(
-        device: &Device,
-        model_id: &str,
-        paths: &[PathBuf],
-        initial_kv_bytes: usize,
-    ) -> anyhow::Result<Self> {
-        Self::acquire_for_files_with_isq(device, model_id, paths, None, initial_kv_bytes)
-    }
-
-    /// Acquires a unified-memory lease for a set of weight files, applying conservative ISQ
-    /// compression scaling when `in_situ_quant` quantizes unquantized `.safetensors` on load.
-    pub fn acquire_for_files_with_isq(
         device: &Device,
         model_id: &str,
         paths: &[PathBuf],
         in_situ_quant: Option<hanzo_quant::IsqType>,
-        initial_kv_bytes: usize,
     ) -> anyhow::Result<Self> {
-        let mut footprint = classify_weight_files_with_isq(paths, in_situ_quant);
-        if hanzo_ml::quantized::expert_stream::enabled() {
-            const DENSE_CORE_SLACK: u64 = 2 * 1024 * 1024 * 1024;
-            let cache_budget = hanzo_ml::quantized::expert_stream::budget_bytes()
-                .unwrap_or(2 * 1024 * 1024 * 1024);
-            let bounded = cache_budget.saturating_add(DENSE_CORE_SLACK) as usize;
-            footprint.private_bytes = footprint.private_bytes.min(bounded);
-        }
-        let guard = admit_model_load_with_shared(
-            device,
-            model_id,
-            footprint.private_bytes,
-            footprint.shared_inodes,
-            initial_kv_bytes,
-        )?;
         Ok(Self {
-            guard,
+            guard: admit_model_load(device, model_id, paths, in_situ_quant)?,
             committed: false,
         })
     }
@@ -2688,10 +2641,10 @@ drm-memory-gtt:\t29410208 KiB
     fn same_pid_four_model_zen7_admits_under_dgx_budget_while_blocking_rival_pid() {
         // Reproduces DGX GB10 (97.35 GiB budget, max_concurrent_large_models=1) serving all 4
         // Zen 7 models inside ONE `from-config` PID:
-        //   1) zen7 base (23.4 GiB NVFP4 + 256 MiB demand-paged PLE + 4 GiB KV + 2 GiB overhead)
+        //   1) zen7 base (24 GiB of its own + a 256 MiB shared file + 4 GiB KV + 2 GiB overhead)
         //   2) zen7-coder SwitchLinear adapter (1.9 GiB, 0 KV, 0 overhead)
         //   3) zen7-cyber SwitchLinear adapter (241 MiB, 0 KV, 0 overhead)
-        //   4) zen7-mini (12.3 GiB weights + SAME PLE inode deduplicated to 0 + 2 GiB KV + 2 GiB overhead)
+        //   4) zen7-mini (12.3 GiB weights + the SAME file, deduplicated to 0 + 2 GiB KV + 2 GiB overhead)
         let path = temp_ledger("same-pid-4model-zen7");
         let ctrl = AdmissionController::with_path(path.clone());
         let policy = AdmissionPolicy {
@@ -2703,7 +2656,7 @@ drm-memory-gtt:\t29410208 KiB
         let ple_inode = SharedWeightInode {
             dev: 103,
             ino: 77001,
-            bytes: PLE_MMAP_RESIDENT_ESTIMATE_BYTES,
+            bytes: 256 * MIB,
         };
 
         let zen7 = ctrl
@@ -2846,131 +2799,214 @@ drm-memory-gtt:\t29410208 KiB
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 
+    const FP8_TABLE: &str = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding";
+
+    /// A safetensors file holding byte tensors of the sizes given: the header is real, the data a
+    /// hole, so a checkpoint of any size costs no disk.
+    fn checkpoint(path: &Path, tensors: &[(&str, usize)]) {
+        let (mut at, mut header) = (0usize, serde_json::Map::new());
+        for (name, bytes) in tensors {
+            header.insert(
+                (*name).to_string(),
+                serde_json::json!({ "dtype": "U8", "shape": [bytes], "data_offsets": [at, at + bytes] }),
+            );
+            at += bytes;
+        }
+        let header = serde_json::to_vec(&header).unwrap();
+        let mut f = File::create(path).unwrap();
+        f.write_all(&(header.len() as u64).to_le_bytes()).unwrap();
+        f.write_all(&header).unwrap();
+        f.set_len((8 + header.len() + at) as u64).unwrap();
+    }
+
+    /// A GGUF of zeroed f32 tensors.
+    fn gguf(path: &Path, tensors: &[(&str, &[usize])]) {
+        use hanzo_ml::quantized::{GgmlDType, QTensor};
+        let made: Vec<_> = tensors
+            .iter()
+            .map(|(name, dims)| {
+                let zeros = hanzo_ml::Tensor::zeros(*dims, hanzo_ml::DType::F32, &Device::Cpu).unwrap();
+                (*name, QTensor::quantize(&zeros, GgmlDType::F32).unwrap())
+            })
+            .collect();
+        let refs: Vec<_> = made.iter().map(|(n, t)| (*n, t)).collect();
+        gguf_file::write(&mut File::create(path).unwrap(), &[], &refs).unwrap();
+    }
+
     #[cfg(unix)]
     #[test]
-    fn classify_weight_files_caps_mmap_ple_and_dedups_hardlinked_shards() {
-        let dir =
-            std::env::temp_dir().join(format!("hanzo-classify-weights-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        let dir_a = dir.join("base");
-        let dir_b = dir.join("variant");
-        fs::create_dir_all(&dir_a).unwrap();
-        fs::create_dir_all(&dir_b).unwrap();
-
-        let shared_shard = dir_a.join("model-00001-of-00002.safetensors");
-        let ple_shard = dir_a.join("ple-00000-of-00001.safetensors");
-        let unique_shard = dir_b.join("model-00002-of-00002.safetensors");
-        let linked_shard = dir_b.join("model-00001-of-00002.safetensors");
-
-        // Sparse files avoid actual disk space while giving exact metadata lengths.
-        File::create(&shared_shard)
-            .unwrap()
-            .set_len((10 * GIB) as u64)
-            .unwrap();
-        File::create(&ple_shard)
-            .unwrap()
-            .set_len((20 * GIB) as u64)
-            .unwrap();
-        File::create(&unique_shard)
-            .unwrap()
-            .set_len((2 * GIB) as u64)
-            .unwrap();
-        fs::hard_link(&shared_shard, &linked_shard).unwrap();
-
-        let fp_a = classify_weight_files(&[shared_shard.clone(), ple_shard.clone()]);
-        assert_eq!(fp_a.private_bytes, 0);
-        // 10 GiB wired shard + 256 MiB capped demand-paged PLE (NOT 20 GiB!).
-        assert_eq!(
-            fp_a.total_bytes(),
-            10 * GIB + PLE_MMAP_RESIDENT_ESTIMATE_BYTES
+    fn a_table_takes_nothing_and_a_hardlinked_shard_is_charged_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let base = dir.join("model-00001-of-00002.safetensors");
+        let table = dir.join("model-00002-of-00002.safetensors");
+        let unique = dir.join("variant.safetensors");
+        let linked = dir.join("linked.safetensors");
+        checkpoint(&base, &[("model.norm.weight", 10 * GIB)]);
+        // The table shares its file with a tensor that is loaded.
+        checkpoint(
+            &table,
+            &[
+                (&format!("{FP8_TABLE}.shard_0.weight"), 19 * GIB),
+                (&format!("{FP8_TABLE}.weight_scale"), MIB),
+                ("model.language_model.layers.1.ple.key_proj.weight", GIB),
+            ],
         );
+        checkpoint(&unique, &[("lm_head.weight", 2 * GIB)]);
+        fs::hard_link(&base, &linked).unwrap();
 
-        let path = dir.join("ledger.json");
-        let ctrl = AdmissionController::with_path(path);
+        let first = weight_footprint(&[base, table.clone()], None, None);
+        assert_eq!(first.total_bytes(), 11 * GIB);
+
+        let ctrl = AdmissionController::with_path(dir.join("ledger.json"));
         let policy = AdmissionPolicy {
             infra_reserve_bytes: 16 * GIB,
             host_budget_bytes: 96 * GIB,
             max_concurrent_large_models: 1,
         };
-        let rec_a = ctrl
-            .acquire_with_probes_and_shared(
-                "base".into(),
+        let admit = |id: &str, fp: WeightFootprint, available: usize, rss: usize| {
+            ctrl.acquire_with_probes_and_shared(
+                id.into(),
                 7001,
                 Some(1),
-                "zen7".into(),
-                fp_a.private_bytes,
-                fp_a.shared_inodes,
+                id.into(),
+                fp.private_bytes,
+                fp.shared_inodes,
                 0,
                 DEFAULT_RUNTIME_OVERHEAD_BYTES,
+                dgx_gb10_phys(available, 0),
+                policy,
+                |_, _| true,
+                |_| rss,
+                |_| Vec::new(),
+            )
+            .unwrap()
+        };
+        let one = admit("zen7", first, 90, 0);
+        assert_eq!(one.weights_bytes, 11 * GIB);
+        let second = weight_footprint(&[linked, table, unique], None, None);
+        assert_eq!(admit("variant", second, 78, one.total_bytes).weights_bytes, 2 * GIB);
+    }
+
+    #[test]
+    fn every_table_format_stays_on_disk() {
+        let tmp = tempfile::tempdir().unwrap();
+        let afq = tmp.path().join("afq.safetensors");
+        let head = "model.layers.1.ple.ple_embedding.ngram_embedding.0";
+        checkpoint(
+            &afq,
+            &[
+                (&format!("{head}.weight"), GIB),
+                (&format!("{head}.scales"), MIB),
+                (&format!("{head}.biases"), MIB),
+                ("model.embed_tokens.weight", 3 * MIB),
+            ],
+        );
+        assert_eq!(weight_footprint(&[afq], None, None).total_bytes(), 3 * MIB);
+
+        let ple = tmp.path().join("table.gguf");
+        gguf(&ple, &[("per_layer_token_embd.weight", &[64, 32])]);
+        assert_eq!(weight_footprint(&[ple], None, None).total_bytes(), 0);
+    }
+
+    #[test]
+    fn streamed_experts_are_charged_their_cache() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("moe.gguf");
+        gguf(
+            &path,
+            &[
+                ("blk.0.ffn_up_exps.weight", &[8, 16, 32]),
+                ("blk.0.attn_k_b.weight", &[4, 4, 4]),
+                ("output.weight", &[16, 16]),
+            ],
+        );
+        let (experts, rest) = (8 * 16 * 32 * 4, (64 + 256) * 4);
+        let held = |cache| weight_footprint(&[path.clone()], None, cache).total_bytes();
+        assert_eq!(held(None), experts + rest);
+        assert_eq!(held(Some(0)), rest);
+        assert_eq!(held(Some(1000)), rest + 1000);
+        assert_eq!(held(Some(GIB)), experts + rest);
+    }
+
+    #[test]
+    #[ignore = "reads the headers of the Zen 7 release under /data/models"]
+    fn a_zen7_release_is_charged_everything_but_its_table() {
+        let models = Path::new("/data/models");
+        let size = |p: &Path| to_gib(fs::metadata(p).unwrap().len() as usize);
+        let held = |paths: &[PathBuf], cache| {
+            to_gib(weight_footprint(paths, None, cache).total_bytes())
+        };
+
+        // The first shard of the NVFP4 release is the table and nothing else.
+        let nvfp4 = models.join("zen7-35b-a3b-v2g-hardortho-a085-nvfp4-clean");
+        let shards = collect_local_weight_paths(&nvfp4);
+        let table = nvfp4.join("model-00001-of-00011.safetensors");
+        assert!(size(&table) > 19.0);
+        let rest: f64 = shards.iter().filter(|p| **p != table).map(|p| size(p)).sum();
+        let whole = held(&shards, None);
+        println!("nvfp4: {whole:.2} GiB held, {:.2} on disk", size(&table));
+        assert!((whole - rest).abs() < 0.1, "{whole} vs {rest}");
+
+        let mini = models.join("release-v2g-canonical/zen7-mini-35b-a3b-gguf");
+        let main = mini.join("Zen7-Mini-35B-A3B-PTQ1_0.gguf");
+        let ple = mini.join("Zen7-Mini-35B-A3B-PLE-Q4_0.gguf");
+        let files = [main.clone(), ple.clone()];
+        let (whole, streamed) = (held(&files, None), held(&files, Some(2 * GIB)));
+        println!("mini: {whole:.2} GiB held, {streamed:.2} with a 2 GiB cache, {:.2} on disk", size(&ple));
+        assert!((whole - size(&main)).abs() < 0.1);
+        assert!((streamed - held(&files, Some(0)) - 2.0).abs() < 0.01);
+        assert!(streamed < whole);
+    }
+
+    #[test]
+    fn a_file_that_does_not_parse_counts_whole() {
+        let tmp = tempfile::tempdir().unwrap();
+        for name in ["torn.safetensors", "torn.gguf"] {
+            let path = tmp.path().join(name);
+            File::create(&path).unwrap().set_len(GIB as u64).unwrap();
+            assert_eq!(weight_footprint(&[path], None, None).total_bytes(), GIB, "{name}");
+        }
+    }
+
+    #[test]
+    fn the_owners_ceiling_on_the_ledger_binds_every_engine() {
+        let path = temp_ledger("ceiling");
+        let ctrl = AdmissionController::with_path(path.clone());
+        let policy = AdmissionPolicy {
+            infra_reserve_bytes: 8 * GIB,
+            host_budget_bytes: 96 * GIB,
+            max_concurrent_large_models: 1,
+        };
+        let admit = |id: &str| {
+            ctrl.acquire_with_probes(
+                id.into(),
+                41,
+                None,
+                id.into(),
+                20 * GIB,
+                0,
+                0,
                 dgx_gb10_phys(90, 0),
                 policy,
                 |_, _| true,
                 |_| 0,
-                |_| Vec::new(),
             )
-            .expect("base model must admit");
-        assert_eq!(
-            rec_a.weights_bytes,
-            10 * GIB + PLE_MMAP_RESIDENT_ESTIMATE_BYTES
-        );
-
-        // Variant model shares hardlinked 10 GiB shard + 20 GiB PLE inode, adding only 2 GiB unique.
-        let fp_b = classify_weight_files(&[linked_shard, ple_shard, unique_shard]);
-        let rec_b = ctrl
-            .acquire_with_probes_and_shared(
-                "variant".into(),
-                7001,
-                Some(1),
-                "zen7-variant".into(),
-                fp_b.private_bytes,
-                fp_b.shared_inodes,
-                0,
-                DEFAULT_RUNTIME_OVERHEAD_BYTES,
-                dgx_gb10_phys(78, 0),
-                policy,
-                |_, _| true,
-                |_| rec_a.total_bytes,
-                |_| Vec::new(),
-            )
-            .expect("variant model deduplicating hardlinked shard + PLE must admit");
-        assert_eq!(
-            rec_b.weights_bytes,
-            2 * GIB,
-            "hardlinked 10 GiB shard and shared PLE must charge 0 duplicate bytes"
-        );
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn fp8_ple_safetensors_shard_detected_by_header_and_capped() {
-        let dir = std::env::temp_dir().join(format!(
-            "hanzo_fp8_ple_header_test_{}_{}",
-            std::process::id(),
-            next_lease_seq()
-        ));
-        let _ = fs::create_dir_all(&dir);
-        let shard = dir.join("model-00001-of-00011.safetensors");
-        let hdr = br#"{"model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight":{"dtype":"F8_E4M3","shape":[1000,128],"data_offsets":[0,128000]}}"#;
-        let mut f = fs::File::create(&shard).expect("create temp safetensors");
-        use std::io::Write;
-        f.write_all(&(hdr.len() as u64).to_le_bytes()).unwrap();
-        f.write_all(hdr).unwrap();
-        f.set_len(2 * GIB as u64).unwrap();
-        drop(f);
-
-        assert!(
-            is_shared_ple_file(&shard),
-            "model-00001 with ngram_embedding header must be recognized as shared PLE"
-        );
-        let fp = classify_weight_files(&[shard]);
-        assert_eq!(fp.shared_inodes.len(), 1);
-        assert_eq!(
-            fp.shared_inodes[0].bytes, PLE_MMAP_RESIDENT_ESTIMATE_BYTES,
-            "FP8 PLE safetensors shard must be capped at PLE_MMAP_RESIDENT_ESTIMATE_BYTES"
-        );
-
-        let _ = fs::remove_dir_all(&dir);
+        };
+        fs::write(
+            &path,
+            serde_json::to_vec(&AdmissionLedgerFile {
+                ceiling_bytes: Some(32 * GIB),
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        admit("first").unwrap();
+        // The first admission rewrote the ledger; the ceiling must have survived it.
+        let err = admit("second").unwrap_err().to_string();
+        assert!(err.contains("budget 32.00 GiB"), "{err}");
+        let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 
     fn seed_job_lease(ledger_path: &Path, hanzod_pid: u32, job_id: &str, bytes: usize) {
@@ -3242,60 +3278,21 @@ drm-memory-gtt:\t29410208 KiB
 
     #[test]
     fn isq_quantization_scales_safetensors_weight_estimate_conservatively() {
-        let dir = std::env::temp_dir().join(format!(
-            "hanzo-isq-ratio-test-{}-{}",
-            std::process::id(),
-            next_lease_seq()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let shard = tmp.path().join("model.safetensors");
+        checkpoint(&shard, &[("model.norm.weight", 66 * GIB)]);
+        let gib = |isq| to_gib(weight_footprint(&[shard.clone()], isq, None).total_bytes());
+        assert_eq!(gib(None), 66.0);
+        // A ratio of 0.575: the floor keeps norms and embeddings unquantized.
+        assert!((37.0..39.0).contains(&gib(Some(hanzo_quant::IsqType::Q8_0))));
+        // A ratio of 0.3625.
+        assert!((23.0..25.0).contains(&gib(Some(hanzo_quant::IsqType::Q4K))));
 
-        let bf16_shard = dir.join("model-00001-of-00001.safetensors");
-        let gguf_shard = dir.join("already-quantized.gguf");
-        let ple_shard = dir.join("ple-00000-of-00001.safetensors");
-        File::create(&bf16_shard)
-            .unwrap()
-            .set_len((66 * GIB) as u64)
-            .unwrap();
-        File::create(&gguf_shard)
-            .unwrap()
-            .set_len((20 * GIB) as u64)
-            .unwrap();
-        File::create(&ple_shard)
-            .unwrap()
-            .set_len((20 * GIB) as u64)
-            .unwrap();
-
-        let unquant = classify_weight_files_with_isq(&[bf16_shard.clone()], None);
-        assert_eq!(unquant.total_bytes(), 66 * GIB);
-
-        // Q8_0 (pack_factor=2 -> ratio 0.575): 66 GiB -> ~37.95 GiB (conservative floor for norms/embeddings).
-        let q8 = classify_weight_files_with_isq(&[bf16_shard.clone()], Some(hanzo_quant::IsqType::Q8_0));
-        assert!(
-            q8.total_bytes() >= 37 * GIB && q8.total_bytes() <= 39 * GIB,
-            "Q8_0 estimate should be ~37.95 GiB, got {:.2} GiB",
-            to_gib(q8.total_bytes())
-        );
-
-        // Q4K (pack_factor=4 -> ratio 0.3625): 66 GiB -> ~23.93 GiB.
-        let q4 = classify_weight_files_with_isq(&[bf16_shard], Some(hanzo_quant::IsqType::Q4K));
-        assert!(
-            q4.total_bytes() >= 23 * GIB && q4.total_bytes() <= 25 * GIB,
-            "Q4K estimate should be ~23.93 GiB, got {:.2} GiB",
-            to_gib(q4.total_bytes())
-        );
-
-        // GGUF files are already quantized on disk and PLE files stay capped at 256 MiB.
-        let gguf_and_ple = classify_weight_files_with_isq(
-            &[gguf_shard, ple_shard],
-            Some(hanzo_quant::IsqType::Q4K),
-        );
-        assert_eq!(
-            gguf_and_ple.total_bytes(),
-            20 * GIB + PLE_MMAP_RESIDENT_ESTIMATE_BYTES
-        );
-
-        let _ = fs::remove_dir_all(&dir);
+        // A GGUF is quantized already.
+        let done = tmp.path().join("done.gguf");
+        gguf(&done, &[("output.weight", &[16, 16])]);
+        let held = weight_footprint(&[done], Some(hanzo_quant::IsqType::Q4K), None);
+        assert_eq!(held.total_bytes(), 1024);
     }
 
     #[test]
