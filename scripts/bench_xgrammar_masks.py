@@ -17,7 +17,8 @@ Clean-room, stdlib-only research harness comparing:
 
 Measures:
 - Invalid-output rate (verified by independent JSON + schema validator)
-- Cold first-token latency (including compilation) vs. warm per-token mask latency
+- Cold first-request latency, like-for-like: TTFT of both paths, and total full-decode
+  time of both paths (compiled total includes compilation), vs. warm per-token mask latency
 - End-to-end constrained decode throughput (tokens/s) across:
   * Regime A: Repeated strict tool-call schema (cache hit)
   * Regime B: Unique one-shot schemas (cache miss / cold compile)
@@ -338,11 +339,18 @@ def run_benchmark(vocab_size: int = 4096, repeated_requests: int = 40, unique_re
 
     warm_comp_ms = comp_a_ms[1:]  # exclude request 0 cold compile
     cold_comp_ttft = comp_a_ttft[0]
+    # Cold first request (request 0), measured like-for-like on both paths:
+    #   TTFT: request start -> first emitted token (compiled path includes compilation).
+    #   Total: request start -> end of full 13-token decode (compiled path includes compilation).
+    cold_uncomp_ttft = uncomp_a_ttft[0]
+    cold_uncomp_total = uncomp_a_ms[0]
+    cold_comp_total = comp_a_ms[0]
     warm_comp_ttft = statistics.median(comp_a_ttft[1:])
 
     # Regime B: Unique one-shot schemas (every request is a cache miss)
     cache_b = CompiledGrammarCache(vocab)
     uncomp_b_ms, comp_b_ms = [], []
+    uncomp_b_ttft, comp_b_ttft = [], []
     b_invalid = 0
     for i in range(unique_requests):
         schema_i = ToolSchema(
@@ -351,8 +359,10 @@ def run_benchmark(vocab_size: int = 4096, repeated_requests: int = 40, unique_re
             min_amount=1 + i,
             max_amount=200 + i * 10,
         )
-        txt_u, _, tot_u = decode_with_uncompiled(vocab, uncompiled, schema_i, i)
-        txt_c, _, tot_c, hit = decode_with_compiled(vocab, cache_b, schema_i, i)
+        txt_u, ttft_u, tot_u = decode_with_uncompiled(vocab, uncompiled, schema_i, i)
+        txt_c, ttft_c, tot_c, hit = decode_with_compiled(vocab, cache_b, schema_i, i)
+        uncomp_b_ttft.append(ttft_u)
+        comp_b_ttft.append(ttft_c)
         assert not hit
         if not validate_tool_output(schema_i, txt_u)[0] or not validate_tool_output(schema_i, txt_c)[0]:
             b_invalid += 1
@@ -398,6 +408,18 @@ def run_benchmark(vocab_size: int = 4096, repeated_requests: int = 40, unique_re
             "compiled_invalid_rate": round(comp_invalid / repeated_requests, 4),
             "uncompiled_p50_ms": round(_pct(uncomp_a_ms, 50), 3),
             "compiled_cold_ttft_ms": round(cold_comp_ttft, 3),
+            "cold_first_request": {
+                "note": (
+                    "Request 0 on both paths. TTFT = request start to first emitted token; "
+                    "total = request start to end of full decode. Compiled timings include compilation."
+                ),
+                "uncompiled_ttft_ms": round(cold_uncomp_ttft, 4),
+                "compiled_ttft_ms": round(cold_comp_ttft, 4),
+                "ttft_speedup_x": round(cold_uncomp_ttft / max(1e-9, cold_comp_ttft), 2),
+                "uncompiled_total_ms": round(cold_uncomp_total, 4),
+                "compiled_total_ms": round(cold_comp_total, 4),
+                "total_speedup_x": round(cold_uncomp_total / max(1e-9, cold_comp_total), 2),
+            },
             "compiled_warm_ttft_p50_ms": round(warm_comp_ttft, 4),
             "compiled_warm_p50_ms": round(_pct(warm_comp_ms, 50), 4),
             "uncompiled_tokens_per_sec": round(uncomp_a_tok_s, 1),
@@ -411,6 +433,10 @@ def run_benchmark(vocab_size: int = 4096, repeated_requests: int = 40, unique_re
             "invalid_outputs": b_invalid,
             "uncompiled_p50_ms": round(_pct(uncomp_b_ms, 50), 3),
             "compiled_cold_p50_ms": round(_pct(comp_b_ms, 50), 3),
+            "uncompiled_ttft_p50_ms": round(_pct(uncomp_b_ttft, 50), 4),
+            "compiled_cold_ttft_p50_ms": round(_pct(comp_b_ttft, 50), 4),
+            "cold_ttft_speedup_x": round(_pct(uncomp_b_ttft, 50) / max(1e-9, _pct(comp_b_ttft, 50)), 2),
+            "cold_total_speedup_x": round(_pct(uncomp_b_ms, 50) / max(1e-9, _pct(comp_b_ms, 50)), 2),
             "uncompiled_tokens_per_sec": round(uncomp_b_tok_s, 1),
             "compiled_cold_tokens_per_sec": round(comp_b_tok_s, 1),
             "cold_speedup_x": round(comp_b_tok_s / max(1e-9, uncomp_b_tok_s), 2),

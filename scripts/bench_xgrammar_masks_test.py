@@ -83,5 +83,47 @@ class TestXGrammarCompiledMasks(unittest.TestCase):
         self.assertTrue(decoded["regime_c_concurrent_disjoint_enums"]["isolation_passed"])
 
 
+    def test_cold_first_request_comparison_is_like_for_like(self) -> None:
+        res = run_benchmark(vocab_size=1024, repeated_requests=8, unique_requests=4)
+        cold = res["regime_a_repeated_schema"]["cold_first_request"]
+        for key in (
+            "uncompiled_ttft_ms",
+            "compiled_ttft_ms",
+            "ttft_speedup_x",
+            "uncompiled_total_ms",
+            "compiled_total_ms",
+            "total_speedup_x",
+        ):
+            self.assertIn(key, cold)
+            self.assertGreater(cold[key], 0.0)
+        # Both compiled cold timings start before compilation, so each includes compile cost.
+        self.assertAlmostEqual(
+            cold["compiled_ttft_ms"], res["regime_a_repeated_schema"]["compiled_cold_ttft_ms"], delta=0.001
+        )
+        # TTFT is a prefix of the full decode on each path.
+        self.assertLessEqual(cold["uncompiled_ttft_ms"], cold["uncompiled_total_ms"])
+        self.assertLessEqual(cold["compiled_ttft_ms"], cold["compiled_total_ms"])
+        # Speedups must be ratios of the same metric on both paths (TTFT/TTFT, total/total).
+        self.assertAlmostEqual(
+            cold["ttft_speedup_x"], cold["uncompiled_ttft_ms"] / cold["compiled_ttft_ms"], delta=0.01
+        )
+        self.assertAlmostEqual(
+            cold["total_speedup_x"], cold["uncompiled_total_ms"] / cold["compiled_total_ms"], delta=0.01
+        )
+
+        b = res["regime_b_unique_schemas"]
+        for key in ("uncompiled_ttft_p50_ms", "compiled_cold_ttft_p50_ms", "cold_ttft_speedup_x", "cold_total_speedup_x"):
+            self.assertIn(key, b)
+            self.assertGreater(b[key], 0.0)
+        self.assertLessEqual(b["uncompiled_ttft_p50_ms"], b["uncompiled_p50_ms"])
+        self.assertLessEqual(b["compiled_cold_ttft_p50_ms"], b["compiled_cold_p50_ms"])
+        self.assertAlmostEqual(
+            b["cold_ttft_speedup_x"], b["uncompiled_ttft_p50_ms"] / b["compiled_cold_ttft_p50_ms"], delta=0.01
+        )
+        self.assertAlmostEqual(
+            b["cold_total_speedup_x"], b["uncompiled_p50_ms"] / b["compiled_cold_p50_ms"], delta=0.01
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

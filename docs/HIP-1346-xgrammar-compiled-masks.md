@@ -15,8 +15,9 @@
 **Hypothesis:** Precompiling per-state vocabulary bitmasks and caching them by canonical schema SHA-256 (XGrammar-style context-independent mask table) dramatically increases warm constrained-decode mask throughput on repeated strict tool schemas with `0%` invalid outputs, while cold compilation overhead nearly erases the gain on one-shot unique schemas.
 
 **Verdict:** **Confirmed.**
-- **Regime A (Repeated strict tool schema, `V = 4,096`, 40 requests):** Warm compiled masks achieved **`354.33x`** higher mask-application throughput (`455,115.4` vs `1,284.4` tokens/s; p50 `0.0231 ms` vs `9.877 ms`) with **`0.0%`** invalid outputs (vs `100%` unconstrained) and bit-identical outputs to the uncompiled runtime scanner.
-- **Regime B (Unique one-shot schemas, 15 requests, 0% cache hits):** Cold compilation cost (`8.160 ms` p50) collapsed the speedup to **`1.22x`** (`1,524.9` vs `1,249.8` tokens/s), confirming that caching across repeated tool schemas is the primary lever.
+- **Regime A (Repeated strict tool schema, `V = 4,096`, 40 requests):** Warm compiled masks achieved **`397.45x`** higher mask-application throughput (`514,451.8` vs `1,294.4` tokens/s; p50 `0.0206 ms` vs `9.846 ms`) with **`0.0%`** invalid outputs (vs `100%` unconstrained) and bit-identical outputs to the uncompiled runtime scanner.
+- **Regime A cold first request (request 0, like-for-like):** Comparing total full-decode time, the compiled path (compile + decode) took `8.084 ms` vs `9.9017 ms` uncompiled (**`1.22x`**). Comparing time to first token, the compiled path took `8.080 ms` vs `0.3733 ms` uncompiled (**`0.05x`**), because compilation builds every state's mask before the first token is emitted, while the uncompiled scanner only scans the first state. The earlier `1.18x` figure compared the uncompiled full-decode p50 against the compiled first-token time and is withdrawn.
+- **Regime B (Unique one-shot schemas, 15 requests, 0% cache hits):** Cold compilation cost (`8.006 ms` p50 full decode) collapsed the speedup to **`1.23x`** (`1,620.3` vs `1,318.3` tokens/s; `1.22x` on full-decode p50, `9.778 ms` vs `8.006 ms`). On TTFT, the compiled cold path (`8.005 ms` p50) is slower than the uncompiled first-state scan (`0.364 ms` p50, **`0.05x`**), confirming that caching across repeated tool schemas is the primary lever.
 - **Regime C (Concurrent same-name tools with disjoint enum values, 40 requests across 4 threads):** Keying the cache by canonical full-schema SHA-256 (never tool name alone) produced **`0/40`** validation failures and `2` strictly isolated cache entries.
 
 ---
@@ -32,10 +33,14 @@ python3 scripts/bench_xgrammar_masks.py --vocab-size 4096 --out docs/benchmarks/
 
 | Regime | Baseline (Uncompiled) | Compiled + Cached | Speedup | Invalid Output Rate |
 |---|---:|---:|---:|---:|
-| **A: Repeated strict tool schema (warm)** | 9.877 ms p50 (1,284.4 tok/s) | 0.0231 ms p50 (455,115.4 tok/s) | **354.33x** | **0.0%** (vs 100% unconstrained) |
-| **A: Cold first request (compile + decode)** | 9.877 ms | 8.345 ms TTFT | 1.18x | **0.0%** |
-| **B: Unique one-shot schemas (0% hit)** | 9.869 ms p50 (1,249.8 tok/s) | 8.160 ms p50 (1,524.9 tok/s) | **1.22x** | **0.0%** |
+| **A: Repeated strict tool schema (warm)** | 9.846 ms p50 (1,294.4 tok/s) | 0.0206 ms p50 (514,451.8 tok/s) | **397.45x** | **0.0%** (vs 100% unconstrained) |
+| **A: Cold first request, TTFT** | 0.3733 ms | 8.080 ms (incl. compile) | 0.05x | **0.0%** |
+| **A: Cold first request, total full decode** | 9.9017 ms | 8.084 ms (incl. compile) | **1.22x** | **0.0%** |
+| **B: Unique one-shot schemas (0% hit), total full decode** | 9.778 ms p50 (1,318.3 tok/s) | 8.006 ms p50 (1,620.3 tok/s) | **1.23x** throughput (1.22x p50 latency) | **0.0%** |
+| **B: Unique one-shot schemas (0% hit), TTFT** | 0.364 ms p50 | 8.005 ms p50 (incl. compile) | 0.05x | **0.0%** |
 | **C: Concurrent same-name disjoint enums** | — | 0/40 failures, 2 cache entries | — | **0.0%** |
+
+Cold-request rows are like-for-like: TTFT is measured from request start to the first emitted token on both paths, and total is measured from request start to the end of the full 13-token decode on both paths. Compiled cold timings include compilation. Speedups below `1x` mean the compiled path is slower on that metric.
 
 ---
 
