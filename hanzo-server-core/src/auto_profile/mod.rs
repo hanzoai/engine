@@ -205,16 +205,6 @@ pub const DEFAULT_LSA_TOP_K: usize = 4_096;
 /// Default bucket count `top_p` for LSA.
 pub const DEFAULT_LSA_TOP_P: usize = 1_024;
 
-/// Default context length threshold (tokens) above which zero-config auto-selection promotes
-/// KV cache precision to 4-bit `Q4` (`~5.31 GiB` per 1M tokens on Zen 7).
-pub const DEFAULT_AUTO_Q4_CONTEXT_LEN: usize = 131_072;
-/// Default aggregate concurrent token demand (`context_len * max_seqs`) above which zero-config
-/// auto-selection promotes KV cache precision to 4-bit `Q4`.
-pub const DEFAULT_AUTO_Q4_TOTAL_TOKENS: usize = 262_144;
-/// Default aggregate concurrent token demand (`context_len * max_seqs`) above which zero-config
-/// auto-selection promotes KV cache precision to 3-bit Polar/TurboQuant `Q3` (`~3.59 GiB` / 1M).
-pub const DEFAULT_AUTO_Q3_TOTAL_TOKENS: usize = 1_048_576;
-
 mod dflash;
 pub use dflash::*;
 mod env;
@@ -645,24 +635,18 @@ impl AutoHardwareProfile {
         }
     }
 
-    /// Resolve the effective [`PagedCacheType`] for this hardware profile and workload:
+    /// Resolve the effective [`PagedCacheType`] for this hardware profile:
     /// 1. Explicit non-`Auto` CLI/API `requested` (`--pa-cache-type q4|q3|fp8|int8`) always wins.
     /// 2. Explicit `ENGINE_KV_CACHE_DTYPE` / `HANZO_KV_CACHE_DTYPE` env override wins next.
-    /// 3. Zero-config auto-selection for high-concurrency / long-context workloads:
-    ///    - `total_tokens >= 1M` (e.g. multi-session 512K+ or 1M+ aggregate) -> `Q3` (3-bit Polar/TurboQuant)
-    ///    - `context_len >= 128K` or `total_tokens >= 256K` -> `Q4` (4-bit RHT + group-64 LM4)
-    ///    - Otherwise preserves `Auto` (full precision / backend default).
+    /// 3. Otherwise `Auto` (full precision), however large the context limit: a limit is not a
+    ///    use, and it never changes what a short prompt scores.
     pub fn resolve_kv_cache_type(
         &self,
         requested: PagedCacheType,
-        target_context_len: Option<usize>,
-        max_seqs: usize,
     ) -> PagedCacheType {
         self.resolve_kv_cache_type_with_headroom(
             requested,
             kv_cache_dtype_env_override(),
-            target_context_len,
-            max_seqs,
             None,
         )
     }
@@ -674,15 +658,11 @@ impl AutoHardwareProfile {
     pub fn resolve_kv_cache_type_for_headroom(
         &self,
         requested: PagedCacheType,
-        target_context_len: Option<usize>,
-        max_seqs: usize,
         available_headroom_bytes: Option<usize>,
     ) -> PagedCacheType {
         self.resolve_kv_cache_type_with_headroom(
             requested,
             kv_cache_dtype_env_override(),
-            target_context_len,
-            max_seqs,
             available_headroom_bytes,
         )
     }
@@ -731,14 +711,10 @@ impl AutoHardwareProfile {
         &self,
         requested: PagedCacheType,
         env_override: Option<PagedCacheType>,
-        target_context_len: Option<usize>,
-        max_seqs: usize,
     ) -> PagedCacheType {
         self.resolve_kv_cache_type_with_headroom(
             requested,
             env_override,
-            target_context_len,
-            max_seqs,
             None,
         )
     }
@@ -748,8 +724,6 @@ impl AutoHardwareProfile {
         &self,
         requested: PagedCacheType,
         env_override: Option<PagedCacheType>,
-        target_context_len: Option<usize>,
-        max_seqs: usize,
         available_headroom_bytes: Option<usize>,
     ) -> PagedCacheType {
         if requested != PagedCacheType::Auto {
@@ -757,16 +731,6 @@ impl AutoHardwareProfile {
         }
         if let Some(ov) = env_override {
             return ov;
-        }
-        let ctx = target_context_len.unwrap_or(0);
-        let seqs = max_seqs.max(1);
-        let total_tokens = ctx.saturating_mul(seqs);
-
-        if ctx >= 524_288 && seqs >= 2 || total_tokens >= DEFAULT_AUTO_Q3_TOTAL_TOKENS {
-            return PagedCacheType::Q3;
-        }
-        if ctx >= DEFAULT_AUTO_Q4_CONTEXT_LEN || total_tokens >= DEFAULT_AUTO_Q4_TOTAL_TOKENS {
-            return PagedCacheType::Q4;
         }
         if available_headroom_bytes.is_some_and(|h| h < TIGHT_UNIFIED_HEADROOM_BYTES) {
             return PagedCacheType::Q4;

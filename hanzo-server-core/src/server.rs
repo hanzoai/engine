@@ -998,8 +998,6 @@ impl ServerBuilder {
         hanzo_engine::set_hybrid_initial_pool_capacity_hint(self.max_seqs);
         let effective_cache_type = auto_profile.resolve_kv_cache_type_for_headroom(
             self.paged_cache_type,
-            self.paged_ctxt_len,
-            self.max_seqs,
             available_headroom_bytes,
         );
         auto_profile.set_effective_kv_cache_type(effective_cache_type);
@@ -1290,8 +1288,6 @@ impl ServerBuilder {
         hanzo_engine::set_hybrid_initial_pool_capacity_hint(self.max_seqs);
         let effective_cache_type = auto_profile.resolve_kv_cache_type_for_headroom(
             self.paged_cache_type,
-            self.paged_ctxt_len,
-            self.max_seqs,
             available_headroom_bytes,
         );
         auto_profile.set_effective_kv_cache_type(effective_cache_type);

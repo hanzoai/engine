@@ -50,18 +50,14 @@ fn zero_flag_max_seqs_and_kv_cache_adapt_to_unified_headroom() {
         blackwell.resolve_kv_cache_type_with_headroom(
             PagedCacheType::Auto,
             None,
-            Some(32_768),
-            16,
             Some(32 * GIB),
         ),
-        PagedCacheType::Q4 // 32768 * 16 = 524288 >= 262144
+        PagedCacheType::Auto
     );
     assert_eq!(
         blackwell.resolve_kv_cache_type_with_headroom(
             PagedCacheType::Auto,
             None,
-            Some(8_192),
-            4,
             Some(32 * GIB),
         ),
         PagedCacheType::Auto
@@ -75,8 +71,6 @@ fn zero_flag_max_seqs_and_kv_cache_adapt_to_unified_headroom() {
         blackwell.resolve_kv_cache_type_with_headroom(
             PagedCacheType::Auto,
             None,
-            Some(8_192),
-            4,
             Some(4 * GIB),
         ),
         PagedCacheType::Q4
@@ -88,8 +82,6 @@ fn zero_flag_max_seqs_and_kv_cache_adapt_to_unified_headroom() {
         blackwell.resolve_kv_cache_type_with_headroom(
             PagedCacheType::F8E4M3,
             None,
-            Some(8_192),
-            4,
             Some(4 * GIB),
         ),
         PagedCacheType::F8E4M3
@@ -151,83 +143,37 @@ fn sparse_kv_tier_zero_config_defaults_cover_all_backends() {
 
 #[test]
 fn reported_kv_cache_dtype_follows_the_resolved_type() {
-    // Blackwell recommends F8E4M3, but a short-context, low-concurrency workload
-    // resolves to Auto (full precision); the profile must then report Auto.
+    // Blackwell recommends F8E4M3, but Auto resolves to full precision; the profile must then
+    // report Auto.
     let mut blackwell = AutoHardwareProfile::for_backend("cuda", Some(121), false);
     assert_eq!(blackwell.kv_cache_dtype, "F8E4M3");
-    let effective =
-        blackwell.resolve_kv_cache_type_with_env(PagedCacheType::Auto, None, Some(40_960), 4);
+    let effective = blackwell.resolve_kv_cache_type_with_env(PagedCacheType::Auto, None);
     assert_eq!(effective, PagedCacheType::Auto);
     blackwell.set_effective_kv_cache_type(effective);
     assert_eq!(blackwell.kv_cache_dtype, "Auto");
-
-    // Long context resolves to Q4 and is reported as such.
-    let mut long_ctx = AutoHardwareProfile::for_backend("cuda", Some(121), false);
-    let effective =
-        long_ctx.resolve_kv_cache_type_with_env(PagedCacheType::Auto, None, Some(131_072), 1);
-    long_ctx.set_effective_kv_cache_type(effective);
-    assert_eq!(long_ctx.kv_cache_dtype, "Q4");
 }
 
 #[test]
-fn auto_profile_selects_q4_and_q3_for_long_context_and_respects_overrides() {
+fn auto_stays_at_full_precision_and_overrides_win() {
     let metal = AutoHardwareProfile::for_backend("metal", None, false);
     let blackwell = AutoHardwareProfile::for_backend("cuda", Some(121), false);
     let rocm = AutoHardwareProfile::for_backend("rocm", None, false);
     let vulkan = AutoHardwareProfile::for_backend("vulkan", None, false);
 
     for profile in [&metal, &blackwell, &rocm, &vulkan] {
-        // Short context / default -> Auto
         assert_eq!(
-            profile.resolve_kv_cache_type_with_env(PagedCacheType::Auto, None, Some(32_768), 4),
+            profile.resolve_kv_cache_type_with_env(PagedCacheType::Auto, None),
             PagedCacheType::Auto
         );
-        // High-concurrency / >=128K context -> Q4
+        // Explicit CLI override always wins over env
         assert_eq!(
-            profile.resolve_kv_cache_type_with_env(PagedCacheType::Auto, None, Some(131_072), 1),
-            PagedCacheType::Q4
-        );
-        assert_eq!(
-            profile.resolve_kv_cache_type_with_env(PagedCacheType::Auto, None, Some(65_536), 4),
-            PagedCacheType::Q4
-        );
-        // Ultra-long / 1M+ aggregate token demand -> Q3 Polar/TurboQuant
-        assert_eq!(
-            profile.resolve_kv_cache_type_with_env(PagedCacheType::Auto, None, Some(1_048_576), 1),
-            PagedCacheType::Q3
-        );
-        assert_eq!(
-            profile.resolve_kv_cache_type_with_env(PagedCacheType::Auto, None, Some(524_288), 2),
-            PagedCacheType::Q3
-        );
-        // Explicit CLI override always wins over env and auto heuristics
-        assert_eq!(
-            profile.resolve_kv_cache_type_with_env(
-                PagedCacheType::F8E4M3,
-                Some(PagedCacheType::Q3),
-                Some(1_048_576),
-                4
-            ),
+            profile.resolve_kv_cache_type_with_env(PagedCacheType::F8E4M3, Some(PagedCacheType::Q3)),
             PagedCacheType::F8E4M3
         );
         // Env override wins when CLI is Auto
         assert_eq!(
-            profile.resolve_kv_cache_type_with_env(
-                PagedCacheType::Auto,
-                Some(PagedCacheType::Q4),
-                Some(4_096),
-                1
-            ),
+            profile.resolve_kv_cache_type_with_env(PagedCacheType::Auto, Some(PagedCacheType::Q4)),
             PagedCacheType::Q4
-        );
-        assert_eq!(
-            profile.resolve_kv_cache_type_with_env(
-                PagedCacheType::Auto,
-                Some(PagedCacheType::Auto),
-                Some(1_048_576),
-                4
-            ),
-            PagedCacheType::Auto
         );
     }
 }
