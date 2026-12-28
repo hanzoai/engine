@@ -19,7 +19,7 @@ pub use flashinfer_fp8::{flashinfer_decode_scaled, flashinfer_prefill_scaled};
 pub use flashinfer_fp8_cache::{
     gather_kv_cache_flashinfer_scaled, reshape_and_cache_flashinfer_scaled,
 };
-pub use gather_kv::gather_kv_cache;
+pub use gather_kv::{gather_kv_cache, gather_kv_cache_tail_into};
 use hanzo_ml::cuda::cudarc::{
     self,
     driver::{CudaSlice, CudaStream, DevicePtr, DeviceRepr},
