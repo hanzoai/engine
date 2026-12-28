@@ -46,8 +46,35 @@ Engine #263, #264, #269. The core span, layers 12-27, re-runs up to 3 passes.
 - Default passes is **1**: no loop, bit-exact with the stock network (`--num-loops`, default 1).
   Requests may ask for fewer passes than the server's cap, never more.
 - `auto` is refused. Passes are an explicit count.
+- `token_gate` (optional) gates what each pass writes; see below.
 - Contrastive decoding across passes (`loop_cd_omega`) is not implemented; a checkpoint that sets
   it non-zero is refused.
+
+### Per-token write gates
+
+Optional. `config.json["zen7_loop"]["token_gate"]` is `{"mode": "scalar"}`, `{"mode": "stream"}`
+or `{"mode": "group", "group": G}`, with `G` a divisor of the hidden size. For each pass `p >= 1`
+and token `t`, with `s_raw` the exit state of the span on that pass, over `n` streams of `h`
+channels:
+
+```text
+x = RMSNorm_p(s_raw)                x / rms(x) * (1 + norm_p) per stream
+g = sigmoid(w_p . x + b_p)          one value per gated block, the dot over that block
+s_p = s_{p-1} + g * (s_raw - s_{p-1})
+```
+
+| mode | block a gate reads and writes | `w_p`, `norm_p` | `b_p` |
+|---|---|---|---|
+| `scalar` | the whole token | `[n, h]` | `[1]` |
+| `stream` | one stream | `[n, h]` | `[n]` |
+| `group` | `G` consecutive channels of one stream | `[n, h]` | `[n, h / G]` |
+
+The tensors are `zen7_loop.token_gate.<p>.{norm,weight,bias}` (F32) in the loop weights file, for
+every `p` in `1..num_passes`; passes beyond the trained ones use the deepest gate. A missing,
+misshapen, non-finite or undeclared gate tensor is refused at load. Pass 0 has no gate, so one pass
+is unchanged, and without the field a pass writes `s_raw` itself. The next pass enters from `s_p`,
+and the convergence measures behind halting compare gated states: a gate near zero reads as
+converged.
 
 ## Quant variants
 
