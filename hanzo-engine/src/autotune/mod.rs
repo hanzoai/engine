@@ -13,6 +13,10 @@ pub mod search;
 #[cfg(test)]
 mod tests;
 
+pub use crate::paged_attention::{
+    parse_kv_cache_dtype_env, parse_paged_block_size_env, resolve_kv_cache_dtype,
+    resolve_paged_block_size,
+};
 pub use discovery::{
     compute_hw_fingerprint, compute_safe_pa_context_len, discover_hardware,
     discover_hardware_identity, discover_hardware_with_device, engine_revision_tag,
@@ -21,9 +25,12 @@ pub use discovery::{
 };
 pub use profile::{
     apply_cached_profile_defaults, apply_cached_profile_defaults_with_overrides,
-    clear_cached_profile, default_cache_dir, load_cached_profile, profile_path,
-    save_cached_profile, AppliedProfileReport, AutotuneEntry, AutotuneProfile, AutotuneSettings,
-    CliOverrides, GraphMode, KvCacheDtype, ProfileKey, PROFILE_SCHEMA_VERSION,
+    autoload_profile_for_current_host, autoload_profile_for_current_host_with_model_bytes,
+    clear_cached_profile, default_cache_dir, load_cached_profile,
+    parse_disagg_prompt_threshold_tokens, profile_path, resolve_disagg_prompt_threshold_tokens,
+    save_cached_profile, synthesize_physics_prior_settings, AppliedProfileReport, AutotuneEntry,
+    AutotuneProfile, AutotuneSettings, CliOverrides, GraphMode, KvCacheDtype, ProfileKey,
+    PROFILE_SCHEMA_VERSION,
 };
 pub use search::{
     compute_disagg_prompt_threshold, compute_text_parity_hash, compute_token_hash,

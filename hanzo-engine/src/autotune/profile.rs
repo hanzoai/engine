@@ -12,11 +12,13 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
 use super::discovery::{
-    compute_hw_fingerprint, discover_hardware_identity, engine_revision_tag, BackendKind,
-    HwIdentity, HwMicroProbe,
+    compute_hw_fingerprint, compute_safe_pa_context_len, discover_hardware_identity,
+    engine_revision_tag, query_host_ram_bytes, BackendKind, HwIdentity, HwMicroProbe,
 };
+use super::search::compute_disagg_prompt_threshold;
 use crate::PagedCacheType;
 
+const GIB: u64 = 1024 * 1024 * 1024;
 pub const PROFILE_SCHEMA_VERSION: u32 = 1;
 static TMP_NONCE: AtomicU64 = AtomicU64::new(1);
 
@@ -27,6 +29,9 @@ const GRAPH_ENV_KEYS: &[&str] = &[
     "ENGINE_ROCM_GRAPHS",
     "ROCM_GRAPHS",
     "HANZO_ROCM_GRAPHS",
+    "ENGINE_HIP_GRAPHS",
+    "HIP_GRAPHS",
+    "HANZO_HIP_GRAPHS",
     "ENGINE_METAL_GRAPHS",
     "METAL_GRAPHS",
     "HANZO_METAL_GRAPHS",
@@ -73,6 +78,16 @@ impl GraphMode {
             BackendKind::Metal => Some("ENGINE_METAL_GRAPHS"),
             BackendKind::Vulkan => Some("ENGINE_VK_GRAPHS"),
             BackendKind::Cpu => None,
+        }
+    }
+
+    pub const fn env_keys_for_backend(self, backend: BackendKind) -> &'static [&'static str] {
+        match backend {
+            BackendKind::Cuda => &["ENGINE_CUDA_GRAPHS"],
+            BackendKind::Rocm => &["ENGINE_ROCM_GRAPHS", "ENGINE_HIP_GRAPHS"],
+            BackendKind::Metal => &["ENGINE_METAL_GRAPHS"],
+            BackendKind::Vulkan => &["ENGINE_VK_GRAPHS"],
+            BackendKind::Cpu => &[],
         }
     }
 }
@@ -252,6 +267,8 @@ pub struct CliOverrides {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppliedProfileReport {
     pub loaded: bool,
+    #[serde(default)]
+    pub from_physics_prior: bool,
     pub load_elapsed_us: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub profile_path: Option<PathBuf>,
@@ -267,6 +284,7 @@ impl AppliedProfileReport {
     fn miss(load_elapsed_us: u64) -> Self {
         Self {
             loaded: false,
+            from_physics_prior: false,
             load_elapsed_us,
             profile_path: None,
             entry_key: None,
@@ -274,6 +292,145 @@ impl AppliedProfileReport {
             skipped_overrides: Vec::new(),
             effective_settings: None,
         }
+    }
+}
+
+/// Parse `ENGINE_DISAGG_PROMPT_THRESHOLD_TOKENS` / `HANZO_DISAGG_PROMPT_THRESHOLD_TOKENS`:
+/// `"disabled"` / `"off"` / `"none"` / `"false"` / `"0"` (or invalid input) -> `None`;
+/// positive integer `n` -> `Some(n)`.
+pub fn parse_disagg_prompt_threshold_tokens(raw: Option<&str>) -> Option<usize> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("disabled")
+        || trimmed.eq_ignore_ascii_case("off")
+        || trimmed.eq_ignore_ascii_case("none")
+        || trimmed.eq_ignore_ascii_case("false")
+    {
+        return None;
+    }
+    trimmed.parse::<usize>().ok().filter(|&n| n > 0)
+}
+
+/// Resolve the runtime disaggregated prefill prompt threshold (in tokens) from
+/// `ENGINE_DISAGG_PROMPT_THRESHOLD_TOKENS` (falling back to
+/// `HANZO_DISAGG_PROMPT_THRESHOLD_TOKENS`). Returns `None` when disabled, unset, or invalid.
+pub fn resolve_disagg_prompt_threshold_tokens() -> Option<usize> {
+    let raw = crate::engine_env_var(
+        "ENGINE_DISAGG_PROMPT_THRESHOLD_TOKENS",
+        "HANZO_DISAGG_PROMPT_THRESHOLD_TOKENS",
+    )
+    .ok();
+    parse_disagg_prompt_threshold_tokens(raw.as_deref())
+}
+
+fn kernel_backend_kind(backend: BackendKind) -> hanzo_kernel::discovery::BackendKind {
+    match backend {
+        BackendKind::Cuda => hanzo_kernel::discovery::BackendKind::Cuda,
+        BackendKind::Rocm => hanzo_kernel::discovery::BackendKind::Rocm,
+        BackendKind::Metal => hanzo_kernel::discovery::BackendKind::Metal,
+        BackendKind::Vulkan => hanzo_kernel::discovery::BackendKind::Vulkan,
+        BackendKind::Cpu => hanzo_kernel::discovery::BackendKind::Cpu,
+    }
+}
+
+/// Synthesize strictly `<1 ms` zero-disk, zero-benchmark analytical physics-first priors from
+/// [`HwIdentity`] and `hanzo_kernel`'s native execution-graph contract when no cached autotune
+/// profile exists on disk.
+pub fn synthesize_physics_prior_settings(
+    identity: &HwIdentity,
+    available_ram_bytes: u64,
+    estimated_model_bytes: u64,
+) -> AutotuneSettings {
+    let contract = kernel_backend_kind(identity.backend).native_graph_contract();
+    let graph_mode = if contract.kind.supports_capture() {
+        identity.backend.native_graph_mode()
+    } else {
+        GraphMode::Eager
+    };
+
+    let graph_max_compute_per_buffer = match identity.backend {
+        BackendKind::Metal => 64,
+        BackendKind::Cpu => 64,
+        BackendKind::Cuda | BackendKind::Rocm | BackendKind::Vulkan => {
+            200usize.min(contract.max_dispatches_per_buffer.max(64))
+        }
+    };
+
+    let working_set_bytes = if identity.unified_memory && available_ram_bytes > 0 {
+        identity.vram_bytes.min(available_ram_bytes)
+    } else {
+        identity.vram_bytes
+    };
+
+    let kv_cache_dtype = if working_set_bytes > 0 && working_set_bytes < 16 * GIB {
+        if identity.backend.supports_fp8_kv() {
+            KvCacheDtype::Fp8
+        } else {
+            KvCacheDtype::Q8_0
+        }
+    } else {
+        KvCacheDtype::Bf16
+    };
+
+    let paged_block_size = if identity.backend != BackendKind::Cpu
+        && (working_set_bytes == 0 || working_set_bytes >= 16 * GIB)
+    {
+        32
+    } else {
+        16
+    };
+
+    let prefill_chunk_size = if identity.backend == BackendKind::Cpu
+        || (working_set_bytes > 0 && working_set_bytes < 12 * GIB)
+    {
+        512
+    } else if working_set_bytes >= 32 * GIB {
+        1024
+    } else {
+        512
+    };
+
+    let moe_stacked_threshold = match identity.backend {
+        BackendKind::Metal | BackendKind::Vulkan => 16,
+        BackendKind::Cuda | BackendKind::Rocm | BackendKind::Cpu => {
+            crate::moe::grouped::GROUPED_MIN_TOKENS
+        }
+    };
+
+    let speculative_draft_k = if identity.backend == BackendKind::Cpu
+        || (working_set_bytes > 0 && working_set_bytes < 16 * GIB)
+    {
+        2
+    } else {
+        4
+    };
+
+    let safe_pa_context_len = compute_safe_pa_context_len(
+        identity.unified_memory,
+        identity.vram_bytes,
+        available_ram_bytes,
+        estimated_model_bytes,
+        262_144,
+    );
+
+    // Pure env-only link hint (zero subprocesses / zero disk I/O to preserve `<1 ms` cold start).
+    let nic_gbps = std::env::var("HANZO_NIC_LINK_GBPS")
+        .ok()
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0);
+    let disagg_prompt_threshold_tokens =
+        compute_disagg_prompt_threshold(nic_gbps, 4000.0, kv_cache_dtype);
+
+    AutotuneSettings {
+        graph_mode,
+        graph_max_compute_per_buffer,
+        kv_cache_dtype,
+        paged_block_size,
+        prefill_chunk_size,
+        moe_stacked_threshold,
+        speculative_draft_k,
+        disagg_prompt_threshold_tokens,
+        safe_pa_context_len,
     }
 }
 
@@ -422,17 +579,94 @@ pub fn autoload_profile_for_current_host(
     quant: &str,
     cli_overrides: &CliOverrides,
 ) -> (HwIdentity, String, AppliedProfileReport) {
-    let identity = discover_hardware_identity(force_cpu);
-    let hw_fp = compute_hw_fingerprint(&identity);
-    let report = apply_cached_profile_defaults_with_overrides(
-        &default_cache_dir(),
-        &hw_fp,
-        &identity.engine_rev,
+    autoload_profile_for_current_host_with_model_bytes(
+        force_cpu,
         model_arch,
         quant,
+        0,
         cli_overrides,
+    )
+}
+
+/// Like [`autoload_profile_for_current_host`], forwarding `estimated_model_bytes` to the UMA OOM
+/// guard when synthesizing `<1 ms` cold-start physics-first priors on a cache miss.
+pub fn autoload_profile_for_current_host_with_model_bytes(
+    force_cpu: bool,
+    model_arch: &str,
+    quant: &str,
+    estimated_model_bytes: u64,
+    cli_overrides: &CliOverrides,
+) -> (HwIdentity, String, AppliedProfileReport) {
+    let identity = discover_hardware_identity(force_cpu);
+    let hw_fp = compute_hw_fingerprint(&identity);
+    let (_, avail_ram) = query_host_ram_bytes();
+    let report = autoload_profile_or_prior_with_env_hooks(
+        &default_cache_dir(),
+        &identity,
+        &hw_fp,
+        avail_ram,
+        model_arch,
+        quant,
+        estimated_model_bytes,
+        cli_overrides,
+        |k| std::env::var_os(k).is_some_and(|v| !v.is_empty()),
+        |k, v| std::env::set_var(k, v),
+        |chunk| crate::set_paged_prefill_chunk_size(Some(chunk)),
     );
     (identity, hw_fp, report)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn autoload_profile_or_prior_with_env_hooks<FGet, FSet, FChunk>(
+    cache_dir: &Path,
+    identity: &HwIdentity,
+    hw_fp: &str,
+    available_ram_bytes: u64,
+    model_arch: &str,
+    quant: &str,
+    estimated_model_bytes: u64,
+    cli: &CliOverrides,
+    mut env_is_set: FGet,
+    mut env_set: FSet,
+    mut set_chunk_hook: FChunk,
+) -> AppliedProfileReport
+where
+    FGet: FnMut(&str) -> bool,
+    FSet: FnMut(&str, &str),
+    FChunk: FnMut(usize),
+{
+    let t0 = Instant::now();
+    if let Ok(Some(profile)) = load_cached_profile(cache_dir, hw_fp, &identity.engine_rev) {
+        if let Some((entry_key, entry)) = profile.resolve_verified_entry(model_arch, quant) {
+            return apply_settings_with_env_hooks(
+                &entry.settings,
+                profile.identity.backend,
+                false,
+                profile_path(cache_dir, hw_fp).ok(),
+                entry_key,
+                t0,
+                cli,
+                &mut env_is_set,
+                &mut env_set,
+                &mut set_chunk_hook,
+            );
+        }
+    }
+
+    let prior =
+        synthesize_physics_prior_settings(identity, available_ram_bytes, estimated_model_bytes);
+    apply_settings_with_env_hooks(
+        &prior,
+        identity.backend,
+        true,
+        None,
+        format!("physics_prior::{}", identity.backend),
+        t0,
+        cli,
+        &mut env_is_set,
+        &mut env_set,
+        &mut set_chunk_hook,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -462,8 +696,38 @@ where
         return AppliedProfileReport::miss(elapsed_us());
     };
 
-    let s = &entry.settings;
-    let backend = profile.identity.backend;
+    apply_settings_with_env_hooks(
+        &entry.settings,
+        profile.identity.backend,
+        false,
+        profile_path(cache_dir, hw_fp).ok(),
+        entry_key,
+        t0,
+        cli,
+        &mut env_is_set,
+        &mut env_set,
+        &mut set_chunk_hook,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_settings_with_env_hooks<FGet, FSet, FChunk>(
+    s: &AutotuneSettings,
+    backend: BackendKind,
+    from_physics_prior: bool,
+    profile_path: Option<PathBuf>,
+    entry_key: String,
+    t0: Instant,
+    cli: &CliOverrides,
+    env_is_set: &mut FGet,
+    env_set: &mut FSet,
+    set_chunk_hook: &mut FChunk,
+) -> AppliedProfileReport
+where
+    FGet: FnMut(&str) -> bool,
+    FSet: FnMut(&str, &str),
+    FChunk: FnMut(usize),
+{
     let (mut applied, mut skipped) = (Vec::new(), Vec::new());
 
     let mut apply_one = |name: &str,
@@ -487,18 +751,20 @@ where
         true
     };
 
-    if let Some(key) = s.graph_mode.env_key_for_backend(backend) {
+    let graph_keys = s.graph_mode.env_keys_for_backend(backend);
+    if !graph_keys.is_empty() {
         let v = if s.graph_mode.is_native_graph() {
             "1"
         } else {
             "0"
         };
+        let pairs: Vec<(&str, &str)> = graph_keys.iter().map(|&k| (k, v)).collect();
         apply_one(
             "graph_mode",
             cli.graph_mode,
             GRAPH_ENV_KEYS,
             s.graph_mode.to_string(),
-            &[(key, v)],
+            &pairs,
         );
     }
 
@@ -582,10 +848,12 @@ where
         );
     }
 
+    let load_elapsed_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
     AppliedProfileReport {
         loaded: true,
-        load_elapsed_us: elapsed_us(),
-        profile_path: profile_path(cache_dir, hw_fp).ok(),
+        from_physics_prior,
+        load_elapsed_us,
+        profile_path,
         entry_key: Some(entry_key),
         applied_settings: applied,
         skipped_overrides: skipped,
