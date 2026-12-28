@@ -412,17 +412,16 @@ where
     let rv2 = h / v_h;
     let n2 = 2_usize.pow((h as f32).log2().ceil() as u32);
 
+    let bh = b * h;
     // final output
-    let mut out = vec![T::cast(0.0); b * h * dv];
-    // scratch: one tile  ×  heads ×  dv  (flattened)
-    let mut scratch = vec![0f32; kv_tiles * h * dv];
-    let mut scratch_s = vec![0f32; kv_tiles * h]; // softmax S per tile
-    let mut scratch_m = vec![f32::NEG_INFINITY; kv_tiles * h];
-
-    // Store as plain usize so the capture is Sync (raw *mut T is not Sync)
-    let scratch_ptr = scratch.as_mut_ptr() as usize;
-    let scratch_s_ptr = scratch_s.as_mut_ptr() as usize;
-    let scratch_m_ptr = scratch_m.as_mut_ptr() as usize;
+    let mut out = vec![T::cast(0.0); bh * dv];
+    if bh == 0 || dv == 0 || kv_tiles == 0 {
+        return Tensor::from_vec(out, (b, h, 1, dv), &Device::Cpu);
+    }
+    // scratch: tiles × batch × heads × dv (flattened as [tile, batch, head])
+    let mut scratch = vec![0f32; kv_tiles * bh * dv];
+    let mut scratch_s = vec![0f32; kv_tiles * bh]; // softmax S per (tile, batch, head)
+    let mut scratch_m = vec![f32::NEG_INFINITY; kv_tiles * bh];
 
     let mask_info = match (mask_vec, mask_dims) {
         (Some(data), Some(dims)) => Some(MaskInfo { data, dims, b, h }),
@@ -430,115 +429,114 @@ where
     };
 
     FLASH_ATTN_POOL.install(|| {
-        (0..kv_tiles).into_par_iter().for_each(|tile_idx| {
-            let start = tile_idx * TILE_KV;
-            let end = (start + TILE_KV).min(kv_len);
+        scratch
+            .par_chunks_mut(bh * dv)
+            .zip(scratch_s.par_chunks_mut(bh))
+            .zip(scratch_m.par_chunks_mut(bh))
+            .enumerate()
+            .for_each(|(tile_idx, ((tile_vk, tile_s), tile_m))| {
+                let start = tile_idx * TILE_KV;
+                let end = (start + TILE_KV).min(kv_len);
 
-            for b_i in 0..b {
-                for h_i in 0..h {
-                    // Per‑head slope for ALiBi / NTK bias.
-                    let slope = if max_bias > 0.0 {
-                        2.0f32.powf(-max_bias * ((h_i + 1) as f32) / n2 as f32)
-                    } else {
-                        1.0
-                    };
-                    let k_head = h_i / rk2;
-                    let v_head = h_i / rv2;
+                for b_i in 0..b {
+                    for h_i in 0..h {
+                        // Per‑head slope for ALiBi / NTK bias.
+                        let slope = if max_bias > 0.0 {
+                            2.0f32.powf(-max_bias * ((h_i + 1) as f32) / n2 as f32)
+                        } else {
+                            1.0
+                        };
+                        let k_head = h_i / rk2;
+                        let v_head = h_i / rv2;
 
-                    // pointers into scratch
-                    let base_vk = ((tile_idx * h + h_i) * dv) as isize;
-                    let base_s = (tile_idx * h + h_i) as isize;
+                        let bh_idx = b_i * h + h_i;
+                        let q_base = b_i * qstride[0] + h_i * qstride[2];
+                        let q_row = &q_data[q_base..q_base + d];
 
-                    let q_base = b_i * qstride[0] + h_i * qstride[2];
-                    let q_row = &q_data[q_base..q_base + d];
+                        let vkq = &mut tile_vk[bh_idx * dv..(bh_idx + 1) * dv];
+                        let mut s = 0f32;
+                        let mut m = f32::NEG_INFINITY;
 
-                    // Re‑materialise the pointer from the captured usize.
-                    let vkq: &mut [f32] = unsafe {
-                        std::slice::from_raw_parts_mut(
-                            (scratch_ptr as *mut f32).add(base_vk as usize),
-                            dv,
-                        )
-                    };
-                    let mut s = 0f32;
-                    let mut m = f32::NEG_INFINITY;
-
-                    for kv_pos in start..end {
-                        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-                        {
-                            // One‑step look‑ahead prefetch of the next K and V rows.
-                            let next_pos = kv_pos + 1;
-                            if next_pos < end {
-                                let next_k_base =
-                                    b_i * kstride[0] + next_pos * kstride[1] + k_head * kstride[2];
-                                let next_v_base =
-                                    b_i * vstride[0] + next_pos * vstride[1] + v_head * vstride[2];
-                                unsafe {
-                                    prefetch(k_data.as_ptr().add(next_k_base) as *const u8);
-                                    prefetch(v_data.as_ptr().add(next_v_base) as *const u8);
+                        for kv_pos in start..end {
+                            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+                            {
+                                // One‑step look‑ahead prefetch of the next K and V rows.
+                                let next_pos = kv_pos + 1;
+                                if next_pos < end {
+                                    let next_k_base = b_i * kstride[0]
+                                        + next_pos * kstride[1]
+                                        + k_head * kstride[2];
+                                    let next_v_base = b_i * vstride[0]
+                                        + next_pos * vstride[1]
+                                        + v_head * vstride[2];
+                                    unsafe {
+                                        prefetch(k_data.as_ptr().add(next_k_base) as *const u8);
+                                        prefetch(v_data.as_ptr().add(next_v_base) as *const u8);
+                                    }
                                 }
                             }
-                        }
-                        // ---------- dot(Q,K) ----------
-                        let k_base = b_i * kstride[0] + kv_pos * kstride[1] + k_head * kstride[2];
-                        let k_row = &k_data[k_base..k_base + d];
+                            // ---------- dot(Q,K) ----------
+                            let k_base =
+                                b_i * kstride[0] + kv_pos * kstride[1] + k_head * kstride[2];
+                            let k_row = &k_data[k_base..k_base + d];
 
-                        let mut s_val = vec_dot_f32(q_row, k_row) * scale;
+                            let mut s_val = vec_dot_f32(q_row, k_row) * scale;
 
-                        if logit_softcap != 0.0 {
-                            s_val = logit_softcap * (s_val / logit_softcap).tanh();
-                        }
-                        let mask_delta = mask_info
-                            .as_ref()
-                            .map(|mask| slope * mask.value(b_i, h_i, 0, kv_pos))
-                            .unwrap_or(0.0);
-                        s_val += mask_delta;
-
-                        // -------- tile-local softmax ----------
-                        let m_old = m;
-                        let mut ms = 1.0;
-                        let mut vs = 1.0;
-                        if s_val > m {
-                            m = s_val;
-                            ms = (m_old - m).exp();
-                            for v in vkq.iter_mut() {
-                                *v *= ms;
+                            if logit_softcap != 0.0 {
+                                s_val = logit_softcap * (s_val / logit_softcap).tanh();
                             }
-                        } else {
-                            vs = (s_val - m).exp();
+                            let mask_delta = mask_info
+                                .as_ref()
+                                .map(|mask| slope * mask.value(b_i, h_i, 0, kv_pos))
+                                .unwrap_or(0.0);
+                            s_val += mask_delta;
+
+                            // -------- tile-local softmax ----------
+                            let m_old = m;
+                            let mut ms = 1.0;
+                            let mut vs = 1.0;
+                            if s_val > m {
+                                m = s_val;
+                                ms = (m_old - m).exp();
+                                for v in vkq.iter_mut() {
+                                    *v *= ms;
+                                }
+                            } else {
+                                vs = (s_val - m).exp();
+                            }
+
+                            // -------- add V ----------
+                            let v_base =
+                                b_i * vstride[0] + kv_pos * vstride[1] + v_head * vstride[2];
+                            for d_i in 0..dv {
+                                vkq[d_i] += v_data[v_base + d_i].to_f32() * vs;
+                            }
+
+                            s = s * ms + vs;
                         }
 
-                        // -------- add V ----------
-                        let v_base = b_i * vstride[0] + kv_pos * vstride[1] + v_head * vstride[2];
-                        for d_i in 0..dv {
-                            vkq[d_i] += v_data[v_base + d_i].to_f32() * vs;
-                        }
-
-                        s = s * ms + vs;
-                    }
-
-                    unsafe {
-                        *((scratch_s_ptr as *mut f32).add(base_s as usize)) = s;
-                        *((scratch_m_ptr as *mut f32).add(base_s as usize)) = m;
+                        tile_s[bh_idx] = s;
+                        tile_m[bh_idx] = m;
                     }
                 }
-            }
-        });
+            });
     });
 
-    // -------- serial reduction over tiles (per head) --------
+    // -------- serial reduction over tiles (per batch, head) --------
+    let mut vkq = vec![0f32; dv];
     for b_i in 0..b {
         for h_i in 0..h {
-            let out_off = (b_i * h + h_i) * dv;
+            let bh_idx = b_i * h + h_i;
+            let out_off = bh_idx * dv;
 
             // start with tile 0
-            let mut vkq = vec![0f32; dv];
-            vkq.copy_from_slice(&scratch[(h_i * dv)..(h_i * dv + dv)]);
-            let mut s = scratch_s[h_i];
-            let mut m = scratch_m[h_i];
+            vkq.copy_from_slice(&scratch[out_off..out_off + dv]);
+            let mut s = scratch_s[bh_idx];
+            let mut m = scratch_m[bh_idx];
 
             for tile_idx in 1..kv_tiles {
-                let base = (tile_idx * h + h_i) * dv;
-                let base_s = tile_idx * h + h_i;
+                let base_s = tile_idx * bh + bh_idx;
+                let base = base_s * dv;
 
                 let m_b = scratch_m[base_s];
                 let s_b = scratch_s[base_s];
@@ -728,243 +726,134 @@ mod tests {
 
     const EPS: f32 = 1e-4;
 
-    #[test]
-    fn test_flash_attn_cpu_single_q() -> Result<()> {
-        // Test for q_len == 1 (single Q)
-        let b = 1;
-        let h = 2;
-        let d = 4;
-        let kv_len = 2;
-
-        // Create q with shape (b, 1, h, d) filled with ones
-        let q_vec = vec![1.0f32; b * h * d];
-        let q = Tensor::from_vec(q_vec.clone(), (b, 1, h, d), &Device::Cpu)?;
-
-        // Create k and v with shape (b, kv_len, h, d) filled with ones
-        let k_vec = vec![1.0f32; b * kv_len * h * d];
-        let v_vec = vec![1.0f32; b * kv_len * h * d];
-        let k = Tensor::from_vec(k_vec.clone(), (b, kv_len, h, d), &Device::Cpu)?;
-        let v = Tensor::from_vec(v_vec.clone(), (b, kv_len, h, d), &Device::Cpu)?;
-
-        // SDPA parameters: scale = 1.0, no softcap
+    fn assert_ones_matches_naive(q_len: usize, softcap: Option<f32>) -> Result<()> {
+        let (b, h, d, kv_len) = (1, 2, 4, 2);
+        let q = Tensor::from_vec(
+            vec![1.0f32; b * q_len * h * d],
+            (b, q_len, h, d),
+            &Device::Cpu,
+        )?;
+        let k = Tensor::from_vec(
+            vec![1.0f32; b * kv_len * h * d],
+            (b, kv_len, h, d),
+            &Device::Cpu,
+        )?;
+        let v = Tensor::from_vec(
+            vec![1.0f32; b * kv_len * h * d],
+            (b, kv_len, h, d),
+            &Device::Cpu,
+        )?;
         let sdpa = SdpaParams {
             softmax_scale: 1.0,
-            softcap: None,
+            softcap,
             n_kv_groups: 1,
             sliding_window: None,
             sinks: None,
         };
-        let scale = sdpa.softmax_scale;
 
-        // Run the flash attention CPU function
         let out = run_flash_attn_cpu::<f32>(&q, &k, &v, None, &sdpa)?;
-        // Expect output shape (b, h, 1, d)
-        assert_eq!(out.shape().dims(), &[b, h, 1, d]);
+        assert_eq!(out.shape().dims(), &[b, h, q_len, d]);
 
-        // Naive attention
-        let q_perm = q.clone().permute((0, 2, 1, 3))?;
-        let k_perm = k.clone().permute((0, 2, 1, 3))?;
-        let v_perm = v.clone().permute((0, 2, 1, 3))?;
-
-        let q_resh = q_perm.reshape(&[b * h, 1, d])?;
-        let k_resh = k_perm.reshape(&[b * h, kv_len, d])?;
-        let v_resh = v_perm.reshape(&[b * h, kv_len, d])?;
-
-        let logits = (q_resh.matmul(&k_resh.transpose(1, 2)?)? * scale as f64)?;
-        let weights = softmax(&logits, D::Minus1)?;
-
-        let attn_out = weights.matmul(&v_resh)?;
-
-        let naive_out = attn_out.reshape(&[b, h, 1, d])?;
+        let q_resh = q.permute((0, 2, 1, 3))?.reshape(&[b * h, q_len, d])?;
+        let k_resh = k.permute((0, 2, 1, 3))?.reshape(&[b * h, kv_len, d])?;
+        let v_resh = v.permute((0, 2, 1, 3))?.reshape(&[b * h, kv_len, d])?;
+        let mut logits = (q_resh.matmul(&k_resh.transpose(1, 2)?)? * sdpa.softmax_scale as f64)?;
+        if let Some(sc) = softcap {
+            logits = (((logits / sc as f64)?).tanh()? * sc as f64)?;
+        }
+        let naive_out = softmax(&logits, D::Minus1)?
+            .matmul(&v_resh)?
+            .reshape(&[b, h, q_len, d])?;
 
         let flash_data = out.flatten_all()?.to_vec1::<f32>()?;
         let naive_data = naive_out.flatten_all()?.to_vec1::<f32>()?;
         for (f_val, n_val) in flash_data.iter().zip(naive_data.iter()) {
             assert!((f_val - n_val).abs() < EPS);
         }
-
         Ok(())
+    }
+
+    #[test]
+    fn test_flash_attn_cpu_single_q() -> Result<()> {
+        assert_ones_matches_naive(1, None)
     }
 
     #[test]
     fn test_flash_attn_cpu_full_q() -> Result<()> {
-        // Test for q_len > 1 (full Q)
-        let b = 1;
-        let q_len = 2;
-        let h = 2;
-        let d = 4;
-        let kv_len = 2;
-
-        // Create q with shape (b, q_len, h, d) filled with ones
-        let q_vec = vec![1.0f32; b * q_len * h * d];
-        let q = Tensor::from_vec(q_vec.clone(), (b, q_len, h, d), &Device::Cpu)?;
-
-        // Create k and v with shape (b, kv_len, h, d) filled with ones
-        let k_vec = vec![1.0f32; b * kv_len * h * d];
-        let v_vec = vec![1.0f32; b * kv_len * h * d];
-        let k = Tensor::from_vec(k_vec.clone(), (b, kv_len, h, d), &Device::Cpu)?;
-        let v = Tensor::from_vec(v_vec.clone(), (b, kv_len, h, d), &Device::Cpu)?;
-
-        // SDPA parameters: scale = 1.0, no softcap
-        let sdpa = SdpaParams {
-            softmax_scale: 1.0,
-            softcap: None,
-            n_kv_groups: 1,
-            sliding_window: None,
-            sinks: None,
-        };
-        let scale = sdpa.softmax_scale;
-
-        // Run the flash attention CPU function
-        let out = run_flash_attn_cpu::<f32>(&q, &k, &v, None, &sdpa)?;
-        // Expect output shape (b, h, q_len, d)
-        assert_eq!(out.shape().dims(), &[b, h, q_len, d]);
-
-        // Naive attention
-        let q_perm = q.clone().permute((0, 2, 1, 3))?;
-        let k_perm = k.clone().permute((0, 2, 1, 3))?;
-        let v_perm = v.clone().permute((0, 2, 1, 3))?;
-
-        let q_resh = q_perm.reshape(&[b * h, q_len, d])?;
-        let k_resh = k_perm.reshape(&[b * h, kv_len, d])?;
-        let v_resh = v_perm.reshape(&[b * h, kv_len, d])?;
-
-        let logits = (q_resh.matmul(&k_resh.transpose(1, 2)?)? * scale as f64)?;
-        let weights = softmax(&logits, D::Minus1)?;
-
-        let attn_out = weights.matmul(&v_resh)?;
-
-        let naive_out = attn_out.reshape(&[b, h, q_len, d])?;
-
-        // 7) Compare element‐by‐element
-        let flash_data = out.flatten_all()?.to_vec1::<f32>()?;
-        let naive_data = naive_out.flatten_all()?.to_vec1::<f32>()?;
-        for (f_val, n_val) in flash_data.iter().zip(naive_data.iter()) {
-            assert!((f_val - n_val).abs() < EPS);
-        }
-
-        Ok(())
+        assert_ones_matches_naive(2, None)
     }
 
     #[test]
     fn test_flash_attn_cpu_single_q_softcap() -> Result<()> {
-        // Test for q_len == 1 (single Q) with softcap
-        let b = 1;
-        let h = 2;
-        let d = 4;
-        let kv_len = 2;
-
-        // Create q with shape (b, 1, h, d) filled with ones
-        let q_vec = vec![1.0f32; b * h * d];
-        let q = Tensor::from_vec(q_vec.clone(), (b, 1, h, d), &Device::Cpu)?;
-
-        // Create k and v with shape (b, kv_len, h, d) filled with ones
-        let k_vec = vec![1.0f32; b * kv_len * h * d];
-        let v_vec = vec![1.0f32; b * kv_len * h * d];
-        let k = Tensor::from_vec(k_vec.clone(), (b, kv_len, h, d), &Device::Cpu)?;
-        let v = Tensor::from_vec(v_vec.clone(), (b, kv_len, h, d), &Device::Cpu)?;
-
-        // SDPA parameters: scale = 1.0, softcap = Some(0.5)
-        let sdpa = SdpaParams {
-            softmax_scale: 1.0,
-            softcap: Some(0.5),
-            n_kv_groups: 1,
-            sliding_window: None,
-            sinks: None,
-        };
-        let scale = sdpa.softmax_scale;
-        let sc = sdpa.softcap.unwrap();
-
-        // Run the flash attention CPU function
-        let out = run_flash_attn_cpu::<f32>(&q, &k, &v, None, &sdpa)?;
-        // Expect output shape (b, h, 1, d)
-        assert_eq!(out.shape().dims(), &[b, h, 1, d]);
-
-        // Naive attention with softcap
-        let q_perm = q.clone().permute((0, 2, 1, 3))?;
-        let k_perm = k.clone().permute((0, 2, 1, 3))?;
-        let v_perm = v.clone().permute((0, 2, 1, 3))?;
-
-        let q_resh = q_perm.reshape(&[b * h, 1, d])?;
-        let k_resh = k_perm.reshape(&[b * h, kv_len, d])?;
-        let v_resh = v_perm.reshape(&[b * h, kv_len, d])?;
-
-        let logits = (q_resh.matmul(&k_resh.transpose(1, 2)?)? * scale as f64)?;
-
-        let logits = (logits / sc as f64)?;
-        let logits = logits.tanh()?;
-        let logits = (logits * sc as f64)?;
-
-        let weights = softmax(&logits, D::Minus1)?;
-        let attn_out = weights.matmul(&v_resh)?;
-        let naive_out = attn_out.reshape(&[b, h, 1, d])?;
-
-        let flash_data = out.flatten_all()?.to_vec1::<f32>()?;
-        let naive_data = naive_out.flatten_all()?.to_vec1::<f32>()?;
-        for (f_val, n_val) in flash_data.iter().zip(naive_data.iter()) {
-            assert!((f_val - n_val).abs() < EPS);
-        }
-        Ok(())
+        assert_ones_matches_naive(1, Some(0.5))
     }
 
     #[test]
     fn test_flash_attn_cpu_full_q_softcap() -> Result<()> {
-        // Test for q_len > 1 (full Q) with softcap
-        let b = 1;
-        let q_len = 2;
-        let h = 2;
-        let d = 4;
-        let kv_len = 2;
+        assert_ones_matches_naive(2, Some(0.5))
+    }
 
-        // Create q with shape (b, q_len, h, d) filled with ones
-        let q_vec = vec![1.0f32; b * q_len * h * d];
-        let q = Tensor::from_vec(q_vec.clone(), (b, q_len, h, d), &Device::Cpu)?;
-
-        // Create k and v with shape (b, kv_len, h, d) filled with ones
-        let k_vec = vec![1.0f32; b * kv_len * h * d];
-        let v_vec = vec![1.0f32; b * kv_len * h * d];
-        let k = Tensor::from_vec(k_vec.clone(), (b, kv_len, h, d), &Device::Cpu)?;
-        let v = Tensor::from_vec(v_vec.clone(), (b, kv_len, h, d), &Device::Cpu)?;
-
-        // SDPA parameters: scale = 1.0, softcap = Some(0.5)
+    #[test]
+    fn test_flash_attn_cpu_single_q_batched_matches_per_batch() -> Result<()> {
+        let (b, h, kv_h, d) = (3usize, 4usize, 2usize, 8usize);
         let sdpa = SdpaParams {
-            softmax_scale: 1.0,
-            softcap: Some(0.5),
-            n_kv_groups: 1,
+            softmax_scale: (d as f32).sqrt().recip(),
+            softcap: None,
+            n_kv_groups: h / kv_h,
             sliding_window: None,
             sinks: None,
         };
-        let scale = sdpa.softmax_scale;
-        let sc = sdpa.softcap.unwrap();
+        let fill = |n: usize, stride: usize, seed: usize| -> Vec<f32> {
+            (0..n)
+                .map(|i| {
+                    let batch = i / stride;
+                    let rem = ((i * 37 + seed) % 97) as f32 * 0.025 - 1.2;
+                    rem + (batch as f32) * 0.85
+                })
+                .collect()
+        };
 
-        // Run the flash attention CPU function
-        let out = run_flash_attn_cpu::<f32>(&q, &k, &v, None, &sdpa)?;
-        // Expect output shape (b, h, q_len, d)
-        assert_eq!(out.shape().dims(), &[b, h, q_len, d]);
+        for kv_len in [5usize, TILE_KV * 2 + 5] {
+            let q = Tensor::from_vec(fill(b * h * d, h * d, 11), (b, 1, h, d), &Device::Cpu)?;
+            let k = Tensor::from_vec(
+                fill(b * kv_len * kv_h * d, kv_len * kv_h * d, 29),
+                (b, kv_len, kv_h, d),
+                &Device::Cpu,
+            )?;
+            let v = Tensor::from_vec(
+                fill(b * kv_len * kv_h * d, kv_len * kv_h * d, 53),
+                (b, kv_len, kv_h, d),
+                &Device::Cpu,
+            )?;
 
-        // Naive attention with softcap
-        let q_perm = q.clone().permute((0, 2, 1, 3))?;
-        let k_perm = k.clone().permute((0, 2, 1, 3))?;
-        let v_perm = v.clone().permute((0, 2, 1, 3))?;
+            let batched = run_flash_attn_cpu::<f32>(&q, &k, &v, None, &sdpa)?;
+            assert_eq!(batched.shape().dims(), &[b, h, 1, d]);
 
-        let q_resh = q_perm.reshape(&[b * h, q_len, d])?;
-        let k_resh = k_perm.reshape(&[b * h, kv_len, d])?;
-        let v_resh = v_perm.reshape(&[b * h, kv_len, d])?;
-
-        let logits = (q_resh.matmul(&k_resh.transpose(1, 2)?)? * scale as f64)?;
-
-        let logits = (logits / sc as f64)?;
-        let logits = logits.tanh()?;
-        let logits = (logits * sc as f64)?;
-
-        let weights = softmax(&logits, D::Minus1)?;
-        let attn_out = weights.matmul(&v_resh)?;
-        let naive_out = attn_out.reshape(&[b, h, q_len, d])?;
-
-        let flash_data = out.flatten_all()?.to_vec1::<f32>()?;
-        let naive_data = naive_out.flatten_all()?.to_vec1::<f32>()?;
-        for (f_val, n_val) in flash_data.iter().zip(naive_data.iter()) {
-            assert!((f_val - n_val).abs() < EPS);
+            let mut per_batch = Vec::with_capacity(b);
+            for b_i in 0..b {
+                let ref_out = run_flash_attn_cpu::<f32>(
+                    &q.narrow(0, b_i, 1)?.contiguous()?,
+                    &k.narrow(0, b_i, 1)?.contiguous()?,
+                    &v.narrow(0, b_i, 1)?.contiguous()?,
+                    None,
+                    &sdpa,
+                )?;
+                let got = batched.narrow(0, b_i, 1)?.flatten_all()?.to_vec1::<f32>()?;
+                let want = ref_out.flatten_all()?.to_vec1::<f32>()?;
+                for (g, w) in got.iter().zip(want.iter()) {
+                    assert!(
+                        (g - w).abs() < EPS,
+                        "kv_len={kv_len} batch={b_i}: got={g} want={w}"
+                    );
+                }
+                per_batch.push(want);
+            }
+            let max_diff = per_batch[0]
+                .iter()
+                .zip(per_batch[1].iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(max_diff > 0.1, "batches must have distinct outputs");
         }
         Ok(())
     }
