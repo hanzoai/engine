@@ -1,6 +1,6 @@
 [package]
 name = "hanzo-npu"
-description = "Qwen3.5-family text models on the Apple Neural Engine, through Core ML."
+description = "Qwen3.5-family and Gemma 4 text models on the Apple Neural Engine, through Core ML."
 version.workspace = true
 edition.workspace = true
 authors.workspace = true

@@ -28,10 +28,10 @@ fn url(path: &Path) -> Retained<NSURL> {
     NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()))
 }
 
-fn configuration() -> Retained<MLModelConfiguration> {
+fn configuration(units: MLComputeUnits) -> Retained<MLModelConfiguration> {
     unsafe {
         let config = MLModelConfiguration::new();
-        config.setComputeUnits(MLComputeUnits::CPUAndNeuralEngine);
+        config.setComputeUnits(units);
         config
     }
 }
@@ -80,7 +80,7 @@ pub struct Model {
     inverse: Vec<f64>,
 }
 
-type Array = Retained<MLMultiArray>;
+pub(crate) type Array = Retained<MLMultiArray>;
 
 /// One sequence's memory and how many positions it holds.
 pub struct Session<'a> {
@@ -112,7 +112,10 @@ fn array(shape: &[usize], kind: MLMultiArrayDataType) -> Result<Retained<MLMulti
 }
 
 /// A new float16 array of `shape`, filled by `fill`, which sees it zeroed and in row-major order.
-fn floats(shape: &[usize], fill: impl FnOnce(&mut [f16])) -> Result<Retained<MLMultiArray>> {
+pub(crate) fn floats(
+    shape: &[usize],
+    fill: impl FnOnce(&mut [f16]),
+) -> Result<Retained<MLMultiArray>> {
     let a = array(shape, MLMultiArrayDataType::Float16)?;
     let strides = unsafe { a.strides() };
     let mut expect = 1;
@@ -195,36 +198,49 @@ impl Model {
 
     /// Ask Core ML where it will run each operation.
     pub fn placement(&self) -> Result<Placement> {
-        let mut all = Placement::default();
-        for part in &self.parts {
-            let (send, receive) = mpsc::channel();
-            let handler = RcBlock::new(move |plan: *mut MLComputePlan, error: *mut NSError| {
-                let plan = unsafe { plan.as_ref() }.map(|p| p.retain());
-                let result = plan.ok_or_else(|| {
-                    unsafe { error.as_ref() }.map_or_else(
-                        || "no plan".into(),
-                        |e| e.localizedDescription().to_string(),
-                    )
-                });
-                let _ = send.send(result.map(|p| tally(&p)));
-            });
-            unsafe {
-                MLComputePlan::loadContentsOfURL_configuration_completionHandler(
-                    &url(&part.compiled),
-                    &configuration(),
-                    &handler,
-                );
-            }
-            let one = receive
-                .recv()?
-                .map_err(|e| anyhow!("Core ML compute plan: {e}"))??;
-            all.add(one);
-        }
-        for cost in all.cost.values_mut() {
-            *cost /= self.parts.len() as f64;
-        }
-        Ok(all)
+        place(
+            self.parts.iter().map(|p| p.compiled.as_path()),
+            MLComputeUnits::CPUAndNeuralEngine,
+        )
     }
+}
+
+/// Where Core ML will run the operations of the compiled programs, loaded on `units`.
+pub(crate) fn place<'a>(
+    compiled: impl Iterator<Item = &'a Path>,
+    units: MLComputeUnits,
+) -> Result<Placement> {
+    let mut all = Placement::default();
+    let mut parts = 0;
+    for path in compiled {
+        let (send, receive) = mpsc::channel();
+        let handler = RcBlock::new(move |plan: *mut MLComputePlan, error: *mut NSError| {
+            let plan = unsafe { plan.as_ref() }.map(|p| p.retain());
+            let result = plan.ok_or_else(|| {
+                unsafe { error.as_ref() }.map_or_else(
+                    || "no plan".into(),
+                    |e| e.localizedDescription().to_string(),
+                )
+            });
+            let _ = send.send(result.map(|p| tally(&p)));
+        });
+        unsafe {
+            MLComputePlan::loadContentsOfURL_configuration_completionHandler(
+                &url(path),
+                &configuration(units),
+                &handler,
+            );
+        }
+        let one = receive
+            .recv()?
+            .map_err(|e| anyhow!("Core ML compute plan: {e}"))??;
+        all.add(one);
+        parts += 1;
+    }
+    for cost in all.cost.values_mut() {
+        *cost /= f64::from(parts.max(1));
+    }
+    Ok(all)
 }
 
 /// Compile `layers` under `cache` if they are not there, and load them.
@@ -233,10 +249,31 @@ fn part(weights: &Weights, cache: &Path, shape: &Shape, layers: Range<usize>) ->
         "{}x{}.{}-{}",
         shape.chunk, shape.context, layers.start, layers.end
     );
+    let (model, compiled) = build(
+        cache,
+        &name,
+        MLComputeUnits::CPUAndNeuralEngine,
+        |package| net::write(weights, package, shape, layers.clone()),
+    )?;
+    Ok(Part {
+        model,
+        compiled,
+        layers,
+    })
+}
+
+/// Load `<cache>/<name>.mlmodelc` on `units`, compiling what `write` puts in a package first
+/// if it is not there.
+pub(crate) fn build(
+    cache: &Path,
+    name: &str,
+    units: MLComputeUnits,
+    write: impl FnOnce(&Path) -> Result<()>,
+) -> Result<(Retained<MLModel>, PathBuf)> {
     let compiled = cache.join(format!("{name}.mlmodelc"));
     if !compiled.exists() {
         let package = cache.join(format!("{name}.mlpackage"));
-        net::write(weights, &package, shape, layers.clone())?;
+        write(&package)?;
         #[allow(deprecated)]
         let built = unsafe { MLModel::compileModelAtURL_error(&url(&package)) }.map_err(failed)?;
         let built = built
@@ -248,14 +285,10 @@ fn part(weights: &Weights, cache: &Path, shape: &Shape, layers: Range<usize>) ->
         std::fs::remove_dir_all(&package)?;
     }
     let model = unsafe {
-        MLModel::modelWithContentsOfURL_configuration_error(&url(&compiled), &configuration())
+        MLModel::modelWithContentsOfURL_configuration_error(&url(&compiled), &configuration(units))
     }
     .map_err(failed)?;
-    Ok(Part {
-        model,
-        compiled,
-        layers,
-    })
+    Ok((model, compiled))
 }
 
 fn tally(plan: &MLComputePlan) -> Result<Placement> {
@@ -476,7 +509,7 @@ impl Session<'_> {
     }
 }
 
-fn predict(model: &MLModel, named: &[(String, Array)]) -> Result<Output> {
+pub(crate) fn predict(model: &MLModel, named: &[(String, Array)]) -> Result<Output> {
     let keys: Vec<_> = named.iter().map(|(k, _)| NSString::from_str(k)).collect();
     let keys: Vec<&NSString> = keys.iter().map(|k| &**k).collect();
     let values: Vec<Retained<AnyObject>> = named
@@ -500,9 +533,9 @@ fn predict(model: &MLModel, named: &[(String, Array)]) -> Result<Output> {
         .map_err(failed)
 }
 
-type Output = Retained<ProtocolObject<dyn MLFeatureProvider>>;
+pub(crate) type Output = Retained<ProtocolObject<dyn MLFeatureProvider>>;
 
-fn feature(output: &Output, name: &str) -> Result<Array> {
+pub(crate) fn feature(output: &Output, name: &str) -> Result<Array> {
     unsafe {
         output
             .featureValueForName(&NSString::from_str(name))
@@ -512,7 +545,7 @@ fn feature(output: &Output, name: &str) -> Result<Array> {
 }
 
 /// The elements of an array this crate allocated, which is contiguous.
-fn data(a: &Array) -> &mut [f16] {
+pub(crate) fn data(a: &Array) -> &mut [f16] {
     let n = unsafe { a.count() } as usize;
     #[allow(deprecated)]
     unsafe {
@@ -521,7 +554,7 @@ fn data(a: &Array) -> &mut [f16] {
 }
 
 /// The values of a float16 array in row-major order, whatever its padding.
-fn values(a: &MLMultiArray) -> Result<Vec<f32>> {
+pub(crate) fn values(a: &MLMultiArray) -> Result<Vec<f32>> {
     if unsafe { a.dataType() } != MLMultiArrayDataType::Float16 {
         bail!("unexpected output type");
     }

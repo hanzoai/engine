@@ -20,8 +20,6 @@ use serde_json::Value;
 use crate::mil::{Program, V};
 use crate::weights::Weights;
 
-/// Keeps a divisor from being zero: float16's smallest normal number.
-const FLOOR: f32 = 6.103_515_6e-5;
 /// The delta rule runs on values this many times the checkpoint's: the Neural Engine flushes
 /// what is below float16's smallest normal to zero, and most of the rule's values are near it.
 /// The state is linear in them, and the output is normalized, so the result is the same.
@@ -118,7 +116,7 @@ impl Shape {
     }
 }
 
-fn halves(values: &[f32]) -> Vec<f16> {
+pub(crate) fn halves(values: &[f32]) -> Vec<f16> {
     values.iter().map(|&v| f16::from_f32(v)).collect()
 }
 
@@ -145,47 +143,17 @@ impl Net<'_> {
         Ok(self.p.conv(x, &weight, 1))
     }
 
-    /// `x / sqrt(mean(x^2) + eps)` along `axis`. Written out, since the Neural Engine runs
-    /// neither `l2_norm` across one axis nor `reduce_l2_norm`. Numerator and denominator are
-    /// both divided by the largest magnitude `m`, which keeps the squares of a large residual
-    /// inside float16 while `eps` keeps its weight: it counts for much in a vector as small as
-    /// the delta rule's output.
-    fn rms(&mut self, x: &V, axis: usize, eps: f32) -> Result<V> {
-        let size = self.p.abs(x);
-        let largest = self.p.max(&size, axis);
-        let floor = self.p.scalar(FLOOR)?;
-        let largest = self.p.add(&largest, &floor);
-        // `m^-1 x`, computed twice over: the Neural Engine squares a tensor coarsely when both
-        // operands of the product are the same one.
-        let one = self.p.scalar(1.0)?;
-        let reciprocal = self.p.div(&one, &largest);
-        let again = self.p.mul(x, &reciprocal);
-        let x = self.p.div(x, &largest);
-        // `eps / m^2` as one root over its reciprocal: the Neural Engine gets the square of a
-        // small number wrong, and `m^2` alone underflows.
-        let root = self.p.scalar(eps.sqrt())?;
-        let over = self.p.div(&root, &largest);
-        let inverse = self.p.scalar(eps.sqrt().recip())?;
-        let under = self.p.mul(&largest, &inverse);
-        let eps = self.p.div(&over, &under);
-        let square = self.p.mul(&x, &again);
-        let mean = self.p.mean(&square, axis);
-        let mean = self.p.add(&mean, &eps);
-        let inverse = self.p.rsqrt(&mean, 0.0)?;
-        Ok(self.p.mul(&x, &inverse))
-    }
-
     /// `x / sqrt(sum(x^2) + eps)` along `axis`.
     fn unit(&mut self, x: &V, axis: usize) -> Result<V> {
         let n = x.shape[axis] as f32;
-        let unit = self.rms(x, axis, self.s.eps / n)?;
+        let unit = self.p.rms(x, axis, self.s.eps / n)?;
         let scale = self.p.scalar(n.sqrt().recip())?;
         Ok(self.p.mul(&unit, &scale))
     }
 
     /// RMS norm along `axis`, times `weight`.
     fn norm(&mut self, x: &V, axis: usize, weight: &V) -> Result<V> {
-        let scaled = self.rms(x, axis, self.s.eps)?;
+        let scaled = self.p.rms(x, axis, self.s.eps)?;
         Ok(self.p.mul(&scaled, weight))
     }
 
@@ -365,7 +333,7 @@ impl Net<'_> {
 
         let weight = self.load(&format!("{base}.norm.weight"), &[1, 1, 1, vd], 0.0)?;
         let gain = GAIN * (kd as f32).sqrt();
-        let y = self.rms(&y, 3, s.eps * gain * gain)?;
+        let y = self.p.rms(&y, 3, s.eps * gain * gain)?;
         let y = self.p.mul(&y, &weight);
         let z = split(self, &z, vd);
         let z = self.p.silu(&z);

@@ -10,6 +10,8 @@ use half::f16;
 
 use crate::proto::Msg;
 
+/// Keeps a divisor from being zero: float16's smallest normal number.
+const FLOOR: f32 = 6.103_515_6e-5;
 const BOOL: i64 = 1;
 const STRING: i64 = 2;
 const FLOAT16: i64 = 10;
@@ -239,6 +241,30 @@ impl Program {
         self.unary("sigmoid", x)
     }
 
+    pub fn tanh(&mut self, x: &V) -> V {
+        self.unary("tanh", x)
+    }
+
+    pub fn round(&mut self, x: &V) -> V {
+        self.unary("round", x)
+    }
+
+    /// `x` held within `low..=high`.
+    pub fn clip(&mut self, x: &V, low: f32, high: f32) -> Result<V> {
+        let low = self.scalar(low)?;
+        let high = self.scalar(high)?;
+        Ok(self.emit(
+            "clip",
+            &[
+                Arg::One("x", &x.name),
+                Arg::One("alpha", &low.name),
+                Arg::One("beta", &high.name),
+            ],
+            &x.shape,
+            FLOAT16,
+        ))
+    }
+
     pub fn exp(&mut self, x: &V) -> V {
         self.unary("exp", x)
     }
@@ -453,6 +479,36 @@ impl Program {
             &shape,
             FLOAT16,
         )
+    }
+
+    /// `x / sqrt(mean(x^2) + eps)` along `axis`. Written out, since the Neural Engine runs
+    /// neither `l2_norm` across one axis nor `reduce_l2_norm`. Numerator and denominator are
+    /// both divided by the largest magnitude `m`, which keeps the squares of a large residual
+    /// inside float16 while `eps` keeps its weight: it counts for much in a vector as small as
+    /// the delta rule's output.
+    pub fn rms(&mut self, x: &V, axis: usize, eps: f32) -> Result<V> {
+        let size = self.abs(x);
+        let largest = self.max(&size, axis);
+        let floor = self.scalar(FLOOR)?;
+        let largest = self.add(&largest, &floor);
+        // `m^-1 x`, computed twice over: the Neural Engine squares a tensor coarsely when both
+        // operands of the product are the same one.
+        let one = self.scalar(1.0)?;
+        let reciprocal = self.div(&one, &largest);
+        let again = self.mul(x, &reciprocal);
+        let x = self.div(x, &largest);
+        // `eps / m^2` as one root over its reciprocal: the Neural Engine gets the square of a
+        // small number wrong, and `m^2` alone underflows.
+        let root = self.scalar(eps.sqrt())?;
+        let over = self.div(&root, &largest);
+        let inverse = self.scalar(eps.sqrt().recip())?;
+        let under = self.mul(&largest, &inverse);
+        let eps = self.div(&over, &under);
+        let square = self.mul(&x, &again);
+        let mean = self.mean(&square, axis);
+        let mean = self.add(&mean, &eps);
+        let inverse = self.rsqrt(&mean, 0.0)?;
+        Ok(self.mul(&x, &inverse))
     }
 
     /// Write `model.mlmodel` and the package manifest.

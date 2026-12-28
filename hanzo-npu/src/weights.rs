@@ -11,7 +11,16 @@ use safetensors::{Dtype, SafeTensors};
 
 pub struct Weights {
     maps: Vec<Mmap>,
-    index: HashMap<String, usize>,
+    index: HashMap<String, Entry>,
+}
+
+/// Where a tensor's bytes are, read from the headers once.
+struct Entry {
+    file: usize,
+    dtype: Dtype,
+    shape: Vec<usize>,
+    at: usize,
+    len: usize,
 }
 
 impl Weights {
@@ -26,8 +35,17 @@ impl Weights {
         for path in files {
             // Safety: checkpoint files are not written while they are being served.
             let map = unsafe { Mmap::map(&File::open(&path)?)? };
-            for name in SafeTensors::deserialize(&map)?.names() {
-                index.insert(name.to_string(), maps.len());
+            for (name, t) in SafeTensors::deserialize(&map)?.tensors() {
+                index.insert(
+                    name,
+                    Entry {
+                        file: maps.len(),
+                        dtype: t.dtype(),
+                        shape: t.shape().to_vec(),
+                        at: t.data().as_ptr() as usize - map.as_ptr() as usize,
+                        len: t.data().len(),
+                    },
+                );
             }
             maps.push(map);
         }
@@ -37,16 +55,18 @@ impl Weights {
         Ok(Self { maps, index })
     }
 
-    /// Tensor `name` as float32, with its shape.
-    pub fn float(&self, name: &str) -> Result<(Vec<usize>, Vec<f32>)> {
-        let file = *self
+    fn entry(&self, name: &str) -> Result<(&Entry, &[u8])> {
+        let e = self
             .index
             .get(name)
             .with_context(|| format!("checkpoint has no {name}"))?;
-        let tensors = SafeTensors::deserialize(&self.maps[file])?;
-        let t = tensors.tensor(name)?;
-        let data = t.data();
-        let values = match t.dtype() {
+        Ok((e, &self.maps[e.file][e.at..e.at + e.len]))
+    }
+
+    /// Tensor `name` as float32, with its shape.
+    pub fn float(&self, name: &str) -> Result<(Vec<usize>, Vec<f32>)> {
+        let (e, data) = self.entry(name)?;
+        let values = match e.dtype {
             Dtype::BF16 => data
                 .chunks_exact(2)
                 .map(|b| bf16::from_le_bytes([b[0], b[1]]).to_f32())
@@ -63,35 +83,36 @@ impl Weights {
                 bail!("{name} is {other:?}; the Neural Engine graph takes unquantized weights")
             }
         };
-        Ok((t.shape().to_vec(), values))
+        Ok((e.shape.clone(), values))
     }
 
     /// Row `row` of a matrix, without reading the rest of it.
     pub fn row(&self, name: &str, row: usize) -> Result<Vec<f32>> {
-        let file = *self
-            .index
-            .get(name)
-            .with_context(|| format!("checkpoint has no {name}"))?;
-        let tensors = SafeTensors::deserialize(&self.maps[file])?;
-        let t = tensors.tensor(name)?;
-        let [rows, width] = t.shape() else {
+        let (e, data) = self.entry(name)?;
+        let [rows, width] = e.shape[..] else {
             bail!("{name} is not a matrix");
         };
-        if row >= *rows {
+        if row >= rows {
             bail!("row {row} of {name}, which has {rows}");
         }
-        let bytes = match t.dtype() {
+        let bytes = match e.dtype {
             Dtype::BF16 | Dtype::F16 => 2,
             other => bail!("{name} is {other:?}"),
         };
-        let data = &t.data()[row * width * bytes..(row + 1) * width * bytes];
+        let data = &data[row * width * bytes..(row + 1) * width * bytes];
         Ok(data
             .chunks_exact(2)
-            .map(|b| match t.dtype() {
+            .map(|b| match e.dtype {
                 Dtype::BF16 => bf16::from_le_bytes([b[0], b[1]]).to_f32(),
                 _ => f16::from_le_bytes([b[0], b[1]]).to_f32(),
             })
             .collect())
+    }
+
+    /// Tensor `name` as stored: its shape and bytes.
+    pub fn raw(&self, name: &str) -> Result<(&[usize], &[u8])> {
+        let (e, data) = self.entry(name)?;
+        Ok((&e.shape, data))
     }
 
     pub fn has(&self, name: &str) -> bool {
