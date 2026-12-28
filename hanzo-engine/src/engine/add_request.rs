@@ -115,7 +115,8 @@ impl Engine {
             | RequestMessage::Animation { .. }
             | RequestMessage::Embedding { .. }
             | RequestMessage::EmbeddingTokens { .. }
-            | RequestMessage::EmbeddingImage { .. } => None,
+            | RequestMessage::EmbeddingImage { .. }
+            | RequestMessage::Point { .. } => None,
         };
         let truncate_sequence = request.truncate_sequence;
         if is_chat
@@ -156,6 +157,7 @@ impl Engine {
                 | RequestMessage::EmbeddingTokens { .. }
                 | RequestMessage::EmbeddingImage { .. },
             ) => (),
+            (ModelCategory::Point, RequestMessage::Point { .. }) => (),
             _ => {
                 request
                     .response
@@ -291,6 +293,7 @@ impl Engine {
             RequestMessage::MultimodalChat { ref images, .. } => Some(images.clone()),
             RequestMessage::Animation { ref frames, .. } => Some(frames.clone()),
             RequestMessage::EmbeddingImage { ref images, .. } => Some(images.clone()),
+            RequestMessage::Point { ref image, .. } => Some(vec![image.clone()]),
             _ => None,
         };
 
@@ -351,7 +354,8 @@ impl Engine {
             | RequestMessage::Animation { .. }
             | RequestMessage::Embedding { .. }
             | RequestMessage::EmbeddingTokens { .. }
-            | RequestMessage::EmbeddingImage { .. } => SeqStepType::OneShot,
+            | RequestMessage::EmbeddingImage { .. }
+            | RequestMessage::Point { .. } => SeqStepType::OneShot,
             _ => SeqStepType::PromptAndDecode,
         };
 
@@ -452,6 +456,9 @@ impl Engine {
             // Image is carried on the sequence (see `images` above); the pixel tensor is
             // built by the I-JEPA inputs processor, so a placeholder token suffices here.
             RequestMessage::EmbeddingImage { .. } => (vec![u32::MAX], String::new()),
+            // The sequence carries the instruction as its prompt text; the pointer's own
+            // inputs processor tokenizes it with the screenshot.
+            RequestMessage::Point { instruction, .. } => (vec![u32::MAX], instruction),
             RequestMessage::CompletionTokens(it)
             | RequestMessage::EmbeddingTokens { prompt: it } => {
                 let Some(tokenizer) = &get_mut_arcmutex!(self.pipeline).tokenizer() else {

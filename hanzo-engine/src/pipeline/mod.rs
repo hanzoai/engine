@@ -28,6 +28,7 @@ pub(crate) mod metal_graph_multimodal;
 mod multimodal;
 mod normal;
 mod paths;
+mod point;
 mod processing;
 mod response;
 #[cfg(any(feature = "rocm", test))]
@@ -87,6 +88,7 @@ pub use loaders::{
     Qwen3_5MoeLoader, QwenImageLoader, SmolLm3Loader, Starcoder2Loader, TokenSource, VLlama4Loader,
     VLlamaLoader, VoxtralLoader, XLMRobertaLoader, Zen6Loader,
 };
+pub use point::PointLoader;
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn get_device_layers_for_loader(
     loader: &dyn loaders::DeviceMappedModelLoader,
@@ -887,6 +889,7 @@ pub enum SupportedModality {
     Vision,
     Video,
     Embedding,
+    Point,
 }
 
 impl Debug for SupportedModality {
@@ -897,6 +900,7 @@ impl Debug for SupportedModality {
             Self::Vision => write!(f, "🖼️ Vision"),
             Self::Video => write!(f, "🎬 Video"),
             Self::Embedding => write!(f, "🔢 Embedding"),
+            Self::Point => write!(f, "📍 Point"),
         }
     }
 }
@@ -1098,6 +1102,8 @@ pub enum ModelCategory {
     Speech,
     Animation,
     Embedding,
+    /// One screenshot and one request in, one pixel out.
+    Point,
 }
 
 impl std::fmt::Debug for ModelCategory {
@@ -1112,6 +1118,7 @@ impl std::fmt::Debug for ModelCategory {
             ModelCategory::Speech => write!(f, "ModelCategory::Speech"),
             ModelCategory::Animation => write!(f, "ModelCategory::Animation"),
             ModelCategory::Embedding => write!(f, "ModelCategory::Embedding"),
+            ModelCategory::Point => write!(f, "ModelCategory::Point"),
         }
     }
 }
@@ -1126,6 +1133,7 @@ impl PartialEq for ModelCategory {
             (Self::Animation, Self::Animation) => true,
             (Self::Diffusion, Self::Diffusion) => true,
             (Self::Embedding, Self::Embedding) => true,
+            (Self::Point, Self::Point) => true,
             (
                 Self::Text
                 | Self::Multimodal { .. }
@@ -1133,7 +1141,8 @@ impl PartialEq for ModelCategory {
                 | Self::Audio
                 | Self::Speech
                 | Self::Animation
-                | Self::Embedding,
+                | Self::Embedding
+                | Self::Point,
                 _,
             ) => false,
         }

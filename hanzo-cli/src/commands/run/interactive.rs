@@ -538,6 +538,9 @@ pub async fn interactive_mode(
             )
             .await
         }
+        Ok(ModelCategory::Point) => {
+            error!("A pointer model does not chat. Use the /v1/point endpoint.")
+        }
         Ok(ModelCategory::Embedding) => error!(
             "Embedding models do not support interactive mode. Use the server or Python/Rust APIs."
         ),

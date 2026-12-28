@@ -83,6 +83,9 @@ pub async fn interactive_mode(hanzo: Arc<Hanzo>, do_search: bool, enable_thinkin
         Ok(ModelCategory::Diffusion) => diffusion_interactive_mode(hanzo, do_search).await,
         Ok(ModelCategory::Audio) => audio_interactive_mode(hanzo, do_search, enable_thinking).await,
         Ok(ModelCategory::Speech) => speech_interactive_mode(hanzo, do_search).await,
+        Ok(ModelCategory::Point) => {
+            error!("A pointer model does not chat. Use the /v1/point endpoint.")
+        }
         Ok(ModelCategory::Embedding) => error!(
             "Embedding models do not support interactive mode. Use the server or Python/Rust APIs."
         ),

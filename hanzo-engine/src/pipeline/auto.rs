@@ -219,6 +219,7 @@ enum Detected {
     Normal(NormalLoaderType),
     Multimodal(MultimodalLoaderType),
     Embedding(Option<EmbeddingLoaderType>),
+    Point,
     Diffusion(DiffusionLoaderType),
     DiffusionLm,
     Speech(crate::speech_models::SpeechLoaderType),
@@ -422,6 +423,10 @@ impl AutoLoader {
             }
         })?;
         let cfg: AutoConfig = serde_json::from_str(config)?;
+        // A pointer names its own architecture class, which no text loader reads.
+        if cfg.model_type.as_deref() == Some("videojev") {
+            return Ok(Detected::Point);
+        }
         if cfg.architectures.is_empty() {
             let mt = cfg
                 .model_type
@@ -480,6 +485,13 @@ impl AutoLoader {
                     .take()
                     .expect("builder taken");
                 let loader = builder.build(tp);
+                *guard = Some(loader);
+            }
+            Detected::Point => {
+                let loader: Box<dyn Loader> = Box::new(crate::pipeline::PointLoader::new(
+                    self.model_id.clone(),
+                    self.hf_cache_path.clone(),
+                ));
                 *guard = Some(loader);
             }
             Detected::Diffusion(tp) => {

@@ -38,6 +38,7 @@ pub const DECISIONS_ROUTE: RouteInfo = RouteInfo::new("/v1/decisions", "POST", R
 pub const AI_DECISIONS_ROUTE: RouteInfo =
     RouteInfo::new("/v1/ai/decisions", "POST", RouteKind::Hanzo);
 pub const EMBEDDINGS_ROUTE: RouteInfo = RouteInfo::new("/v1/embeddings", "POST", RouteKind::OpenAi);
+pub const POINT_ROUTE: RouteInfo = RouteInfo::new("/v1/point", "POST", RouteKind::Hanzo);
 pub const MODELS_ROUTE: RouteInfo = RouteInfo::new("/v1/models", "GET", RouteKind::OpenAi);
 pub const AI_MODELS_ROUTE: RouteInfo = RouteInfo::new("/v1/ai/models", "GET", RouteKind::Hanzo);
 pub const UNLOAD_MODEL_ROUTE: RouteInfo =
@@ -254,6 +255,7 @@ pub const API_ROUTES: &[RouteInfo] = &[
     DECISIONS_ROUTE,
     AI_DECISIONS_ROUTE,
     EMBEDDINGS_ROUTE,
+    POINT_ROUTE,
     IMAGE_GENERATION_ROUTE,
     TRYON_GENERATION_ROUTE,
     VIDEO_GENERATION_ROUTE,

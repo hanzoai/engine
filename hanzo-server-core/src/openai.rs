@@ -802,6 +802,9 @@ pub struct ModelObject {
     /// Optional causal escalation backbone (e.g. `"zen7"` for `zkai-2`)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backbone: Option<String>,
+    /// What the model answers with beyond text: `["point"]` for a screen pointer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub modalities: Option<Vec<&'static str>>,
 }
 
 /// Collection of available models

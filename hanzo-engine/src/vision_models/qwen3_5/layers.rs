@@ -242,6 +242,46 @@ impl FullAttention {
         .map(Some)
     }
 
+    /// One pass over a whole sequence with no cache and no mask: every position reads every
+    /// other. `[batch, seq, hidden]` in and out.
+    pub(super) fn attend(&self, x: &Tensor, cos_sin: &(Tensor, Tensor)) -> Result<Tensor> {
+        let (b_sz, seq_len, _) = x.dims3()?;
+        let (q_gate, k, v) =
+            crate::ops::qkv_projections(x, &*self.q_proj, &*self.k_proj, &*self.v_proj)?;
+        let q_gate = q_gate.reshape((b_sz, seq_len, self.num_heads, self.head_dim * 2))?;
+        let gate = q_gate
+            .narrow(D::Minus1, self.head_dim, self.head_dim)?
+            .reshape((b_sz, seq_len, self.num_heads * self.head_dim))?;
+        let q = q_gate
+            .narrow(D::Minus1, 0, self.head_dim)?
+            .transpose(1, 2)?;
+        let shape = (b_sz, seq_len, self.num_kv_heads, self.head_dim);
+        let k = k.reshape(shape)?.transpose(1, 2)?;
+        let v = v.reshape(shape)?.transpose(1, 2)?;
+        let (q, k) = self.rotary_emb.forward_qk_norm(
+            cos_sin,
+            &q,
+            &k,
+            self.q_norm.weight(),
+            self.k_norm.weight(),
+            self.q_norm.eps(),
+            self.k_norm.eps(),
+        )?;
+        let y = Sdpa
+            .run_attention(
+                &q,
+                &k,
+                &v,
+                &AttentionMask::None,
+                Some(&FlashParams::empty(false)),
+                &self.sdpa_params,
+            )?
+            .transpose(1, 2)?
+            .reshape((b_sz, seq_len, ()))?;
+        self.o_proj
+            .forward(&crate::models::zen_dsl::mul_sigmoid(&y, &gate)?)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn forward_from_qkv(
         &self,
@@ -405,7 +445,7 @@ impl Mlp {
         self.down_proj.forward(&activated)
     }
 
-    fn forward(&self, xs: &Tensor) -> Result<Tensor> {
+    pub(super) fn forward(&self, xs: &Tensor) -> Result<Tensor> {
         let (gate, up) = if let Some(gu) = crate::models::zen6_nvfp4_fused::try_shared_nvfp4_pair(
             xs,
             &*self.gate_proj,
