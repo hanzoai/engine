@@ -75,6 +75,8 @@ pub(crate) mod zen7_gate;
 pub(crate) mod zen7_loop;
 pub mod zen7_lora;
 pub mod zen7_merge;
+#[cfg(test)]
+mod zen7_prefix_tests;
 pub mod zen7_telemetry;
 pub mod zen7_tier2;
 pub mod zen7_train;

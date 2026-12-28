@@ -872,6 +872,9 @@ pub struct HybridCache {
     /// (lazily populated only when [`super::zen8_ttt::Zen8TttConfig::global`] is active; empty
     /// when disabled).
     pub zen8_ttt: Vec<Option<Zen8TttLayerState>>,
+    /// Where a looped model keeps the banks of passes `p >= 1`: the stock layer the span starts
+    /// at, the layers it spans and the stock layer count, when the model has a loop.
+    loop_banks: Option<(usize, usize, usize)>,
 }
 
 impl HybridCache {
@@ -943,7 +946,28 @@ impl HybridCache {
             verify_len: None,
             qsa_sliding: Vec::new(),
             zen8_ttt: Vec::new(),
+            loop_banks: None,
         })
+    }
+
+    /// A loop runs layers `start..start + width` of `layers` again: pass `p >= 1` keeps its state at
+    /// cache entries `layers + (p - 1) * width..`.
+    pub(crate) fn set_loop_banks(&mut self, start: usize, width: usize, layers: usize) {
+        self.loop_banks = Some((start, width, layers));
+    }
+
+    /// The K/V banks a request of `passes` passes reads besides the stock layers', each with the
+    /// cache entry of its stock layer.
+    pub(crate) fn pass_banks(&self, passes: usize) -> Vec<(usize, usize)> {
+        let Some((start, width, layers)) = self.loop_banks else {
+            return Vec::new();
+        };
+        (0..passes.saturating_sub(1))
+            .flat_map(|p| (0..width).map(move |i| (layers + p * width + i, start + i)))
+            .filter(|&(bank, _)| {
+                matches!(self.caches.get(bank), Some(HybridLayerCache::Attention(_)))
+            })
+            .collect()
     }
 
     /// Announce the next forward: `Some(n)` when it verifies staged drafts, `n` tokens per

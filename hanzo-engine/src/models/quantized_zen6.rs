@@ -1099,6 +1099,9 @@ impl ModelWeights {
             dtype,
             &device,
         )?;
+        if let Some(u) = unroll {
+            cache.hybrid().set_loop_banks(u.start, u.width(), u.layers);
+        }
         let zen8_ttt_overlay = load_zen8_ttt_overlay_if_active(&layers, text.hidden_size, &device)?;
         Ok(Self {
             tok_embeddings: TokenEmbedding::dense(tok_embeddings, text.hidden_size),
@@ -2188,6 +2191,9 @@ impl ModelWeights {
             self.dtype,
             &self.device,
         )?;
+        self.cache
+            .hybrid()
+            .set_loop_banks(unroll.start, unroll.width(), unroll.layers);
         self.cache_layers = cache_layers;
         if let Some(qsa) = self.qsa {
             self.meta = Some(
@@ -6525,7 +6531,7 @@ pub(crate) mod tests {
 
     /// The tiny checkpoint with a loop over layers 2..4 (a delta-net, then attention) and mixers at
     /// layer 3, holding cache for `limits.max` of its 3 passes.
-    fn looped_model(
+    pub(crate) fn looped_model(
         dtype: DType,
         limits: Limits,
         zero: bool,
@@ -6577,6 +6583,10 @@ pub(crate) mod tests {
             cache.set_state_indices_host(Some(vec![slot]));
         }
         Ok((model, dir))
+    }
+
+    pub(crate) fn hybrid_of(model: &ModelWeights) -> std::sync::MutexGuard<'_, HybridCache> {
+        model.cache.hybrid()
     }
 
     fn passes_logits(
