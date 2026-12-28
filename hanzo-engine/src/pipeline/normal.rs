@@ -36,8 +36,12 @@ use crate::pipeline::loaders::auto_device_map;
 use crate::pipeline::loaders::QuantizationConfigShim;
 #[cfg(feature = "metal")]
 use crate::pipeline::metal_graph::{
-    metal_decode_graphs_enabled, run_in_metal_graph_batch, MetalDecodeGraphKey,
-    MetalDecodeGraphMetadataBuffers, METAL_DECODE_GRAPH_CACHE_CAPACITY,
+    init_default_metal_graph_compute_budget, metal_decode_graphs_enabled,
+    normal::{
+        cleanup_normal_metal_decode_graph, disable_normal_metal_decode_graph,
+        record_normal_metal_eager_step, try_normal_metal_decode_graph_forward,
+        NormalMetalDecodeGraphState,
+    },
 };
 #[cfg(feature = "rocm")]
 use crate::pipeline::rocm_graph::{normal::NormalRocmDecodeGraphState, rocm_decode_graphs_enabled};
@@ -110,7 +114,7 @@ pub struct NormalPipeline {
     #[cfg(feature = "cuda")]
     cuda_decode_graph: StdMutex<CudaDecodeGraphState>,
     #[cfg(feature = "metal")]
-    metal_decode_graph: StdMutex<MetalDecodeGraphState>,
+    metal_decode_graph: StdMutex<NormalMetalDecodeGraphState>,
     #[cfg(feature = "rocm")]
     rocm_decode_graph: StdMutex<NormalRocmDecodeGraphState>,
     #[cfg(feature = "vulkan")]
@@ -153,23 +157,6 @@ struct CudaDecodeGraphEntry {
     _metadata: PagedAttentionInputMetadata,
     _personalization_pin: crate::models::zen7_adapters::Zen7PersonalizationPin,
     logits: Tensor,
-}
-
-#[cfg(feature = "metal")]
-#[derive(Default)]
-struct MetalDecodeGraphState {
-    entries: Vec<MetalDecodeGraphEntry>,
-    disabled: bool,
-}
-
-#[cfg(feature = "metal")]
-struct MetalDecodeGraphEntry {
-    key: MetalDecodeGraphKey,
-    input_ids: Var,
-    metadata_buffers: MetalDecodeGraphMetadataBuffers,
-    /// Owns the rebound metadata that references the stable device buffers. Kept
-    /// alive so the cached tensors (and thus the Metal buffers) outlive the entry.
-    metadata: PagedAttentionInputMetadata,
 }
 
 /// A loader for a "normal" (non-quantized) model.
@@ -1224,12 +1211,15 @@ impl Loader for NormalLoader {
             model.rocm_decode_graph_single_seq_only(),
         );
         #[cfg(feature = "metal")]
-        info!(
-            "metal_decode_graph eligibility: model={} eligible={} enabled={}",
-            self.model_id,
-            model.supports_metal_decode_graphs(),
-            metal_decode_graphs_enabled(),
-        );
+        {
+            init_default_metal_graph_compute_budget();
+            info!(
+                "metal_decode_graph eligibility: model={} eligible={} enabled={}",
+                self.model_id,
+                model.supports_metal_decode_graphs(),
+                metal_decode_graphs_enabled(),
+            );
+        }
         #[cfg(feature = "vulkan")]
         info!(
             "vulkan_decode_graph eligibility: model={} eligible={} enabled={}",
@@ -1277,7 +1267,7 @@ impl Loader for NormalLoader {
             #[cfg(feature = "cuda")]
             cuda_decode_graph: StdMutex::new(CudaDecodeGraphState::default()),
             #[cfg(feature = "metal")]
-            metal_decode_graph: StdMutex::new(MetalDecodeGraphState::default()),
+            metal_decode_graph: StdMutex::new(NormalMetalDecodeGraphState::default()),
             #[cfg(feature = "rocm")]
             rocm_decode_graph: StdMutex::new(NormalRocmDecodeGraphState::default()),
             #[cfg(feature = "vulkan")]
@@ -1437,13 +1427,11 @@ impl MetadataMixin for NormalPipeline {
             state.entries.clear();
         }
         #[cfg(feature = "metal")]
-        {
-            self.metal_decode_graph
-                .lock()
-                .expect("Metal graph mutex poisoned")
-                .entries
-                .clear();
-        }
+        cleanup_normal_metal_decode_graph(
+            &self.metal_decode_graph,
+            &self.model_id,
+            self.model.supports_metal_decode_graphs(),
+        );
         #[cfg(feature = "rocm")]
         crate::pipeline::rocm_graph::normal::cleanup(
             &self.rocm_decode_graph,
@@ -1924,15 +1912,8 @@ impl NormalPipeline {
 
 #[cfg(feature = "metal")]
 impl NormalPipeline {
-    /// Metal decode fast path, mirroring [`Self::try_cuda_decode_graph_forward`].
-    ///
-    /// Unlike CUDA, there is no `cudaGraphLaunch` analog: a "replay" re-runs the model
-    /// forward with the cached, stable metadata buffers whose contents were refreshed
-    /// in place by [`MetalDecodeGraphMetadataBuffers::copy_from`]. Because the bucketed
-    /// key guarantees identical shapes/dtypes/launch geometry, the re-encoded command
-    /// stream is identical to the warmed step, and the per-token CPU cost is the cheap
-    /// re-encode plus the in-place buffer updates rather than rebuilding metadata
-    /// tensors. See `metal_graph.rs` for the rationale and validation notes.
+    /// Metal decode fast path (paged stable-buffer replay + unpaged pipelined `cap=64`
+    /// command-buffer batching). Implementation lives in [`crate::pipeline::metal_graph::normal`].
     #[allow(clippy::too_many_arguments)]
     fn try_metal_decode_graph_forward(
         &self,
@@ -1948,134 +1929,29 @@ impl NormalPipeline {
         passes: &[usize],
         adapter_skus: &[Option<String>],
     ) -> hanzo_ml::Result<Option<Tensor>> {
-        if !metal_decode_graphs_enabled() || !self.model.supports_metal_decode_graphs() {
-            return Ok(None);
-        }
-        let (batch, q_len) = input_ids.dims2()?;
-        if self.model.has_speculative_proposer() || self.draft_needs_target_hiddens() {
-            return Ok(None);
-        }
-        let Some((kv_cache, metadata)) = paged_attn_meta else {
-            return Ok(None);
-        };
-        let max_kv_len = metadata
-            .max_context_len
-            .unwrap_or_else(|| seqlen_offsets.iter().copied().max().unwrap_or(0) + 1);
-        if let Some(ref lsa_cfg) = crate::attention::LsaConfig::global() {
-            if lsa_cfg.active_for_seq_len(max_kv_len) {
-                return Ok(None);
-            }
-        }
-        if metadata.is_first_prompt_chunk
-            || metadata.disable_cuda_graphs
-            || metadata.num_cached_tokens.is_some()
-        {
-            return Ok(None);
-        }
-        if q_len != 1
-            || seqlen_offsets.len() != batch
-            || context_lens.len() != batch
-            || position_ids.len() != batch
-            || !input_ids.device().is_metal()
-        {
-            return Ok(None);
-        }
-        let Some(cache_config) = self.metadata.cache_config.as_ref() else {
-            return Ok(None);
-        };
-        let key = MetalDecodeGraphKey::new(input_ids, metadata, cache_config.block_size)?;
-
-        let mut state = self
-            .metal_decode_graph
-            .lock()
-            .expect("Metal graph mutex poisoned");
-        if state.disabled {
-            return Ok(None);
-        }
-
-        if let Some(pos) = state.entries.iter().position(|entry| entry.key == key) {
-            // Replay: refresh the stable device buffers + CPU mirror fields in place, then re-run.
-            let mut entry = state.entries.remove(pos);
-            entry.input_ids.set(input_ids)?;
-            entry.metadata_buffers.refresh_for_step(
-                &mut entry.metadata,
-                metadata,
-                seqlen_offsets,
-                None,
-            )?;
-            let graph_input_ids = entry.input_ids.as_detached_tensor();
-            let mut ctx = ModelForwardContext::new(
-                seqlen_offsets,
-                context_lens,
-                position_ids,
-                Some((kv_cache.as_slice(), &entry.metadata)),
-                flash_meta,
-            )
-            .with_prior(prior)
-            .with_memory(memory_snapshots, memory_scopes)
-            .with_passes(passes)
-            .with_adapter_skus(adapter_skus);
-            let logits = run_in_metal_graph_batch(input_ids.device(), || {
-                self.model.forward(&graph_input_ids, &mut ctx)
-            })?;
-            self.forward_telemetry.record_decode_replay();
-            state.entries.push(entry);
-            return Ok(Some(logits));
-        }
-
-        // Warm a new entry: allocate the stable device buffers and rebind metadata to
-        // them, run the forward once so all pipelines/buffers are realized + cached,
-        // then cache the entry. Mirrors the CUDA warmup forward that precedes capture.
-        let Device::Metal(_) = input_ids.device() else {
-            return Ok(None);
-        };
-        let warm_input_ids = Var::from_tensor(input_ids)?;
-        let (metadata_buffers, bound_metadata) = MetalDecodeGraphMetadataBuffers::new(
-            metadata,
-            seqlen_offsets,
-            cache_config.block_size,
-        )?;
-        let entry = MetalDecodeGraphEntry {
-            key,
-            input_ids: warm_input_ids,
-            metadata_buffers,
-            metadata: bound_metadata,
-        };
-        let graph_input_ids = entry.input_ids.as_detached_tensor();
-        let mut ctx = ModelForwardContext::new(
+        try_normal_metal_decode_graph_forward(
+            &self.metal_decode_graph,
+            self.model.as_ref(),
+            self.mapper.get_unique_devices().len(),
+            self.draft_needs_target_hiddens(),
+            self.metadata.cache_config.as_ref().map(|c| c.block_size),
+            input_ids,
+            prior,
             seqlen_offsets,
             context_lens,
             position_ids,
-            Some((kv_cache.as_slice(), &entry.metadata)),
+            paged_attn_meta,
             flash_meta,
+            memory_snapshots,
+            memory_scopes,
+            passes,
+            adapter_skus,
+            &self.forward_telemetry,
         )
-        .with_prior(prior)
-        .with_memory(memory_snapshots, memory_scopes)
-        .with_passes(passes)
-        .with_adapter_skus(adapter_skus);
-        let warmup_logits = run_in_metal_graph_batch(input_ids.device(), || {
-            self.model.forward(&graph_input_ids, &mut ctx)
-        })?;
-        input_ids.device().synchronize()?;
-
-        if state.entries.len() >= METAL_DECODE_GRAPH_CACHE_CAPACITY {
-            state.entries.remove(0);
-        }
-        state.entries.push(entry);
-        self.forward_telemetry.record_decode_capture();
-        Ok(Some(warmup_logits))
     }
 
     fn disable_metal_decode_graph(&self, err: &hanzo_ml::Error) {
-        let mut state = self
-            .metal_decode_graph
-            .lock()
-            .expect("Metal graph mutex poisoned");
-        if !state.disabled {
-            warn!("Metal decode graphs disabled after warm/replay error: {err}");
-        }
-        state.disabled = true;
-        state.entries.clear();
+        disable_normal_metal_decode_graph(&self.metal_decode_graph, err);
     }
 }
 
@@ -2448,6 +2324,11 @@ impl Pipeline for NormalPipeline {
                         Ok(None) => {}
                         Err(err) => self.disable_metal_decode_graph(&err),
                     }
+                }
+
+                #[cfg(feature = "metal")]
+                if input_ids.dims().len() == 2 && input_ids.dims()[1] == 1 {
+                    record_normal_metal_eager_step(&self.metal_decode_graph);
                 }
 
                 #[cfg(feature = "vulkan")]

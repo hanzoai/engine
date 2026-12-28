@@ -11,8 +11,9 @@ use tracing::{info, warn};
 use crate::models::zen7_adapters::Zen7PersonalizationPin;
 use crate::models::zen7_telemetry::{self, DecodeGraphFallbackReason as FallbackReason};
 use crate::pipeline::metal_graph::{
-    metal_decode_graphs_enabled, run_in_metal_graph_batch, MetalDecodeGraphKey,
-    MetalDecodeGraphMetadataBuffers, METAL_DECODE_GRAPH_CACHE_CAPACITY,
+    init_default_metal_graph_compute_budget, metal_decode_graphs_enabled, run_in_metal_graph_batch,
+    unpaged_metal_graph_batch_enabled, MetalDecodeGraphKey, MetalDecodeGraphMetadataBuffers,
+    METAL_DECODE_GRAPH_CACHE_CAPACITY,
 };
 use crate::pipeline::text_models_inputs_processor::PagedAttentionInputMetadata;
 use crate::pipeline::AtomicForwardStepTelemetry;
@@ -72,6 +73,7 @@ pub(crate) fn try_gguf_metal_decode_graph_forward<F>(
 where
     F: FnOnce(&Tensor, Option<&Tensor>, &PagedAttentionInputMetadata) -> hanzo_ml::Result<Tensor>,
 {
+    init_default_metal_graph_compute_budget();
     let (batch, q_len) = step.input_ids.dims2()?;
     if q_len != 1
         || step.metadata.is_first_prompt_chunk
@@ -223,6 +225,100 @@ where
     forward_telemetry.record_decode_capture();
     zen7_telemetry::record_decode_graph_capture();
     Ok(Some(warmup_logits))
+}
+
+/// Per-step inputs for an unpaged (`paged_attn_meta == None`) GGUF Metal decode-graph attempt.
+pub(crate) struct GgufMetalUnpagedDecodeStep<'a> {
+    pub(crate) input_ids: &'a Tensor,
+    pub(crate) seqlen_offsets: &'a [usize],
+    pub(crate) context_lens: &'a [(usize, usize)],
+    pub(crate) model_supported: bool,
+    pub(crate) draft_needs_target_hiddens: bool,
+}
+
+/// Attempts to satisfy an unpaged (`paged_attn_meta == None`) GGUF single-token Metal decode step
+/// inside a pipelined `MetalGraphBatchGuard` scope (default `cap=64` dispatches per command buffer,
+/// overridable via `METAL_GRAPH_MAX_COMPUTE_PER_BUFFER` / `ENGINE_GRAPH_MAX_COMPUTE_PER_BUFFER`).
+///
+/// Returns `Ok(None)` when ineligible (caller runs eager), `Ok(Some(logits))` when satisfied, or
+/// `Err(err)` on failure (caller MUST call [`disable_gguf_metal_decode_graph`] and fall back to
+/// eager).
+pub(crate) fn try_gguf_metal_decode_graph_unpaged_forward<F>(
+    state_mutex: &StdMutex<GgufMetalDecodeGraphState>,
+    step: GgufMetalUnpagedDecodeStep<'_>,
+    forward_telemetry: &AtomicForwardStepTelemetry,
+    run_forward: F,
+) -> hanzo_ml::Result<Option<Tensor>>
+where
+    F: FnOnce() -> hanzo_ml::Result<Tensor>,
+{
+    init_default_metal_graph_compute_budget();
+    let (batch, q_len) = step.input_ids.dims2()?;
+    if q_len != 1
+        || step.seqlen_offsets.is_empty()
+        || step.seqlen_offsets.iter().any(|&off| off == 0)
+    {
+        return Ok(None);
+    }
+    if !metal_decode_graphs_enabled()
+        || !unpaged_metal_graph_batch_enabled()
+        || !step.model_supported
+        || !step.input_ids.device().is_metal()
+    {
+        return Ok(None);
+    }
+    if step.draft_needs_target_hiddens
+        || step.seqlen_offsets.len() != batch
+        || step.context_lens.len() != batch
+    {
+        return Ok(None);
+    }
+    let max_kv_len = step
+        .seqlen_offsets
+        .iter()
+        .copied()
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1);
+    if crate::attention::LsaConfig::global()
+        .is_some_and(|lsa_cfg| lsa_cfg.active_for_seq_len(max_kv_len))
+    {
+        return Ok(None);
+    }
+    try_gguf_metal_decode_graph_unpaged_with_runner(
+        state_mutex,
+        step.input_ids.device(),
+        forward_telemetry,
+        run_forward,
+    )
+}
+
+pub(crate) fn try_gguf_metal_decode_graph_unpaged_with_runner<F>(
+    state_mutex: &StdMutex<GgufMetalDecodeGraphState>,
+    device: &Device,
+    forward_telemetry: &AtomicForwardStepTelemetry,
+    run_forward: F,
+) -> hanzo_ml::Result<Option<Tensor>>
+where
+    F: FnOnce() -> hanzo_ml::Result<Tensor>,
+{
+    let mut state = state_mutex.lock().expect("Metal graph mutex poisoned");
+    if state.disabled {
+        return Ok(None);
+    }
+    let is_warm = state.captures == 0;
+    let logits = run_in_metal_graph_batch(device, run_forward)?;
+    if is_warm {
+        device.synchronize()?;
+        state.captures += 1;
+        forward_telemetry.record_decode_capture();
+        zen7_telemetry::record_decode_graph_capture();
+    } else {
+        state.replays += 1;
+        forward_telemetry.record_decode_replay();
+        zen7_telemetry::record_decode_graph_replay(false);
+    }
+    Ok(Some(logits))
 }
 
 /// Fail-closed disable after any warm/replay error so the pipeline permanently falls back to
@@ -682,6 +778,100 @@ mod tests {
         assert_eq!(guard.replays, 0);
         assert_eq!(guard.entries.len(), 1);
         assert_eq!(guard.entries[0].key.personalization_gen(), 11);
+        Ok(())
+    }
+
+    #[test]
+    fn gguf_metal_decode_graph_unpaged_activates_skips_prefill_and_fails_closed(
+    ) -> hanzo_ml::Result<()> {
+        let Ok(dev) = Device::new_metal(0) else {
+            return Ok(());
+        };
+        let state = StdMutex::new(GgufMetalDecodeGraphState::default());
+        let telemetry = AtomicForwardStepTelemetry::default();
+        let ids = Tensor::from_vec(vec![7u32], (1, 1), &dev)?;
+
+        // Offset 0 (prefill) must skip unpaged Metal decode graph.
+        let mut called = false;
+        let prefill = super::try_gguf_metal_decode_graph_unpaged_forward(
+            &state,
+            super::GgufMetalUnpagedDecodeStep {
+                input_ids: &ids,
+                seqlen_offsets: &[0],
+                context_lens: &[(0, 1)],
+                model_supported: true,
+                draft_needs_target_hiddens: false,
+            },
+            &telemetry,
+            || {
+                called = true;
+                Tensor::from_vec(vec![0.0f32], (1, 1), &dev)
+            },
+        )?;
+        assert!(prefill.is_none());
+        assert!(!called);
+
+        // Steady-state unpaged decode (offset > 0) enters MetalGraphBatchGuard.
+        for step in 1..=3u32 {
+            let out = super::try_gguf_metal_decode_graph_unpaged_forward(
+                &state,
+                super::GgufMetalUnpagedDecodeStep {
+                    input_ids: &ids,
+                    seqlen_offsets: &[step as usize],
+                    context_lens: &[(0, 1)],
+                    model_supported: true,
+                    draft_needs_target_hiddens: false,
+                },
+                &telemetry,
+                || {
+                    let Device::Metal(metal_dev) = &dev else {
+                        unreachable!();
+                    };
+                    assert!(metal_dev.is_graph_batch_active());
+                    Tensor::from_vec(vec![step as f32], (1, 1), &dev)
+                },
+            )?
+            .expect("unpaged GGUF Metal decode must enter MetalGraphBatchGuard");
+            assert_eq!(out.flatten_all()?.to_vec1::<f32>()?, vec![step as f32]);
+        }
+        {
+            let guard = state.lock().unwrap();
+            assert_eq!(guard.captures, 1);
+            assert_eq!(guard.replays, 2);
+        }
+
+        // Error propagates, RAII guard restores normal batching, and disable fails closed.
+        let err = super::try_gguf_metal_decode_graph_unpaged_forward(
+            &state,
+            super::GgufMetalUnpagedDecodeStep {
+                input_ids: &ids,
+                seqlen_offsets: &[4],
+                context_lens: &[(0, 1)],
+                model_supported: true,
+                draft_needs_target_hiddens: false,
+            },
+            &telemetry,
+            || hanzo_ml::bail!("simulated unpaged gguf Metal error"),
+        )
+        .expect_err("error must propagate");
+        disable_gguf_metal_decode_graph(&state, &err);
+        if let Device::Metal(metal_dev) = &dev {
+            assert!(!metal_dev.is_graph_batch_active());
+        }
+        let after = super::try_gguf_metal_decode_graph_unpaged_forward(
+            &state,
+            super::GgufMetalUnpagedDecodeStep {
+                input_ids: &ids,
+                seqlen_offsets: &[5],
+                context_lens: &[(0, 1)],
+                model_supported: true,
+                draft_needs_target_hiddens: false,
+            },
+            &telemetry,
+            || unreachable!("disabled GGUF unpaged Metal graph must return Ok(None)"),
+        )?;
+        assert!(after.is_none());
+        assert!(state.lock().unwrap().disabled);
         Ok(())
     }
 }
