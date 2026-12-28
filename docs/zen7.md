@@ -76,6 +76,22 @@ is unchanged, and without the field a pass writes `s_raw` itself. The next pass 
 and the convergence measures behind halting compare gated states: a gate near zero reads as
 converged.
 
+### Before gate weights are served
+
+No checkpoint ships gates yet. None of the following has been run: the gates are tested on the CPU
+alone.
+
+- Early halting (`auto`, adaptive) is disabled when gates exist, or shown safe. Each pass has its
+  own gate, so a shut pass-1 gate can halt before an open pass-2 gate, and only the last tokens are
+  measured.
+- On Metal and on CUDA:
+  - gated output against the CPU for BF16, F16 and quantized weights, in all three modes, at 3 and
+    9 passes, with prefill below and above 64 tokens;
+  - the decode graph against eager, with batched and mixed pass counts;
+  - repeated long prefills for determinism (on Metal with and without the synchronize after the
+    gate);
+  - prefill and decode latency, and peak memory.
+
 ## Quant variants
 
 | Variant | Repos |
