@@ -20,7 +20,9 @@
 //!
 //! with `s` still the previous pass's exit state at the same token. Each pass has its own KV and
 //! recurrent state ([`crate::recurrence::Unroll`]). Router logits of span layers get `pass_bias[p - 1,
-//! layer - core_start]` on passes `p >= 1`. Pass 0 and `T = 1` touch none of it.
+//! layer - core_start]` on passes `p >= 1`. When the config declares `token_gate`, the exit state of
+//! pass `p >= 1` is mixed with that of pass `p - 1` per token ([`crate::models::zen7_gate`]). Pass 0
+//! and `T = 1` touch none of it.
 //!
 //! Not implemented: contrastive decoding across passes (`loop_cd_omega`); a checkpoint that sets it
 //! non-zero is refused.
@@ -32,6 +34,7 @@ use hanzo_ml::{DType, Device, Result, Tensor, D};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::models::zen7_gate::{TokenGateConfig, TokenGates};
 use crate::recurrence::{rms_match, Mixer, RMS_EPS};
 
 const PREFIX: &str = "zen7_loop.";
@@ -59,6 +62,9 @@ pub(crate) struct LoopConfig {
     pub(crate) sha256: Option<String>,
     #[serde(default)]
     pub(crate) loop_cd_omega: f64,
+    /// Per-token write gates; absent, a pass writes the span's exit state whole.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) token_gate: Option<TokenGateConfig>,
 }
 
 fn rms_match_mode() -> String {
@@ -107,6 +113,7 @@ pub(crate) struct Zen7Loop {
     mixers: Vec<Mix>,
     /// `[pass - 1][layer - core_start]`, `[experts]` f32.
     bias: Vec<Vec<Tensor>>,
+    gates: Option<TokenGates>,
 }
 
 /// What the file must hold: tensor name (without the prefix of the file) -> dtype and shape.
@@ -165,6 +172,11 @@ fn manifest(
             }
         }
     }
+    if let Some(gate) = &cfg.token_gate {
+        for (name, dims) in gate.tensors(cfg.num_passes, n, h) {
+            m.insert(name, (F32, dims));
+        }
+    }
     m
 }
 
@@ -212,6 +224,9 @@ impl LoopConfig {
         }
         if self.loop_cd_omega != 0.0 {
             hanzo_ml::bail!("zen7_loop.loop_cd_omega {} is not supported; contrastive decoding is not implemented", self.loop_cd_omega);
+        }
+        if let Some(gate) = &self.token_gate {
+            gate.check(shape.hidden)?;
         }
         Ok(())
     }
@@ -301,6 +316,7 @@ pub(crate) fn default_zen7_35b_config(weights_file: String) -> LoopConfig {
         pass_bias_shape: vec![2, 16, 256],
         sha256: None,
         loop_cd_omega: 0.0,
+        token_gate: None,
     }
 }
 
@@ -499,6 +515,11 @@ impl Zen7Loop {
                     .collect::<Result<Vec<_>>>()
             })
             .collect::<Result<Vec<_>>>()?;
+        let gates = cfg
+            .token_gate
+            .as_ref()
+            .map(|_| TokenGates::load(cfg.num_passes, &mut take))
+            .transpose()?;
         Ok(Self {
             max_passes: cfg.num_passes,
             cfg: cfg.clone(),
@@ -507,6 +528,7 @@ impl Zen7Loop {
             entry,
             mixers,
             bias,
+            gates,
         })
     }
 
@@ -1195,6 +1217,13 @@ impl Mixer for Zen7Loop {
         Ok(Some(out.to_dtype(h.dtype())?))
     }
 
+    fn exit(&self, prev: &Tensor, raw: Tensor, pass: usize) -> Result<Tensor> {
+        match &self.gates {
+            Some(gates) => gates.apply(prev, &raw, pass),
+            None => Ok(raw),
+        }
+    }
+
     fn router_bias(&self, layer: usize, pass: usize) -> Option<&Tensor> {
         let idx = (pass - 1).min(self.bias.len().saturating_sub(1));
         self.bias
@@ -1206,6 +1235,7 @@ impl Mixer for Zen7Loop {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::models::zen7_gate::GateMode;
     use half::bf16;
 
     pub(crate) const N: usize = 2;
@@ -1225,6 +1255,7 @@ pub(crate) mod tests {
             pass_bias_shape: vec![passes - 1, layers.1 - layers.0, EXPERTS],
             sha256: None,
             loop_cd_omega: 0.0,
+            token_gate: None,
         }
     }
 
@@ -1273,6 +1304,49 @@ pub(crate) mod tests {
             ));
         }
         safetensors::serialize(tensors, None).unwrap()
+    }
+
+    /// [`file`] for `cfg` with scalar token gates of bias `bias`, and the block that declares them.
+    pub(crate) fn with_scalar_gates(
+        cfg: &LoopConfig,
+        shape: &Shape,
+        zero: bool,
+        bias: f32,
+    ) -> (Option<TokenGateConfig>, Vec<u8>) {
+        let mut cfg = cfg.clone();
+        cfg.token_gate = Some(TokenGateConfig {
+            mode: GateMode::Scalar,
+            group: None,
+        });
+        let bytes = file(&cfg, shape, zero);
+        (cfg.token_gate.clone(), with_bias(&bytes, bias))
+    }
+
+    /// `bytes` with every token-gate bias set to `bias`.
+    pub(crate) fn with_bias(bytes: &[u8], bias: f32) -> Vec<u8> {
+        rewrite(bytes, |name, data| {
+            if name.ends_with(".bias") && name.contains("token_gate") {
+                for b in data.chunks_exact_mut(4) {
+                    b.copy_from_slice(&bias.to_le_bytes());
+                }
+            }
+        })
+    }
+
+    /// `bytes` with `edit` applied to the data of every tensor.
+    pub(crate) fn rewrite(bytes: &[u8], mut edit: impl FnMut(&str, &mut [u8])) -> Vec<u8> {
+        let st = safetensors::SafeTensors::deserialize(bytes).unwrap();
+        let mut owned = Vec::new();
+        for (name, view) in st.tensors() {
+            let mut data = view.data().to_vec();
+            edit(&name, &mut data);
+            owned.push((name, view.dtype(), view.shape().to_vec(), data));
+        }
+        let views = owned.iter().map(|(n, d, s, b)| {
+            let view = safetensors::tensor::TensorView::new(*d, s.clone(), b).unwrap();
+            (n.clone(), view)
+        });
+        safetensors::serialize(views, None).unwrap()
     }
 
     pub(crate) fn small() -> Shape {

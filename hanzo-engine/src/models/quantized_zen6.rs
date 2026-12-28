@@ -6522,6 +6522,16 @@ pub(crate) mod tests {
         limits: Limits,
         zero: bool,
     ) -> Result<(ModelWeights, tempfile::TempDir)> {
+        gated_model(dtype, limits, zero, None)
+    }
+
+    /// [`looped_model`] with scalar token gates of the given bias, when one is given.
+    fn gated_model(
+        dtype: DType,
+        limits: Limits,
+        zero: bool,
+        gate_bias: Option<f32>,
+    ) -> Result<(ModelWeights, tempfile::TempDir)> {
         let dev = Device::Cpu;
         let dir = tempfile::tempdir().map_err(hanzo_ml::Error::msg)?;
         let files = tiny_checkpoint(dir.path())?;
@@ -6534,11 +6544,11 @@ pub(crate) mod tests {
             layers: 4,
             experts: 8,
         };
-        std::fs::write(
-            dir.path().join(&lc.weights_file),
-            loop_fixture::file(&lc, &shape, zero),
-        )
-        .map_err(hanzo_ml::Error::msg)?;
+        let mut bytes = loop_fixture::file(&lc, &shape, zero);
+        if let Some(bias) = gate_bias {
+            (lc.token_gate, bytes) = loop_fixture::with_scalar_gates(&lc, &shape, zero, bias);
+        }
+        std::fs::write(dir.path().join(&lc.weights_file), bytes).map_err(hanzo_ml::Error::msg)?;
         cfg.zen7_loop = Some(lc);
         let (vb, _) = Recorder::over(&files, dtype, &dev)?;
         let model = ModelWeights::with_limits(
@@ -6613,6 +6623,24 @@ pub(crate) mod tests {
             passes_logits(&m, &LOOP_TOKS, &[3, 4], &[1])?.len(),
             stock.len()
         );
+        Ok(())
+    }
+
+    /// Gates that write nothing keep the state of pass 0, so any pass count is the stock network
+    /// whatever the loop weights are; open gates are the loop without gates.
+    #[test]
+    fn loop_token_gates_bound_what_a_pass_writes() -> Result<()> {
+        let limits = Limits { default: 1, max: 3 };
+        let stock = tiny_last_logits(&LOOP_TOKS, &[7], DType::F32)?;
+        let (m, _d) = gated_model(DType::F32, limits, false, Some(-200.0))?;
+        assert_eq!(passes_logits(&m, &LOOP_TOKS, &[7], &[3])?, stock);
+        let (m, _d) = looped_model(DType::F32, limits, false)?;
+        let ungated = passes_logits(&m, &LOOP_TOKS, &[7], &[3])?;
+        assert_ne!(ungated, stock);
+        let (m, _d) = gated_model(DType::F32, limits, false, Some(200.0))?;
+        assert_eq!(passes_logits(&m, &LOOP_TOKS, &[7], &[3])?, ungated);
+        let (m, _d) = gated_model(DType::F32, limits, false, Some(200.0))?;
+        assert_eq!(passes_logits(&m, &LOOP_TOKS, &[7], &[1])?, stock);
         Ok(())
     }
 
