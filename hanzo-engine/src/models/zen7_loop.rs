@@ -330,6 +330,54 @@ pub(crate) fn present(path: &Path) -> Result<bool> {
     }
 }
 
+const LOOP_JSON: &str = "zen7_loop.json";
+const LOOP_WEIGHTS: &str = "zen7_loop_weights.safetensors";
+
+/// The `zen7_loop` block of `dir/config.json`. A config that cannot be read or parsed is an error
+/// when it names a loop or a loop file lies beside it (`has_loop`, `zen7_loop.json`, default
+/// weights). Otherwise it says nothing of a loop, and there is none.
+fn config_block(dir: &Path, has_loop: bool) -> Result<Option<serde_json::Value>> {
+    let path = dir.join("config.json");
+    if !present(&path)? {
+        return Ok(None);
+    }
+    let raw = read_text(&path);
+    let err = match &raw {
+        Ok(text) => match serde_json::from_str::<serde_json::Value>(text) {
+            Ok(mut v) => {
+                return Ok(v
+                    .get_mut("zen7_loop")
+                    .map(serde_json::Value::take)
+                    .filter(|v| !v.is_null()))
+            }
+            Err(e) => e.to_string(),
+        },
+        Err(e) => e.to_string(),
+    };
+    if has_loop
+        || raw.is_ok_and(|text| text.contains("zen7_loop"))
+        || present(&dir.join(LOOP_JSON))?
+        || present(&dir.join(LOOP_WEIGHTS))?
+    {
+        hanzo_ml::bail!("zen7 loop config {}: {err}", path.display());
+    }
+    Ok(None)
+}
+
+/// The file that gives `dir` a loop, whatever the model: a config block or a loop file.
+pub(crate) fn loop_file(dir: &Path) -> Result<Option<PathBuf>> {
+    if config_block(dir, false)?.is_some() {
+        return Ok(Some(dir.join("config.json")));
+    }
+    for name in [LOOP_JSON, LOOP_WEIGHTS] {
+        let path = dir.join(name);
+        if present(&path)? {
+            return Ok(Some(path));
+        }
+    }
+    Ok(None)
+}
+
 /// Discover a sibling `zen7_loop` config in `dir` for checkpoints without an embedded config
 /// (e.g., GGUF):
 /// 1. `dir/config.json["zen7_loop"]`,
@@ -340,28 +388,22 @@ pub(crate) fn present(path: &Path) -> Result<bool> {
 /// `None` only when none of these is there. A file that is there and cannot be read or parsed, or
 /// default weights beside a model of another shape, is an error.
 pub(crate) fn discover_in_dir(dir: &Path, shape: &Shape) -> Result<Option<LoopConfig>> {
-    let config_json = dir.join("config.json");
-    if present(&config_json)? {
-        let raw = read_text(&config_json).map_err(|e| {
-            hanzo_ml::Error::Msg(format!("zen7 loop config {}: {e}", config_json.display()))
+    discover(dir, shape, false)
+}
+
+/// [`discover_in_dir`]; with `has_loop` the caller holds loop weights, so `config.json` must read.
+fn discover(dir: &Path, shape: &Shape, has_loop: bool) -> Result<Option<LoopConfig>> {
+    if let Some(block) = config_block(dir, has_loop)? {
+        let cfg: LoopConfig = serde_json::from_value(block).map_err(|e| {
+            hanzo_ml::Error::Msg(format!(
+                "zen7_loop section in {}: {e}",
+                dir.join("config.json").display()
+            ))
         })?;
-        let val: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
-            hanzo_ml::Error::Msg(format!("zen7 loop config {}: {e}", config_json.display()))
-        })?;
-        if let Some(loop_val) = val.get("zen7_loop") {
-            if !loop_val.is_null() {
-                let cfg: LoopConfig = serde_json::from_value(loop_val.clone()).map_err(|e| {
-                    hanzo_ml::Error::Msg(format!(
-                        "zen7_loop section in {}: {e}",
-                        config_json.display()
-                    ))
-                })?;
-                return Ok(Some(cfg));
-            }
-        }
+        return Ok(Some(cfg));
     }
 
-    let sidecar_json = dir.join("zen7_loop.json");
+    let sidecar_json = dir.join(LOOP_JSON);
     if present(&sidecar_json)? {
         let raw = read_text(&sidecar_json).map_err(|e| {
             hanzo_ml::Error::Msg(format!("zen7 loop config {}: {e}", sidecar_json.display()))
@@ -372,7 +414,7 @@ pub(crate) fn discover_in_dir(dir: &Path, shape: &Shape) -> Result<Option<LoopCo
         return Ok(Some(cfg));
     }
 
-    let weights = dir.join("zen7_loop_weights.safetensors");
+    let weights = dir.join(LOOP_WEIGHTS);
     if present(&weights)? {
         if shape.layers != 40 || shape.experts != 256 {
             hanzo_ml::bail!(
@@ -382,9 +424,7 @@ pub(crate) fn discover_in_dir(dir: &Path, shape: &Shape) -> Result<Option<LoopCo
                 shape.experts
             );
         }
-        return Ok(Some(default_zen7_35b_config(
-            "zen7_loop_weights.safetensors".into(),
-        )));
+        return Ok(Some(default_zen7_35b_config(LOOP_WEIGHTS.into())));
     }
 
     Ok(None)
@@ -445,7 +485,7 @@ pub(crate) fn discover_for_weights_file(
         .unwrap_or("zen7_loop_weights.safetensors")
         .to_string();
     if let Some(parent) = weights_path.parent() {
-        if let Some(mut cfg) = discover_in_dir(parent, shape)? {
+        if let Some(mut cfg) = discover(parent, shape, true)? {
             if cfg.weights_file != file_name {
                 cfg.weights_file = file_name;
                 cfg.sha256 = None;

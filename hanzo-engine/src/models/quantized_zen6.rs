@@ -2044,9 +2044,18 @@ impl ModelWeights {
     /// Returns `Ok(false)` when single-pass (`limits.max <= 1`, zero overhead), `Ok(true)` when a
     /// loop sidecar is loaded and its per-pass KV/QSA/GDN banks are wired, or `Err` when multi-pass
     /// was requested without a valid sidecar, or when a loop file is there and cannot be read or
-    /// validated.
+    /// validated. A directory without loop files loads as a model without a loop, whether or not
+    /// the model has the shape a loop needs.
     pub fn attach_loop_from_dir(&mut self, dir: &std::path::Path) -> Result<bool> {
-        let shape = self.gguf_loop_shape()?;
+        let shape = match self.gguf_loop_shape() {
+            Ok(shape) => shape,
+            Err(e) => {
+                if let Some(file) = crate::models::zen7_loop::loop_file(dir)? {
+                    hanzo_ml::bail!("zen7 loop {}: {e}", file.display());
+                }
+                return self.attach_loop_from_dir_with_limits(dir, resolve_pass_limits(false)?);
+            }
+        };
         let has_sidecar = match crate::models::zen7_loop::discover_in_dir(dir, &shape)? {
             Some(lc) => crate::models::zen7_loop::present(&dir.join(&lc.weights_file))?,
             None => false,
@@ -7150,7 +7159,7 @@ pub(crate) mod tests {
         let short =
             serde_json::json!({ "zen7_loop": { "weights_file": LOOP_WEIGHTS } }).to_string();
         for (name, text) in [
-            ("config.json", "{"),
+            ("config.json", r#"{"zen7_loop": {"#),
             ("config.json", short.as_str()),
             ("zen7_loop.json", "{"),
         ] {
@@ -7161,6 +7170,9 @@ pub(crate) mod tests {
             let dir = loop_dir(&[(name, text.as_bytes())])?;
             assert!(attach_error(dir.path())?.contains(name));
         }
+        // A config that does not parse fails beside loop weights, though it names no loop.
+        let dir = loop_dir(&[("config.json", b"{"), (LOOP_WEIGHTS, &weights)])?;
+        assert!(attach_error(dir.path())?.contains("config.json"));
         // Weights that are not a safetensors file, and weights no config names on this shape.
         let dir = loop_dir(&[("config.json", config.as_bytes()), (LOOP_WEIGHTS, b"no")])?;
         assert!(attach_error(dir.path())?.contains(LOOP_WEIGHTS));
@@ -7195,6 +7207,8 @@ pub(crate) mod tests {
             vec![],
             vec![("config.json", "{}")],
             vec![("config.json", r#"{"zen7_loop": null}"#)],
+            // A config that does not parse and names no loop.
+            vec![("config.json", "{")],
             // A block whose weights file is not there.
             vec![("config.json", declared.as_str())],
         ] {
@@ -7211,6 +7225,76 @@ pub(crate) mod tests {
     /// GGUF door: sibling `config.json["zen7_loop"]` + `zen7_loop_weights.safetensors` auto-attach,
     /// expanded paged metadata, `passes` forwarding (`1` bit-exact, `2`/`3` chunked parity, `4`
     /// refused), and rejection of non-finite sidecars.
+    /// The loader reads `expert_count`, so a GGUF without it is no model, loop or no loop.
+    #[test]
+    fn gguf_without_expert_count_does_not_load() -> Result<()> {
+        let bytes = gguf(73)?;
+        let mut file = Cursor::new(bytes);
+        let content = gguf_file::Content::read(&mut file)?;
+        let key = format!("{ARCH}.expert_count");
+        let kv: Vec<(&str, &gguf_file::Value)> = content
+            .metadata
+            .iter()
+            .filter(|(k, _)| **k != key)
+            .map(|(k, v)| (k.as_str(), v))
+            .collect();
+        let tensors = content
+            .tensor_infos
+            .keys()
+            .map(|name| {
+                Ok((
+                    name.as_str(),
+                    content.tensor(&mut file, name, &Device::Cpu)?,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let named: Vec<(&str, &QTensor)> = tensors.iter().map(|(n, t)| (*n, t)).collect();
+        let mut out = Cursor::new(Vec::new());
+        gguf_file::write(&mut out, &kv, &named)?;
+        let err = model(&out.into_inner()).err().expect("refused").to_string();
+        assert!(err.contains("expert_count"), "{err}");
+        Ok(())
+    }
+
+    /// A model the loop shape cannot be read from: without loop files it loads as it is, with one it
+    /// fails and names the file.
+    #[test]
+    fn gguf_loop_without_a_shape_fails_only_beside_a_loop() -> Result<()> {
+        let bytes = gguf(73)?;
+        let stock = passes_logits(&model(&bytes)?, &LOOP_TOKS, &[7], &[])?;
+        let shapeless = || -> Result<ModelWeights> {
+            let mut m = model(&bytes)?;
+            m.gguf_props.as_mut().expect("gguf").num_experts = None;
+            Ok(m)
+        };
+        for files in [
+            vec![],
+            vec![("config.json", "{}")],
+            vec![("config.json", "{")],
+        ] {
+            let files: Vec<_> = files.iter().map(|(n, t)| (*n, t.as_bytes())).collect();
+            let dir = loop_dir(&files)?;
+            let mut m = shapeless()?;
+            assert!(!m.attach_loop_from_dir(dir.path())?);
+            assert_eq!(passes_logits(&m, &LOOP_TOKS, &[7], &[])?, stock);
+        }
+        let (block, weights) = gguf_loop_fixture();
+        let declared = serde_json::json!({ "zen7_loop": block }).to_string();
+        for (name, bytes) in [
+            ("config.json", declared.as_bytes()),
+            ("zen7_loop.json", b"{".as_slice()),
+            (LOOP_WEIGHTS, weights.as_slice()),
+        ] {
+            let dir = loop_dir(&[(name, bytes)])?;
+            let err = shapeless()?
+                .attach_loop_from_dir(dir.path())
+                .expect_err("refused")
+                .to_string();
+            assert!(err.contains(name) && err.contains("expert_count"), "{err}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn gguf_loop_attach_from_dir_and_pass_forwarding() -> Result<()> {
         let bytes = gguf(73)?;
