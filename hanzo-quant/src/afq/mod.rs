@@ -387,6 +387,10 @@ impl QuantMethod for AfqLayer {
         })?))
     }
 
+    fn has_bias(&self) -> bool {
+        self.bias.is_some()
+    }
+
     fn dtype_and_device(&self) -> (DType, hanzo_ml::Device) {
         (self.scales.dtype(), self.scales.device().clone())
     }

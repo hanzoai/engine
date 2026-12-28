@@ -780,8 +780,7 @@ impl QuantizedSerde for MXFP4Layer {
     where
         Self: Sized,
     {
-        let (layer, _bias) = Self::deserialize_ext_bias(data, device, guard)?;
-        Ok(layer)
+        Ok(Arc::new(Self::read(data, device, guard)?))
     }
 
     fn deserialize_ext_bias(
@@ -792,6 +791,14 @@ impl QuantizedSerde for MXFP4Layer {
     where
         Self: Sized,
     {
+        let mut layer = Self::read(data, device, guard)?;
+        let bias = layer.bias.take();
+        Ok((Arc::new(layer), bias))
+    }
+}
+
+impl MXFP4Layer {
+    fn read(data: Cow<[u8]>, device: &Device, guard: QuantizeOntoGuard) -> Result<Self> {
         let mut buffer = Cursor::new(data.to_vec());
 
         let version = buffer.read_u32::<LittleEndian>()?;
@@ -819,15 +826,10 @@ impl QuantizedSerde for MXFP4Layer {
             None
         };
 
-        let ext_bias = bias.clone();
-
-        Ok((
-            Arc::new(Self {
-                blocks,
-                scales,
-                bias,
-            }),
-            ext_bias,
-        ))
+        Ok(Self {
+            blocks,
+            scales,
+            bias,
+        })
     }
 }

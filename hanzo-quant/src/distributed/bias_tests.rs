@@ -9,8 +9,9 @@ use std::{
 use hanzo_ml::{DType, Device, Result, Tensor};
 
 use crate::{
-    ColumnParallelLayer, Comm, Id, IsqType, QuantMethod, QuantizeOntoGuard, QuantizedConfig,
-    QuantizedSerde, ReplicatedLayer, RowParallelLayer, ShardedSafeTensors, ShardedVarBuilder,
+    ColumnParallelLayer, Comm, Id, IsqType, MXFP4Layer, QuantMethod, QuantizeOntoGuard,
+    QuantizedConfig, QuantizedSerde, ReplicatedLayer, RowParallelLayer, ShardedSafeTensors,
+    ShardedVarBuilder,
 };
 
 /// Weight shape of every layer but the block-FP8 ones.
@@ -194,6 +195,16 @@ fn afq_4bit_adds_its_bias_once() -> Result<()> {
     Ok(())
 }
 
+/// A missing bias tensor stays a load error where the inner loader requires it.
+#[test]
+fn afq_declared_bias_must_exist() -> Result<()> {
+    let vb = module(&afq4(&weight(N, K)?)?);
+    let comm = comm()?;
+    assert!(ColumnParallelLayer::new(K, N, &afq_config(), true, &comm, vb.clone()).is_err());
+    assert!(RowParallelLayer::new(K, N, &afq_config(), true, &comm, vb).is_err());
+    Ok(())
+}
+
 /// ISQ and a LoRA merge requantize the weight and keep the one bias.
 #[test]
 fn afq_requantized_keeps_one_bias() -> Result<()> {
@@ -262,6 +273,12 @@ fn nvfp4_adds_its_bias_once() -> Result<()> {
 #[test]
 fn modelopt_fp8_and_float_add_their_bias_once() -> Result<()> {
     let fp8 = |n, k| (weight(n, k)? * 40.0)?.to_dtype(DType::F8E4M3);
+    let per_tensor = [
+        ("weight", fp8(N, K)?),
+        ("weight_scale", Tensor::new(0.025f32, &Device::Cpu)?),
+    ];
+    check("pertensor fp8", &modelopt(), (N, K), &per_tensor, 0.1, true)?;
+
     let (n, k) = (128, 128);
     let blockwise = [
         ("weight", fp8(n, k)?),
@@ -337,4 +354,39 @@ fn bitsandbytes_adds_its_bias_once() -> Result<()> {
         bnb_4bit_quant_type: Some("nf4".into()),
     });
     check("bnb", &cfg, (N, K), &tensors, 1e-5, false)
+}
+
+/// MXFP4 loads only on CUDA or Metal; its UQFF form runs on the CPU.
+#[test]
+fn mxfp4_from_uqff_adds_its_bias_once() -> Result<()> {
+    let b = bias(N)?;
+    let inner = MXFP4Layer::quantize(&weight(N, K)?, Some(b.clone()), &Device::Cpu)?;
+    for kind in ["column", "row", "replicated"] {
+        let data = inner.serialize()?;
+        let (cpu, comm, guard) = (Device::Cpu, comm()?, QuantizeOntoGuard::new());
+        let layer = match kind {
+            "column" => ColumnParallelLayer::deserialize(data, &cpu, &comm, guard)?,
+            "row" => RowParallelLayer::deserialize(data, &cpu, &comm, guard)?,
+            _ => ReplicatedLayer::deserialize(data, &cpu, &comm, guard)?,
+        };
+        assert_applies(&format!("mxfp4 {kind}"), &layer, Some(&b), 1e-5)?;
+        let again = round_trip(kind, &layer)?;
+        assert_applies(&format!("mxfp4 {kind} reloaded"), &again, Some(&b), 1e-5)?;
+    }
+    Ok(())
+}
+
+/// `has_bias` is what the fused kernels consult before they skip the bias.
+#[test]
+fn has_bias_reports_the_bias_a_layer_adds() -> Result<()> {
+    let b = bias(N)?;
+    let mut tensors = afq4(&weight(N, K)?)?.to_vec();
+    tensors.push(("bias", b));
+    let vb = module(&tensors);
+    for (kind, layer) in layers(&afq_config(), N, K, true, &vb)? {
+        assert!(layer.has_bias(), "afq {kind}");
+    }
+    let raw = crate::linear(K, N, &afq_config(), vb)?;
+    assert!(raw.has_bias(), "afq linear");
+    Ok(())
 }
