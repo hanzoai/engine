@@ -47,7 +47,13 @@ const LOSSLESS_FLOOR: f32 = 1e-4;
 const MANIFEST_VERSION: u32 = 2;
 
 /// What adapter keys may carry before `layers.`; anything else is another part of the model.
-const PREFIXES: [&str; 3] = ["base_model.model.model.", "base_model.model.", "model."];
+const PREFIXES: [&str; 5] = [
+    "base_model.model.model.language_model.",
+    "base_model.model.model.",
+    "base_model.model.",
+    "model.language_model.",
+    "model.",
+];
 
 /// Primary tokenizer files: at least one must exist in `base_dir`.
 const PRIMARY_TOKENIZER_FILES: [&str; 2] = ["tokenizer.json", "tokenizer.model"];
@@ -308,8 +314,9 @@ impl Base {
     }
 
     /// llama.cpp tiles linear attention's value heads where the checkpoint groups them by key
-    /// head, so `out_proj` has its input columns in this order in the GGUF.
-    fn tiled_value_heads(&self) -> Result<Tensor> {
+    /// head, so an axis of `len` that ends in the value heads has this order in the GGUF. What
+    /// comes before them, the queries and keys of `in_proj_qkv`, stays where it is.
+    fn tiled_value_heads(&self, len: usize) -> Result<Tensor> {
         let config = json(&self.dir.join("config.json"))?;
         let text = config.get("text_config").unwrap_or(&config);
         let field = |name: &str| {
@@ -328,12 +335,13 @@ impl Base {
         let per_key = values / keys;
         let dim = field("linear_value_head_dim")?;
         ensure!(dim > 0, "config.json linear_value_head_dim must be > 0");
-        let order: Vec<u32> = (0..per_key)
-            .flat_map(|v| {
-                (0..keys).flat_map(move |k| (0..dim).map(move |d| (k * per_key + v) * dim + d))
-            })
+        let before = (len as u32)
+            .checked_sub(values * dim)
+            .with_context(|| format!("{values} value heads of {dim} do not fit in {len}"))?;
+        let heads = (0..per_key).flat_map(|v| (0..keys).map(move |k| k * per_key + v));
+        let order: Vec<u32> = (0..before)
+            .chain(heads.flat_map(|h| (0..dim).map(move |d| before + h * dim + d)))
             .collect();
-        let len = order.len();
         Ok(Tensor::from_vec(order, len, &Device::Cpu)?)
     }
 
@@ -542,6 +550,8 @@ fn gguf_name(module: &str) -> Result<String> {
         "self_attn.k_proj" => "attn_k",
         "self_attn.v_proj" => "attn_v",
         "self_attn.o_proj" => "attn_output",
+        "linear_attn.in_proj_qkv" => "attn_qkv",
+        "linear_attn.in_proj_z" => "attn_gate",
         "linear_attn.out_proj" => "ssm_out",
         "mlp.shared_expert.gate_proj" => "ffn_gate_shexp",
         "mlp.shared_expert.up_proj" => "ffn_up_shexp",
@@ -755,16 +765,14 @@ pub fn merge(
             "{module} LoRA shapes ({up_out}x{up_r}, {down_r}x{down_in}) != base shape ({w_out}x{w_in})"
         );
 
-        let mut down = down.clone();
-        if module.ends_with("linear_attn.out_proj") {
-            let order = base.tiled_value_heads()?;
-            ensure!(
-                order.elem_count() == w_in,
-                "{module}: linear_attn head tiling length {} != input dim {w_in}",
-                order.elem_count()
-            );
-            weight = weight.index_select(&order, 1)?.contiguous()?;
-            down = down.index_select(&order, 1)?.contiguous()?;
+        let (mut up, mut down) = (up.clone(), down.clone());
+        if module.contains(".linear_attn.") {
+            let reads = module.ends_with(".out_proj");
+            let axis = usize::from(reads);
+            let order = base.tiled_value_heads(weight.dim(axis)?)?;
+            weight = weight.index_select(&order, axis)?.contiguous()?;
+            let side = if reads { &mut down } else { &mut up };
+            *side = side.index_select(&order, axis)?.contiguous()?;
         }
         let current = content.tensor(file, &name, &Device::Cpu)?;
         ensure!(
@@ -900,23 +908,29 @@ mod tests {
         hanzo_ml::safetensors::save(&map, path).unwrap();
     }
 
-    /// Two key heads with two value heads each, 16 wide: grouped [0 1 2 3] is tiled [0 2 1 3].
-    fn tile(t: &Tensor) -> Tensor {
-        let blocks = [0, 2, 1, 3].map(|b| t.narrow(1, b * 16, 16).unwrap());
-        Tensor::cat(&blocks, 1).unwrap().contiguous().unwrap()
+    /// Two key heads with two value heads each, 16 wide: grouped [0 1 2 3] is tiled [0 2 1 3],
+    /// after whatever precedes them on that axis.
+    fn tile(t: &Tensor, axis: usize) -> Tensor {
+        let before = t.dim(axis).unwrap() - 64;
+        let mut blocks = vec![t.narrow(axis, 0, before).unwrap()];
+        blocks.extend([0, 2, 1, 3].map(|b| t.narrow(axis, before + b * 16, 16).unwrap()));
+        let blocks: Vec<_> = blocks.into_iter().filter(|b| b.elem_count() > 0).collect();
+        Tensor::cat(&blocks, axis).unwrap().contiguous().unwrap()
     }
 
     /// A base checkpoint (including tokenizer artifacts), its Q8_0 GGUF, and an MLX or PEFT
     /// adapter for one attention module; returns the weight the merged GGUF should hold.
-    fn fixture(dir: &Path, mlx: bool, linear: bool) -> Tensor {
-        let (hf, gguf) = if linear {
-            ("linear_attn.out_proj", "blk.0.ssm_out.weight")
-        } else {
-            ("self_attn.q_proj", "blk.0.attn_q.weight")
+    fn fixture(dir: &Path, mlx: bool, hf: &str) -> Tensor {
+        let (rows, axis) = match hf {
+            "linear_attn.in_proj_qkv" => (96, Some(0)),
+            "linear_attn.in_proj_z" => (64, Some(0)),
+            "linear_attn.out_proj" => (OUT, Some(1)),
+            _ => (OUT, None),
         };
-        let key = format!("model.layers.0.{hf}");
-        let stored = |t: &Tensor| if linear { tile(t) } else { t.clone() };
-        let weight = random((OUT, IN), 1.0);
+        let gguf = gguf_name(&format!("layers.0.{hf}")).unwrap();
+        let key = format!("model.language_model.layers.0.{hf}");
+        let stored = |t: &Tensor| axis.map_or_else(|| t.clone(), |axis| tile(t, axis));
+        let weight = random((rows, IN), 1.0);
         let other = random((OUT, IN), 1.0);
         fs::write(
             dir.join("model.safetensors.index.json"),
@@ -946,10 +960,15 @@ mod tests {
         let q = QTensor::quantize(&stored(&weight), GgmlDType::Q8_0).unwrap();
         let untouched = QTensor::quantize(&other, GgmlDType::Q8_0).unwrap();
         let mut file = File::create(dir.join("in.gguf")).unwrap();
-        gguf_file::write(&mut file, &[], &[(gguf, &q), ("other.weight", &untouched)]).unwrap();
+        gguf_file::write(
+            &mut file,
+            &[],
+            &[(gguf.as_str(), &q), ("other.weight", &untouched)],
+        )
+        .unwrap();
 
         let down = random((RANK, IN), 0.5);
-        let up = random((OUT, RANK), 0.5);
+        let up = random((rows, RANK), 0.5);
         let scale = 2.0;
         if mlx {
             fs::write(
@@ -987,21 +1006,23 @@ mod tests {
 
     #[test]
     fn merges_mlx_and_peft_adapters() {
-        for (mlx, linear) in [(true, false), (false, false), (true, true), (false, true)] {
+        let kinds = [
+            "self_attn.q_proj",
+            "linear_attn.in_proj_qkv",
+            "linear_attn.in_proj_z",
+            "linear_attn.out_proj",
+        ];
+        for (mlx, hf) in kinds.into_iter().flat_map(|hf| [(true, hf), (false, hf)]) {
             let dir = tempfile::tempdir().unwrap();
-            let expected = fixture(dir.path(), mlx, linear);
+            let expected = fixture(dir.path(), mlx, hf);
             let (input, out) = (dir.path().join("in.gguf"), dir.path().join("out.gguf"));
             let report = merge(&input, dir.path(), dir.path(), &out, true).unwrap();
             assert_eq!((report.tensors, report.bound), (1, 1));
             assert_eq!(report.base_model_sha256.len(), 64);
             assert_eq!(report.tokenizer_sha256.len(), 64);
 
-            let name = if linear {
-                "blk.0.ssm_out.weight"
-            } else {
-                "blk.0.attn_q.weight"
-            };
-            let merged = read(&out, name).dequantize(&Device::Cpu).unwrap();
+            let name = gguf_name(&format!("layers.0.{hf}")).unwrap();
+            let merged = read(&out, &name).dequantize(&Device::Cpu).unwrap();
             assert!(relative_error(&merged, &expected).unwrap() < 0.02);
             assert_eq!(
                 read(&out, "other.weight").data().unwrap(),
@@ -1030,11 +1051,11 @@ mod tests {
     #[test]
     fn refuses_another_base() {
         let dir = tempfile::tempdir().unwrap();
-        fixture(dir.path(), true, false);
+        fixture(dir.path(), true, "self_attn.q_proj");
         save(
             &dir.path().join("w.safetensors"),
             &[(
-                "model.layers.0.self_attn.q_proj.weight",
+                "model.language_model.layers.0.self_attn.q_proj.weight",
                 &random((OUT, IN), 1.0),
             )],
         );
@@ -1054,7 +1075,7 @@ mod tests {
     #[test]
     fn binds_base_model_and_tokenizer_digests_strictly() {
         let dir = tempfile::tempdir().unwrap();
-        fixture(dir.path(), false, false);
+        fixture(dir.path(), false, "self_attn.q_proj");
         let input = dir.path().join("in.gguf");
 
         // Missing tokenizer in base dir must fail closed.
@@ -1159,7 +1180,7 @@ mod tests {
     #[test]
     fn unbound_gguf_is_refused_then_bound_then_pinned() {
         let dir = tempfile::tempdir().unwrap();
-        fixture(dir.path(), false, false);
+        fixture(dir.path(), false, "self_attn.q_proj");
         let input = dir.path().join("in.gguf");
         let run =
             |name: &str, bind| merge(&input, dir.path(), dir.path(), &dir.path().join(name), bind);
@@ -1175,7 +1196,7 @@ mod tests {
         save(
             &dir.path().join("w.safetensors"),
             &[(
-                "model.layers.0.self_attn.q_proj.weight",
+                "model.language_model.layers.0.self_attn.q_proj.weight",
                 &random((OUT, IN), 1.0),
             )],
         );
@@ -1187,7 +1208,7 @@ mod tests {
     #[test]
     fn rejects_alias_symlink_hardlink_and_same_stem_collisions() {
         let dir = tempfile::tempdir().unwrap();
-        fixture(dir.path(), false, false);
+        fixture(dir.path(), false, "self_attn.q_proj");
         let input = dir.path().join("in.gguf");
 
         // Same-path input/output alias.
@@ -1253,7 +1274,7 @@ mod tests {
     #[test]
     fn output_is_never_replaced_and_leaves_no_partial_file() {
         let dir = tempfile::tempdir().unwrap();
-        fixture(dir.path(), false, false);
+        fixture(dir.path(), false, "self_attn.q_proj");
         let out = dir.path().join("out.gguf");
         fs::write(&out, b"keep").unwrap();
         let error = merge(
@@ -1289,7 +1310,7 @@ mod tests {
     #[test]
     fn refuses_ambiguous_and_unsupported_adapters() {
         let dir = tempfile::tempdir().unwrap();
-        fixture(dir.path(), true, false);
+        fixture(dir.path(), true, "self_attn.q_proj");
         let factor = random((IN, RANK), 0.5);
         save(
             &dir.path().join("adapters.safetensors"),
@@ -1328,7 +1349,7 @@ mod tests {
             (r#"{"r":8,"lora_alpha":16}"#, "LoRA rank"),
         ] {
             let dir = tempfile::tempdir().unwrap();
-            fixture(dir.path(), false, false);
+            fixture(dir.path(), false, "self_attn.q_proj");
             fs::write(dir.path().join("adapter_config.json"), config).unwrap();
             let error = refusal(dir.path());
             assert!(error.contains(expected), "{config}: {error}");
@@ -1343,7 +1364,7 @@ mod tests {
     #[test]
     fn only_the_adapted_bytes_change_and_one_of_many_merges_publishes() {
         let dir = tempfile::tempdir().unwrap();
-        fixture(dir.path(), true, false);
+        fixture(dir.path(), true, "self_attn.q_proj");
         let (input, out) = (dir.path().join("in.gguf"), dir.path().join("out.gguf"));
         let published = std::thread::scope(|s| {
             let runs: Vec<_> = (0..4)
