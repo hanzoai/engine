@@ -2,7 +2,7 @@
 
 - **Issue:** [hanzoai/engine#66](https://github.com/hanzoai/engine/issues/66) (HIP-1350, p0, proof-of-ai, research)
 - **Protocol/research counterpart:** [zoo-apps/papers#13](https://github.com/zoo-apps/papers/issues/13)
-- **Registered:** 2026-12-24, before the record run of the harness
+- **Registered:** 2026-12-24, before the record run
 - **Branch:** `bounty-66-poi-lowbit`
 - **Implementation:** `hanzo-engine/src/poi_lowbit.rs` (exported from `hanzo-engine/src/lib.rs`), `ProofTranscript`/`verify_lowbit_opening` in `hanzo-engine/src/poi_transcript.rs`, `ProvableLowBitLinear` in `hanzo-engine/src/poi_forward.rs`, plus the byte-exposure accessor `F8Q8Linear::packed_bytes()` in `hanzo-quant/src/f8q8/mod.rs`
 - **Reproduction:** direct `cargo test`/`cargo run`/`rustc` commands in this document and `README.md`; the Python harness script was removed from the repository per the 2026-12-28 maintainer review

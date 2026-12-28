@@ -267,4 +267,5 @@ made.
 The profile is versioned by `hanzo.poi.lowbit/v1`. Any change to the digest
 input, field modulus, packed layouts, embedding, eligibility allowlist,
 dimension bounds or soundness parameters requires a new version string and a
-re-run of the pre-registered harness; v1 behavior must not silently change.
+re-run of the pre-registered tests and benchmark; v1 behavior must not silently
+change.
