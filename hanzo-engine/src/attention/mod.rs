@@ -62,13 +62,18 @@ use decode_fast::rocm_decode_attn;
 #[cfg(feature = "vulkan")]
 use decode_fast::{vk_sdpa_graph, vulkan_decode_attn};
 
+pub(crate) use backends::lsa::{
+    attend_lsa_graph, current_lsa_graph_context, enter_lsa_graph_context, evict_paged_lsa,
+    lsa_config_gen, prepare_paged_lsa_decode, rollback_paged_lsa, snapshot_paged_lsa_layers,
+    LsaGraphContext, LsaGraphContextGuard, LsaGraphEligibility, LsaGraphPins, LsaLayerGraphPlan,
+    LsaPinnedLayer,
+};
 pub use backends::lsa::{
     build_buckets, build_hierarchy, build_shapes, lsa_sdpa, paged_lsa_sdpa, pca_projections,
     project, regroup, select_keep_indices, shape_buckets, sparse_gather_sdpa, Buckets, EarlyBudget,
     Growth, Hierarchy, LearnedProjection, LsaConfig, LsaGpuSessionCache, LsaSessionCache,
     PagedKvGather, RotaryLayout, Shapes,
 };
-pub(crate) use backends::lsa::{evict_paged_lsa, rollback_paged_lsa};
 #[allow(unused)]
 pub(crate) use backends::{flash_attn, maybe_synchronize, naive_sdpa, sinks_attn, tiled_sdpa};
 

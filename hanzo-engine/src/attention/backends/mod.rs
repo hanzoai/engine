@@ -8,6 +8,11 @@ mod sinks;
 mod tiled;
 
 pub(crate) use flash::flash_attn;
+pub(crate) use lsa::{
+    attend_lsa_graph, current_lsa_graph_context, enter_lsa_graph_context, lsa_config_gen,
+    prepare_paged_lsa_decode, snapshot_paged_lsa_layers, LsaGraphContext, LsaGraphContextGuard,
+    LsaGraphEligibility, LsaGraphPins, LsaLayerGraphPlan, LsaPinnedLayer,
+};
 pub use lsa::{
     build_buckets, build_hierarchy, build_shapes, lsa_sdpa, paged_lsa_sdpa, pca_projections,
     project, regroup, select_keep_indices, shape_buckets, sparse_gather_sdpa, Buckets, EarlyBudget,
