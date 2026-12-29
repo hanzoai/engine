@@ -1,5 +1,5 @@
 use super::{
-    panel, NormalizedEval, PairedNllTTest, PplSuiteView, QualificationDecision,
+    panel, ControlScoreView, NormalizedEval, PairedNllTTest, PplSuiteView, QualificationDecision,
     QualificationOutcome, ReceiptFile, Regime, RescorePolicy,
 };
 use anyhow::{ensure, Context, Result};
@@ -66,6 +66,51 @@ impl Budget {
             ensure!(self.wall_budget_ms.is_none(), "unexpected time budget");
         }
         Ok(())
+    }
+}
+
+// Legacy scores remain useful as individual measurements, never as matched controls.
+fn control_binding(score: Option<&ControlScoreView>) -> Result<Option<(&str, usize)>> {
+    let Some(c) = score else { return Ok(None) };
+    let mut ids = std::collections::HashSet::new();
+    ensure!(
+        !c.cases.is_empty()
+            && c.cases.iter().all(|r| !r.id.trim().is_empty()
+                && !r.kind.trim().is_empty()
+                && ids.insert(r.id.trim())),
+        "missing or ambiguous control identity"
+    );
+    match (c.definitions_sha256.as_deref(), c.max_new_tokens) {
+        (None, None) => Ok(None),
+        (Some(digest), Some(cap)) => {
+            ensure!(
+                digest.len() == 64
+                    && digest
+                        .bytes()
+                        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                    && digest.bytes().any(|b| b != b'0'),
+                "invalid control definitions digest"
+            );
+            ensure!(
+                cap > 0
+                    && c.cases
+                        .iter()
+                        .all(|r| r.tokens_generated.is_some_and(|n| (1..=cap).contains(&n))),
+                "control token count missing or outside budget"
+            );
+            Ok(Some((digest, cap)))
+        }
+        _ => anyhow::bail!("incomplete control evidence"),
+    }
+}
+
+pub(super) fn same_controls(a: &ControlScoreView, b: &ControlScoreView) -> Result<bool> {
+    match (control_binding(Some(a))?, control_binding(Some(b))?) {
+        (Some(x), Some(y)) => {
+            ensure!(x == y, "control definitions or token budgets differ");
+            Ok(true)
+        }
+        _ => Ok(false),
     }
 }
 
@@ -252,11 +297,14 @@ pub(super) fn checked<'a>(raw: &ReceiptFile, ev: NormalizedEval<'a>) -> Result<N
             );
         }
     }
-    if let Some(c) = ev.controls {
-        ensure!(
-            c.cases.iter().all(|row| !row.kind.trim().is_empty()),
-            "blank control kind"
-        );
+    let selected = control_binding(ev.controls)?;
+    if let Some(sweep) = &raw.loop_equal_compute {
+        for pass in &sweep.passes {
+            ensure!(
+                control_binding(pass.controls.as_ref())? == selected,
+                "control definitions or budget changed during sweep"
+            );
+        }
     }
     let lat = ev.latency;
     ensure!(
@@ -406,6 +454,43 @@ pub(super) fn serialize_nll<S: Serializer>(test: &PairedNllTTest, s: S) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn controls_require_a_complete_and_matching_definition_and_budget() {
+        let mut raw = serde_json::json!({
+            "total": 2, "passed": 0, "gate_total": 2, "gate_passed": 0,
+            "cases": [
+                {"id":"a","kind":"task","passed":false,"tokens_generated":1},
+                {"id":"b","kind":"neutrality","passed":false,"tokens_generated":1}
+            ]
+        });
+        let old: ControlScoreView = serde_json::from_value(raw.clone()).unwrap();
+        raw["definitions_sha256"] =
+            "dffa552d788a8cc31933cb4711fb9e16ec92584e607ea1305f55ed36cf96e782".into();
+        raw["max_new_tokens"] = 1.into();
+        let first: ControlScoreView = serde_json::from_value(raw.clone()).unwrap();
+        let mut score: ControlScoreView = serde_json::from_value(raw).unwrap();
+        assert!(!same_controls(&old, &old).unwrap());
+        assert!(!same_controls(&old, &score).unwrap());
+        assert!(same_controls(&first, &score).unwrap());
+        score.max_new_tokens = Some(2);
+        assert!(same_controls(&first, &score).is_err());
+        score.max_new_tokens = None;
+        assert!(same_controls(&score, &old).is_err());
+        score.max_new_tokens = Some(0);
+        assert!(same_controls(&score, &score).is_err());
+        score.max_new_tokens = Some(1);
+        score.cases[0].tokens_generated = Some(2);
+        assert!(same_controls(&score, &score).is_err());
+        score.cases[0].tokens_generated = None;
+        assert!(same_controls(&score, &score).is_err());
+        score.cases[0].tokens_generated = Some(1);
+        score.definitions_sha256 =
+            Some("70bd63fcd9fad9645dfa6449556671317815660257ebd70dffe17e6d21a58e86".into());
+        assert!(same_controls(&first, &score).is_err());
+        score.definitions_sha256 = Some("incomplete".into());
+        assert!(same_controls(&score, &score).is_err());
+    }
 
     #[test]
     fn selected_budget_matches_writer_layout_and_math() {

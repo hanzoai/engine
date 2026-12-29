@@ -224,6 +224,7 @@ struct ProgrammableMemoryView {
 
 #[derive(Debug, Deserialize)]
 struct ControlCaseView {
+    tokens_generated: Option<usize>,
     id: String,
     kind: String,
     passed: bool,
@@ -231,6 +232,8 @@ struct ControlCaseView {
 
 #[derive(Debug, Deserialize)]
 struct ControlScoreView {
+    definitions_sha256: Option<String>,
+    max_new_tokens: Option<usize>,
     total: usize,
     passed: usize,
     gate_total: usize,
@@ -321,6 +324,10 @@ struct ReceiptBaselineSummary {
     recorded_pass: Option<usize>,
     rescored_outcome: QualificationOutcome,
     reasoning_budget: evidence::Budget,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    control_definitions_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    control_max_new_tokens: Option<usize>,
     label: String,
     path: String,
     schema_version: String,
@@ -713,14 +720,16 @@ fn summarize_eval(ev: &NormalizedEval<'_>, policy: RescorePolicy) -> ReceiptBase
     let mut acceptance_decision = rescore_decision(ev, perf_status.clone(), policy);
     let rescored_outcome = acceptance_decision.outcome;
     evidence::retain_failure(&mut acceptance_decision, ev.recorded);
-    if ev.controls.is_some() {
-        warnings.push("The receipt identifies controls by ID and kind. Control definitions and token budgets remain unverified.".to_string());
+    if ev.controls.is_some_and(|c| c.definitions_sha256.is_none()) {
+        warnings.push("This receipt lacks control definitions and budget evidence. Paired control and gate statistics are unavailable.".to_string());
     }
     ReceiptBaselineSummary {
         recorded_outcome: ev.recorded.map(|d| d.outcome),
         recorded_pass: ev.recorded_pass,
         rescored_outcome,
         reasoning_budget: ev.reasoning.budget.clone(),
+        control_definitions_sha256: ev.controls.and_then(|c| c.definitions_sha256.clone()),
+        control_max_new_tokens: ev.controls.and_then(|c| c.max_new_tokens),
         label: ev.label.clone(),
         path: ev.path.clone(),
         schema_version: ev.schema_version.to_string(),
@@ -781,7 +790,7 @@ fn compare_pair(
     let reasoning_paired = paired_proportion_diff_ci_95(&r_cand, &r_base, n_boot, seed);
 
     let (controls_paired, gate_paired) = match (base.controls, cand.controls) {
-        (Some(bc), Some(cc)) => {
+        (Some(bc), Some(cc)) if evidence::same_controls(bc, cc)? => {
             let (c_cand, c_base) = evidence::align(
                 bc.cases.iter().map(|c| (c.id.as_str(), &c.kind, c.passed)),
                 cc.cases.iter().map(|c| (c.id.as_str(), &c.kind, c.passed)),

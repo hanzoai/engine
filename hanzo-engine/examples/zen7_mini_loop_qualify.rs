@@ -46,6 +46,9 @@
 //!        empirical per-prompt wall-clock millisecond budget measured on the active hardware).
 //!   5. Optionally evaluates `--controls-json` across `loops = 1..=N`.
 
+#[path = "zen7_mini_loop_qualify/controls.rs"]
+mod controls;
+
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufReader, Read};
@@ -220,6 +223,8 @@ struct ControlCaseResult {
 
 #[derive(Debug, Serialize)]
 struct ControlScore {
+    definitions_sha256: String,
+    max_new_tokens: usize,
     total: usize,
     passed: usize,
     accuracy: f64,
@@ -2797,9 +2802,6 @@ fn eval_controls(
     sku: Option<&str>,
     dev: &Device,
 ) -> Result<ControlScore> {
-    let mut passed = 0usize;
-    let mut gate_total = 0usize;
-    let mut gate_passed = 0usize;
     let mut cases = Vec::with_capacity(controls.len());
     for c in controls {
         let formatted = format_chat_prompt(&c.prompt);
@@ -2813,16 +2815,6 @@ fn eval_controls(
         let all_match = c.must_match.iter().all(|p| regex_matches(p, &ans));
         let any_forbidden = c.must_not_match.iter().any(|p| regex_matches(p, &ans));
         let ok = all_match && !any_forbidden;
-        if ok {
-            passed += 1;
-        }
-        let is_gate = c.kind == "neutrality" || c.kind == "task";
-        if is_gate {
-            gate_total += 1;
-            if ok {
-                gate_passed += 1;
-            }
-        }
         let wall_ms = rollout
             .cum_wall_ms
             .last()
@@ -2845,22 +2837,7 @@ fn eval_controls(
             output_preview: ans.chars().take(120).collect(),
         });
     }
-    let total = controls.len();
-    Ok(ControlScore {
-        total,
-        passed,
-        accuracy: passed as f64 / total.max(1) as f64,
-        accuracy_ci_95: wilson_ci_95(passed, total),
-        gate_total,
-        gate_passed,
-        gate_accuracy: if gate_total > 0 {
-            gate_passed as f64 / gate_total as f64
-        } else {
-            0.0
-        },
-        gate_accuracy_ci_95: wilson_ci_95(gate_passed, gate_total),
-        cases,
-    })
+    ControlScore::from_cases(controls, max_tokens, cases)
 }
 
 fn capture_host_snapshot(max_loadavg: Option<f64>) -> HostContentionSnapshot {
@@ -3023,6 +3000,9 @@ fn main() -> Result<()> {
     }
     if args.mode == QualMode::LoopEqualCompute && max_loops < 2 {
         bail!("--mode loop-equal-compute requires --num-loops >= 2 (default 3)");
+    }
+    if args.controls_json.is_some() && args.control_max_tokens == 0 {
+        bail!("--control-max-tokens must be >= 1");
     }
     if args.latency_reps == 0 {
         bail!("--latency-reps must be >= 1");
