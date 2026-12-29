@@ -85,11 +85,20 @@ pub fn export_gguf(model: &str, output: &Path, ty: GgufOutputType) -> Result<()>
 
     let dev = Device::Cpu;
     let mut tensors: Vec<(String, Tensor)> = Vec::new();
+    let mut has_gdn_linear_attn = false;
     for (hf_name, _) in st.tensors() {
+        if hf_name.contains(".linear_attn.") {
+            has_gdn_linear_attn = true;
+        }
         if let Some(gguf_name) = map_tensor_name(&hf_name) {
             let t = st.load(&hf_name, &dev, Some(DType::F32))?;
             tensors.push((gguf_name, t));
         }
+    }
+    if has_gdn_linear_attn {
+        return Err(Error::msg(
+            "hybrid GDN/linear_attn checkpoints (e.g. Qwen3.5 / Zen 6) require the Qwen3.5/PTQ1_0 GGUF exporter, not the dense llama GGUF exporter",
+        ));
     }
     if tensors.is_empty() {
         return Err(Error::msg(
@@ -149,7 +158,11 @@ fn output_dtype(t: &Tensor, ty: GgufOutputType) -> GgmlDType {
 // Tensor name mapping: HF (safetensors) -> GGUF.
 // ---------------------------------------------------------------------------
 
-fn map_tensor_name(hf: &str) -> Option<String> {
+fn map_tensor_name(hf_orig: &str) -> Option<String> {
+    let stripped = hf_orig
+        .strip_prefix("model.language_model.")
+        .map(|rest| format!("model.{rest}"));
+    let hf = stripped.as_deref().unwrap_or(hf_orig);
     match hf {
         "model.embed_tokens.weight" => return Some("token_embd.weight".to_string()),
         "model.norm.weight" => return Some("output_norm.weight".to_string()),
@@ -205,20 +218,22 @@ fn read_config(dir: &Path) -> Result<LlamaConfig> {
     let text = fs::read_to_string(&path)
         .map_err(|e| Error::msg(format!("reading {}: {e}", path.display())))?;
     let v: serde_json::Value = serde_json::from_str(&text).map_err(Error::msg)?;
+    let text_cfg = v.get("text_config").filter(|c| c.is_object()).unwrap_or(&v);
 
+    let get_val = |key: &str| text_cfg.get(key).or_else(|| v.get(key));
     let req_u32 = |key: &str| -> Result<u32> {
-        v.get(key)
+        get_val(key)
             .and_then(serde_json::Value::as_u64)
             .map(|n| n as u32)
             .ok_or_else(|| Error::msg(format!("config.json missing required `{key}`")))
     };
     let opt_u32 = |key: &str| {
-        v.get(key)
+        get_val(key)
             .and_then(serde_json::Value::as_u64)
             .map(|n| n as u32)
     };
     let opt_f32 = |key: &str| {
-        v.get(key)
+        get_val(key)
             .and_then(serde_json::Value::as_f64)
             .map(|n| n as f32)
     };
@@ -230,7 +245,7 @@ fn read_config(dir: &Path) -> Result<LlamaConfig> {
 
     // `bos_token_id` / `eos_token_id` may be a scalar or (for eos) a list; take the first.
     let first_id = |key: &str| -> Option<u32> {
-        match v.get(key) {
+        match get_val(key) {
             Some(serde_json::Value::Number(n)) => n.as_u64().map(|x| x as u32),
             Some(serde_json::Value::Array(a)) => a
                 .first()
@@ -240,10 +255,19 @@ fn read_config(dir: &Path) -> Result<LlamaConfig> {
         }
     };
 
+    let rope_freq_base = opt_f32("rope_theta")
+        .or_else(|| {
+            get_val("rope_parameters")
+                .and_then(|rp| rp.get("rope_theta"))
+                .and_then(serde_json::Value::as_f64)
+                .map(|n| n as f32)
+        })
+        .unwrap_or(10_000.0);
+
     let name = v
         .get("_name_or_path")
         .and_then(serde_json::Value::as_str)
-        .or_else(|| v.get("model_type").and_then(serde_json::Value::as_str))
+        .or_else(|| get_val("model_type").and_then(serde_json::Value::as_str))
         .map(str::to_string)
         .unwrap_or_else(|| {
             dir.file_name()
@@ -262,7 +286,7 @@ fn read_config(dir: &Path) -> Result<LlamaConfig> {
         head_count_kv,
         head_dim,
         rms_norm_eps: opt_f32("rms_norm_eps").unwrap_or(1e-5),
-        rope_freq_base: opt_f32("rope_theta").unwrap_or(10_000.0),
+        rope_freq_base,
         vocab_size: req_u32("vocab_size")?,
         bos_token_id: first_id("bos_token_id"),
         eos_token_id: first_id("eos_token_id"),
@@ -698,5 +722,54 @@ mod tests {
             .dequantize(&dev)
             .unwrap();
         assert_eq!(max_abs_diff(&reference, &back), 0.0);
+    }
+
+    #[test]
+    fn read_config_supports_nested_text_config_and_language_model_prefix() {
+        let dir = std::env::temp_dir().join(format!(
+            "hanzo-gguf-export-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("config.json"),
+            r#"{
+                "model_type": "qwen3_5",
+                "text_config": {
+                    "hidden_size": 1024,
+                    "num_attention_heads": 8,
+                    "num_key_value_heads": 2,
+                    "head_dim": 256,
+                    "num_hidden_layers": 24,
+                    "intermediate_size": 3584,
+                    "vocab_size": 248320,
+                    "max_position_embeddings": 262144,
+                    "rms_norm_eps": 1e-6,
+                    "rope_parameters": { "rope_theta": 10000000.0 },
+                    "bos_token_id": 248044,
+                    "eos_token_id": [248046, 248044]
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let cfg = read_config(&dir).unwrap();
+        assert_eq!(cfg.embedding_length, 1024);
+        assert_eq!(cfg.head_count, 8);
+        assert_eq!(cfg.head_count_kv, 2);
+        assert_eq!(cfg.head_dim, 256);
+        assert_eq!(cfg.block_count, 24);
+        assert_eq!(cfg.feed_forward_length, 3584);
+        assert_eq!(cfg.vocab_size, 248320);
+        assert_eq!(cfg.context_length, 262144);
+        assert_eq!(cfg.rope_freq_base, 10_000_000.0);
+        assert_eq!(cfg.bos_token_id, Some(248044));
+        assert_eq!(cfg.eos_token_id, Some(248046));
+        assert_eq!(
+            map_tensor_name("model.language_model.layers.0.self_attn.q_proj.weight").as_deref(),
+            Some("blk.0.attn_q.weight")
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }
