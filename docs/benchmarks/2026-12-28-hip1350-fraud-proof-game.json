@@ -15,17 +15,17 @@
       "expected_log2_rounds": 6,
       "arbiter_steps_executed": 1,
       "arbiter_work_fraction": 0.015625,
-      "trace_commit_p50_ms": 0.786,
-      "trace_steps_per_sec": 81390.5,
-      "dispute_p50_ms": 0.16,
-      "dispute_p95_ms": 0.17,
-      "dispute_p99_ms": 0.171,
+      "trace_commit_p50_ms": 0.5,
+      "trace_steps_per_sec": 128075.6,
+      "dispute_p50_ms": 0.12,
+      "dispute_p95_ms": 0.155,
+      "dispute_p99_ms": 0.161,
       "full_reexec_usd_per_m_tokens": 1.2,
       "optimistic_usd_per_m_tokens_by_challenge_rate": {
         "0.0%": 0.603,
-        "0.1%": 20.603,
-        "1.0%": 200.6031,
-        "5.0%": 1000.6035
+        "0.1%": 20.6036,
+        "1.0%": 200.6091,
+        "5.0%": 1000.6335
       }
     },
     {
@@ -35,17 +35,17 @@
       "expected_log2_rounds": 8,
       "arbiter_steps_executed": 1,
       "arbiter_work_fraction": 0.003906,
-      "trace_commit_p50_ms": 1.764,
-      "trace_steps_per_sec": 145089.1,
-      "dispute_p50_ms": 0.143,
-      "dispute_p95_ms": 0.153,
-      "dispute_p99_ms": 0.154,
+      "trace_commit_p50_ms": 1.954,
+      "trace_steps_per_sec": 131040.7,
+      "dispute_p50_ms": 0.175,
+      "dispute_p95_ms": 0.182,
+      "dispute_p99_ms": 0.183,
       "full_reexec_usd_per_m_tokens": 1.2,
       "optimistic_usd_per_m_tokens_by_challenge_rate": {
         "0.0%": 0.603,
-        "0.1%": 5.603,
-        "1.0%": 50.603,
-        "5.0%": 250.6031
+        "0.1%": 5.6036,
+        "1.0%": 50.609,
+        "5.0%": 250.6331
       }
     },
     {
@@ -55,17 +55,17 @@
       "expected_log2_rounds": 10,
       "arbiter_steps_executed": 1,
       "arbiter_work_fraction": 0.000977,
-      "trace_commit_p50_ms": 7.241,
-      "trace_steps_per_sec": 141414.9,
-      "dispute_p50_ms": 0.225,
-      "dispute_p95_ms": 0.336,
-      "dispute_p99_ms": 0.356,
+      "trace_commit_p50_ms": 7.729,
+      "trace_steps_per_sec": 132487.5,
+      "dispute_p50_ms": 0.281,
+      "dispute_p95_ms": 0.297,
+      "dispute_p99_ms": 0.3,
       "full_reexec_usd_per_m_tokens": 1.2,
       "optimistic_usd_per_m_tokens_by_challenge_rate": {
         "0.0%": 0.603,
-        "0.1%": 1.853,
-        "1.0%": 13.103,
-        "5.0%": 63.103
+        "0.1%": 1.8536,
+        "1.0%": 13.109,
+        "5.0%": 63.133
       }
     },
     {
@@ -75,17 +75,17 @@
       "expected_log2_rounds": 12,
       "arbiter_steps_executed": 1,
       "arbiter_work_fraction": 0.000244,
-      "trace_commit_p50_ms": 31.334,
-      "trace_steps_per_sec": 130721.7,
-      "dispute_p50_ms": 0.46,
-      "dispute_p95_ms": 0.494,
-      "dispute_p99_ms": 0.496,
+      "trace_commit_p50_ms": 31.409,
+      "trace_steps_per_sec": 130407.6,
+      "dispute_p50_ms": 0.566,
+      "dispute_p95_ms": 0.602,
+      "dispute_p99_ms": 0.603,
       "full_reexec_usd_per_m_tokens": 1.2,
       "optimistic_usd_per_m_tokens_by_challenge_rate": {
         "0.0%": 0.603,
-        "0.1%": 0.9155,
-        "1.0%": 3.728,
-        "5.0%": 16.228
+        "0.1%": 0.9161,
+        "1.0%": 3.734,
+        "5.0%": 16.258
       }
     },
     {
@@ -95,17 +95,17 @@
       "expected_log2_rounds": 14,
       "arbiter_steps_executed": 1,
       "arbiter_work_fraction": 6.1e-05,
-      "trace_commit_p50_ms": 127.904,
-      "trace_steps_per_sec": 128096.5,
-      "dispute_p50_ms": 1.342,
-      "dispute_p95_ms": 1.374,
-      "dispute_p99_ms": 1.377,
+      "trace_commit_p50_ms": 132.106,
+      "trace_steps_per_sec": 124021.8,
+      "dispute_p50_ms": 1.691,
+      "dispute_p95_ms": 1.86,
+      "dispute_p99_ms": 1.893,
       "full_reexec_usd_per_m_tokens": 1.2,
       "optimistic_usd_per_m_tokens_by_challenge_rate": {
         "0.0%": 0.603,
-        "0.1%": 0.6811,
-        "1.0%": 1.3843,
-        "5.0%": 4.5093
+        "0.1%": 0.6817,
+        "1.0%": 1.3903,
+        "5.0%": 4.5393
       }
     }
   ],

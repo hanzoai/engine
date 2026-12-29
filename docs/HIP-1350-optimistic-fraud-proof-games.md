@@ -13,9 +13,9 @@
 **Hypothesis:** Interactive binary-search bisection over chained, Merkle-committed fixed-point execution checkpoints locates any single-step or multi-step injected operator fault in $O(log_2 N)$ rounds and $O(1)$ arbiter single-step re-execution, achieving 100% fault detection under the declared threat model while reducing verification cost versus full re-execution when receipts are batched across $ge 64	ext{--}256$ tokens and dispute rates stay below the gas-amortization threshold.
 
 **Verdict:** **Confirmed with an important batching boundary condition.**
-- **Trust & Correctness:** 9/9 adversarial scenarios and 10/10 unit/concurrency tests pass (`100%` fault detection across first/mid/last/multi-step faults; `100%` rejection of malicious false challenges, mid-game prover equivocation, late challenges, and prover/challenger deadline stalls).
+- **Trust & Correctness:** 9/9 adversarial scenarios and 16/16 unit/concurrency tests pass (`100%` fault detection across first/mid/last/multi-step faults; `100%` rejection of malicious false challenges, mid-game prover equivocation, late challenges, and prover/challenger deadline stalls).
 - **Critical Design Finding (Chained Checkpoints):** Unchained state hashes can suffer *re-convergence masking* when a 1-ULP fault is truncated by downstream integer division (e.g., `RMS_NORM`), breaking binary-search monotonicity. Chaining `chain_{i+1} = SHA256(chain_i || state_hash_{i+1})` inside each Merkle leaf makes checkpoint agreement strictly monotonic and guarantees exact localization of the earliest divergent step while keeping arbiter work at exactly **1 step**.
-- **Cost Boundary Finding:** At `$0.60/M` base inference cost and `$0.02` per on-chain dispute settlement, optimistic verification cuts cost by **49.75%** uncontested (`$0.603/M` vs `$1.20/M` full re-execution) and **43.2%** at `0.1%` challenge rate for 256-token receipts (`$0.681/M`), **but loses to full re-execution** on tiny 1–16 token receipts under nonzero challenge rates unless receipts batch multiple requests or settle on sub-cent L2 rails.
+- **Cost Boundary Finding:** At `$0.60/M` base inference cost and `$0.02` per on-chain dispute settlement, optimistic verification cuts cost by **49.75%** uncontested (`$0.603/M` vs `$1.20/M` full re-execution) and **43.2%** at `0.1%` challenge rate for 256-token receipts (`$0.682/M`), **but loses to full re-execution** on tiny 1–16 token receipts under nonzero challenge rates unless receipts batch multiple requests or settle on sub-cent L2 rails.
 
 ---
 
@@ -25,6 +25,8 @@ To avoid building an isolated AI stack (HIP-1350 Rule 1 & Rule 2), the protocol 
 
 - **Hanzo Engine (`Zen`):** Emits deterministic fixed-point (Q16.16) step checkpoints when deterministic profile mode is requested and builds a domain-separated SHA-256 Merkle tree over `H_0 .. H_N`.
 - **Enso Routing / Visor / VFS:** Routes optimistic receipts and stores full trace checkpoints in content-addressed VFS/S3 only during the challenge window (`challenge_window_s`); any independent verifier can fetch or recompute traces without Hanzo-operated services.
+- **Trusted Dispute Terms:** The arbiter reads the admission time, challenge window, and prover bond from its own ProtocolPolicy (defaults: 300 seconds and 25 USD). The corresponding fields copied into a prover's receipt are informational and do not control disputes or settlement.
+- **Output Binding:** Receipts carry output_ids_sha256, encoded like Hanzo Engine's response identity digest. Each checkpoint commits to the accumulated output tokens, and the arbiter verifies the returned token IDs against the committed final checkpoint.
 - **Independent Arbiter:** Verifies Merkle inclusion proofs during `ceil(log2 N)` bisection rounds with strict per-turn deadlines (`turn_deadline_s`) and executes exactly **one** `step_transition(program, lo, S_lo)` at convergence (`hi - lo == 1`).
 
 ---
@@ -43,23 +45,23 @@ python3 scripts/bench_optimistic_fraud_proof.py --trials 5 --out docs/benchmarks
 
 | Steps ($N$) | Tokens | Bisection Rounds | Arbiter Steps | Arbiter Work Fraction | Trace+Commit p50 (ms) | Throughput (steps/s) | Dispute p50 (ms) | Dispute p99 (ms) |
 |---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| 64 | 1 | 6 | 1 | 1.5625% | 0.786 | 81,390.5 | 0.160 | 0.171 |
-| 256 | 4 | 8 | 1 | 0.3906% | 1.764 | 145,089.1 | 0.143 | 0.154 |
-| 1,024 | 16 | 10 | 1 | 0.0977% | 7.241 | 141,414.9 | 0.225 | 0.356 |
-| 4,096 | 64 | 12 | 1 | 0.0244% | 31.334 | 130,721.7 | 0.460 | 0.496 |
-| 16,384 | 256 | 14 | 1 | 0.0061% | 127.904 | 128,096.5 | 1.342 | 1.377 |
+| 64 | 1 | 6 | 1 | 1.5625% | 0.500 | 128,075.6 | 0.120 | 0.161 |
+| 256 | 4 | 8 | 1 | 0.3906% | 1.954 | 131,040.7 | 0.175 | 0.183 |
+| 1,024 | 16 | 10 | 1 | 0.0977% | 7.729 | 132,487.5 | 0.281 | 0.300 |
+| 4,096 | 64 | 12 | 1 | 0.0244% | 31.409 | 130,407.6 | 0.566 | 0.603 |
+| 16,384 | 256 | 14 | 1 | 0.0061% | 132.106 | 124,021.8 | 1.691 | 1.893 |
 
 ### 3.2 Cost ($/M Useful Tokens) vs. Full Re-Execution
 
-Model assumptions: `base_inference = $0.60 / 1M tokens`, full re-execution = `2.0x` (`$1.20 / 1M tokens`), Merkle commitment overhead = `0.5%`, arbiter settlement gas = `$0.02 / dispute`.
+Model assumptions: `base_inference = $0.60 / 1M tokens`, full re-execution = `2.0x` (`$1.20 / 1M tokens`), Merkle commitment overhead = `0.5%`, arbiter settlement gas = `$0.02 / dispute`. Each challenged receipt adds one full challenger replay and one arbiter step: optimistic = base * (1 + 0.005 + p_challenge * (1 + 1/N)) + p_challenge * gas per 1M tokens.
 
 | Receipt Size (Tokens) | Full Re-Exec ($/M) | Optimistic 0.0% ($/M) | Optimistic 0.1% ($/M) | Optimistic 1.0% ($/M) | Optimistic 5.0% ($/M) |
 |---:|---:|---:|---:|---:|---:|
-| 1 | 1.2000 | 0.6030 | 20.6030 | 200.6031 | 1000.6035 |
-| 4 | 1.2000 | 0.6030 | 5.6030 | 50.6030 | 250.6031 |
-| 16 | 1.2000 | 0.6030 | 1.8530 | 13.1030 | 63.1030 |
-| 64 | 1.2000 | 0.6030 | 0.9155 | 3.7280 | 16.2280 |
-| 256 | 1.2000 | 0.6030 | 0.6811 | 1.3843 | 4.5093 |
+| 1 | 1.2000 | 0.6030 | 20.6036 | 200.6091 | 1000.6335 |
+| 4 | 1.2000 | 0.6030 | 5.6036 | 50.6090 | 250.6331 |
+| 16 | 1.2000 | 0.6030 | 1.8536 | 13.1090 | 63.1330 |
+| 64 | 1.2000 | 0.6030 | 0.9161 | 3.7340 | 16.2580 |
+| 256 | 1.2000 | 0.6030 | 0.6817 | 1.3903 | 4.5393 |
 
 ### 3.3 Trust & Adversarial Matrix (N = 1,024)
 
@@ -80,7 +82,7 @@ Model assumptions: `base_inference = $0.60 / 1M tokens`, full re-execution = `2.
 ## 4. Five-Axis Evaluation
 
 1. **Cost:** Up to **49.75% cheaper** than full re-execution in the uncontested regime (`$0.603/M` vs `$1.20/M`), provided receipts batch at least `64–256` tokens to amortize dispute gas.
-2. **Performance:** Zero TTFT penalty on streaming tokens when Merkle hashing is pipelined asynchronously per chunk; interactive bisection completes in `0.16–1.38 ms` wall time (excluding network/block-time round-trip).
+2. **Performance:** Zero TTFT penalty on streaming tokens when Merkle hashing is pipelined asynchronously per chunk; interactive bisection completes in `0.12–1.69 ms` wall time (excluding network/block-time round-trip).
 3. **Trust:** `100%` detection of injected single/multi-step faults and prover equivocation under a **1-of-N honest challenger** economic assumption (not cryptographic zero-knowledge proof). Malicious/griefing challengers lose their `$10` bond to the honest prover on false challenges or timeouts.
 4. **Decentralization:** `100%` of trace generation, Merkle commitment, bisection, and single-step arbitration execute independently without any Hanzo-operated infrastructure.
 5. **Sovereignty:** All `hip1350/v1` receipts, Merkle proofs, and replay inputs are self-contained JSON artifacts exportable and verifiable by any third-party implementation.
