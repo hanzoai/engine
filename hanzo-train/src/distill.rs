@@ -385,7 +385,7 @@ pub fn run_logit_kl_with_clients(
     let initial_loss = loss_history.first().copied();
     let final_loss = loss_history.last().copied().unwrap_or(0.0);
 
-    let adapter = student.save_weights_and_get_sampling_client(cfg.out.join("adapter"))?;
+    let (adapter, receipt) = student.save_weights_with_receipt(cfg.out.join("adapter"), None, None)?;
     if let Some(delta_path) = &cfg.export_delta {
         let written = student.save_dense_delta(delta_path)?;
         tracing::info!(delta = %written.display(), "exported dense FP32 delta safetensors");
@@ -422,6 +422,7 @@ pub fn run_logit_kl_with_clients(
             final_loss,
             loss_history,
             sample,
+            receipt,
         },
     })
 }
@@ -684,6 +685,7 @@ mod tests {
             weights: Weights::new(m, dtype, dev.clone()),
             bos_token_id: Some(1),
             eos_token_id: Some(2),
+            base_model_sha256: "0".repeat(64),
         };
         let lora = LoraConfig {
             rank: 8,

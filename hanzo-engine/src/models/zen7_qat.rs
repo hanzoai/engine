@@ -4308,6 +4308,12 @@ pub fn run_growth_child_training_loop(
         final_ce_loss,
         final_kl_loss,
         total_trust_region_clamps: 0,
+        dense_trust_region_clamps: 0,
+        routed_trust_region_clamps: 0,
+        peak_lr: schedule.peak,
+        peak_routed_lr: schedule.peak,
+        kl_only_steps_applied: 0,
+        kl_only_steps_skipped: 0,
         elapsed_secs: t_start.elapsed().as_secs_f64(),
     };
 
@@ -4367,7 +4373,11 @@ fn run_recover_growth_pilot(args: &RecoverArgs) -> Result<()> {
         None => 0,
     };
 
-    let examples = load_teacher_cache_for_start_layer(&args.teacher_cache, args.from_hidden_layer)?;
+    let teacher_cache = args
+        .teacher_cache
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("missing --teacher-cache"))?;
+    let examples = load_teacher_cache_for_start_layer(teacher_cache, args.from_hidden_layer)?;
     let num_experts = if args.student.is_dir() {
         let cfg_raw = fs::read_to_string(args.student.join("config.json"))?;
         let cfg: Zen7Config = serde_json::from_str(&cfg_raw)?;

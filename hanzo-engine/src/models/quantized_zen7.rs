@@ -1103,10 +1103,7 @@ impl ModelWeights {
         } else {
             // Partial-layer mode consumes cached H_{start_layer - 1} directly; skip loading the
             // 1.02 GB vocab embedding table while preserving `hidden_size` metadata.
-            TokenEmbedding::dense(
-                Tensor::zeros((1, text.hidden_size), dtype, &device)?,
-                text.hidden_size,
-            )
+            Tensor::zeros((1, text.hidden_size), dtype, &device)?
         };
         let (output, head): (Arc<dyn QuantMethod>, Option<Mixer>) = if load_head {
             let lm_head_vb = if vb.pp("lm_head").contains_tensor("weight")

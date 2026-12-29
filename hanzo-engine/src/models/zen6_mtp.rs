@@ -268,7 +268,7 @@ pub(crate) fn load_safetensors_head(model: &Model, path: &Path) -> Result<HeadFi
         || vb.contains_tensor("language_model.model.embed_tokens.weight")
         || vb.contains_tensor("model.embed_tokens.weight")
     {
-        Zen6Config::is_mlx_folded(&vb, Zen6Config::prefix(&vb))
+        Zen6Config::is_mlx_folded(&vb, Zen6Config::prefix_for_layer(&vb, 0))
     } else {
         model.mlx_folded
     };

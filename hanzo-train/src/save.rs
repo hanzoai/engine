@@ -223,11 +223,13 @@ mod tests {
             a,
             b,
             scale: 2.0,
+            base_frob: 1.0,
         };
         let lora = LoraConfig {
             rank,
             alpha: 8.0,
             target_modules: vec!["q_proj".into()],
+            ..LoraConfig::default()
         };
 
         let dir = tempfile::tempdir().unwrap();

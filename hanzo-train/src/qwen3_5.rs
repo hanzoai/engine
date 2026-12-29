@@ -1178,6 +1178,7 @@ mod tests {
             weights: Weights::new(m, dtype, dev.clone()),
             bos_token_id: Some(1),
             eos_token_id: Some(2),
+            base_model_sha256: "0".repeat(64),
         };
         // FFN-only Ternary PTQ1_0 QAT (exact Zen 6 Nano FFN-ternary + Q8_0-protected recipe!)
         let lora = LoraConfig {
@@ -1396,6 +1397,7 @@ mod tests {
             weights: Weights::new(m, dtype, dev.clone()),
             bos_token_id: Some(1),
             eos_token_id: Some(2),
+            base_model_sha256: "0".repeat(64),
         };
         let lora = LoraConfig {
             rank: 4,

@@ -721,6 +721,11 @@ mod tests {
             linear_num_key_heads: None,
             linear_num_value_heads: None,
             linear_value_head_dim: None,
+            num_experts: None,
+            num_experts_per_tok: None,
+            moe_intermediate_size: None,
+            shared_expert_intermediate_size: None,
+            norm_topk_prob: None,
         };
         let mut m: HashMap<String, Tensor> = HashMap::new();
         m.insert(
@@ -764,6 +769,7 @@ mod tests {
             weights: Weights::new(m, dtype, dev.clone()),
             bos_token_id: Some(1),
             eos_token_id: Some(2),
+            base_model_sha256: "0".repeat(64),
         };
         let lora = LoraConfig {
             rank: 4,

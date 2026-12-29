@@ -2582,6 +2582,7 @@ impl FusedMoe {
             &weights,
             Some(&shared),
             adapter,
+            None,
         )?;
         let ffn_out = out
             .reshape((batch, seq_len, hidden_dim))?
