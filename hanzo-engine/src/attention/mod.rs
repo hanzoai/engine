@@ -64,9 +64,8 @@ use decode_fast::{vk_sdpa_graph, vulkan_decode_attn};
 
 pub(crate) use backends::lsa::{
     attend_lsa_graph, current_lsa_graph_context, enter_lsa_graph_context, evict_paged_lsa,
-    lsa_config_gen, prepare_paged_lsa_decode, rollback_paged_lsa, snapshot_paged_lsa_layers,
-    LsaGraphContext, LsaGraphContextGuard, LsaGraphEligibility, LsaGraphPins, LsaLayerGraphPlan,
-    LsaPinnedLayer,
+    lsa_config_gen, prepare_paged_lsa_decode, rollback_paged_lsa, LsaGraphContext,
+    LsaGraphContextGuard, LsaGraphEligibility, LsaGraphPins, LsaLayerGraphPlan, LsaPinnedLayer,
 };
 pub use backends::lsa::{
     build_buckets, build_hierarchy, build_shapes, lsa_sdpa, paged_lsa_sdpa, pca_projections,

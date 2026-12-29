@@ -295,8 +295,8 @@ pub(crate) fn drain_paged_lsa_ops() {
                         });
                     } else {
                         for (&(_, b0), entry) in pool.iter_mut() {
-                            if b0 == block_0 {
-                                let _ = entry.session.truncate(keep_len);
+                            if b0 == block_0 && entry.session.truncate(keep_len).is_err() {
+                                entry.session.reset();
                             }
                         }
                     }
@@ -1800,6 +1800,11 @@ fn top_k_indices_last_dim_with_meta(
         }
         return Tensor::from_vec(flat, (rows, k), dev);
     }
+    if meta_var.is_some() {
+        hanzo_ml::bail!(
+            "top_k_indices_last_dim_with_meta: refusing tiled/arange fallback during graph capture (cols={cur_cols}, k={k})"
+        );
+    }
 
     let mut cur_scores = scores.contiguous()?;
     let mut cur_idx = Tensor::arange(0u32, cur_cols as u32, dev)?
@@ -2336,18 +2341,27 @@ impl LsaGpuSessionCache {
         let buckets_per_block = (w / bucket_size).max(1);
         let keep_m = keep_blocks * buckets_per_block;
 
-        if let Some(t) = self.closed_k_buckets.take() {
-            self.closed_k_buckets = Some(t.narrow(1, 0, keep_m)?.contiguous()?);
-        }
-        if let Some(t) = self.closed_v_buckets.take() {
-            self.closed_v_buckets = Some(t.narrow(1, 0, keep_m)?.contiguous()?);
-        }
-        if let Some(t) = self.centroids.take() {
-            self.centroids = Some(t.narrow(1, 0, keep_m)?.contiguous()?);
-        }
-        if let Some(t) = self.sink_bias.take() {
-            self.sink_bias = Some(t.narrow(0, 0, keep_m)?.contiguous()?);
-        }
+        let next_k = match self.closed_k_buckets.as_ref() {
+            Some(t) => Some(t.narrow(1, 0, keep_m)?.contiguous()?),
+            None => None,
+        };
+        let next_v = match self.closed_v_buckets.as_ref() {
+            Some(t) => Some(t.narrow(1, 0, keep_m)?.contiguous()?),
+            None => None,
+        };
+        let next_c = match self.centroids.as_ref() {
+            Some(t) => Some(t.narrow(1, 0, keep_m)?.contiguous()?),
+            None => None,
+        };
+        let next_b = match self.sink_bias.as_ref() {
+            Some(t) => Some(t.narrow(0, 0, keep_m)?.contiguous()?),
+            None => None,
+        };
+
+        self.closed_k_buckets = next_k;
+        self.closed_v_buckets = next_v;
+        self.centroids = next_c;
+        self.sink_bias = next_b;
         self.clustered_blocks = keep_blocks;
         self.bump_state_gen();
         Ok(())
@@ -2822,10 +2836,12 @@ pub(crate) struct LsaLayerGraphPlan {
     pub d_v: usize,
 }
 
-/// Pinned immutable snapshot of one layer's closed bucket tensors for graph warmup/capture.
+/// Pinned immutable snapshot of one layer's closed bucket tensors and effective config
+/// for graph warmup and capture.
 #[derive(Clone, Debug)]
 pub(crate) struct LsaPinnedLayer {
     pub plan: LsaLayerGraphPlan,
+    pub eff_cfg: LsaConfig,
     pub closed_k_buckets: Tensor,
     pub closed_v_buckets: Tensor,
     pub centroids: Tensor,
@@ -2843,6 +2859,7 @@ pub(crate) enum LsaGraphEligibility {
         tail_valid_len: usize,
         tail_cap: usize,
         pins: LsaGraphPins,
+        layers: Arc<HashMap<usize, LsaPinnedLayer>>,
     },
     Ineligible(DecodeGraphFallbackReason),
 }
@@ -3040,6 +3057,7 @@ fn inspect_paged_lsa_layer(
                 d_h,
                 d_v,
             },
+            eff_cfg: eff_cfg.clone(),
             closed_k_buckets: k_store.clone(),
             closed_v_buckets: v_store.clone(),
             centroids: centroids.clone(),
@@ -3051,8 +3069,10 @@ fn inspect_paged_lsa_layer(
     ))
 }
 
-/// Host-side eligibility check and pin collection for steady-state single-token LSA decode graphs.
-/// Runs strictly outside CUDA stream capture and never mutates any session state.
+/// Host-side eligibility check and pin/layer snapshot collection for steady-state single-token
+/// LSA decode graphs. Runs strictly outside CUDA stream capture; calls `settle()` first to
+/// drain any deferred rollbacks/evictions or stale config generations, then snapshots pins and
+/// per-layer bucket tensors under a single read lock.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn prepare_paged_lsa_decode(
     kv_cache: &[(Tensor, Tensor)],
@@ -3118,6 +3138,7 @@ fn prepare_paged_lsa_decode_with_topk_probe(
     let mut common_tail: Option<(usize, usize, usize)> = None;
     let mut sessions = Vec::with_capacity(kv_cache.len());
     let mut tensors = Vec::with_capacity(kv_cache.len() * 4);
+    let mut layers = HashMap::with_capacity(kv_cache.len());
     let mut matched = 0usize;
 
     for (k_cache, _) in kv_cache {
@@ -3163,10 +3184,11 @@ fn prepare_paged_lsa_decode_with_topk_probe(
         fnv1a_mix(&mut sig, p.d_v as u64);
 
         sessions.push((p.state_gen.clone(), p.captured_gen));
-        tensors.push(pinned.closed_k_buckets);
-        tensors.push(pinned.closed_v_buckets);
-        tensors.push(pinned.centroids);
-        tensors.push(pinned.sink_bias);
+        tensors.push(pinned.closed_k_buckets.clone());
+        tensors.push(pinned.closed_v_buckets.clone());
+        tensors.push(pinned.centroids.clone());
+        tensors.push(pinned.sink_bias.clone());
+        layers.insert(layer_key, pinned);
     }
 
     if matched == 0 {
@@ -3190,75 +3212,8 @@ fn prepare_paged_lsa_decode_with_topk_probe(
             sessions,
             tensors,
         },
+        layers: Arc::new(layers),
     }
-}
-
-/// Snapshot pinned per-layer bucket tensors for constructing an [`LsaGraphContext`].
-pub(crate) fn snapshot_paged_lsa_layers(
-    kv_cache: &[(Tensor, Tensor)],
-    block_0: usize,
-    kv_len: usize,
-    q_offset: usize,
-    lsa_cfg: &LsaConfig,
-) -> Option<HashMap<usize, LsaPinnedLayer>> {
-    let pool = global_paged_session_pool().read().ok()?;
-    let mut out = HashMap::new();
-    for (k_cache, _) in kv_cache {
-        let layer_key = tensor_storage_key(k_cache);
-        let Some(entry) = pool.get(&(layer_key, block_0)) else {
-            continue;
-        };
-        let in_flight = q_offset > 0 && entry.session.clustered_blocks > 0;
-        let eff_cfg = if in_flight {
-            &entry.session.config
-        } else {
-            lsa_cfg
-        };
-        let w = eff_cfg.window_size.max(16);
-        let bucket_size = eff_cfg.bucket_size.max(1).min(w);
-        let buckets_per_block = (w / bucket_size).max(1);
-        let win_start = (q_offset.saturating_sub(w) / w) * w;
-        let valid_blocks = (win_start / w).min(entry.session.clustered_blocks);
-        let valid_m = valid_blocks * buckets_per_block;
-        let (eff_p, eff_k) =
-            budget_at(q_offset, eff_cfg.top_p, eff_cfg.top_k, eff_cfg.early_budget);
-        let sink_buckets = eff_cfg.sink_size.div_ceil(bucket_size).min(valid_m);
-        let max_buckets_by_k = (eff_k / bucket_size).max(1);
-        let take = eff_p.min(max_buckets_by_k).max(sink_buckets).min(valid_m);
-        let (k_store, v_store, centroids, sink_bias) = (
-            entry.session.closed_k_buckets.as_ref()?.clone(),
-            entry.session.closed_v_buckets.as_ref()?.clone(),
-            entry.session.centroids.as_ref()?.clone(),
-            entry.session.sink_bias.as_ref()?.clone(),
-        );
-        let (h_kv, _, k_stride) = k_store.dims3().ok()?;
-        let (_, _, v_stride) = v_store.dims3().ok()?;
-        if k_stride % bucket_size != 0 || v_stride % bucket_size != 0 || kv_len == 0 {
-            return None;
-        }
-        out.insert(
-            layer_key,
-            LsaPinnedLayer {
-                plan: LsaLayerGraphPlan {
-                    layer_key,
-                    session_id: entry.session_id,
-                    state_gen: entry.session.state_gen(),
-                    captured_gen: entry.session.current_state_gen(),
-                    closed_blocks: entry.session.clustered_blocks,
-                    valid_m,
-                    take,
-                    h_kv,
-                    d_h: k_stride / bucket_size,
-                    d_v: v_stride / bucket_size,
-                },
-                closed_k_buckets: k_store,
-                closed_v_buckets: v_store,
-                centroids,
-                sink_bias,
-            },
-        );
-    }
-    Some(out)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3268,9 +3223,18 @@ fn compute_lsa_graph_selection_and_probs(
     tail_mask: &Tensor,
     topk_meta: &Tensor,
     sdpa_params: &SdpaParams,
-    lsa_cfg: &LsaConfig,
+    _lsa_cfg: &LsaConfig,
     layer_key: usize,
-) -> Result<(LsaPinnedLayer, Tensor, Tensor, usize, usize, usize, usize)> {
+) -> Result<(
+    LsaPinnedLayer,
+    Tensor,
+    Tensor,
+    Tensor,
+    usize,
+    usize,
+    usize,
+    usize,
+)> {
     let ctx = current_lsa_graph_context()
         .ok_or_else(|| Error::msg("attend_lsa_graph called without active LsaGraphContext"))?;
     let pinned = ctx
@@ -3304,8 +3268,9 @@ fn compute_lsa_graph_selection_and_probs(
         hanzo_ml::bail!("attend_lsa_graph cannot execute with host-offloaded LSA buckets");
     }
 
-    let w = lsa_cfg.window_size.max(16);
-    let bucket_size = lsa_cfg.bucket_size.max(1).min(w);
+    let eff_cfg = &pinned.eff_cfg;
+    let w = eff_cfg.window_size.max(16);
+    let bucket_size = eff_cfg.bucket_size.max(1).min(w);
     let valid_m = pinned.plan.valid_m;
     let take = pinned.plan.take;
     let m_long = take * bucket_size;
@@ -3314,7 +3279,7 @@ fn compute_lsa_graph_selection_and_probs(
     let c_valid_t = pinned.centroids.narrow(1, 0, valid_m)?.squeeze(0)?.t()?;
     let b_valid = pinned.sink_bias.narrow(0, 0, valid_m)?;
 
-    let q_free = position_free(q, lsa_cfg.rotary_dim, lsa_cfg.rotary_layout)?;
+    let q_free = position_free(q, eff_cfg.rotary_dim, eff_cfg.rotary_layout)?;
     let d_free = q_free.dim(3)?;
     let q_vecs = q_free
         .squeeze(0)?
@@ -3360,10 +3325,22 @@ fn compute_lsa_graph_selection_and_probs(
         .reshape((1, h_q, 1, tail_cap))?
         .to_dtype(DType::F32)?
         .broadcast_add(&tail_mask_f32)?;
-    let att_masked = Tensor::cat(&[&att_long_f32, &att_tail_f32], 3)?;
-    let probs_f32 = hanzo_nn::ops::softmax_last_dim(&att_masked)?;
 
-    Ok((pinned, idx, probs_f32, h_q, h_kv, m_long, tail_cap))
+    // Two-part max-shifted softmax over (long, tail) avoids Tensor::cat and
+    // narrow().contiguous() during CUDA stream capture while keeping masked
+    // tail positions at exp(-inf) = 0.0.
+    let m = att_long_f32
+        .max_keepdim(3)?
+        .maximum(&att_tail_f32.max_keepdim(3)?)?;
+    let e_long = att_long_f32.broadcast_sub(&m)?.exp()?;
+    let e_tail = att_tail_f32.broadcast_sub(&m)?.exp()?;
+    let denom = (e_long.sum_keepdim(3)? + e_tail.sum_keepdim(3)?)?;
+    let p_long_f32 = e_long.broadcast_div(&denom)?;
+    let p_tail_f32 = e_tail.broadcast_div(&denom)?;
+
+    Ok((
+        pinned, idx, p_long_f32, p_tail_f32, h_q, h_kv, m_long, tail_cap,
+    ))
 }
 
 #[cfg(test)]
@@ -3375,8 +3352,8 @@ fn compute_lsa_graph_probs(
     sdpa_params: &SdpaParams,
     lsa_cfg: &LsaConfig,
     layer_key: usize,
-) -> Result<Tensor> {
-    let (_, _, probs_f32, _, _, _, _) = compute_lsa_graph_selection_and_probs(
+) -> Result<(Tensor, Tensor)> {
+    let (_, _, p_long_f32, p_tail_f32, _, _, _, _) = compute_lsa_graph_selection_and_probs(
         q,
         k_tail,
         tail_mask,
@@ -3385,12 +3362,13 @@ fn compute_lsa_graph_probs(
         lsa_cfg,
         layer_key,
     )?;
-    Ok(probs_f32)
+    Ok((p_long_f32, p_tail_f32))
 }
 
 /// Device-only single-token LSA attention path safe for CUDA stream capture and replay.
 /// Consumes pre-allocated tail buffers, persistent `tail_mask` and `topk_meta`, and pinned
-/// bucket snapshots from the active thread-local [`LsaGraphContext`].
+/// bucket snapshots (including the pinned session's effective config) from the active
+/// thread-local [`LsaGraphContext`].
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn attend_lsa_graph(
     q: &Tensor,
@@ -3403,7 +3381,7 @@ pub(crate) fn attend_lsa_graph(
     layer_key: usize,
 ) -> Result<Tensor> {
     let dtype = q.dtype();
-    let (pinned, idx, probs_f32, h_q, h_kv, m_long, tail_cap) =
+    let (pinned, idx, p_long_f32, p_tail_f32, h_q, h_kv, m_long, tail_cap) =
         compute_lsa_graph_selection_and_probs(
             q,
             k_tail,
@@ -3427,11 +3405,12 @@ pub(crate) fn attend_lsa_graph(
         .index_select(&idx, 1)?
         .reshape((1, h_kv, m_long, d_v))?;
 
-    let probs = probs_f32
+    let p_long = p_long_f32
         .to_dtype(dtype)?
-        .reshape((1, h_kv, group_size, m_long + tail_cap))?;
-    let p_long = probs.narrow(3, 0, m_long)?.contiguous()?;
-    let p_tail = probs.narrow(3, m_long, tail_cap)?.contiguous()?;
+        .reshape((1, h_kv, group_size, m_long))?;
+    let p_tail = p_tail_f32
+        .to_dtype(dtype)?
+        .reshape((1, h_kv, group_size, tail_cap))?;
     (MatMul.matmul(&p_long, &v_long)? + MatMul.matmul(&p_tail, v_tail)?)?.reshape((1, h_q, 1, d_v))
 }
 
@@ -5578,6 +5557,11 @@ mod tests {
             )
         ));
 
+        // Confirm meta_var.is_some() refuses the tiled/arange fallback when cols > 4096.
+        let wide_scores = Tensor::zeros((1, 4097), DType::F32, &device)?;
+        let wide_meta = Tensor::from_vec(vec![4097u32, 0, 0], (3,), &device)?;
+        assert!(top_k_indices_last_dim_with_meta(&wide_scores, 64, Some(&wide_meta)).is_err());
+
         evict_paged_lsa(b0);
         drain_paged_lsa_ops();
         Ok(())
@@ -5654,7 +5638,7 @@ mod tests {
                     if kv_len == 4 * w {
                         continue;
                     }
-                    let (config_gen, tail_start, tail_valid_len, tail_cap) =
+                    let (config_gen, tail_start, tail_valid_len, tail_cap, layers) =
                         match prepare_paged_lsa_decode(
                             &kv_cache,
                             Some(bt),
@@ -5669,12 +5653,11 @@ mod tests {
                                 tail_start,
                                 tail_valid_len,
                                 tail_cap,
+                                layers,
                                 ..
-                            } => (config_gen, tail_start, tail_valid_len, tail_cap),
+                            } => (config_gen, tail_start, tail_valid_len, tail_cap, layers),
                             other => panic!("expected Eligible at kv_len={kv_len}, got {other:?}"),
                         };
-                    let layers = snapshot_paged_lsa_layers(&kv_cache, b0, kv_len, q_offset, &cfg)
-                        .expect("snapshot layers");
                     let valid_m = layers.get(&layer_key).unwrap().plan.valid_m;
                     let topk_meta = Tensor::from_vec(vec![valid_m as u32, 0, 0], (3,), &device)?;
                     let tail_step = Tensor::from_vec(
@@ -5711,9 +5694,15 @@ mod tests {
                         tail_mask: tail_mask.clone(),
                         topk_meta: topk_meta.clone(),
                         tail_scratch: Arc::new(HashMap::new()),
-                        layers: Arc::new(layers),
+                        layers,
                     });
 
+                    // Verify caller-supplied lsa_cfg cannot override pinned.eff_cfg.
+                    let wrong_cfg = LsaConfig {
+                        rotary_dim: 8,
+                        bucket_size: 4,
+                        ..cfg.clone()
+                    };
                     let graph_out = attend_lsa_graph(
                         &q_tok,
                         &k_tail,
@@ -5721,7 +5710,7 @@ mod tests {
                         &tail_mask,
                         &topk_meta,
                         &sdpa_params,
-                        &cfg,
+                        &wrong_cfg,
                         layer_key,
                     )?;
                     let max_err = graph_out
@@ -5735,9 +5724,10 @@ mod tests {
                         "attend_lsa_graph parity failed (dev={device:?}, dtype={dtype:?}, kv_len={kv_len}, softcap={softcap:?}): max_err={max_err}"
                     );
 
-                    // Assert masked positions [tail_valid_len..tail_cap] have exact 0.0 attention weight.
+                    // Assert two-part max-shifted softmax matches standard softmax numerically
+                    // and assigns exact 0.0 attention weight to masked positions [tail_valid_len..tail_cap].
                     if pad > 0 {
-                        let probs = compute_lsa_graph_probs(
+                        let (p_long, p_tail) = compute_lsa_graph_probs(
                             &q_tok,
                             &k_tail,
                             &tail_mask,
@@ -5746,9 +5736,17 @@ mod tests {
                             &cfg,
                             layer_key,
                         )?;
-                        let m_long = probs.dim(3)? - tail_cap;
-                        let padded_weights = probs
-                            .narrow(3, m_long + tail_valid_len, pad)?
+                        let row_sum = (p_long.sum_keepdim(3)? + p_tail.sum_keepdim(3)?)?
+                            .sub(&Tensor::ones((1, h_q, 1, 1), DType::F32, &device)?)?
+                            .abs()?
+                            .max_all()?
+                            .to_scalar::<f32>()?;
+                        assert!(
+                            row_sum < 1e-5,
+                            "two-part softmax row sum drifted from 1.0 by {row_sum}"
+                        );
+                        let padded_weights = p_tail
+                            .narrow(3, tail_valid_len, pad)?
                             .to_dtype(DType::F32)?
                             .flatten_all()?
                             .to_vec1::<f32>()?;
