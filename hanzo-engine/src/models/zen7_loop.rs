@@ -36,7 +36,7 @@ use sha2::{Digest, Sha256};
 
 use crate::models::zen7_gate::{TokenGateConfig, TokenGates};
 use crate::models::zen7_share::{KvShare, Share};
-use crate::recurrence::{rms_match, Mixer, RMS_EPS};
+use crate::recurrence::{rms_match, Mixer, PrefixRegisterConfig, RMS_EPS};
 
 const PREFIX: &str = "zen7_loop.";
 const OPEN_CHANNEL: &str = "zen7_loop.open_channel.";
@@ -73,6 +73,10 @@ pub(crate) struct LoopConfig {
     /// Passes `p >= 1` take pass 0's sparse selection.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) index_reuse: bool,
+    /// Optional virtual-prefix KV register configuration (`[BOS, z_1..z_M, x_2..x_T]`).
+    /// Omitted in legacy checkpoints (`None`), preserving bit-exact backward compatibility.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) prefix_register: Option<PrefixRegisterConfig>,
 }
 
 fn rms_match_mode() -> String {
@@ -237,6 +241,9 @@ impl LoopConfig {
             gate.check(shape.hidden)?;
         }
         Share::new(self.kv_share, self.index_reuse)?;
+        if let Some(ref pr) = self.prefix_register {
+            pr.validate()?;
+        }
         Ok(())
     }
 }
@@ -328,6 +335,7 @@ pub(crate) fn default_zen7_35b_config(weights_file: String) -> LoopConfig {
         token_gate: None,
         kv_share: None,
         index_reuse: false,
+        prefix_register: None,
     }
 }
 
@@ -630,6 +638,31 @@ impl Zen7Loop {
 
     pub(crate) fn span(&self) -> (usize, usize) {
         (self.cfg.core_start, self.cfg.core_end)
+    }
+
+    /// Checkpoint-configured [`PrefixRegisterConfig`], when present in `config.json["zen7_loop"]`.
+    #[allow(dead_code)]
+    pub fn prefix_register_config(&self) -> Option<&PrefixRegisterConfig> {
+        self.cfg.prefix_register.as_ref()
+    }
+
+    /// Resolve the active [`PrefixRegisterConfig`] for this loop checkpoint, preferring explicit
+    /// checkpoint settings and otherwise autotuning from model hidden width, vocabulary size, and
+    /// trained pass depth.
+    #[allow(dead_code)]
+    pub fn resolved_prefix_register(
+        &self,
+        vocab_size: usize,
+        is_hybrid_recurrent: bool,
+    ) -> PrefixRegisterConfig {
+        self.cfg.prefix_register.clone().unwrap_or_else(|| {
+            PrefixRegisterConfig::autotune(
+                self.shape.hidden,
+                vocab_size,
+                self.cfg.num_passes,
+                is_hybrid_recurrent,
+            )
+        })
     }
 
     /// Number of decoder layers inside the looped core span (`core_end - core_start`).
@@ -1338,6 +1371,7 @@ pub(crate) mod tests {
             token_gate: None,
             kv_share: None,
             index_reuse: false,
+            prefix_register: None,
         }
     }
 
@@ -2085,5 +2119,52 @@ pub(crate) mod tests {
         assert!(!outcome_accept.telemetry.fell_back_to_baseline);
         assert!(outcome_accept.telemetry.answer_changed);
         assert_eq!(outcome_accept.telemetry.improved_scored_check, Some(true));
+    }
+
+    #[test]
+    fn loop_config_prefix_register_backward_compat_validation_and_autotune() {
+        let shape = small();
+        let legacy_json = serde_json::json!({
+            "weights_file": "zen7_loop_weights.safetensors",
+            "num_passes": 3,
+            "core_start": 1,
+            "core_end": 4,
+            "mixer_layers": [2],
+            "s_hat_mode": "rms_match",
+            "delta_rms_match": true,
+            "pass_bias_shape": [2, 3, EXPERTS]
+        });
+        let legacy_cfg: LoopConfig = serde_json::from_value(legacy_json).unwrap();
+        assert!(legacy_cfg.prefix_register.is_none());
+        assert!(legacy_cfg.check(&shape).is_ok());
+
+        let mut bad_cfg = legacy_cfg.clone();
+        bad_cfg.prefix_register = Some(PrefixRegisterConfig {
+            slots: 0,
+            ..Default::default()
+        });
+        assert!(bad_cfg.check(&shape).is_err());
+
+        let bytes = file(&legacy_cfg, &shape, false);
+        let dir = tempfile::tempdir().unwrap();
+        let weights_path = dir.path().join("zen7_loop_weights.safetensors");
+        std::fs::write(&weights_path, &bytes).unwrap();
+        let loaded = Zen7Loop::load(&weights_path, &legacy_cfg, shape, &Device::Cpu).unwrap();
+        assert!(loaded.prefix_register_config().is_none());
+        let auto = loaded.resolved_prefix_register(151_936, true);
+        assert_eq!(auto.slots, 2);
+        assert_eq!(auto.top_k, 128);
+        assert!((auto.tau - 0.85).abs() < 1e-6);
+
+        let mut explicit_cfg = legacy_cfg;
+        explicit_cfg.prefix_register = Some(PrefixRegisterConfig {
+            slots: 6,
+            top_k: 64,
+            tau: 0.9,
+            ..Default::default()
+        });
+        let loaded_explicit =
+            Zen7Loop::load(&weights_path, &explicit_cfg, shape, &Device::Cpu).unwrap();
+        assert_eq!(loaded_explicit.resolved_prefix_register(151_936, true).slots, 6);
     }
 }

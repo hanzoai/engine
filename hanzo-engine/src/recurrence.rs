@@ -1306,6 +1306,518 @@ impl Mixer for LowRank {
     }
 }
 
+/// Maximum number of virtual prefix register slots supported in a single recurrent pass.
+pub const MAX_PREFIX_REGISTER_SLOTS: usize = 64;
+
+/// Configuration for a zero-parameter virtual-prefix KV / recurrent-state register (`PrefixRegister`).
+///
+/// Projects an intermediate recurrent hidden state out of output logit space (`W_out`) back onto
+/// the input token embedding manifold (`E_in`) via top-`k` soft decoding with RMS matching, then
+/// commits `slots` latent vectors immediately after the leading `bos_count` token(s):
+///
+/// ```text
+/// [BOS, z_1, ..., z_M, x_2, ..., x_T]
+/// ```
+///
+/// Subsequent passes attend to dedicated KV memory slots (and prime linear-recurrent state in
+/// hybrid attention models) without emitting visible tokens or adding architectural parameters.
+/// Overwriting the `M` slots in place keeps active sequence length `O(1)` across arbitrarily many
+/// compositional hops.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PrefixRegisterConfig {
+    /// Number of dedicated latent prefix slots `M` (`1..=64`).
+    #[serde(default = "default_prefix_register_slots")]
+    pub slots: usize,
+    /// Top-`k` vocabulary support used for output-to-input manifold projection.
+    #[serde(default = "default_prefix_register_top_k")]
+    pub top_k: usize,
+    /// Positive softmax temperature `tau` for top-`k` projection weights.
+    #[serde(default = "default_prefix_register_tau")]
+    pub tau: f32,
+    /// Number of leading BOS/sink tokens preserved before the register slots.
+    #[serde(default = "default_prefix_register_bos_count")]
+    pub bos_count: usize,
+    /// Scale projected slot vectors to match the mean per-token RMS of `E_in`.
+    #[serde(default = "default_prefix_register_match_rms")]
+    pub match_embed_rms: bool,
+    /// Hard budget on silent/latent reasoning slots (`0` = unbounded).
+    #[serde(default = "default_prefix_register_max_reasoning_slots")]
+    pub max_reasoning_slots: usize,
+    /// Sliding n-gram window for repetition-loop early halting (`0` = disabled).
+    #[serde(default = "default_prefix_register_rep_ngram")]
+    pub repetition_ngram: usize,
+    /// Number of repeated occurrences of an n-gram that triggers early halt (`>= 2`).
+    #[serde(default = "default_prefix_register_rep_max_hits")]
+    pub repetition_max_hits: usize,
+}
+
+fn default_prefix_register_slots() -> usize {
+    4
+}
+fn default_prefix_register_top_k() -> usize {
+    128
+}
+fn default_prefix_register_tau() -> f32 {
+    1.0
+}
+fn default_prefix_register_bos_count() -> usize {
+    1
+}
+fn default_prefix_register_match_rms() -> bool {
+    true
+}
+fn default_prefix_register_max_reasoning_slots() -> usize {
+    512
+}
+fn default_prefix_register_rep_ngram() -> usize {
+    8
+}
+fn default_prefix_register_rep_max_hits() -> usize {
+    3
+}
+
+impl Default for PrefixRegisterConfig {
+    fn default() -> Self {
+        Self {
+            slots: default_prefix_register_slots(),
+            top_k: default_prefix_register_top_k(),
+            tau: default_prefix_register_tau(),
+            bos_count: default_prefix_register_bos_count(),
+            match_embed_rms: default_prefix_register_match_rms(),
+            max_reasoning_slots: default_prefix_register_max_reasoning_slots(),
+            repetition_ngram: default_prefix_register_rep_ngram(),
+            repetition_max_hits: default_prefix_register_rep_max_hits(),
+        }
+    }
+}
+
+impl PrefixRegisterConfig {
+    /// Automatically derive principled `PrefixRegisterConfig` hyperparameters from model geometry:
+    ///
+    /// - Compact models (`hidden_size < 2048`, e.g. 0.8B–2B) use `2` register slots and a `256`-slot
+    ///   reasoning budget to preserve throughput and avoid overfitting low-rank embedding subspaces.
+    /// - Mid-scale and flagship models (`hidden_size >= 2048`, e.g. 4B–35B+) use `4` register slots
+    ///   and a `512`-slot reasoning budget.
+    /// - Deeper recurrent schedules (`trained_passes >= 3`) sharpen `tau` to `0.85` so multi-hop
+    ///   bridge vectors crystallize cleanly on `E_in`; hybrid linear-recurrent + attention stacks
+    ///   preserve `bos_count = 1` so both the attention sink and initial recurrent state stay intact.
+    pub fn autotune(
+        hidden_size: usize,
+        vocab_size: usize,
+        trained_passes: usize,
+        _is_hybrid_recurrent: bool,
+    ) -> Self {
+        let slots = if hidden_size < 2048 { 2 } else { 4 };
+        let top_k = if vocab_size == 0 {
+            128
+        } else if vocab_size < 32_768 {
+            64.min(vocab_size)
+        } else {
+            128.min(vocab_size)
+        };
+        let tau = if trained_passes >= 3 { 0.85 } else { 1.0 };
+        let max_reasoning_slots = if hidden_size < 2048 { 256 } else { 512 };
+        Self {
+            slots,
+            top_k,
+            tau,
+            bos_count: 1,
+            match_embed_rms: true,
+            max_reasoning_slots,
+            repetition_ngram: 8,
+            repetition_max_hits: 3,
+        }
+    }
+
+    /// Validate all fields fail-closed before constructing a [`PrefixRegister`].
+    pub fn validate(&self) -> Result<()> {
+        if self.slots == 0 || self.slots > MAX_PREFIX_REGISTER_SLOTS {
+            hanzo_ml::bail!(
+                "prefix_register.slots ({}) must be in 1..={MAX_PREFIX_REGISTER_SLOTS}",
+                self.slots
+            );
+        }
+        if self.top_k == 0 {
+            hanzo_ml::bail!("prefix_register.top_k must be >= 1");
+        }
+        if !self.tau.is_finite() || self.tau <= 0.0 {
+            hanzo_ml::bail!(
+                "prefix_register.tau ({}) must be finite and positive",
+                self.tau
+            );
+        }
+        if self.repetition_ngram > 0 && self.repetition_max_hits < 2 {
+            hanzo_ml::bail!(
+                "prefix_register.repetition_max_hits ({}) must be >= 2 when repetition_ngram > 0",
+                self.repetition_max_hits
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Zero-parameter recurrent virtual-prefix register with precomputed `E_in` RMS reference.
+///
+/// Supports tied, untied, and quantized output heads: callers either pass precomputed logits to
+/// [`PrefixRegister::project_logits_to_embed`] or pass hidden states and `W_out` to
+/// [`PrefixRegister::project_hidden_to_embed`].
+#[derive(Clone, Debug)]
+pub struct PrefixRegister {
+    cfg: PrefixRegisterConfig,
+    ref_rms: f32,
+}
+
+impl PrefixRegister {
+    /// Compute the scalar mean per-token RMS of an embedding matrix `E_in` of shape `[V, D]`.
+    pub fn embed_mean_rms(embed_weight: &Tensor) -> Result<f32> {
+        let dims = embed_weight.dims();
+        if dims.len() != 2 || dims[0] == 0 || dims[1] == 0 {
+            hanzo_ml::bail!(
+                "PrefixRegister expects 2D non-empty embed_weight [V, D], got {:?}",
+                dims
+            );
+        }
+        let rms = (embed_weight
+            .to_dtype(DType::F32)?
+            .sqr()?
+            .mean(D::Minus1)?
+            + RMS_EPS)?
+            .sqrt()?
+            .mean_all()?
+            .to_scalar::<f32>()?;
+        if !rms.is_finite() || rms <= 0.0 {
+            hanzo_ml::bail!("embed_weight produced non-positive/non-finite mean RMS ({rms})");
+        }
+        Ok(rms)
+    }
+
+    /// Construct a [`PrefixRegister`], validating `cfg` and caching `E_in`'s mean per-token RMS.
+    pub fn new(cfg: PrefixRegisterConfig, embed_weight: &Tensor) -> Result<Self> {
+        cfg.validate()?;
+        let ref_rms = if cfg.match_embed_rms {
+            Self::embed_mean_rms(embed_weight)?
+        } else {
+            1.0
+        };
+        Ok(Self { cfg, ref_rms })
+    }
+
+    /// Construct a [`PrefixRegister`] from a precomputed `ref_rms` scalar (useful when `E_in`
+    /// lives on another device or is quantized).
+    pub fn from_ref_rms(cfg: PrefixRegisterConfig, ref_rms: f32) -> Result<Self> {
+        cfg.validate()?;
+        if cfg.match_embed_rms && (!ref_rms.is_finite() || ref_rms <= 0.0) {
+            hanzo_ml::bail!("PrefixRegister ref_rms ({ref_rms}) must be finite and positive");
+        }
+        Ok(Self { cfg, ref_rms })
+    }
+
+    pub fn config(&self) -> &PrefixRegisterConfig {
+        &self.cfg
+    }
+
+    pub fn ref_rms(&self) -> f32 {
+        self.ref_rms
+    }
+
+    /// Project output-space `logits` (`[..., V]`) back onto `E_in` (`[V, D]`) via top-`k`
+    /// softmax convex combination with optional RMS matching to `self.ref_rms`.
+    ///
+    /// Returns projected embeddings of shape `[..., D]` in `target_dtype` on `logits.device()`.
+    pub fn project_logits_to_embed(
+        &self,
+        logits: &Tensor,
+        embed_weight: &Tensor,
+        target_dtype: DType,
+    ) -> Result<Tensor> {
+        let l_dims = logits.dims();
+        if l_dims.is_empty() {
+            hanzo_ml::bail!("project_logits_to_embed requires at least 1D logits");
+        }
+        let (vocab, hidden) = embed_weight.dims2()?;
+        let v_logits = *l_dims.last().expect("non-empty dims");
+        if v_logits != vocab {
+            hanzo_ml::bail!(
+                "logits vocab ({v_logits}) does not match embed_weight vocab ({vocab})"
+            );
+        }
+        let k_eff = self.cfg.top_k.min(vocab);
+        let leading = &l_dims[..l_dims.len() - 1];
+        let rows: usize = leading.iter().copied().product::<usize>().max(1);
+        let flat_logits = logits.to_dtype(DType::F32)?.reshape((rows, vocab))?;
+        let flat_vals = flat_logits.to_vec2::<f32>()?;
+
+        let inv_tau = 1.0f64 / (self.cfg.tau as f64);
+        let mut all_idx: Vec<u32> = Vec::with_capacity(rows * k_eff);
+        let mut all_probs: Vec<f32> = Vec::with_capacity(rows * k_eff);
+
+        for row in &flat_vals {
+            let mut pairs: Vec<(usize, f32)> = row
+                .iter()
+                .enumerate()
+                .map(|(i, &v)| (i, if v.is_finite() { v } else { f32::NEG_INFINITY }))
+                .collect();
+            if k_eff < vocab {
+                pairs.select_nth_unstable_by(k_eff - 1, |a, b| b.1.total_cmp(&a.1));
+                pairs.truncate(k_eff);
+            }
+            let max_v = pairs
+                .iter()
+                .map(|&(_, v)| v)
+                .fold(f32::NEG_INFINITY, f32::max);
+            let mut exps: Vec<f64> = Vec::with_capacity(k_eff);
+            let mut sum = 0.0f64;
+            for &(idx, v) in &pairs {
+                all_idx.push(idx as u32);
+                let e = if max_v.is_finite() && v.is_finite() {
+                    (((v - max_v) as f64) * inv_tau).exp()
+                } else {
+                    1.0
+                };
+                exps.push(e);
+                sum += e;
+            }
+            let inv_sum = if sum > 0.0 && sum.is_finite() {
+                1.0 / sum
+            } else {
+                1.0 / (k_eff as f64)
+            };
+            for e in exps {
+                all_probs.push((e * inv_sum) as f32);
+            }
+        }
+
+        let emb_dev = embed_weight.device();
+        let target_dev = logits.device();
+        let idx_t = Tensor::from_vec(all_idx, (rows * k_eff,), emb_dev)?;
+        let gathered = embed_weight
+            .index_select(&idx_t, 0)?
+            .to_dtype(DType::F32)?
+            .to_device(target_dev)?
+            .reshape((rows, k_eff, hidden))?;
+        let probs_t = Tensor::from_vec(all_probs, (rows, k_eff, 1), target_dev)?;
+        let mut z = gathered.broadcast_mul(&probs_t)?.sum(1)?; // [rows, hidden]
+
+        if self.cfg.match_embed_rms {
+            let z_rms = (z.sqr()?.mean_keepdim(D::Minus1)? + RMS_EPS)?.sqrt()?;
+            let scale = (Tensor::new(self.ref_rms, target_dev)?.broadcast_div(&z_rms))?;
+            z = z.broadcast_mul(&scale)?;
+        }
+
+        let mut out_shape = leading.to_vec();
+        out_shape.push(hidden);
+        z.reshape(out_shape.as_slice())?.to_dtype(target_dtype)
+    }
+
+    /// Project intermediate post-norm hidden states (`[..., D]`) through `lm_head_weight` (`[V, D]`)
+    /// back onto `embed_weight` (`[V, D]`), returning `(projected_slots, logits_f32)`.
+    pub fn project_hidden_to_embed(
+        &self,
+        hidden: &Tensor,
+        lm_head_weight: &Tensor,
+        embed_weight: &Tensor,
+    ) -> Result<(Tensor, Tensor)> {
+        let h_dims = hidden.dims();
+        if h_dims.is_empty() {
+            hanzo_ml::bail!("project_hidden_to_embed requires at least 1D hidden states");
+        }
+        let d = *h_dims.last().expect("non-empty dims");
+        let (vocab, w_d) = lm_head_weight.dims2()?;
+        if d != w_d {
+            hanzo_ml::bail!("hidden dim ({d}) does not match lm_head_weight dim ({w_d})");
+        }
+        let leading = &h_dims[..h_dims.len() - 1];
+        let rows: usize = leading.iter().copied().product::<usize>().max(1);
+        let h_flat = hidden
+            .to_device(lm_head_weight.device())?
+            .to_dtype(lm_head_weight.dtype())?
+            .reshape((rows, d))?;
+        let logits_flat = h_flat.matmul(&lm_head_weight.t()?)?.to_dtype(DType::F32)?;
+        let mut logit_shape = leading.to_vec();
+        logit_shape.push(vocab);
+        let logits = logits_flat
+            .reshape(logit_shape.as_slice())?
+            .to_device(hidden.device())?;
+        let z = self.project_logits_to_embed(&logits, embed_weight, hidden.dtype())?;
+        Ok((z, logits))
+    }
+
+    /// Insert `slots` (`[B, M, D]`) immediately after the leading `bos_count` token(s) of
+    /// `prompt_embeds` (`[B, T, D]`), yielding `[B, T + M, D]` and an optional updated 2D mask
+    /// `[B, T + M]` (all-padding rows remain masked as `0`).
+    pub fn inject(
+        &self,
+        prompt_embeds: &Tensor,
+        slots: &Tensor,
+        attention_mask: Option<&Tensor>,
+    ) -> Result<(Tensor, Option<Tensor>)> {
+        let (b, t, d) = prompt_embeds.dims3()?;
+        let (sb, m, sd) = slots.dims3()?;
+        if sb != b || sd != d {
+            hanzo_ml::bail!(
+                "PrefixRegister::inject shape mismatch: prompt {:?} vs slots {:?}",
+                prompt_embeds.dims(),
+                slots.dims()
+            );
+        }
+        let bos = self.cfg.bos_count;
+        if bos > t {
+            hanzo_ml::bail!("bos_count ({bos}) exceeds prompt length ({t})");
+        }
+        let slots_cast = slots
+            .to_device(prompt_embeds.device())?
+            .to_dtype(prompt_embeds.dtype())?;
+
+        let mut parts: Vec<Tensor> = Vec::with_capacity(3);
+        if bos > 0 {
+            parts.push(prompt_embeds.narrow(1, 0, bos)?);
+        }
+        if m > 0 {
+            parts.push(slots_cast);
+        }
+        if bos < t {
+            parts.push(prompt_embeds.narrow(1, bos, t - bos)?);
+        }
+        let combined = Tensor::cat(&parts, 1)?;
+
+        let combined_mask = match attention_mask {
+            None => None,
+            Some(mask) => {
+                let (mb, mt) = mask.dims2()?;
+                if mb != b || mt != t {
+                    hanzo_ml::bail!(
+                        "attention_mask shape {:?} does not match ({b}, {t})",
+                        mask.dims()
+                    );
+                }
+                let active_rows = mask
+                    .to_dtype(DType::F32)?
+                    .abs()?
+                    .sum_keepdim(1)?
+                    .gt(0.0f32)?
+                    .to_dtype(mask.dtype())?;
+                let slot_mask = active_rows.broadcast_as((b, m))?.contiguous()?;
+                let mut m_parts: Vec<Tensor> = Vec::with_capacity(3);
+                if bos > 0 {
+                    m_parts.push(mask.narrow(1, 0, bos)?);
+                }
+                if m > 0 {
+                    m_parts.push(slot_mask);
+                }
+                if bos < t {
+                    m_parts.push(mask.narrow(1, bos, t - bos)?);
+                }
+                Some(Tensor::cat(&m_parts, 1)?)
+            }
+        };
+
+        Ok((combined, combined_mask))
+    }
+
+    /// Overwrite the fixed `M` virtual-prefix register slots immediately after `bos_count` in
+    /// `seq_embeds` (`[B, L, D]`), preserving `O(1)` sequence length across multi-hop recurrence.
+    pub fn overwrite(&self, seq_embeds: &Tensor, new_slots: &Tensor) -> Result<Tensor> {
+        let (b, l, d) = seq_embeds.dims3()?;
+        let (sb, m, sd) = new_slots.dims3()?;
+        if sb != b || sd != d {
+            hanzo_ml::bail!(
+                "PrefixRegister::overwrite shape mismatch: seq {:?} vs new_slots {:?}",
+                seq_embeds.dims(),
+                new_slots.dims()
+            );
+        }
+        if m != self.cfg.slots {
+            hanzo_ml::bail!(
+                "PrefixRegister::overwrite requires new_slots.dim(1) == cfg.slots ({m} != {})",
+                self.cfg.slots
+            );
+        }
+        let bos = self.cfg.bos_count;
+        if bos + m > l {
+            hanzo_ml::bail!("bos_count + slots ({}) exceeds seq_len ({l})", bos + m);
+        }
+        let slots_cast = new_slots
+            .to_device(seq_embeds.device())?
+            .to_dtype(seq_embeds.dtype())?;
+        let mut parts: Vec<Tensor> = Vec::with_capacity(3);
+        if bos > 0 {
+            parts.push(seq_embeds.narrow(1, 0, bos)?);
+        }
+        parts.push(slots_cast);
+        let tail_start = bos + m;
+        if tail_start < l {
+            parts.push(seq_embeds.narrow(1, tail_start, l - tail_start)?);
+        }
+        Tensor::cat(&parts, 1)
+    }
+}
+
+/// Control decision returned per silent/latent reasoning step by [`RepetitionHaltGuard`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReasoningBudgetAction {
+    /// Continue latent/reasoning rollout.
+    Continue,
+    /// Terminate reasoning early because a repeated n-gram cycle was detected.
+    HaltRepetition,
+    /// Terminate reasoning because the configured reasoning-slot budget was reached.
+    HaltBudget,
+}
+
+/// Lightweight per-request guard enforcing a bounded reasoning-slot cap and sliding n-gram
+/// repetition-loop early halting so models exit cleanly into final answer emission instead of
+/// burning budget on degenerate loops.
+#[derive(Clone, Debug)]
+pub struct RepetitionHaltGuard {
+    max_slots: usize,
+    ngram: usize,
+    max_hits: usize,
+    history: Vec<u32>,
+    counts: std::collections::HashMap<Vec<u32>, usize>,
+}
+
+impl RepetitionHaltGuard {
+    pub fn from_config(cfg: &PrefixRegisterConfig) -> Self {
+        Self::new(
+            cfg.max_reasoning_slots,
+            cfg.repetition_ngram,
+            cfg.repetition_max_hits,
+        )
+    }
+
+    pub fn new(max_slots: usize, ngram: usize, max_hits: usize) -> Self {
+        Self {
+            max_slots,
+            ngram,
+            max_hits: max_hits.max(2),
+            history: Vec::with_capacity(max_slots.min(1024)),
+            counts: std::collections::HashMap::new(),
+        }
+    }
+
+    pub fn steps(&self) -> usize {
+        self.history.len()
+    }
+
+    /// Record one emitted reasoning token/slot ID and return whether reasoning should continue or
+    /// halt early.
+    pub fn observe(&mut self, token_id: u32) -> ReasoningBudgetAction {
+        self.history.push(token_id);
+        if self.ngram > 0 && self.history.len() >= self.ngram {
+            let start = self.history.len() - self.ngram;
+            let key = self.history[start..].to_vec();
+            let entry = self.counts.entry(key).or_insert(0);
+            *entry += 1;
+            if *entry >= self.max_hits {
+                return ReasoningBudgetAction::HaltRepetition;
+            }
+        }
+        if self.max_slots > 0 && self.history.len() >= self.max_slots {
+            return ReasoningBudgetAction::HaltBudget;
+        }
+        ReasoningBudgetAction::Continue
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1966,5 +2478,251 @@ mod tests {
             ),
             Ok((3, true, LoopMode::Adaptive))
         );
+    }
+
+    #[test]
+    fn prefix_register_autotune_and_validation() {
+        let nano = PrefixRegisterConfig::autotune(1024, 151_936, 2, true);
+        assert_eq!(nano.slots, 2);
+        assert_eq!(nano.top_k, 128);
+        assert_eq!(nano.max_reasoning_slots, 256);
+        assert!((nano.tau - 1.0).abs() < 1e-6);
+        assert!(nano.validate().is_ok());
+
+        let flagship = PrefixRegisterConfig::autotune(4096, 248_320, 3, true);
+        assert_eq!(flagship.slots, 4);
+        assert_eq!(flagship.top_k, 128);
+        assert_eq!(flagship.max_reasoning_slots, 512);
+        assert!((flagship.tau - 0.85).abs() < 1e-6);
+        assert!(flagship.validate().is_ok());
+
+        let small_vocab = PrefixRegisterConfig::autotune(2048, 8_192, 2, false);
+        assert_eq!(small_vocab.top_k, 64);
+
+        let mut bad = flagship.clone();
+        bad.slots = 0;
+        assert!(bad.validate().is_err());
+
+        let mut bad_tau = flagship.clone();
+        bad_tau.tau = 0.0;
+        assert!(bad_tau.validate().is_err());
+
+        let mut bad_hits = flagship;
+        bad_hits.repetition_max_hits = 1;
+        assert!(bad_hits.validate().is_err());
+    }
+
+    #[test]
+    fn prefix_register_projects_untied_manifold_with_rms_match() {
+        // V = 5, D = 4 untied E_in and W_out
+        let embed = t(
+            &[
+                2.0, 0.0, 0.0, 0.0, // token 0: rms = 1.0
+                0.0, 2.0, 0.0, 0.0, // token 1: rms = 1.0
+                0.0, 0.0, 2.0, 0.0, // token 2: rms = 1.0
+                0.0, 0.0, 0.0, 2.0, // token 3: rms = 1.0
+                1.0, 1.0, 1.0, 1.0, // token 4: rms = 1.0
+            ],
+            &[5, 4],
+        );
+        let lm_head = t(
+            &[
+                10.0, 0.0, 0.0, 0.0, // selects token 0 strongly when h = [1, 0, 0, 0]
+                0.0, 10.0, 0.0, 0.0, // selects token 1 strongly when h = [0, 1, 0, 0]
+                0.0, 0.0, 1.0, 0.0, //
+                0.0, 0.0, 0.0, 1.0, //
+                0.0, 0.0, 0.0, 0.0, //
+            ],
+            &[5, 4],
+        );
+        let cfg = PrefixRegisterConfig {
+            slots: 2,
+            top_k: 2,
+            tau: 1.0,
+            bos_count: 1,
+            match_embed_rms: true,
+            ..Default::default()
+        };
+        let reg = PrefixRegister::new(cfg, &embed).unwrap();
+        assert!((reg.ref_rms() - 1.0).abs() < 1e-4);
+
+        let hidden = t(&[1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0], &[2, 1, 4]);
+        let (z, logits) = reg
+            .project_hidden_to_embed(&hidden, &lm_head, &embed)
+            .unwrap();
+        assert_eq!(z.dims(), &[2, 1, 4]);
+        assert_eq!(logits.dims(), &[2, 1, 5]);
+
+        let zv = z.to_vec3::<f32>().unwrap();
+        // Row 0 concentrates on E_in[0] = [2, 0, 0, 0] with RMS matched to 1.0.
+        assert!(zv[0][0][0] > 1.99);
+        assert!(zv[1][0][1] > 1.99);
+        for row in &zv {
+            let rms = (row[0].iter().map(|x| x * x).sum::<f32>() / 4.0).sqrt();
+            assert!((rms - 1.0).abs() < 1e-3, "expected RMS ~1.0, got {rms}");
+        }
+
+        // Zero-vector safety: uniform logits must never produce NaN.
+        let zeros = t(&[0.0; 4], &[1, 4]);
+        let (z0, _) = reg
+            .project_hidden_to_embed(&zeros, &lm_head, &embed)
+            .unwrap();
+        for v in z0.flatten_all().unwrap().to_vec1::<f32>().unwrap() {
+            assert!(v.is_finite(), "non-finite value {v}");
+        }
+    }
+
+    #[test]
+    fn prefix_register_inject_and_o1_overwrite() {
+        let embed = t(&[1.0; 16], &[4, 4]);
+        let cfg = PrefixRegisterConfig {
+            slots: 2,
+            top_k: 4,
+            bos_count: 1,
+            ..Default::default()
+        };
+        let reg = PrefixRegister::new(cfg, &embed).unwrap();
+
+        // B = 2, T = 3, D = 2
+        let prompt = t(
+            &[
+                1.0, 1.0, 2.0, 2.0, 3.0, 3.0, // row 0: [BOS=1, x2=2, x3=3]
+                0.0, 0.0, 0.0, 0.0, 0.0, 0.0, // row 1: all-pad
+            ],
+            &[2, 3, 2],
+        );
+        let slots1 = t(
+            &[
+                10.0, 10.0, 11.0, 11.0, // row 0 slots
+                20.0, 20.0, 21.0, 21.0, // row 1 slots
+            ],
+            &[2, 2, 2],
+        );
+        let mask = t(&[1.0, 1.0, 1.0, 0.0, 0.0, 0.0], &[2, 3]);
+
+        let (injected, new_mask) = reg.inject(&prompt, &slots1, Some(&mask)).unwrap();
+        assert_eq!(injected.dims(), &[2, 5, 2]);
+        let iv = injected.to_vec3::<f32>().unwrap();
+        // Row 0 layout: [BOS(1), z1(10), z2(11), x2(2), x3(3)]
+        assert_eq!(iv[0][0], [1.0, 1.0]);
+        assert_eq!(iv[0][1], [10.0, 10.0]);
+        assert_eq!(iv[0][2], [11.0, 11.0]);
+        assert_eq!(iv[0][3], [2.0, 2.0]);
+        assert_eq!(iv[0][4], [3.0, 3.0]);
+
+        // All-pad row 1 stays masked 0; active row 0 gets 1s for injected slots.
+        let mv = new_mask.unwrap().to_vec2::<f32>().unwrap();
+        assert_eq!(mv[0], vec![1.0, 1.0, 1.0, 1.0, 1.0]);
+        assert_eq!(mv[1], vec![0.0, 0.0, 0.0, 0.0, 0.0]);
+
+        // O(1) overwrite keeps sequence length fixed at 5 while updating slots 1..3.
+        let slots2 = t(
+            &[
+                90.0, 90.0, 91.0, 91.0, //
+                92.0, 92.0, 93.0, 93.0, //
+            ],
+            &[2, 2, 2],
+        );
+        let updated = reg.overwrite(&injected, &slots2).unwrap();
+        assert_eq!(updated.dims(), &[2, 5, 2]);
+        let uv = updated.to_vec3::<f32>().unwrap();
+        assert_eq!(uv[0][0], [1.0, 1.0]);
+        assert_eq!(uv[0][1], [90.0, 90.0]);
+        assert_eq!(uv[0][2], [91.0, 91.0]);
+        assert_eq!(uv[0][3], [2.0, 2.0]);
+        assert_eq!(uv[0][4], [3.0, 3.0]);
+    }
+
+    #[test]
+    fn repetition_halt_guard_stops_cycles_and_budget() {
+        let mut g = RepetitionHaltGuard::new(32, 3, 2);
+        for tok in [1, 2, 3, 4, 5, 1, 2] {
+            assert_eq!(g.observe(tok), ReasoningBudgetAction::Continue);
+        }
+        // Second occurrence of [1, 2, 3] triggers repetition halt.
+        assert_eq!(g.observe(3), ReasoningBudgetAction::HaltRepetition);
+
+        let mut budgeted = RepetitionHaltGuard::new(4, 0, 2);
+        assert_eq!(budgeted.observe(10), ReasoningBudgetAction::Continue);
+        assert_eq!(budgeted.observe(11), ReasoningBudgetAction::Continue);
+        assert_eq!(budgeted.observe(12), ReasoningBudgetAction::Continue);
+        assert_eq!(budgeted.observe(13), ReasoningBudgetAction::HaltBudget);
+    }
+
+    #[test]
+    fn prefix_register_sota_manifold_and_100hop_invariance() {
+        // Untied E_in (rms = 0.5) and W_out (amplified 20x) to stress manifold drift.
+        let embed = t(
+            &[
+                1.0, 0.0, 0.0, 0.0, // token 0: rms = 0.5
+                0.0, 1.0, 0.0, 0.0, // token 1: rms = 0.5
+                0.0, 0.0, 1.0, 0.0, // token 2: rms = 0.5
+                0.0, 0.0, 0.0, 1.0, // token 3: rms = 0.5
+            ],
+            &[4, 4],
+        );
+        let lm_head = t(
+            &[
+                20.0, 0.0, 0.0, 0.0, //
+                0.0, 20.0, 0.0, 0.0, //
+                0.0, 0.0, 20.0, 0.0, //
+                0.0, 0.0, 0.0, 20.0, //
+            ],
+            &[4, 4],
+        );
+        let cfg = PrefixRegisterConfig::autotune(2048, 4, 3, true);
+        assert_eq!(cfg.slots, 4);
+        assert_eq!(cfg.top_k, 4);
+        let reg = PrefixRegister::new(cfg.clone(), &embed).unwrap();
+        assert!((reg.ref_rms() - 0.5).abs() < 1e-4);
+
+        // Prompt: B=1, T=3, D=4 -> injected sequence length stays fixed at T + M = 7 across 100 hops.
+        let prompt = t(
+            &[
+                0.5, 0.5, 0.5, 0.5, // BOS
+                0.1, 0.2, 0.3, 0.4, // x2
+                0.4, 0.3, 0.2, 0.1, // x3
+            ],
+            &[1, 3, 4],
+        );
+        let init_slots = t(&[0.5; 16], &[1, 4, 4]);
+        let (mut seq, _) = reg.inject(&prompt, &init_slots, None).unwrap();
+        assert_eq!(seq.dims(), &[1, 7, 4]);
+
+        for hop in 0..100usize {
+            // Simulate drifted off-manifold hidden states (10x norm blowup) at 4 slots.
+            let mut raw = vec![0.0f32; 16];
+            for s in 0..4 {
+                raw[s * 4 + ((hop + s) % 4)] = 10.0;
+            }
+            let h_drifted = t(&raw, &[1, 4, 4]);
+            let (projected, _) = reg
+                .project_hidden_to_embed(&h_drifted, &lm_head, &embed)
+                .unwrap();
+            seq = reg.overwrite(&seq, &projected).unwrap();
+            assert_eq!(seq.dims(), &[1, 7, 4]);
+
+            // Every committed slot matches E_in's native RMS (0.5) and stays finite.
+            let sv = seq.to_vec3::<f32>().unwrap();
+            for slot in 1..=4 {
+                let rms = (sv[0][slot].iter().map(|x| x * x).sum::<f32>() / 4.0).sqrt();
+                assert!((rms - 0.5).abs() < 1e-3, "hop {hop} slot {slot} rms={rms}");
+            }
+            assert_eq!(sv[0][0], [0.5, 0.5, 0.5, 0.5]);
+            assert_eq!(sv[0][5], [0.1, 0.2, 0.3, 0.4]);
+            assert_eq!(sv[0][6], [0.4, 0.3, 0.2, 0.1]);
+        }
+
+        // Verify repetition-loop guard saves >90% of a 512-slot budget on an 8-token cycle.
+        let mut guard = RepetitionHaltGuard::from_config(&cfg);
+        let mut halted_step = None;
+        for step in 0..cfg.max_reasoning_slots {
+            if guard.observe((step % 8) as u32) != ReasoningBudgetAction::Continue {
+                halted_step = Some(step + 1);
+                break;
+            }
+        }
+        let stopped = halted_step.expect("periodic 8-token loop must halt early");
+        assert!(stopped < 40, "expected >90% budget savings, halted at {stopped}/512");
     }
 }
