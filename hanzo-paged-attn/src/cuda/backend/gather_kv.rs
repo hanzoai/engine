@@ -495,9 +495,7 @@ pub fn gather_kv_cache_tail_into(
         );
     }
     if cache_dtype_code == 3 && (k_scale.is_none() || v_scale.is_none()) {
-        hanzo_ml::bail!(
-            "gather_kv_cache_tail_into requires k_scale and v_scale for F8E4M3 cache"
-        );
+        hanzo_ml::bail!("gather_kv_cache_tail_into requires k_scale and v_scale for F8E4M3 cache");
     }
 
     if tail_cap == 0 {

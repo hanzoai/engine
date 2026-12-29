@@ -71,7 +71,11 @@ fn write_cache_bf16(
 }
 
 fn token_value(prefix: f32, phys_block: usize, h: usize, slot: usize, d: usize) -> f32 {
-    prefix + phys_block as f32 * 1.0 + h as f32 * 0.25 + slot as f32 * 0.03125 + d as f32 * 0.001953125
+    prefix
+        + phys_block as f32 * 1.0
+        + h as f32 * 0.25
+        + slot as f32 * 0.03125
+        + d as f32 * 0.001953125
 }
 
 fn run_parity_and_padding_f16(dev: &Device) -> hanzo_ml::Result<()> {
@@ -187,8 +191,16 @@ fn run_parity_and_padding_f16(dev: &Device) -> hanzo_ml::Result<()> {
     for h in 0..h_kv {
         for p in 0..pad_len {
             for d in 0..head_size {
-                assert_eq!(k_pad[h][p][d].to_bits(), 0, "K f16 pad non-zero at ({h},{p},{d})");
-                assert_eq!(v_pad[h][p][d].to_bits(), 0, "V f16 pad non-zero at ({h},{p},{d})");
+                assert_eq!(
+                    k_pad[h][p][d].to_bits(),
+                    0,
+                    "K f16 pad non-zero at ({h},{p},{d})"
+                );
+                assert_eq!(
+                    v_pad[h][p][d].to_bits(),
+                    0,
+                    "V f16 pad non-zero at ({h},{p},{d})"
+                );
             }
         }
     }
@@ -304,8 +316,16 @@ fn run_parity_and_padding_bf16(dev: &Device) -> hanzo_ml::Result<()> {
     for h in 0..h_kv {
         for p in 0..pad_len {
             for d in 0..head_size {
-                assert_eq!(k_pad[h][p][d].to_bits(), 0, "K bf16 pad non-zero at ({h},{p},{d})");
-                assert_eq!(v_pad[h][p][d].to_bits(), 0, "V bf16 pad non-zero at ({h},{p},{d})");
+                assert_eq!(
+                    k_pad[h][p][d].to_bits(),
+                    0,
+                    "K bf16 pad non-zero at ({h},{p},{d})"
+                );
+                assert_eq!(
+                    v_pad[h][p][d].to_bits(),
+                    0,
+                    "V bf16 pad non-zero at ({h},{p},{d})"
+                );
             }
         }
     }
@@ -411,7 +431,11 @@ fn run_cuda_graph_replay(dev: &Device) -> hanzo_ml::Result<()> {
             sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL,
         )
     };
-    assert_eq!(res, sys::CUresult::CUDA_SUCCESS, "cuStreamBeginCapture_v2 failed");
+    assert_eq!(
+        res,
+        sys::CUresult::CUDA_SUCCESS,
+        "cuStreamBeginCapture_v2 failed"
+    );
 
     let launch_res = gather_kv_cache_tail_into(
         &key_cache,
@@ -427,7 +451,11 @@ fn run_cuda_graph_replay(dev: &Device) -> hanzo_ml::Result<()> {
 
     let mut graph = std::ptr::null_mut();
     let end_res = unsafe { sys::cuStreamEndCapture(stream.cu_stream(), &mut graph) };
-    assert_eq!(end_res, sys::CUresult::CUDA_SUCCESS, "cuStreamEndCapture failed");
+    assert_eq!(
+        end_res,
+        sys::CUresult::CUDA_SUCCESS,
+        "cuStreamEndCapture failed"
+    );
     launch_res?;
     assert!(!graph.is_null(), "captured graph was null");
 
@@ -461,7 +489,11 @@ fn run_cuda_graph_replay(dev: &Device) -> hanzo_ml::Result<()> {
     overwrite_tensor_u32(&tail_step, &[tail_start, 23u32])?;
 
     let replay_res = unsafe { sys::cuGraphLaunch(exec, stream.cu_stream()) };
-    assert_eq!(replay_res, sys::CUresult::CUDA_SUCCESS, "cuGraphLaunch failed");
+    assert_eq!(
+        replay_res,
+        sys::CUresult::CUDA_SUCCESS,
+        "cuGraphLaunch failed"
+    );
     stream
         .synchronize()
         .map_err(|e| hanzo_ml::Error::Msg(e.to_string()))?;
@@ -565,7 +597,8 @@ fn gather_kv_cache_tail_into_rejects_invalid_inputs() {
     )
     .expect_err("expected error for non-contiguous key_cache");
     assert!(
-        err.to_string().contains("contiguous key_cache and value_cache"),
+        err.to_string()
+            .contains("contiguous key_cache and value_cache"),
         "unexpected error: {err}"
     );
 
@@ -587,7 +620,8 @@ fn gather_kv_cache_tail_into_rejects_invalid_inputs() {
     )
     .expect_err("expected error for non-contiguous value_cache");
     assert!(
-        err.to_string().contains("contiguous key_cache and value_cache"),
+        err.to_string()
+            .contains("contiguous key_cache and value_cache"),
         "unexpected error: {err}"
     );
 
@@ -605,8 +639,8 @@ fn gather_kv_cache_tail_into_rejects_invalid_inputs() {
             &dev,
         )
         .unwrap();
-        let vc_z = Tensor::zeros((1, num_kv_heads, head_size, block_size), DType::F16, &dev)
-            .unwrap();
+        let vc_z =
+            Tensor::zeros((1, num_kv_heads, head_size, block_size), DType::F16, &dev).unwrap();
         let ko_z = Tensor::zeros((1, num_kv_heads, 4, head_size), DType::F16, &dev).unwrap();
         let vo_z = Tensor::zeros((1, num_kv_heads, 4, head_size), DType::F16, &dev).unwrap();
         let err = gather_kv_cache_tail_into(

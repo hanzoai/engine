@@ -1871,22 +1871,41 @@ impl NormalPipeline {
                 qsa_cfg,
                 active_state_indices.as_ref(),
             )?;
+        let has_lsa_plan = lsa_plan.is_some();
         let (lsa_buffers, lsa_pins, lsa_ctx) = match lsa_plan {
             Some(plan) => {
-                let bufs = LsaDecodeGraphBuffers::new(
+                let bufs = match LsaDecodeGraphBuffers::new(
                     &plan.layers,
                     plan.tail_start,
                     plan.tail_valid_len,
                     plan.tail_cap,
-                )?;
-                let lsa_ctx = bufs.graph_context(
+                ) {
+                    Ok(bufs) => bufs,
+                    Err(err) => {
+                        warn!(
+                            "LSA decode graph buffer allocation failed; falling back to eager: {err}"
+                        );
+                        zen7_telemetry::record_decode_graph_fallback(FallbackReason::Other);
+                        return Ok(None);
+                    }
+                };
+                let lsa_ctx = match bufs.graph_context(
                     plan.config_gen,
                     plan.tail_start,
                     plan.tail_valid_len,
                     plan.tail_cap,
                     plan.layers,
                     input_ids.device(),
-                )?;
+                ) {
+                    Ok(ctx) => ctx,
+                    Err(err) => {
+                        warn!(
+                            "LSA decode graph context setup failed; falling back to eager: {err}"
+                        );
+                        zen7_telemetry::record_decode_graph_fallback(FallbackReason::Other);
+                        return Ok(None);
+                    }
+                };
                 (Some(bufs), Some(plan.pins), Some(lsa_ctx))
             }
             None => (None, None, None),
@@ -1904,10 +1923,25 @@ impl NormalPipeline {
         .with_prior(prior)
         .with_passes(passes)
         .with_adapter_skus(adapter_skus);
-        let warmup_logits =
-            self.model
-                .forward_decode_graph(input_ids, ngram_embed.as_ref(), &mut ctx)?;
-        input_ids.device().synchronize()?;
+        let warmup_logits = match self
+            .model
+            .forward_decode_graph(input_ids, ngram_embed.as_ref(), &mut ctx)
+            .and_then(|logits| {
+                input_ids.device().synchronize()?;
+                Ok(logits)
+            }) {
+            Ok(logits) => logits,
+            Err(err) if has_lsa_plan => {
+                drop(lsa_ctx_guard);
+                warn!("CUDA decode graph LSA warmup failed (passes={effective_passes}): {err}");
+                zen7_telemetry::record_decode_graph_fallback(FallbackReason::CaptureFailed);
+                if !state.denied.contains(&key) {
+                    state.denied.push(key);
+                }
+                return Ok(None);
+            }
+            Err(err) => return Err(err),
+        };
 
         let capture_key = key.clone();
         let capture_res = {

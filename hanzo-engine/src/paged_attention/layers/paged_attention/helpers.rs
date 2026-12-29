@@ -468,7 +468,23 @@ pub(super) fn try_paged_lsa(
                 &*storage as *const _ as usize
             };
             let Some(pinned) = ctx.layer(layer_key) else {
-                return Ok(None);
+                if let Some(raw_lsa_cfg) = crate::attention::LsaConfig::global() {
+                    let policy_lsa_cfg;
+                    let eff_lsa_cfg: &crate::attention::LsaConfig =
+                        match crate::policy::active_qsa_top_k() {
+                            Some(top_k) => {
+                                policy_lsa_cfg = raw_lsa_cfg.with_policy_top_k(top_k, kv_len);
+                                &policy_lsa_cfg
+                            }
+                            None => &raw_lsa_cfg,
+                        };
+                    if !eff_lsa_cfg.active_for_seq_len(kv_len) {
+                        return Ok(None);
+                    }
+                }
+                return Err(hanzo_ml::Error::msg(format!(
+                    "LSA graph capture missing pinned layer (layer_key={layer_key:#x})"
+                )));
             };
             let (h_kv, d_h, d_v) = (pinned.plan.h_kv, pinned.plan.d_h, pinned.plan.d_v);
             let (k_tail, v_tail) = ctx.tail_buffers(h_kv, d_h, d_v).ok_or_else(|| {
