@@ -5919,6 +5919,7 @@ mod tests {
 
     #[test]
     fn lsa_generation_starts_nonzero_and_bumps_on_install_clear() {
+        let prev = LsaConfig::global();
         let g0 = lsa_config_gen();
         assert!(g0 >= 1, "lsa_config_gen must reserve 0 for non-LSA keys");
         LsaConfig::default().install();
@@ -5929,5 +5930,8 @@ mod tests {
         let g2 = lsa_config_gen();
         assert!(g2 > g1, "clear must bump generation");
         assert!(LsaConfig::global().is_none());
+        if let Some(cfg) = prev {
+            (*cfg).clone().install();
+        }
     }
 }
