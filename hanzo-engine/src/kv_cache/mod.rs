@@ -561,14 +561,15 @@ pub fn hybrid_kv_zero_copy_enabled() -> bool {
 }
 
 /// Checks whether a single-sequence [`KvCache`] satisfies all layout invariants for zero-copy
-/// handoff (`dim(0) == 1`, contiguous backing tensor, `capacity_seq_len` matching backing tensor
-/// extent, and `current_seq_len <= capacity_seq_len`).
+/// handoff (`dim(0) == 1`, contiguous backing tensor with `start_offset == 0`,
+/// `capacity_seq_len` matching backing tensor extent, and `current_seq_len <= capacity_seq_len`).
 fn single_seq_zero_copy_eligible(kv: &KvCache) -> bool {
     match kv {
         KvCache::Normal { k, v } => {
             let ok = |c: &SingleCache| {
                 c.all_data.as_ref().is_some_and(|t| {
                     t.is_contiguous()
+                        && t.layout().start_offset() == 0
                         && t.dims().first() == Some(&1)
                         && t.dim(c.dim).ok() == Some(c.capacity_seq_len)
                         && c.current_seq_len <= c.capacity_seq_len
@@ -580,6 +581,7 @@ fn single_seq_zero_copy_eligible(kv: &KvCache) -> bool {
             let ok = |c: &RotatingCache| {
                 c.all_data.as_ref().is_some_and(|t| {
                     t.is_contiguous()
+                        && t.layout().start_offset() == 0
                         && t.dims().first() == Some(&1)
                         && t.dim(c.dim).ok() == Some(c.capacity_seq_len)
                 })
@@ -587,6 +589,32 @@ fn single_seq_zero_copy_eligible(kv: &KvCache) -> bool {
             ok(k) && ok(v) && k.current_seq_len == v.current_seq_len
         }
         KvCache::Shared { .. } => true,
+    }
+}
+
+/// Allocates a fresh, unaliased contiguous tensor with `start_offset == 0` containing the exact
+/// data of `t`. Unlike [`Tensor::contiguous`] (a no-op on already-contiguous views such as
+/// `chunk(B, 0)` slices of full-capacity batched KV buffers), [`Tensor::force_contiguous`]
+/// guarantees complete storage isolation and zero offset for per-sequence KV caches.
+fn detach_seq_tensor(t: &Tensor) -> Result<Tensor> {
+    t.force_contiguous()
+}
+
+/// Synchronizes every distinct Metal device present among `devices` so in-flight GPU reads
+/// referencing old KV buffers complete before those buffers are dropped back into Metal's
+/// pooled allocator (`Arc::strong_count == 1`, `HazardTrackingModeUntracked`).
+fn sync_metal_devices<'a>(devices: impl IntoIterator<Item = &'a Device>) {
+    let mut synced: Vec<hanzo_ml::DeviceLocation> = Vec::new();
+    for dev in devices {
+        if dev.is_metal() {
+            let loc = dev.location();
+            if !synced.contains(&loc) {
+                if let Err(e) = dev.synchronize() {
+                    tracing::warn!("Metal KV cache barrier synchronize failed: {e}");
+                }
+                synced.push(loc);
+            }
+        }
     }
 }
 
@@ -661,18 +689,66 @@ impl<T: CacheManagerMixin + MetadataMixin + ?Sized> CacheManager<T> for NormalCa
                 && hybrid_kv_zero_copy_enabled()
                 && first_k.is_contiguous()
                 && first_v.is_contiguous()
+                && first_k.layout().start_offset() == 0
+                && first_v.layout().start_offset() == 0
             {
                 new_k_cache.push(Some(first_k));
                 new_v_cache.push(Some(first_v));
                 continue;
             }
-            // Build dims for batched cache
+            // Build dims for batched cache using the maximum capacity across sequences so
+            // sequences that previously grew to different capacities never fail `slice_set`.
+            let cache_dim = {
+                let src_cache = if modify_draft_cache {
+                    seqs[0].normal_draft_cache()
+                } else {
+                    seqs[0].normal_cache()
+                };
+                match src_cache.get(layer).unwrap().as_ref().unwrap() {
+                    KvCache::Normal { k, .. } => k.dim,
+                    KvCache::Rotating { k, .. } => k.dim,
+                    KvCache::Shared { .. } => unreachable!(),
+                }
+            };
+            let mut max_cap_k = first_k.dim(cache_dim).unwrap();
+            let mut max_cap_v = first_v.dim(cache_dim).unwrap();
+            for seq in seqs.iter_mut() {
+                let src_cache = if modify_draft_cache {
+                    seq.normal_draft_cache()
+                } else {
+                    seq.normal_cache()
+                };
+                if let Some(cache) = src_cache.get(layer).unwrap().as_ref() {
+                    match cache {
+                        KvCache::Normal { k, v } => {
+                            if let Some(kd) = k.all_data.as_ref() {
+                                max_cap_k = max_cap_k.max(kd.dim(cache_dim).unwrap());
+                            }
+                            if let Some(vd) = v.all_data.as_ref() {
+                                max_cap_v = max_cap_v.max(vd.dim(cache_dim).unwrap());
+                            }
+                        }
+                        KvCache::Rotating { k, v } => {
+                            if let Some(kd) = k.all_data.as_ref() {
+                                max_cap_k = max_cap_k.max(kd.dim(cache_dim).unwrap());
+                            }
+                            if let Some(vd) = v.all_data.as_ref() {
+                                max_cap_v = max_cap_v.max(vd.dim(cache_dim).unwrap());
+                            }
+                        }
+                        KvCache::Shared { .. } => {}
+                    }
+                }
+            }
+            let per_seq_b = first_k.dims()[0];
             let mut dims_k = first_k.dims().to_vec();
             let mut dims_v = first_v.dims().to_vec();
-            dims_k[0] *= batch_len;
-            dims_v[0] *= batch_len;
-            let batch_k = Tensor::zeros(dims_k.clone(), first_k.dtype(), first_k.device()).unwrap();
-            let batch_v = Tensor::zeros(dims_v.clone(), first_v.dtype(), first_v.device()).unwrap();
+            dims_k[0] = per_seq_b * batch_len;
+            dims_v[0] = per_seq_b * batch_len;
+            dims_k[cache_dim] = max_cap_k;
+            dims_v[cache_dim] = max_cap_v;
+            let batch_k = Tensor::zeros(dims_k, first_k.dtype(), first_k.device()).unwrap();
+            let batch_v = Tensor::zeros(dims_v, first_v.dtype(), first_v.device()).unwrap();
             // Fill each sequence's cache slice
             for (i, seq) in seqs.iter_mut().enumerate() {
                 let src_cache = if modify_draft_cache {
@@ -692,9 +768,17 @@ impl<T: CacheManagerMixin + MetadataMixin + ?Sized> CacheManager<T> for NormalCa
                     }
                     KvCache::Shared { .. } => continue,
                 };
-                let offset = i * first_k.dims()[0];
-                batch_k.slice_set(&src_k, 0, offset).unwrap();
-                batch_v.slice_set(&src_v, 0, offset).unwrap();
+                let offset = i * per_seq_b;
+                batch_k
+                    .narrow(0, offset, per_seq_b)
+                    .unwrap()
+                    .slice_set(&src_k.contiguous().unwrap(), cache_dim, 0)
+                    .unwrap();
+                batch_v
+                    .narrow(0, offset, per_seq_b)
+                    .unwrap()
+                    .slice_set(&src_v.contiguous().unwrap(), cache_dim, 0)
+                    .unwrap();
             }
             new_k_cache.push(Some(batch_k));
             new_v_cache.push(Some(batch_v));
@@ -721,22 +805,29 @@ impl<T: CacheManagerMixin + MetadataMixin + ?Sized> CacheManager<T> for NormalCa
                     let template_cache_dim = old_k.dim;
                     let template_cache_csl = old_k.current_seq_len;
                     let template_cache_msl = old_k.max_seq_len;
-                    let template_cache_capsl = old_k.capacity_seq_len;
+                    let k_data = k_cache.map(|x| x.contiguous().unwrap());
+                    let v_data = v_cache.map(|x| x.contiguous().unwrap());
+                    let cap_k = k_data.as_ref().map_or(old_k.capacity_seq_len, |t| {
+                        t.dim(template_cache_dim).unwrap()
+                    });
+                    let cap_v = v_data.as_ref().map_or(old_k.capacity_seq_len, |t| {
+                        t.dim(template_cache_dim).unwrap()
+                    });
 
                     caches.push(KvCache::Normal {
                         k: SingleCache {
-                            all_data: k_cache.map(|x| x.contiguous().unwrap()),
+                            all_data: k_data,
                             dim: template_cache_dim,
                             current_seq_len: template_cache_csl,
                             max_seq_len: template_cache_msl,
-                            capacity_seq_len: template_cache_capsl,
+                            capacity_seq_len: cap_k,
                         },
                         v: SingleCache {
-                            all_data: v_cache.map(|x| x.contiguous().unwrap()),
+                            all_data: v_data,
                             dim: template_cache_dim,
                             current_seq_len: template_cache_csl,
                             max_seq_len: template_cache_msl,
-                            capacity_seq_len: template_cache_capsl,
+                            capacity_seq_len: cap_v,
                         },
                     });
                 }
@@ -744,23 +835,30 @@ impl<T: CacheManagerMixin + MetadataMixin + ?Sized> CacheManager<T> for NormalCa
                     let template_cache_dim = old_k.dim;
                     let template_cache_csl = old_k.current_seq_len;
                     let template_cache_msl = old_k.max_seq_len;
-                    let template_cache_capsl = old_k.capacity_seq_len;
+                    let k_data = k_cache.map(|x| x.contiguous().unwrap());
+                    let v_data = v_cache.map(|x| x.contiguous().unwrap());
+                    let cap_k = k_data.as_ref().map_or(old_k.capacity_seq_len, |t| {
+                        t.dim(template_cache_dim).unwrap()
+                    });
+                    let cap_v = v_data.as_ref().map_or(old_k.capacity_seq_len, |t| {
+                        t.dim(template_cache_dim).unwrap()
+                    });
 
                     caches.push(KvCache::Rotating {
                         k: RotatingCache {
-                            all_data: k_cache.map(|x| x.contiguous().unwrap()),
+                            all_data: k_data,
                             dim: template_cache_dim,
                             current_seq_len: template_cache_csl,
                             max_seq_len: template_cache_msl,
-                            capacity_seq_len: template_cache_capsl,
+                            capacity_seq_len: cap_k,
                             last_append_result: None,
                         },
                         v: RotatingCache {
-                            all_data: v_cache.map(|x| x.contiguous().unwrap()),
+                            all_data: v_data,
                             dim: template_cache_dim,
                             current_seq_len: template_cache_csl,
                             max_seq_len: template_cache_msl,
-                            capacity_seq_len: template_cache_capsl,
+                            capacity_seq_len: cap_v,
                             last_append_result: None,
                         },
                     });
@@ -774,6 +872,17 @@ impl<T: CacheManagerMixin + MetadataMixin + ?Sized> CacheManager<T> for NormalCa
     }
     fn clone_out_cache(&self, pipeline: &T, seqs: &mut [&mut Sequence], modify_draft_cache: bool) {
         let all_cache = pipeline.cache().normal();
+        let num_seqs = seqs.len();
+        if num_seqs > 1 {
+            // Drain any in-flight Metal reads from `clone_in_cache` / `forward_inputs` before
+            // overwriting and dropping each sequence's previous KV buffers back into Metal's
+            // untracked power-of-two buffer pool.
+            sync_metal_devices(all_cache.0.iter().filter_map(|layer| match layer {
+                KvCache::Normal { k, .. } => k.all_data.as_ref().map(Tensor::device),
+                KvCache::Rotating { k, .. } => k.all_data.as_ref().map(Tensor::device),
+                KvCache::Shared { .. } => None,
+            }));
+        }
         for layer in 0..pipeline.get_metadata().num_hidden_layers {
             let cache = all_cache.0.get(layer).unwrap();
             if let KvCache::Shared { owner } = cache {
@@ -802,10 +911,10 @@ impl<T: CacheManagerMixin + MetadataMixin + ?Sized> CacheManager<T> for NormalCa
                 KvCache::Shared { .. } => unreachable!(),
             };
 
-            let k_caches = k_cache.chunk(seqs.len(), 0).unwrap();
-            debug_assert_eq!(k_caches.len(), seqs.len());
-            let v_caches = v_cache.chunk(seqs.len(), 0).unwrap();
-            debug_assert_eq!(v_caches.len(), seqs.len());
+            let k_caches = k_cache.chunk(num_seqs, 0).unwrap();
+            debug_assert_eq!(k_caches.len(), num_seqs);
+            let v_caches = v_cache.chunk(num_seqs, 0).unwrap();
+            debug_assert_eq!(v_caches.len(), num_seqs);
 
             for (seq_i, seq) in seqs.iter_mut().enumerate() {
                 let output_cache = if modify_draft_cache {
@@ -814,8 +923,23 @@ impl<T: CacheManagerMixin + MetadataMixin + ?Sized> CacheManager<T> for NormalCa
                     seq.normal_cache()
                 };
                 let seq_cache = &mut output_cache[layer];
-                let k = k_caches.get(seq_i).unwrap().clone();
-                let v = v_caches.get(seq_i).unwrap().clone();
+                let k_slice = k_caches.get(seq_i).unwrap();
+                let v_slice = v_caches.get(seq_i).unwrap();
+                let (k, v) = if num_seqs == 1
+                    && k_slice.layout().start_offset() == 0
+                    && v_slice.layout().start_offset() == 0
+                {
+                    (k_slice.clone(), v_slice.clone())
+                } else {
+                    // Detach each sequence into an unaliased start_offset == 0 buffer: `chunk()`
+                    // returns contiguous views with `start_offset > 0` for `seq_i > 0` sharing the
+                    // batched backing buffer, so a subsequent single-sequence zero-copy append
+                    // would alias across concurrent requests.
+                    (
+                        detach_seq_tensor(k_slice).unwrap(),
+                        detach_seq_tensor(v_slice).unwrap(),
+                    )
+                };
 
                 match cache {
                     KvCache::Normal {
@@ -1543,6 +1667,17 @@ impl<T: CacheManagerMixin + MetadataMixin + ?Sized> CacheManager<T> for HybridCa
         let hybrid_cache = pipeline.cache().hybrid();
         let num_seqs = seqs.len();
         let zero_copy = hybrid_kv_zero_copy_enabled();
+        if num_seqs > 1 {
+            sync_metal_devices(hybrid_cache.caches.iter().filter_map(|layer| match layer {
+                HybridLayerCache::Attention(KvCache::Normal { k, .. }) => {
+                    k.all_data.as_ref().map(Tensor::device)
+                }
+                HybridLayerCache::Attention(KvCache::Rotating { k, .. }) => {
+                    k.all_data.as_ref().map(Tensor::device)
+                }
+                _ => None,
+            }));
+        }
 
         // Split attention layers' and side K/V caches back to sequences.
         for layer_idx in 0..hybrid_cache.caches.len() {
@@ -1566,9 +1701,12 @@ impl<T: CacheManagerMixin + MetadataMixin + ?Sized> CacheManager<T> for HybridCa
                     let v_chunks = v.chunk(num_seqs, 0).unwrap();
 
                     for (seq_idx, seq) in seqs.iter_mut().enumerate() {
-                        // chunk() returns non-contiguous views; all_data must be contiguous.
-                        let seq_k = k_chunks.get(seq_idx).unwrap().contiguous().unwrap();
-                        let seq_v = v_chunks.get(seq_idx).unwrap().contiguous().unwrap();
+                        // Detach each sequence into its own unaliased `start_offset == 0` buffer.
+                        // Plain `.contiguous()` is a no-op on already-contiguous `chunk()` slices
+                        // (e.g. full-capacity KV buffers), which would leave `seq_idx > 0` aliasing
+                        // the shared batched buffer at a non-zero offset.
+                        let seq_k = detach_seq_tensor(k_chunks.get(seq_idx).unwrap()).unwrap();
+                        let seq_v = detach_seq_tensor(v_chunks.get(seq_idx).unwrap()).unwrap();
 
                         let seq_cache = if modify_draft_cache {
                             seq.normal_draft_cache()
@@ -1808,8 +1946,8 @@ fn try_kv_append_dual_metal(
 
     let (k_src_s, k_src_l) = k_src.storage_and_layout();
     let (v_src_s, v_src_l) = v_src.storage_and_layout();
-    let (k_dst_s, _) = k_dst.storage_and_layout();
-    let (v_dst_s, _) = v_dst.storage_and_layout();
+    let (k_dst_s, k_dst_l) = k_dst.storage_and_layout();
+    let (v_dst_s, v_dst_l) = v_dst.storage_and_layout();
     let (
         Storage::Metal(k_src_m),
         Storage::Metal(v_src_m),
@@ -1834,7 +1972,9 @@ fn try_kv_append_dual_metal(
         v_src_m.buffer(),
         v_src_l.start_offset() * v_src.dtype().size_in_bytes(),
         k_dst_m.buffer(),
+        k_dst_l.start_offset() * k_dst.dtype().size_in_bytes(),
         v_dst_m.buffer(),
+        v_dst_l.start_offset() * v_dst.dtype().size_in_bytes(),
         head_dim,
         n_kv,
         src_seq,
@@ -1908,8 +2048,8 @@ fn try_kv_append_rotating_metal(
     {
         let (k_src_s, k_src_l) = k_src.storage_and_layout();
         let (v_src_s, v_src_l) = v_src.storage_and_layout();
-        let (k_dst_s, _) = k_dst.storage_and_layout();
-        let (v_dst_s, _) = v_dst.storage_and_layout();
+        let (k_dst_s, k_dst_l) = k_dst.storage_and_layout();
+        let (v_dst_s, v_dst_l) = v_dst.storage_and_layout();
         let (
             Storage::Metal(k_src_m),
             Storage::Metal(v_src_m),
@@ -1934,7 +2074,9 @@ fn try_kv_append_rotating_metal(
             v_src_m.buffer(),
             v_src_l.start_offset() * v_src.dtype().size_in_bytes(),
             k_dst_m.buffer(),
+            k_dst_l.start_offset() * k_dst.dtype().size_in_bytes(),
             v_dst_m.buffer(),
+            v_dst_l.start_offset() * v_dst.dtype().size_in_bytes(),
             head_dim,
             n_kv,
             src_seq,
@@ -2531,5 +2673,312 @@ mod payload_tests {
         std::env::remove_var("ENGINE_HYBRID_KV_ZERO_COPY");
         std::env::remove_var("HANZO_HYBRID_KV_ZERO_COPY");
         super::HYBRID_KV_ZERO_COPY_STATE.store(0, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn single_seq_zero_copy_rejects_chunk_nonzero_start_offset() -> hanzo_ml::Result<()> {
+        let batched_k = Tensor::zeros((4, 2, 16, 4), hanzo_ml::DType::F32, &Device::Cpu)?;
+        let batched_v = Tensor::zeros((4, 2, 16, 4), hanzo_ml::DType::F32, &Device::Cpu)?;
+        let k_chunks = batched_k.chunk(4, 0)?;
+        let v_chunks = batched_v.chunk(4, 0)?;
+
+        // `chunk(4, 0)` on a full-capacity batched KV tensor returns contiguous views with
+        // `start_offset > 0` for `seq_i > 0` sharing the same backing buffer as `seq 0`.
+        assert!(k_chunks[1].is_contiguous());
+        assert!(k_chunks[1].layout().start_offset() > 0);
+
+        let aliased = KvCache::Normal {
+            k: SingleCache {
+                all_data: Some(k_chunks[1].clone()),
+                dim: 2,
+                current_seq_len: 4,
+                max_seq_len: 64,
+                capacity_seq_len: 16,
+            },
+            v: SingleCache {
+                all_data: Some(v_chunks[1].clone()),
+                dim: 2,
+                current_seq_len: 4,
+                max_seq_len: 64,
+                capacity_seq_len: 16,
+            },
+        };
+        assert!(
+            !super::single_seq_zero_copy_eligible(&aliased),
+            "start_offset > 0 chunk view must never enter zero-copy handoff"
+        );
+
+        let detached_k0 = super::detach_seq_tensor(&k_chunks[0])?;
+        let detached_k1 = super::detach_seq_tensor(&k_chunks[1])?;
+        assert_eq!(detached_k0.layout().start_offset(), 0);
+        assert_eq!(detached_k1.layout().start_offset(), 0);
+
+        // Mutating detached seq 1 must not leak into seq 0 or the original batched buffer.
+        let marker = Tensor::full(7.5f32, (1, 2, 1, 4), &Device::Cpu)?;
+        detached_k1.slice_set(&marker, 2, 0)?;
+        assert_eq!(
+            detached_k0.flatten_all()?.to_vec1::<f32>()?[0],
+            0.0,
+            "detached seq 0 must remain isolated from seq 1 writes"
+        );
+        assert_eq!(detached_k1.flatten_all()?.to_vec1::<f32>()?[0], 7.5);
+        Ok(())
+    }
+
+    #[test]
+    fn normal_cache_manager_batched_clone_out_isolates_sequences_and_handles_heterogeneous_caps(
+    ) -> hanzo_ml::Result<()> {
+        use crate::kv_cache::{CacheManager, EitherCache, NormalCache, NormalCacheManager};
+        use crate::pipeline::{
+            CacheManagerMixin, GeneralMetadata, MetadataMixin, Modalities, ModelKind,
+            SupportedModality,
+        };
+        use crate::sampler::Sampler;
+        use crate::sequence::{SeqStepType, Sequence, SequenceGroup, SequenceRecognizer};
+        use tokio::sync::{mpsc::channel, Mutex};
+
+        const LAYERS: usize = 2;
+        const N_KV: usize = 2;
+        const HEAD_DIM: usize = 4;
+
+        struct MockNormalPipe {
+            cache: EitherCache,
+            meta: std::sync::Arc<GeneralMetadata>,
+        }
+        impl CacheManagerMixin for MockNormalPipe {
+            fn clone_in_cache(&self, _: &mut [&mut Sequence]) {}
+            fn clone_out_cache(&self, _: &mut [&mut Sequence]) {}
+            fn set_none_cache(&self, _: &mut [&mut Sequence], _: bool, _: bool, _: bool) {}
+            fn cache(&self) -> &EitherCache {
+                &self.cache
+            }
+        }
+        impl MetadataMixin for MockNormalPipe {
+            fn device(&self) -> Device {
+                Device::Cpu
+            }
+            fn tokenizer(&self) -> Option<std::sync::Arc<tokenizers::Tokenizer>> {
+                None
+            }
+            fn name(&self) -> String {
+                "mock-qwen3-normal-pipe".to_string()
+            }
+            fn reset_non_granular_state(&self) {}
+            fn get_metadata(&self) -> std::sync::Arc<GeneralMetadata> {
+                self.meta.clone()
+            }
+            fn device_mapper(&self) -> Option<&dyn crate::device_map::DeviceMapper> {
+                None
+            }
+        }
+
+        let make_seq = |id: usize| -> Sequence {
+            let (tx, _rx) = channel(1);
+            let sampler =
+                Sampler::new(None, 0, None, None, None, None, None, 32, 1.0, 0.0, vec![]).unwrap();
+            let group = std::sync::Arc::new(Mutex::new(SequenceGroup::new(1, false, false, None)));
+            Sequence::new_waiting(
+                vec![1, 2, 3, 4],
+                format!("qwen3-seq-{id}"),
+                id,
+                0,
+                LAYERS,
+                tx,
+                sampler,
+                vec![],
+                vec![],
+                None,
+                false,
+                false,
+                group,
+                0,
+                0,
+                SequenceRecognizer::None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                SeqStepType::PromptAndDecode,
+                None,
+                None,
+                None,
+                false,
+                vec![],
+            )
+        };
+
+        let pipe = MockNormalPipe {
+            cache: EitherCache::Normal(NormalCache::new(LAYERS, 256)),
+            meta: std::sync::Arc::new(GeneralMetadata {
+                max_seq_len: 256,
+                llg_factory: None,
+                no_kv_cache: false,
+                no_prefix_cache: true,
+                num_hidden_layers: LAYERS,
+                eos_tok: vec![],
+                kind: ModelKind::Normal,
+                is_xlora: false,
+                activation_dtype: hanzo_ml::DType::F32,
+                sliding_window: None,
+                cache_config: None,
+                cache_engine: None,
+                model_metadata: None,
+                modalities: Modalities {
+                    input: vec![SupportedModality::Text],
+                    output: vec![SupportedModality::Text],
+                },
+                qsa_sliding_capable: false,
+            }),
+        };
+
+        // Step 1: Simulate a concurrent B=4 Qwen3 prefill into NormalCache (cap=16, len=4).
+        {
+            let mut normal = pipe.cache().normal();
+            for (layer_idx, kv) in normal.0.iter_mut().enumerate() {
+                *kv = KvCache::new_normal(2, 256, 16);
+                let mut k_data = Vec::with_capacity(4 * N_KV * 4 * HEAD_DIM);
+                let mut v_data = Vec::with_capacity(4 * N_KV * 4 * HEAD_DIM);
+                for b in 0..4usize {
+                    for h in 0..N_KV {
+                        for t in 0..4usize {
+                            for d in 0..HEAD_DIM {
+                                let base = (b * 1000 + layer_idx * 100 + h * 10 + t) as f32
+                                    + d as f32 * 0.01;
+                                k_data.push(base);
+                                v_data.push(-base);
+                            }
+                        }
+                    }
+                }
+                let k = Tensor::from_vec(k_data, (4, N_KV, 4, HEAD_DIM), &Device::Cpu)?;
+                let v = Tensor::from_vec(v_data, (4, N_KV, 4, HEAD_DIM), &Device::Cpu)?;
+                kv.append(&k, &v)?;
+            }
+        }
+
+        let mut seqs: Vec<Sequence> = (0..4).map(make_seq).collect();
+        {
+            let mut refs: Vec<&mut Sequence> = seqs.iter_mut().collect();
+            NormalCacheManager.clone_out_cache(&pipe, &mut refs, false);
+        }
+
+        // Every sequence must hold an unaliased start_offset == 0 buffer after batched clone_out.
+        for (seq_i, seq) in seqs.iter_mut().enumerate() {
+            for layer_idx in 0..LAYERS {
+                let kv = seq.normal_cache()[layer_idx].as_ref().unwrap();
+                assert!(
+                    super::single_seq_zero_copy_eligible(kv),
+                    "seq {seq_i} layer {layer_idx} must be start_offset==0 and zero-copy safe"
+                );
+                let KvCache::Normal { k, v } = kv else {
+                    panic!("expected Normal KvCache");
+                };
+                assert_eq!(k.all_data.as_ref().unwrap().layout().start_offset(), 0);
+                assert_eq!(v.all_data.as_ref().unwrap().layout().start_offset(), 0);
+            }
+        }
+
+        // Step 2: Run seq 1 alone (B=1 zero-copy fast path) and append a distinct decode token.
+        // Before the fix, seq 1 carried a chunk() start_offset > 0 view sharing seq 0's buffer,
+        // and try_kv_append_dual_metal wrote at offset 0 — clobbering seq 0!
+        {
+            let mut s1_ref = [&mut seqs[1]];
+            NormalCacheManager.clone_in_cache(&pipe, &mut s1_ref, false);
+        }
+        {
+            let mut normal = pipe.cache().normal();
+            for kv in normal.0.iter_mut() {
+                let k_new = Tensor::full(999.0f32, (1, N_KV, 1, HEAD_DIM), &Device::Cpu)?;
+                let v_new = Tensor::full(-999.0f32, (1, N_KV, 1, HEAD_DIM), &Device::Cpu)?;
+                kv.append(&k_new, &v_new)?;
+            }
+        }
+        {
+            let mut s1_ref = [&mut seqs[1]];
+            NormalCacheManager.clone_out_cache(&pipe, &mut s1_ref, false);
+        }
+
+        // Verify seq 0, 2, 3 are completely untouched and seq 1 has its exact new token at pos 4.
+        for seq_i in [0usize, 2, 3] {
+            let kv = seqs[seq_i].normal_cache()[0].as_ref().unwrap();
+            assert_eq!(kv.current_seq_len(), 4);
+            let k_vals = kv.k()?.unwrap().flatten_all()?.to_vec1::<f32>()?;
+            assert_eq!(
+                k_vals[0],
+                (seq_i * 1000) as f32,
+                "seq {seq_i} KV cache was corrupted by seq 1 write"
+            );
+            assert!(
+                k_vals.iter().all(|&x| (x - 999.0).abs() > 1.0),
+                "seq 1 marker leaked into seq {seq_i}"
+            );
+        }
+        {
+            let kv1 = seqs[1].normal_cache()[0].as_ref().unwrap();
+            assert_eq!(kv1.current_seq_len(), 5);
+            let k1_vals = kv1.k()?.unwrap().flatten_all()?.to_vec1::<f32>()?;
+            assert_eq!(k1_vals[0], 1000.0);
+            assert_eq!(k1_vals[4 * HEAD_DIM], 999.0);
+        }
+
+        // Step 3: Verify NormalCacheManager::clone_in_cache handles heterogeneous capacities
+        // across sequences (e.g. seq 2 at cap=16 paired with seq 0 grown to cap=32).
+        for layer_idx in 0..LAYERS {
+            let KvCache::Normal { k, v } = seqs[0].normal_cache()[layer_idx].as_mut().unwrap()
+            else {
+                panic!("expected Normal KvCache");
+            };
+            let grown_k =
+                Tensor::zeros((1, N_KV, 32, HEAD_DIM), hanzo_ml::DType::F32, &Device::Cpu)?;
+            let grown_v =
+                Tensor::zeros((1, N_KV, 32, HEAD_DIM), hanzo_ml::DType::F32, &Device::Cpu)?;
+            grown_k.slice_set(k.all_data.as_ref().unwrap(), 2, 0)?;
+            grown_v.slice_set(v.all_data.as_ref().unwrap(), 2, 0)?;
+            k.all_data = Some(grown_k);
+            k.capacity_seq_len = 32;
+            v.all_data = Some(grown_v);
+            v.capacity_seq_len = 32;
+        }
+        {
+            let (left, right) = seqs.split_at_mut(2);
+            let mut batch_refs = [&mut right[0], &mut left[0]]; // [seq 2 (cap=16), seq 0 (cap=32)]
+            NormalCacheManager.clone_in_cache(&pipe, &mut batch_refs, false);
+        }
+        {
+            let mut normal = pipe.cache().normal();
+            for kv in normal.0.iter_mut() {
+                let k_step = Tensor::full(42.0f32, (2, N_KV, 1, HEAD_DIM), &Device::Cpu)?;
+                let v_step = Tensor::full(-42.0f32, (2, N_KV, 1, HEAD_DIM), &Device::Cpu)?;
+                kv.append(&k_step, &v_step)?;
+            }
+        }
+        {
+            let (left, right) = seqs.split_at_mut(2);
+            let mut batch_refs = [&mut right[0], &mut left[0]];
+            NormalCacheManager.clone_out_cache(&pipe, &mut batch_refs, false);
+        }
+        let k2 = seqs[2].normal_cache()[0]
+            .as_ref()
+            .unwrap()
+            .k()?
+            .unwrap()
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        let k0 = seqs[0].normal_cache()[0]
+            .as_ref()
+            .unwrap()
+            .k()?
+            .unwrap()
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        assert_eq!(k2[0], 2000.0);
+        assert_eq!(k2[4 * HEAD_DIM], 42.0);
+        assert_eq!(k0[0], 0.0);
+        assert_eq!(k0[4 * HEAD_DIM], 42.0);
+        Ok(())
     }
 }

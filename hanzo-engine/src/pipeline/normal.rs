@@ -1214,10 +1214,11 @@ impl Loader for NormalLoader {
         {
             init_default_metal_graph_compute_budget();
             info!(
-                "metal_decode_graph eligibility: model={} eligible={} enabled={}",
+                "metal_decode_graph eligibility: model={} eligible={} enabled={} paged_attn={}",
                 self.model_id,
                 model.supports_metal_decode_graphs(),
                 metal_decode_graphs_enabled(),
+                cache_engine.is_some(),
             );
         }
         #[cfg(feature = "vulkan")]

@@ -113,7 +113,16 @@ pub(crate) fn cuda_prefill_graphs_enabled() -> bool {
 
 #[cfg(feature = "metal")]
 pub(crate) fn metal_graphs_enabled() -> bool {
-    *METAL_GRAPHS_ENABLED.get_or_init(|| resolve("METAL_GRAPHS", Some("GRAPHS"), true))
+    *METAL_GRAPHS_ENABLED.get_or_init(resolve_metal_graphs_env)
+}
+
+#[allow(dead_code)]
+pub(crate) fn resolve_metal_graphs_env() -> bool {
+    env_opt("METAL_GRAPHS")
+        .or_else(|| env_opt("METAL_DECODE_GRAPH"))
+        .or_else(|| env_opt("GRAPHS"))
+        .or_else(|| env_opt("PERF"))
+        .unwrap_or(true)
 }
 
 #[cfg(any(feature = "rocm", test))]
@@ -407,6 +416,9 @@ mod tests {
             "ENGINE_METAL_GRAPHS",
             "METAL_GRAPHS",
             "HANZO_METAL_GRAPHS",
+            "ENGINE_METAL_DECODE_GRAPH",
+            "METAL_DECODE_GRAPH",
+            "HANZO_METAL_DECODE_GRAPH",
             "ENGINE_VK_GRAPHS",
             "VK_GRAPHS",
             "HANZO_VK_GRAPHS",
@@ -486,6 +498,12 @@ mod tests {
         assert!(!super::resolve_compiled_graph_env());
         std::env::set_var("ENGINE_COMPILED_GRAPH", "1");
         assert!(super::resolve_compiled_graph_env());
+
+        // `HANZO_METAL_DECODE_GRAPH=0` disables Metal decode graphs unless `METAL_GRAPHS` overrides it.
+        std::env::set_var("HANZO_METAL_DECODE_GRAPH", "0");
+        assert!(!super::resolve_metal_graphs_env());
+        std::env::set_var("ENGINE_METAL_GRAPHS", "1");
+        assert!(super::resolve_metal_graphs_env());
 
         for k in keys {
             std::env::remove_var(k);
