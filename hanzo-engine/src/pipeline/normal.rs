@@ -1629,6 +1629,10 @@ impl NormalPipeline {
             zen7_telemetry::record_decode_graph_fallback(FallbackReason::DraftNeedsTargetHiddens);
             return Ok(None);
         }
+        if self.model.cuda_decode_graph_single_seq_only() && batch != 1 {
+            zen7_telemetry::record_decode_graph_fallback(FallbackReason::BatchGtOne);
+            return Ok(None);
+        }
         if seqlen_offsets.len() != batch
             || context_lens.len() != batch
             || position_ids.len() != batch
@@ -1645,7 +1649,7 @@ impl NormalPipeline {
         let max_kv_len = metadata
             .max_context_len
             .unwrap_or_else(|| seqlen_offsets.iter().copied().max().unwrap_or(0) + 1);
-        let q_offset = seqlen_offsets[0];
+        let q_offset = seqlen_offsets.first().copied().unwrap_or(0);
         let lsa_kv_len = metadata
             .full_paged_context_lens_cpu
             .as_ref()
@@ -1867,8 +1871,7 @@ impl NormalPipeline {
                 qsa_cfg,
                 active_state_indices.as_ref(),
             )?;
-        let _htod_cache_guard = cuda_device.enable_cuda_graph_htod_cache();
-        let (lsa_buffers, lsa_pins, lsa_ctx_guard) = match lsa_plan {
+        let (lsa_buffers, lsa_pins, lsa_ctx) = match lsa_plan {
             Some(plan) => {
                 let bufs = LsaDecodeGraphBuffers::new(
                     &plan.layers,
@@ -1884,11 +1887,12 @@ impl NormalPipeline {
                     plan.layers,
                     input_ids.device(),
                 )?;
-                let guard = crate::attention::enter_lsa_graph_context(lsa_ctx);
-                (Some(bufs), Some(plan.pins), Some(guard))
+                (Some(bufs), Some(plan.pins), Some(lsa_ctx))
             }
             None => (None, None, None),
         };
+        let _htod_cache_guard = cuda_device.enable_cuda_graph_htod_cache();
+        let lsa_ctx_guard = lsa_ctx.map(crate::attention::enter_lsa_graph_context);
 
         let mut ctx = ModelForwardContext::new(
             seqlen_offsets,
