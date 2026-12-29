@@ -452,6 +452,85 @@ pub(super) fn try_paged_lsa(
     sdpa_params: &SdpaParams,
     flash_params: Option<&FlashParams>,
 ) -> Result<Option<Tensor>> {
+    if let Some(ctx) = crate::attention::current_lsa_graph_context() {
+        let (batch_size, attention_heads, seq_len, head_size) = query_4d.dims4()?;
+        if batch_size == 1 && seq_len == 1 {
+            if sdpa_params.sliding_window.is_some()
+                || sdpa_params.sinks.is_some()
+                || alibi_slopes.is_some()
+                || flash_params.is_some_and(|fp| !fp.causal)
+                || key_cache.dtype() == DType::U32
+            {
+                return Ok(None);
+            }
+            let layer_key = {
+                let (storage, _) = key_cache.storage_and_layout();
+                &*storage as *const _ as usize
+            };
+            let Some(pinned) = ctx.layer(layer_key) else {
+                return Ok(None);
+            };
+            let (h_kv, d_h, d_v) = (pinned.plan.h_kv, pinned.plan.d_h, pinned.plan.d_v);
+            let (k_tail, v_tail) = ctx.tail_buffers(h_kv, d_h, d_v).ok_or_else(|| {
+                hanzo_ml::Error::msg(format!(
+                    "try_paged_lsa: missing tail scratch buffers for ({h_kv}, {d_h}, {d_v})"
+                ))
+            })?;
+            #[cfg(all(feature = "cuda", target_family = "unix"))]
+            {
+                let bt_2d = if block_tables.rank() == 1 {
+                    block_tables.unsqueeze(0)?
+                } else if block_tables.dim(0)? == 1 {
+                    block_tables.clone()
+                } else {
+                    block_tables.narrow(0, 0, 1)?
+                };
+                let bt_c = if bt_2d.is_contiguous() {
+                    bt_2d
+                } else {
+                    bt_2d.contiguous()?
+                };
+                hanzo_paged_attn::gather_kv_cache_tail_into(
+                    key_cache,
+                    value_cache,
+                    k_tail,
+                    v_tail,
+                    k_scale,
+                    v_scale,
+                    &bt_c,
+                    &ctx.tail_step,
+                    ctx.tail_cap,
+                )?;
+            }
+            #[cfg(not(all(feature = "cuda", target_family = "unix")))]
+            {
+                let _ = (k_scale, v_scale, block_tables);
+                hanzo_ml::bail!(
+                    "try_paged_lsa: active LsaGraphContext requires CUDA gather_kv_cache_tail_into"
+                );
+            }
+            let out = crate::attention::attend_lsa_graph(
+                query_4d,
+                k_tail,
+                v_tail,
+                &ctx.tail_mask,
+                &ctx.topk_meta,
+                sdpa_params,
+                &pinned.eff_cfg,
+                layer_key,
+            )?;
+            return format_sdpa_output_for_mask(
+                out,
+                attention_mask,
+                batch_size,
+                seq_len,
+                attention_heads,
+                head_size,
+            )
+            .map(Some);
+        }
+    }
+
     let Some(lsa_cfg) = crate::attention::LsaConfig::global() else {
         return Ok(None);
     };

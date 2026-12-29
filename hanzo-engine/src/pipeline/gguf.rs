@@ -24,8 +24,9 @@ use crate::pipeline::chat_template::{calculate_eos_tokens, BeginEndUnkPadTok, Ge
 #[cfg(feature = "cuda")]
 use crate::pipeline::cuda_graph::{
     capture_cuda_graph_with_output, cuda_decode_graphs_enabled, cuda_prefill_graphs_enabled,
-    zen6_cuda_decode_graphs_enabled, CudaDecodeGraphKey, CudaDecodeGraphMetadataBuffers,
-    CudaGraphHandle, CUDA_DECODE_GRAPH_CACHE_CAPACITY,
+    lsa_cuda_decode_graphs_enabled, zen6_cuda_decode_graphs_enabled, CudaDecodeGraphKey,
+    CudaDecodeGraphMetadataBuffers, CudaGraphHandle, LsaDecodeGraphBuffers, LsaDecodeGraphPlan,
+    CUDA_DECODE_GRAPH_CACHE_CAPACITY,
 };
 use crate::pipeline::loaders::DeviceMappedModelLoader;
 #[cfg(feature = "metal")]
@@ -627,9 +628,21 @@ struct CudaDecodeGraphEntry {
     /// before `graph.launch()` so `Model::Zen6` performs zero `DtoH` syncs under capture.
     ngram_embed: Option<Var>,
     metadata_buffers: CudaDecodeGraphMetadataBuffers,
+    lsa_buffers: Option<LsaDecodeGraphBuffers>,
+    lsa_pins: Option<crate::attention::LsaGraphPins>,
     _metadata: PagedAttentionInputMetadata,
     _personalization_pin: crate::models::zen7_adapters::Zen7PersonalizationPin,
     logits: Tensor,
+}
+
+#[cfg(feature = "cuda")]
+impl CudaDecodeGraphEntry {
+    fn lsa_pins_valid(&self, config_gen: u64) -> bool {
+        match &self.lsa_pins {
+            Some(pins) => pins.is_valid(config_gen),
+            None => true,
+        }
+    }
 }
 
 #[cfg(feature = "cuda")]
@@ -1933,15 +1946,6 @@ impl GGUFPipeline {
                 return Ok(None);
             }
         }
-        let max_kv_len = metadata
-            .max_context_len
-            .unwrap_or_else(|| seqlen_offsets.iter().copied().max().unwrap_or(0) + 1);
-        if let Some(ref lsa_cfg) = crate::attention::LsaConfig::global() {
-            if lsa_cfg.active_for_seq_len(max_kv_len) {
-                zen7_telemetry::record_decode_graph_fallback(FallbackReason::LsaActive);
-                return Ok(None);
-            }
-        }
         if passes.len() > 1 && passes.windows(2).any(|w| w[0] != w[1]) {
             zen7_telemetry::record_decode_graph_fallback(FallbackReason::Other);
             return Ok(None);
@@ -1951,6 +1955,85 @@ impl GGUFPipeline {
             return Ok(None);
         };
         let block_size = cache_config.block_size;
+        let max_kv_len = metadata
+            .max_context_len
+            .unwrap_or_else(|| seqlen_offsets.iter().copied().max().unwrap_or(0) + 1);
+        let q_offset = seqlen_offsets[0];
+        let lsa_kv_len = metadata
+            .full_paged_context_lens_cpu
+            .as_ref()
+            .and_then(|v| v.first().copied())
+            .or_else(|| {
+                metadata
+                    .paged_context_lens_cpu
+                    .as_ref()
+                    .and_then(|v| v.first().copied())
+            })
+            .unwrap_or(q_offset + 1);
+        let mut lsa_config_gen = crate::attention::lsa_config_gen();
+        let mut lsa_plan: Option<LsaDecodeGraphPlan> = None;
+        if let Some(ref raw_lsa_cfg) = crate::attention::LsaConfig::global() {
+            let policy_lsa_cfg;
+            let eff_lsa_cfg = match crate::policy::active_qsa_top_k() {
+                Some(top_k) => {
+                    policy_lsa_cfg = raw_lsa_cfg.with_policy_top_k(top_k, lsa_kv_len);
+                    &policy_lsa_cfg
+                }
+                None => raw_lsa_cfg,
+            };
+            if eff_lsa_cfg.active_for_seq_len(max_kv_len)
+                || eff_lsa_cfg.active_for_seq_len(lsa_kv_len)
+            {
+                if batch != 1 || !lsa_cuda_decode_graphs_enabled() {
+                    zen7_telemetry::record_decode_graph_fallback(FallbackReason::LsaActive);
+                    return Ok(None);
+                }
+                let lsa_bt_row0_cpu = metadata
+                    .full_block_tables_row0_cpu
+                    .as_deref()
+                    .or(metadata.block_tables_row0_cpu.as_deref())
+                    .map(Vec::as_slice);
+                let is_flashinfer_only = kv_cache
+                    .iter()
+                    .any(|(k, v)| hanzo_paged_attn::is_flashinfer_cache(k, v))
+                    || (metadata.block_tables.is_none() && metadata.full_block_tables.is_none());
+                match crate::attention::prepare_paged_lsa_decode(
+                    kv_cache,
+                    lsa_bt_row0_cpu,
+                    block_size,
+                    lsa_kv_len,
+                    q_offset,
+                    eff_lsa_cfg,
+                    is_flashinfer_only,
+                ) {
+                    crate::attention::LsaGraphEligibility::Inactive => {}
+                    crate::attention::LsaGraphEligibility::Ineligible(reason) => {
+                        zen7_telemetry::record_decode_graph_fallback(reason);
+                        return Ok(None);
+                    }
+                    crate::attention::LsaGraphEligibility::Eligible {
+                        config_gen,
+                        layers_sig,
+                        tail_start,
+                        tail_valid_len,
+                        tail_cap,
+                        pins,
+                        layers,
+                    } => {
+                        lsa_config_gen = config_gen;
+                        lsa_plan = Some(LsaDecodeGraphPlan {
+                            config_gen,
+                            layers_sig,
+                            tail_start,
+                            tail_valid_len,
+                            tail_cap,
+                            pins,
+                            layers,
+                        });
+                    }
+                }
+            }
+        }
         let overlay_snap = match (pinned_snapshot, &self.model) {
             (Some(s), Model::Zen6(_)) => Some(Arc::clone(s)),
             (None, Model::Zen6(ref model)) => model.memory_overlay_snapshot()?,
@@ -2006,27 +2089,33 @@ impl GGUFPipeline {
         let pool_gen = self.model.recurrent_pool_generation();
         let pers_gen = pers_pin.personalization_gen;
         let is_personalized = pers_pin.is_personalized;
-        let key = CudaDecodeGraphKey::new(input_ids, metadata, block_size)?
+        let mut key = CudaDecodeGraphKey::new(input_ids, metadata, block_size)?
             .with_recurrent_slot(self.model.active_recurrent_slot())
             .with_recurrent_pool_gen(pool_gen)
             .with_overlay_rev(overlay_rev)
             .with_passes(effective_passes)
             .with_personalization(pers_pin.personalization_sig, pers_gen)
             .with_qsa_mode(qsa_cfg, seqlen_offsets, metadata, block_size);
+        if let Some(ref plan) = lsa_plan {
+            key = key.with_lsa(plan.config_gen, plan.layers_sig, q_len);
+        }
 
         let mut state = self
             .cuda_decode_graph
             .lock()
             .expect("CUDA graph mutex poisoned");
-        // Drop any graphs captured against an older recurrent pool allocation or older
-        // personalization generation before checking the cache so freed device pointers are
-        // never replayed and unmounted adapters/deltas release their pins immediately.
+        // Drop any graphs captured against an older recurrent pool allocation, older
+        // personalization generation, or invalidated LSA session/config generation before
+        // checking the cache so freed device pointers are never replayed.
         state.entries.retain(|entry| {
             entry.key.recurrent_pool_gen() == pool_gen
                 && entry.key.personalization_gen() == pers_gen
+                && entry.lsa_pins_valid(lsa_config_gen)
         });
         state.denied.retain(|denied| {
-            denied.recurrent_pool_gen() == pool_gen && denied.personalization_gen() == pers_gen
+            denied.recurrent_pool_gen() == pool_gen
+                && denied.personalization_gen() == pers_gen
+                && (denied.lsa_config_gen() == 0 || denied.lsa_config_gen() == lsa_config_gen)
         });
         if state.disabled {
             zen7_telemetry::record_decode_graph_fallback(FallbackReason::DisabledOrUnsupported);
@@ -2074,6 +2163,9 @@ impl GGUFPipeline {
                 seqlen_offsets,
                 active_state_indices.as_ref(),
             )?;
+            if let (Some(lsa_buffers), Some(plan)) = (&entry.lsa_buffers, &lsa_plan) {
+                lsa_buffers.copy_lsa_inputs(plan.tail_start, plan.tail_valid_len, plan.tail_cap)?;
+            }
             entry.graph.launch()?;
             self.model
                 .advance_hybrid_seqlen_offset(seqlen_offsets, effective_passes);
@@ -2101,6 +2193,27 @@ impl GGUFPipeline {
                 active_state_indices.as_ref(),
             )?;
         let _htod_cache_guard = cuda_device.enable_cuda_graph_htod_cache();
+        let (lsa_buffers, lsa_pins, lsa_ctx_guard) = match lsa_plan {
+            Some(plan) => {
+                let bufs = LsaDecodeGraphBuffers::new(
+                    &plan.layers,
+                    plan.tail_start,
+                    plan.tail_valid_len,
+                    plan.tail_cap,
+                )?;
+                let lsa_ctx = bufs.graph_context(
+                    plan.config_gen,
+                    plan.tail_start,
+                    plan.tail_valid_len,
+                    plan.tail_cap,
+                    plan.layers,
+                    input_ids.device(),
+                )?;
+                let guard = crate::attention::enter_lsa_graph_context(lsa_ctx);
+                (Some(bufs), Some(plan.pins), Some(guard))
+            }
+            None => (None, None, None),
+        };
 
         let warmup_logits = self.run_decode_forward(
             input_ids,
@@ -2125,12 +2238,15 @@ impl GGUFPipeline {
                 context_lens,
                 kv_cache,
                 metadata_buffers,
+                lsa_buffers,
+                lsa_pins,
                 rebound_metadata,
                 pers_pin,
                 passes,
                 adapter_skus,
             )
         };
+        drop(lsa_ctx_guard);
         match capture_res {
             Ok(entry) => {
                 if state.entries.len() >= CUDA_DECODE_GRAPH_CACHE_CAPACITY {
@@ -2176,6 +2292,8 @@ impl GGUFPipeline {
         context_lens: &[(usize, usize)],
         kv_cache: &[(Tensor, Tensor)],
         metadata_buffers: CudaDecodeGraphMetadataBuffers,
+        lsa_buffers: Option<LsaDecodeGraphBuffers>,
+        lsa_pins: Option<crate::attention::LsaGraphPins>,
         rebound_metadata: PagedAttentionInputMetadata,
         personalization_pin: crate::models::zen7_adapters::Zen7PersonalizationPin,
         passes: &[usize],
@@ -2205,6 +2323,8 @@ impl GGUFPipeline {
             input_ids: input_ids_var,
             ngram_embed: ngram_embed_var,
             metadata_buffers,
+            lsa_buffers,
+            lsa_pins,
             _metadata: rebound_metadata,
             _personalization_pin: personalization_pin,
             logits,
