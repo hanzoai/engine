@@ -418,7 +418,9 @@ main() {
     echo ""
     echo "  hanzo-engine serve --model zenlm/zen4-coder --port 8000 --features cuda"
     echo ""
-    echo "Docs: https://engine.hanzo.ai"
+    echo "Product: https://hanzo.ai/engine"
+    echo "Docs: https://docs.hanzo.ai/docs"
+    echo "Site: https://engine.hanzo.ai"
     echo "Source: https://github.com/hanzoai/engine"
     echo ""
 
