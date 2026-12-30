@@ -61,6 +61,23 @@ fn gguf_dflash_requires_both_target_and_verifier() {
     assert!(gguf_dflash_blocker(true, true).is_none());
 }
 
+pub(crate) const NORMAL_DFLASH_UNSUPPORTED: &str =
+    "DFlash 2 decodes through the target's embedding and output head, which this model does not lend";
+
+// NormalPipeline permits non-paged DFlash but always requires the shared layers.
+pub(crate) fn normal_dflash_blocker(shared_heads: bool) -> Option<&'static str> {
+    (!shared_heads).then_some(NORMAL_DFLASH_UNSUPPORTED)
+}
+
+#[test]
+fn normal_dflash_requires_the_target_to_lend_both_heads() {
+    assert_eq!(
+        normal_dflash_blocker(false),
+        Some(NORMAL_DFLASH_UNSUPPORTED)
+    );
+    assert!(normal_dflash_blocker(true).is_none());
+}
+
 pub trait SpeculativeTargetMixin {
     /// Whether this target implements DFlash directly for the multimodal pipeline.
     fn supports_multimodal_dflash(&self) -> bool {

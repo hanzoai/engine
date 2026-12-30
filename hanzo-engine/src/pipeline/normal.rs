@@ -58,6 +58,7 @@ use crate::pipeline::{get_chat_template, Modalities, ModelForwardContext, Suppor
 use crate::pipeline::{ChatTemplate, LocalModelPaths};
 use crate::prefix_cacher::PrefixCacheManagerV2;
 use crate::sequence::Sequence;
+use crate::speculative::target::{normal_dflash_blocker, NORMAL_DFLASH_UNSUPPORTED};
 use crate::utils::tokenizer::get_tokenizer;
 use crate::utils::varbuilder_utils::DeviceForLoadTensor;
 use crate::utils::{
@@ -2403,6 +2404,10 @@ impl Pipeline for NormalPipeline {
         self.model.set_speculative_capture_paused(paused);
     }
 
+    fn dflash_unavailable_reason(&self) -> Option<&'static str> {
+        normal_dflash_blocker(self.model.speculative_shared_heads().is_some())
+    }
+
     fn attach_speculative(
         &mut self,
         mut config: crate::speculative::SpeculativeConfig,
@@ -2517,11 +2522,10 @@ impl Pipeline for NormalPipeline {
             return Ok(());
         }
         if let crate::speculative::SpeculativeConfig::Dflash { path, block_size } = config {
-            let heads = self.model.speculative_shared_heads().ok_or_else(|| {
-                hanzo_ml::Error::msg(
-                    "DFlash 2 decodes through the target's embedding and output head, which this model does not lend",
-                )
-            })?;
+            let heads = self
+                .model
+                .speculative_shared_heads()
+                .ok_or_else(|| hanzo_ml::Error::msg(NORMAL_DFLASH_UNSUPPORTED))?;
             let proposer = crate::models::qwen3_dflash::DFlash2Proposer::from_checkpoint(
                 std::path::Path::new(&path),
                 block_size,
