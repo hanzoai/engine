@@ -164,6 +164,11 @@ struct Args {
     #[arg(long = "adaptive-memory", default_value_t = false)]
     adaptive_memory: bool,
 
+    /// Execute cold (non-VRAM-resident) MoE experts directly on CPU/mmap with DFlash batched
+    /// cross-token deduplication, transferring only `[m, hidden]` outputs over PCIe.
+    #[arg(long = "hybrid-cold-cpu", default_value_t = false)]
+    hybrid_cold_cpu: bool,
+
     /// Cauchy-Schwarz bucketed vocabulary head tolerance (`0` = lossless exact greedy/top-k;
     /// `0 < eps <= 0.5` = certified TV-bounded softmax `TV(p_approx, p_exact) <= eps`).
     #[arg(long = "vocab-prune-eps", value_parser = parse_vocab_prune_eps)]
@@ -429,6 +434,9 @@ async fn main() -> Result<()> {
         hanzo_ml::quantized::expert_stream::set_enabled(true);
     } else if args.stream_experts {
         hanzo_ml::quantized::expert_stream::set_enabled(true);
+    }
+    if args.hybrid_cold_cpu {
+        hanzo_engine::set_hybrid_cold_cpu(true);
     }
     hanzo_engine::set_vocab_prune_eps(args.vocab_prune_eps);
 
