@@ -122,6 +122,8 @@ A desktop-control choice among 8 candidates, 40 cases, M4 Max 128 GB, shared mac
 | LiteRT-LM 0.21.0, Neural Engine | 31 | 36 | 40 | 49 | 57 |
 | LiteRT-LM 0.21.0, CPU | 30 | 40 | 36 | 313 | 547 |
 
+A sliding-window layer keeps and attends to only the 511 positions before a chunk; a full-attention layer keeps the whole context. The rows above were measured with every layer keeping the whole context.
+
 The outputs are not yet identical: LiteRT's two builds agree with each other on 36 picks of 40. LiteRT runs Google's own packed builds of the model (`litert-community`), and `hanzo-bench/step` drives it.
 
 ## Numerics Fingerprint Rule

@@ -7,7 +7,7 @@ fn main() -> anyhow::Result<()> {
     use std::path::Path;
     use std::time::Instant;
 
-    use hanzo_npu::{gemma::Gemma, GemmaModel, Times};
+    use hanzo_npu::{gemma::Gemma, GemmaModel};
     use serde_json::{json, Value};
 
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -35,7 +35,7 @@ fn main() -> anyhow::Result<()> {
     eprintln!("{:?}", engine.placement()?);
 
     let mut systems: Vec<String> = Vec::new();
-    let mut sessions = Vec::new();
+    let mut kept = Vec::new();
     for (row, case) in cases.iter().enumerate() {
         let system = text(&case["system"]);
         let at = match systems.iter().position(|s| *s == system) {
@@ -46,16 +46,15 @@ fn main() -> anyhow::Result<()> {
                 prefix.extend(ids(&format!(
                     "<|turn>system\n{system}<turn|>\n<|turn>user\n"
                 ))?);
-                let mut session = engine.session()?;
                 let start = Instant::now();
-                session.push(&prefix)?;
+                let prompt = engine.keep(&prefix)?;
                 eprintln!(
                     "prepare {} tokens {:.0} ms",
                     prefix.len(),
                     start.elapsed().as_secs_f64() * 1e3
                 );
                 systems.push(system);
-                sessions.push(session);
+                kept.push(prompt);
                 systems.len() - 1
             }
         };
@@ -67,14 +66,13 @@ fn main() -> anyhow::Result<()> {
             .iter()
             .map(|t| Ok(ids(&text(t))?[0]))
             .collect::<anyhow::Result<Vec<_>>>()?;
-        sessions[at].times = Times::default();
         let start = Instant::now();
-        let scores = sessions[at].choose(&question, &candidates)?;
+        let choice = kept[at].choose(&question, &candidates)?;
         let took = start.elapsed().as_secs_f64() * 1e3;
-        let t = sessions[at].times;
+        let (scores, t) = (choice.logits, choice.times);
         let best = (1..scores.len()).fold(0, |b, i| if scores[i] > scores[b] { i } else { b });
         // 1 ends the sequence and 106 the turn.
-        let generated = sessions[at].greedy(&question, tokens, &[1, 106])?;
+        let generated = kept[at].greedy(&question, tokens, &[1, 106])?;
         let words: Vec<u32> = generated.iter().map(|&t| t as u32).collect();
         let answer = tokenizer
             .decode(&words, false)

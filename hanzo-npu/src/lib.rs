@@ -19,6 +19,6 @@ mod apple;
 #[cfg(target_os = "macos")]
 pub use apple::{Model, Placement, Session};
 #[cfg(target_os = "macos")]
-pub use gemma_apple::{Model as GemmaModel, Session as GemmaSession, Times};
+pub use gemma_apple::{Choice, Kept, Model as GemmaModel, Times};
 pub use net::{write, Shape};
 pub use weights::Weights;

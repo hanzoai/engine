@@ -21,6 +21,46 @@ const TEXT: &str = "model.language_model.";
 /// Layers in one program.
 const GROUP: usize = 5;
 
+/// The past positions a layer attends to, and where its kept keys and values sit.
+#[derive(Debug, Clone, Copy)]
+pub enum Span {
+    /// Every one: position `p` is in slot `p` of these many.
+    All(usize),
+    /// The last ones: these many slots, the newest position in the last.
+    Recent(usize),
+}
+
+impl Span {
+    pub fn slots(self) -> usize {
+        match self {
+            Span::All(slots) | Span::Recent(slots) => slots,
+        }
+    }
+
+    /// Whether row `t` of a chunk that follows `at` kept positions attends to `slot`.
+    pub fn sees(self, slot: usize, t: usize, at: usize) -> bool {
+        match self {
+            Span::All(_) => slot < at,
+            // The slot holds position `at + slot - slots`: it must exist, and be among the
+            // `slots` before the row's own, `at + t`.
+            Span::Recent(slots) => slot + at >= slots && slot >= t,
+        }
+    }
+
+    /// Keep `new`, the rows of the positions from `at` on, in `memory`, a row of `width`
+    /// values a slot.
+    pub fn keep<T: Copy>(self, memory: &mut [T], new: &[T], width: usize, at: usize) {
+        match self {
+            Span::All(_) => memory[at * width..][..new.len()].copy_from_slice(new),
+            Span::Recent(_) => {
+                memory.copy_within(new.len().., 0);
+                let from = memory.len() - new.len();
+                memory[from..].copy_from_slice(new);
+            }
+        }
+    }
+}
+
 /// The sizes that fix the graph.
 #[derive(Debug, Clone)]
 pub struct Gemma {
@@ -98,7 +138,7 @@ impl Gemma {
             chunk,
             context,
         };
-        if context < 2 * chunk || chunk > gemma.window {
+        if context < 2 * chunk || chunk >= gemma.window {
             bail!("unsupported chunk {chunk} and context {context}");
         }
         Ok(gemma)
@@ -106,6 +146,16 @@ impl Gemma {
 
     pub fn layers(&self) -> usize {
         self.full.len()
+    }
+
+    /// The span of a full-attention layer, or of a sliding one, which sees `window` positions
+    /// that end with its own and so keeps one fewer.
+    pub fn span(&self, full: bool) -> Span {
+        if full {
+            Span::All(self.context)
+        } else {
+            Span::Recent(self.window - 1)
+        }
     }
 
     /// The layer whose keys and values `layer` attends to.
@@ -351,7 +401,8 @@ impl Net<'_> {
         new: Option<Made>,
     ) -> Result<(V, Made)> {
         let g = self.g;
-        let (c, n, d, len) = (g.chunk, g.heads, g.head(i), g.context);
+        let (c, n, d) = (g.chunk, g.heads, g.head(i));
+        let len = past.0.shape[2];
         let base = format!("layers.{i}.self_attn");
 
         let q = self.linear(x, &format!("{base}.q_proj"), n * d)?;
@@ -463,7 +514,7 @@ pub fn write_ple(weights: &Weights, dir: &Path, g: &Gemma) -> Result<()> {
 /// past as `k{s}`/`v{s}` and, when the source is in an earlier group, this chunk's as
 /// `sk{s}`/`sv{s}`.
 pub fn write(weights: &Weights, dir: &Path, g: &Gemma, layers: Range<usize>) -> Result<()> {
-    let (c, len) = (g.chunk, g.context);
+    let c = g.chunk;
     let mut p = Program::create(dir)?;
     let x = p.input("x", &[1, g.hidden, 1, c]);
     let ple = p.input("ple", &[1, g.layers() * g.per_layer, 1, c]);
@@ -478,7 +529,7 @@ pub fn write(weights: &Weights, dir: &Path, g: &Gemma, layers: Range<usize>) -> 
             Positions {
                 cos: p.input(cos, &[1, 1, c, d]),
                 sin: p.input(sin, &[1, 1, c, d]),
-                mask: p.input(mask, &[1, 1, c, len + c]),
+                mask: p.input(mask, &[1, 1, c, g.span(full).slots() + c]),
             }
         })
     };
@@ -490,11 +541,12 @@ pub fn write(weights: &Weights, dir: &Path, g: &Gemma, layers: Range<usize>) -> 
     sources.sort_unstable();
     sources.dedup();
     let mut memory = |name: &str, rows: usize, i: usize| p.input(name, &[1, 1, rows, g.head(i)]);
+    let slots = |s: usize| g.span(g.full[s]).slots();
     let past: Vec<(usize, V, V)> = sources
         .iter()
         .map(|&s| {
-            let k = memory(&format!("k{s}"), len, s);
-            (s, k, memory(&format!("v{s}"), len, s))
+            let k = memory(&format!("k{s}"), slots(s), s);
+            (s, k, memory(&format!("v{s}"), slots(s), s))
         })
         .collect();
     let earlier: Vec<(usize, V, V)> = sources
@@ -543,7 +595,34 @@ pub fn write(weights: &Weights, dir: &Path, g: &Gemma, layers: Range<usize>) -> 
 
 #[cfg(test)]
 mod tests {
-    use super::{integer, rounded};
+    use super::{integer, rounded, Span};
+
+    /// Positions kept chunk by chunk show each row exactly the past it may attend to.
+    #[test]
+    fn a_span_shows_each_row_its_positions() {
+        const WINDOW: usize = 8;
+        const CHUNK: usize = 4;
+        for span in [Span::All(64), Span::Recent(WINDOW - 1)] {
+            let mut memory = vec![usize::MAX; 2 * span.slots()];
+            let mut at = 0;
+            for n in [4, 1, 3, 4, 4, 1, 4] {
+                for t in 0..CHUNK {
+                    let seen: Vec<usize> = (0..span.slots())
+                        .filter(|&s| span.sees(s, t, at))
+                        .map(|s| memory[2 * s])
+                        .collect();
+                    let from = match span {
+                        Span::All(_) => 0,
+                        Span::Recent(_) => (at + t + 1).saturating_sub(WINDOW),
+                    };
+                    assert_eq!(seen, (from..at).collect::<Vec<_>>(), "{span:?} {at} {t}");
+                }
+                let new: Vec<usize> = (at..at + n).flat_map(|p| [p, p]).collect();
+                span.keep(&mut memory, &new, 2, at);
+                at += n;
+            }
+        }
+    }
 
     #[test]
     fn packed_rows_unpack_low_bits_first_and_offset() {

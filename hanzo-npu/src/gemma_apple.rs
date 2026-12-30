@@ -91,12 +91,22 @@ pub struct Model {
     head: Head,
 }
 
-/// One sequence: keys and values of the layers that own them.
-pub struct Session<'a> {
+/// Keys and values by the layer that owns them.
+type Pairs = Vec<(Array, Array)>;
+
+/// A prompt as its model keeps it. It borrows the model that made it and does not change, so
+/// every question asked of it follows the same prompt.
+pub struct Kept<'a> {
     model: &'a Model,
-    /// By layer, `[1, 1, context, head]`.
-    past: Vec<(Array, Array)>,
+    /// `[1, 1, slots, head]`, laid out as the layer's span says.
+    past: Pairs,
     len: usize,
+}
+
+/// One question's answer among its candidates.
+pub struct Choice {
+    /// The logit of each candidate, in their order.
+    pub logits: Vec<f32>,
     pub times: Times,
 }
 
@@ -110,7 +120,9 @@ impl Model {
         } else {
             MLComputeUnits::CPUOnly
         };
-        let tag = format!("gemma.{}x{}", gemma.chunk, gemma.context);
+        // Every size that shapes a program's inputs.
+        let slots = gemma.span(false).slots();
+        let tag = format!("gemma.{}x{}.{slots}", gemma.chunk, gemma.context);
         let part = |name: String, write: &dyn Fn(&Path) -> Result<()>| {
             let (model, compiled) = build(cache, &name, units, write)?;
             anyhow::Ok(Part { model, compiled })
@@ -156,20 +168,26 @@ impl Model {
         place(all.map(|p| p.compiled.as_path()), self.units)
     }
 
-    pub fn session(&self) -> Result<Session<'_>> {
+    /// Run `prompt` through the model and keep it.
+    pub fn keep(&self, prompt: &[usize]) -> Result<Kept<'_>> {
+        let mut kept = Kept {
+            model: self,
+            past: self.memory()?,
+            len: 0,
+        };
+        kept.push(prompt, &mut Times::default())?;
+        Ok(kept)
+    }
+
+    /// Empty memory for every layer that owns keys and values.
+    fn memory(&self) -> Result<Pairs> {
         let g = &self.gemma;
-        let past = (0..g.shared)
+        (0..g.shared)
             .map(|i| {
-                let shape = [1, 1, g.context, g.head(i)];
+                let shape = [1, 1, g.span(g.full[i]).slots(), g.head(i)];
                 Ok((floats(&shape, |_| {})?, floats(&shape, |_| {})?))
             })
-            .collect::<Result<Vec<_>>>()?;
-        Ok(Session {
-            model: self,
-            past,
-            len: 0,
-            times: Times::default(),
-        })
+            .collect()
     }
 
     /// The logit of each of `tokens` after a last hidden state, as the model's head gives it.
@@ -221,83 +239,118 @@ impl Model {
     }
 }
 
-impl Session<'_> {
-    pub fn len(&self) -> usize {
-        self.len
+impl Kept<'_> {
+    /// The logit of each of `candidates` after the prompt followed by `question`.
+    pub fn choose(&self, question: &[usize], candidates: &[usize]) -> Result<Choice> {
+        let mut times = Times::default();
+        let hidden = self.after(question, &mut times)?;
+        let mut since = Instant::now();
+        let logits = self.model.logits(&hidden, candidates)?;
+        times.head += lap(&mut since);
+        Ok(Choice { logits, times })
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    /// Add `tokens` to the sequence and return the hidden state after the last one.
-    pub fn push(&mut self, tokens: &[usize]) -> Result<Vec<f32>> {
-        let g = &self.model.gemma;
-        if tokens.is_empty() || tokens.len() > g.context - self.len {
-            bail!(
-                "{} tokens do not fit in the {} left",
-                tokens.len(),
-                g.context - self.len
-            );
+    /// Up to `n` tokens following the prompt and `question`, the most likely each time,
+    /// ending before one of `stop`.
+    pub fn greedy(&self, question: &[usize], n: usize, stop: &[usize]) -> Result<Vec<usize>> {
+        let mut times = Times::default();
+        let mut own = self.fork()?;
+        let mut hidden = own.push(question, &mut times)?;
+        let mut out = Vec::new();
+        while out.len() < n {
+            let token = self.model.best(&hidden)?;
+            if stop.contains(&token) {
+                break;
+            }
+            out.push(token);
+            if out.len() < n {
+                hidden = own.push(&[token], &mut times)?;
+            }
         }
+        Ok(out)
+    }
+
+    /// The hidden state after the last of `tokens`. Up to a chunk of them is one call that
+    /// writes nothing back; more take a copy of the memory for all but the last chunk.
+    fn after(&self, tokens: &[usize], times: &mut Times) -> Result<Vec<f32>> {
+        self.fits(tokens)?;
+        let chunk = self.model.gemma.chunk;
+        let (head, tail) = tokens.split_at((tokens.len() - 1) / chunk * chunk);
+        let own;
+        let kept = if head.is_empty() {
+            self
+        } else {
+            let mut fork = self.fork()?;
+            fork.push(head, times)?;
+            own = fork;
+            &own
+        };
+        autoreleasepool(|_| anyhow::Ok(kept.call(tail, times)?.0))
+    }
+
+    fn fits(&self, tokens: &[usize]) -> Result<()> {
+        let left = self.model.gemma.context - self.len;
+        if tokens.is_empty() || tokens.len() > left {
+            bail!("{} tokens do not fit in the {left} left", tokens.len());
+        }
+        Ok(())
+    }
+
+    /// The same prompt in memory of its own.
+    fn fork(&self) -> Result<Self> {
+        let past = self.model.memory()?;
+        for (to, from) in past.iter().zip(&self.past) {
+            data(&to.0).copy_from_slice(data(&from.0));
+            data(&to.1).copy_from_slice(data(&from.1));
+        }
+        Ok(Self {
+            model: self.model,
+            past,
+            len: self.len,
+        })
+    }
+
+    /// Add `tokens` and return the hidden state after the last one.
+    fn push(&mut self, tokens: &[usize], times: &mut Times) -> Result<Vec<f32>> {
+        self.fits(tokens)?;
+        let g = &self.model.gemma;
         let mut hidden = Vec::new();
         for chunk in tokens.chunks(g.chunk) {
-            hidden = autoreleasepool(|_| self.call(chunk))?;
+            hidden = autoreleasepool(|_| {
+                let (hidden, made) = self.call(chunk, times)?;
+                let mut since = Instant::now();
+                let (n, at) = (chunk.len(), self.len);
+                for (i, (kept, new)) in self.past.iter().zip(&made).enumerate() {
+                    let (span, d) = (g.span(g.full[i]), g.head(i));
+                    for (to, from) in [(&kept.0, &new.0), (&kept.1, &new.1)] {
+                        span.keep(data(to), &data(from)[..n * d], d, at);
+                    }
+                }
+                times.memory += lap(&mut since);
+                anyhow::Ok(hidden)
+            })?;
             self.len += chunk.len();
         }
         Ok(hidden)
     }
 
-    /// The logit of each of `candidates` after the sequence followed by `question`. The
-    /// sequence is left as it was: what the question wrote lies past its end.
-    pub fn choose(&mut self, question: &[usize], candidates: &[usize]) -> Result<Vec<f32>> {
-        let len = self.len;
-        let hidden = self.push(question);
-        self.len = len;
-        let mut since = Instant::now();
-        let logits = self.model.logits(&hidden?, candidates);
-        self.times.head += lap(&mut since);
-        logits
-    }
-
-    /// Up to `n` tokens following the sequence and `question`, the most likely each time,
-    /// ending before one of `stop`. The sequence is left as it was.
-    pub fn greedy(&mut self, question: &[usize], n: usize, stop: &[usize]) -> Result<Vec<usize>> {
-        let len = self.len;
-        let mut out = Vec::new();
-        let mut hidden = self.push(question);
-        while let Ok(h) = &hidden {
-            let token = self.model.best(h)?;
-            if stop.contains(&token) {
-                break;
-            }
-            out.push(token);
-            if out.len() == n {
-                break;
-            }
-            hidden = self.push(&[token]);
-        }
-        self.len = len;
-        hidden?;
-        Ok(out)
-    }
-
-    /// One call over up to a chunk of tokens following the sequence.
-    fn call(&mut self, tokens: &[usize]) -> Result<Vec<f32>> {
+    /// One call over up to a chunk of tokens following the memory, which it only reads:
+    /// the hidden state after the last token, and the chunk's keys and values by layer.
+    fn call(&self, tokens: &[usize], times: &mut Times) -> Result<(Vec<f32>, Pairs)> {
         let model = self.model;
         let g = &model.gemma;
-        let (c, n, at, len) = (g.chunk, tokens.len(), self.len, g.context);
+        let (c, n, at) = (g.chunk, tokens.len(), self.len);
         let mut since = Instant::now();
         let x = model.embed(&model.words, tokens, (g.hidden as f32).sqrt())?;
         let token = model.embed(&model.layered, tokens, (g.per_layer as f32).sqrt())?;
-        self.times.calls += 1;
-        self.times.embed += lap(&mut since);
+        times.calls += 1;
+        times.embed += lap(&mut since);
         let output = predict(
             &model.ple.model,
             &[("x".into(), x.clone()), ("token".into(), token)],
         )?;
         let ple = feature(&output, "ple")?;
-        self.times.ple += lap(&mut since);
+        times.ple += lap(&mut since);
 
         let turn = |full: bool, sine: bool| -> Result<Array> {
             let frequencies = g.frequencies(full);
@@ -311,17 +364,19 @@ impl Session<'_> {
                 }
             })
         };
-        // A position sees the past slots already filled, then the chunk up to itself; in a
-        // sliding layer only the `window` positions that end with its own.
-        let mask = |window: Option<usize>| -> Result<Array> {
-            floats(&[1, 1, c, len + c], |mask| {
+        // A position sees what its span holds for it, then the chunk up to itself.
+        let mask = |full: bool| -> Result<Array> {
+            let span = g.span(full);
+            let slots = span.slots();
+            floats(&[1, 1, c, slots + c], |mask| {
                 let off = f16::from_f32(-30000.0);
-                for (t, row) in mask.chunks_mut(len + c).enumerate() {
-                    row[at..len].fill(off);
-                    row[len + t + 1..].fill(off);
-                    if let Some(window) = window {
-                        row[..(at + t + 1).saturating_sub(window).min(at)].fill(off);
+                for (t, row) in mask.chunks_mut(slots + c).enumerate() {
+                    for (slot, v) in row[..slots].iter_mut().enumerate() {
+                        if !span.sees(slot, t, at) {
+                            *v = off;
+                        }
                     }
+                    row[slots + t + 1..].fill(off);
                 }
             })
         };
@@ -330,16 +385,16 @@ impl Session<'_> {
             [
                 ("cos", turn(false, false)?),
                 ("sin", turn(false, true)?),
-                ("window", mask(Some(g.window))?),
+                ("window", mask(false)?),
             ],
             [
                 ("cos_wide", turn(true, false)?),
                 ("sin_wide", turn(true, true)?),
-                ("full", mask(None)?),
+                ("full", mask(true)?),
             ],
         ];
 
-        self.times.inputs += lap(&mut since);
+        times.inputs += lap(&mut since);
         let mut x = x;
         // This chunk's keys and values by source layer.
         let mut made: Vec<Option<(Array, Array)>> = vec![None; g.shared];
@@ -368,7 +423,7 @@ impl Session<'_> {
             }
             let output = predict(&part.model, &named)?;
             x = feature(&output, "hidden")?;
-            self.times.layers += lap(&mut since);
+            times.layers += lap(&mut since);
             for i in layers.filter(|&i| i < g.shared) {
                 // Core ML may pad what it returns; the next call takes it packed.
                 let packed = |name: String| -> Result<Array> {
@@ -381,17 +436,14 @@ impl Session<'_> {
                 };
                 made[i] = Some((packed(format!("new_k{i}"))?, packed(format!("new_v{i}"))?));
             }
-            self.times.memory += lap(&mut since);
+            times.memory += lap(&mut since);
         }
-        for (i, new) in made.iter().enumerate() {
-            let (k, v) = new.as_ref().context("a layer made no keys")?;
-            let d = g.head(i);
-            for (to, from) in [(&self.past[i].0, k), (&self.past[i].1, v)] {
-                data(to)[at * d..(at + n) * d].copy_from_slice(&data(from)[..n * d]);
-            }
-        }
-        let hidden = values(&x);
-        self.times.memory += lap(&mut since);
-        hidden
+        let made = made
+            .into_iter()
+            .map(|new| new.context("a layer made no keys"))
+            .collect::<Result<Pairs>>()?;
+        let hidden = values(&x)?;
+        times.memory += lap(&mut since);
+        Ok((hidden, made))
     }
 }
