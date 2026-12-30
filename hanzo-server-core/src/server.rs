@@ -1026,7 +1026,7 @@ impl ServerBuilder {
                 available_headroom_bytes,
             )?
         };
-        auto_profile.apply_sparse_kv_defaults();
+        auto_profile.apply_sparse_kv_defaults(&device);
         let mapper = init_mapper(&self.num_device_layers, &auto_device_map_params);
         let paged_attn = resolve_qsa_sliding_paged_attn(
             &device,
@@ -1329,7 +1329,7 @@ impl ServerBuilder {
                 available_headroom_bytes,
             )?
         };
-        auto_profile.apply_sparse_kv_defaults();
+        auto_profile.apply_sparse_kv_defaults(&device);
         let mapper = init_mapper(
             &first_model
                 .num_device_layers
