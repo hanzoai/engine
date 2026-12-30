@@ -3895,6 +3895,21 @@ pub fn populate_missing_rlvr_ref_logprobs(
     examples: &mut [LoadedTeacherExample],
     dev: &Device,
 ) -> Result<usize> {
+    populate_missing_rlvr_ref_logprobs_with_loop_mode(model, examples, dev, 1, LoopMode::Fixed)
+}
+
+/// [`populate_missing_rlvr_ref_logprobs`] honoring explicit recurrent `loop_passes` and
+/// `loop_mode` (`Fixed` vs `Adaptive`) so reference log-probabilities match the active
+/// recurrent forward pass configuration when combining `grpo-rlvr` with `--train-loop-passes > 1`.
+pub fn populate_missing_rlvr_ref_logprobs_with_loop_mode(
+    model: &ModelWeights,
+    examples: &mut [LoadedTeacherExample],
+    dev: &Device,
+    loop_passes: usize,
+    loop_mode: LoopMode,
+) -> Result<usize> {
+    let use_looped_forward =
+        loop_passes > 1 && model.active_loop_passes() > 1 && model.start_layer() == 0;
     let mut populated = 0usize;
     for ex in examples.iter_mut() {
         let needs_ref = ex
@@ -3904,7 +3919,18 @@ pub fn populate_missing_rlvr_ref_logprobs(
         if !needs_ref {
             continue;
         }
-        let logits = forward_example_logits(model, ex, dev)?;
+        let logits = if use_looped_forward {
+            let ids_t = Tensor::new(ex.example.ids.as_slice(), dev)?.unsqueeze(0)?;
+            crate::recurrence::begin_step_observation_with_mode(
+                loop_mode == LoopMode::Adaptive,
+                loop_mode,
+            );
+            let res = model.forward_train_with_passes(&ids_t, loop_passes);
+            let _ = crate::recurrence::take_step_trace();
+            res?
+        } else {
+            forward_example_logits(model, ex, dev)?
+        };
         let pos_t = Tensor::new(ex.target_positions.as_slice(), dev)?;
         let picked = logits
             .squeeze(0)?
@@ -3971,6 +3997,8 @@ pub struct QatCheckpointFingerprint {
     pub seed: u64,
     #[serde(default = "default_train_loop_passes")]
     pub train_loop_passes: usize,
+    #[serde(default)]
+    pub train_loop_weights: bool,
 }
 
 fn default_train_loop_passes() -> usize {
@@ -5788,11 +5816,18 @@ pub fn run_recover(args: &RecoverArgs) -> Result<()> {
     );
 
     if rlvr_examples > 0 && args.rlvr_kl_beta > 0.0 {
-        let populated = populate_missing_rlvr_ref_logprobs(&model, &mut examples, &device)?;
+        let populated = populate_missing_rlvr_ref_logprobs_with_loop_mode(
+            &model,
+            &mut examples,
+            &device,
+            args.train_loop_passes,
+            loop_mode,
+        )?;
         if populated > 0 {
             eprintln!(
-                "[zen7-qat grpo-rlvr] snapshotted base BF16 reference log-probs for {populated}/{rlvr_examples} RLVR examples (Schulman K3 kl_beta={})",
-                args.rlvr_kl_beta
+                "[zen7-qat grpo-rlvr] snapshotted base BF16 reference log-probs for {populated}/{rlvr_examples} RLVR examples (Schulman K3 kl_beta={}, loop_passes={}, loop_mode={loop_mode})",
+                args.rlvr_kl_beta,
+                args.train_loop_passes,
             );
         }
     }
@@ -5884,6 +5919,7 @@ pub fn run_recover(args: &RecoverArgs) -> Result<()> {
             num_examples: examples.len(),
             seed: args.seed,
             train_loop_passes: args.train_loop_passes,
+            train_loop_weights: args.train_loop_weights,
         },
         base_label: base_label.to_string(),
         finish_at_step: args.finish_at_step,
@@ -14360,6 +14396,7 @@ mod tests {
             num_examples: exs.len(),
             seed: 99,
             train_loop_passes: 1,
+            train_loop_weights: false,
         };
         let opts_pause = QatCheckpointOpts {
             checkpoint_dir: ckpt_tmp.path().join("ckpt"),
@@ -14388,6 +14425,33 @@ mod tests {
             .downcast_ref::<QatPausedError>()
             .expect("error must be QatPausedError");
         assert_eq!(paused.step_completed, 1);
+
+        // Fail-closed: flipping `train_loop_weights` across `--resume` must reject cleanly
+        // via checkpoint fingerprint mismatch instead of mismatching Adam buffer lengths.
+        let mut flipped_fp = fp.clone();
+        flipped_fp.train_loop_weights = !fp.train_loop_weights;
+        let opts_flipped = QatCheckpointOpts {
+            resume: true,
+            fingerprint: flipped_fp,
+            ..opts_pause.clone()
+        };
+        let mismatch_err = run_qat_training_loop_with_extras(
+            &m_res,
+            &a_res,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &exs,
+            &cfg,
+            &QatRunExtras {
+                checkpoint_opts: Some(&opts_flipped),
+                ..Default::default()
+            },
+        )
+        .expect_err("flipping train_loop_weights across --resume must fail closed");
+        assert!(
+            mismatch_err.to_string().contains("fingerprint mismatch"),
+            "unexpected error on train_loop_weights flip: {mismatch_err:#}"
+        );
 
         let opts_resume = QatCheckpointOpts {
             resume: true,
