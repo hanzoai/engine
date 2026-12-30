@@ -873,16 +873,20 @@ impl<T: CacheManagerMixin + MetadataMixin + ?Sized> CacheManager<T> for NormalCa
     fn clone_out_cache(&self, pipeline: &T, seqs: &mut [&mut Sequence], modify_draft_cache: bool) {
         let all_cache = pipeline.cache().normal();
         let num_seqs = seqs.len();
-        if num_seqs > 1 {
-            // Drain any in-flight Metal reads from `clone_in_cache` / `forward_inputs` before
-            // overwriting and dropping each sequence's previous KV buffers back into Metal's
-            // untracked power-of-two buffer pool.
+        let sync_all_cache = || {
             sync_metal_devices(all_cache.0.iter().filter_map(|layer| match layer {
                 KvCache::Normal { k, .. } => k.all_data.as_ref().map(Tensor::device),
                 KvCache::Rotating { k, .. } => k.all_data.as_ref().map(Tensor::device),
                 KvCache::Shared { .. } => None,
             }));
+        };
+        if num_seqs > 1 || !hybrid_kv_zero_copy_enabled() {
+            // Drain any in-flight Metal reads from `clone_in_cache` / `forward_inputs` before
+            // overwriting and dropping each sequence's previous KV buffers back into Metal's
+            // untracked power-of-two buffer pool.
+            sync_all_cache();
         }
+        let mut did_detach = false;
         for layer in 0..pipeline.get_metadata().num_hidden_layers {
             let cache = all_cache.0.get(layer).unwrap();
             if let KvCache::Shared { owner } = cache {
@@ -935,6 +939,7 @@ impl<T: CacheManagerMixin + MetadataMixin + ?Sized> CacheManager<T> for NormalCa
                     // returns contiguous views with `start_offset > 0` for `seq_i > 0` sharing the
                     // batched backing buffer, so a subsequent single-sequence zero-copy append
                     // would alias across concurrent requests.
+                    did_detach = true;
                     (
                         detach_seq_tensor(k_slice).unwrap(),
                         detach_seq_tensor(v_slice).unwrap(),
@@ -989,6 +994,13 @@ impl<T: CacheManagerMixin + MetadataMixin + ?Sized> CacheManager<T> for NormalCa
                     KvCache::Shared { .. } => unreachable!(),
                 }
             }
+        }
+        if did_detach || num_seqs > 1 {
+            // Drain async Metal blits dispatched by `detach_seq_tensor` that read `all_cache`
+            // before returning, because `BlitCommandEncoder::copy_from_buffer` only tracks
+            // `dst_buffer` and a subsequent `clone_in_cache`/`set_none_cache` may drop `all_cache`
+            // back into Metal's untracked pool while those blits are still in flight.
+            sync_all_cache();
         }
     }
     fn set_none_cache(
@@ -1654,7 +1666,7 @@ impl<T: CacheManagerMixin + MetadataMixin + ?Sized> CacheManager<T> for HybridCa
         let hybrid_cache = pipeline.cache().hybrid();
         let num_seqs = seqs.len();
         let zero_copy = hybrid_kv_zero_copy_enabled();
-        if num_seqs > 1 {
+        let sync_hybrid_cache = || {
             sync_metal_devices(hybrid_cache.caches.iter().filter_map(|layer| match layer {
                 HybridLayerCache::Attention(KvCache::Normal { k, .. }) => {
                     k.all_data.as_ref().map(Tensor::device)
@@ -1664,7 +1676,11 @@ impl<T: CacheManagerMixin + MetadataMixin + ?Sized> CacheManager<T> for HybridCa
                 }
                 _ => None,
             }));
+        };
+        if num_seqs > 1 || !zero_copy {
+            sync_hybrid_cache();
         }
+        let mut did_detach = false;
 
         // Split attention layers' and side K/V caches back to sequences.
         for layer_idx in 0..hybrid_cache.caches.len() {
@@ -1686,6 +1702,7 @@ impl<T: CacheManagerMixin + MetadataMixin + ?Sized> CacheManager<T> for HybridCa
                 if let (Ok(Some(k)), Ok(Some(v))) = (kv_cache.k(), kv_cache.v()) {
                     let k_chunks = k.chunk(num_seqs, 0).unwrap();
                     let v_chunks = v.chunk(num_seqs, 0).unwrap();
+                    did_detach = true;
 
                     for (seq_idx, seq) in seqs.iter_mut().enumerate() {
                         // Detach each sequence into its own unaliased `start_offset == 0` buffer.
@@ -1740,6 +1757,11 @@ impl<T: CacheManagerMixin + MetadataMixin + ?Sized> CacheManager<T> for HybridCa
             }
             // For recurrent layers: No splitting needed!
             // The pool was updated in-place during forward via scatter operations.
+        }
+        if did_detach || num_seqs > 1 {
+            // Drain async Metal blits dispatched by `detach_seq_tensor` that read `hybrid_cache`
+            // before returning so subsequent buffer-pool reuse cannot overwrite in-flight reads.
+            sync_hybrid_cache();
         }
 
         // Persist per-layer Unlimited QSA Sliding Window & Zen 8 TTT fast-weight state back onto
@@ -1921,6 +1943,9 @@ fn try_kv_append_dual_metal(
     let k_dst = kc.all_data.as_ref().unwrap();
     let v_dst = vc.all_data.as_ref().unwrap();
     if k_dst.shape() != v_dst.shape() {
+        return Ok(false);
+    }
+    if k_dst.dtype() != k_src.dtype() || v_dst.dtype() != v_src.dtype() {
         return Ok(false);
     }
     let max_seq = k_dst.dim(2)?;
