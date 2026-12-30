@@ -50,8 +50,8 @@ g++ -std=c++17 -O2 -fPIC -shared "$kit/src/xrt_shim.cpp" -o "$kit/libhanzo_xdna.
   fail "the bridge did not build: install g++, uuid-dev and libxrt-dev"
 export ENGINE_NPU_XDNA_LIB=$kit/libhanzo_xdna.so
 
-mkdir -p "$model/kernels"
-cp -r "$kit"/kernels/* "$model/kernels/"
+mkdir -p "$model/kernels" && cp -r "$kit"/kernels/* "$model/kernels/" ||
+  fail "could not copy the kernels from $kit/kernels to $model/kernels"
 
 section "checks"
 "$kit/bin/xdna_check" "$model" "$kit/reference.jsonl" "$out/results.json" "$rounds"
