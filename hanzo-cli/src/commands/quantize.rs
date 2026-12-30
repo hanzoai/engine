@@ -8,19 +8,43 @@ use anyhow::Result;
 use tracing::{info, warn};
 
 use hanzo_engine::{
-    expand_isq_value, export_gguf, initialize_logging, GgufOutputType, IsqType, ModelSelected,
+    estimate_zen8_budget, expand_isq_value, export_gguf, initialize_logging, GgufOutputType,
+    IsqType, ModelSelected, Zen8QuantPreset,
 };
 use hanzo_server_core::server::{defaults, ServerBuilder};
 
-use crate::args::{GlobalOptions, OutputFormat, QuantizeModelType};
+use crate::args::{default_isq_for_preset, GlobalOptions, OutputFormat, QuantizeModelType};
 
-/// Extract ISQ values from the QuantizeModelType
-fn get_isq_values(model_type: &QuantizeModelType) -> &[String] {
+/// Extract ISQ values from the QuantizeModelType (defaulting from `--preset` when set)
+fn get_isq_values(model_type: &QuantizeModelType) -> Vec<String> {
+    let quant = match model_type {
+        QuantizeModelType::Auto { quantization, .. }
+        | QuantizeModelType::Text { quantization, .. }
+        | QuantizeModelType::Multimodal { quantization, .. }
+        | QuantizeModelType::Embedding { quantization, .. } => quantization,
+        QuantizeModelType::Zen8Plan { .. } => return Vec::new(),
+    };
+    if !quant.in_situ_quant.is_empty() {
+        return quant.in_situ_quant.clone();
+    }
+    if let Some(preset) = quant.preset {
+        return vec![default_isq_for_preset(preset).to_string()];
+    }
+    Vec::new()
+}
+
+/// Extract optional Zen 8 preset + expert count from the QuantizeModelType
+fn get_zen8_preset(model_type: &QuantizeModelType) -> Option<(Zen8QuantPreset, u64)> {
     match model_type {
-        QuantizeModelType::Auto { quantization, .. } => &quantization.in_situ_quant,
-        QuantizeModelType::Text { quantization, .. } => &quantization.in_situ_quant,
-        QuantizeModelType::Multimodal { quantization, .. } => &quantization.in_situ_quant,
-        QuantizeModelType::Embedding { quantization, .. } => &quantization.in_situ_quant,
+        QuantizeModelType::Auto { quantization, .. }
+        | QuantizeModelType::Text { quantization, .. }
+        | QuantizeModelType::Multimodal { quantization, .. }
+        | QuantizeModelType::Embedding { quantization, .. } => {
+            quantization.preset.map(|p| (p, quantization.preset_experts))
+        }
+        QuantizeModelType::Zen8Plan {
+            preset, experts, ..
+        } => Some((*preset, *experts)),
     }
 }
 
@@ -31,6 +55,7 @@ fn get_output_path(model_type: &QuantizeModelType) -> &PathBuf {
         QuantizeModelType::Text { output, .. } => &output.output_path,
         QuantizeModelType::Multimodal { output, .. } => &output.output_path,
         QuantizeModelType::Embedding { output, .. } => &output.output_path,
+        QuantizeModelType::Zen8Plan { .. } => unreachable!("Zen8Plan exits before output lookup"),
     }
 }
 
@@ -41,6 +66,7 @@ fn get_format(model_type: &QuantizeModelType) -> OutputFormat {
         | QuantizeModelType::Text { output, .. }
         | QuantizeModelType::Multimodal { output, .. }
         | QuantizeModelType::Embedding { output, .. } => output.format,
+        QuantizeModelType::Zen8Plan { .. } => OutputFormat::Uqff,
     }
 }
 
@@ -51,6 +77,7 @@ fn get_model_id(model_type: &QuantizeModelType) -> &str {
         QuantizeModelType::Text { model, .. } => &model.model_id,
         QuantizeModelType::Multimodal { model, .. } => &model.model_id,
         QuantizeModelType::Embedding { model, .. } => &model.model_id,
+        QuantizeModelType::Zen8Plan { .. } => "",
     }
 }
 
@@ -61,6 +88,7 @@ fn get_no_readme(model_type: &QuantizeModelType) -> bool {
         QuantizeModelType::Text { output, .. } => output.no_readme,
         QuantizeModelType::Multimodal { output, .. } => output.no_readme,
         QuantizeModelType::Embedding { output, .. } => output.no_readme,
+        QuantizeModelType::Zen8Plan { .. } => true,
     }
 }
 
@@ -73,12 +101,40 @@ fn get_readme_overrides(model_type: &QuantizeModelType) -> (Option<String>, Opti
         | QuantizeModelType::Embedding { output, .. } => {
             (output.uqff_base_model.clone(), output.uqff_repo_id.clone())
         }
+        QuantizeModelType::Zen8Plan { .. } => (None, None),
     }
 }
 
 /// Run UQFF quantization and generation, supporting multiple ISQ types.
 pub async fn run_quantize(model_type: QuantizeModelType, global: GlobalOptions) -> Result<()> {
+    if let QuantizeModelType::Zen8Plan {
+        preset,
+        experts,
+        json,
+    } = model_type
+    {
+        let est = estimate_zen8_budget(preset, experts);
+        if json {
+            println!("{}", serde_json::to_string_pretty(&est)?);
+        } else {
+            println!("{}", est.format_summary());
+        }
+        return Ok(());
+    }
+
     initialize_logging();
+
+    if let Some((preset, experts)) = get_zen8_preset(&model_type) {
+        let est = estimate_zen8_budget(preset, experts);
+        info!("\n{}", est.format_summary());
+        if !est.fits_vram_budget {
+            anyhow::bail!(
+                "Zen 8 preset `{preset}` ({experts} experts) exceeds VRAM ceiling ({} > {})",
+                est.peak_gpu_vram_bytes,
+                est.gpu_vram_ceiling_bytes
+            );
+        }
+    }
 
     if get_format(&model_type) == OutputFormat::Gguf {
         return run_gguf_export(&model_type).await;
@@ -97,7 +153,7 @@ pub async fn run_quantize(model_type: QuantizeModelType, global: GlobalOptions) 
     let mut seen_strings = HashSet::new();
     let mut seen_types = HashSet::new();
     let mut expanded_isq: Vec<IsqType> = Vec::new();
-    for val in isq_values {
+    for val in &isq_values {
         if !seen_strings.insert(val.to_lowercase()) {
             warn!("Duplicate --isq value '{}'; skipping.", val);
             continue;
@@ -539,6 +595,10 @@ fn convert_to_model_selected(
                 hf_cache_path: device.hf_cache.clone(),
             };
             Ok((model_selected, device.cpu, device.device_layers.clone()))
+        }
+
+        QuantizeModelType::Zen8Plan { .. } => {
+            anyhow::bail!("Zen8Plan is a dry-run budget command and does not load a model")
         }
     }
 }

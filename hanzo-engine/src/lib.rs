@@ -349,7 +349,13 @@ pub use hanzo_llm_mcp::{
 pub use hanzo_llm_mcp::{
     McpClient, McpClientConfig, McpServerConfig, McpServerSource, McpToolInfo,
 };
-pub use hanzo_quant::{export_gguf, GgufOutputType, IsqBits, IsqType, MULTI_LORA_DELIMITER};
+pub use hanzo_quant::{
+    classify_zen8_tensor, estimate_zen8_budget, estimate_zen8_budget_for_dims, export_gguf,
+    tq1_58, zen8_presets, BlockTq1_58, BlockTq1_58Super, GgufOutputType, IsqBits, IsqType,
+    Tq158Error, Zen8BudgetEstimate, Zen8ModelDims, Zen8QuantPreset, Zen8TensorFormat,
+    Zen8TensorPlacement, Zen8TensorQuantAssignment, Zen8TensorQuantRole, MULTI_LORA_DELIMITER,
+    ZEN8_4GB_VRAM_CEILING_BYTES, ZEN8_8GB_VRAM_CEILING_BYTES,
+};
 pub use hanzo_sandbox::{NetworkMode, SandboxPolicy};
 
 /// Python code execution config.
