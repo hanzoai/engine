@@ -8,6 +8,7 @@
 //! - thenlper/gte-small
 #![allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
 
+use super::cpu_attention::{self, Mask};
 use hanzo_ml::{DType, Device, Module, Result, Tensor};
 use hanzo_nn::{Embedding, LayerNorm, LayerNormConfig, Linear};
 use serde::{Deserialize, Serialize};
@@ -25,6 +26,46 @@ use crate::{
     serde_default_fn,
 };
 use hanzo_quant::{QuantMethod, ShardedVarBuilder};
+
+const HOST_WORD_TABLE_BYTES: usize = 256 << 20;
+#[cfg(feature = "cuda")]
+const MIN_FUSED_ROWS: usize = 64;
+
+// Large vocabularies cost hundreds of MiB on discrete GPUs, so their tables stay on the host.
+// Each lookup then copies the token ids to the host and the gathered rows back.
+pub(crate) fn word_embedding_table(
+    vocab_size: usize,
+    hidden_size: usize,
+    vb: ShardedVarBuilder,
+) -> Result<Embedding> {
+    let vb = if vb.device().is_cuda()
+        && !crate::utils::normal::is_integrated_gpu(vb.device())
+        && vocab_size
+            .saturating_mul(hidden_size)
+            .saturating_mul(vb.dtype().size_in_bytes())
+            >= HOST_WORD_TABLE_BYTES
+    {
+        vb.set_device(Device::Cpu)
+    } else {
+        vb
+    };
+    embedding(vocab_size, hidden_size, vb, &None)
+}
+
+pub(crate) fn lookup_words(table: &Embedding, input_ids: &Tensor) -> Result<Tensor> {
+    let word_ids = input_ids.to_device(table.embeddings().device())?;
+    table.forward(&word_ids)?.to_device(input_ids.device())
+}
+
+fn project(layer: &Linear, x: &Tensor) -> Result<Tensor> {
+    #[cfg(feature = "cuda")]
+    if x.device().is_cuda() && x.dim(0)? * x.dim(1)? >= MIN_FUSED_ROWS {
+        if let Some(lt) = hanzo_quant::cublaslt::CUBLASLT_CONTROLLER.get_for_device(x.device()) {
+            return lt.cublaslt.linear(layer, x);
+        }
+    }
+    layer.forward(x)
+}
 
 // Default values for BERT config fields
 serde_default_fn!(usize, vocab_size_default, 30522);
@@ -124,12 +165,8 @@ struct BertEmbeddings {
 
 impl BertEmbeddings {
     fn new(cfg: &BertConfig, vb: ShardedVarBuilder) -> Result<Self> {
-        let word_embeddings = embedding(
-            cfg.vocab_size,
-            cfg.hidden_size,
-            vb.pp("word_embeddings"),
-            &None,
-        )?;
+        let word_embeddings =
+            word_embedding_table(cfg.vocab_size, cfg.hidden_size, vb.pp("word_embeddings"))?;
         let position_embeddings = embedding(
             cfg.max_position_embeddings,
             cfg.hidden_size,
@@ -157,7 +194,7 @@ impl BertEmbeddings {
         let device = input_ids.device();
 
         // Word embeddings
-        let word_embeds = self.word_embeddings.forward(input_ids)?;
+        let word_embeds = lookup_words(&self.word_embeddings, input_ids)?;
         let orig_dtype = word_embeds.dtype();
 
         // Position embeddings (0, 1, 2, ..., seq_len-1)
@@ -243,13 +280,35 @@ impl BertSelfAttention {
     ) -> Result<Tensor> {
         tracing::debug!("BertSelfAttention input shape: {:?}", hidden_states.shape());
 
-        let query = self.query.forward(hidden_states)?;
-        let key = self.key.forward(hidden_states)?;
-        let value = self.value.forward(hidden_states)?;
+        let query = project(&self.query, hidden_states)?;
+        let key = project(&self.key, hidden_states)?;
+        let value = project(&self.value, hidden_states)?;
 
         let query = self.transpose_for_scores(&query)?.contiguous()?;
         let key = self.transpose_for_scores(&key)?.contiguous()?;
         let value = self.transpose_for_scores(&value)?.contiguous()?;
+
+        if query.device().is_cpu()
+            && query.dtype() != DType::F64
+            && !query.track_op()
+            && !key.track_op()
+            && !value.track_op()
+        {
+            let context = cpu_attention::forward(
+                &query,
+                &key,
+                &value,
+                (self.attention_head_size as f32).sqrt().recip(),
+                Mask::Bidirectional(attention_mask),
+            )?;
+            let context = context.transpose(1, 2)?;
+            let (batch_size, seq_len, _, _) = context.dims4()?;
+            return context.reshape((
+                batch_size,
+                seq_len,
+                self.num_attention_heads * self.attention_head_size,
+            ));
+        }
 
         let attn_mask = match attention_mask {
             Some(mask) => AttentionMask::Custom(mask.clone()),
@@ -292,7 +351,7 @@ impl BertSelfOutput {
     }
 
     fn forward(&self, hidden_states: &Tensor, input_tensor: &Tensor) -> Result<Tensor> {
-        let hidden_states = self.dense.forward(hidden_states)?;
+        let hidden_states = project(&self.dense, hidden_states)?;
         self.layer_norm
             .forward_with_residual(&hidden_states, input_tensor)
     }
@@ -343,7 +402,7 @@ impl BertIntermediate {
     }
 
     fn forward(&self, hidden_states: &Tensor) -> Result<Tensor> {
-        let hidden_states = self.dense.forward(hidden_states)?;
+        let hidden_states = project(&self.dense, hidden_states)?;
         self.activation.forward(&hidden_states)
     }
 }
@@ -364,7 +423,7 @@ impl BertOutput {
     }
 
     fn forward(&self, hidden_states: &Tensor, input_tensor: &Tensor) -> Result<Tensor> {
-        let hidden_states = self.dense.forward(hidden_states)?;
+        let hidden_states = project(&self.dense, hidden_states)?;
         self.layer_norm
             .forward_with_residual(&hidden_states, input_tensor)
     }
@@ -513,6 +572,10 @@ impl BertEmbeddingModel {
 }
 
 impl EmbeddingModel for BertEmbeddingModel {
+    fn batch_pad_token(&self) -> Option<u32> {
+        self.cfg.pad_token_id.and_then(|id| u32::try_from(id).ok())
+    }
+
     fn forward(&self, input_ids: &Tensor, flash_params: &FlashParams) -> hanzo_ml::Result<Tensor> {
         tracing::debug!(
             "BertEmbeddingModel forward - input_ids shape: {:?}",
