@@ -357,58 +357,88 @@ impl Zen8ArchSpec {
 
         // 10 full-attention layers: gated Q (2*H_q*D), K (H_kv*D), V (H_kv*D), O (H_q*D),
         // plus QSA indexer (q_proj + k_proj + weights_proj).
-        let q_out = 2 * (self.num_attention_heads as u64) * (self.head_dim as u64);
-        let kv_out = (self.num_key_value_heads as u64) * (self.head_dim as u64);
-        let o_in = (self.num_attention_heads as u64) * (self.head_dim as u64);
-        let qsa_q = (self.indexer_n_heads as u64) * (self.indexer_head_dim as u64);
-        let qsa_k = (self.indexer_kv_heads as u64) * (self.indexer_head_dim as u64);
+        let q_out = 2u64
+            .saturating_mul(self.num_attention_heads as u64)
+            .saturating_mul(self.head_dim as u64);
+        let kv_out = (self.num_key_value_heads as u64).saturating_mul(self.head_dim as u64);
+        let o_in = (self.num_attention_heads as u64).saturating_mul(self.head_dim as u64);
+        let qsa_q = (self.indexer_n_heads as u64).saturating_mul(self.indexer_head_dim as u64);
+        let qsa_k = (self.indexer_kv_heads as u64).saturating_mul(self.indexer_head_dim as u64);
         let qsa_w = self.indexer_n_heads as u64;
-        let full_attn_per_layer_elems = (q_out + kv_out + kv_out + o_in + qsa_q + qsa_k + qsa_w) * h;
-        let full_attn_elems = (self.full_attn_layers as u64) * full_attn_per_layer_elems;
+        let full_attn_per_layer_elems = q_out
+            .saturating_add(kv_out)
+            .saturating_add(kv_out)
+            .saturating_add(o_in)
+            .saturating_add(qsa_q)
+            .saturating_add(qsa_k)
+            .saturating_add(qsa_w)
+            .saturating_mul(h);
+        let full_attn_elems =
+            (self.full_attn_layers as u64).saturating_mul(full_attn_per_layer_elems);
 
         // 30 GDN linear-attention layers: in_proj_qkv, in_proj_z, in_proj_a/b, out_proj.
-        let k_dim = (self.linear_num_key_heads as u64) * (self.linear_key_head_dim as u64);
-        let v_dim = (self.linear_num_value_heads as u64) * (self.linear_value_head_dim as u64);
-        let qkv_dim = k_dim + k_dim + v_dim;
-        let ab_dim = 2 * (self.linear_num_value_heads as u64);
-        let gdn_linear_per_layer_elems = (qkv_dim + v_dim + ab_dim + v_dim) * h;
-        let gdn_linear_elems = (self.gdn_layers as u64) * gdn_linear_per_layer_elems;
+        let k_dim =
+            (self.linear_num_key_heads as u64).saturating_mul(self.linear_key_head_dim as u64);
+        let v_dim =
+            (self.linear_num_value_heads as u64).saturating_mul(self.linear_value_head_dim as u64);
+        let qkv_dim = k_dim.saturating_add(k_dim).saturating_add(v_dim);
+        let ab_dim = 2u64.saturating_mul(self.linear_num_value_heads as u64);
+        let gdn_linear_per_layer_elems = qkv_dim
+            .saturating_add(v_dim)
+            .saturating_add(ab_dim)
+            .saturating_add(v_dim)
+            .saturating_mul(h);
+        let gdn_linear_elems =
+            (self.gdn_layers as u64).saturating_mul(gdn_linear_per_layer_elems);
 
         // GDN Conv1D + small F32/BF16 state parameters (kept unquantized).
-        let gdn_conv_bytes =
-            (self.gdn_layers as u64) * qkv_dim * (self.linear_conv_kernel_dim as u64) * 2;
+        let gdn_conv_bytes = (self.gdn_layers as u64)
+            .saturating_mul(qkv_dim)
+            .saturating_mul(self.linear_conv_kernel_dim as u64)
+            .saturating_mul(2);
 
         // Shared experts across all layers: 3 projections (gate, up, down) + shared gate.
-        let shared_elems = (self.num_layers as u64)
-            * (3 * (self.shared_expert_intermediate_size as u64) * h + h);
+        let shared_per_layer = 3u64
+            .saturating_mul(self.shared_expert_intermediate_size as u64)
+            .saturating_mul(h)
+            .saturating_add(h);
+        let shared_elems = (self.num_layers as u64).saturating_mul(shared_per_layer);
 
         // MoE router gates across all layers (`[num_experts, hidden_size]`).
-        let router_elems = (self.num_layers as u64) * (self.num_experts as u64) * h;
+        let router_elems = (self.num_layers as u64)
+            .saturating_mul(self.num_experts as u64)
+            .saturating_mul(h);
 
         // Hyper-connection mixers (2 branches per layer + 1 output head mixer = 2*L + 1):
         // 2D projections `input_mix_weight_down` [rank, hc] + `input_mix_weight_up` [hc, rank]
         // (quantized at `dense_quant` in GGUF) plus 1D `hc_norm` [hc] & `block_inject_weight`
         // [hc_count, hc] in F16/BF16.
-        let hc = (self.hc_count as u64) * h;
+        let hc = (self.hc_count as u64).saturating_mul(h);
         let r = self.hc_lowrank as u64;
-        let num_mixers = (self.num_layers as u64) * 2 + 1;
-        let hc_2d_elems = num_mixers * (2 * r * hc);
-        let hc_1d_and_inject_bytes =
-            (num_mixers * hc + (self.num_layers as u64) * 2 * (self.hc_count as u64) * hc) * 2;
+        let num_branches = (self.num_layers as u64).saturating_mul(2);
+        let num_mixers = num_branches.saturating_add(1);
+        let hc_2d_elems = num_mixers.saturating_mul(2u64.saturating_mul(r).saturating_mul(hc));
+        let hc_1d_and_inject_bytes = num_mixers
+            .saturating_mul(hc)
+            .saturating_add(
+                num_branches
+                    .saturating_mul(self.hc_count as u64)
+                    .saturating_mul(hc),
+            )
+            .saturating_mul(2);
 
         // Layer-2 PLE non-table bridge projections (`key_proj` [hc, h] + `value_proj` [h, h]):
         // quantized at `dense_quant` (~11.3 MiB in Q4_0, ~21.3 MiB in Q8_0). The multi-GB
         // `per_layer_token_embd.weight` + `.plebank` table ALWAYS stays 0 B GPU VRAM (SSD mmap).
-        let ple_bridge_elems = hc * h + h * h;
+        let ple_bridge_elems = hc.saturating_mul(h).saturating_add(h.saturating_mul(h));
 
-        let quant_dense_bytes = self.dense_quant.bytes_for_elems(
-            full_attn_elems
-                + gdn_linear_elems
-                + shared_elems
-                + router_elems
-                + hc_2d_elems
-                + ple_bridge_elems,
-        );
+        let total_quant_dense_elems = full_attn_elems
+            .saturating_add(gdn_linear_elems)
+            .saturating_add(shared_elems)
+            .saturating_add(router_elems)
+            .saturating_add(hc_2d_elems)
+            .saturating_add(ple_bridge_elems);
+        let quant_dense_bytes = self.dense_quant.bytes_for_elems(total_quant_dense_elems);
 
         quant_dense_bytes
             .saturating_add(gdn_conv_bytes)
@@ -440,22 +470,25 @@ impl Zen8ArchSpec {
     pub const fn kv_and_gdn_bytes(&self, max_seqs: usize, context_len: usize, kv_q4: bool) -> u64 {
         let seqs = max_seqs as u64;
         let gdn_rec = (self.gdn_layers as u64)
-            * (self.linear_num_value_heads as u64)
-            * (self.linear_key_head_dim as u64)
-            * (self.linear_value_head_dim as u64)
-            * 4;
-        let qkv_dim = (self.linear_num_key_heads as u64) * (self.linear_key_head_dim as u64) * 2
-            + (self.linear_num_value_heads as u64) * (self.linear_value_head_dim as u64);
+            .saturating_mul(self.linear_num_value_heads as u64)
+            .saturating_mul(self.linear_key_head_dim as u64)
+            .saturating_mul(self.linear_value_head_dim as u64)
+            .saturating_mul(4);
+        let k_dim = (self.linear_num_key_heads as u64)
+            .saturating_mul(self.linear_key_head_dim as u64);
+        let v_dim = (self.linear_num_value_heads as u64)
+            .saturating_mul(self.linear_value_head_dim as u64);
+        let qkv_dim = k_dim.saturating_mul(2).saturating_add(v_dim);
         let gdn_conv = (self.gdn_layers as u64)
-            * qkv_dim
-            * (self.linear_conv_kernel_dim as u64)
-            * 2;
+            .saturating_mul(qkv_dim)
+            .saturating_mul(self.linear_conv_kernel_dim as u64)
+            .saturating_mul(2);
         let gdn_total = seqs.saturating_mul(gdn_rec.saturating_add(gdn_conv));
 
         let kv_elems_per_tok = (self.full_attn_layers as u64)
-            * 2
-            * (self.num_key_value_heads as u64)
-            * (self.head_dim as u64);
+            .saturating_mul(2)
+            .saturating_mul(self.num_key_value_heads as u64)
+            .saturating_mul(self.head_dim as u64);
         let kv_bytes_per_tok = if kv_q4 {
             WeightPrecision::Q4_0.bytes_for_elems(kv_elems_per_tok)
         } else {
@@ -532,12 +565,27 @@ impl Zen8VramPlan {
         Ok(())
     }
 
+    /// Safe expert-stream cache byte budget derived from this plan: strictly bounded by
+    /// `min(hot_expert_cache_vram_bytes, vram_cap_bytes)` and `0` when `!fits_within_cap` or
+    /// cold-expert streaming is inactive (never inflates past a tight VRAM cap).
+    pub const fn runtime_expert_stream_budget_bytes(&self) -> u64 {
+        if !self.stream_cold_experts || !self.fits_within_cap {
+            return 0;
+        }
+        if self.vram_cap_bytes > 0 && self.hot_expert_cache_vram_bytes > self.vram_cap_bytes {
+            self.vram_cap_bytes
+        } else {
+            self.hot_expert_cache_vram_bytes
+        }
+    }
+
     /// Apply this plan to the process-wide runtime toggles (`host_embed_tokens`,
     /// `vram_budget_bytes`, and `hanzo_ml::quantized::expert_stream`).
     ///
     /// - For [`GpuVramTier::FullVram`] without explicit offload, preserves full-VRAM fast path.
     /// - For [`GpuVramTier::Gpu8g`] / [`GpuVramTier::Gpu4g`] (or any plan requiring cold expert
-    ///   streaming), activates host `token_embd` placement and bounded hot-expert LRU caching.
+    ///   streaming), activates host `token_embd` placement and bounded hot-expert LRU caching
+    ///   strictly capped at [`Self::runtime_expert_stream_budget_bytes`].
     pub fn apply_runtime(&self) {
         set_host_embed_tokens(self.embed_on_host);
         if self.tier.is_low_vram() {
@@ -547,9 +595,14 @@ impl Zen8VramPlan {
         }
         if self.stream_cold_experts {
             hanzo_ml::quantized::expert_stream::set_enabled(true);
-            hanzo_ml::quantized::expert_stream::set_budget_bytes(Some(
-                self.hot_expert_cache_vram_bytes.max(128 * MIB),
-            ));
+            let cache_budget = self.runtime_expert_stream_budget_bytes();
+            if cache_budget > 0 {
+                hanzo_ml::quantized::expert_stream::set_budget_bytes(Some(cache_budget));
+            } else if self.vram_cap_bytes > 0 {
+                // Keep a 1-byte floor rather than `0` (which means unconstrained host-RAM auto-size)
+                // and never force 128 MiB when remaining budget is smaller or admission failed.
+                hanzo_ml::quantized::expert_stream::set_budget_bytes(Some(1));
+            }
             hanzo_ml::quantized::expert_stream::set_adaptive_memory(true);
             hanzo_ml::quantized::expert_stream::set_no_page_cache(true);
         }
@@ -703,7 +756,7 @@ pub fn plan_zen8_vram_budget(
     let hot_expert_fraction_bps = if total_expert_slots == 0 {
         0
     } else {
-        ((hot_expert_slots as u64 * 10_000) / total_expert_slots as u64).min(10_000) as u16
+        (((hot_expert_slots as u128) * 10_000) / (total_expert_slots as u128)).min(10_000) as u16
     };
 
     let driver_headroom_bytes = discrete_vram_bytes.saturating_sub(total_peak_gpu_vram_bytes);
@@ -749,7 +802,11 @@ pub fn apply_low_vram_preset(
         GpuVramTier::Gpu4g => Zen8ArchSpec::zen8_compact_4gb(256, 16 * GIB),
         GpuVramTier::Gpu8g | GpuVramTier::FullVram => Zen8ArchSpec::zen8_256_ptq1(16 * GIB),
     };
-    let plan = plan_zen8_vram_budget(&spec, tier.nominal_card_vram_bytes(), explicit_vram_cap_bytes);
+    let nominal_vram = match explicit_vram_cap_bytes {
+        Some(cap) => tier.nominal_card_vram_bytes().max(cap),
+        None => tier.nominal_card_vram_bytes(),
+    };
+    let plan = plan_zen8_vram_budget(&spec, nominal_vram, explicit_vram_cap_bytes);
     plan.apply_runtime();
     plan
 }
@@ -904,5 +961,90 @@ mod tests {
         spec_q158.expert_quant = WeightPrecision::Q1_58;
         assert_eq!(spec_q158.single_expert_bytes(), 638_976);
         assert!(spec_q158.routed_experts_total_bytes() < spec.routed_experts_total_bytes());
+    }
+
+    #[test]
+    fn zero_vram_and_extreme_overflow_specs_never_panic_or_wrap() {
+        // 0-VRAM falls back cleanly to FullVram without panicking or dividing by zero.
+        let spec = Zen8ArchSpec::zen8_256_ptq1(16 * GIB);
+        let zero_plan = plan_zen8_vram_budget(&spec, 0, None);
+        assert_eq!(zero_plan.tier, GpuVramTier::FullVram);
+        assert_eq!(zero_plan.ple_vram_bytes, 0);
+
+        // Extreme / saturating Zen8ArchSpec values must never panic or wrap on u64/usize math.
+        let extreme = Zen8ArchSpec {
+            vocab_size: usize::MAX / 2,
+            hidden_size: usize::MAX / 2,
+            num_layers: usize::MAX / 4,
+            full_attn_layers: usize::MAX / 4,
+            gdn_layers: usize::MAX / 4,
+            num_attention_heads: usize::MAX / 4,
+            num_key_value_heads: usize::MAX / 4,
+            head_dim: usize::MAX / 4,
+            indexer_n_heads: usize::MAX / 4,
+            indexer_head_dim: usize::MAX / 4,
+            indexer_kv_heads: usize::MAX / 4,
+            linear_num_key_heads: usize::MAX / 4,
+            linear_key_head_dim: usize::MAX / 4,
+            linear_num_value_heads: usize::MAX / 4,
+            linear_value_head_dim: usize::MAX / 4,
+            linear_conv_kernel_dim: usize::MAX / 4,
+            num_experts: usize::MAX / 4,
+            num_experts_per_tok: 8,
+            moe_intermediate_size: usize::MAX / 4,
+            shared_expert_intermediate_size: usize::MAX / 4,
+            hc_count: 4,
+            hc_lowrank: 256,
+            embed_quant: WeightPrecision::Bf16,
+            lm_head_quant: WeightPrecision::Bf16,
+            dense_quant: WeightPrecision::Bf16,
+            expert_quant: WeightPrecision::Ptq1_0,
+            ple_ssd_bytes: u64::MAX,
+        };
+        assert_eq!(extreme.dense_spine_bytes(), u64::MAX);
+        assert_eq!(extreme.kv_and_gdn_bytes(usize::MAX, usize::MAX, false), u64::MAX);
+        let extreme_plan = plan_zen8_vram_budget(&extreme, 8 * GIB, None);
+        assert!(!extreme_plan.fits_within_cap);
+        assert_eq!(extreme_plan.ple_vram_bytes, 0);
+        assert_eq!(extreme_plan.runtime_expert_stream_budget_bytes(), 0);
+        assert!(extreme_plan.hot_expert_fraction_bps <= 10_000);
+    }
+
+    #[test]
+    fn tight_cap_never_inflated_to_128_mib_and_explicit_4_2_and_8_2_caps_preserved() {
+        // 1. Tight cap leaving only ~32 MiB for hot experts must NOT inflate budget to 128 MiB.
+        let compact = Zen8ArchSpec::zen8_compact_4gb(256, 16 * GIB);
+        let base_fixed = compact.lm_head_bytes()
+            + compact.dense_spine_bytes()
+            + compact.kv_and_gdn_bytes(1, 8_192, true)
+            + GpuVramTier::Gpu4g.runtime_scratch_bytes();
+        let tight_cap = base_fixed + 32 * MIB;
+        let tight_plan = plan_zen8_vram_budget(&compact, 4 * GIB, Some(tight_cap));
+        assert!(tight_plan.fits_within_cap);
+        assert!(tight_plan.stream_cold_experts);
+        let stream_budget = tight_plan.runtime_expert_stream_budget_bytes();
+        assert!(stream_budget > 0);
+        assert!(
+            stream_budget <= 32 * MIB,
+            "stream budget {stream_budget} B must never be inflated past 32 MiB headroom"
+        );
+        assert!(base_fixed + stream_budget <= tight_cap);
+
+        // Unfittable cap (< fixed) yields 0 runtime_expert_stream_budget_bytes (never 128 MiB).
+        let impossible = plan_zen8_vram_budget(&compact, 4 * GIB, Some(512 * MIB));
+        assert!(!impossible.fits_within_cap);
+        assert_eq!(impossible.runtime_expert_stream_budget_bytes(), 0);
+
+        // 2. Explicit 4.2 GiB and 8.2 GiB caps in apply_low_vram_preset must NOT be clamped down
+        //    to nominal 4.0 GiB / 8.0 GiB card sizes.
+        let cap_4_2 = (4.2 * (GIB as f64)) as u64;
+        let plan_4_2 = apply_low_vram_preset(GpuVramTier::Gpu4g, Some(cap_4_2));
+        assert_eq!(plan_4_2.vram_cap_bytes, cap_4_2);
+        assert!(plan_4_2.total_peak_gpu_vram_bytes <= cap_4_2);
+
+        let cap_8_2 = (8.2 * (GIB as f64)) as u64;
+        let plan_8_2 = apply_low_vram_preset(GpuVramTier::Gpu8g, Some(cap_8_2));
+        assert_eq!(plan_8_2.vram_cap_bytes, cap_8_2);
+        assert!(plan_8_2.total_peak_gpu_vram_bytes <= cap_8_2);
     }
 }

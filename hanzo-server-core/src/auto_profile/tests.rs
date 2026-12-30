@@ -960,7 +960,8 @@ fn discrete_8gb_and_4gb_gpus_auto_select_zen8_low_vram_tiers_zero_flags() {
         assert_eq!(fast.recommended_max_seqs, 16);
     }
 
-    // 5. Explicit VRAM budget override works cleanly even on a 24 GB GPU.
+    // 5. Explicit VRAM budget override works cleanly even on a 24 GB GPU, and 4.2 / 8.2 GiB
+    //    caps are preserved without silently clamping down to nominal 4.0 / 8.0 GiB card sizes.
     let mut overridden = AutoHardwareProfile::for_discrete_gpu("cuda", Some(89), 24 * GIB_U64);
     assert!(overridden.low_vram_gpu.is_none());
     overridden.apply_explicit_vram_budget(7 * GIB_U64);
@@ -971,4 +972,18 @@ fn discrete_8gb_and_4gb_gpus_auto_select_zen8_low_vram_tiers_zero_flags() {
     assert_eq!(ov.tier, "gpu8g");
     assert!(ov.vram_cap_mib <= 7 * 1024);
     assert_eq!(ov.ple_vram_bytes, 0);
+
+    let cap_4_2 = (4.2 * (GIB_U64 as f64)) as u64;
+    let mut ov_4_2 = AutoHardwareProfile::for_discrete_gpu("cuda", Some(89), 24 * GIB_U64);
+    ov_4_2.apply_explicit_vram_budget(cap_4_2);
+    let s_4_2 = ov_4_2.low_vram_gpu.as_ref().expect("4.2 GiB -> gpu4g");
+    assert_eq!(s_4_2.tier, "gpu4g");
+    assert_eq!(s_4_2.vram_cap_mib, cap_4_2 / (1024 * 1024));
+
+    let cap_8_2 = (8.2 * (GIB_U64 as f64)) as u64;
+    let mut ov_8_2 = AutoHardwareProfile::for_discrete_gpu("cuda", Some(89), 24 * GIB_U64);
+    ov_8_2.apply_explicit_vram_budget(cap_8_2);
+    let s_8_2 = ov_8_2.low_vram_gpu.as_ref().expect("8.2 GiB -> gpu8g");
+    assert_eq!(s_8_2.tier, "gpu8g");
+    assert_eq!(s_8_2.vram_cap_mib, cap_8_2 / (1024 * 1024));
 }

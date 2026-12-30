@@ -21,11 +21,11 @@ pub struct CacheOptions {
     #[serde(default)]
     pub low_mem: LowMemPreset,
 
-    /// Explicit GPU VRAM budget ceiling in GiB (e.g. `7.2` for 8 GB GPU, `3.5` for 4 GB GPU).
-    /// Keeps Layer-2 PLE on NVMe SSD (`0 B` GPU VRAM), offloads `token_embd` to host RAM, and
-    /// bounds the GPU hot-expert LRU cache strictly inside this cap.
+    /// Explicit GPU VRAM budget ceiling in GiB (e.g. `7.2` for 8 GB GPU, `3.5` for 4 GB GPU;
+    /// minimum `0.5` GiB). Keeps Layer-2 PLE on NVMe SSD (`0 B` GPU VRAM), offloads `token_embd`
+    /// to host RAM, and bounds the GPU hot-expert LRU cache strictly inside this cap.
     #[arg(long = "vram-budget-gb", value_parser = parse_vram_budget_gb)]
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_vram_budget_gb")]
     pub vram_budget_gb: Option<f64>,
 
     /// Shorthand for the `< 8 GiB` discrete-GPU Zen 8 profile (`<= 7.25 GiB` GPU VRAM, `0 B` PLE
@@ -78,9 +78,14 @@ impl CacheOptions {
     /// page-cache, and vocab-head pruning flags.
     pub fn apply_low_memory_settings(&self) {
         self.low_mem.into_ml().apply();
-        let explicit_cap_bytes = self
-            .vram_budget_gb
-            .map(|gb| (gb * (hanzo_engine::zen8_vram_budget::GIB as f64)) as u64);
+        let explicit_cap_bytes = self.vram_budget_gb.and_then(|gb| {
+            if gb.is_finite() && gb >= MIN_VRAM_BUDGET_GB {
+                let b = (gb * (hanzo_engine::zen8_vram_budget::GIB as f64)) as u64;
+                (b > 0).then_some(b)
+            } else {
+                None
+            }
+        });
         let low_vram_tier = if self.zen8_4gb || matches!(self.low_mem, LowMemPreset::Gpu4g) {
             Some(hanzo_engine::GpuVramTier::Gpu4g)
         } else if self.zen8_8gb || matches!(self.low_mem, LowMemPreset::Gpu8g) {
@@ -115,17 +120,34 @@ impl CacheOptions {
     }
 }
 
+/// Minimum allowed `--vram-budget-gb` value (`0.5 GiB`) so float-to-byte conversion can never
+/// truncate to `0` and accidentally disable the VRAM cap.
+pub const MIN_VRAM_BUDGET_GB: f64 = 0.5;
+
 pub fn parse_vram_budget_gb(raw: &str) -> Result<f64, String> {
     let v: f64 = raw
         .trim()
         .parse()
         .map_err(|_| format!("invalid --vram-budget-gb `{raw}` (expected positive GiB float)"))?;
-    if !v.is_finite() || v <= 0.0 || v > 1024.0 {
+    if !v.is_finite() || v < MIN_VRAM_BUDGET_GB || v > 1024.0 {
         return Err(format!(
-            "--vram-budget-gb must be finite in (0.0, 1024.0], got {v}"
+            "--vram-budget-gb must be finite in [{MIN_VRAM_BUDGET_GB}, 1024.0], got {v}"
         ));
     }
     Ok(v)
+}
+
+fn deserialize_opt_vram_budget_gb<'de, D>(deserializer: D) -> Result<Option<f64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    match Option::<f64>::deserialize(deserializer)? {
+        None => Ok(None),
+        Some(v) if v.is_finite() && (MIN_VRAM_BUDGET_GB..=1024.0).contains(&v) => Ok(Some(v)),
+        Some(v) => Err(serde::de::Error::custom(format!(
+            "vram_budget_gb must be finite in [{MIN_VRAM_BUDGET_GB}, 1024.0], got {v}"
+        ))),
+    }
 }
 
 pub fn parse_vocab_prune_eps(raw: &str) -> Result<f32, String> {
@@ -390,8 +412,15 @@ mod byte_size_tests {
 
     #[test]
     fn parse_vram_budget_gb_validates_bounds() {
-        assert!((parse_vram_budget_gb("7.25").unwrap() - 7.25).abs() < 1e-6);
+        assert!((parse_vram_budget_gb("0.5").unwrap() - 0.5).abs() < 1e-6);
         assert!((parse_vram_budget_gb("3.5").unwrap() - 3.5).abs() < 1e-6);
+        assert!((parse_vram_budget_gb("4.2").unwrap() - 4.2).abs() < 1e-6);
+        assert!((parse_vram_budget_gb("7.25").unwrap() - 7.25).abs() < 1e-6);
+        assert!((parse_vram_budget_gb("8.2").unwrap() - 8.2).abs() < 1e-6);
+        // Tiny sub-0.5 GiB values (which could truncate to 0 B and fail open) MUST be rejected.
+        assert!(parse_vram_budget_gb("1e-10").is_err());
+        assert!(parse_vram_budget_gb("0.1").is_err());
+        assert!(parse_vram_budget_gb("0.49").is_err());
         assert!(parse_vram_budget_gb("0").is_err());
         assert!(parse_vram_budget_gb("-4").is_err());
         assert!(parse_vram_budget_gb("NaN").is_err());

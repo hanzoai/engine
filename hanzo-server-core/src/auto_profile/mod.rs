@@ -486,7 +486,7 @@ impl AutoHardwareProfile {
         };
         let plan = hanzo_engine::plan_zen8_vram_budget(
             &spec,
-            tier.nominal_card_vram_bytes(),
+            tier.nominal_card_vram_bytes().max(vram_cap_bytes),
             Some(vram_cap_bytes),
         );
         self.apply_low_vram_plan(&plan);
@@ -954,9 +954,13 @@ impl AutoHardwareProfile {
             if hanzo_ml::quantized::expert_stream::budget_bytes().is_none() {
                 let cache_bytes = low
                     .hot_expert_cache_mib
-                    .max(128)
+                    .min(low.vram_cap_mib)
                     .saturating_mul(1024 * 1024);
-                hanzo_ml::quantized::expert_stream::set_budget_bytes(Some(cache_bytes));
+                if cache_bytes > 0 {
+                    hanzo_ml::quantized::expert_stream::set_budget_bytes(Some(cache_bytes));
+                } else if cap_bytes > 0 {
+                    hanzo_ml::quantized::expert_stream::set_budget_bytes(Some(1));
+                }
                 hanzo_ml::quantized::expert_stream::set_adaptive_memory(true);
                 hanzo_ml::quantized::expert_stream::set_no_page_cache(true);
             }
