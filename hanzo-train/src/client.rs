@@ -194,20 +194,53 @@ impl TrainingClient {
         for datum in data {
             datum.validate()?;
             let n = datum.model_input.len();
+            let active_count = datum.weights.iter().filter(|&&w| w != 0.0).count();
+            if active_count == 0 {
+                continue;
+            }
+
             let input = Tensor::from_slice(datum.model_input.to_ints(), (1, n), &self.device)?;
-            let targets = Tensor::from_slice(datum.target_tokens.as_slice(), (n,), &self.device)?;
-            let weights = Tensor::from_slice(datum.weights.as_slice(), (n,), &self.device)?;
+            let hs = self.model.forward_hidden(&input)?; // (1, n, hidden)
+            let hidden = hs.dim(D::Minus1)?;
+            let hs_2d = hs.reshape((n, hidden))?;
 
-            // (1, n, vocab) -> (n, vocab)
-            let logits = self.model.forward(&input)?;
-            let vocab = logits.dim(D::Minus1)?;
-            let logits = logits.reshape((n, vocab))?;
-
-            nll_sums.push(crate::loss::masked_nll_sum(&logits, &targets, &weights)?);
+            if active_count == n {
+                let targets =
+                    Tensor::from_slice(datum.target_tokens.as_slice(), (n,), &self.device)?;
+                let weights = Tensor::from_slice(datum.weights.as_slice(), (n,), &self.device)?;
+                let logits = self.model.project_logits(&hs_2d)?;
+                nll_sums.push(crate::loss::masked_nll_sum(&logits, &targets, &weights)?);
+            } else {
+                // Sparse projection: only compute `lm_head` + `log_softmax` on supervised
+                // (non-zero weight) positions. Mathematically identical to projecting all
+                // `n` positions and multiplying masked positions by 0, while avoiding
+                // 60-90% of `(hidden x vocab)` forward/backward compute on SFT prompts.
+                let mut active_idx = Vec::with_capacity(active_count);
+                let mut active_targets = Vec::with_capacity(active_count);
+                let mut active_weights = Vec::with_capacity(active_count);
+                for (i, (&t, &w)) in datum
+                    .target_tokens
+                    .iter()
+                    .zip(datum.weights.iter())
+                    .enumerate()
+                {
+                    if w != 0.0 {
+                        active_idx.push(i as u32);
+                        active_targets.push(t);
+                        active_weights.push(w);
+                    }
+                }
+                let idx = Tensor::from_vec(active_idx, (active_count,), &self.device)?;
+                let targets = Tensor::from_vec(active_targets, (active_count,), &self.device)?;
+                let weights = Tensor::from_vec(active_weights, (active_count,), &self.device)?;
+                let active_hs = hs_2d.index_select(&idx, 0)?;
+                let logits = self.model.project_logits(&active_hs)?;
+                nll_sums.push(crate::loss::masked_nll_sum(&logits, &targets, &weights)?);
+            }
             total_weight += datum.trained_tokens();
         }
 
-        if total_weight <= 0.0 {
+        if total_weight <= 0.0 || nll_sums.is_empty() {
             anyhow::bail!("batch has no supervised tokens (all loss weights are zero)");
         }
 
@@ -267,27 +300,40 @@ impl TrainingClient {
         Ok(())
     }
 
-    /// Decode up to `params.max_tokens` new tokens from the current weights.
+    /// Decode up to `params.max_tokens` new tokens from the current weights using
+    /// detached per-layer KV caching (prefill once, then 1 token per decode step).
     /// Returns only the newly generated tokens (Tinker's `sample`).
     pub fn sample(&self, input: &ModelInput, params: &SamplingParams) -> anyhow::Result<Vec<u32>> {
-        let mut tokens = input.tokens.clone();
-        let mut generated = Vec::new();
+        if input.tokens.is_empty() || params.max_tokens == 0 {
+            return Ok(Vec::new());
+        }
+        let mut generated = Vec::with_capacity(params.max_tokens);
         let mut rng = StdRng::seed_from_u64(params.seed);
+        let mut cache = self.model.new_kv_cache();
 
-        for _ in 0..params.max_tokens {
-            let n = tokens.len();
-            let ids = Tensor::from_slice(tokens.as_slice(), (1, n), &self.device)?;
-            let logits = self.model.forward(&ids)?; // (1, n, vocab)
-            let last = logits
-                .narrow(1, n - 1, 1)?
-                .flatten_all()?
-                .to_dtype(DType::F32)?;
+        // Prefill the prompt once, populating the KV cache and projecting only the final token.
+        let prompt_len = input.tokens.len();
+        let prompt_ids = Tensor::from_slice(input.tokens.as_slice(), (1, prompt_len), &self.device)?;
+        let mut logits = self
+            .model
+            .forward_last_logits_cached(&prompt_ids, 0, &mut cache)?;
+        let mut pos = prompt_len;
+
+        for step in 0..params.max_tokens {
+            let last = logits.flatten_all()?.to_dtype(DType::F32)?;
             let next = pick_token(&last.to_vec1::<f32>()?, params, &mut rng);
-            tokens.push(next);
             generated.push(next);
-            if Some(next) == self.eos_token_id || params.stop_tokens.contains(&next) {
+            if Some(next) == self.eos_token_id
+                || params.stop_tokens.contains(&next)
+                || step + 1 >= params.max_tokens
+            {
                 break;
             }
+            let step_ids = Tensor::from_slice(&[next], (1, 1), &self.device)?;
+            logits = self
+                .model
+                .forward_last_logits_cached(&step_ids, pos, &mut cache)?;
+            pos += 1;
         }
         Ok(generated)
     }
@@ -331,6 +377,14 @@ fn pick_token(logits: &[f32], params: &SamplingParams, rng: &mut StdRng) -> u32 
         return argmax(logits);
     }
 
+    // Strict total-order descending comparator: maps NaN -> -inf before total_cmp so
+    // select_nth_unstable_by / sort_by never violate strict weak ordering on NaN logits.
+    let cmp_desc = |a: &(usize, f32), b: &(usize, f32)| {
+        let va = if a.1.is_nan() { f32::NEG_INFINITY } else { a.1 };
+        let vb = if b.1.is_nan() { f32::NEG_INFINITY } else { b.1 };
+        vb.total_cmp(&va).then_with(|| a.0.cmp(&b.0))
+    };
+
     // temperature scale
     let inv_t = 1.0 / params.temperature as f32;
     let mut scaled: Vec<(usize, f32)> = logits
@@ -339,23 +393,39 @@ fn pick_token(logits: &[f32], params: &SamplingParams, rng: &mut StdRng) -> u32 
         .map(|(i, &v)| (i, v * inv_t))
         .collect();
 
-    // top-k filter
+    // top-k filter: O(V) partial selection + O(k log k) sort instead of O(V log V) full vocab sort.
     if params.top_k > 0 && (params.top_k as usize) < scaled.len() {
-        scaled.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-        scaled.truncate(params.top_k as usize);
+        let k = params.top_k as usize;
+        scaled.select_nth_unstable_by(k, cmp_desc);
+        scaled.truncate(k);
+        scaled.sort_by(cmp_desc);
     }
 
-    // softmax over the (possibly filtered) candidates
-    let max = scaled.iter().fold(f32::NEG_INFINITY, |m, &(_, v)| m.max(v));
-    let mut probs: Vec<(usize, f32)> = scaled.iter().map(|&(i, v)| (i, (v - max).exp())).collect();
+    // softmax over the (possibly filtered) candidates, giving NaN entries zero mass.
+    let max = scaled.iter().fold(f32::NEG_INFINITY, |m, &(_, v)| {
+        if v.is_nan() { m } else { m.max(v) }
+    });
+    if !max.is_finite() {
+        return scaled.first().map(|&(i, _)| i as u32).unwrap_or(0);
+    }
+    let mut probs: Vec<(usize, f32)> = scaled
+        .iter()
+        .map(|&(i, v)| {
+            let w = if v.is_nan() { 0.0 } else { (v - max).exp() };
+            (i, w)
+        })
+        .collect();
     let sum: f32 = probs.iter().map(|&(_, p)| p).sum();
+    if sum <= 0.0 || !sum.is_finite() {
+        return probs.first().map(|&(i, _)| i as u32).unwrap_or(0);
+    }
     for p in probs.iter_mut() {
         p.1 /= sum;
     }
 
     // top-p (nucleus) filter
     if params.top_p < 1.0 {
-        probs.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        probs.sort_by(cmp_desc);
         let mut cum = 0f32;
         let mut keep = probs.len();
         for (idx, &(_, p)) in probs.iter().enumerate() {
@@ -367,8 +437,10 @@ fn pick_token(logits: &[f32], params: &SamplingParams, rng: &mut StdRng) -> u32 
         }
         probs.truncate(keep);
         let renorm: f32 = probs.iter().map(|&(_, p)| p).sum();
-        for p in probs.iter_mut() {
-            p.1 /= renorm;
+        if renorm > 0.0 && renorm.is_finite() {
+            for p in probs.iter_mut() {
+                p.1 /= renorm;
+            }
         }
     }
 
@@ -396,4 +468,65 @@ fn argmax(logits: &[f32]) -> u32 {
             }
         })
         .0 as u32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pick_token_handles_nan_logits_with_top_k_and_top_p_without_panicking() {
+        let logits = vec![
+            f32::NAN,
+            -2.0,
+            f32::NAN,
+            5.0,
+            f32::NAN,
+            4.5,
+            f32::NAN,
+            -1.0,
+            f32::NAN,
+        ];
+        let finite_indices = [1u32, 3, 5, 7];
+
+        // Case 1: both top-k and top-p enabled with multiple NaNs.
+        let params_both = SamplingParams {
+            temperature: 0.8,
+            top_k: 3,
+            top_p: 0.9,
+            seed: 42,
+            ..SamplingParams::default()
+        };
+        let mut rng = StdRng::seed_from_u64(params_both.seed);
+        for _ in 0..64 {
+            let tok = pick_token(&logits, &params_both, &mut rng);
+            assert!(
+                finite_indices.contains(&tok),
+                "expected finite token from {finite_indices:?}, got {tok}"
+            );
+        }
+
+        // Case 2: top-k larger than finite count (NaNs survive into softmax + top-p).
+        let params_top_p = SamplingParams {
+            temperature: 1.0,
+            top_k: 6,
+            top_p: 0.95,
+            seed: 99,
+            ..SamplingParams::default()
+        };
+        let mut rng2 = StdRng::seed_from_u64(params_top_p.seed);
+        for _ in 0..64 {
+            let tok = pick_token(&logits, &params_top_p, &mut rng2);
+            assert!(
+                finite_indices.contains(&tok),
+                "expected finite token when NaNs enter softmax/top-p, got {tok}"
+            );
+        }
+
+        // Case 3: all-NaN logits must not panic and must return an in-range token id.
+        let all_nan = vec![f32::NAN; 5];
+        let mut rng3 = StdRng::seed_from_u64(7);
+        let tok = pick_token(&all_nan, &params_both, &mut rng3);
+        assert!((tok as usize) < all_nan.len(), "out-of-range token {tok}");
+    }
 }
