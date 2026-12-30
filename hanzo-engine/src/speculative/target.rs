@@ -37,6 +37,30 @@ fn multimodal_dflash_requires_both_target_and_verifier() {
     assert!(multimodal_dflash_blocker(true, true).is_none());
 }
 
+pub(crate) const GGUF_DFLASH_UNSUPPORTED: &str =
+    "DFlash 2 requires a GGUF target that exposes hidden states, token embeddings and the output head.";
+
+pub(crate) fn gguf_dflash_blocker(supported: bool, paged: bool) -> Option<&'static str> {
+    if !paged {
+        Some("DFlash 2 requires PagedAttention to rewind rejected drafts.")
+    } else if !supported {
+        Some(GGUF_DFLASH_UNSUPPORTED)
+    } else {
+        None
+    }
+}
+
+#[test]
+fn gguf_dflash_requires_both_target_and_verifier() {
+    assert!(gguf_dflash_blocker(false, false).is_some());
+    assert!(gguf_dflash_blocker(true, false).is_some());
+    assert_eq!(
+        gguf_dflash_blocker(false, true),
+        Some(GGUF_DFLASH_UNSUPPORTED)
+    );
+    assert!(gguf_dflash_blocker(true, true).is_none());
+}
+
 pub trait SpeculativeTargetMixin {
     /// Whether this target implements DFlash directly for the multimodal pipeline.
     fn supports_multimodal_dflash(&self) -> bool {

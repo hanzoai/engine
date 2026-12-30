@@ -66,6 +66,7 @@ use crate::pipeline::{get_chat_template, Modalities, SupportedModality};
 use crate::pipeline_parallel::{pp_worker_step, use_pipeline_parallel};
 use crate::prefix_cacher::PrefixCacheManagerV2;
 use crate::sequence::Sequence;
+use crate::speculative::target::{gguf_dflash_blocker, GGUF_DFLASH_UNSUPPORTED};
 use crate::utils::gguf_metadata::{ContentConfig, GgufDeviceMapLoaderInner};
 use crate::utils::model_config as ModelConfig;
 use crate::utils::progress::ProgressScopeGuard;
@@ -4116,6 +4117,13 @@ impl Pipeline for GGUFPipeline {
         }
     }
 
+    fn dflash_unavailable_reason(&self) -> Option<&'static str> {
+        gguf_dflash_blocker(
+            matches!(self.model, Model::Qwen35(_) | Model::Zen6(_)),
+            self.metadata.cache_engine.is_some(),
+        )
+    }
+
     fn attach_speculative(
         &mut self,
         mut config: crate::speculative::SpeculativeConfig,
@@ -4146,10 +4154,8 @@ impl Pipeline for GGUFPipeline {
                 );
             }
             crate::speculative::SpeculativeConfig::Dflash { path, block_size } => {
-                if self.metadata.cache_engine.is_none() {
-                    hanzo_ml::bail!(
-                        "DFlash 2 requires PagedAttention: rejected drafts are rewound through the paged cache."
-                    );
+                if let Some(reason) = self.dflash_unavailable_reason() {
+                    hanzo_ml::bail!("{reason}");
                 }
                 let (device, heads, spec_capture) = match self.model {
                     Model::Qwen35(ref model) => {
@@ -4158,11 +4164,7 @@ impl Pipeline for GGUFPipeline {
                     Model::Zen6(ref model) => {
                         (&model.device, model.shared_heads(), &model.spec_capture)
                     }
-                    _ => {
-                        hanzo_ml::bail!(
-                            "DFlash 2 reads the target's layer hiddens and decodes through its embedding and output head; among GGUF models only Qwen3.5 and Zen 7 lend them."
-                        );
-                    }
+                    _ => hanzo_ml::bail!("{GGUF_DFLASH_UNSUPPORTED}"),
                 };
                 let proposer = crate::models::qwen3_dflash::DFlash2Proposer::from_checkpoint(
                     std::path::Path::new(&path),
