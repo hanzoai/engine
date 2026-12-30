@@ -950,18 +950,27 @@ impl Zen7Loop {
 
         let tmp = path.with_extension("safetensors.tmp");
         hanzo_ml::safetensors::save(&tensors, &tmp)?;
-        let bytes = std::fs::read(&tmp).map_err(|e| {
-            hanzo_ml::Error::Msg(format!("read serialized zen7 loop weights {}: {e}", tmp.display()))
-        })?;
-        validate(&bytes, &self.cfg, &self.shape)?;
-        let digest = hex(&Sha256::digest(&bytes));
-        std::fs::rename(&tmp, path).map_err(|e| {
-            hanzo_ml::Error::Msg(format!(
-                "atomic rename zen7 loop weights to {}: {e}",
-                path.display()
-            ))
-        })?;
-        Ok(digest)
+        let finish = (|| -> Result<String> {
+            let bytes = std::fs::read(&tmp).map_err(|e| {
+                hanzo_ml::Error::Msg(format!(
+                    "read serialized zen7 loop weights {}: {e}",
+                    tmp.display()
+                ))
+            })?;
+            validate(&bytes, &self.cfg, &self.shape)?;
+            let digest = hex(&Sha256::digest(&bytes));
+            std::fs::rename(&tmp, path).map_err(|e| {
+                hanzo_ml::Error::Msg(format!(
+                    "atomic rename zen7 loop weights to {}: {e}",
+                    path.display()
+                ))
+            })?;
+            Ok(digest)
+        })();
+        if finish.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        finish
     }
 
     /// Number of decoder layers inside the looped core span (`core_end - core_start`).
@@ -2651,5 +2660,43 @@ pub(crate) mod tests {
                 |h| Ok(h.clone()),
             )
             .is_err());
+    }
+
+    #[test]
+    fn save_safetensors_cleans_up_tmp_file_on_validation_failure() -> Result<()> {
+        let dir = tempfile::tempdir().map_err(hanzo_ml::Error::msg)?;
+        let shape = small();
+        let lc = cfg(3, (2, 4), &[3]);
+        let src = dir.path().join("src.safetensors");
+        std::fs::write(&src, file(&lc, &shape, false)).map_err(hanzo_ml::Error::msg)?;
+
+        let mut lp = Zen7Loop::load(&src, &lc, shape, &Device::Cpu)?;
+        let vars = lp.enable_training_vars()?;
+        assert!(!vars.is_empty());
+        // Inject a non-finite value into the first trainable var so `validate()` fails closed.
+        let (_, first_var) = &vars[0];
+        let bad = Tensor::full(f32::NAN, first_var.shape(), &Device::Cpu)?;
+        first_var.set(&bad)?;
+
+        let out = dir.path().join("out_loop.safetensors");
+        let tmp = out.with_extension("safetensors.tmp");
+        let err = lp
+            .save_safetensors(&out)
+            .expect_err("non-finite loop weights must fail validate()");
+        assert!(
+            err.to_string().contains("non-finite"),
+            "expected non-finite validation error, got {err}"
+        );
+        assert!(
+            !tmp.exists(),
+            "failed save_safetensors must remove orphan {}",
+            tmp.display()
+        );
+        assert!(
+            !out.exists(),
+            "failed save_safetensors must not create target {}",
+            out.display()
+        );
+        Ok(())
     }
 }
