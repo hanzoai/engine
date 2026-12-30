@@ -1625,28 +1625,28 @@ impl Pipeline for MultimodalPipeline {
         &mut self,
         mut config: crate::speculative::SpeculativeConfig,
     ) -> hanzo_ml::Result<()> {
-        let _ = self
-            .model
-            .attach_speculative(crate::speculative::SpeculativeConfig::Off)?;
+        use crate::speculative::{SpeculativeAttachInfo, SpeculativeConfig};
+        let _ = self.model.attach_speculative(SpeculativeConfig::Off)?;
         self.drafter = None;
         self.measured.clear_drafter();
-        if matches!(config, crate::speculative::SpeculativeConfig::Off) {
+        if matches!(config, SpeculativeConfig::Off) {
             return Ok(());
         }
         let pending = crate::pipeline::Measured::prepare_drafter(&mut config)
             .map_err(|e| hanzo_ml::Error::msg(e.to_string()))?;
-        if matches!(config, crate::speculative::SpeculativeConfig::Mtp(_))
-            && self.get_metadata().cache_engine.is_none()
+        if matches!(config, SpeculativeConfig::Mtp(_)) && self.get_metadata().cache_engine.is_none()
         {
             hanzo_ml::bail!(
                 "MTP speculative decoding currently requires PagedAttention for this pipeline."
             );
         }
-        if let Some(info) = self.model.attach_speculative(config)? {
-            self.model.log_speculative_attach(&info);
-            self.measured.commit_drafter(pending);
-            self.drafter = Some(info);
-        }
+        let attached = self.model.attach_speculative(config)?;
+        let info =
+            SpeculativeAttachInfo::require_active(attached, self.model.has_speculative_proposer())
+                .map_err(hanzo_ml::Error::msg)?;
+        self.model.log_speculative_attach(&info);
+        self.measured.commit_drafter(pending);
+        self.drafter = Some(info);
         Ok(())
     }
 

@@ -27,6 +27,12 @@ pub struct SpeculativeAttachInfo {
 }
 
 impl SpeculativeAttachInfo {
+    /// For non-Off requests, publish the attachment only if the model can propose.
+    pub(crate) fn require_active(info: Option<Self>, active: bool) -> Result<Self, &'static str> {
+        info.filter(|_| active)
+            .ok_or("The model did not activate the requested speculative decoder.")
+    }
+
     /// Every name [`Self::name`] gives, so a request can tell an unknown drafter from one this
     /// server did not load.
     pub const NAMES: [&'static str; 3] = ["mtp", "dflash", "spec"];
@@ -126,6 +132,21 @@ pub fn log_attach(info: &SpeculativeAttachInfo) {
 #[cfg(test)]
 mod tests {
     use super::SpeculativeAttachInfo;
+
+    #[test]
+    fn explicit_attachment_requires_both_info_and_proposer() {
+        assert!(SpeculativeAttachInfo::require_active(None, false).is_err());
+        assert!(SpeculativeAttachInfo::require_active(None, true).is_err());
+        for info in [
+            SpeculativeAttachInfo::dflash(8),
+            SpeculativeAttachInfo::mtp("self".into(), 3),
+        ] {
+            assert!(SpeculativeAttachInfo::require_active(Some(info.clone()), false).is_err());
+            let name = info.name();
+            let active = SpeculativeAttachInfo::require_active(Some(info), true).unwrap();
+            assert_eq!(active.name(), name);
+        }
+    }
 
     #[test]
     fn drafter_names() {
