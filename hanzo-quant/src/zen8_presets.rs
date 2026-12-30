@@ -297,6 +297,7 @@ pub fn classify_zen8_tensor(name: &str, preset: Zen8QuantPreset) -> TensorQuantA
     if lower.contains("_exps.")
         || lower.ends_with("_exps")
         || lower.contains("switch_mlp.")
+        || lower.starts_with("experts.")
         || lower.contains(".experts.")
     {
         return TensorQuantAssignment {
@@ -513,9 +514,13 @@ impl Zen8BudgetEstimate {
             gib(self.routed_experts_disk_bytes),
             gib(self.routed_experts_ptq1_0_baseline_bytes),
             gib(self.routed_experts_disk_savings_vs_ptq1_0_bytes),
-            (self.routed_experts_disk_savings_vs_ptq1_0_bytes as f64
-                / self.routed_experts_ptq1_0_baseline_bytes as f64)
-                * 100.0,
+            if self.routed_experts_ptq1_0_baseline_bytes > 0 {
+                (self.routed_experts_disk_savings_vs_ptq1_0_bytes as f64
+                    / self.routed_experts_ptq1_0_baseline_bytes as f64)
+                    * 100.0
+            } else {
+                0.0
+            },
             gib(self.dense_spine_vram_bytes),
             gib(self.dense_spine_q8_0_baseline_bytes),
             gib(self.dense_spine_savings_vs_q8_0_bytes),
@@ -646,13 +651,14 @@ mod tests {
             let expected_expert = preset.routed_expert_format();
             assert!(expected_expert.is_true_ternary());
 
-            // Routed MoE experts (GGUF + HF safetensors).
+            // Routed MoE experts (GGUF + HF safetensors + bare relative prefix).
             for name in [
                 "blk.0.ffn_gate_exps.weight",
                 "blk.16.ffn_up_exps.weight",
                 "blk.39.ffn_down_exps.weight",
                 "model.language_model.layers.24.mlp.switch_mlp.gate_proj.weight",
                 "model.layers.35.mlp.experts.12.down_proj.weight",
+                "experts.0.gate_proj.weight",
             ] {
                 let a = classify_zen8_tensor(name, preset);
                 assert_eq!(a.role, TensorQuantRole::RoutedExpert, "name={name}");
@@ -789,5 +795,11 @@ mod tests {
             assert!(s8.contains("PASS"));
             println!("\n{s4}\n\n{s8}");
         }
+
+        // Zero-expert degenerate dims must never divide by zero or print NaN%.
+        let zero_est = estimate_zen8_budget(Zen8QuantPreset::Zen8_4Gb, 0);
+        let zero_summary = zero_est.format_summary();
+        assert!(!zero_summary.contains("NaN"));
+        assert!(zero_summary.contains("0.00%"));
     }
 }

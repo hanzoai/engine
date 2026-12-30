@@ -79,6 +79,9 @@ pub enum Tq158Error {
 
     #[error("dimension mismatch: expected {expected}, got {actual}")]
     DimensionMismatch { expected: usize, actual: usize },
+
+    #[error("integer overflow while computing {context}")]
+    Overflow { context: &'static str },
 }
 
 const fn build_trit5_i8_lut() -> [[i8; 5]; TRIT5_STATES] {
@@ -637,7 +640,13 @@ pub fn quantize_row_tq1_58(src: &[f32]) -> Result<Vec<BlockTq1_58>, Tq158Error> 
 
 /// Dequantize a slice of [`BlockTq1_58`] blocks into `f32` weights.
 pub fn dequantize_row_tq1_58(blocks: &[BlockTq1_58]) -> Result<Vec<f32>, Tq158Error> {
-    let mut out = vec![0.0f32; blocks.len() * QK_TQ1_58];
+    let total_elems = blocks
+        .len()
+        .checked_mul(QK_TQ1_58)
+        .ok_or(Tq158Error::Overflow {
+            context: "dequantize_row_tq1_58 length",
+        })?;
+    let mut out = vec![0.0f32; total_elems];
     for (block, dst_chunk) in blocks.iter().zip(out.chunks_exact_mut(QK_TQ1_58)) {
         let arr: &mut [f32; QK_TQ1_58] = dst_chunk.try_into().expect("exact chunk");
         block.dequantize(arr)?;
@@ -647,7 +656,12 @@ pub fn dequantize_row_tq1_58(blocks: &[BlockTq1_58]) -> Result<Vec<f32>, Tq158Er
 
 /// Compute the LUT-accelerated dot product between a [`BlockTq1_58`] row and `f32` activation vector.
 pub fn vec_dot_tq1_58_f32(row: &[BlockTq1_58], x: &[f32]) -> Result<f32, Tq158Error> {
-    let expected = row.len() * QK_TQ1_58;
+    let expected = row
+        .len()
+        .checked_mul(QK_TQ1_58)
+        .ok_or(Tq158Error::Overflow {
+            context: "vec_dot_tq1_58_f32 length",
+        })?;
     if x.len() != expected {
         return Err(Tq158Error::DimensionMismatch {
             expected,
@@ -670,14 +684,18 @@ pub fn matvec_tq1_58_f32(
     x: &[f32],
     out: &mut [f32],
 ) -> Result<(), Tq158Error> {
-    if !cols.is_multiple_of(QK_TQ1_58) {
+    if cols == 0 || !cols.is_multiple_of(QK_TQ1_58) {
         return Err(Tq158Error::UnalignedLength {
             len: cols,
             block_size: QK_TQ1_58,
         });
     }
     let blocks_per_row = cols / QK_TQ1_58;
-    let expected_blocks = rows * blocks_per_row;
+    let expected_blocks = rows
+        .checked_mul(blocks_per_row)
+        .ok_or(Tq158Error::Overflow {
+            context: "matvec_tq1_58_f32 block count",
+        })?;
     if weights.len() != expected_blocks {
         return Err(Tq158Error::DimensionMismatch {
             expected: expected_blocks,
@@ -710,17 +728,18 @@ pub fn matvec_tq1_58_f32_par(
     x: &[f32],
     out: &mut [f32],
 ) -> Result<(), Tq158Error> {
-    if rows < 32 {
-        return matvec_tq1_58_f32(weights, rows, cols, x, out);
-    }
-    if !cols.is_multiple_of(QK_TQ1_58) {
+    if cols == 0 || !cols.is_multiple_of(QK_TQ1_58) {
         return Err(Tq158Error::UnalignedLength {
             len: cols,
             block_size: QK_TQ1_58,
         });
     }
     let blocks_per_row = cols / QK_TQ1_58;
-    let expected_blocks = rows * blocks_per_row;
+    let expected_blocks = rows
+        .checked_mul(blocks_per_row)
+        .ok_or(Tq158Error::Overflow {
+            context: "matvec_tq1_58_f32_par block count",
+        })?;
     if weights.len() != expected_blocks {
         return Err(Tq158Error::DimensionMismatch {
             expected: expected_blocks,
@@ -738,6 +757,9 @@ pub fn matvec_tq1_58_f32_par(
             expected: rows,
             actual: out.len(),
         });
+    }
+    if rows < 32 {
+        return matvec_tq1_58_f32(weights, rows, cols, x, out);
     }
     out.par_iter_mut()
         .enumerate()
@@ -766,7 +788,14 @@ pub fn quantize_row_tq1_58_super(src: &[f32]) -> Result<Vec<BlockTq1_58Super>, T
 
 /// Dequantize a slice of [`BlockTq1_58Super`] super-blocks into `f32` weights.
 pub fn dequantize_row_tq1_58_super(blocks: &[BlockTq1_58Super]) -> Result<Vec<f32>, Tq158Error> {
-    let mut out = vec![0.0f32; blocks.len() * QK_TQ1_58_SUPER];
+    let total_elems =
+        blocks
+            .len()
+            .checked_mul(QK_TQ1_58_SUPER)
+            .ok_or(Tq158Error::Overflow {
+                context: "dequantize_row_tq1_58_super length",
+            })?;
+    let mut out = vec![0.0f32; total_elems];
     for (block, dst_chunk) in blocks.iter().zip(out.chunks_exact_mut(QK_TQ1_58_SUPER)) {
         let arr: &mut [f32; QK_TQ1_58_SUPER] = dst_chunk.try_into().expect("exact chunk");
         block.dequantize(arr)?;
@@ -776,7 +805,12 @@ pub fn dequantize_row_tq1_58_super(blocks: &[BlockTq1_58Super]) -> Result<Vec<f3
 
 /// Compute the LUT-accelerated dot product between a [`BlockTq1_58Super`] row and `f32` activations.
 pub fn vec_dot_tq1_58_super_f32(row: &[BlockTq1_58Super], x: &[f32]) -> Result<f32, Tq158Error> {
-    let expected = row.len() * QK_TQ1_58_SUPER;
+    let expected = row
+        .len()
+        .checked_mul(QK_TQ1_58_SUPER)
+        .ok_or(Tq158Error::Overflow {
+            context: "vec_dot_tq1_58_super_f32 length",
+        })?;
     if x.len() != expected {
         return Err(Tq158Error::DimensionMismatch {
             expected,
@@ -799,14 +833,18 @@ pub fn matvec_tq1_58_super_f32(
     x: &[f32],
     out: &mut [f32],
 ) -> Result<(), Tq158Error> {
-    if !cols.is_multiple_of(QK_TQ1_58_SUPER) {
+    if cols == 0 || !cols.is_multiple_of(QK_TQ1_58_SUPER) {
         return Err(Tq158Error::UnalignedLength {
             len: cols,
             block_size: QK_TQ1_58_SUPER,
         });
     }
     let blocks_per_row = cols / QK_TQ1_58_SUPER;
-    let expected_blocks = rows * blocks_per_row;
+    let expected_blocks = rows
+        .checked_mul(blocks_per_row)
+        .ok_or(Tq158Error::Overflow {
+            context: "matvec_tq1_58_super_f32 block count",
+        })?;
     if weights.len() != expected_blocks {
         return Err(Tq158Error::DimensionMismatch {
             expected: expected_blocks,
@@ -839,17 +877,18 @@ pub fn matvec_tq1_58_super_f32_par(
     x: &[f32],
     out: &mut [f32],
 ) -> Result<(), Tq158Error> {
-    if rows < 32 {
-        return matvec_tq1_58_super_f32(weights, rows, cols, x, out);
-    }
-    if !cols.is_multiple_of(QK_TQ1_58_SUPER) {
+    if cols == 0 || !cols.is_multiple_of(QK_TQ1_58_SUPER) {
         return Err(Tq158Error::UnalignedLength {
             len: cols,
             block_size: QK_TQ1_58_SUPER,
         });
     }
     let blocks_per_row = cols / QK_TQ1_58_SUPER;
-    let expected_blocks = rows * blocks_per_row;
+    let expected_blocks = rows
+        .checked_mul(blocks_per_row)
+        .ok_or(Tq158Error::Overflow {
+            context: "matvec_tq1_58_super_f32_par block count",
+        })?;
     if weights.len() != expected_blocks {
         return Err(Tq158Error::DimensionMismatch {
             expected: expected_blocks,
@@ -867,6 +906,9 @@ pub fn matvec_tq1_58_super_f32_par(
             expected: rows,
             actual: out.len(),
         });
+    }
+    if rows < 32 {
+        return matvec_tq1_58_super_f32(weights, rows, cols, x, out);
     }
     out.par_iter_mut()
         .enumerate()
@@ -1253,5 +1295,61 @@ mod tests {
         for (i, &v) in deq.iter().enumerate() {
             assert_eq!(v, f32::from(trits[i]) * f32::from(scale));
         }
+    }
+
+    #[test]
+    fn matvec_rejects_zero_cols_and_overflow_without_panicking() {
+        let mut out = vec![0.0f32; 4];
+
+        // cols == 0 must fail closed (never panic inside chunks_exact(0)).
+        assert_eq!(
+            matvec_tq1_58_f32(&[], 4, 0, &[], &mut out).unwrap_err(),
+            Tq158Error::UnalignedLength {
+                len: 0,
+                block_size: QK_TQ1_58
+            }
+        );
+        assert_eq!(
+            matvec_tq1_58_f32_par(&[], 64, 0, &[], &mut vec![0.0f32; 64]).unwrap_err(),
+            Tq158Error::UnalignedLength {
+                len: 0,
+                block_size: QK_TQ1_58
+            }
+        );
+        assert_eq!(
+            matvec_tq1_58_super_f32(&[], 4, 0, &[], &mut out).unwrap_err(),
+            Tq158Error::UnalignedLength {
+                len: 0,
+                block_size: QK_TQ1_58_SUPER
+            }
+        );
+        assert_eq!(
+            matvec_tq1_58_super_f32_par(&[], 64, 0, &[], &mut vec![0.0f32; 64]).unwrap_err(),
+            Tq158Error::UnalignedLength {
+                len: 0,
+                block_size: QK_TQ1_58_SUPER
+            }
+        );
+
+        // Checked multiplication overflow must fail closed rather than wrap/panic.
+        let x256 = vec![0.0f32; QK_TQ1_58 * 2];
+        assert!(matches!(
+            matvec_tq1_58_f32(&[], usize::MAX, QK_TQ1_58 * 2, &x256, &mut out),
+            Err(Tq158Error::Overflow { .. })
+        ));
+        assert!(matches!(
+            matvec_tq1_58_f32_par(&[], usize::MAX, QK_TQ1_58 * 2, &x256, &mut out),
+            Err(Tq158Error::Overflow { .. })
+        ));
+
+        let x512 = vec![0.0f32; QK_TQ1_58_SUPER * 2];
+        assert!(matches!(
+            matvec_tq1_58_super_f32(&[], usize::MAX, QK_TQ1_58_SUPER * 2, &x512, &mut out),
+            Err(Tq158Error::Overflow { .. })
+        ));
+        assert!(matches!(
+            matvec_tq1_58_super_f32_par(&[], usize::MAX, QK_TQ1_58_SUPER * 2, &x512, &mut out),
+            Err(Tq158Error::Overflow { .. })
+        ));
     }
 }
