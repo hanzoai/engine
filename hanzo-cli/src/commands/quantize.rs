@@ -8,19 +8,43 @@ use anyhow::Result;
 use tracing::{info, warn};
 
 use hanzo_engine::{
-    expand_isq_value, export_gguf, initialize_logging, GgufOutputType, IsqType, ModelSelected,
+    estimate_zen8_budget, expand_isq_value, export_gguf, initialize_logging, GgufOutputType,
+    IsqType, ModelSelected, Zen8QuantPreset,
 };
 use hanzo_server_core::server::{defaults, ServerBuilder};
 
-use crate::args::{GlobalOptions, OutputFormat, QuantizeModelType};
+use crate::args::{default_isq_for_preset, GlobalOptions, OutputFormat, QuantizeModelType};
 
-/// Extract ISQ values from the QuantizeModelType
-fn get_isq_values(model_type: &QuantizeModelType) -> &[String] {
+/// Extract ISQ values from the QuantizeModelType (defaulting from `--preset` when set)
+fn get_isq_values(model_type: &QuantizeModelType) -> Vec<String> {
+    let quant = match model_type {
+        QuantizeModelType::Auto { quantization, .. }
+        | QuantizeModelType::Text { quantization, .. }
+        | QuantizeModelType::Multimodal { quantization, .. }
+        | QuantizeModelType::Embedding { quantization, .. } => quantization,
+        QuantizeModelType::Zen8Plan { .. } => return Vec::new(),
+    };
+    if !quant.in_situ_quant.is_empty() {
+        return quant.in_situ_quant.clone();
+    }
+    if let Some(preset) = quant.preset {
+        return vec![default_isq_for_preset(preset).to_string()];
+    }
+    Vec::new()
+}
+
+/// Extract optional Zen 8 preset + expert count from the QuantizeModelType
+fn get_zen8_preset(model_type: &QuantizeModelType) -> Option<(Zen8QuantPreset, u64)> {
     match model_type {
-        QuantizeModelType::Auto { quantization, .. } => &quantization.in_situ_quant,
-        QuantizeModelType::Text { quantization, .. } => &quantization.in_situ_quant,
-        QuantizeModelType::Multimodal { quantization, .. } => &quantization.in_situ_quant,
-        QuantizeModelType::Embedding { quantization, .. } => &quantization.in_situ_quant,
+        QuantizeModelType::Auto { quantization, .. }
+        | QuantizeModelType::Text { quantization, .. }
+        | QuantizeModelType::Multimodal { quantization, .. }
+        | QuantizeModelType::Embedding { quantization, .. } => {
+            quantization.preset.map(|p| (p, quantization.preset_experts))
+        }
+        QuantizeModelType::Zen8Plan {
+            preset, experts, ..
+        } => Some((*preset, *experts)),
     }
 }
 
@@ -31,6 +55,7 @@ fn get_output_path(model_type: &QuantizeModelType) -> &PathBuf {
         QuantizeModelType::Text { output, .. } => &output.output_path,
         QuantizeModelType::Multimodal { output, .. } => &output.output_path,
         QuantizeModelType::Embedding { output, .. } => &output.output_path,
+        QuantizeModelType::Zen8Plan { .. } => unreachable!("Zen8Plan exits before output lookup"),
     }
 }
 
@@ -41,6 +66,7 @@ fn get_format(model_type: &QuantizeModelType) -> OutputFormat {
         | QuantizeModelType::Text { output, .. }
         | QuantizeModelType::Multimodal { output, .. }
         | QuantizeModelType::Embedding { output, .. } => output.format,
+        QuantizeModelType::Zen8Plan { .. } => OutputFormat::Uqff,
     }
 }
 
@@ -51,6 +77,7 @@ fn get_model_id(model_type: &QuantizeModelType) -> &str {
         QuantizeModelType::Text { model, .. } => &model.model_id,
         QuantizeModelType::Multimodal { model, .. } => &model.model_id,
         QuantizeModelType::Embedding { model, .. } => &model.model_id,
+        QuantizeModelType::Zen8Plan { .. } => "",
     }
 }
 
@@ -61,6 +88,7 @@ fn get_no_readme(model_type: &QuantizeModelType) -> bool {
         QuantizeModelType::Text { output, .. } => output.no_readme,
         QuantizeModelType::Multimodal { output, .. } => output.no_readme,
         QuantizeModelType::Embedding { output, .. } => output.no_readme,
+        QuantizeModelType::Zen8Plan { .. } => true,
     }
 }
 
@@ -73,11 +101,50 @@ fn get_readme_overrides(model_type: &QuantizeModelType) -> (Option<String>, Opti
         | QuantizeModelType::Embedding { output, .. } => {
             (output.uqff_base_model.clone(), output.uqff_repo_id.clone())
         }
+        QuantizeModelType::Zen8Plan { .. } => (None, None),
     }
+}
+
+/// Fail-closed guard for `--preset zen8-4gb|zen8-8gb` without `--plan-only` / `zen8-plan`.
+///
+/// Per-tensor `TQ1_58_SUPER` + zero-VRAM `token_embd`/`PLE` export is not yet wired into
+/// `ServerBuilder` / `export_gguf`, so live execution with `--preset` must refuse rather than
+/// silently emitting uniform `Q4_0`/`Q4_K` weights under a 1.58-bit preset banner.
+fn reject_unwired_zen8_preset_execution(model_type: &QuantizeModelType) -> Result<()> {
+    if matches!(model_type, QuantizeModelType::Zen8Plan { .. }) {
+        return Ok(());
+    }
+    if let Some((preset, experts)) = get_zen8_preset(model_type) {
+        anyhow::bail!(
+            "Zen 8 preset `{preset}` ({experts} experts) per-tensor TQ1_58_SUPER / zero-VRAM \
+             token_embd+PLE writer is not yet wired into ServerBuilder; refusing to silently emit \
+             uniform {} weights. Pass `--plan-only` or run `hanzo quantize zen8-plan --preset {preset} \
+             --experts {experts}` to inspect the deterministic disk + VRAM budget plan.",
+            default_isq_for_preset(preset)
+        );
+    }
+    Ok(())
 }
 
 /// Run UQFF quantization and generation, supporting multiple ISQ types.
 pub async fn run_quantize(model_type: QuantizeModelType, global: GlobalOptions) -> Result<()> {
+    if let QuantizeModelType::Zen8Plan {
+        preset,
+        experts,
+        json,
+    } = model_type
+    {
+        let est = estimate_zen8_budget(preset, experts);
+        if json {
+            println!("{}", serde_json::to_string_pretty(&est)?);
+        } else {
+            println!("{}", est.format_summary());
+        }
+        return Ok(());
+    }
+
+    reject_unwired_zen8_preset_execution(&model_type)?;
+
     initialize_logging();
 
     if get_format(&model_type) == OutputFormat::Gguf {
@@ -97,7 +164,7 @@ pub async fn run_quantize(model_type: QuantizeModelType, global: GlobalOptions) 
     let mut seen_strings = HashSet::new();
     let mut seen_types = HashSet::new();
     let mut expanded_isq: Vec<IsqType> = Vec::new();
-    for val in isq_values {
+    for val in &isq_values {
         if !seen_strings.insert(val.to_lowercase()) {
             warn!("Duplicate --isq value '{}'; skipping.", val);
             continue;
@@ -540,5 +607,78 @@ fn convert_to_model_selected(
             };
             Ok((model_selected, device.cpu, device.device_layers.clone()))
         }
+
+        QuantizeModelType::Zen8Plan { .. } => {
+            anyhow::bail!("Zen8Plan is a dry-run budget command and does not load a model")
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::args::{
+        QuantizeDeviceOptions, QuantizeModelSourceOptions, QuantizeMultimodalOptions,
+        QuantizeOutputOptions, QuantizeQuantizationOptions,
+    };
+    use hanzo_engine::{AutoDeviceMapParams, ModelDType};
+
+    fn auto_with_preset(preset: Option<Zen8QuantPreset>) -> QuantizeModelType {
+        QuantizeModelType::Auto {
+            model: QuantizeModelSourceOptions {
+                model_id: "/tmp/zen8-bf16".to_string(),
+                tokenizer: None,
+                dtype: ModelDType::Auto,
+            },
+            quantization: QuantizeQuantizationOptions {
+                in_situ_quant: vec!["q4_0".to_string()],
+                preset,
+                preset_experts: 256,
+                isq_organization: None,
+                imatrix: None,
+                calibration_file: None,
+            },
+            device: QuantizeDeviceOptions {
+                cpu: true,
+                device_layers: None,
+                topology: None,
+                hf_cache: None,
+                max_seq_len: AutoDeviceMapParams::DEFAULT_MAX_SEQ_LEN,
+                max_batch_size: AutoDeviceMapParams::DEFAULT_MAX_BATCH_SIZE,
+            },
+            output: QuantizeOutputOptions {
+                format: OutputFormat::Uqff,
+                output_path: PathBuf::from("/tmp/out"),
+                no_readme: true,
+                uqff_base_model: None,
+                uqff_repo_id: None,
+            },
+            multimodal: QuantizeMultimodalOptions::default(),
+        }
+    }
+
+    #[test]
+    fn preset_without_plan_only_fails_closed() {
+        for preset in [Zen8QuantPreset::Zen8_4Gb, Zen8QuantPreset::Zen8_8Gb] {
+            let mt = auto_with_preset(Some(preset));
+            let err = reject_unwired_zen8_preset_execution(&mt)
+                .expect_err("live --preset without --plan-only must fail closed");
+            let msg = err.to_string();
+            assert!(
+                msg.contains("not yet wired into ServerBuilder")
+                    && msg.contains("--plan-only")
+                    && msg.contains("zen8-plan"),
+                "unexpected fail-closed message: {msg}"
+            );
+        }
+
+        // Standard non-preset quantization and Zen8Plan remain allowed.
+        assert!(reject_unwired_zen8_preset_execution(&auto_with_preset(None)).is_ok());
+        assert!(reject_unwired_zen8_preset_execution(&QuantizeModelType::Zen8Plan {
+            preset: Zen8QuantPreset::Zen8_4Gb,
+            experts: 256,
+            json: false,
+        })
+        .is_ok());
     }
 }
