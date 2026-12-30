@@ -1,0 +1,28 @@
+{
+  "issue": "hanzoai/engine#85",
+  "hip": "HIP-1346",
+  "environment": "CPU host-memory simulation (stdlib-only, no GPU VRAM/CUDA)",
+  "config": {
+    "num_requests": 40,
+    "tool_len": 256
+  },
+  "regime_a_pure_shift": {
+    "full_recompute_p50_ms": 2.5254,
+    "ordinary_prefix_p50_ms": 2.7869,
+    "cacheslide_p50_ms": 1.657,
+    "cacheslide_p95_ms": 2.3342,
+    "speedup_vs_full": 1.52,
+    "ordinary_prefix_hits": 0,
+    "cacheslide_hits": 40,
+    "max_abs_kv_divergence": 0.0
+  },
+  "regime_b_changed_context_negative": {
+    "naive_token_only_divergence": 0.166491,
+    "strict_context_bound_fell_back": true
+  },
+  "regime_c_concurrency_isolation": {
+    "threads": 16,
+    "cross_tenant_leaks": 0,
+    "errors": []
+  }
+}
