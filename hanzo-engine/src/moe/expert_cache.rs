@@ -486,6 +486,8 @@ impl<V> ExpertCache<V> {
                 };
                 let prot_bytes = if config.max_bytes == u64::MAX {
                     u64::MAX
+                } else if config.max_bytes == 0 {
+                    0
                 } else {
                     #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
                     let raw = ((config.max_bytes as f64)
@@ -969,22 +971,30 @@ pub struct ShardedExpertCache<V> {
 
 impl<V> ShardedExpertCache<V> {
     /// Create a sharded expert cache distributing `config.max_slots` and `config.max_bytes`
-    /// evenly across `num_shards` shards.
+    /// evenly across up to `num_shards` shards without ever exceeding `config.max_slots` or
+    /// `config.max_bytes`.
     pub fn new(config: ExpertCacheConfig, num_shards: usize) -> Self {
-        let n = num_shards.max(1);
-        let base_slots = (config.max_slots / n).max(1);
-        let rem_slots = config.max_slots % n;
-        let per_shard_bytes = if config.max_bytes == u64::MAX {
-            u64::MAX
+        let max_slots = config.max_slots.max(1);
+        let n = num_shards.max(1).min(max_slots);
+        let base_slots = max_slots / n;
+        let rem_slots = max_slots % n;
+        let (base_bytes, rem_bytes) = if config.max_bytes == u64::MAX {
+            (u64::MAX, 0u64)
         } else {
-            (config.max_bytes / (n as u64)).max(1)
+            let n_u64 = n as u64;
+            (config.max_bytes / n_u64, config.max_bytes % n_u64)
         };
         let mut shards = Vec::with_capacity(n);
         for i in 0..n {
-            let shard_slots = base_slots + usize::from(i < rem_slots && config.max_slots >= n);
+            let shard_slots = base_slots + usize::from(i < rem_slots);
+            let shard_bytes = if base_bytes == u64::MAX {
+                u64::MAX
+            } else {
+                base_bytes + u64::from((i as u64) < rem_bytes)
+            };
             let shard_cfg = ExpertCacheConfig {
                 max_slots: shard_slots,
-                max_bytes: per_shard_bytes,
+                max_bytes: shard_bytes,
                 ..config
             };
             shards.push(Mutex::new(ExpertCache::new(shard_cfg)));
@@ -997,6 +1007,12 @@ impl<V> ShardedExpertCache<V> {
             rejections: AtomicU64::new(0),
             evictions: AtomicU64::new(0),
         }
+    }
+
+    /// Number of active shards (clamped to `1..=max_slots`).
+    #[inline]
+    pub fn num_shards(&self) -> usize {
+        self.shards.len()
     }
 
     #[inline]
@@ -1357,5 +1373,50 @@ mod tests {
             sharded.get_or_insert_with(ExpertKey::new(0, 255), 1024 * 1024, || Vec::new());
         assert!(!hit);
         assert_eq!(outcome, InsertOutcome::RejectedOverBudget);
+    }
+
+    #[test]
+    fn sharded_cache_handles_zero_bytes_and_fewer_slots_than_shards() {
+        // Case 1: max_bytes == 0 must preserve 0 per shard and reject any non-zero expert.
+        let zero_budget = ShardedExpertCache::new(
+            ExpertCacheConfig::w_tinylfu(16).with_max_bytes(0),
+            4,
+        );
+        assert_eq!(zero_budget.num_shards(), 4);
+        for layer in 0..4u16 {
+            let (hit, outcome) =
+                zero_budget.get_or_insert_with(ExpertKey::new(layer, 0), 1, || ());
+            assert!(!hit);
+            assert_eq!(outcome, InsertOutcome::RejectedOverBudget);
+        }
+        let zst = zero_budget.stats();
+        assert_eq!(zst.resident_slots, 0);
+        assert_eq!(zst.resident_bytes, 0);
+
+        // Case 2: max_slots < num_shards must clamp shard count and never exceed max_slots or
+        // non-divisible max_bytes across all shards.
+        let clamped = ShardedExpertCache::new(
+            ExpertCacheConfig::w_tinylfu(3).with_max_bytes(10),
+            16,
+        );
+        assert_eq!(clamped.num_shards(), 3);
+        let mut total_slot_cap = 0usize;
+        let mut total_byte_cap = 0u64;
+        for shard in &clamped.shards {
+            let g = shard.lock();
+            total_slot_cap += g.max_slots();
+            total_byte_cap += g.max_bytes();
+        }
+        assert_eq!(total_slot_cap, 3);
+        assert_eq!(total_byte_cap, 10);
+
+        for layer in 0..16u16 {
+            for exp in 0..4u16 {
+                let _ = clamped.get_or_insert_with(ExpertKey::new(layer, exp), 3, || ());
+            }
+        }
+        let st = clamped.stats();
+        assert!(st.resident_slots <= 3, "resident slots {} > 3", st.resident_slots);
+        assert!(st.resident_bytes <= 10, "resident bytes {} > 10", st.resident_bytes);
     }
 }

@@ -292,12 +292,20 @@ impl MmapExpertRegistry {
 }
 
 #[cfg(unix)]
+fn os_page_size() -> usize {
+    static PAGE_SIZE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *PAGE_SIZE.get_or_init(|| {
+        let raw = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        usize::try_from(raw).unwrap_or(4096).max(4096)
+    })
+}
+
+#[cfg(unix)]
 fn advise_mmap_willneed(mmap: &memmap2::Mmap, offset: usize, len: usize) {
     if len == 0 || offset.saturating_add(len) > mmap.len() {
         return;
     }
-    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-    let page = usize::try_from(page_size).unwrap_or(4096).max(4096);
+    let page = os_page_size();
     let base_addr = mmap.as_ptr() as usize;
     let target_start = base_addr.saturating_add(offset);
     let aligned_start = target_start & !(page - 1);
@@ -585,7 +593,13 @@ impl ExpertPrefetcher {
         {
             let mut st = self.shared.state.lock();
             st.shutdown = true;
-            st.queue.clear();
+            while let Some((key, bytes)) = st.queue.pop_front() {
+                st.in_flight.remove(&key);
+                st.inflight_bytes = st.inflight_bytes.saturating_sub(bytes);
+            }
+            if st.in_flight.is_empty() {
+                self.shared.drained.notify_all();
+            }
             self.shared.work_ready.notify_all();
         }
         let handles: Vec<JoinHandle<()>> = {
@@ -791,5 +805,89 @@ mod tests {
         assert_eq!(st.bytes_prefetched, 16384);
         prefetcher.shutdown();
         assert_eq!(prefetcher.live_workers(), 0);
+    }
+
+    #[test]
+    fn shutdown_drains_queued_items_and_unblocks_concurrent_flush() {
+        // Hold the single worker inside expert 1 while experts 2, 3, 4 remain queued, then run
+        // concurrent `flush()` + `shutdown()` and prove zero deadlock and zero leaked inflight bytes.
+        let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+        let executed: Arc<Mutex<Vec<ExpertKey>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let gate_cl = Arc::clone(&gate);
+        let exec_cl = Arc::clone(&executed);
+        let backend = Arc::new(CallbackPrefetchBackend::new(move |key, _bytes| {
+            {
+                let (lock, cv) = &*gate_cl;
+                let mut g = lock.lock();
+                g.0 = true; // worker entered callback
+                cv.notify_all();
+                while !g.1 {
+                    cv.wait(&mut g);
+                }
+            }
+            exec_cl.lock().push(key);
+            true
+        }));
+
+        let prefetcher = Arc::new(ExpertPrefetcher::new(
+            PrefetchConfig {
+                num_workers: 1,
+                max_queue_len: 16,
+                max_inflight_bytes: 16 * 1024 * 1024,
+            },
+            backend,
+            None,
+        ));
+
+        const ONE_MIB: u64 = 1024 * 1024;
+        assert_eq!(prefetcher.prefetch_experts(0, &[1, 2, 3, 4], ONE_MIB), 4);
+
+        // Wait (event-driven) until worker 0 is actively parked in expert 1; experts 2, 3, 4 sit queued.
+        {
+            let (lock, cv) = &*gate;
+            let mut g = lock.lock();
+            while !g.0 {
+                cv.wait(&mut g);
+            }
+        }
+        assert_eq!(prefetcher.inflight_bytes(), 4 * ONE_MIB);
+
+        // Spawn a concurrent `flush()` thread and a concurrent `shutdown()` thread.
+        let pf_flush = Arc::clone(&prefetcher);
+        let flush_thread = thread::spawn(move || pf_flush.flush());
+
+        let pf_shut = Arc::clone(&prefetcher);
+        let shut_thread = thread::spawn(move || pf_shut.shutdown());
+
+        // Wait (event-driven via Condvar) until `shutdown()` has drained experts 2, 3, 4 from the
+        // queue, leaving only expert 1 (`1 MiB`) active in the parked worker.
+        {
+            let mut st = prefetcher.shared.state.lock();
+            while !st.shutdown || !st.queue.is_empty() {
+                // Re-acquire after brief yield while `shut_thread` acquires `state`.
+                drop(st);
+                thread::yield_now();
+                st = prefetcher.shared.state.lock();
+            }
+            assert_eq!(st.inflight_bytes, ONE_MIB);
+            assert_eq!(st.in_flight.len(), 1);
+        }
+
+        // Release the parked worker; both `shutdown()` and `flush()` must complete cleanly.
+        {
+            let (lock, cv) = &*gate;
+            let mut g = lock.lock();
+            g.1 = true;
+            cv.notify_all();
+        }
+        shut_thread.join().expect("shutdown thread must finish");
+        flush_thread.join().expect("concurrent flush must not deadlock");
+
+        assert_eq!(prefetcher.inflight_bytes(), 0);
+        assert_eq!(prefetcher.live_workers(), 0);
+        assert_eq!(*executed.lock(), vec![ExpertKey::new(0, 1)]);
+        // Calling flush() after shutdown() must return immediately.
+        prefetcher.flush();
     }
 }
