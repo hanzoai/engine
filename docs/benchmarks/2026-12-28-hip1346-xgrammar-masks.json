@@ -1,0 +1,59 @@
+{
+  "schema": "hip1346-xgrammar/v1",
+  "issue": "hanzoai/engine#89",
+  "references": [
+    "mlc-ai/xgrammar (Apache-2.0)",
+    "XGrammar-2 (DOI: 10.1145/3786335.3813124)"
+  ],
+  "environment": {
+    "python": "3.13.5",
+    "platform": "Linux-6.12.115+-x86_64-with-glibc2.41",
+    "vocab_size": 4096,
+    "tokens_per_call": 13
+  },
+  "regime_a_repeated_schema": {
+    "requests": 40,
+    "unconstrained_invalid_rate": 1.0,
+    "uncompiled_invalid_rate": 0.0,
+    "compiled_invalid_rate": 0.0,
+    "uncompiled_p50_ms": 9.846,
+    "compiled_cold_ttft_ms": 8.08,
+    "cold_first_request": {
+      "note": "Request 0 on both paths. TTFT = request start to first emitted token; total = request start to end of full decode. Compiled timings include compilation.",
+      "uncompiled_ttft_ms": 0.3733,
+      "compiled_ttft_ms": 8.08,
+      "ttft_speedup_x": 0.05,
+      "uncompiled_total_ms": 9.9017,
+      "compiled_total_ms": 8.084,
+      "total_speedup_x": 1.22
+    },
+    "compiled_warm_ttft_p50_ms": 0.0189,
+    "compiled_warm_p50_ms": 0.0206,
+    "uncompiled_tokens_per_sec": 1294.4,
+    "compiled_warm_tokens_per_sec": 514451.8,
+    "warm_speedup_x": 397.45,
+    "cache_hits": 39,
+    "cache_misses": 1
+  },
+  "regime_b_unique_schemas": {
+    "requests": 15,
+    "invalid_outputs": 0,
+    "uncompiled_p50_ms": 9.778,
+    "compiled_cold_p50_ms": 8.006,
+    "uncompiled_ttft_p50_ms": 0.364,
+    "compiled_cold_ttft_p50_ms": 8.005,
+    "cold_ttft_speedup_x": 0.05,
+    "cold_total_speedup_x": 1.22,
+    "uncompiled_tokens_per_sec": 1318.3,
+    "compiled_cold_tokens_per_sec": 1620.3,
+    "cold_speedup_x": 1.23,
+    "cache_hits": 0,
+    "cache_misses": 15
+  },
+  "regime_c_concurrent_disjoint_enums": {
+    "requests": 40,
+    "validation_failures": 0,
+    "cache_entries": 2,
+    "isolation_passed": true
+  }
+}
