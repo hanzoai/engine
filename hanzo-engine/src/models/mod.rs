@@ -86,5 +86,6 @@ pub(crate) mod zen7_share;
 pub mod zen7_telemetry;
 pub mod zen7_tier2;
 pub mod zen7_train;
+pub mod zen8_vram_budget;
 pub mod zen_dsl;
 pub mod zen_family;
