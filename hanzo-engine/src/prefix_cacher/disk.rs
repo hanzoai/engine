@@ -3,14 +3,28 @@
 use hanzo_ml::{Device, Result};
 
 use crate::{
-    disk_kv_cache::{key_for_bytes, DiskKvCache, KvcHeader, SaveReason},
+    disk_kv_cache::{key_for_bytes, KvcHeader, SaveReason},
     kv_cache::{ByteReader, RecurrentStateSnapshot, RestoreLimits},
     pipeline::KvCache,
 };
 
-use super::CacheElement;
+use super::{CacheElement, DiskSpill};
 
-pub(super) const PREFIX_PAYLOAD_VERSION: u8 = 1;
+// Version 1 stored only the shape. Never restore a prefix that cannot identify
+// the checkpoint and the loading settings which produced it.
+const PREFIX_PAYLOAD_VERSION: u8 = 2;
+
+pub(super) fn prefix_header(fingerprint: u64, identity: &[u8; 32]) -> [u8; 41] {
+    let mut bytes = [0; 41];
+    bytes[0] = PREFIX_PAYLOAD_VERSION;
+    bytes[1..9].copy_from_slice(&fingerprint.to_le_bytes());
+    bytes[9..].copy_from_slice(identity);
+    bytes
+}
+
+fn checked_payload<'a>(bytes: &'a [u8], fingerprint: u64, identity: &[u8; 32]) -> Option<&'a [u8]> {
+    bytes.strip_prefix(prefix_header(fingerprint, identity).as_slice())
+}
 
 impl CacheElement {
     /// Serialize a whole prefix — every layer in order, recurrent-state snapshots,
@@ -18,10 +32,8 @@ impl CacheElement {
     /// store. Each layer reuses [`KvCache::to_payload`]; GPU tensors are copied to
     /// host as part of that per-layer safetensors encode. This is the inverse of
     /// [`Self::from_bytes`].
-    pub(super) fn to_bytes(&self, fingerprint: u64) -> Result<Vec<u8>> {
-        let mut out = Vec::new();
-        out.push(PREFIX_PAYLOAD_VERSION);
-        out.extend_from_slice(&fingerprint.to_le_bytes());
+    pub(super) fn to_bytes(&self, fingerprint: u64, identity: &[u8; 32]) -> Result<Vec<u8>> {
+        let mut out = prefix_header(fingerprint, identity).to_vec();
 
         out.extend_from_slice(&(self.cache.len() as u32).to_le_bytes());
         for layer in &self.cache {
@@ -63,20 +75,12 @@ impl CacheElement {
         bytes: &[u8],
         device: &Device,
         limits: &RestoreLimits,
+        identity: &[u8; 32],
     ) -> Result<Self> {
-        let mut r = ByteReader::new(bytes);
-        let version = r.read_u8()?;
-        if version != PREFIX_PAYLOAD_VERSION {
-            hanzo_ml::bail!("prefix payload: unsupported version {version}");
-        }
-        let fingerprint = r.read_u64()?;
-        if fingerprint != limits.fingerprint {
-            hanzo_ml::bail!(
-                "prefix payload: model fingerprint mismatch (got {fingerprint:#018x}, \
-                 expected {:#018x}) — refusing cross-model KV",
-                limits.fingerprint
-            );
-        }
+        let Some(payload) = checked_payload(bytes, limits.fingerprint, identity) else {
+            hanzo_ml::bail!("prefix payload: version, shape or measured model mismatch");
+        };
+        let mut r = ByteReader::new(payload);
 
         let n_layers = usize_from_u64(u64::from(r.read_u32()?))?;
         if n_layers > limits.max_layers {
@@ -258,13 +262,8 @@ pub(super) fn tokens_from_le_bytes(bytes: &[u8]) -> Option<Vec<u32>> {
     )
 }
 
-pub(super) fn spill_prefix(
-    disk: &DiskKvCache,
-    fingerprint: u64,
-    toks: &[u32],
-    element: &CacheElement,
-) -> Result<()> {
-    let payload = element.to_bytes(fingerprint)?;
+pub(super) fn spill_prefix(spill: &DiskSpill, toks: &[u32], element: &CacheElement) -> Result<()> {
+    let payload = element.to_bytes(spill.limits.fingerprint, &spill.binding.identity)?;
     let token_bytes = tokens_to_le_bytes(toks);
     let key = key_for_bytes(&token_bytes);
     let header = KvcHeader::new(
@@ -273,6 +272,12 @@ pub(super) fn spill_prefix(
         u32::try_from(toks.len()).unwrap_or(u32::MAX),
         0,
     );
-    disk.save(&key, header, &token_bytes, &payload)
+    // Encoding the layers can take time. Do not publish after a load change.
+    if !spill.binding.current() {
+        return Ok(());
+    }
+    spill
+        .store
+        .save(&key, header, &token_bytes, &payload)
         .map_err(|e| hanzo_ml::Error::Msg(format!("kv spill save failed: {e}")))
 }

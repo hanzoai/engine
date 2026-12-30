@@ -284,6 +284,9 @@ impl Engine {
             (None, false)
         } else {
             let mut prefix_cacher = get_mut_arcmutex!(self.prefix_cacher);
+            if !prefix_cacher.accepts_sequence(&seq) {
+                return Some(seq);
+            }
             let found = match prefix_cacher.search_for_matching_cache_with_banks(
                 seq.get_toks(),
                 seq.cache_salt(),

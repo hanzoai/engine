@@ -1,3 +1,5 @@
+mod binding;
+
 use crate::{
     diffusion_models::animation::AnimationGenerationParams,
     pipeline::{DiffusionGenerationParams, KvCache},
@@ -664,7 +666,7 @@ pub struct Sequence {
     run_binding: crate::run_record::RunBinding,
     /// The model's measurements, taken again when the run is recorded: a requantization or an
     /// adapter mounted since admission is in the record beside what the run was admitted under.
-    measured: Option<Arc<crate::pipeline::Measured>>,
+    measured: Option<crate::pipeline::measured::LoadRevision>,
     /// Decode one token per forward, without the speculative proposer.
     serial: bool,
     thinking: Thinking,
@@ -1538,36 +1540,6 @@ impl Sequence {
                 .ok()
                 .map(|bytes| hex::encode(<sha2::Sha256 as sha2::Digest>::digest(bytes))),
         };
-    }
-
-    /// Names what the request was admitted under in its run record.
-    pub fn set_run_binding(
-        &mut self,
-        binding: crate::run_record::RunBinding,
-        measured: Option<Arc<crate::pipeline::Measured>>,
-    ) {
-        self.run_binding = binding;
-        self.measured = measured;
-    }
-
-    /// The binding the run is recorded under: the one it was admitted under, with the model's
-    /// identity taken again.
-    fn recorded_binding(&self) -> crate::run_record::RunBinding {
-        let mut binding = match &self.measured {
-            Some(m) => self.run_binding.clone().retaken(
-                m.identity_sha256(),
-                m.mounted_sha256(),
-                m.unmeasured(),
-            ),
-            None => self.run_binding.clone(),
-        };
-        if let Some(session) = &self.memory_scope.session {
-            binding.session_memory = session.evidence();
-            if binding.session_memory.is_none() {
-                binding.unmeasured.push("session_memory".to_string());
-            }
-        }
-        binding
     }
 
     /// Everything outside the model that decides which token this sequence picks: the sampler's

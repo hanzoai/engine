@@ -2,9 +2,27 @@ use hanzo_ml::{DType, Device, Tensor};
 
 use super::{
     compact_recurrent_checkpoints, key_for_bytes, snapshot_consumed_len, tokens_to_le_bytes,
-    CacheElement, DiskKvCache, MatchingCache, PrefixCacheManagerV2, Tokens, PREFIX_PAYLOAD_VERSION,
+    CacheElement, DiskKvCache, MatchingCache, PrefixCacheManagerV2, SpillBinding, Tokens,
 };
 use crate::kv_cache::{KvCache, RecurrentStateSnapshot, RestoreLimits, RotatingCache, SingleCache};
+
+fn test_load(dir: &std::path::Path) -> std::sync::Arc<crate::pipeline::Measured> {
+    let paths = crate::pipeline::measured::fixture::checkpoint(dir);
+    crate::pipeline::Measured::of(paths.as_ref(), &[], None, None, Default::default()).unwrap()
+}
+
+fn test_spill() -> SpillBinding {
+    let dir = tempfile::tempdir().unwrap();
+    test_load(dir.path()).bind_spill().unwrap()
+}
+
+fn admitted(mgr: &PrefixCacheManagerV2, toks: &[u32]) -> crate::sequence::Sequence {
+    let mut seq = crate::sequence::test_sequence(toks.to_vec(), None);
+    if let Some(load) = &mgr.spill_load {
+        seq.set_run_binding(Default::default(), Some(load.measured.clone()));
+    }
+    seq
+}
 
 fn test_limits() -> RestoreLimits {
     RestoreLimits {
@@ -417,8 +435,9 @@ fn cache_element_round_trips_bytes() -> hanzo_ml::Result<()> {
         video_hashes: None,
     };
 
-    let bytes = element.to_bytes(0)?;
-    let back = CacheElement::from_bytes(&bytes, &Device::Cpu, &test_limits())?;
+    let id = test_spill().identity;
+    let bytes = element.to_bytes(0, &id)?;
+    let back = CacheElement::from_bytes(&bytes, &Device::Cpu, &test_limits(), &id)?;
 
     assert_eq!(back.cache.len(), 3);
     assert!(back.cache[1].is_none(), "None layer preserved");
@@ -444,7 +463,11 @@ fn cache_element_round_trips_bytes() -> hanzo_ml::Result<()> {
 fn evict_spills_to_disk_and_load_restores() -> hanzo_ml::Result<()> {
     let tmp = tempfile::tempdir().unwrap();
     let disk = DiskKvCache::new(tmp.path(), 64).unwrap();
-    let mut mgr = PrefixCacheManagerV2::new(0, false, false).with_disk_cache(disk, test_limits());
+    let mut mgr = PrefixCacheManagerV2::new(0, false, false).with_disk_cache(
+        disk,
+        test_limits(),
+        test_spill(),
+    );
 
     let toks = vec![10u32, 20, 30, 40];
     let original = element_with(vec![Some(make_normal_kv_cache(4)?)]);
@@ -508,8 +531,11 @@ fn restore_from_disk_repopulates_memory() -> hanzo_ml::Result<()> {
 
     {
         let disk = DiskKvCache::new(tmp.path(), 64).unwrap();
-        let mut mgr =
-            PrefixCacheManagerV2::new(0, false, false).with_disk_cache(disk, test_limits());
+        let mut mgr = PrefixCacheManagerV2::new(0, false, false).with_disk_cache(
+            disk,
+            test_limits(),
+            test_spill(),
+        );
         mgr.caches.insert(
             vec![1u32, 2, 3].into(),
             element_with(vec![Some(make_normal_kv_cache(3)?)]),
@@ -522,7 +548,11 @@ fn restore_from_disk_repopulates_memory() -> hanzo_ml::Result<()> {
     }
 
     let disk = DiskKvCache::new(tmp.path(), 64).unwrap();
-    let mut mgr2 = PrefixCacheManagerV2::new(8, false, false).with_disk_cache(disk, test_limits());
+    let mut mgr2 = PrefixCacheManagerV2::new(8, false, false).with_disk_cache(
+        disk,
+        test_limits(),
+        test_spill(),
+    );
     assert_eq!(mgr2.restore_from_disk(&Device::Cpu)?, 2);
 
     let hit = mgr2.search_for_matching_cache(&[1, 2, 3, 99], None, None, None, None)?;
@@ -537,12 +567,11 @@ fn restore_from_disk_repopulates_memory() -> hanzo_ml::Result<()> {
 }
 
 mod kv_isolation {
-    use super::{test_limits, DiskKvCache, PrefixCacheManagerV2};
-    use crate::sequence::test_sequence;
+    use super::{admitted, test_limits, test_spill, DiskKvCache, PrefixCacheManagerV2};
     use hanzo_ml::Device;
 
     fn store(mgr: &mut PrefixCacheManagerV2, salt: Option<&str>, tokens: &[u32]) {
-        let mut seq = test_sequence(tokens.to_vec(), None);
+        let mut seq = admitted(mgr, tokens);
         seq.set_cache_salt(salt.map(str::to_owned));
         mgr.add_sequence(&mut seq, None);
     }
@@ -576,15 +605,21 @@ mod kv_isolation {
         let tmp = tempfile::tempdir().unwrap();
         {
             let disk = DiskKvCache::new(tmp.path(), 64).unwrap();
-            let mut mgr =
-                PrefixCacheManagerV2::new(0, false, false).with_disk_cache(disk, test_limits());
+            let mut mgr = PrefixCacheManagerV2::new(0, false, false).with_disk_cache(
+                disk,
+                test_limits(),
+                test_spill(),
+            );
             store(&mut mgr, Some("acme"), &[1, 2, 3, 4]);
             store(&mut mgr, None, &[9, 8, 7]);
             assert_eq!(mgr.evict_caches()?, 2);
         }
         let disk = DiskKvCache::new(tmp.path(), 64).unwrap();
-        let mut restored =
-            PrefixCacheManagerV2::new(8, false, false).with_disk_cache(disk, test_limits());
+        let mut restored = PrefixCacheManagerV2::new(8, false, false).with_disk_cache(
+            disk,
+            test_limits(),
+            test_spill(),
+        );
         assert_eq!(restored.restore_from_disk(&Device::Cpu)?, 1);
         assert!(hit(&mut restored, None, &[9, 8, 7, 6]));
         for salt in [None, Some("acme"), Some("evil")] {
@@ -596,22 +631,27 @@ mod kv_isolation {
 
 #[test]
 fn prefix_oversized_n_layers_is_rejected_not_allocated() {
-    let mut bytes = vec![PREFIX_PAYLOAD_VERSION];
-    bytes.extend_from_slice(&0u64.to_le_bytes());
+    let id = test_spill().identity;
+    let mut bytes = super::disk::prefix_header(0, &id).to_vec();
     bytes.extend_from_slice(&u32::MAX.to_le_bytes());
-    assert!(CacheElement::from_bytes(&bytes, &Device::Cpu, &test_limits()).is_err());
+    assert!(CacheElement::from_bytes(&bytes, &Device::Cpu, &test_limits(), &id).is_err());
 }
 
 #[test]
 fn prefix_foreign_fingerprint_is_rejected() -> hanzo_ml::Result<()> {
     let element = element_with(vec![Some(make_normal_kv_cache(3)?)]);
-    let bytes = element.to_bytes(0xDEAD_BEEF)?;
-    assert!(CacheElement::from_bytes(&bytes, &Device::Cpu, &test_limits()).is_err());
+    let id = test_spill().identity;
+    let bytes = element.to_bytes(0xDEAD_BEEF, &id)?;
+    assert!(CacheElement::from_bytes(&bytes, &Device::Cpu, &test_limits(), &id).is_err());
     let matching = RestoreLimits {
         fingerprint: 0xDEAD_BEEF,
         ..test_limits()
     };
-    assert!(CacheElement::from_bytes(&bytes, &Device::Cpu, &matching).is_ok());
+    assert!(CacheElement::from_bytes(&bytes, &Device::Cpu, &matching, &id).is_ok());
+    let mut legacy = bytes;
+    legacy[0] = 1;
+    drop(legacy.drain(9..41));
+    assert!(CacheElement::from_bytes(&legacy, &Device::Cpu, &matching, &id).is_err());
     Ok(())
 }
 
@@ -624,7 +664,11 @@ fn restore_skips_foreign_model_spill() -> hanzo_ml::Result<()> {
             fingerprint: 111,
             ..test_limits()
         };
-        let mut mgr = PrefixCacheManagerV2::new(0, false, false).with_disk_cache(disk, limits_a);
+        let mut mgr = PrefixCacheManagerV2::new(0, false, false).with_disk_cache(
+            disk,
+            limits_a,
+            test_spill(),
+        );
         mgr.caches.insert(
             vec![1u32, 2, 3].into(),
             element_with(vec![Some(make_normal_kv_cache(3)?)]),
@@ -636,7 +680,8 @@ fn restore_skips_foreign_model_spill() -> hanzo_ml::Result<()> {
         fingerprint: 222,
         ..test_limits()
     };
-    let mut mgr_b = PrefixCacheManagerV2::new(8, false, false).with_disk_cache(disk, limits_b);
+    let mut mgr_b =
+        PrefixCacheManagerV2::new(8, false, false).with_disk_cache(disk, limits_b, test_spill());
     assert_eq!(
         mgr_b.restore_from_disk(&Device::Cpu)?,
         0,
@@ -645,6 +690,101 @@ fn restore_skips_foreign_model_spill() -> hanzo_ml::Result<()> {
     assert!(mgr_b
         .search_for_matching_cache(&[1, 2, 3, 9], None, None, None, None)?
         .is_none());
+    Ok(())
+}
+
+#[test]
+fn spill_binds_every_weight_and_retires_on_change_even_after_reversion() -> hanzo_ml::Result<()> {
+    let cache = tempfile::tempdir().unwrap();
+    let disk = || DiskKvCache::new(cache.path(), 64).unwrap();
+    let a = tempfile::tempdir().unwrap();
+    let model = test_load(a.path());
+    {
+        let mut writer = PrefixCacheManagerV2::new(0, false, false).with_disk_cache(
+            disk(),
+            test_limits(),
+            model.bind_spill().unwrap(),
+        );
+        writer.caches.insert(
+            vec![1u32, 2, 3].into(),
+            element_with(vec![Some(make_normal_kv_cache(3)?)]),
+        );
+        assert_eq!(writer.evict_caches()?, 1);
+    }
+
+    // Same shape, configuration and names, with one different weight shard.
+    let b = tempfile::tempdir().unwrap();
+    let paths = crate::pipeline::measured::fixture::checkpoint(b.path());
+    std::fs::write(b.path().join("model-00002.safetensors"), b"w3").unwrap();
+    let other =
+        crate::pipeline::Measured::of(paths.as_ref(), &[], None, None, Default::default()).unwrap();
+    assert_eq!(model.config_sha256(), other.config_sha256());
+    assert_ne!(model.weights_sha256(), other.weights_sha256());
+    let mut foreign = PrefixCacheManagerV2::new(8, false, false).with_disk_cache(
+        disk(),
+        test_limits(),
+        other.bind_spill().unwrap(),
+    );
+    assert_eq!(foreign.restore_from_disk(&Device::Cpu)?, 0);
+
+    let mut reader = PrefixCacheManagerV2::new(8, false, false).with_disk_cache(
+        disk(),
+        test_limits(),
+        model.bind_spill().unwrap(),
+    );
+    assert_eq!(reader.restore_from_disk(&Device::Cpu)?, 1);
+    let mut late = admitted(&reader, &[1, 2, 3]);
+    *late.normal_cache() = vec![Some(make_normal_kv_cache(3)?)];
+    assert!(reader.accepts_sequence(&late));
+    model.mount("test", &model.files());
+    assert!(model.bind_spill().is_none());
+    model.unmount("test");
+    assert!(reader
+        .search_for_matching_cache(&[1, 2, 3, 4], None, None, None, None)?
+        .is_none());
+    assert!(reader.disk.is_none() && reader.caches.is_empty() && reader.holds_sequences());
+    assert_eq!(reader.restore_from_disk(&Device::Cpu)?, 0);
+    assert!(!reader.accepts_sequence(&late));
+    reader.add_sequence(&mut late, None);
+    assert!(reader.caches.is_empty());
+    let mut current = admitted(&reader, &[4, 5, 6]);
+    *current.normal_cache() = vec![Some(make_normal_kv_cache(3)?)];
+    reader.add_sequence(&mut current, None);
+    assert!(reader
+        .search_for_matching_cache(&[4, 5, 6, 7], None, None, None, None)?
+        .is_some());
+    // Even a later unsuccessful in-place change must retire the RAM entries.
+    model.requantizing();
+    assert!(!reader.accepts_sequence(&current));
+    reader.add_sequence(&mut current, None);
+    assert!(reader.caches.is_empty());
+    assert!(reader
+        .search_for_matching_cache(&[4, 5, 6, 7], None, None, None, None)?
+        .is_none());
+    Ok(())
+}
+
+#[test]
+fn changed_load_cannot_write_under_previous_identity() -> hanzo_ml::Result<()> {
+    let cache = tempfile::tempdir().unwrap();
+    let disk = DiskKvCache::new(cache.path(), 64).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let model = test_load(dir.path());
+    let mut writer = PrefixCacheManagerV2::new(0, false, false).with_disk_cache(
+        disk,
+        test_limits(),
+        model.bind_spill().unwrap(),
+    );
+    writer.caches.insert(
+        vec![1u32, 2, 3].into(),
+        element_with(vec![Some(make_normal_kv_cache(3)?)]),
+    );
+    model.requantizing();
+    assert!(model.bind_spill().is_none());
+    assert_eq!(writer.evict_caches()?, 1);
+    assert!(writer.disk.is_none());
+    let disk = DiskKvCache::new(cache.path(), 64).unwrap();
+    assert!(disk.keys_by_recency().unwrap().is_empty());
     Ok(())
 }
 

@@ -7,6 +7,9 @@
 //! a directory shared with another model.
 
 mod draft;
+mod spill;
+
+pub(crate) use spill::{LoadRevision, SpillBinding};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
@@ -248,6 +251,9 @@ pub fn measure_path(path: &Path) -> Result<Vec<Opened>> {
 
 /// The files of one loaded model and the quantization it serves with.
 pub struct Measured {
+    /// Captured by persisted KV prefixes. A change and its reversal still invalidate them.
+    revision: std::sync::atomic::AtomicU64,
+    in_place_isq: std::sync::atomic::AtomicBool,
     files: RwLock<Vec<Opened>>,
     /// Files a loader may read that were not there when it was measured; they must still not be.
     absent: Vec<PathBuf>,
@@ -582,6 +588,8 @@ impl Measured {
             ));
         }
         let measured = Self {
+            revision: Default::default(),
+            in_place_isq: Default::default(),
             files: RwLock::new(files),
             absent,
             uqff: !uqff.is_empty(),
@@ -727,18 +735,14 @@ impl Measured {
     /// A setting the loader applied that no file holds (the dtype it loaded with, the scope of an
     /// in-situ quantization), measured like a config file.
     pub fn applied(&self, name: &str, value: &str) {
-        let mut files = self.files.write().expect("files lock");
+        let mut files = self.changing(&self.files);
         files.retain(|f| f.is_file() || f.companion || f.name != name);
         files.push(Opened::setting(Role::Config, name, value.as_bytes()));
     }
 
     /// Measured files of a model that serves beside this one, under `label` (a draft model).
     pub fn attach(&self, label: &str, measured: Vec<Opened>) {
-        Self::attach_to(
-            &mut self.files.write().expect("files lock"),
-            label,
-            measured,
-        );
+        Self::attach_to(&mut self.changing(&self.files), label, measured);
     }
 
     fn attach_to(files: &mut Vec<Opened>, label: &str, measured: Vec<Opened>) {
@@ -754,7 +758,7 @@ impl Measured {
     /// recorded as unmeasured with what is known of it. A run that used it says so.
     pub fn attach_unmeasured(&self, label: &str, description: &str) {
         let setting = Opened::unmeasured(label, description);
-        let mut files = self.files.write().expect("files lock");
+        let mut files = self.changing(&self.files);
         files.retain(|e| e.name != setting.name);
         files.push(setting);
     }
@@ -787,15 +791,12 @@ impl Measured {
             .iter()
             .map(|f| (f.name.clone(), f.sha256.clone()))
             .collect();
-        self.mounted
-            .write()
-            .expect("mounted lock")
-            .insert(sku.to_string(), named);
+        self.changing(&self.mounted).insert(sku.to_string(), named);
     }
 
     /// An adapter unmounted.
     pub fn unmount(&self, sku: &str) {
-        self.mounted.write().expect("mounted lock").remove(sku);
+        self.changing(&self.mounted).remove(sku);
     }
 
     /// The digest of every adapter mounted now, by SKU and file; `None` when none is.
@@ -855,46 +856,26 @@ impl Measured {
     /// A requantization has begun. Until it succeeds the weights are neither the old type nor
     /// the new one, and a failure leaves them in an unknown mix: say so, do not report the old type.
     pub fn requantizing(&self) {
-        *self.isq.write().expect("isq lock") = Some("requantizing".to_string());
+        self.record_runtime_isq("requantizing".to_string());
     }
 
     /// Record a requantization that succeeded.
     pub fn requantized(&self, isq: IsqType) {
-        *self.isq.write().expect("isq lock") = Some(format!("{isq:?}"));
+        self.record_runtime_isq(format!("{isq:?}"));
     }
 }
 
 #[cfg(test)]
+pub(crate) mod fixture;
+
+#[cfg(test)]
 mod tests {
+    use super::fixture::{checkpoint, write};
     use super::*;
     use crate::pipeline::LocalModelPaths;
 
-    fn write(dir: &std::path::Path, name: &str, bytes: &[u8]) -> PathBuf {
-        let p = dir.join(name);
-        std::fs::write(&p, bytes).unwrap();
-        p
-    }
-
     fn sha(bytes: &[u8]) -> String {
         hex::encode(Sha256::digest(bytes))
-    }
-
-    /// A checkpoint of two shards in `dir`, opened by a loader that names every file.
-    fn checkpoint(dir: &std::path::Path) -> Box<dyn ModelPaths> {
-        Box::new(LocalModelPaths::new(
-            write(dir, "tokenizer.json", b"tok"),
-            write(dir, "config.json", b"cfg"),
-            write(dir, "tokenizer_config.json", b"tcfg"),
-            vec![
-                write(dir, "model-00002.safetensors", b"w2"),
-                write(dir, "model-00001.safetensors", b"w1"),
-            ],
-            AdapterPaths::None,
-            Some(write(dir, "generation_config.json", b"gen")),
-            None,
-            None,
-            None,
-        ))
     }
 
     #[test]
@@ -1359,6 +1340,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(q.quantization().as_deref(), Some("Q4K"));
+        assert!(q.bind_spill().is_some());
         q.requantizing();
         assert_eq!(
             q.quantization().as_deref(),
@@ -1367,6 +1349,17 @@ mod tests {
         );
         q.requantized(IsqType::Q8_0);
         assert_eq!(q.quantization().as_deref(), Some("Q8_0"));
+        assert!(q.bind_spill().is_none(), "a reboot may reuse this pipeline");
+        let direct = Measured::of(
+            checkpoint_at(dir.path()).as_ref(),
+            &[],
+            Some(IsqType::Q8_0),
+            None,
+            Default::default(),
+        )
+        .unwrap();
+        assert_eq!(q.identity_sha256(), direct.identity_sha256());
+        assert!(direct.bind_spill().is_some());
     }
 
     #[test]

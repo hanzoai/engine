@@ -178,9 +178,8 @@ pub static ENGINE_INSTRUCTIONS: LazyLock<
     std::sync::Mutex<HashMap<usize, Option<EngineInstruction>>>,
 > = LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 
-/// FNV-1a fingerprint over the model's stable shape identity, folded into every
-/// spilled `.kv` payload so a cold start reading a foreign model's spill dir
-/// rejects the entry instead of restoring mismatched KV.
+/// Shape compatibility for the spill format. The payload separately binds
+/// the measured model, since different checkpoints can have identical shapes.
 fn model_fingerprint(meta: &crate::pipeline::GeneralMetadata) -> u64 {
     fn mix(h: &mut u64, bytes: &[u8]) {
         for &b in bytes {
@@ -347,7 +346,7 @@ impl Engine {
 
         let mut prefix_cacher =
             PrefixCacheManagerV2::new(prefix_cache_n, no_prefix_cache, has_paged_attention);
-        if !no_prefix_cache {
+        if prefix_cacher.holds_sequences() {
             let spill_dir = crate::engine_env_var("ENGINE_KV_SPILL_DIR", "KV_SPILL_DIR")
                 .or_else(|_| std::env::var("HANZO_KV_SPILL_DIR"));
             if let Ok(dir) = spill_dir {
@@ -359,8 +358,14 @@ impl Engine {
                             .ok()
                             .and_then(|s| s.trim().parse::<u64>().ok())
                             .unwrap_or(4096);
-                    match crate::disk_kv_cache::DiskKvCache::new(dir, budget_mb) {
-                        Ok(disk) => {
+                    let binding = get_mut_arcmutex!(pipeline)
+                        .measured()
+                        .and_then(|measured| measured.bind_spill());
+                    match binding.map(|binding| {
+                        crate::disk_kv_cache::DiskKvCache::new(dir, budget_mb)
+                            .map(|disk| (disk, binding))
+                    }) {
+                        Some(Ok((disk, binding))) => {
                             let (device, limits) = {
                                 let pipeline = get_mut_arcmutex!(pipeline);
                                 let meta = pipeline.get_metadata();
@@ -372,7 +377,7 @@ impl Engine {
                                 };
                                 (pipeline.device(), limits)
                             };
-                            prefix_cacher = prefix_cacher.with_disk_cache(disk, limits);
+                            prefix_cacher = prefix_cacher.with_disk_cache(disk, limits, binding);
                             match prefix_cacher.restore_from_disk(&device) {
                                 Ok(n) if n > 0 => tracing::info!(
                                     "Restored {n} KV prefix(es) from disk spill dir {dir}"
@@ -381,7 +386,10 @@ impl Engine {
                                 Err(e) => tracing::warn!("KV spill restore failed: {e}"),
                             }
                         }
-                        Err(e) => tracing::warn!("Could not open KV spill dir {dir}: {e}"),
+                        Some(Err(e)) => tracing::warn!("Could not open KV spill dir {dir}: {e}"),
+                        None => tracing::warn!(
+                            "Disk KV disabled: no stable measured load. Keeping RAM prefix cache."
+                        ),
                     }
                 }
             }

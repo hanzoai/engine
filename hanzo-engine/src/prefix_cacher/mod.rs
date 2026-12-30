@@ -11,7 +11,10 @@ use crate::{
     disk_kv_cache::{key_for_bytes, DiskKvCache},
     kv_cache::{RecurrentStateSnapshot, RestoreLimits},
     paged_attention::block_hash::BlockHash,
-    pipeline::KvCache,
+    pipeline::{
+        measured::{LoadRevision, SpillBinding},
+        KvCache,
+    },
     sequence::Sequence,
 };
 
@@ -27,7 +30,7 @@ use checkpoints::{
     snapshot_consumed_len, snapshots_to_host, MAX_NON_PAGED_RECURRENT_CHECKPOINTS_PER_SEQ,
     NON_PAGED_RECURRENT_CHECKPOINT_BUDGET_BYTES,
 };
-use disk::{spill_prefix, tokens_from_le_bytes, tokens_to_le_bytes, PREFIX_PAYLOAD_VERSION};
+use disk::{spill_prefix, tokens_from_le_bytes, tokens_to_le_bytes};
 
 /// Cap on concurrently staged in-flight sequences so aborted requests cannot leak checkpoints.
 const MAX_STAGED_RECURRENT_SEQS: usize = 32;
@@ -176,6 +179,8 @@ pub struct PrefixCacheManagerV2 {
     /// shared zero-copy via `Arc` across concurrent users (`0` GPU VRAM held by cached prefixes).
     host_tier_recurrent_prefixes: bool,
     disk: Option<DiskSpill>,
+    /// Remains after disk retirement to fence late completions and later changes.
+    spill_load: Option<LoadRevision>,
     stores: u64,
     evicted: u64,
 }
@@ -183,6 +188,7 @@ pub struct PrefixCacheManagerV2 {
 struct DiskSpill {
     store: DiskKvCache,
     limits: RestoreLimits,
+    binding: SpillBinding,
 }
 
 #[derive(Clone)]
@@ -219,6 +225,7 @@ impl PrefixCacheManagerV2 {
             has_paged_attention,
             host_tier_recurrent_prefixes: crate::kv_cache::SparseKvTierConfig::is_enabled(),
             disk: None,
+            spill_load: None,
             stores: 0,
             evicted: 0,
         }
@@ -242,9 +249,38 @@ impl PrefixCacheManagerV2 {
     }
 
     #[must_use]
-    pub(crate) fn with_disk_cache(mut self, store: DiskKvCache, limits: RestoreLimits) -> Self {
-        self.disk = Some(DiskSpill { store, limits });
+    pub(crate) fn with_disk_cache(
+        mut self,
+        store: DiskKvCache,
+        limits: RestoreLimits,
+        binding: SpillBinding,
+    ) -> Self {
+        self.spill_load = Some(binding.load.clone());
+        self.disk = Some(DiskSpill {
+            store,
+            limits,
+            binding,
+        });
         self
+    }
+
+    /// Retire the disk binding on the first change. Later changes also evict
+    /// old RAM prefixes, including when a requantization stops partway through.
+    fn retire_stale_spill(&mut self) -> Option<usize> {
+        if !self.spill_load.as_mut()?.changed() {
+            return None;
+        }
+        if self.disk.take().is_some() {
+            tracing::info!("Disk KV disabled after a change to the measured load");
+        }
+        Some(self.clear_prefixes())
+    }
+
+    pub(crate) fn accepts_sequence(&mut self, seq: &Sequence) -> bool {
+        let _ = self.retire_stale_spill();
+        self.spill_load
+            .as_ref()
+            .is_none_or(|load| load.accepts(seq.cache_admission()))
     }
 
     fn paged_recurrent_capacity(&self) -> usize {
@@ -352,6 +388,10 @@ impl PrefixCacheManagerV2 {
         if self.no_prefix_cache {
             return;
         }
+        if !self.accepts_sequence(seq) {
+            self.staged_recurrent_checkpoints.remove(seq.id());
+            return;
+        }
 
         if !self.has_paged_attention {
             let mut staged = self
@@ -408,6 +448,9 @@ impl PrefixCacheManagerV2 {
     pub fn evict_caches(&mut self) -> Result<usize> {
         if self.no_prefix_cache {
             return Ok(0);
+        }
+        if let Some(evicted) = self.retire_stale_spill() {
+            return Ok(evicted);
         }
         let evicted = if self.disk.is_some() {
             self.evict_caches_spilling()
@@ -487,14 +530,13 @@ impl PrefixCacheManagerV2 {
         let n_to_evict = total - target;
         let spill = self.disk.as_ref().expect("disk store present");
         let store = &spill.store;
-        let fingerprint = spill.limits.fingerprint;
         let mut n_evicted = 0;
         for (tokens, cache) in self.caches.iter_mut() {
             if n_evicted >= n_to_evict {
                 break;
             }
-            if tokens.salt.is_none() {
-                if let Err(e) = spill_prefix(store, fingerprint, &tokens.toks, cache) {
+            if tokens.salt.is_none() && spill.binding.current() {
+                if let Err(e) = spill_prefix(spill, &tokens.toks, cache) {
                     tracing::warn!("KV prefix spill failed (dropping instead): {e}");
                 }
             }
@@ -517,7 +559,7 @@ impl PrefixCacheManagerV2 {
         key: &str,
         device: &Device,
     ) -> Result<Option<(Vec<u32>, CacheElement)>> {
-        let Some(spill) = self.disk.as_ref() else {
+        let Some(spill) = self.disk.as_ref().filter(|s| s.binding.current()) else {
             return Ok(None);
         };
         let Some(hit) = spill
@@ -537,12 +579,13 @@ impl PrefixCacheManagerV2 {
                 toks.len()
             );
         }
-        let element = CacheElement::from_bytes(&hit.payload, device, &spill.limits)?;
-        Ok(Some((toks, element)))
+        let element =
+            CacheElement::from_bytes(&hit.payload, device, &spill.limits, &spill.binding.identity)?;
+        Ok(spill.binding.current().then_some((toks, element)))
     }
 
     pub(crate) fn restore_from_disk(&mut self, device: &Device) -> Result<usize> {
-        if self.no_prefix_cache || self.has_paged_attention {
+        if !self.holds_sequences() || self.retire_stale_spill().is_some() {
             return Ok(0);
         }
         let budget = self.n_on_device.max(1);
@@ -572,16 +615,24 @@ impl PrefixCacheManagerV2 {
                 Err(e) => tracing::warn!("KV disk entry {key} skipped on restore: {e}"),
             }
         }
-        Ok(restored)
+        Ok(if self.retire_stale_spill().is_some() {
+            0
+        } else {
+            restored
+        })
     }
 
     pub fn evict_all_caches(&mut self) -> Result<usize> {
+        Ok(self.clear_prefixes())
+    }
+
+    fn clear_prefixes(&mut self) -> usize {
         let len = self.caches.len();
         self.evicted += len as u64;
         self.caches.clear();
         self.paged_recurrent_caches.clear();
         self.staged_recurrent_checkpoints.clear();
-        Ok(len)
+        len
     }
 
     pub fn add_paged_recurrent_prefix(
@@ -748,7 +799,7 @@ impl PrefixCacheManagerV2 {
             return Ok(None);
         }
 
-        if self.has_paged_attention {
+        if self.has_paged_attention || self.retire_stale_spill().is_some() {
             return Ok(None);
         }
 
@@ -916,6 +967,9 @@ impl PrefixCacheManagerV2 {
                         prefix_checkpoints.push(Arc::new(host_snaps));
                     }
                 }
+            }
+            if self.retire_stale_spill().is_some() {
+                return Ok(None);
             }
             return Ok(Some(MatchingCache::Normal {
                 normal: cache,

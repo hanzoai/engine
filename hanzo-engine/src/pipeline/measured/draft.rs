@@ -63,7 +63,7 @@ impl Measured {
     }
 
     pub(in crate::pipeline) fn commit_drafter(&self, pending: Vec<Opened>) {
-        replace_drafter(&mut self.files.write().expect("files lock"), pending);
+        replace_drafter(&mut self.changing(&self.files), pending);
     }
 }
 
