@@ -2878,7 +2878,7 @@ impl GGUFPipeline {
         {
             return Ok(None);
         }
-        if let Model::Zen6(ref model) = self.model {
+        if let Model::Zen7(ref model) = self.model {
             if let Some(reason) = model.decode_graph_ineligible_reason(seqlen_offsets) {
                 zen7_telemetry::record_decode_graph_fallback(reason);
                 return Ok(None);
@@ -2888,8 +2888,8 @@ impl GGUFPipeline {
             return Ok(None);
         };
         let overlay_snap = match (pinned_snapshot, &self.model) {
-            (Some(s), Model::Zen6(_)) => Some(Arc::clone(s)),
-            (None, Model::Zen6(ref model)) => model.memory_overlay_snapshot()?,
+            (Some(s), Model::Zen7(_)) => Some(Arc::clone(s)),
+            (None, Model::Zen7(ref model)) => model.memory_overlay_snapshot()?,
             _ => None,
         };
         if let Some(ref snap) = overlay_snap {
@@ -2912,15 +2912,15 @@ impl GGUFPipeline {
             None
         };
         let effective_passes = match self.model {
-            Model::Zen6(ref model) => model.effective_decode_passes(passes),
+            Model::Zen7(ref model) => model.effective_decode_passes(passes),
             _ => 1,
         };
         let pers_pin = match self.model {
-            Model::Zen6(ref model) => model.pin_decode_personalization(adapter_skus)?,
+            Model::Zen7(ref model) => model.pin_decode_personalization(adapter_skus)?,
             _ => crate::models::zen7_adapters::Zen7PersonalizationPin::none(0),
         };
         let ngram_embed = match self.model {
-            Model::Zen6(ref model) => Some(model.compute_decode_ngram_embed_pinned_with_host(
+            Model::Zen7(ref model) => Some(model.compute_decode_ngram_embed_pinned_with_host(
                 prior,
                 input_ids,
                 metadata.decode_tokens_cpu.as_deref(),
