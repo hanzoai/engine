@@ -226,6 +226,50 @@ impl InferencePolicy {
             .clamp(0.0, max_tokens as f64) as usize
     }
 
+    /// Resolve the active [`crate::recurrence::PrefixRegisterConfig`] from environment opt-in
+    /// (`ENGINE_PREFIX_REGISTER=1`), applying `effort_gate` to `max_reasoning_slots` when set.
+    ///
+    /// Returns `None` when `ENGINE_PREFIX_REGISTER` is disabled (default-OFF, bit-exact) or when
+    /// `effort_gate == 0.0` explicitly suppresses a bounded reasoning-slot budget.
+    pub fn prefix_register_config(
+        &self,
+        hidden_size: usize,
+        vocab_size: usize,
+        trained_passes: usize,
+        is_hybrid_recurrent: bool,
+    ) -> Option<crate::recurrence::PrefixRegisterConfig> {
+        let mut cfg = crate::recurrence::PrefixRegisterConfig::from_env_or_autotune(
+            hidden_size,
+            vocab_size,
+            trained_passes,
+            is_hybrid_recurrent,
+        )?;
+        if cfg.max_reasoning_slots > 0 && self.effort_gate.is_some() {
+            let scaled = self.effective_reasoning_budget(cfg.max_reasoning_slots);
+            if scaled == 0 {
+                return None;
+            }
+            cfg.max_reasoning_slots = scaled;
+        }
+        Some(cfg)
+    }
+
+    /// Build a [`crate::recurrence::RepetitionHaltGuard`] from environment opt-in, scaling any
+    /// bounded `max_slots` by `effort_gate` (clamped to `>= 1` so `effort_gate == 0.0` never
+    /// widens a bounded guard into an unbounded one).
+    pub fn reasoning_guard(&self) -> Option<crate::recurrence::RepetitionHaltGuard> {
+        let guard = crate::recurrence::reasoning_guard_from_env()?;
+        if guard.max_slots() > 0 && self.effort_gate.is_some() {
+            let scaled = self.effective_reasoning_budget(guard.max_slots()).max(1);
+            return Some(crate::recurrence::RepetitionHaltGuard::new(
+                scaled,
+                guard.ngram(),
+                guard.max_hits(),
+            ));
+        }
+        Some(guard)
+    }
+
     /// Deterministic prefix-cache partition tag for knobs that alter KV/hidden trajectories
     /// (`router_temp`, `qsa_top_k`, `early_halt_rms`). Returns `None` when none are active so
     /// default requests share prefix cache with zero change.

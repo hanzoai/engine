@@ -665,6 +665,25 @@ impl Zen7Loop {
         })
     }
 
+    /// Return the active [`PrefixRegisterConfig`] when enabled by the checkpoint or by
+    /// `ENGINE_PREFIX_REGISTER=1` (default-OFF `None` for legacy checkpoints).
+    #[allow(dead_code)]
+    pub fn active_prefix_register(
+        &self,
+        vocab_size: usize,
+        is_hybrid_recurrent: bool,
+    ) -> Option<PrefixRegisterConfig> {
+        if let Some(cfg) = &self.cfg.prefix_register {
+            return Some(cfg.clone());
+        }
+        PrefixRegisterConfig::from_env_or_autotune(
+            self.shape.hidden,
+            vocab_size,
+            self.cfg.num_passes,
+            is_hybrid_recurrent,
+        )
+    }
+
     /// Number of decoder layers inside the looped core span (`core_end - core_start`).
     pub fn span_layers(&self) -> usize {
         self.cfg.core_end.saturating_sub(self.cfg.core_start)

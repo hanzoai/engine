@@ -1308,6 +1308,41 @@ impl Mixer for LowRank {
 
 /// Maximum number of virtual prefix register slots supported in a single recurrent pass.
 pub const MAX_PREFIX_REGISTER_SLOTS: usize = 64;
+/// Maximum sliding n-gram window tracked by [`RepetitionHaltGuard`].
+pub const MAX_PREFIX_REGISTER_NGRAM: usize = 64;
+/// Upper bound on distinct n-grams retained by [`RepetitionHaltGuard`] to keep memory bounded
+/// even when `max_slots == 0` (unbounded reasoning budget).
+pub const MAX_REPETITION_TRACKED_NGRAMS: usize = 4096;
+
+/// Opt-in environment flag enabling the zero-parameter virtual-prefix register (`0`/`1`).
+pub const ENV_PREFIX_REGISTER: &str = "ENGINE_PREFIX_REGISTER";
+/// Optional environment override for the silent/latent reasoning-slot cap (`0` = unbounded).
+pub const ENV_REASONING_BUDGET: &str = "ENGINE_REASONING_BUDGET";
+/// Optional environment override for the repetition-halt sliding n-gram window (`0` = disabled).
+pub const ENV_REPETITION_NGRAM: &str = "ENGINE_REPETITION_NGRAM";
+/// Optional environment override for repeated n-gram hits before halting (`>= 2`).
+pub const ENV_REPETITION_MAX_HITS: &str = "ENGINE_REPETITION_MAX_HITS";
+
+fn parse_bool_flag(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+fn parse_env_bool_with(lookup: &dyn Fn(&str) -> Option<String>, name: &str) -> Option<bool> {
+    lookup(name).and_then(|v| parse_bool_flag(&v))
+}
+
+fn parse_env_usize_with(lookup: &dyn Fn(&str) -> Option<String>, name: &str) -> Option<usize> {
+    lookup(name).and_then(|v| v.trim().parse::<usize>().ok())
+}
+
+/// Whether `ENGINE_PREFIX_REGISTER` opts into virtual-prefix register execution (default `false`).
+pub fn prefix_register_enabled() -> bool {
+    parse_env_bool_with(&|k| std::env::var(k).ok(), ENV_PREFIX_REGISTER).unwrap_or(false)
+}
 
 /// Configuration for a zero-parameter virtual-prefix KV / recurrent-state register (`PrefixRegister`).
 ///
@@ -1324,6 +1359,7 @@ pub const MAX_PREFIX_REGISTER_SLOTS: usize = 64;
 /// Overwriting the `M` slots in place keeps active sequence length `O(1)` across arbitrarily many
 /// compositional hops.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PrefixRegisterConfig {
     /// Number of dedicated latent prefix slots `M` (`1..=64`).
     #[serde(default = "default_prefix_register_slots")]
@@ -1429,6 +1465,57 @@ impl PrefixRegisterConfig {
         }
     }
 
+    /// Build a validated [`PrefixRegisterConfig`] from environment variables when
+    /// `ENGINE_PREFIX_REGISTER` is enabled (`1`/`true`/`yes`/`on`), starting from
+    /// [`Self::autotune`] and applying optional single-knob overrides:
+    ///
+    /// - `ENGINE_REASONING_BUDGET` (`usize`, `0` = unbounded)
+    /// - `ENGINE_REPETITION_NGRAM` (`usize`, `0` = disabled)
+    /// - `ENGINE_REPETITION_MAX_HITS` (`usize`, clamped to `>= 2` when `repetition_ngram > 0`)
+    ///
+    /// Returns `None` by default so serving stays bit-exact when opt-in is unset or `0`.
+    pub fn from_env_or_autotune(
+        hidden_size: usize,
+        vocab_size: usize,
+        trained_passes: usize,
+        is_hybrid_recurrent: bool,
+    ) -> Option<Self> {
+        Self::from_lookup_or_autotune(
+            &|k| std::env::var(k).ok(),
+            hidden_size,
+            vocab_size,
+            trained_passes,
+            is_hybrid_recurrent,
+        )
+    }
+
+    pub(crate) fn from_lookup_or_autotune(
+        lookup: &dyn Fn(&str) -> Option<String>,
+        hidden_size: usize,
+        vocab_size: usize,
+        trained_passes: usize,
+        is_hybrid_recurrent: bool,
+    ) -> Option<Self> {
+        if !parse_env_bool_with(lookup, ENV_PREFIX_REGISTER).unwrap_or(false) {
+            return None;
+        }
+        let mut cfg = Self::autotune(hidden_size, vocab_size, trained_passes, is_hybrid_recurrent);
+        if let Some(budget) = parse_env_usize_with(lookup, ENV_REASONING_BUDGET) {
+            cfg.max_reasoning_slots = budget;
+        }
+        if let Some(ngram) = parse_env_usize_with(lookup, ENV_REPETITION_NGRAM) {
+            cfg.repetition_ngram = ngram.min(MAX_PREFIX_REGISTER_NGRAM);
+        }
+        if let Some(max_hits) = parse_env_usize_with(lookup, ENV_REPETITION_MAX_HITS) {
+            cfg.repetition_max_hits = if cfg.repetition_ngram > 0 {
+                max_hits.max(2)
+            } else {
+                max_hits
+            };
+        }
+        Some(cfg)
+    }
+
     /// Validate all fields fail-closed before constructing a [`PrefixRegister`].
     pub fn validate(&self) -> Result<()> {
         if self.slots == 0 || self.slots > MAX_PREFIX_REGISTER_SLOTS {
@@ -1444,6 +1531,12 @@ impl PrefixRegisterConfig {
             hanzo_ml::bail!(
                 "prefix_register.tau ({}) must be finite and positive",
                 self.tau
+            );
+        }
+        if self.repetition_ngram > MAX_PREFIX_REGISTER_NGRAM {
+            hanzo_ml::bail!(
+                "prefix_register.repetition_ngram ({}) must be <= {MAX_PREFIX_REGISTER_NGRAM}",
+                self.repetition_ngram
             );
         }
         if self.repetition_ngram > 0 && self.repetition_max_hits < 2 {
@@ -1535,6 +1628,9 @@ impl PrefixRegister {
             hanzo_ml::bail!("project_logits_to_embed requires at least 1D logits");
         }
         let (vocab, hidden) = embed_weight.dims2()?;
+        if vocab == 0 || hidden == 0 {
+            hanzo_ml::bail!("embed_weight must be non-empty, got ({vocab}, {hidden})");
+        }
         let v_logits = *l_dims.last().expect("non-empty dims");
         if v_logits != vocab {
             hanzo_ml::bail!(
@@ -1543,7 +1639,13 @@ impl PrefixRegister {
         }
         let k_eff = self.cfg.top_k.min(vocab);
         let leading = &l_dims[..l_dims.len() - 1];
-        let rows: usize = leading.iter().copied().product::<usize>().max(1);
+        let rows: usize = leading.iter().copied().product();
+        if rows == 0 {
+            hanzo_ml::bail!(
+                "project_logits_to_embed requires non-empty leading dimensions, got {:?}",
+                l_dims
+            );
+        }
         let flat_logits = logits.to_dtype(DType::F32)?.reshape((rows, vocab))?;
         let flat_vals = flat_logits.to_vec2::<f32>()?;
 
@@ -1555,12 +1657,27 @@ impl PrefixRegister {
             let mut pairs: Vec<(usize, f32)> = row
                 .iter()
                 .enumerate()
-                .map(|(i, &v)| (i, if v.is_finite() { v } else { f32::NEG_INFINITY }))
+                .map(|(i, &v)| {
+                    let norm_v = if v.is_finite() {
+                        if v == 0.0 {
+                            0.0
+                        } else {
+                            v
+                        }
+                    } else {
+                        f32::NEG_INFINITY
+                    };
+                    (i, norm_v)
+                })
                 .collect();
             if k_eff < vocab {
-                pairs.select_nth_unstable_by(k_eff - 1, |a, b| b.1.total_cmp(&a.1));
+                pairs.select_nth_unstable_by(k_eff - 1, |a, b| {
+                    b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+                });
                 pairs.truncate(k_eff);
             }
+            // Sort retained top-k indices for deterministic accumulation across runs/platforms.
+            pairs.sort_unstable_by_key(|&(i, _)| i);
             let max_v = pairs
                 .iter()
                 .map(|&(_, v)| v)
@@ -1569,10 +1686,12 @@ impl PrefixRegister {
             let mut sum = 0.0f64;
             for &(idx, v) in &pairs {
                 all_idx.push(idx as u32);
-                let e = if max_v.is_finite() && v.is_finite() {
+                let e = if !max_v.is_finite() {
+                    1.0
+                } else if v.is_finite() {
                     (((v - max_v) as f64) * inv_tau).exp()
                 } else {
-                    1.0
+                    0.0
                 };
                 exps.push(e);
                 sum += e;
@@ -1623,11 +1742,20 @@ impl PrefixRegister {
         }
         let d = *h_dims.last().expect("non-empty dims");
         let (vocab, w_d) = lm_head_weight.dims2()?;
+        if vocab == 0 || w_d == 0 {
+            hanzo_ml::bail!("lm_head_weight must be non-empty, got ({vocab}, {w_d})");
+        }
         if d != w_d {
             hanzo_ml::bail!("hidden dim ({d}) does not match lm_head_weight dim ({w_d})");
         }
         let leading = &h_dims[..h_dims.len() - 1];
-        let rows: usize = leading.iter().copied().product::<usize>().max(1);
+        let rows: usize = leading.iter().copied().product();
+        if rows == 0 {
+            hanzo_ml::bail!(
+                "project_hidden_to_embed requires non-empty leading dimensions, got {:?}",
+                h_dims
+            );
+        }
         let h_flat = hidden
             .to_device(lm_head_weight.device())?
             .to_dtype(lm_head_weight.dtype())?
@@ -1658,6 +1786,12 @@ impl PrefixRegister {
                 "PrefixRegister::inject shape mismatch: prompt {:?} vs slots {:?}",
                 prompt_embeds.dims(),
                 slots.dims()
+            );
+        }
+        if m != self.cfg.slots {
+            hanzo_ml::bail!(
+                "PrefixRegister::inject requires slots.dim(1) == cfg.slots ({m} != {})",
+                self.cfg.slots
             );
         }
         let bos = self.cfg.bos_count;
@@ -1771,7 +1905,10 @@ pub struct RepetitionHaltGuard {
     max_slots: usize,
     ngram: usize,
     max_hits: usize,
-    history: Vec<u32>,
+    steps: usize,
+    halted: Option<ReasoningBudgetAction>,
+    history: std::collections::VecDeque<u32>,
+    evict_ring: std::collections::VecDeque<Vec<u32>>,
     counts: std::collections::HashMap<Vec<u32>, usize>,
 }
 
@@ -1785,37 +1922,118 @@ impl RepetitionHaltGuard {
     }
 
     pub fn new(max_slots: usize, ngram: usize, max_hits: usize) -> Self {
+        let ngram = ngram.min(MAX_PREFIX_REGISTER_NGRAM);
         Self {
             max_slots,
             ngram,
             max_hits: max_hits.max(2),
-            history: Vec::with_capacity(max_slots.min(1024)),
+            steps: 0,
+            halted: None,
+            history: std::collections::VecDeque::with_capacity(ngram),
+            evict_ring: std::collections::VecDeque::new(),
             counts: std::collections::HashMap::new(),
         }
     }
 
+    pub fn max_slots(&self) -> usize {
+        self.max_slots
+    }
+
+    pub fn ngram(&self) -> usize {
+        self.ngram
+    }
+
+    pub fn max_hits(&self) -> usize {
+        self.max_hits
+    }
+
+    /// Returns `true` when either a reasoning-slot budget or n-gram repetition window is active.
+    pub fn is_enabled(&self) -> bool {
+        self.max_slots > 0 || self.ngram > 0
+    }
+
     pub fn steps(&self) -> usize {
-        self.history.len()
+        self.steps
     }
 
     /// Record one emitted reasoning token/slot ID and return whether reasoning should continue or
-    /// halt early.
+    /// halt early. Once halted, subsequent calls return the halted action idempotently without
+    /// growing internal state.
     pub fn observe(&mut self, token_id: u32) -> ReasoningBudgetAction {
-        self.history.push(token_id);
-        if self.ngram > 0 && self.history.len() >= self.ngram {
-            let start = self.history.len() - self.ngram;
-            let key = self.history[start..].to_vec();
-            let entry = self.counts.entry(key).or_insert(0);
-            *entry += 1;
-            if *entry >= self.max_hits {
-                return ReasoningBudgetAction::HaltRepetition;
+        if let Some(action) = self.halted {
+            return action;
+        }
+        if !self.is_enabled() {
+            return ReasoningBudgetAction::Continue;
+        }
+        self.steps += 1;
+        if self.ngram > 0 {
+            if self.history.len() == self.ngram {
+                self.history.pop_front();
+            }
+            self.history.push_back(token_id);
+            if self.history.len() == self.ngram {
+                let key: Vec<u32> = self.history.iter().copied().collect();
+                if let Some(entry) = self.counts.get_mut(&key) {
+                    *entry += 1;
+                    if *entry >= self.max_hits {
+                        self.halted = Some(ReasoningBudgetAction::HaltRepetition);
+                        return ReasoningBudgetAction::HaltRepetition;
+                    }
+                } else {
+                    if self.counts.len() >= MAX_REPETITION_TRACKED_NGRAMS {
+                        if let Some(oldest) = self.evict_ring.pop_front() {
+                            self.counts.remove(&oldest);
+                        }
+                    }
+                    self.evict_ring.push_back(key.clone());
+                    self.counts.insert(key, 1);
+                }
             }
         }
-        if self.max_slots > 0 && self.history.len() >= self.max_slots {
+        if self.max_slots > 0 && self.steps >= self.max_slots {
+            self.halted = Some(ReasoningBudgetAction::HaltBudget);
             return ReasoningBudgetAction::HaltBudget;
         }
         ReasoningBudgetAction::Continue
     }
+}
+
+/// Build a [`RepetitionHaltGuard`] from environment variables when either
+/// `ENGINE_PREFIX_REGISTER` is enabled or a positive `ENGINE_REASONING_BUDGET` /
+/// `ENGINE_REPETITION_NGRAM` is configured.
+///
+/// Defaults when enabled: `ENGINE_REASONING_BUDGET=0` (unbounded),
+/// `ENGINE_REPETITION_NGRAM=8`, `ENGINE_REPETITION_MAX_HITS=3`.
+/// Returns `None` when disabled (including when both `max_slots == 0` and `ngram == 0`).
+pub fn reasoning_guard_from_env() -> Option<RepetitionHaltGuard> {
+    reasoning_guard_from_lookup(&|k| std::env::var(k).ok())
+}
+
+pub(crate) fn reasoning_guard_from_lookup(
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Option<RepetitionHaltGuard> {
+    let prefix_on = parse_env_bool_with(lookup, ENV_PREFIX_REGISTER).unwrap_or(false);
+    let budget_env = parse_env_usize_with(lookup, ENV_REASONING_BUDGET);
+    let ngram_env = parse_env_usize_with(lookup, ENV_REPETITION_NGRAM);
+    let hits_env = parse_env_usize_with(lookup, ENV_REPETITION_MAX_HITS);
+
+    let any_enabled =
+        prefix_on || budget_env.is_some_and(|n| n > 0) || ngram_env.is_some_and(|n| n > 0);
+    if !any_enabled {
+        return None;
+    }
+    let max_slots = budget_env.unwrap_or(0);
+    let ngram = ngram_env
+        .unwrap_or(default_prefix_register_rep_ngram())
+        .min(MAX_PREFIX_REGISTER_NGRAM);
+    let max_hits = hits_env
+        .unwrap_or(default_prefix_register_rep_max_hits())
+        .max(2);
+    if max_slots == 0 && ngram == 0 {
+        return None;
+    }
+    Some(RepetitionHaltGuard::new(max_slots, ngram, max_hits))
 }
 
 #[cfg(test)]
@@ -2724,5 +2942,335 @@ mod tests {
         }
         let stopped = halted_step.expect("periodic 8-token loop must halt early");
         assert!(stopped < 40, "expected >90% budget savings, halted at {stopped}/512");
+    }
+
+    fn env_lookup<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        move |k| {
+            pairs
+                .iter()
+                .find(|&&(pk, _)| pk == k)
+                .map(|&(_, v)| v.to_string())
+        }
+    }
+
+    #[test]
+    fn prefix_register_from_env_or_autotune_and_guard_helper() {
+        // Default OFF when unset or explicitly 0.
+        assert!(
+            PrefixRegisterConfig::from_lookup_or_autotune(&env_lookup(&[]), 4096, 151_936, 3, true)
+                .is_none()
+        );
+        assert!(PrefixRegisterConfig::from_lookup_or_autotune(
+            &env_lookup(&[(ENV_PREFIX_REGISTER, "0")]),
+            4096,
+            151_936,
+            3,
+            true
+        )
+        .is_none());
+        assert!(reasoning_guard_from_lookup(&env_lookup(&[])).is_none());
+        assert!(reasoning_guard_from_lookup(&env_lookup(&[
+            (ENV_PREFIX_REGISTER, "0"),
+            (ENV_REASONING_BUDGET, "0"),
+            (ENV_REPETITION_NGRAM, "0"),
+        ]))
+        .is_none());
+
+        // Opt-in with zero manual tuning uses autotune defaults.
+        let auto = PrefixRegisterConfig::from_lookup_or_autotune(
+            &env_lookup(&[(ENV_PREFIX_REGISTER, "1")]),
+            4096,
+            248_320,
+            3,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            auto,
+            PrefixRegisterConfig::autotune(4096, 248_320, 3, true)
+        );
+        assert!(auto.validate().is_ok());
+
+        // Single-knob overrides compose cleanly; max_hits < 2 clamps when ngram > 0.
+        let overridden = PrefixRegisterConfig::from_lookup_or_autotune(
+            &env_lookup(&[
+                (ENV_PREFIX_REGISTER, "true"),
+                (ENV_REASONING_BUDGET, "128"),
+                (ENV_REPETITION_NGRAM, "5"),
+                (ENV_REPETITION_MAX_HITS, "1"),
+            ]),
+            1024,
+            16_384,
+            2,
+            false,
+        )
+        .unwrap();
+        assert_eq!(overridden.slots, 2);
+        assert_eq!(overridden.top_k, 64);
+        assert_eq!(overridden.max_reasoning_slots, 128);
+        assert_eq!(overridden.repetition_ngram, 5);
+        assert_eq!(overridden.repetition_max_hits, 2);
+        assert!(overridden.validate().is_ok());
+
+        // Guard helper defaults when ENGINE_PREFIX_REGISTER=1: budget=0, ngram=8, max_hits=3.
+        let guard_default =
+            reasoning_guard_from_lookup(&env_lookup(&[(ENV_PREFIX_REGISTER, "1")])).unwrap();
+        assert_eq!(guard_default.max_slots(), 0);
+        assert_eq!(guard_default.ngram(), 8);
+        assert_eq!(guard_default.max_hits(), 3);
+        assert!(guard_default.is_enabled());
+
+        // Budget-only guard without ENGINE_PREFIX_REGISTER.
+        let guard_budget = reasoning_guard_from_lookup(&env_lookup(&[
+            (ENV_REASONING_BUDGET, "64"),
+            (ENV_REPETITION_NGRAM, "0"),
+        ]))
+        .unwrap();
+        assert_eq!(guard_budget.max_slots(), 64);
+        assert_eq!(guard_budget.ngram(), 0);
+        assert!(guard_budget.is_enabled());
+
+        // Disabled when max_slots=0 && ngram=0 even if ENGINE_PREFIX_REGISTER=1.
+        assert!(reasoning_guard_from_lookup(&env_lookup(&[
+            (ENV_PREFIX_REGISTER, "1"),
+            (ENV_REASONING_BUDGET, "0"),
+            (ENV_REPETITION_NGRAM, "0"),
+        ]))
+        .is_none());
+
+        // Direct RepetitionHaltGuard(0, 0, _) is disabled and never records history.
+        let mut disabled = RepetitionHaltGuard::new(0, 0, 3);
+        assert!(!disabled.is_enabled());
+        for tok in 0..32u32 {
+            assert_eq!(disabled.observe(tok % 2), ReasoningBudgetAction::Continue);
+        }
+        assert_eq!(disabled.steps(), 0);
+    }
+
+    #[test]
+    fn prefix_register_edge_cases_bos0_topk_gt_vocab_slots1_and_half_dtypes() {
+        // bos_count = 0, top_k > vocab, slots = 1.
+        let embed = t(
+            &[
+                2.0, 0.0, 0.0, 0.0, // token 0
+                0.0, 2.0, 0.0, 0.0, // token 1
+                0.0, 0.0, 2.0, 0.0, // token 2
+            ],
+            &[3, 4],
+        );
+        let lm_head = t(
+            &[
+                8.0, 0.0, 0.0, 0.0, //
+                0.0, 8.0, 0.0, 0.0, //
+                0.0, 0.0, 8.0, 0.0, //
+            ],
+            &[3, 4],
+        );
+        let cfg = PrefixRegisterConfig {
+            slots: 1,
+            top_k: 64, // > vocab (3)
+            tau: 1.0,
+            bos_count: 0,
+            match_embed_rms: true,
+            ..Default::default()
+        };
+        let reg = PrefixRegister::new(cfg, &embed).unwrap();
+
+        let prompt = t(&[1.0; 8], &[1, 2, 4]);
+        let slot0 = t(&[9.0; 4], &[1, 1, 4]);
+        let mask = t(&[1.0, 1.0], &[1, 2]);
+        let (injected, inj_mask) = reg.inject(&prompt, &slot0, Some(&mask)).unwrap();
+        assert_eq!(injected.dims(), &[1, 3, 4]);
+        assert_eq!(inj_mask.unwrap().to_vec2::<f32>().unwrap(), vec![vec![1.0, 1.0, 1.0]]);
+        let iv = injected.to_vec3::<f32>().unwrap();
+        assert_eq!(iv[0][0], [9.0, 9.0, 9.0, 9.0]);
+        assert_eq!(iv[0][1], [1.0, 1.0, 1.0, 1.0]);
+        assert_eq!(iv[0][2], [1.0, 1.0, 1.0, 1.0]);
+
+        let hidden = t(&[1.0, 0.0, 0.0, 0.0], &[1, 1, 4]);
+        let (proj, logits) = reg
+            .project_hidden_to_embed(&hidden, &lm_head, &embed)
+            .unwrap();
+        assert_eq!(proj.dims(), &[1, 1, 4]);
+        assert_eq!(logits.dims(), &[1, 1, 3]);
+        let updated = reg.overwrite(&injected, &proj).unwrap();
+        assert_eq!(updated.dims(), &[1, 3, 4]);
+        let uv = updated.to_vec3::<f32>().unwrap();
+        assert!(uv[0][0][0] > 1.99);
+        assert_eq!(uv[0][1], [1.0, 1.0, 1.0, 1.0]);
+
+        // f16 and bf16 input/weight dtypes preserve target dtype and finite RMS-matched output.
+        for dt in [DType::F16, DType::BF16] {
+            let emb_dt = embed.to_dtype(dt).unwrap();
+            let head_dt = lm_head.to_dtype(dt).unwrap();
+            let h_dt = hidden.to_dtype(dt).unwrap();
+            let reg_dt = PrefixRegister::new(
+                PrefixRegisterConfig {
+                    slots: 1,
+                    top_k: 64,
+                    tau: 1.0,
+                    bos_count: 0,
+                    match_embed_rms: true,
+                    ..Default::default()
+                },
+                &emb_dt,
+            )
+            .unwrap();
+            let (z_dt, l_dt) = reg_dt
+                .project_hidden_to_embed(&h_dt, &head_dt, &emb_dt)
+                .unwrap();
+            assert_eq!(z_dt.dtype(), dt);
+            assert_eq!(l_dt.dtype(), DType::F32);
+            let zv = z_dt
+                .to_dtype(DType::F32)
+                .unwrap()
+                .flatten_all()
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap();
+            assert!(zv[0] > 1.9, "dtype {dt:?} produced {zv:?}");
+            let rms = (zv.iter().map(|x| x * x).sum::<f32>() / 4.0).sqrt();
+            assert!((rms - 1.0).abs() < 0.05, "dtype {dt:?} rms={rms}");
+            for v in zv {
+                assert!(v.is_finite(), "dtype {dt:?} non-finite {v}");
+            }
+        }
+    }
+
+    #[test]
+    fn prefix_register_masks_non_finite_logits_deterministically() {
+        // V = 4, D = 4: tokens 1, 2, 3 are masked (-inf / NaN / -inf) while token 0 is finite.
+        // With top_k = 3, masked entries enter the top-k candidate slice alongside token 0;
+        // their softmax weights must be exact 0.0 (never corrupting z).
+        let embed = t(
+            &[
+                2.0, 0.0, 0.0, 0.0, // token 0 (only finite logit)
+                0.0, 2.0, 0.0, 0.0, // token 1 (-inf)
+                0.0, 0.0, 2.0, 0.0, // token 2 (NaN)
+                0.0, 0.0, 0.0, 2.0, // token 3 (-inf)
+            ],
+            &[4, 4],
+        );
+        let cfg = PrefixRegisterConfig {
+            slots: 1,
+            top_k: 3,
+            tau: 1.0,
+            bos_count: 1,
+            match_embed_rms: true,
+            ..Default::default()
+        };
+        let reg = PrefixRegister::new(cfg, &embed).unwrap();
+
+        let masked = t(
+            &[0.5, f32::NEG_INFINITY, f32::NAN, f32::NEG_INFINITY],
+            &[1, 4],
+        );
+        let z = reg
+            .project_logits_to_embed(&masked, &embed, DType::F32)
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+        assert!((z[0] - 2.0).abs() < 1e-4, "expected exact token 0, got {z:?}");
+        assert!(z[1].abs() < 1e-5 && z[2].abs() < 1e-5 && z[3].abs() < 1e-5, "{z:?}");
+
+        // Deterministic tie-breaking with -0.0 and +0.0 selects lowest token indices (0, 1).
+        let tied = t(&[0.0, -0.0, 0.0, -0.0], &[1, 4]);
+        let reg_tie = PrefixRegister::new(
+            PrefixRegisterConfig {
+                slots: 1,
+                top_k: 2,
+                tau: 1.0,
+                bos_count: 1,
+                match_embed_rms: false,
+                ..Default::default()
+            },
+            &embed,
+        )
+        .unwrap();
+        let z_tie = reg_tie
+            .project_logits_to_embed(&tied, &embed, DType::F32)
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+        assert!((z_tie[0] - 1.0).abs() < 1e-5 && (z_tie[1] - 1.0).abs() < 1e-5, "{z_tie:?}");
+        assert_eq!(z_tie[2], 0.0);
+        assert_eq!(z_tie[3], 0.0);
+    }
+
+    #[test]
+    fn prefix_register_rejects_unknown_fields_empty_shapes_and_slot_mismatch() {
+        // Serde deny_unknown_fields.
+        let bad_json = r#"{"slots": 2, "bogus_field": true}"#;
+        assert!(serde_json::from_str::<PrefixRegisterConfig>(bad_json).is_err());
+
+        // repetition_ngram > MAX_PREFIX_REGISTER_NGRAM rejected by validate().
+        let bad_ngram = PrefixRegisterConfig {
+            repetition_ngram: MAX_PREFIX_REGISTER_NGRAM + 1,
+            ..Default::default()
+        };
+        assert!(bad_ngram.validate().is_err());
+
+        // Empty vocab / zero leading dim rejected without panic.
+        let embed = t(&[1.0; 8], &[2, 4]);
+        let reg = PrefixRegister::new(
+            PrefixRegisterConfig {
+                slots: 2,
+                top_k: 2,
+                ..Default::default()
+            },
+            &embed,
+        )
+        .unwrap();
+        let empty_embed = Tensor::zeros((0, 4), DType::F32, &Device::Cpu).unwrap();
+        let logits_empty = Tensor::zeros((1, 0), DType::F32, &Device::Cpu).unwrap();
+        assert!(reg
+            .project_logits_to_embed(&logits_empty, &empty_embed, DType::F32)
+            .is_err());
+        let zero_batch_logits = Tensor::zeros((0, 2), DType::F32, &Device::Cpu).unwrap();
+        assert!(reg
+            .project_logits_to_embed(&zero_batch_logits, &embed, DType::F32)
+            .is_err());
+        let zero_batch_hidden = Tensor::zeros((0, 4), DType::F32, &Device::Cpu).unwrap();
+        assert!(reg
+            .project_hidden_to_embed(&zero_batch_hidden, &embed, &embed)
+            .is_err());
+
+        // inject rejects m != cfg.slots (including m == 0) and m == 0 && t == 0.
+        let prompt = t(&[1.0; 8], &[1, 2, 4]);
+        let wrong_slots = t(&[1.0; 4], &[1, 1, 4]);
+        assert!(reg.inject(&prompt, &wrong_slots, None).is_err());
+        let empty_prompt = Tensor::zeros((1, 0, 4), DType::F32, &Device::Cpu).unwrap();
+        let empty_slots = Tensor::zeros((1, 0, 4), DType::F32, &Device::Cpu).unwrap();
+        assert!(reg.inject(&empty_prompt, &empty_slots, None).is_err());
+    }
+
+    #[test]
+    fn repetition_halt_guard_bounds_memory_and_halts_idempotently() {
+        let mut g = RepetitionHaltGuard::new(0, 2, 2);
+        // Feed > MAX_REPETITION_TRACKED_NGRAMS unique bigrams with max_slots == 0.
+        for i in 0..(MAX_REPETITION_TRACKED_NGRAMS + 256) as u32 {
+            assert_eq!(g.observe(i), ReasoningBudgetAction::Continue);
+        }
+        assert_eq!(g.history.len(), 2);
+        assert!(g.counts.len() <= MAX_REPETITION_TRACKED_NGRAMS);
+        assert!(g.evict_ring.len() <= MAX_REPETITION_TRACKED_NGRAMS);
+
+        // Once halted, further observations are idempotent and do not grow state.
+        let mut g_halt = RepetitionHaltGuard::new(10, 2, 2);
+        assert_eq!(g_halt.observe(7), ReasoningBudgetAction::Continue);
+        assert_eq!(g_halt.observe(8), ReasoningBudgetAction::Continue);
+        assert_eq!(g_halt.observe(7), ReasoningBudgetAction::Continue);
+        assert_eq!(g_halt.observe(8), ReasoningBudgetAction::HaltRepetition);
+        let steps_at_halt = g_halt.steps();
+        let counts_at_halt = g_halt.counts.len();
+        for tok in 0..20u32 {
+            assert_eq!(g_halt.observe(tok), ReasoningBudgetAction::HaltRepetition);
+        }
+        assert_eq!(g_halt.steps(), steps_at_halt);
+        assert_eq!(g_halt.counts.len(), counts_at_halt);
     }
 }
