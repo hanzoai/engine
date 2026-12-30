@@ -695,6 +695,11 @@ model_id = "/data/models/zen7-gguf"
         assert_eq!(default_cfg.cache.low_mem, crate::args::LowMemPreset::Auto);
         assert!(default_cfg.cache.mem_budget.is_none());
         assert!(!default_cfg.cache.stream_experts);
+        assert_eq!(
+            default_cfg.cache.expert_cache_policy,
+            crate::args::ExpertCachePolicyArg::WTinyLfu
+        );
+        assert!(!default_cfg.cache.no_expert_prefetch);
 
         let custom_toml = r#"
 command = "serve"
@@ -703,6 +708,8 @@ command = "serve"
 low_mem = "mini"
 mem_budget = "2G"
 stream_experts = true
+expert_cache_policy = "lru"
+no_expert_prefetch = true
 no_page_cache = true
 evict_page_cache = true
 adaptive_memory = true
@@ -720,6 +727,11 @@ model_id = "/data/models/zen7-gguf"
         assert_eq!(custom_cfg.cache.low_mem, crate::args::LowMemPreset::Laptop);
         assert_eq!(custom_cfg.cache.mem_budget, Some(2 * 1024 * 1024 * 1024));
         assert!(custom_cfg.cache.stream_experts);
+        assert_eq!(
+            custom_cfg.cache.expert_cache_policy,
+            crate::args::ExpertCachePolicyArg::Lru
+        );
+        assert!(custom_cfg.cache.no_expert_prefetch);
         assert!(custom_cfg.cache.no_page_cache);
         assert!(custom_cfg.cache.evict_page_cache);
         assert!(custom_cfg.cache.adaptive_memory);

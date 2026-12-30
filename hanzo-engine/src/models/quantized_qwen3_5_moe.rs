@@ -1577,6 +1577,12 @@ impl FusedMoe {
         })
     }
 
+    /// Number of routed experts activated per token.
+    #[inline]
+    pub(crate) fn num_experts_per_tok(&self) -> usize {
+        self.num_experts_per_tok
+    }
+
     /// Router logits `[t, E]`, rounded to the router dtype.
     pub(crate) fn logits(&self, xs: &Tensor) -> Result<Tensor> {
         match self.router_dtype {

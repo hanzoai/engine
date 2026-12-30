@@ -764,6 +764,12 @@ pub struct ModelWeights {
     /// Optional loaded Zen 8 Eviction-to-TTT-MLP overlay (`zen8_overlay.safetensors` or
     /// deterministic orthogonal zero-init fallback when `--zen8-ttt-eviction` is enabled).
     zen8_ttt_overlay: std::sync::Mutex<Option<Arc<crate::kv_cache::Zen8TttOverlay>>>,
+    /// Optional non-blocking cross-layer `L+1` MoE expert lookahead prefetcher (active only when
+    /// GGUF expert streaming + prefetch are enabled; `None` adds zero overhead on hot paths).
+    expert_prefetcher: Option<(
+        Arc<crate::moe::ExpertPrefetcher>,
+        Arc<crate::moe::MmapExpertRegistry>,
+    )>,
 }
 
 /// The loop of a loaded model: its weights, the cache layout of its passes, and the pass counts a
@@ -1549,6 +1555,7 @@ impl ModelWeights {
             default_delta_sku: None,
             personalization_gen: std::sync::atomic::AtomicU64::new(0),
             zen8_ttt_overlay: std::sync::Mutex::new(zen8_ttt_overlay),
+            expert_prefetcher: None,
         })
     }
 
@@ -1928,6 +1935,59 @@ impl ModelWeights {
             total_ms,
         );
 
+        let expert_prefetcher = if hanzo_ml::quantized::expert_stream::enabled()
+            && crate::moe::expert_prefetch_enabled()
+        {
+            let mut registry = crate::moe::MmapExpertRegistry::new();
+            for i in start_layer..=end_layer {
+                if let Ok(layer_u16) = u16::try_from(i) {
+                    let prefix = format!("blk.{i}");
+                    for suffix in [
+                        "ffn_gate_exps.weight",
+                        "ffn_up_exps.weight",
+                        "ffn_down_exps.weight",
+                    ] {
+                        let tname = format!("{prefix}.{suffix}");
+                        if let (Ok(info), Some((mmap, start, end))) =
+                            (ct.tensor_info(&tname), ct.tensor_mmap_range(&tname))
+                        {
+                            let dims = info.shape.dims();
+                            if dims.len() == 3 && dims[0] > 0 {
+                                if let Ok(num_experts) = u16::try_from(dims[0]) {
+                                    let stride = (end - start) / dims[0];
+                                    if stride > 0 {
+                                        registry.register_bank(
+                                            layer_u16,
+                                            crate::moe::MmapBankExtent {
+                                                mmap,
+                                                base_offset: start,
+                                                expert_stride_bytes: stride,
+                                                num_experts,
+                                            },
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if registry.is_empty() {
+                None
+            } else {
+                let registry = Arc::new(registry);
+                let backend = Arc::new(crate::moe::MmapWillNeedBackend::new(Arc::clone(&registry)));
+                let prefetcher = Arc::new(crate::moe::ExpertPrefetcher::new(
+                    crate::moe::PrefetchConfig::default(),
+                    backend,
+                    None,
+                ));
+                Some((prefetcher, registry))
+            }
+        } else {
+            None
+        };
+
         let zen8_ttt_overlay =
             load_zen8_ttt_overlay_if_active(&layers, props.embedding_length, device)?;
         Ok(Self {
@@ -1968,6 +2028,7 @@ impl ModelWeights {
             default_delta_sku: None,
             personalization_gen: std::sync::atomic::AtomicU64::new(0),
             zen8_ttt_overlay: std::sync::Mutex::new(zen8_ttt_overlay),
+            expert_prefetcher,
         })
     }
 }
@@ -5918,6 +5979,38 @@ impl ModelWeights {
                     crate::latent_edit::LatentEditStage::PreLayerInput,
                     seqlen_offsets,
                 )?;
+            }
+            if let Some((ref prefetcher, ref registry)) = self.expert_prefetcher {
+                if seq_len <= 4 {
+                    if let Some(next_layer) = self.layers.get(i + 1) {
+                        if let Ok(next_phys) = u16::try_from(next_layer.phys_layer) {
+                            let expert_bytes = registry.expert_bytes(next_phys);
+                            if expert_bytes > 0 {
+                                if let Ok(x_mean) = x.detach().mean(2) {
+                                    if let Ok((_, _, h_dim)) = x_mean.dims3() {
+                                        if let Ok(x_flat) = x_mean.reshape((b_sz * seq_len, h_dim))
+                                        {
+                                            if let Ok(logits) = next_layer.moe.logits(&x_flat) {
+                                                if let Ok(ids) =
+                                                    crate::moe::predict_topk_from_logits_tensor(
+                                                        &logits,
+                                                        next_layer.moe.num_experts_per_tok(),
+                                                    )
+                                                {
+                                                    let _ = prefetcher.prefetch_experts(
+                                                        next_phys,
+                                                        &ids,
+                                                        expert_bytes,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
             if prof {
                 let is_attn = matches!(layer.mix, LayerImpl::FullAttention(_));
