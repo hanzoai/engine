@@ -302,36 +302,45 @@ impl InferencePolicy {
     }
 
     /// Deterministic prefix-cache partition tag for knobs that alter KV/hidden trajectories
-    /// (`router_temp`, `qsa_top_k`, `early_halt_rms`, enabled `adaptive_depth_config`). Returns
-    /// `None` when none are active so default requests share prefix cache with zero change.
+    /// (`router_temp`, `qsa_top_k`, `early_halt_rms`, `adaptive_depth_config`). Returns `None`
+    /// when none are active so default requests share prefix cache with zero change.
     pub fn cache_salt_tag(&self) -> Option<String> {
+        let norm_zero = |v: f32| (if v == 0.0 { 0.0_f32 } else { v }).to_bits();
         let rt = self.active_router_temp();
         let qk = self.qsa_top_k;
         let eh = self.early_halt_rms;
-        let ad = self.adaptive_depth_config.filter(|c| c.enabled);
-        if rt.is_none() && qk.is_none() && eh.is_none() && ad.is_none() {
+        let ad_tag = self.adaptive_depth_config.and_then(|cfg| {
+            if cfg.enabled {
+                Some(format!(
+                    "ad={}-{}-{}-{}-{}-{}",
+                    cfg.min_hops,
+                    cfg.max_hops,
+                    norm_zero(cfg.rel_delta_threshold),
+                    norm_zero(cfg.cosine_threshold),
+                    u8::from(cfg.require_both),
+                    cfg.patience,
+                ))
+            } else if cfg.max_hops > 1 {
+                Some(format!("ad=fixed-{}", cfg.max_hops))
+            } else {
+                None
+            }
+        });
+        if rt.is_none() && qk.is_none() && eh.is_none() && ad_tag.is_none() {
             return None;
         }
         let mut parts = Vec::with_capacity(4);
         if let Some(t) = rt {
-            parts.push(format!("rt={}", t.to_bits()));
+            parts.push(format!("rt={}", norm_zero(t)));
         }
         if let Some(k) = qk {
             parts.push(format!("qk={k}"));
         }
         if let Some(e) = eh {
-            parts.push(format!("eh={}", e.to_bits()));
+            parts.push(format!("eh={}", norm_zero(e)));
         }
-        if let Some(cfg) = ad {
-            parts.push(format!(
-                "ad={}-{}-{}-{}-{}-{}",
-                cfg.min_hops,
-                cfg.max_hops,
-                cfg.rel_delta_threshold.to_bits(),
-                cfg.cosine_threshold.to_bits(),
-                u8::from(cfg.require_both),
-                cfg.patience,
-            ));
+        if let Some(ad) = ad_tag {
+            parts.push(ad);
         }
         Some(format!("policy:{}", parts.join(",")))
     }
@@ -1232,5 +1241,47 @@ mod tests {
             },
         );
         assert!(bad_nan.validate().is_err());
+
+        // Fixed multi-hop adaptive_depth_config (enabled=false, max_hops=4) emits a distinct
+        // cache salt while enabled=false, max_hops=1 matches baseline None.
+        let fixed_4 = InferencePolicy::default().with_adaptive_depth_config(
+            crate::recurrence::AdaptiveDepthConfig {
+                enabled: false,
+                min_hops: 1,
+                max_hops: 4,
+                ..cfg
+            },
+        );
+        let fixed_1 = InferencePolicy::default().with_adaptive_depth_config(
+            crate::recurrence::AdaptiveDepthConfig {
+                enabled: false,
+                min_hops: 1,
+                max_hops: 1,
+                ..cfg
+            },
+        );
+        assert_eq!(fixed_4.cache_salt_tag().as_deref(), Some("policy:ad=fixed-4"));
+        assert!(fixed_1.cache_salt_tag().is_none());
+        assert_ne!(fixed_4.cache_salt_tag(), InferencePolicy::default().cache_salt_tag());
+        assert_ne!(fixed_4.cache_salt_tag(), fixed_1.cache_salt_tag());
+
+        // Signed zero (-0.0 vs +0.0) normalizes identically in cache_salt_tag.
+        let neg_zero = InferencePolicy::default().with_adaptive_depth_config(
+            crate::recurrence::AdaptiveDepthConfig {
+                enabled: true,
+                rel_delta_threshold: -0.0,
+                cosine_threshold: -0.0,
+                ..cfg
+            },
+        );
+        let pos_zero = InferencePolicy::default().with_adaptive_depth_config(
+            crate::recurrence::AdaptiveDepthConfig {
+                enabled: true,
+                rel_delta_threshold: 0.0,
+                cosine_threshold: 0.0,
+                ..cfg
+            },
+        );
+        assert_eq!(neg_zero.cache_salt_tag(), pos_zero.cache_salt_tag());
     }
 }

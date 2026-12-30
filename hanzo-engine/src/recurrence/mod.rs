@@ -4108,4 +4108,389 @@ mod tests {
         assert_eq!(cache.len(), 0);
         assert_eq!(cache.seq_len(2, 7), 0);
     }
+
+    #[test]
+    fn adaptive_depth_small_norm_precision_sub_eps_guard_and_batched_noncontiguous_tensors() {
+        // P1-1: prev = curr = [1e-4] must give exact cosine_sim >= 0.9999 (NOT 0.5) and rel_delta == 0.0.
+        let small = [1e-4_f32];
+        let s_small = LatentConvergenceGate::measure_slices(&small, &small);
+        assert!(s_small.is_valid);
+        assert_eq!(s_small.rel_delta, 0.0);
+        assert!(
+            s_small.cosine_sim >= 0.9999,
+            "expected cosine_sim >= 0.9999 for small norm [1e-4], got {}",
+            s_small.cosine_sim
+        );
+
+        // P1-1: sub-epsilon opposing vectors [1e-12, 0.0] vs [-1e-12, 0.0] must return INVALID
+        // and NEVER falsely trigger early exit.
+        let tiny_pos = [1e-12_f32, 0.0];
+        let tiny_neg = [-1e-12_f32, 0.0];
+        let s_tiny = LatentConvergenceGate::measure_slices(&tiny_pos, &tiny_neg);
+        assert!(!s_tiny.is_valid);
+        let cfg = AdaptiveDepthConfig {
+            enabled: true,
+            min_hops: 1,
+            max_hops: 3,
+            rel_delta_threshold: 0.5,
+            cosine_threshold: 0.5,
+            require_both: false,
+            patience: 1,
+        };
+        let mut ctrl = AdaptiveDepthController::new(cfg).unwrap();
+        let dec = ctrl.step_slices(&tiny_pos, &tiny_neg);
+        assert!(!dec.halted_early);
+        assert!(!dec.converged);
+        assert_eq!(dec.halt_reason, Some(HaltReason::NonFiniteGuard));
+
+        // P2-1: B = 2 batched tensors with mismatched sequence lengths (triggers narrow() ->
+        // non-contiguous slice -> contiguous() before flatten_all()).
+        let prev_b2 = t(
+            &[
+                0.1, 0.2, 0.3, 0.4, // b0 t0
+                1.0, 2.0, -3.0, 4.0, // b0 t_last
+                0.5, 0.6, 0.7, 0.8, // b1 t0
+                -2.0, 3.0, 1.0, -4.0, // b1 t_last
+            ],
+            &[2, 2, 4],
+        );
+        let curr_b2 = t(
+            &[
+                9.0, 9.0, 9.0, 9.0, // b0 t0 (prefix)
+                8.0, 8.0, 8.0, 8.0, // b0 t1
+                1.001, 2.002, -3.003, 4.004, // b0 t_last (matches prev b0 t_last)
+                7.0, 7.0, 7.0, 7.0, // b1 t0 (prefix)
+                6.0, 6.0, 6.0, 6.0, // b1 t1
+                -2.002, 3.003, 1.001, -4.004, // b1 t_last (matches prev b1 t_last)
+            ],
+            &[2, 3, 4],
+        );
+        let s_b2 = LatentConvergenceGate::measure_tensors(&prev_b2, &curr_b2).unwrap();
+        assert!(s_b2.is_valid);
+        assert!(s_b2.rel_delta < 0.002, "rel_delta={}", s_b2.rel_delta);
+        assert!(s_b2.cosine_sim > 0.9999, "cosine_sim={}", s_b2.cosine_sim);
+    }
+
+    #[test]
+    fn loop_kv_cache_rejects_zero_len_dtype_mismatch_and_non_seq_dim_mismatch() {
+        let mut cache = LoopKvCache::new();
+
+        // Zero sequence length at dim -2 rejected.
+        let k_zero = Tensor::zeros((1, 2, 0, 4), DType::F32, &Device::Cpu).unwrap();
+        let v_zero = Tensor::zeros((1, 2, 0, 4), DType::F32, &Device::Cpu).unwrap();
+        assert!(cache.update(0, 0, k_zero, v_zero).is_err());
+
+        // Dtype mismatch between k and v rejected.
+        let k_f32 = t(&[1.0; 8], &[1, 1, 2, 4]);
+        let v_f16 = k_f32.to_dtype(DType::F16).unwrap();
+        assert!(cache.update(0, 0, k_f32.clone(), v_f16).is_err());
+
+        // Non-seq_dim batch/head mismatch between k and v rejected.
+        let v_bad_heads = t(&[1.0; 16], &[1, 2, 2, 4]);
+        assert!(cache.update(0, 0, k_f32.clone(), v_bad_heads).is_err());
+
+        // Valid insert, then reject append with dtype mismatch or non-seq_dim mismatch.
+        cache.update(0, 0, k_f32.clone(), k_f32.clone()).unwrap();
+        let k_f16 = k_f32.to_dtype(DType::F16).unwrap();
+        assert!(cache.update(0, 0, k_f16.clone(), k_f16).is_err());
+
+        let k_bad_head_dim = t(&[1.0; 12], &[1, 1, 2, 6]);
+        assert!(cache
+            .update(0, 0, k_bad_head_dim.clone(), k_bad_head_dim)
+            .is_err());
+        let k_bad_batch = t(&[1.0; 16], &[2, 1, 2, 4]);
+        assert!(cache
+            .update(0, 0, k_bad_batch.clone(), k_bad_batch)
+            .is_err());
+
+        // Cache state remains uncorrupted after all rejected updates.
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.seq_len(0, 0), 2);
+    }
+
+    #[test]
+    fn pareto_frontier_prefix_register_and_adaptive_depth_proof() {
+        // Deterministic, self-contained CPU Pareto Frontier benchmark:
+        // 64 tokens (50% easy 1-hop, 25% medium 2-hop, 25% hard 4-hop), D=256, M=4, T=64.
+        const NUM_TOKENS: usize = 64;
+        const D: usize = 256;
+        const M: usize = 4;
+        const T: usize = 64;
+        const V: usize = 256;
+        const K_MAX: usize = 4;
+
+        // Build deterministic untied E_in [V, D] (unit-RMS rows) and amplified W_out [V, D].
+        let mut embed_data = vec![0.0f32; V * D];
+        let mut head_data = vec![0.0f32; V * D];
+        for r in 0..V {
+            let mut sq = 0.0f32;
+            for c in 0..D {
+                let phase = ((r * 31 + c * 17) as f32) * 0.07;
+                let val = phase.sin() + 0.5 * (phase * 1.7).cos();
+                embed_data[r * D + c] = val;
+                sq += val * val;
+            }
+            let scale = 1.0 / (sq / D as f32).sqrt();
+            for c in 0..D {
+                let norm_val = embed_data[r * D + c] * scale;
+                embed_data[r * D + c] = norm_val;
+                // Amplified untied W_out to stress off-manifold hidden drift.
+                head_data[r * D + c] = norm_val * 6.0;
+            }
+        }
+        let embed = t(&embed_data, &[V, D]);
+        let lm_head = t(&head_data, &[V, D]);
+
+        // Deterministic projection matrix W_step [D, D] representing per-hop transformer work.
+        let mut w_step_data = vec![0.0f32; D * D];
+        for r in 0..D {
+            for c in 0..D {
+                let v = if r == c {
+                    0.95
+                } else {
+                    (((r * 13 + c * 7) % 29) as f32 - 14.0) * 0.002
+                };
+                w_step_data[r * D + c] = v;
+            }
+        }
+        let w_step = t(&w_step_data, &[D, D]);
+
+        let reg_cfg = PrefixRegisterConfig {
+            slots: M,
+            top_k: 32,
+            tau: 0.85,
+            bos_count: 1,
+            match_embed_rms: true,
+            ..Default::default()
+        };
+        let reg = PrefixRegister::new(reg_cfg, &embed).unwrap();
+        let target_rms = reg.ref_rms();
+        assert!((target_rms - 1.0).abs() < 1e-3);
+
+        // Prompt embeddings [1, T, D].
+        let mut prompt_data = vec![0.0f32; T * D];
+        for pos in 0..T {
+            for c in 0..D {
+                prompt_data[pos * D + c] = (((pos * 19 + c * 11) as f32) * 0.05).sin();
+            }
+        }
+        let prompt = t(&prompt_data, &[1, T, D]);
+
+        // Token difficulty schedule: 32 easy (50%), 16 medium (25%), 16 hard (25%).
+        #[derive(Clone, Copy)]
+        enum Difficulty {
+            Easy,
+            Medium,
+            Hard,
+        }
+        let workload: Vec<Difficulty> = (0..NUM_TOKENS)
+            .map(|i| match i % 4 {
+                0 | 1 => Difficulty::Easy,
+                2 => Difficulty::Medium,
+                _ => Difficulty::Hard,
+            })
+            .collect();
+
+        // Shared per-hop latent transform whose cost scales with active sequence length `seq.dim(1)`.
+        let run_step = |diff: Difficulty, hop: usize, seq: &Tensor| -> Result<Tensor> {
+            let l = seq.dims()[1];
+            let flat = seq.reshape((l, D))?;
+            let mixed = flat.matmul(&w_step)?.reshape((1, l, D))?;
+            // Last-token state update depends on token difficulty and hop index.
+            match diff {
+                // Easy: near-contractive at hop 0 (rel_delta ~ 0.005, cos ~ 1.0).
+                Difficulty::Easy => {
+                    let delta = (&mixed - seq)?;
+                    seq + (&delta * 0.01)?
+                }
+                // Medium: strong update on hop 0, converges cleanly onto refined state on hop 1.
+                Difficulty::Medium => {
+                    let flipped = (&mixed * -1.0)?;
+                    let coeff = if hop == 0 { 0.10 } else { 0.102 };
+                    (&flipped + (seq * coeff)?)
+                }
+                // Hard: oscillates strongly across all 4 hops (needs full recurrent depth).
+                Difficulty::Hard => {
+                    let sign = if hop % 2 == 0 { 1.0 } else { -1.0 };
+                    let shifted = (&mixed * sign)?;
+                    (&shifted + (seq * 0.25)?)
+                }
+            }
+        };
+
+        let project_last_m = |h: &Tensor| -> Result<Tensor> {
+            let l = h.dims()[1];
+            let tail = h.narrow(1, l - M, M)?;
+            Ok(reg.project_hidden_to_embed(&tail, &lm_head, &embed)?.0)
+        };
+
+        // ------------------------------------------------------------------
+        // Arm A: Baseline Fixed-Depth Naive Append (K=4), KV grows O(T + K*M)
+        // ------------------------------------------------------------------
+        let t_a = Instant::now();
+        let mut arm_a_hops = 0usize;
+        let mut arm_a_max_kv = 0usize;
+        for &diff in &workload {
+            let mut seq = prompt.clone();
+            for hop in 0..K_MAX {
+                let h = run_step(diff, hop, &seq).unwrap();
+                arm_a_hops += 1;
+                arm_a_max_kv = arm_a_max_kv.max(seq.dims()[1]);
+                if hop + 1 < K_MAX {
+                    let slots = project_last_m(&h).unwrap();
+                    // Naive append grows sequence length linearly every hop: T + (hop+1)*M.
+                    seq = Tensor::cat(&[&seq, &slots], 1).unwrap();
+                }
+            }
+        }
+        let arm_a_ms = t_a.elapsed().as_secs_f64() * 1000.0;
+        let naive_kv_at_100 = T + 100 * M;
+
+        // ------------------------------------------------------------------
+        // Arm B: PrefixRegister Fixed-Depth (K=4), O(1) KV length = T + M
+        // ------------------------------------------------------------------
+        let fixed_cfg = AdaptiveDepthConfig {
+            enabled: false,
+            min_hops: 1,
+            max_hops: K_MAX,
+            ..Default::default()
+        };
+        let t_b = Instant::now();
+        let mut arm_b_stats = AdaptiveDepthStats::new();
+        let mut arm_b_max_kv = 0usize;
+        let mut arm_b_hard_outputs = Vec::new();
+        let mut max_rms_drift_pct = 0.0f32;
+        for &diff in &workload {
+            let (out, metrics) = run_with_prefix_register_adaptive(
+                &reg,
+                &fixed_cfg,
+                prompt.clone(),
+                None,
+                |hop, seq, _| {
+                    arm_b_max_kv = arm_b_max_kv.max(seq.dims()[1]);
+                    if hop > 0 {
+                        let sv = seq.narrow(1, 1, M)?.to_vec3::<f32>()?;
+                        for slot in &sv[0] {
+                            let rms =
+                                (slot.iter().map(|x| x * x).sum::<f32>() / D as f32).sqrt();
+                            let drift_pct = ((rms - target_rms).abs() / target_rms) * 100.0;
+                            max_rms_drift_pct = max_rms_drift_pct.max(drift_pct);
+                        }
+                    }
+                    run_step(diff, hop, seq)
+                },
+                project_last_m,
+            )
+            .unwrap();
+            arm_b_stats.record(&metrics);
+            if matches!(diff, Difficulty::Hard) {
+                arm_b_hard_outputs.push(out);
+            }
+        }
+        let arm_b_ms = t_b.elapsed().as_secs_f64() * 1000.0;
+
+        // Verify O(1) KV length at 100 hops via PrefixRegister::overwrite.
+        let init_slots = project_last_m(&prompt).unwrap();
+        let (mut seq100, _) = reg.inject(&prompt, &init_slots, None).unwrap();
+        for _ in 0..100 {
+            seq100 = reg.overwrite(&seq100, &init_slots).unwrap();
+        }
+        let kv_len_at_hop_100 = seq100.dims()[1];
+
+        // ------------------------------------------------------------------
+        // Arm C: PrefixRegister + AdaptiveDepthController (min=1, max=4)
+        // ------------------------------------------------------------------
+        let adaptive_cfg = AdaptiveDepthConfig {
+            enabled: true,
+            min_hops: 1,
+            max_hops: K_MAX,
+            rel_delta_threshold: 0.02,
+            cosine_threshold: 0.995,
+            require_both: true,
+            patience: 1,
+        };
+        let t_c = Instant::now();
+        let mut arm_c_stats = AdaptiveDepthStats::new();
+        let mut arm_c_max_kv = 0usize;
+        let mut arm_c_hard_outputs = Vec::new();
+        for &diff in &workload {
+            let (out, metrics) = run_with_prefix_register_adaptive(
+                &reg,
+                &adaptive_cfg,
+                prompt.clone(),
+                None,
+                |hop, seq, _| {
+                    arm_c_max_kv = arm_c_max_kv.max(seq.dims()[1]);
+                    run_step(diff, hop, seq)
+                },
+                project_last_m,
+            )
+            .unwrap();
+            arm_c_stats.record(&metrics);
+            if matches!(diff, Difficulty::Hard) {
+                arm_c_hard_outputs.push(out);
+            }
+        }
+        let arm_c_ms = t_c.elapsed().as_secs_f64() * 1000.0;
+
+        // Verify hard tokens produce bit-exact parity with Arm B (zero degradation on hard tokens).
+        assert_eq!(arm_b_hard_outputs.len(), 16);
+        assert_eq!(arm_c_hard_outputs.len(), 16);
+        for (hb, hc) in arm_b_hard_outputs.iter().zip(&arm_c_hard_outputs) {
+            let max_diff = (hb - hc)
+                .unwrap()
+                .abs()
+                .unwrap()
+                .max_all()
+                .unwrap()
+                .to_scalar::<f32>()
+                .unwrap();
+            assert_eq!(max_diff, 0.0, "hard tokens must match Arm B exactly");
+        }
+
+        let speedup_vs_a = arm_a_ms / arm_c_ms.max(1e-6);
+        let speedup_vs_b = arm_b_ms / arm_c_ms.max(1e-6);
+
+        println!(
+            "\n=== Pareto Frontier Proof (64 tokens: 50% easy / 25% med / 25% hard, D={D}, M={M}, T={T}, K={K_MAX}) ===\n\
+             | Arm | Avg Hops | Early-Exit Rate | Compute Saved | Peak KV (K=4) | KV @ Hop 100 | RMS Drift | Wall (ms) | Speedup vs A |\n\
+             |---|---:|---:|---:|---:|---:|---:|---:|---:|\n\
+             | A: Naive Append (Fixed K=4) | {:.2} | 0.0% | 0.0% | {} | {} | n/a | {:.2} | 1.00x |\n\
+             | B: PrefixRegister (Fixed K=4) | {:.2} | {:.1}% | {:.1}% | {} | {} | {:.4}% | {:.2} | {:.2}x |\n\
+             | C: PrefixRegister + AdaptiveDepth | {:.2} | {:.1}% | {:.1}% | {} | {} | {:.4}% | {:.2} | {:.2}x (vs B: {:.2}x) |",
+            arm_a_hops as f32 / NUM_TOKENS as f32,
+            arm_a_max_kv,
+            naive_kv_at_100,
+            arm_a_ms,
+            arm_b_stats.avg_hops(),
+            arm_b_stats.early_exit_rate() * 100.0,
+            arm_b_stats.compute_saved_pct(),
+            arm_b_max_kv,
+            kv_len_at_hop_100,
+            max_rms_drift_pct,
+            arm_b_ms,
+            arm_a_ms / arm_b_ms.max(1e-6),
+            arm_c_stats.avg_hops(),
+            arm_c_stats.early_exit_rate() * 100.0,
+            arm_c_stats.compute_saved_pct(),
+            arm_c_max_kv,
+            kv_len_at_hop_100,
+            max_rms_drift_pct,
+            arm_c_ms,
+            speedup_vs_a,
+            speedup_vs_b,
+        );
+
+        assert_eq!(arm_a_max_kv, T + (K_MAX - 1) * M);
+        assert_eq!(arm_b_max_kv, T + M);
+        assert_eq!(arm_c_max_kv, T + M);
+        assert_eq!(kv_len_at_hop_100, T + M);
+        assert_eq!(naive_kv_at_100, T + 100 * M);
+        assert!((arm_b_stats.avg_hops() - 4.0).abs() < 1e-6);
+        assert!((arm_c_stats.avg_hops() - 2.0).abs() < 1e-6);
+        assert!((arm_c_stats.early_exit_rate() - 0.75).abs() < 1e-6);
+        assert!((arm_c_stats.compute_saved_pct() - 50.0).abs() < 1e-4);
+        assert!(max_rms_drift_pct < 0.5, "max_rms_drift_pct={max_rms_drift_pct}");
+        assert!(speedup_vs_a > 1.2, "expected speedup_vs_a > 1.2x, got {speedup_vs_a:.2}x");
+    }
 }

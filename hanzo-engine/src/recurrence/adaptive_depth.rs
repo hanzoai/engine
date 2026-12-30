@@ -332,8 +332,16 @@ impl LatentConvergenceGate {
         let prev_norm = prev_sq.sqrt();
         let curr_norm = curr_sq.sqrt();
         let diff_norm = diff_sq.max(0.0).sqrt();
-        let rel_delta = (diff_norm / (curr_norm + CONVERGENCE_EPS)) as f32;
-        let cosine_sim = (dot / (prev_norm * curr_norm + CONVERGENCE_EPS)).clamp(-1.0, 1.0) as f32;
+        let norm_prod = prev_norm * curr_norm;
+        if !norm_prod.is_finite()
+            || norm_prod <= 0.0
+            || prev_norm <= CONVERGENCE_EPS
+            || curr_norm <= CONVERGENCE_EPS
+        {
+            return ConvergenceSample::INVALID;
+        }
+        let rel_delta = (diff_norm / curr_norm) as f32;
+        let cosine_sim = (dot / norm_prod).clamp(-1.0, 1.0) as f32;
 
         if !rel_delta.is_finite() || !cosine_sim.is_finite() {
             return ConvergenceSample::INVALID;
@@ -354,8 +362,16 @@ impl LatentConvergenceGate {
     /// final token slice `[B, 1, D]`. Returns an error on incompatible shapes.
     pub fn measure_tensors(prev: &Tensor, curr: &Tensor) -> Result<ConvergenceSample> {
         let (a, b) = align_comparable_tensors(prev, curr)?;
-        let a_vec = a.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
-        let b_vec = b.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+        let a_vec = a
+            .to_dtype(DType::F32)?
+            .contiguous()?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        let b_vec = b
+            .to_dtype(DType::F32)?
+            .contiguous()?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
         Ok(Self::measure_slices(&a_vec, &b_vec))
     }
 
@@ -854,38 +870,94 @@ impl LoopKvCache {
         k: Tensor,
         v: Tensor,
     ) -> Result<(Tensor, Tensor)> {
-        let k_rank = k.dims().len();
-        let v_rank = v.dims().len();
+        let k_dims = k.dims();
+        let v_dims = v.dims();
+        let k_rank = k_dims.len();
+        let v_rank = v_dims.len();
         if k_rank < 2 || v_rank < 2 {
             hanzo_ml::bail!(
                 "LoopKvCache::update requires rank >= 2 tensors (sequence at dim -2), got k={:?}, v={:?}",
-                k.dims(),
-                v.dims()
+                k_dims,
+                v_dims
             );
         }
         if k_rank != v_rank {
             hanzo_ml::bail!(
                 "LoopKvCache::update rank mismatch: k={:?} vs v={:?}",
-                k.dims(),
-                v.dims()
+                k_dims,
+                v_dims
             );
         }
+        if k.dtype() != v.dtype() {
+            hanzo_ml::bail!(
+                "LoopKvCache::update dtype mismatch: k={:?} vs v={:?}",
+                k.dtype(),
+                v.dtype()
+            );
+        }
+        if !k.device().same_device(v.device()) {
+            hanzo_ml::bail!(
+                "LoopKvCache::update device mismatch: k={:?} vs v={:?}",
+                k.device(),
+                v.device()
+            );
+        }
+        let seq_dim = k_rank - 2;
         let k_seq = k.dim(D::Minus2)?;
         let v_seq = v.dim(D::Minus2)?;
+        if k_seq == 0 || v_seq == 0 {
+            hanzo_ml::bail!(
+                "LoopKvCache::update requires non-zero sequence length at dim -2, got k={k_seq}, v={v_seq}"
+            );
+        }
         if k_seq != v_seq {
             hanzo_ml::bail!(
                 "LoopKvCache::update sequence length mismatch at dim -2: k={k_seq} vs v={v_seq}"
             );
         }
-        let seq_dim = k_rank - 2;
+        if k_dims[..seq_dim] != v_dims[..seq_dim] {
+            hanzo_ml::bail!(
+                "LoopKvCache::update batch/head dims mismatch: k={:?} vs v={:?}",
+                k_dims,
+                v_dims
+            );
+        }
         let key = (loop_idx, layer_idx);
         let (out_k, out_v) = if let Some((prev_k, prev_v)) = self.entries.get(&key) {
+            if prev_k.dtype() != k.dtype() || prev_v.dtype() != v.dtype() {
+                hanzo_ml::bail!(
+                    "LoopKvCache::update dtype mismatch against cached entry ({loop_idx}, {layer_idx}): cached=({:?}, {:?}), new=({:?}, {:?})",
+                    prev_k.dtype(),
+                    prev_v.dtype(),
+                    k.dtype(),
+                    v.dtype()
+                );
+            }
+            if !prev_k.device().same_device(k.device()) || !prev_v.device().same_device(v.device()) {
+                hanzo_ml::bail!(
+                    "LoopKvCache::update device mismatch against cached entry ({loop_idx}, {layer_idx})"
+                );
+            }
             if prev_k.dims().len() != k_rank || prev_v.dims().len() != v_rank {
                 hanzo_ml::bail!(
                     "LoopKvCache::update rank mismatch against cached entry for ({loop_idx}, {layer_idx}): cached k={:?}, new k={:?}",
                     prev_k.dims(),
-                    k.dims()
+                    k_dims
                 );
+            }
+            for ax in 0..k_rank {
+                if ax == seq_dim {
+                    continue;
+                }
+                if prev_k.dims()[ax] != k_dims[ax] || prev_v.dims()[ax] != v_dims[ax] {
+                    hanzo_ml::bail!(
+                        "LoopKvCache::update non-sequence dim {ax} mismatch for ({loop_idx}, {layer_idx}): cached k={:?}/v={:?}, new k={:?}/v={:?}",
+                        prev_k.dims(),
+                        prev_v.dims(),
+                        k_dims,
+                        v_dims
+                    );
+                }
             }
             let cat_k = Tensor::cat(&[prev_k, &k], seq_dim)?;
             let cat_v = Tensor::cat(&[prev_v, &v], seq_dim)?;
@@ -913,19 +985,24 @@ impl LoopKvCache {
     }
 
     /// Truncate every cached `(loop_idx, layer_idx)` entry along `dim -2` to at most `max_len`
-    /// tokens. When `max_len == 0`, clears all cached entries.
+    /// tokens atomically. When `max_len == 0`, clears all cached entries.
     pub fn crop(&mut self, max_len: usize) -> Result<()> {
         if max_len == 0 {
             self.entries.clear();
             return Ok(());
         }
-        for (k, v) in self.entries.values_mut() {
+        let mut staged: Vec<((usize, usize), (Tensor, Tensor))> = Vec::new();
+        for (&key, (k, v)) in &self.entries {
             let seq_dim = k.dims().len() - 2;
             let cur_len = k.dims()[seq_dim];
             if cur_len > max_len {
-                *k = k.narrow(seq_dim, 0, max_len)?.contiguous()?;
-                *v = v.narrow(seq_dim, 0, max_len)?.contiguous()?;
+                let new_k = k.narrow(seq_dim, 0, max_len)?.contiguous()?;
+                let new_v = v.narrow(seq_dim, 0, max_len)?.contiguous()?;
+                staged.push((key, (new_k, new_v)));
             }
+        }
+        for (key, (new_k, new_v)) in staged {
+            self.entries.insert(key, (new_k, new_v));
         }
         Ok(())
     }
