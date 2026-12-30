@@ -973,6 +973,91 @@ impl Zen7Loop {
         finish
     }
 
+    /// Execute up to `adaptive_cfg.max_hops` compositional recurrent passes over `prompt_embeds`
+    /// using this loop's active [`crate::recurrence::PrefixRegister`] configuration and an
+    /// [`crate::recurrence::AdaptiveDepthController`] that halts early once latent hidden states
+    /// converge.
+    ///
+    /// When the prefix register is disabled, validates `adaptive_cfg`, runs a single direct pass
+    /// (`hop = 0`), and returns [`crate::recurrence::HaltReason::FixedDepth`] metrics for
+    /// bit-exact baseline compatibility.
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_with_prefix_register_adaptive(
+        &self,
+        embed_weight: &Tensor,
+        is_hybrid_recurrent: bool,
+        adaptive_cfg: &crate::recurrence::AdaptiveDepthConfig,
+        prompt_embeds: Tensor,
+        attention_mask: Option<Tensor>,
+        mut run_pass: impl FnMut(usize, &Tensor, Option<&Tensor>) -> Result<Tensor>,
+        project_slots: impl FnMut(&Tensor) -> Result<Tensor>,
+    ) -> Result<(Tensor, crate::recurrence::AdaptiveDepthMetrics)> {
+        adaptive_cfg.validate().map_err(hanzo_ml::Error::Msg)?;
+        let (vocab_size, embed_d) = embed_weight.dims2()?;
+        if vocab_size == 0 || embed_d == 0 {
+            hanzo_ml::bail!(
+                "Zen7Loop::run_with_prefix_register_adaptive requires non-empty 2D embed_weight [V, D], got ({vocab_size}, {embed_d})"
+            );
+        }
+        let Some(cfg) = self.active_prefix_register(vocab_size, is_hybrid_recurrent) else {
+            let (b, t, d) = prompt_embeds.dims3()?;
+            if b == 0 || t == 0 || d == 0 {
+                hanzo_ml::bail!(
+                    "Zen7Loop::run_with_prefix_register_adaptive requires non-empty 3D prompt_embeds [B, T, D], got {:?}",
+                    prompt_embeds.dims()
+                );
+            }
+            if let Some(ref mask) = attention_mask {
+                let (mb, mt) = mask.dims2()?;
+                if mb != b || mt != t {
+                    hanzo_ml::bail!(
+                        "attention_mask shape {:?} does not match ({b}, {t})",
+                        mask.dims()
+                    );
+                }
+            }
+            let out = run_pass(0, &prompt_embeds, attention_mask.as_ref())?;
+            if out.dims().is_empty() || out.elem_count() == 0 {
+                hanzo_ml::bail!(
+                    "Zen7Loop::run_with_prefix_register_adaptive received empty hidden state on hop 0: {:?}",
+                    out.dims()
+                );
+            }
+            return Ok((
+                out,
+                crate::recurrence::AdaptiveDepthMetrics {
+                    hops_executed: 1,
+                    max_hops: 1,
+                    halted_early: false,
+                    halt_reason: crate::recurrence::HaltReason::FixedDepth,
+                    last_rel_delta: None,
+                    last_cosine_sim: None,
+                },
+            ));
+        };
+        let ref_rms = if cfg.match_embed_rms {
+            if let Some(&cached) = self.prefix_ref_rms.get() {
+                cached
+            } else {
+                let computed = crate::recurrence::PrefixRegister::embed_mean_rms(embed_weight)?;
+                let _ = self.prefix_ref_rms.set(computed);
+                *self.prefix_ref_rms.get().unwrap_or(&computed)
+            }
+        } else {
+            1.0
+        };
+        let register = crate::recurrence::PrefixRegister::from_ref_rms(cfg, ref_rms)?;
+        crate::recurrence::run_with_prefix_register_adaptive(
+            &register,
+            adaptive_cfg,
+            prompt_embeds,
+            attention_mask,
+            run_pass,
+            project_slots,
+        )
+    }
+
     /// Number of decoder layers inside the looped core span (`core_end - core_start`).
     pub fn span_layers(&self) -> usize {
         self.cfg.core_end.saturating_sub(self.cfg.core_start)
@@ -2698,5 +2783,168 @@ pub(crate) mod tests {
             out.display()
         );
         Ok(())
+    }
+
+    #[test]
+    fn zen7_loop_run_with_prefix_register_adaptive_o1_invariance_early_exit_and_rms() {
+        let shape = small();
+        let embed = Tensor::from_vec(
+            vec![
+                1.0f32, 0.0, 0.0, 0.0, // rms = 0.5
+                0.0, 1.0, 0.0, 0.0, //
+                0.0, 0.0, 1.0, 0.0, //
+                0.0, 0.0, 0.0, 1.0, //
+            ],
+            (4, 4),
+            &Device::Cpu,
+        )
+        .unwrap();
+        let lm_head = Tensor::from_vec(
+            vec![
+                12.0f32, 0.0, 0.0, 0.0, //
+                0.0, 12.0, 0.0, 0.0, //
+                0.0, 0.0, 12.0, 0.0, //
+                0.0, 0.0, 0.0, 12.0, //
+            ],
+            (4, 4),
+            &Device::Cpu,
+        )
+        .unwrap();
+        let prompt = Tensor::from_vec(
+            vec![
+                0.5f32, 0.5, 0.5, 0.5, // BOS
+                0.2, 0.3, 0.4, 0.5, // x2
+                0.5, 0.4, 0.3, 0.2, // x3
+            ],
+            (1, 3, 4),
+            &Device::Cpu,
+        )
+        .unwrap();
+
+        let mut cfg_on = cfg(3, (1, 4), &[2]);
+        cfg_on.prefix_register = Some(PrefixRegisterConfig {
+            slots: 2,
+            top_k: 4,
+            tau: 0.85,
+            bos_count: 1,
+            match_embed_rms: true,
+            ..Default::default()
+        });
+        let loop_on = load(&cfg_on, &file(&cfg_on, &shape, false)).unwrap();
+        let reg =
+            crate::recurrence::PrefixRegister::new(cfg_on.prefix_register.clone().unwrap(), &embed)
+                .unwrap();
+
+        let adaptive_cfg = crate::recurrence::AdaptiveDepthConfig {
+            enabled: true,
+            min_hops: 1,
+            max_hops: 4,
+            rel_delta_threshold: 0.02,
+            cosine_threshold: 0.995,
+            require_both: true,
+            patience: 1,
+        };
+
+        // 1. Converging token: hop 0 transforms prompt into slot states [1, 2, 4], hop 1
+        //    converges tightly onto hop 0's state -> early exit at hop 2/4 (50% savings),
+        //    while injected prefix slots maintain exact E_in RMS (~0.5) and O(1) length (5).
+        let mut easy_lens = Vec::new();
+        let mut observed_slot_rms = Vec::new();
+        let (out_easy, m_easy) = loop_on
+            .run_with_prefix_register_adaptive(
+                &embed,
+                true,
+                &adaptive_cfg,
+                prompt.clone(),
+                None,
+                |hop, seq, _| {
+                    easy_lens.push((hop, seq.dims()[1]));
+                    if hop > 0 {
+                        let sv = seq.to_vec3::<f32>()?;
+                        assert_eq!(sv[0][0], [0.5, 0.5, 0.5, 0.5]);
+                        assert_eq!(sv[0][3], [0.2, 0.3, 0.4, 0.5]);
+                        assert_eq!(sv[0][4], [0.5, 0.4, 0.3, 0.2]);
+                        for slot in 1..=2 {
+                            let rms =
+                                (sv[0][slot].iter().map(|x| x * x).sum::<f32>() / 4.0).sqrt();
+                            observed_slot_rms.push(rms);
+                        }
+                    }
+                    let base = vec![8.0f32, 0.0, 0.0, 0.0, 0.0, 8.0, 0.0, 0.0];
+                    let scale = if hop == 0 { 1.0 } else { 1.001 };
+                    let vals: Vec<f32> = base.into_iter().map(|x| x * scale).collect();
+                    Tensor::from_vec(vals, (1, 2, 4), &Device::Cpu)
+                },
+                |h| Ok(reg.project_hidden_to_embed(h, &lm_head, &embed)?.0),
+            )
+            .unwrap();
+        assert_eq!(easy_lens, vec![(0, 3), (1, 5)]);
+        assert_eq!(out_easy.dims(), &[1, 2, 4]);
+        assert!(m_easy.halted_early);
+        assert_eq!(m_easy.hops_executed, 2);
+        assert_eq!(m_easy.max_hops, 4);
+        assert_eq!(m_easy.halt_reason, crate::recurrence::HaltReason::Converged);
+        assert!((m_easy.compute_saved_ratio() - 0.5).abs() < 1e-6);
+        assert!(!observed_slot_rms.is_empty());
+        for rms in observed_slot_rms {
+            assert!((rms - 0.5).abs() < 1e-3, "expected RMS ~0.5, got {rms}");
+        }
+
+        // 2. Hard oscillating token: runs full 4 hops with strictly O(1) sequence length
+        //    (3, 5, 5, 5) and preserves RMS (~0.5) on every overwritten prefix slot.
+        let mut hard_lens = Vec::new();
+        let (_out_hard, m_hard) = loop_on
+            .run_with_prefix_register_adaptive(
+                &embed,
+                true,
+                &adaptive_cfg,
+                prompt.clone(),
+                None,
+                |hop, seq, _| {
+                    hard_lens.push((hop, seq.dims()[1]));
+                    if hop > 0 {
+                        let sv = seq.to_vec3::<f32>()?;
+                        for slot in 1..=2 {
+                            let rms =
+                                (sv[0][slot].iter().map(|x| x * x).sum::<f32>() / 4.0).sqrt();
+                            assert!(
+                                (rms - 0.5).abs() < 1e-3,
+                                "hop {hop} slot {slot} rms={rms}"
+                            );
+                        }
+                    }
+                    let mut v = vec![0.0f32; 8];
+                    v[hop % 4] = 8.0;
+                    v[4 + ((hop + 1) % 4)] = 8.0;
+                    Tensor::from_vec(v, (1, 2, 4), &Device::Cpu)
+                },
+                |h| Ok(reg.project_hidden_to_embed(h, &lm_head, &embed)?.0),
+            )
+            .unwrap();
+        assert_eq!(hard_lens, vec![(0, 3), (1, 5), (2, 5), (3, 5)]);
+        assert!(!m_hard.halted_early);
+        assert_eq!(m_hard.hops_executed, 4);
+        assert_eq!(
+            m_hard.halt_reason,
+            crate::recurrence::HaltReason::MaxHopsReached
+        );
+        assert_eq!(m_hard.compute_saved_ratio(), 0.0);
+
+        // 3. Rejects invalid adaptive_cfg fail-closed.
+        let bad_cfg = crate::recurrence::AdaptiveDepthConfig {
+            min_hops: 0,
+            ..adaptive_cfg
+        };
+        assert!(loop_on
+            .run_with_prefix_register_adaptive(
+                &embed,
+                true,
+                &bad_cfg,
+                prompt,
+                None,
+                |_, seq, _| Ok(seq.clone()),
+                |h| Ok(h.clone()),
+            )
+            .is_err());
     }
 }

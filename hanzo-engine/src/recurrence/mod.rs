@@ -23,6 +23,17 @@ use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::time::Instant;
 
+pub mod adaptive_depth;
+pub use adaptive_depth::{
+    run_with_prefix_register_adaptive, AdaptiveDepthConfig, AdaptiveDepthController,
+    AdaptiveDepthMetrics, AdaptiveDepthStats, ConvergenceSample, HaltReason, HopDecision,
+    LatentConvergenceGate, LoopKvCache, DEFAULT_ADAPTIVE_COSINE_THRESHOLD,
+    DEFAULT_ADAPTIVE_MAX_HOPS, DEFAULT_ADAPTIVE_MIN_HOPS, DEFAULT_ADAPTIVE_PATIENCE,
+    DEFAULT_ADAPTIVE_REL_DELTA_THRESHOLD, DEFAULT_ADAPTIVE_REQUIRE_BOTH, ENV_ADAPTIVE_COSINE,
+    ENV_ADAPTIVE_DEPTH, ENV_ADAPTIVE_MAX_HOPS, ENV_ADAPTIVE_MIN_HOPS, ENV_ADAPTIVE_REL_DELTA,
+    MAX_ADAPTIVE_HOPS,
+};
+
 /// Default relative L2 state shift (`||s_p - s_{p-1}|| / ||s_p||`) at or below which
 /// `passes="auto"` / `loop_mode="adaptive"` halts early.
 /// Overridable via `ENGINE_ZEN7_LOOP_EPSILON` or `ENGINE_ZEN7_AUTO_HALT_DELTA_RMS`.
@@ -3534,5 +3545,567 @@ mod tests {
             |h| Ok(h.clone())
         )
         .is_err());
+    }
+
+    #[test]
+    fn adaptive_depth_easy_contractive_step_halts_at_min_hops_with_savings() {
+        let cfg = AdaptiveDepthConfig {
+            enabled: true,
+            min_hops: 1,
+            max_hops: 4,
+            rel_delta_threshold: 0.02,
+            cosine_threshold: 0.995,
+            require_both: true,
+            patience: 1,
+        };
+        let mut ctrl = AdaptiveDepthController::new(cfg).unwrap();
+        let mut h = t(&[1.0, 2.0, -3.0, 4.0], &[1, 1, 4]);
+
+        for _ in 0..cfg.max_hops {
+            // Easy contractive step: 0.1% perturbation -> rel_delta ~ 0.001, cosine ~ 1.0.
+            let next = (&h * 1.001).unwrap();
+            let dec = ctrl.step(&h, &next).unwrap();
+            h = next;
+            if dec.should_halt {
+                assert!(dec.halted_early);
+                assert!(dec.converged);
+                assert_eq!(dec.halt_reason, Some(HaltReason::Converged));
+                break;
+            }
+        }
+        let metrics = ctrl.metrics();
+        assert_eq!(metrics.hops_executed, 1);
+        assert_eq!(metrics.max_hops, 4);
+        assert!(metrics.halted_early);
+        assert_eq!(metrics.halt_reason, HaltReason::Converged);
+        assert!(metrics.compute_saved_ratio() >= 0.5);
+        assert!((metrics.compute_saved_ratio() - 0.75).abs() < 1e-6);
+        assert!(metrics.last_rel_delta.unwrap() <= 0.02);
+        assert!(metrics.last_cosine_sim.unwrap() >= 0.995);
+
+        // With min_hops = 2 and max_hops = 4, halts at hop 2 with 50% savings.
+        let cfg2 = AdaptiveDepthConfig {
+            min_hops: 2,
+            ..cfg
+        };
+        let mut ctrl2 = AdaptiveDepthController::new(cfg2).unwrap();
+        let base = t(&[1.0, 2.0, -3.0, 4.0], &[1, 1, 4]);
+        let d1 = ctrl2.step(&base, &base).unwrap();
+        assert!(!d1.should_halt);
+        assert!(!d1.halted_early);
+        assert_eq!(d1.hop, 1);
+        let d2 = ctrl2.step(&base, &base).unwrap();
+        assert!(d2.should_halt);
+        assert!(d2.halted_early);
+        assert_eq!(d2.hop, 2);
+        let m2 = ctrl2.metrics();
+        assert_eq!(m2.hops_executed, 2);
+        assert!((m2.compute_saved_ratio() - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn adaptive_depth_hard_oscillating_step_runs_full_max_hops() {
+        let cfg = AdaptiveDepthConfig {
+            enabled: true,
+            min_hops: 1,
+            max_hops: 4,
+            rel_delta_threshold: 0.02,
+            cosine_threshold: 0.995,
+            require_both: true,
+            patience: 1,
+        };
+        let mut ctrl = AdaptiveDepthController::new(cfg).unwrap();
+        let mut h = t(&[1.0, 0.0, 0.0, 0.0], &[1, 1, 4]);
+
+        let mut hops = 0usize;
+        for hop in 0..cfg.max_hops {
+            // Hard oscillating orthogonal step: rotates across axes every hop.
+            let mut v = vec![0.0f32; 4];
+            v[(hop + 1) % 4] = 1.0;
+            let next = t(&v, &[1, 1, 4]);
+            let dec = ctrl.step(&h, &next).unwrap();
+            hops += 1;
+            h = next;
+            if dec.should_halt {
+                assert_eq!(hop + 1, cfg.max_hops);
+                assert!(!dec.halted_early);
+                assert_eq!(dec.halt_reason, Some(HaltReason::MaxHopsReached));
+                break;
+            }
+        }
+        assert_eq!(hops, 4);
+        let m = ctrl.metrics();
+        assert_eq!(m.hops_executed, 4);
+        assert!(!m.halted_early);
+        assert_eq!(m.halt_reason, HaltReason::MaxHopsReached);
+        assert_eq!(m.compute_saved_ratio(), 0.0);
+    }
+
+    #[test]
+    fn adaptive_depth_require_both_blocks_scale_only_false_early_exit() {
+        let cfg = AdaptiveDepthConfig {
+            enabled: true,
+            min_hops: 1,
+            max_hops: 4,
+            rel_delta_threshold: 0.02,
+            cosine_threshold: 0.995,
+            require_both: true,
+            patience: 1,
+        };
+        let mut ctrl = AdaptiveDepthController::new(cfg).unwrap();
+        let prev = [1.0f32, 2.0, -3.0, 4.0];
+        let scaled_2x: Vec<f32> = prev.iter().map(|&x| x * 2.0).collect();
+
+        // Pure 2x scale shift: cosine == 1.0, but rel_delta == 0.5 > 0.02 -> MUST NOT halt!
+        let dec = ctrl.step_slices(&prev, &scaled_2x);
+        assert!(!dec.should_halt);
+        assert!(!dec.halted_early);
+        assert!(!dec.converged);
+        assert!((dec.rel_delta.unwrap() - 0.5).abs() < 1e-5);
+        assert!((dec.cosine_sim.unwrap() - 1.0).abs() < 1e-5);
+
+        // With require_both = false, cosine == 1.0 alone triggers early exit.
+        let mut ctrl_or = AdaptiveDepthController::new(AdaptiveDepthConfig {
+            require_both: false,
+            ..cfg
+        })
+        .unwrap();
+        let dec_or = ctrl_or.step_slices(&prev, &scaled_2x);
+        assert!(dec_or.should_halt);
+        assert!(dec_or.halted_early);
+        assert!(dec_or.converged);
+    }
+
+    #[test]
+    fn adaptive_depth_patience_requires_consecutive_converged_hops() {
+        let cfg = AdaptiveDepthConfig {
+            enabled: true,
+            min_hops: 1,
+            max_hops: 5,
+            rel_delta_threshold: 0.02,
+            cosine_threshold: 0.995,
+            require_both: true,
+            patience: 2,
+        };
+        let mut ctrl = AdaptiveDepthController::new(cfg).unwrap();
+        let a = [1.0f32, 2.0, 3.0, 4.0];
+        let b = [4.0f32, -3.0, 2.0, -1.0];
+
+        // Hop 1: converged (streak = 1 < 2) -> continue.
+        let d1 = ctrl.step_slices(&a, &a);
+        assert!(!d1.should_halt);
+        assert_eq!(d1.consecutive_converged, 1);
+
+        // Hop 2: diverged -> streak resets to 0.
+        let d2 = ctrl.step_slices(&a, &b);
+        assert!(!d2.should_halt);
+        assert_eq!(d2.consecutive_converged, 0);
+
+        // Hop 3: converged (streak = 1 < 2) -> continue.
+        let d3 = ctrl.step_slices(&b, &b);
+        assert!(!d3.should_halt);
+        assert_eq!(d3.consecutive_converged, 1);
+
+        // Hop 4: converged (streak = 2 >= 2, hop 4 < 5) -> halt early!
+        let d4 = ctrl.step_slices(&b, &b);
+        assert!(d4.should_halt);
+        assert!(d4.halted_early);
+        assert_eq!(d4.consecutive_converged, 2);
+        assert_eq!(d4.halt_reason, Some(HaltReason::Converged));
+
+        let m = ctrl.metrics();
+        assert_eq!(m.hops_executed, 4);
+        assert!(m.halted_early);
+        assert!((m.compute_saved_ratio() - 0.2).abs() < 1e-6);
+    }
+
+    #[test]
+    fn adaptive_depth_non_finite_and_zero_norm_never_falsely_exit_early() {
+        let cfg = AdaptiveDepthConfig {
+            enabled: true,
+            min_hops: 1,
+            max_hops: 3,
+            rel_delta_threshold: 0.5,
+            cosine_threshold: 0.5,
+            require_both: false,
+            patience: 1,
+        };
+
+        let bad_cases: [(&str, [f32; 4], [f32; 4]); 4] = [
+            ("nan_prev", [f32::NAN, 1.0, 2.0, 3.0], [1.0, 1.0, 2.0, 3.0]),
+            ("nan_curr", [1.0, 1.0, 2.0, 3.0], [1.0, f32::NAN, 2.0, 3.0]),
+            (
+                "inf_curr",
+                [1.0, 1.0, 2.0, 3.0],
+                [1.0, f32::INFINITY, 2.0, 3.0],
+            ),
+            ("zero_norm", [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]),
+        ];
+
+        for (label, prev, curr) in bad_cases {
+            let mut ctrl = AdaptiveDepthController::new(cfg).unwrap();
+            for hop in 1..=cfg.max_hops {
+                let dec = ctrl.step_slices(&prev, &curr);
+                assert!(
+                    !dec.halted_early,
+                    "{label}: hop {hop} must never halt early"
+                );
+                assert!(!dec.converged, "{label}: hop {hop} must not mark converged");
+                assert_eq!(dec.halt_reason, Some(HaltReason::NonFiniteGuard));
+                assert_eq!(dec.should_halt, hop == cfg.max_hops);
+            }
+            let m = ctrl.metrics();
+            assert_eq!(m.hops_executed, cfg.max_hops);
+            assert!(!m.halted_early);
+            assert_eq!(m.halt_reason, HaltReason::NonFiniteGuard);
+            assert_eq!(m.compute_saved_ratio(), 0.0);
+        }
+    }
+
+    #[test]
+    fn adaptive_depth_config_validation_serde_autotune_and_env() {
+        // Serde deny_unknown_fields.
+        assert!(serde_json::from_str::<AdaptiveDepthConfig>(
+            r#"{"enabled": true, "bogus_key": 123}"#
+        )
+        .is_err());
+
+        // Autotune produces valid configs for compact and flagship shapes.
+        let compact = AdaptiveDepthConfig::autotune(24, 1024);
+        assert!(compact.validate().is_ok());
+        assert_eq!(compact.max_hops, 3);
+        let flagship = AdaptiveDepthConfig::autotune(40, 2048);
+        assert!(flagship.validate().is_ok());
+        assert_eq!(flagship.max_hops, 4);
+
+        // Invalid field rejections.
+        assert!(AdaptiveDepthConfig {
+            min_hops: 0,
+            ..Default::default()
+        }
+        .validate()
+        .is_err());
+        assert!(AdaptiveDepthConfig {
+            min_hops: 4,
+            max_hops: 2,
+            ..Default::default()
+        }
+        .validate()
+        .is_err());
+        assert!(AdaptiveDepthConfig {
+            max_hops: MAX_ADAPTIVE_HOPS + 1,
+            ..Default::default()
+        }
+        .validate()
+        .is_err());
+        assert!(AdaptiveDepthConfig {
+            patience: 0,
+            ..Default::default()
+        }
+        .validate()
+        .is_err());
+
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.01, 1.01] {
+            assert!(AdaptiveDepthConfig {
+                rel_delta_threshold: bad,
+                ..Default::default()
+            }
+            .validate()
+            .is_err());
+        }
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1.01, 1.01] {
+            assert!(AdaptiveDepthConfig {
+                cosine_threshold: bad,
+                ..Default::default()
+            }
+            .validate()
+            .is_err());
+        }
+
+        // Strict env lookup & validation.
+        let env_default =
+            AdaptiveDepthConfig::from_lookup_or_autotune(&env_lookup(&[]), 40, 2048).unwrap();
+        assert!(!env_default.enabled);
+        assert_eq!(env_default.max_hops, 4);
+
+        let env_valid = AdaptiveDepthConfig::from_lookup_or_autotune(
+            &env_lookup(&[
+                (ENV_ADAPTIVE_DEPTH, "1"),
+                (ENV_ADAPTIVE_MIN_HOPS, "2"),
+                (ENV_ADAPTIVE_MAX_HOPS, "6"),
+                (ENV_ADAPTIVE_REL_DELTA, "0.015"),
+                (ENV_ADAPTIVE_COSINE, "0.998"),
+            ]),
+            40,
+            2048,
+        )
+        .unwrap();
+        assert!(env_valid.enabled);
+        assert_eq!(env_valid.min_hops, 2);
+        assert_eq!(env_valid.max_hops, 6);
+        assert!((env_valid.rel_delta_threshold - 0.015).abs() < 1e-6);
+        assert!((env_valid.cosine_threshold - 0.998).abs() < 1e-6);
+
+        // Reject NaN/Inf/out-of-range env values.
+        assert!(AdaptiveDepthConfig::from_lookup_or_autotune(
+            &env_lookup(&[(ENV_ADAPTIVE_REL_DELTA, "NaN")]),
+            40,
+            2048
+        )
+        .is_err());
+        assert!(AdaptiveDepthConfig::from_lookup_or_autotune(
+            &env_lookup(&[(ENV_ADAPTIVE_COSINE, "inf")]),
+            40,
+            2048
+        )
+        .is_err());
+        assert!(AdaptiveDepthConfig::from_lookup_or_autotune(
+            &env_lookup(&[(ENV_ADAPTIVE_MAX_HOPS, "64")]),
+            40,
+            2048
+        )
+        .is_err());
+        assert!(AdaptiveDepthConfig::from_lookup_or_autotune(
+            &env_lookup(&[(ENV_ADAPTIVE_MIN_HOPS, "0")]),
+            40,
+            2048
+        )
+        .is_err());
+        assert!(AdaptiveDepthConfig::from_lookup_or_autotune(
+            &env_lookup(&[(ENV_ADAPTIVE_DEPTH, "maybe")]),
+            40,
+            2048
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn adaptive_depth_stats_and_prefix_register_adaptive_execution() {
+        let mut stats = AdaptiveDepthStats::new();
+        assert_eq!(stats.avg_hops(), 0.0);
+        assert_eq!(stats.early_exit_rate(), 0.0);
+        assert_eq!(stats.compute_saved_pct(), 0.0);
+
+        stats.record(&AdaptiveDepthMetrics {
+            hops_executed: 1,
+            max_hops: 4,
+            halted_early: true,
+            halt_reason: HaltReason::Converged,
+            last_rel_delta: Some(0.005),
+            last_cosine_sim: Some(0.9999),
+        });
+        stats.record(&AdaptiveDepthMetrics {
+            hops_executed: 4,
+            max_hops: 4,
+            halted_early: false,
+            halt_reason: HaltReason::MaxHopsReached,
+            last_rel_delta: Some(0.25),
+            last_cosine_sim: Some(0.70),
+        });
+        stats.record(&AdaptiveDepthMetrics {
+            hops_executed: 1,
+            max_hops: 4,
+            halted_early: true,
+            halt_reason: HaltReason::Converged,
+            last_rel_delta: Some(0.001),
+            last_cosine_sim: Some(1.0),
+        });
+        assert_eq!(stats.tokens, 3);
+        assert_eq!(stats.total_hops, 6);
+        assert_eq!(stats.early_exits, 2);
+        assert!((stats.avg_hops() - 2.0).abs() < 1e-5);
+        assert!((stats.early_exit_rate() - (2.0 / 3.0)).abs() < 1e-5);
+        assert!((stats.compute_saved_pct() - 50.0).abs() < 1e-4);
+
+        // End-to-end run_with_prefix_register_adaptive: easy vs hard + fixed depth.
+        let embed = t(
+            &[
+                1.0, 0.0, 0.0, 0.0, //
+                0.0, 1.0, 0.0, 0.0, //
+                0.0, 0.0, 1.0, 0.0, //
+                0.0, 0.0, 0.0, 1.0, //
+            ],
+            &[4, 4],
+        );
+        let lm_head = (&embed * 10.0).unwrap();
+        let reg = PrefixRegister::new(
+            PrefixRegisterConfig {
+                slots: 2,
+                top_k: 4,
+                tau: 0.85,
+                bos_count: 1,
+                match_embed_rms: true,
+                ..Default::default()
+            },
+            &embed,
+        )
+        .unwrap();
+        let prompt = t(
+            &[
+                0.5, 0.5, 0.5, 0.5, // BOS
+                0.2, 0.3, 0.4, 0.5, // x2
+                0.5, 0.4, 0.3, 0.2, // x3
+            ],
+            &[1, 3, 4],
+        );
+
+        let cfg_on = AdaptiveDepthConfig {
+            enabled: true,
+            min_hops: 1,
+            max_hops: 4,
+            rel_delta_threshold: 0.02,
+            cosine_threshold: 0.995,
+            require_both: true,
+            patience: 1,
+        };
+
+        // Easy token: contractive hop 0 halts immediately at hop 1 (0.75 compute saved).
+        let mut easy_calls = 0usize;
+        let (out_easy, m_easy) = run_with_prefix_register_adaptive(
+            &reg,
+            &cfg_on,
+            prompt.clone(),
+            None,
+            |_hop, seq, _| {
+                easy_calls += 1;
+                seq * 1.001
+            },
+            |h| Ok(reg.project_hidden_to_embed(&h.narrow(1, 0, 2)?, &lm_head, &embed)?.0),
+        )
+        .unwrap();
+        assert_eq!(easy_calls, 1);
+        assert_eq!(out_easy.dims(), &[1, 3, 4]);
+        assert!(m_easy.halted_early);
+        assert_eq!(m_easy.hops_executed, 1);
+        assert_eq!(m_easy.halt_reason, HaltReason::Converged);
+        assert!((m_easy.compute_saved_ratio() - 0.75).abs() < 1e-6);
+
+        // Fixed depth (enabled = false): runs full max_hops at O(1) length (3, 5, 5, 5).
+        let cfg_fixed = AdaptiveDepthConfig {
+            enabled: false,
+            ..cfg_on
+        };
+        let mut seq_lens = Vec::new();
+        let (_out_fixed, m_fixed) = run_with_prefix_register_adaptive(
+            &reg,
+            &cfg_fixed,
+            prompt,
+            None,
+            |_hop, seq, _| {
+                seq_lens.push(seq.dims()[1]);
+                Ok(seq.clone())
+            },
+            |h| Ok(reg.project_hidden_to_embed(&h.narrow(1, 0, 2)?, &lm_head, &embed)?.0),
+        )
+        .unwrap();
+        assert_eq!(seq_lens, vec![3, 5, 5, 5]);
+        assert_eq!(m_fixed.hops_executed, 4);
+        assert!(!m_fixed.halted_early);
+        assert_eq!(m_fixed.halt_reason, HaltReason::FixedDepth);
+        assert_eq!(m_fixed.compute_saved_ratio(), 0.0);
+    }
+
+    #[test]
+    fn loop_kv_cache_isolates_consecutive_loop_indices_without_collision() {
+        let mut cache = LoopKvCache::new();
+        assert!(cache.is_empty());
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.seq_len(0, 12), 0);
+
+        // Pass 0, layer 12: append 2 tokens then 1 token -> total seq_len = 3.
+        let k0_a = t(&[1.0, 2.0, 3.0, 4.0], &[1, 1, 2, 2]);
+        let v0_a = t(&[10.0, 20.0, 30.0, 40.0], &[1, 1, 2, 2]);
+        let (k0, v0) = cache.update(0, 12, k0_a, v0_a).unwrap();
+        assert_eq!(k0.dims(), &[1, 1, 2, 2]);
+        assert_eq!(v0.dims(), &[1, 1, 2, 2]);
+        assert_eq!(cache.seq_len(0, 12), 2);
+        assert_eq!(cache.seq_len(1, 12), 0);
+
+        // Pass 1, SAME layer 12: distinct values and length 1 -> must NOT collide with (0, 12).
+        let k1_a = t(&[99.0, 98.0], &[1, 1, 1, 2]);
+        let v1_a = t(&[-1.0, -2.0], &[1, 1, 1, 2]);
+        let (k1, v1) = cache.update(1, 12, k1_a, v1_a).unwrap();
+        assert_eq!(k1.dims(), &[1, 1, 1, 2]);
+        assert_eq!(v1.dims(), &[1, 1, 1, 2]);
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.seq_len(0, 12), 2);
+        assert_eq!(cache.seq_len(1, 12), 1);
+
+        // Append another token to pass 0, layer 12 -> seq_len(0, 12) = 3 while (1, 12) stays 1.
+        let k0_b = t(&[5.0, 6.0], &[1, 1, 1, 2]);
+        let v0_b = t(&[50.0, 60.0], &[1, 1, 1, 2]);
+        let (k0_full, v0_full) = cache.update(0, 12, k0_b, v0_b).unwrap();
+        assert_eq!(k0_full.dims(), &[1, 1, 3, 2]);
+        assert_eq!(
+            k0_full.flatten_all().unwrap().to_vec1::<f32>().unwrap(),
+            vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+        );
+        assert_eq!(
+            v0_full.flatten_all().unwrap().to_vec1::<f32>().unwrap(),
+            vec![10.0, 20.0, 30.0, 40.0, 50.0, 60.0]
+        );
+        assert_eq!(cache.seq_len(0, 12), 3);
+        assert_eq!(cache.seq_len(1, 12), 1);
+        let (k1_ref, v1_ref) = cache.get(1, 12).unwrap();
+        assert_eq!(
+            k1_ref.flatten_all().unwrap().to_vec1::<f32>().unwrap(),
+            vec![99.0, 98.0]
+        );
+        assert_eq!(
+            v1_ref.flatten_all().unwrap().to_vec1::<f32>().unwrap(),
+            vec![-1.0, -2.0]
+        );
+
+        // Rank < 2 or mismatched k/v seq lengths are rejected fail-closed.
+        let bad_1d = t(&[1.0, 2.0], &[2]);
+        assert!(cache.update(0, 13, bad_1d.clone(), bad_1d).is_err());
+        let k_mismatch = t(&[1.0; 4], &[1, 1, 2, 2]);
+        let v_mismatch = t(&[1.0; 2], &[1, 1, 1, 2]);
+        assert!(cache.update(0, 13, k_mismatch, v_mismatch).is_err());
+    }
+
+    #[test]
+    fn loop_kv_cache_crop_and_reset_truncate_and_clear_cleanly() {
+        let mut cache = LoopKvCache::new();
+        let k0 = t(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0], &[1, 1, 4, 2]);
+        let v0 = t(&[10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0], &[1, 1, 4, 2]);
+        cache.update(0, 5, k0, v0).unwrap();
+        let k1 = t(&[9.0, 10.0, 11.0, 12.0], &[1, 1, 2, 2]);
+        let v1 = t(&[90.0, 100.0, 110.0, 120.0], &[1, 1, 2, 2]);
+        cache.update(1, 5, k1, v1).unwrap();
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.seq_len(0, 5), 4);
+        assert_eq!(cache.seq_len(1, 5), 2);
+
+        // Crop to max_len = 2: (0, 5) truncates from 4 -> 2 preserving prefix; (1, 5) stays 2.
+        cache.crop(2).unwrap();
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.seq_len(0, 5), 2);
+        assert_eq!(cache.seq_len(1, 5), 2);
+        let (k0_c, v0_c) = cache.get(0, 5).unwrap();
+        assert_eq!(
+            k0_c.flatten_all().unwrap().to_vec1::<f32>().unwrap(),
+            vec![1.0, 2.0, 3.0, 4.0]
+        );
+        assert_eq!(
+            v0_c.flatten_all().unwrap().to_vec1::<f32>().unwrap(),
+            vec![10.0, 20.0, 30.0, 40.0]
+        );
+
+        // Crop to max_len = 0 clears all cached entries cleanly.
+        cache.crop(0).unwrap();
+        assert!(cache.is_empty());
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.seq_len(0, 5), 0);
+
+        // Populate and verify reset() clears completely.
+        let k2 = t(&[1.0, 2.0], &[1, 1, 1, 2]);
+        let v2 = t(&[3.0, 4.0], &[1, 1, 1, 2]);
+        cache.update(2, 7, k2, v2).unwrap();
+        assert_eq!(cache.len(), 1);
+        cache.reset();
+        assert!(cache.is_empty());
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.seq_len(2, 7), 0);
     }
 }

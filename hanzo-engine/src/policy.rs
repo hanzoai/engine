@@ -65,9 +65,31 @@ pub struct InferencePolicy {
     /// Continuous reasoning-effort gate (`[0.0, 1.0]`) scaling dynamic reasoning token budgets.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort_gate: Option<f32>,
+    /// Optional first-principles adaptive test-time depth controller configuration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adaptive_depth_config: Option<crate::recurrence::AdaptiveDepthConfig>,
 }
 
 impl InferencePolicy {
+    /// Builder helper attaching an [`crate::recurrence::AdaptiveDepthConfig`] to this policy.
+    #[inline]
+    pub const fn with_adaptive_depth_config(
+        mut self,
+        config: crate::recurrence::AdaptiveDepthConfig,
+    ) -> Self {
+        self.adaptive_depth_config = Some(config);
+        self
+    }
+
+    /// Build a validated [`crate::recurrence::AdaptiveDepthController`] when
+    /// `adaptive_depth_config` is configured on this policy.
+    pub fn adaptive_depth_controller(
+        &self,
+    ) -> Option<Result<crate::recurrence::AdaptiveDepthController, String>> {
+        self.adaptive_depth_config
+            .map(crate::recurrence::AdaptiveDepthController::new)
+    }
+
     /// Validate every configured knob, rejecting `NaN`, `Inf`, and out-of-range values.
     pub fn validate(&self) -> Result<Self, String> {
         if let Some(passes) = self.loop_passes {
@@ -105,6 +127,10 @@ impl InferencePolicy {
                 ));
             }
         }
+        if let Some(ref cfg) = self.adaptive_depth_config {
+            cfg.validate()
+                .map_err(|e| format!("inference_policy.adaptive_depth_config: {e}"))?;
+        }
         Ok(*self)
     }
 
@@ -132,6 +158,10 @@ impl InferencePolicy {
                 Some(v) => Some(v),
                 None => defaults.effort_gate,
             },
+            adaptive_depth_config: match self.adaptive_depth_config {
+                Some(v) => Some(v),
+                None => defaults.adaptive_depth_config,
+            },
         }
     }
 
@@ -151,6 +181,7 @@ impl InferencePolicy {
             && self.qsa_top_k.is_none()
             && self.active_router_temp().is_none()
             && self.effort_gate.is_none()
+            && self.adaptive_depth_config.is_none()
     }
 
     /// Scale MoE router logits in place (`logits[i] /= router_temp`).
@@ -271,16 +302,17 @@ impl InferencePolicy {
     }
 
     /// Deterministic prefix-cache partition tag for knobs that alter KV/hidden trajectories
-    /// (`router_temp`, `qsa_top_k`, `early_halt_rms`). Returns `None` when none are active so
-    /// default requests share prefix cache with zero change.
+    /// (`router_temp`, `qsa_top_k`, `early_halt_rms`, enabled `adaptive_depth_config`). Returns
+    /// `None` when none are active so default requests share prefix cache with zero change.
     pub fn cache_salt_tag(&self) -> Option<String> {
         let rt = self.active_router_temp();
         let qk = self.qsa_top_k;
         let eh = self.early_halt_rms;
-        if rt.is_none() && qk.is_none() && eh.is_none() {
+        let ad = self.adaptive_depth_config.filter(|c| c.enabled);
+        if rt.is_none() && qk.is_none() && eh.is_none() && ad.is_none() {
             return None;
         }
-        let mut parts = Vec::with_capacity(3);
+        let mut parts = Vec::with_capacity(4);
         if let Some(t) = rt {
             parts.push(format!("rt={}", t.to_bits()));
         }
@@ -289,6 +321,17 @@ impl InferencePolicy {
         }
         if let Some(e) = eh {
             parts.push(format!("eh={}", e.to_bits()));
+        }
+        if let Some(cfg) = ad {
+            parts.push(format!(
+                "ad={}-{}-{}-{}-{}-{}",
+                cfg.min_hops,
+                cfg.max_hops,
+                cfg.rel_delta_threshold.to_bits(),
+                cfg.cosine_threshold.to_bits(),
+                u8::from(cfg.require_both),
+                cfg.patience,
+            ));
         }
         Some(format!("policy:{}", parts.join(",")))
     }
@@ -595,6 +638,7 @@ thread_local! {
         qsa_top_k: None,
         router_temp: None,
         effort_gate: None,
+        adaptive_depth_config: None,
     }) };
 }
 
@@ -688,6 +732,18 @@ pub fn active_early_halt_rms() -> Option<f32> {
     default_inference_policy().early_halt_rms
 }
 
+/// Fast-path lookup for active [`crate::recurrence::AdaptiveDepthConfig`] (`None` when default).
+#[inline]
+pub fn active_adaptive_depth_config() -> Option<crate::recurrence::AdaptiveDepthConfig> {
+    if STEP_POLICY_ACTIVE.with(Cell::get) {
+        return STEP_POLICY.with(Cell::get).adaptive_depth_config;
+    }
+    if !HAS_DEFAULT_POLICY.load(Ordering::Acquire) {
+        return None;
+    }
+    default_inference_policy().adaptive_depth_config
+}
+
 /// Fast-path tensor scaling using the currently active step/server `router_temp`.
 /// Returns `None` when identity (`router_temp` is `None` or `1.0`), avoiding even cloning.
 #[inline]
@@ -715,6 +771,7 @@ mod tests {
             qsa_top_k: Some(2048),
             router_temp: Some(0.85),
             effort_gate: Some(0.75),
+            adaptive_depth_config: None,
         };
         assert!(!full.is_default());
         assert_eq!(full.validate().unwrap(), full);
@@ -1123,5 +1180,57 @@ mod tests {
             max_w(&w_soft) < max_w(&w_def),
             "temp>1 softens top-1 MoE weight"
         );
+    }
+
+    #[test]
+    fn inference_policy_adaptive_depth_builder_validation_merge_and_step_scope() {
+        let cfg = crate::recurrence::AdaptiveDepthConfig {
+            enabled: true,
+            min_hops: 1,
+            max_hops: 4,
+            rel_delta_threshold: 0.02,
+            cosine_threshold: 0.995,
+            require_both: true,
+            patience: 1,
+        };
+        let policy = InferencePolicy::default().with_adaptive_depth_config(cfg);
+        assert!(!policy.is_default());
+        assert_eq!(policy.validate().unwrap(), policy);
+        assert_eq!(policy.adaptive_depth_config, Some(cfg));
+        assert!(policy.adaptive_depth_controller().unwrap().is_ok());
+        assert!(policy
+            .cache_salt_tag()
+            .as_deref()
+            .is_some_and(|t| t.contains("ad=1-4-")));
+
+        // Merge prefers explicit request config over defaults and falls back when None.
+        let merged = InferencePolicy::default().merge_with_default(&policy);
+        assert_eq!(merged.adaptive_depth_config, Some(cfg));
+
+        // Thread-local step scope surfaces active_adaptive_depth_config and restores on drop.
+        clear_default_inference_policy();
+        assert!(active_adaptive_depth_config().is_none());
+        {
+            let _g = enter_step_policy(policy);
+            assert_eq!(active_adaptive_depth_config(), Some(cfg));
+        }
+        assert!(active_adaptive_depth_config().is_none());
+
+        // Validation rejects invalid AdaptiveDepthConfig embedded in InferencePolicy.
+        let bad = InferencePolicy::default().with_adaptive_depth_config(
+            crate::recurrence::AdaptiveDepthConfig {
+                min_hops: 0,
+                ..cfg
+            },
+        );
+        assert!(bad.validate().is_err());
+
+        let bad_nan = InferencePolicy::default().with_adaptive_depth_config(
+            crate::recurrence::AdaptiveDepthConfig {
+                rel_delta_threshold: f32::NAN,
+                ..cfg
+            },
+        );
+        assert!(bad_nan.validate().is_err());
     }
 }
