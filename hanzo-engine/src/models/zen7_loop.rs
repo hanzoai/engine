@@ -641,7 +641,6 @@ impl Zen7Loop {
     }
 
     /// Checkpoint-configured [`PrefixRegisterConfig`], when present in `config.json["zen7_loop"]`.
-    #[allow(dead_code)]
     pub fn prefix_register_config(&self) -> Option<&PrefixRegisterConfig> {
         self.cfg.prefix_register.as_ref()
     }
@@ -649,7 +648,6 @@ impl Zen7Loop {
     /// Resolve the active [`PrefixRegisterConfig`] for this loop checkpoint, preferring explicit
     /// checkpoint settings and otherwise autotuning from model hidden width, vocabulary size, and
     /// trained pass depth.
-    #[allow(dead_code)]
     pub fn resolved_prefix_register(
         &self,
         vocab_size: usize,
@@ -667,7 +665,6 @@ impl Zen7Loop {
 
     /// Return the active [`PrefixRegisterConfig`] when enabled by the checkpoint or by
     /// `ENGINE_PREFIX_REGISTER=1` (default-OFF `None` for legacy checkpoints).
-    #[allow(dead_code)]
     pub fn active_prefix_register(
         &self,
         vocab_size: usize,
@@ -681,6 +678,56 @@ impl Zen7Loop {
             vocab_size,
             self.cfg.num_passes,
             is_hybrid_recurrent,
+        )
+    }
+
+    /// Execute `hops` compositional recurrent passes over `prompt_embeds` using this loop's
+    /// active [`crate::recurrence::PrefixRegister`] configuration (checkpoint config or
+    /// `ENGINE_PREFIX_REGISTER=1` autotune). When the prefix register is disabled, runs a single
+    /// direct pass (`hop = 0`) and returns empty slot history for bit-exact baseline behavior.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_with_prefix_register(
+        &self,
+        embed_weight: &Tensor,
+        is_hybrid_recurrent: bool,
+        hops: usize,
+        prompt_embeds: Tensor,
+        attention_mask: Option<Tensor>,
+        mut run_pass: impl FnMut(usize, &Tensor, Option<&Tensor>) -> Result<Tensor>,
+        project_slots: impl FnMut(&Tensor) -> Result<Tensor>,
+    ) -> Result<(Tensor, Vec<Tensor>)> {
+        if hops == 0 {
+            hanzo_ml::bail!("Zen7Loop::run_with_prefix_register requires hops >= 1");
+        }
+        let (vocab_size, _) = embed_weight.dims2()?;
+        let Some(cfg) = self.active_prefix_register(vocab_size, is_hybrid_recurrent) else {
+            let (b, t, d) = prompt_embeds.dims3()?;
+            if b == 0 || t == 0 || d == 0 {
+                hanzo_ml::bail!(
+                    "Zen7Loop::run_with_prefix_register requires non-empty 3D prompt_embeds [B, T, D], got {:?}",
+                    prompt_embeds.dims()
+                );
+            }
+            if let Some(ref mask) = attention_mask {
+                let (mb, mt) = mask.dims2()?;
+                if mb != b || mt != t {
+                    hanzo_ml::bail!(
+                        "attention_mask shape {:?} does not match ({b}, {t})",
+                        mask.dims()
+                    );
+                }
+            }
+            let out = run_pass(0, &prompt_embeds, attention_mask.as_ref())?;
+            return Ok((out, Vec::new()));
+        };
+        let register = crate::recurrence::PrefixRegister::new(cfg, embed_weight)?;
+        crate::recurrence::run_with_prefix_register(
+            &register,
+            hops,
+            prompt_embeds,
+            attention_mask,
+            run_pass,
+            project_slots,
         )
     }
 
@@ -2185,5 +2232,126 @@ pub(crate) mod tests {
         let loaded_explicit =
             Zen7Loop::load(&weights_path, &explicit_cfg, shape, &Device::Cpu).unwrap();
         assert_eq!(loaded_explicit.resolved_prefix_register(151_936, true).slots, 6);
+    }
+
+    #[test]
+    fn zen7_loop_run_with_prefix_register_executes_multihop_and_falls_back_when_disabled() {
+        let shape = small();
+        let embed = Tensor::from_vec(
+            vec![
+                1.0f32, 0.0, 0.0, 0.0, // rms = 0.5
+                0.0, 1.0, 0.0, 0.0, //
+                0.0, 0.0, 1.0, 0.0, //
+                0.0, 0.0, 0.0, 1.0, //
+            ],
+            (4, 4),
+            &Device::Cpu,
+        )
+        .unwrap();
+        let lm_head = Tensor::from_vec(
+            vec![
+                12.0f32, 0.0, 0.0, 0.0, //
+                0.0, 12.0, 0.0, 0.0, //
+                0.0, 0.0, 12.0, 0.0, //
+                0.0, 0.0, 0.0, 12.0, //
+            ],
+            (4, 4),
+            &Device::Cpu,
+        )
+        .unwrap();
+        let prompt = Tensor::from_vec(
+            vec![
+                0.5f32, 0.5, 0.5, 0.5, // BOS
+                0.2, 0.3, 0.4, 0.5, // x2
+                0.5, 0.4, 0.3, 0.2, // x3
+            ],
+            (1, 3, 4),
+            &Device::Cpu,
+        )
+        .unwrap();
+
+        let mut cfg_on = cfg(3, (1, 4), &[2]);
+        cfg_on.prefix_register = Some(PrefixRegisterConfig {
+            slots: 2,
+            top_k: 4,
+            tau: 0.85,
+            bos_count: 1,
+            match_embed_rms: true,
+            ..Default::default()
+        });
+        let loop_on = load(&cfg_on, &file(&cfg_on, &shape, false)).unwrap();
+        let reg =
+            crate::recurrence::PrefixRegister::new(cfg_on.prefix_register.clone().unwrap(), &embed)
+                .unwrap();
+
+        let mut lens = Vec::new();
+        let (out_on, hist_on) = loop_on
+            .run_with_prefix_register(
+                &embed,
+                true,
+                3,
+                prompt.clone(),
+                None,
+                |hop, seq, _| {
+                    lens.push((hop, seq.dims()[1]));
+                    if hop > 0 {
+                        let sv = seq.to_vec3::<f32>()?;
+                        assert_eq!(sv[0][0], [0.5, 0.5, 0.5, 0.5]);
+                        assert_eq!(sv[0][3], [0.2, 0.3, 0.4, 0.5]);
+                        assert_eq!(sv[0][4], [0.5, 0.4, 0.3, 0.2]);
+                    }
+                    let mut v = vec![0.0f32; 8];
+                    v[hop % 4] = 8.0;
+                    v[4 + ((hop + 1) % 4)] = 8.0;
+                    Tensor::from_vec(v, (1, 2, 4), &Device::Cpu)
+                },
+                |h| Ok(reg.project_hidden_to_embed(h, &lm_head, &embed)?.0),
+            )
+            .unwrap();
+        assert_eq!(lens, vec![(0, 3), (1, 5), (2, 5)]);
+        assert_eq!(out_on.dims(), &[1, 2, 4]);
+        assert_eq!(hist_on.len(), 2);
+        for slots in &hist_on {
+            for row in &slots.to_vec3::<f32>().unwrap()[0] {
+                let rms = (row.iter().map(|x| x * x).sum::<f32>() / 4.0).sqrt();
+                assert!((rms - 0.5).abs() < 1e-3, "expected RMS ~0.5, got {rms}");
+            }
+        }
+
+        // Without checkpoint prefix_register (and env unset), falls back directly to 1 pass.
+        if std::env::var_os(crate::recurrence::ENV_PREFIX_REGISTER).is_none() {
+            let cfg_off = cfg(3, (1, 4), &[2]);
+            let loop_off = load(&cfg_off, &file(&cfg_off, &shape, false)).unwrap();
+            let mut off_calls = 0usize;
+            let (out_off, hist_off) = loop_off
+                .run_with_prefix_register(
+                    &embed,
+                    true,
+                    3,
+                    prompt.clone(),
+                    None,
+                    |hop, seq, _| {
+                        off_calls += 1;
+                        assert_eq!(hop, 0);
+                        Ok(seq.clone())
+                    },
+                    |h| Ok(h.clone()),
+                )
+                .unwrap();
+            assert_eq!(off_calls, 1);
+            assert_eq!(out_off.dims(), &[1, 3, 4]);
+            assert!(hist_off.is_empty());
+        }
+        assert!(loop_on
+            .run_with_prefix_register(
+                &embed,
+                true,
+                0,
+                prompt,
+                None,
+                |_, seq, _| Ok(seq.clone()),
+                |h| Ok(h.clone()),
+            )
+            .is_err());
     }
 }

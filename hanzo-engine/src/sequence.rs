@@ -650,6 +650,9 @@ pub struct Sequence {
     // Unified reasoning parser (think tags, channel tags, or Harmony)
     reasoning_parser: Option<Box<dyn ReasoningParser>>,
     reasoning_mode: Option<ReasoningMode>,
+    /// Optional per-sequence repetition/reasoning-budget halt guard (default `None` unless enabled
+    /// via `ENGINE_PREFIX_REGISTER`, `ENGINE_REASONING_BUDGET`, or `ENGINE_REPETITION_NGRAM`).
+    reasoning_guard: Option<crate::recurrence::RepetitionHaltGuard>,
 
     /// The request's own RNG when it carried a seed; `None` draws from the engine's shared RNG.
     rng: Option<Arc<std::sync::Mutex<Isaac64Rng>>>,
@@ -793,6 +796,7 @@ impl Sequence {
             step_start_instant: None,
             reasoning_parser: None,
             reasoning_mode: None,
+            reasoning_guard: crate::recurrence::reasoning_guard_from_env(),
             rng: None,
             seed: None,
             constraint_sha256: None,
@@ -1349,7 +1353,30 @@ impl Sequence {
             self.last_completion_bytes_len = bytes.len();
             self.commit(&bytes);
         }
-        if is_done.is_some() && stop.is_none() {
+        let mut guard_halted = false;
+        if stop.is_none() && is_done.is_none() {
+            if let Some(guard) = self.reasoning_guard.as_mut() {
+                let action = guard.observe(tok.token);
+                if matches!(
+                    action,
+                    crate::recurrence::ReasoningBudgetAction::HaltRepetition
+                        | crate::recurrence::ReasoningBudgetAction::HaltBudget
+                ) {
+                    let reason = StopReason::Length(generated + 1);
+                    tracing::debug!(
+                        seq_id = self.id,
+                        generated = generated + 1,
+                        ?action,
+                        "reasoning guard halted sequence"
+                    );
+                    stop = Some(reason);
+                    self.last_is_done = Some(reason);
+                    self.set_state(SequenceState::Done(reason));
+                    guard_halted = true;
+                }
+            }
+        }
+        if (is_done.is_some() && stop.is_none()) || guard_halted {
             self.release_held();
         }
 
@@ -2042,6 +2069,16 @@ impl Sequence {
     pub fn enable_reasoning(&mut self, mode: ReasoningMode, parser: Box<dyn ReasoningParser>) {
         self.reasoning_parser = Some(parser);
         self.reasoning_mode = Some(mode);
+    }
+
+    /// Override or clear the per-sequence repetition/reasoning-budget halt guard.
+    pub fn set_reasoning_guard(&mut self, guard: Option<crate::recurrence::RepetitionHaltGuard>) {
+        self.reasoning_guard = guard;
+    }
+
+    /// Borrow the active per-sequence repetition/reasoning-budget halt guard, if any.
+    pub fn reasoning_guard(&self) -> Option<&crate::recurrence::RepetitionHaltGuard> {
+        self.reasoning_guard.as_ref()
     }
 
     /// Check if this sequence is in Harmony mode
@@ -3447,5 +3484,67 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(rx.try_recv(), Ok(Response::CompletionDone(_))));
+    }
+
+    #[test]
+    fn reasoning_guard_halts_repeating_cycle_and_budget_while_none_is_untouched() {
+        // Default sequence has no guard unless env opt-in is set; explicitly clear for isolation.
+        let mut untouched = test_sequence(vec![1, 2], None);
+        untouched.set_reasoning_guard(None);
+        untouched.set_state(SequenceState::RunningCompletion);
+        for _ in 0..4 {
+            for tok in [10u32, 11, 12] {
+                assert_eq!(push(&mut untouched, tok, "x"), None);
+            }
+        }
+        assert_eq!(untouched.getstate(), SequenceState::RunningCompletion);
+        assert!(!untouched.is_finished_paged_attn());
+        assert_eq!(untouched.get_toks().len(), 14);
+
+        // Repeating 3-token cycle triggers HaltRepetition on second full occurrence,
+        // marks the sequence Done(StopReason::Length(n)), and flushes held stop-string bytes.
+        let mut guarded = test_sequence(vec![1, 2], None);
+        guarded.stop_strings = vec!["END".to_string()];
+        guarded.set_state(SequenceState::RunningCompletion);
+        guarded.set_reasoning_guard(Some(crate::recurrence::RepetitionHaltGuard::new(64, 3, 2)));
+        for (tok, txt) in [
+            (10, "a"),
+            (11, "b"),
+            (12, "c"),
+            (13, "d"),
+            (10, "e"),
+            (11, "E"),
+        ] {
+            assert_eq!(push(&mut guarded, tok, txt), None);
+        }
+        assert_eq!(completion(&guarded), "abcde");
+        let stop = push(&mut guarded, 12, "N");
+        assert_eq!(stop, Some(StopReason::Length(7)));
+        assert_eq!(guarded.getstate(), SequenceState::Done(StopReason::Length(7)));
+        assert!(guarded.is_finished_paged_attn());
+        assert_eq!(guarded.last_is_done, Some(StopReason::Length(7)));
+        assert_eq!(completion(&guarded), "abcdeEN");
+
+        // Budget guard halts at exact step count without overriding EOS or stop strings.
+        let mut budgeted = test_sequence(vec![1], None);
+        budgeted.set_state(SequenceState::RunningCompletion);
+        budgeted.set_reasoning_guard(Some(crate::recurrence::RepetitionHaltGuard::new(3, 0, 2)));
+        assert_eq!(push(&mut budgeted, 20, "1"), None);
+        assert_eq!(push(&mut budgeted, 21, "2"), None);
+        assert_eq!(push(&mut budgeted, 22, "3"), Some(StopReason::Length(3)));
+        assert_eq!(budgeted.getstate(), SequenceState::Done(StopReason::Length(3)));
+
+        let mut eos_first = test_sequence(vec![1], None);
+        eos_first.set_reasoning_guard(Some(crate::recurrence::RepetitionHaltGuard::new(1, 0, 2)));
+        assert_eq!(push_done(&mut eos_first, 2, "", Some(StopReason::Eos)), None);
+        assert_eq!(eos_first.last_is_done, Some(StopReason::Eos));
+
+        let mut stop_str_first = test_sequence(vec![1], None);
+        stop_str_first.stop_strings = vec!["STOP".to_string()];
+        stop_str_first.set_reasoning_guard(Some(crate::recurrence::RepetitionHaltGuard::new(1, 0, 2)));
+        assert!(matches!(
+            push(&mut stop_str_first, 3, "ok STOP rest"),
+            Some(StopReason::StopString { .. })
+        ));
     }
 }

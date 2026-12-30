@@ -1886,6 +1886,86 @@ impl PrefixRegister {
     }
 }
 
+/// Execute `hops` compositional recurrent passes over `prompt_embeds` (`[B, T, D]`) using a
+/// zero-parameter [`PrefixRegister`], keeping active sequence length strictly `O(1)` (`T + M`).
+///
+/// - Hop `0`: runs `run_pass(0, &prompt_embeds, attention_mask.as_ref())` -> `h_0`. When
+///   `hops > 1`, projects `slots_0 = project_slots(&h_0)` and injects `[BOS, z_1..z_M, x_2..x_T]`
+///   via [`PrefixRegister::inject`], yielding `(seq, mask)`.
+/// - Hops `1..hops`: runs `run_pass(hop, &seq, mask.as_ref())` -> `h_hop`. When `hop + 1 < hops`,
+///   projects `next_slots = project_slots(&h_hop)` and updates `seq` in-place via
+///   [`PrefixRegister::overwrite`] so sequence length remains `T + M` across arbitrary hops.
+///
+/// Returns `(final_hidden, committed_slot_history)` where `committed_slot_history` holds the
+/// `hops - 1` slot tensors committed into the prefix register between hops.
+pub fn run_with_prefix_register(
+    register: &PrefixRegister,
+    hops: usize,
+    prompt_embeds: Tensor,
+    attention_mask: Option<Tensor>,
+    mut run_pass: impl FnMut(usize, &Tensor, Option<&Tensor>) -> Result<Tensor>,
+    mut project_slots: impl FnMut(&Tensor) -> Result<Tensor>,
+) -> Result<(Tensor, Vec<Tensor>)> {
+    if hops == 0 {
+        hanzo_ml::bail!("run_with_prefix_register requires hops >= 1");
+    }
+    let (b, t, d) = prompt_embeds.dims3()?;
+    if b == 0 || t == 0 || d == 0 {
+        hanzo_ml::bail!(
+            "run_with_prefix_register requires non-empty 3D prompt_embeds [B, T, D], got {:?}",
+            prompt_embeds.dims()
+        );
+    }
+    if register.config().bos_count > t {
+        hanzo_ml::bail!(
+            "bos_count ({}) exceeds prompt length ({t})",
+            register.config().bos_count
+        );
+    }
+    if let Some(ref mask) = attention_mask {
+        let (mb, mt) = mask.dims2()?;
+        if mb != b || mt != t {
+            hanzo_ml::bail!(
+                "attention_mask shape {:?} does not match ({b}, {t})",
+                mask.dims()
+            );
+        }
+    }
+
+    let mut hidden = run_pass(0, &prompt_embeds, attention_mask.as_ref())?;
+    if hidden.dims().is_empty() || hidden.elem_count() == 0 {
+        hanzo_ml::bail!(
+            "run_with_prefix_register received empty hidden state on hop 0: {:?}",
+            hidden.dims()
+        );
+    }
+    if hops == 1 {
+        return Ok((hidden, Vec::new()));
+    }
+
+    let mut committed_slot_history = Vec::with_capacity(hops - 1);
+    let slots_0 = project_slots(&hidden)?;
+    let (mut seq, mask) = register.inject(&prompt_embeds, &slots_0, attention_mask.as_ref())?;
+    committed_slot_history.push(slots_0);
+
+    for hop in 1..hops {
+        hidden = run_pass(hop, &seq, mask.as_ref())?;
+        if hidden.dims().is_empty() || hidden.elem_count() == 0 {
+            hanzo_ml::bail!(
+                "run_with_prefix_register received empty hidden state on hop {hop}: {:?}",
+                hidden.dims()
+            );
+        }
+        if hop + 1 < hops {
+            let next_slots = project_slots(&hidden)?;
+            seq = register.overwrite(&seq, &next_slots)?;
+            committed_slot_history.push(next_slots);
+        }
+    }
+
+    Ok((hidden, committed_slot_history))
+}
+
 /// Control decision returned per silent/latent reasoning step by [`RepetitionHaltGuard`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReasoningBudgetAction {
@@ -3272,5 +3352,187 @@ mod tests {
         }
         assert_eq!(g_halt.steps(), steps_at_halt);
         assert_eq!(g_halt.counts.len(), counts_at_halt);
+    }
+
+    #[test]
+    fn run_with_prefix_register_executes_3_hops_at_constant_length_and_rms() {
+        // Untied E_in (rms = 0.5) and amplified W_out to catch off-manifold drift.
+        let embed = t(
+            &[
+                1.0, 0.0, 0.0, 0.0, // token 0: rms = 0.5
+                0.0, 1.0, 0.0, 0.0, // token 1: rms = 0.5
+                0.0, 0.0, 1.0, 0.0, // token 2: rms = 0.5
+                0.0, 0.0, 0.0, 1.0, // token 3: rms = 0.5
+            ],
+            &[4, 4],
+        );
+        let lm_head = t(
+            &[
+                10.0, 0.0, 0.0, 0.0, //
+                0.0, 10.0, 0.0, 0.0, //
+                0.0, 0.0, 10.0, 0.0, //
+                0.0, 0.0, 0.0, 10.0, //
+            ],
+            &[4, 4],
+        );
+        let cfg = PrefixRegisterConfig {
+            slots: 2,
+            top_k: 4,
+            tau: 0.85,
+            bos_count: 1,
+            match_embed_rms: true,
+            ..Default::default()
+        };
+        let reg = PrefixRegister::new(cfg, &embed).unwrap();
+        assert!((reg.ref_rms() - 0.5).abs() < 1e-4);
+
+        // B = 2, T = 3, D = 4; row 1 is all-padding.
+        let bos_r0 = [0.5f32, 0.5, 0.5, 0.5];
+        let x2_r0 = [0.1f32, 0.2, 0.3, 0.4];
+        let x3_r0 = [0.4f32, 0.3, 0.2, 0.1];
+        let prompt = t(
+            &[
+                0.5, 0.5, 0.5, 0.5, 0.1, 0.2, 0.3, 0.4, 0.4, 0.3, 0.2, 0.1, // row 0
+                0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, // row 1 (pad)
+            ],
+            &[2, 3, 4],
+        );
+        let mask = t(&[1.0, 1.0, 1.0, 0.0, 0.0, 0.0], &[2, 3]);
+
+        let mut seen_hops: Vec<(usize, Vec<usize>, Vec<usize>)> = Vec::new();
+        let mut seen_seqs: Vec<Vec<Vec<Vec<f32>>>> = Vec::new();
+        let mut seen_masks: Vec<Vec<Vec<f32>>> = Vec::new();
+        let (final_hidden, history) = run_with_prefix_register(
+            &reg,
+            3,
+            prompt.clone(),
+            Some(mask.clone()),
+            |hop, seq, m| {
+                seen_hops.push((
+                    hop,
+                    seq.dims().to_vec(),
+                    m.unwrap().dims().to_vec(),
+                ));
+                seen_seqs.push(seq.to_vec3::<f32>()?);
+                seen_masks.push(m.unwrap().to_vec2::<f32>()?);
+                // Emit drifted high-norm hidden states unique to each hop.
+                let mut vals = vec![0.0f32; 2 * 2 * 4];
+                for b in 0..2 {
+                    for s in 0..2 {
+                        vals[(b * 2 + s) * 4 + ((hop + b + s) % 4)] = 10.0;
+                    }
+                }
+                Tensor::from_vec(vals, (2, 2, 4), &Device::Cpu)
+            },
+            |h| Ok(reg.project_hidden_to_embed(h, &lm_head, &embed)?.0),
+        )
+        .unwrap();
+
+        assert_eq!(seen_hops.len(), 3);
+        assert_eq!(seen_hops[0], (0, vec![2, 3, 4], vec![2, 3]));
+        assert_eq!(seen_hops[1], (1, vec![2, 5, 4], vec![2, 5]));
+        assert_eq!(seen_hops[2], (2, vec![2, 5, 4], vec![2, 5]));
+        assert_eq!(seen_masks[1][0], vec![1.0, 1.0, 1.0, 1.0, 1.0]);
+        assert_eq!(seen_masks[1][1], vec![0.0, 0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(seen_masks[2], seen_masks[1]);
+
+        assert_eq!(final_hidden.dims(), &[2, 2, 4]);
+        assert_eq!(history.len(), 2);
+
+        // Verify BOS and prompt tokens stay preserved and slots match E_in RMS on hops 1 and 2.
+        for hop_idx in [1usize, 2] {
+            let sv = &seen_seqs[hop_idx];
+            assert_eq!(sv[0][0], bos_r0);
+            assert_eq!(sv[0][3], x2_r0);
+            assert_eq!(sv[0][4], x3_r0);
+            let hist_v = history[hop_idx - 1].to_vec3::<f32>().unwrap();
+            for b in 0..2 {
+                for s in 0..2 {
+                    assert_eq!(sv[b][1 + s], hist_v[b][s]);
+                    let rms = (sv[b][1 + s].iter().map(|x| x * x).sum::<f32>() / 4.0).sqrt();
+                    assert!(
+                        (rms - 0.5).abs() < 1e-3,
+                        "hop {hop_idx} batch {b} slot {s} rms={rms}"
+                    );
+                }
+            }
+        }
+        // Hop 2 overwrote the register slots rather than repeating hop 1's slots.
+        assert_ne!(
+            history[0].to_vec3::<f32>().unwrap(),
+            history[1].to_vec3::<f32>().unwrap()
+        );
+
+        // Single hop executes once without projecting slots.
+        let mut proj_calls = 0usize;
+        let (h1, hist1) = run_with_prefix_register(
+            &reg,
+            1,
+            prompt.clone(),
+            Some(mask.clone()),
+            |hop, seq, _| {
+                assert_eq!(hop, 0);
+                Ok(seq.clone())
+            },
+            |h| {
+                proj_calls += 1;
+                Ok(h.clone())
+            },
+        )
+        .unwrap();
+        assert_eq!(h1.dims(), &[2, 3, 4]);
+        assert!(hist1.is_empty());
+        assert_eq!(proj_calls, 0);
+
+        // Fail-closed validation checks.
+        assert!(run_with_prefix_register(
+            &reg,
+            0,
+            prompt.clone(),
+            None,
+            |_, h, _| Ok(h.clone()),
+            |h| Ok(h.clone())
+        )
+        .is_err());
+        let empty_prompt = Tensor::zeros((2, 0, 4), DType::F32, &Device::Cpu).unwrap();
+        assert!(run_with_prefix_register(
+            &reg,
+            2,
+            empty_prompt,
+            None,
+            |_, h, _| Ok(h.clone()),
+            |h| Ok(h.clone())
+        )
+        .is_err());
+        let bad_mask = t(&[1.0, 1.0], &[1, 2]);
+        assert!(run_with_prefix_register(
+            &reg,
+            2,
+            prompt,
+            Some(bad_mask),
+            |_, h, _| Ok(h.clone()),
+            |h| Ok(h.clone())
+        )
+        .is_err());
+        let reg_bos2 = PrefixRegister::new(
+            PrefixRegisterConfig {
+                bos_count: 2,
+                slots: 2,
+                top_k: 4,
+                ..Default::default()
+            },
+            &embed,
+        )
+        .unwrap();
+        let short_prompt = t(&[0.5; 4], &[1, 1, 4]);
+        assert!(run_with_prefix_register(
+            &reg_bos2,
+            1,
+            short_prompt,
+            None,
+            |_, h, _| Ok(h.clone()),
+            |h| Ok(h.clone())
+        )
+        .is_err());
     }
 }
