@@ -43,7 +43,7 @@ pub(super) fn ensure_contig_dtype<'a>(t: &'a Tensor, dtype: DType) -> Result<Cow
 }
 
 /// Returns `(w_q, scales, biases)`.
-pub(crate) fn afq_quantize_op(
+pub fn afq_quantize_op(
     w: &Tensor,
     group_size: AfqGroupSize,
     bits: AfqBits,

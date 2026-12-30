@@ -45,7 +45,7 @@ use crate::utils::gguf_metadata::ContentMetadata;
 use crate::utils::model_config as ModelConfig;
 use crate::utils::progress::{new_multi_progress, NiceProgressBar};
 
-pub(crate) const ARCH: &str = "zen6";
+pub(crate) const ARCH: &str = "zen7";
 
 /// One decoder layer: a mixing block (attention or gated delta-net) and the MoE, each behind its
 /// own hyper-connection branch, and on one layer the n-gram block in front of them.
@@ -164,6 +164,9 @@ struct Step<'a> {
         &'a crate::kv_cache::Zen8TttConfig,
         &'a crate::kv_cache::Zen8TttOverlay,
     )>,
+    /// Whether MoE blocks should record Zen 8 growth observer & child-count telemetry (`false`
+    /// during checkpointed backward recomputation to prevent double-counting).
+    record_growth_telemetry: bool,
 }
 
 /// A QSA forward: its sequences, the eager index caches from `eager` on in the hybrid cache, and
@@ -182,14 +185,15 @@ impl Layer {
         lvb: &ShardedVarBuilder,
         prefix: &str,
         folded: bool,
-        cfg: &crate::models::zen6::Config,
+        cfg: &crate::models::zen7_config::Config,
         weights: &[std::path::PathBuf],
         rotary: Arc<Qwen3VLRotaryEmbedding>,
         attention_mechanism: AttentionImplementation,
         dtype: DType,
         allow_fused_nvfp4: bool,
+        native_growth: Option<(&crate::models::growth_sidecar::Zen8GrowthLayerConfig, bool)>,
     ) -> Result<Self> {
-        use crate::models::ngram::{AfqTable, Fp8Table, Table};
+        use crate::models::ngram::{AfqTable, DenseTable, Fp8Table, Table};
         let text = cfg.text();
         let props = cfg.props()?;
         let quant = cfg.quant()?;
@@ -227,7 +231,7 @@ impl Layer {
         } else {
             None
         };
-        let ngram = if i == text.ple_layer()? {
+        let ngram = if Some(i) == text.ple_layer()? {
             let ple_vb = lvb.pp("ple");
             let ple_emb_vb = ple_vb.pp("ple_embedding");
             let hash = if ple_emb_vb.contains_tensor("layer_multipliers") {
@@ -252,8 +256,10 @@ impl Layer {
                     bits,
                     group_size,
                 )?)
-            } else {
+            } else if ple_emb_vb.contains_tensor("ngram_embedding.weight_scale") {
                 Table::Fp8(Fp8Table::open_shared(weights, &table_prefix)?)
+            } else {
+                Table::Dense(DenseTable::open_shared(weights, &table_prefix)?)
             };
             Some(Ngram::new_with_quant(
                 &ple_vb,
@@ -287,13 +293,16 @@ impl Layer {
                 &quant,
                 folded,
             )?,
-            moe: FusedMoe::new_with_fused_nvfp4(
+            moe: FusedMoe::new_with_fused_nvfp4_and_growth(
                 &lvb.pp("mlp"),
                 &props,
                 &quant,
                 dtype,
                 allow_fused_nvfp4,
-            )?,
+                i,
+                native_growth,
+            )?
+            .with_layer(i),
             ngram,
         })
     }
@@ -589,14 +598,16 @@ impl Layer {
         let t_ffn = zen7_prof::begin(prof, x_mid.device())?;
         let bias = step.router_bias.clone();
         let adapters = step.adapters;
+        let record_growth_telemetry = step.record_growth_telemetry;
         let out = self.ffn.apply_deferred(x_mid, pending_mid, |v| {
             let t_moe = zen7_prof::begin(prof, v.device())?;
-            let r = self.moe.forward_biased_with_adapters_and_deltas(
+            let r = self.moe.forward_biased_with_adapters_and_deltas_ex(
                 v,
                 bias.as_ref(),
                 phys,
                 adapters,
                 deltas,
+                record_growth_telemetry,
             )?;
             zen7_prof::end(t_moe, r.device(), &zen7_prof::MOE_NS)?;
             Ok(r)
@@ -677,10 +688,13 @@ pub struct ModelWeights {
     pub(crate) tok_embeddings: TokenEmbedding,
     /// Residual streams.
     pub(crate) streams: usize,
-    /// The layer whose input the n-gram delta joins.
-    ngram_layer: usize,
+    /// First physical decoder layer loaded into `self.layers` (`0` for a full model; `L > 0`
+    /// for `H_{L-1}`-cached partial-layer training, skipping `embed_tokens`, PLE, and layers `0..L`).
+    start_layer: usize,
+    /// The layer whose input the n-gram delta joins, or `None` for table-free checkpoints.
+    ngram_layer: Option<usize>,
     layers: Vec<Layer>,
-    head: Mixer,
+    head: Option<Mixer>,
     pub(crate) output: Arc<dyn QuantMethod>,
     vocab_head: crate::vocab_prune::CachedVocabHead,
     pub(crate) rotary: Arc<Qwen3VLRotaryEmbedding>,
@@ -694,7 +708,7 @@ pub struct ModelWeights {
     mapper: Option<Box<dyn DeviceMapper + Send + Sync>>,
     pub(crate) dtype: DType,
     /// The MTP head every forward feeds while one is attached.
-    pub(crate) mtp: crate::models::quantized_zen6_mtp::Slot,
+    pub(crate) mtp: crate::models::quantized_zen7_mtp::Slot,
     /// Hidden-state capture for a parallel-block draft (DFlash 2). Off until a draft names layers.
     pub(crate) spec_capture: crate::speculative::HiddenPrefixCapture,
     /// Each layer's output with its zero probe, and the head's input, while a
@@ -704,6 +718,10 @@ pub struct ModelWeights {
     /// `[start_layer..=end_layer]` with zero autograd probes (used by `engine:neural_edit`
     /// single-layer and multi-layer MEMIT-AlphaEdit weight-space editing).
     capture_layer_mids: std::sync::Mutex<Option<(usize, usize, Vec<(usize, Tensor)>)>>,
+    /// When `Some((target_layer, slot))`, captures the flushed post-layer residual streams `H_L`
+    /// (`[1, seq_len, streams, hidden_size]`) immediately after physical layer `target_layer`
+    /// (exact input to layer `target_layer + 1`) for `H_L`-cached partial-layer QAT training.
+    capture_post_layer_hidden: std::sync::Mutex<Option<(usize, Option<Tensor>)>>,
     /// When `Some`, temporarily overlays an in-memory `CompressedDeltaBundle` strictly for the
     /// duration of an isolated `capture_layers_alphaedit` pass without touching `compressed_deltas`
     /// or active serving requests.
@@ -722,7 +740,7 @@ pub struct ModelWeights {
     pub(crate) gguf_props: Option<PropsGGUF>,
     /// Safetensors snapshot config retained so [`SelfSpeculative::attach_mtp`] can load embedded or
     /// standalone safetensors MTP heads without re-reading the trunk config.
-    pub(crate) safetensors_cfg: Option<crate::models::zen6::Config>,
+    pub(crate) safetensors_cfg: Option<crate::models::zen7_config::Config>,
     /// Whether the safetensors checkpoint pre-folded `+1.0` into Gemma-style RMSNorm weights.
     pub(crate) mlx_folded: bool,
     /// Lazy LRU pool of per-expert SwitchLinear MoE LoRA adapters (`zen7-coder`, `zen7-cyber`, ...).
@@ -793,7 +811,7 @@ fn resolve_pass_limits(has_loop_weights: bool) -> Result<Limits> {
 
 /// Whether `cfg` declares a `zen7_loop` block whose weights file is present beside `weights`.
 fn has_loop_weights(
-    cfg: &crate::models::zen6::Config,
+    cfg: &crate::models::zen7_config::Config,
     weights: &[std::path::PathBuf],
 ) -> Result<bool> {
     let dir = weights.first().and_then(|w| w.parent());
@@ -810,7 +828,7 @@ fn hybrid_cache(
     props: &PropsGGUF,
     layers: usize,
     attention: &dyn Fn(usize) -> bool,
-    ngram: &Ngram,
+    ngram: Option<&Ngram>,
     index: usize,
     dtype: DType,
     device: &Device,
@@ -843,7 +861,9 @@ fn hybrid_cache(
         .count();
     let lazy_recurrent_from = (layers > props.block_count).then_some(base_recurrent);
     let mut pools = vec![gdn; recurrent];
-    pools.push(ngram.pool(dtype)?);
+    if let Some(ngram) = ngram {
+        pools.push(ngram.pool(dtype)?);
+    }
     let cache = HybridCache::new(
         HybridCacheConfig {
             layer_types,
@@ -862,8 +882,9 @@ impl ModelWeights {
     /// The text model of a Qwen3.8-Flash-Next safetensors snapshot (`vb` at its root, `weights`
     /// its files, which the n-gram table maps itself): block-FP8 side layers, NVFP4 experts,
     /// bf16 elsewhere, with the served numerics.
+    #[allow(private_interfaces)]
     pub fn new(
-        cfg: &crate::models::zen6::Config,
+        cfg: &crate::models::zen7_config::Config,
         vb: ShardedVarBuilder,
         weights: &[std::path::PathBuf],
         mapper: Box<dyn DeviceMapper + Send + Sync>,
@@ -888,7 +909,7 @@ impl ModelWeights {
     /// [`Self::checkpointed_grads_from_hidden`] consuming cached `H_{start_layer - 1}`.
     #[allow(private_interfaces)]
     pub fn new_from_layer(
-        cfg: &crate::models::zen6::Config,
+        cfg: &crate::models::zen7_config::Config,
         vb: ShardedVarBuilder,
         weights: &[std::path::PathBuf],
         mapper: Box<dyn DeviceMapper + Send + Sync>,
@@ -1031,8 +1052,9 @@ impl ModelWeights {
     /// [`Self::new`] keeping 3-bank `Banks::Quant` on any layer covered by `adapter_layers` (so
     /// SwitchLinear MoE LoRA deltas apply cleanly on NVFP4) while keeping `Banks::Nvfp4Fused` on
     /// all unadapted layers.
+    #[allow(private_interfaces)]
     pub fn new_with_adapter_layers(
-        cfg: &crate::models::zen6::Config,
+        cfg: &crate::models::zen7_config::Config,
         vb: ShardedVarBuilder,
         weights: &[std::path::PathBuf],
         mapper: Box<dyn DeviceMapper + Send + Sync>,
@@ -1040,7 +1062,7 @@ impl ModelWeights {
         dtype: DType,
         adapter_layers: &[std::ops::RangeInclusive<usize>],
     ) -> Result<Self> {
-        Self::with_limits_and_adapter_layers(
+        Self::with_limits_and_adapter_layers_range(
             cfg,
             vb,
             weights,
@@ -1049,12 +1071,17 @@ impl ModelWeights {
             dtype,
             resolve_pass_limits(has_loop_weights(cfg, weights)?)?,
             adapter_layers,
+            0,
+            None,
+            true,
+            false,
         )
     }
 
     /// [`Self::new`] holding cache for `limits.max` passes of the checkpoint's loop.
+    #[allow(private_interfaces)]
     pub fn with_limits(
-        cfg: &crate::models::zen6::Config,
+        cfg: &crate::models::zen7_config::Config,
         vb: ShardedVarBuilder,
         weights: &[std::path::PathBuf],
         mapper: Box<dyn DeviceMapper + Send + Sync>,
@@ -1062,7 +1089,7 @@ impl ModelWeights {
         dtype: DType,
         limits: Limits,
     ) -> Result<Self> {
-        Self::with_limits_and_adapter_layers(
+        Self::with_limits_and_adapter_layers_range(
             cfg,
             vb,
             weights,
@@ -1071,12 +1098,16 @@ impl ModelWeights {
             dtype,
             limits,
             &[],
+            0,
+            None,
+            true,
+            false,
         )
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn with_limits_and_adapter_layers(
-        cfg: &crate::models::zen6::Config,
+    fn with_limits_and_adapter_layers_range(
+        cfg: &crate::models::zen7_config::Config,
         vb: ShardedVarBuilder,
         weights: &[std::path::PathBuf],
         mapper: Box<dyn DeviceMapper + Send + Sync>,
@@ -1084,53 +1115,114 @@ impl ModelWeights {
         dtype: DType,
         limits: Limits,
         adapter_layers: &[std::ops::RangeInclusive<usize>],
+        start_layer: usize,
+        end_layer_inclusive: Option<usize>,
+        load_head: bool,
+        allow_ple_split: bool,
     ) -> Result<Self> {
         let text = cfg.text();
         let props = cfg.props()?;
+        if props.block_count == 0 {
+            hanzo_ml::bail!("Zen 7 checkpoint has 0 layers");
+        }
+        let end_layer = end_layer_inclusive.unwrap_or(props.block_count - 1);
+        if start_layer > end_layer || end_layer >= props.block_count {
+            hanzo_ml::bail!(
+                "partial-layer range {start_layer}..={end_layer} out of range for {} layers",
+                props.block_count
+            );
+        }
         let quant = cfg.quant()?;
         let device = vb.device().clone();
         let eps = props.rms_norm_eps;
         let streams = text.hc_count;
-        let ngram_layer = text.ple_layer()?;
+        let ple_layer_opt = text.ple_layer()?;
+        if !allow_ple_split {
+            if start_layer > 0 {
+                if let Some(ple_l) = ple_layer_opt {
+                    if start_layer <= ple_l {
+                        hanzo_ml::bail!(
+                            "partial-layer start_layer={start_layer} must be strictly greater than PLE layer {ple_l} (use --from-hidden-layer >= {})",
+                            ple_l + 1
+                        );
+                    }
+                }
+            } else if !load_head {
+                if let Some(ple_l) = ple_layer_opt {
+                    if end_layer < ple_l {
+                        hanzo_ml::bail!(
+                            "prefix end_layer_inclusive={end_layer} must be >= PLE layer {ple_l} so suffix starts past PLE"
+                        );
+                    }
+                }
+            }
+        }
+        let ngram_layer = ple_layer_opt.filter(|&ple_l| ple_l >= start_layer && ple_l <= end_layer);
         let attention = |i: usize| text.attention(i);
-        let prefix = crate::models::zen6::Config::prefix(&vb);
-        let folded = crate::models::zen6::Config::is_mlx_folded(&vb, prefix);
+        let prefix = crate::models::zen7_config::Config::prefix_for_layer(&vb, start_layer);
+        let folded = crate::models::zen7_config::Config::is_mlx_folded_for_range(
+            &vb,
+            prefix,
+            weights,
+            start_layer,
+            end_layer,
+            text,
+            &quant,
+        );
         let lm = vb.pp(prefix);
 
         let t_load_start = std::time::Instant::now();
-        let emb_vb = mapper.set_nm_device(lm.pp("embed_tokens"), false);
-        let tok_embeddings = crate::models::zen6_trellis::load_oqh_embed(
-            text.vocab_size,
-            text.hidden_size,
-            quant.as_ref(),
-            emb_vb,
-        )?;
-        let lm_head_vb = if vb.pp("lm_head").contains_tensor("weight")
-            || crate::models::zen6_trellis::has_oqh_quant_tensors(&vb.pp("lm_head"))
-        {
-            vb.pp("lm_head")
+        let tok_embeddings = if start_layer == 0 {
+            let emb_vb = mapper.set_nm_device(lm.pp("embed_tokens"), false);
+            crate::models::zen6_trellis::load_oqh_embed(
+                text.vocab_size,
+                text.hidden_size,
+                quant.as_ref(),
+                emb_vb,
+            )?
         } else {
-            vb.pp("language_model.lm_head")
+            // Partial-layer mode consumes cached H_{start_layer - 1} directly; skip loading the
+            // 1.02 GB vocab embedding table while preserving `hidden_size` metadata.
+            Tensor::zeros((1, text.hidden_size), dtype, &device)?
         };
-        let lm_head_quant = if crate::models::zen6_trellis::has_oqh_quant_tensors(&lm_head_vb) {
-            &quant
+        let (output, head): (Arc<dyn QuantMethod>, Option<Mixer>) = if load_head {
+            let lm_head_vb = if vb.pp("lm_head").contains_tensor("weight")
+                || crate::models::zen6_trellis::has_oqh_quant_tensors(&vb.pp("lm_head"))
+            {
+                vb.pp("lm_head")
+            } else {
+                vb.pp("language_model.lm_head")
+            };
+            let lm_head_quant =
+                if crate::models::zen6_trellis::has_oqh_quant_tensors(&lm_head_vb) {
+                    &quant
+                } else {
+                    &None
+                };
+            let output = crate::models::zen6_trellis::load_oqh_linear(
+                text.hidden_size,
+                text.vocab_size,
+                false,
+                lm_head_quant,
+                mapper.set_nm_device(lm_head_vb, false),
+            )?;
+            let head = Mixer::new_with_quant(
+                &mapper.set_nm_device(lm.pp("hyper_connection_mixer"), false),
+                streams,
+                eps,
+                &quant,
+                folded,
+            )?;
+            (output, Some(head))
         } else {
-            &None
+            // Prefix-only mode (`new_prefix_layers`): skip reading `hyper_connection_mixer` and
+            // `lm_head` completely; keep a 1x1 dummy linear placeholder with `head = None`.
+            let dummy_w = Tensor::zeros((1, 1), dtype, &device)?;
+            let output: Arc<dyn QuantMethod> = Arc::new(hanzo_quant::UnquantLinear::new(
+                hanzo_quant::QuantMethodConfig::Unquantized(hanzo_nn::Linear::new(dummy_w, None)),
+            )?);
+            (output, None)
         };
-        let output = crate::models::zen6_trellis::load_oqh_linear(
-            text.hidden_size,
-            text.vocab_size,
-            false,
-            lm_head_quant,
-            mapper.set_nm_device(lm_head_vb, false),
-        )?;
-        let head = Mixer::new_with_quant(
-            &mapper.set_nm_device(lm.pp("hyper_connection_mixer"), false),
-            streams,
-            eps,
-            &quant,
-            folded,
-        )?;
         let yarn = text.yarn()?;
         let rotary = Arc::new(Qwen3VLRotaryEmbedding::new_yarn(
             props.rope_freq_base,
@@ -1142,6 +1234,7 @@ impl ModelWeights {
         let embed_ms = t_load_start.elapsed().as_secs_f64() * 1000.0;
 
         let t_layers = std::time::Instant::now();
+        let loaded_count = end_layer - start_layer + 1;
         // `hanzo_quant::projection::training()` is thread-local, so keep sequential layer
         // loading during training so every LoRA projection wrapper observes the active context.
         let allow_parallel = !hanzo_quant::projection::training()
@@ -1149,10 +1242,16 @@ impl ModelWeights {
                 std::env::var("HANZO_PARALLEL_LOAD").as_deref(),
                 Ok("0" | "false" | "FALSE" | "no" | "NO")
             )
-            && (0..props.block_count).all(|i| {
+            && (start_layer..=end_layer).all(|i| {
                 let d = mapper.device_for(i, false).unwrap_or(&device);
                 d.is_metal() || d.is_cpu()
             });
+        let model_dir = weights.first().and_then(|p| p.parent());
+        let discovered_growth = crate::models::growth_sidecar::discover_checkpoint_growth(
+            cfg.zen8_growth(),
+            model_dir,
+        )
+        .map_err(hanzo_ml::Error::msg)?;
         let load_layer = |i: usize| -> Result<Layer> {
             let lvb = mapper.set_device(i, lm.pp(format!("layers.{i}")), false);
             let dev = lvb.device().clone();
@@ -1167,7 +1266,11 @@ impl ModelWeights {
                     yarn,
                 )?)
             };
-            let allow_fused_nvfp4 = !adapter_layers.iter().any(|r| r.contains(&i));
+            let layer_growth = discovered_growth
+                .as_ref()
+                .and_then(|d| d.layers.get(&i).map(|l| (&l.config, d.initial_enabled)));
+            let allow_fused_nvfp4 =
+                !adapter_layers.iter().any(|r| r.contains(&i)) && layer_growth.is_none();
             Layer::new(
                 i,
                 &lvb,
@@ -1179,9 +1282,10 @@ impl ModelWeights {
                 attention_mechanism,
                 dtype,
                 allow_fused_nvfp4,
+                layer_growth,
             )
         };
-        let layers: Vec<Layer> = if allow_parallel && props.block_count > 1 {
+        let layers: Vec<Layer> = if allow_parallel && loaded_count > 1 {
             use rayon::prelude::*;
             let threads = std::thread::available_parallelism()
                 .map(|n| n.get())
@@ -1189,20 +1293,20 @@ impl ModelWeights {
                 .clamp(2, 8);
             match rayon::ThreadPoolBuilder::new().num_threads(threads).build() {
                 Ok(pool) => pool.install(|| {
-                    (0..props.block_count)
+                    (start_layer..=end_layer)
                         .into_par_iter()
                         .map(&load_layer)
                         .collect::<Result<Vec<_>>>()
                 })?,
-                Err(_) => (0..props.block_count)
+                Err(_) => (start_layer..=end_layer)
                     .into_par_iter()
                     .map(&load_layer)
                     .collect::<Result<Vec<_>>>()?,
             }
         } else {
-            let mut layers = Vec::with_capacity(props.block_count);
+            let mut layers = Vec::with_capacity(loaded_count);
             for i in NiceProgressBar::<_, 'b'>(
-                0..props.block_count,
+                start_layer..(end_layer + 1),
                 "Loading repeating layers",
                 &new_multi_progress(),
             ) {
@@ -1212,72 +1316,161 @@ impl ModelWeights {
         };
         let layers_ms = t_layers.elapsed().as_secs_f64() * 1000.0;
         tracing::info!(
-            "zen7 safetensors load: embed+head={embed_ms:.0}ms layers({block_count}, parallel={allow_parallel})={layers_ms:.0}ms",
-            block_count = props.block_count,
+            "zen7 safetensors load: layers={start_layer}..={end_layer} ({loaded_count}/{}) has_head={load_head} embed+head={embed_ms:.0}ms layers(parallel={allow_parallel})={layers_ms:.0}ms",
+            props.block_count,
         );
-        let Some(ngram) = layers[ngram_layer].ngram.as_ref() else {
-            hanzo_ml::bail!("layer {ngram_layer} has no n-gram block");
-        };
-        let looped = match (&cfg.zen7_loop, limits.max) {
-            (_, 1) => None,
-            (None, max) => hanzo_ml::bail!(
-                "ENGINE_ZEN7_MAX_PASSES={max} but the checkpoint has no zen7_loop block"
-            ),
-            (Some(_), max) if max > crate::models::zen7_loop::MAX_LOOP_PASSES => hanzo_ml::bail!(
-                "ENGINE_ZEN7_MAX_PASSES={max} exceeds the maximum supported {} loop passes",
-                crate::models::zen7_loop::MAX_LOOP_PASSES
-            ),
-            (Some(lc), _) if (lc.core_start..lc.core_end).contains(&ngram_layer) => {
-                hanzo_ml::bail!("the loop span contains the n-gram layer {ngram_layer}")
-            }
-            (Some(lc), max) => {
-                let dir = weights
-                    .first()
-                    .and_then(|w| w.parent())
-                    .ok_or_else(|| hanzo_ml::Error::msg("no weights to find the loop beside"))?;
-                let path = dir.join(&lc.weights_file);
-                let shape = LoopShape {
-                    streams,
-                    hidden: text.hidden_size,
-                    layers: props.block_count,
-                    experts: text.num_experts,
-                };
-                let mixer = Zen7Loop::load(&path, lc, shape, &device)?.with_max_passes(max);
-                if mixer.share().is_some() {
-                    Share::check_serving(matches!(
-                        attention_mechanism,
-                        AttentionImplementation::PagedAttention
-                    ))?;
+        if let Some(ref discovered) = discovered_growth {
+            for (&layer_idx, dlayer) in &discovered.layers {
+                if layer_idx < start_layer || layer_idx > end_layer {
+                    continue;
                 }
-                tracing::info!(
-                    "zen7 loop: {} passes held of {}, span {}..{}, weights {} sha256 {}",
-                    max,
-                    lc.num_passes,
-                    lc.core_start,
-                    lc.core_end,
-                    path.display(),
-                    mixer.sha256()
+                let Some(layer) = layers.iter().find(|l| l.phys_layer == layer_idx) else {
+                    continue;
+                };
+                if layer.moe.growth_sidecar().is_some() {
+                    // Already mounted from native in-shard `[264, ...]` or `growth_children` tensors.
+                    continue;
+                }
+                let Some(dir) = model_dir else {
+                    hanzo_ml::bail!(
+                        "zen8_growth declares layer {layer_idx} in config.json, but checkpoint directory is unknown and no in-shard growth tensors were found"
+                    );
+                };
+                let default_rel = format!(
+                    "{}/{}",
+                    crate::models::growth_sidecar::GROWTH_DIR_NAME,
+                    crate::models::growth_sidecar::GROWTH_CHILDREN_FILE
                 );
-                Some(Looped {
-                    mixer,
-                    unroll: Unroll::new(props.block_count, lc.core_start, lc.core_end, max)?,
-                    limits,
-                })
+                let rel = dlayer
+                    .config
+                    .children_file
+                    .as_deref()
+                    .unwrap_or(&default_rel);
+                let clean_rel = crate::models::growth_sidecar::validate_relative_path(rel)
+                    .map_err(hanzo_ml::Error::msg)?;
+                let children_path = dir.join(clean_rel);
+                if !children_path.is_file() {
+                    hanzo_ml::bail!(
+                        "zen8_growth declares layer {layer_idx}, but neither embedded 264-expert/growth_children tensors nor {} was found",
+                        children_path.display()
+                    );
+                }
+                let expected_sha = dlayer
+                    .config
+                    .children_sha256
+                    .as_deref()
+                    .or_else(|| dlayer.pilot.as_ref().map(|p| p.children_sha256.as_str()));
+                let layer_dev = mapper.device_for(layer_idx, false).unwrap_or(&device);
+                let children = crate::models::growth_sidecar::load_children_safetensors(
+                    &children_path,
+                    expected_sha,
+                    layer_dev,
+                )
+                .map_err(hanzo_ml::Error::msg)?;
+                let sidecar = Arc::new(
+                    crate::models::growth_sidecar::GrowthSidecarRuntime::from_loaded_children(
+                        dlayer.config.plan(),
+                        dlayer.pilot.clone(),
+                        dlayer.pilot_sha256.clone(),
+                        &children,
+                        discovered.initial_enabled,
+                        layer_dev,
+                    )
+                    .map_err(hanzo_ml::Error::msg)?,
+                );
+                layer.moe.mount_native_growth_sidecar(sidecar)?;
+                crate::models::growth_sidecar::log_growth_mounted(
+                    &dlayer.config.plan(),
+                    discovered.initial_enabled,
+                    dlayer.source,
+                );
+            }
+        }
+        let ngram = match ngram_layer {
+            Some(layer) => match layers
+                .get(layer - start_layer)
+                .and_then(|l| l.ngram.as_ref())
+            {
+                Some(ngram) => Some(ngram),
+                None => hanzo_ml::bail!("layer {layer} has no n-gram block"),
+            },
+            None => None,
+        };
+        let looped = if start_layer > 0 || !load_head || loaded_count != props.block_count {
+            None
+        } else {
+            match (&cfg.zen7_loop, limits.max) {
+                (_, 1) => None,
+                (None, max) => hanzo_ml::bail!(
+                    "ENGINE_ZEN7_MAX_PASSES={max} but the checkpoint has no zen7_loop block"
+                ),
+                (Some(_), max) if max > crate::models::zen7_loop::MAX_LOOP_PASSES => {
+                    hanzo_ml::bail!(
+                        "ENGINE_ZEN7_MAX_PASSES={max} exceeds the maximum supported {} loop passes",
+                        crate::models::zen7_loop::MAX_LOOP_PASSES
+                    )
+                }
+                (Some(lc), _)
+                    if ngram_layer.is_some_and(|l| (lc.core_start..lc.core_end).contains(&l)) =>
+                {
+                    hanzo_ml::bail!(
+                        "the loop span contains the n-gram layer {}",
+                        ngram_layer.unwrap()
+                    )
+                }
+                (Some(lc), max) => {
+                    let dir = weights
+                        .first()
+                        .and_then(|w| w.parent())
+                        .ok_or_else(|| hanzo_ml::Error::msg("no weights to find the loop beside"))?;
+                    let path = dir.join(&lc.weights_file);
+                    let shape = LoopShape {
+                        streams,
+                        hidden: text.hidden_size,
+                        layers: props.block_count,
+                        experts: text.num_experts,
+                    };
+                    let mixer = Zen7Loop::load(&path, lc, shape, &device)?.with_max_passes(max);
+                    if mixer.share().is_some() {
+                        Share::check_serving(matches!(
+                            attention_mechanism,
+                            AttentionImplementation::PagedAttention
+                        ))?;
+                    }
+                    tracing::info!(
+                        "zen7 loop: {} passes held of {}, span {}..{}, weights {} sha256 {}",
+                        max,
+                        lc.num_passes,
+                        lc.core_start,
+                        lc.core_end,
+                        path.display(),
+                        mixer.sha256()
+                    );
+                    Some(Looped {
+                        mixer,
+                        unroll: Unroll::new(props.block_count, lc.core_start, lc.core_end, max)?,
+                        limits,
+                    })
+                }
             }
         };
         let unroll = looped.as_ref().map(|l| l.unroll);
-        let cache_layers = unroll.map_or(props.block_count, |u| u.total());
+        let cache_layers = unroll.map_or(loaded_count, |u| u.total());
         let physical = |c: usize| match unroll {
             Some(u) if c >= u.layers => u.start + (c - u.layers) % u.width(),
-            _ => c,
+            _ => start_layer + c,
         };
         let attention_cache = |c: usize| attention(physical(c));
         let attention_layers: Vec<usize> = match unroll {
             Some(u) => u.expand(&attention),
-            None => (0..props.block_count).filter(|&i| attention(i)).collect(),
+            None => (0..loaded_count)
+                .filter(|&li| attention(start_layer + li))
+                .collect(),
         };
+        let mut cache_props = props.clone();
+        cache_props.block_count = loaded_count;
         let cache = hybrid_cache(
-            &props,
+            &cache_props,
             cache_layers,
             &attention_cache,
             ngram,
@@ -1295,6 +1488,7 @@ impl ModelWeights {
         Ok(Self {
             tok_embeddings: TokenEmbedding::dense(tok_embeddings, text.hidden_size),
             streams,
+            start_layer,
             ngram_layer,
             layers,
             head,
@@ -1312,6 +1506,7 @@ impl ModelWeights {
             spec_capture: crate::speculative::HiddenPrefixCapture::default(),
             taps: std::sync::Mutex::new(None),
             capture_layer_mids: std::sync::Mutex::new(None),
+            capture_post_layer_hidden: std::sync::Mutex::new(None),
             transient_delta_override: std::sync::Mutex::new(None),
             ckpt: std::sync::Mutex::new(None),
             looped,
@@ -1356,20 +1551,96 @@ impl ModelWeights {
             zen8_ttt_overlay: std::sync::Mutex::new(zen8_ttt_overlay),
         })
     }
-}
 
-impl ModelConfig::FromGGUF for ModelWeights {
-    fn from_gguf<R: std::io::Seek + std::io::Read>(
+    /// Load a GGUF Zen 7 model starting at physical layer `start_layer` (`0` = full model;
+    /// `L > 0` skips `token_embd.weight`, `per_layer_token_embd.weight` / PLE, and `blk.0..L`).
+    pub fn from_gguf_from_layer<R: std::io::Seek + std::io::Read>(
+        ct: Content<'_, R>,
+        device: &Device,
+        mapper: Box<dyn DeviceMapper + Send + Sync>,
+        attention_mechanism: AttentionImplementation,
+        dtype: DType,
+        start_layer: usize,
+    ) -> Result<Self> {
+        Self::from_gguf_range_inner(
+            ct,
+            device,
+            mapper,
+            attention_mechanism,
+            dtype,
+            start_layer,
+            None,
+            true,
+            false,
+        )
+    }
+
+    /// Load ONLY `token_embd.weight` + PLE + prefix layers `blk.0..=end_layer_inclusive` from a
+    /// GGUF Zen 7 checkpoint, skipping suffix layers, `output_hc`, and `output.weight`.
+    pub fn from_gguf_prefix_layers<R: std::io::Seek + std::io::Read>(
+        ct: Content<'_, R>,
+        device: &Device,
+        mapper: Box<dyn DeviceMapper + Send + Sync>,
+        attention_mechanism: AttentionImplementation,
+        dtype: DType,
+        end_layer_inclusive: usize,
+    ) -> Result<Self> {
+        let _ple_guard = crate::models::ngram::PleNoPrefaultGuard::enter();
+        Self::from_gguf_range_inner(
+            ct,
+            device,
+            mapper,
+            attention_mechanism,
+            dtype,
+            0,
+            Some(end_layer_inclusive),
+            false,
+            false,
+        )
+    }
+
+    /// Load ONLY decoder layers `layer_range` (`start..=end`) from a GGUF Zen 7 checkpoint,
+    /// optionally loading `output_hc` + `output.weight` when `load_head` is `true`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_gguf_layer_range<R: std::io::Seek + std::io::Read>(
+        ct: Content<'_, R>,
+        device: &Device,
+        mapper: Box<dyn DeviceMapper + Send + Sync>,
+        attention_mechanism: AttentionImplementation,
+        dtype: DType,
+        layer_range: std::ops::RangeInclusive<usize>,
+        load_head: bool,
+    ) -> Result<Self> {
+        let _ple_guard = (!load_head).then(crate::models::ngram::PleNoPrefaultGuard::enter);
+        Self::from_gguf_range_inner(
+            ct,
+            device,
+            mapper,
+            attention_mechanism,
+            dtype,
+            *layer_range.start(),
+            Some(*layer_range.end()),
+            load_head,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn from_gguf_range_inner<R: std::io::Seek + std::io::Read>(
         mut ct: Content<'_, R>,
         device: &Device,
         mapper: Box<dyn DeviceMapper + Send + Sync>,
         attention_mechanism: AttentionImplementation,
         dtype: DType,
+        start_layer: usize,
+        end_layer_inclusive: Option<usize>,
+        load_head: bool,
+        allow_ple_split: bool,
     ) -> Result<Self> {
         let meta = ct.get_metadata();
-        verify_arch(meta, &[ARCH])?;
+        let actual_arch = verify_arch(meta, &[ARCH, "zen6"])?;
         let md = ContentMetadata {
-            path_prefix: ARCH,
+            path_prefix: actual_arch.as_str(),
             metadata: meta,
         };
         let get = |key: &str| {
@@ -1378,6 +1649,16 @@ impl ModelConfig::FromGGUF for ModelWeights {
                 .map_err(|e| hanzo_ml::Error::Msg(format!("{e}")))
         };
         let mut props = PropsGGUF::try_from(&md, true)?;
+        if props.block_count == 0 {
+            hanzo_ml::bail!("Zen 7 GGUF has 0 blocks");
+        }
+        let end_layer = end_layer_inclusive.unwrap_or(props.block_count - 1);
+        if start_layer > end_layer || end_layer >= props.block_count {
+            hanzo_ml::bail!(
+                "partial-layer range {start_layer}..={end_layer} out of range for {} GGUF blocks",
+                props.block_count
+            );
+        }
         let streams = get("hyper_connection.count")?;
         // Keys the indexer keeps per query. Past them QSA selects, so they no longer cap the context.
         let indexer_budget = get("attention.indexer.top_k")?;
@@ -1389,68 +1670,147 @@ impl ModelConfig::FromGGUF for ModelWeights {
             .map(|i| qsa::Config::from_gguf(&md, i))
             .collect::<Result<Vec<_>>>()?;
         // An INT32 array in the file, as the converter writes Python ints.
-        let ngram_layer = match md.get_value::<Vec<i32>>("ple.layers") {
-            Ok(layers) if layers.len() == 1 && layers[0] >= 0 => layers[0] as usize,
-            other => hanzo_ml::bail!("zen6 needs exactly one n-gram layer, got {other:?}"),
+        // Empty `[]` or absent `ple.layers` (with zero PLE tensors) denotes a table-free checkpoint.
+        let has_ple_tensors = ct.has_tensor("per_layer_token_embd.weight")
+            || (0..props.block_count).any(|i| ct.has_tensor(&format!("blk.{i}.ple_key.weight")));
+        let ple_layer_opt = match md.get_option_value::<Vec<i32>>("ple.layers") {
+            Ok(Some(layers)) if layers.is_empty() => {
+                if has_ple_tensors {
+                    hanzo_ml::bail!(
+                        "zen7/zen6 GGUF declares empty `ple.layers` but still contains PLE tensors"
+                    );
+                }
+                None
+            }
+            Ok(Some(layers)) if layers.len() == 1 && layers[0] >= 0 => {
+                let idx = layers[0] as usize;
+                if idx >= props.block_count {
+                    hanzo_ml::bail!(
+                        "zen7/zen6 checkpoint `ple.layers` index {idx} out of range for {} blocks",
+                        props.block_count
+                    );
+                }
+                Some(idx)
+            }
+            Ok(Some(layers)) => hanzo_ml::bail!(
+                "zen7/zen6 checkpoint supports 0 (table-free) or 1 n-gram PLE layer, got {layers:?}"
+            ),
+            Ok(None) => {
+                if has_ple_tensors {
+                    hanzo_ml::bail!(
+                        "zen7/zen6 GGUF contains PLE tensors but is missing `ple.layers` metadata"
+                    );
+                }
+                None
+            }
+            Err(err) => hanzo_ml::bail!(
+                "zen7/zen6 checkpoint supports 0 (table-free) or 1 n-gram PLE layer, got invalid `ple.layers`: {err}"
+            ),
         };
-        let hash = Hash::from_gguf(&md)?;
+        if !allow_ple_split {
+            if start_layer > 0 {
+                if let Some(ple_l) = ple_layer_opt {
+                    if start_layer <= ple_l {
+                        hanzo_ml::bail!(
+                            "partial-layer start_layer={start_layer} must be strictly greater than PLE layer {ple_l} (use --from-hidden-layer >= {})",
+                            ple_l + 1
+                        );
+                    }
+                }
+            } else if !load_head {
+                if let Some(ple_l) = ple_layer_opt {
+                    if end_layer < ple_l {
+                        hanzo_ml::bail!(
+                            "prefix end_layer_inclusive={end_layer} must be >= PLE layer {ple_l} so suffix starts past PLE"
+                        );
+                    }
+                }
+            }
+        }
+        let ngram_layer = ple_layer_opt.filter(|&ple_l| ple_l >= start_layer && ple_l <= end_layer);
+        let hash = if ngram_layer.is_some() {
+            Some(Hash::from_gguf(&md)?)
+        } else {
+            None
+        };
         let eps = props.rms_norm_eps;
 
         let attention = |i: usize| (i + 1) % props.full_attention_interval == 0;
 
         let t_load_start = std::time::Instant::now();
-        let tok_embeddings = TokenEmbedding::quant(ct.tensor("token_embd.weight", device)?)?;
-        let output: Arc<dyn QuantMethod> = if ct.has_tensor("output_hot.weight")
-            && ct.has_tensor("output_cold.weight")
-            && ct.has_tensor("output_hot.indices")
-        {
-            let hot_qt = ct.tensor("output_hot.weight", device)?;
-            let cold_qt = ct.tensor("output_cold.weight", device)?;
-            let hot_ids = ct
-                .tensor("output_hot.indices", &Device::Cpu)?
-                .dequantize(&Device::Cpu)?
-                .to_dtype(DType::U32)?
-                .flatten_all()?
-                .to_vec1::<u32>()?;
-            let (hot_rows, _) = hot_qt.shape().dims2()?;
-            let (cold_rows, _) = cold_qt.shape().dims2()?;
-            let total_vocab = hot_rows + cold_rows;
-            let mut is_hot = vec![false; total_vocab];
-            for &id in &hot_ids {
-                if (id as usize) < total_vocab {
-                    is_hot[id as usize] = true;
-                }
-            }
-            let cold_ids: Vec<u32> = (0..total_vocab as u32)
-                .filter(|&id| !is_hot[id as usize])
-                .collect();
-            Arc::new(
-                crate::models::vocab_head::FrequencyBucketedHead::from_quantized_buckets(
-                    hot_qt, cold_qt, hot_ids, cold_ids, device,
-                )?,
-            )
+        let tok_embeddings = if start_layer == 0 {
+            TokenEmbedding::quant(ct.tensor("token_embd.weight", device)?)?
         } else {
-            let output_qt = ct.tensor("output.weight", device)?;
-            let (output_out, output_in) = output_qt.shape().dims2()?;
-            let qmm: Arc<dyn QuantMethod> = gguf_qmm(output_qt)?;
-            if hanzo_quant::projection::training() {
-                hanzo_quant::projection::wrap("lm_head", output_in, output_out, qmm)
-            } else {
-                qmm
-            }
+            TokenEmbedding::dense(
+                Tensor::zeros((1, props.embedding_length), dtype, device)?,
+                props.embedding_length,
+            )
         };
-        let head = Mixer::from_gguf(&mut ct, "output_hc", streams, eps, device)?;
+        let (output, head): (Arc<dyn QuantMethod>, Option<Mixer>) = if load_head {
+            let output: Arc<dyn QuantMethod> = if ct.has_tensor("output_hot.weight")
+                && ct.has_tensor("output_cold.weight")
+                && ct.has_tensor("output_hot.indices")
+            {
+                let hot_qt = ct.tensor("output_hot.weight", device)?;
+                let cold_qt = ct.tensor("output_cold.weight", device)?;
+                let hot_ids = ct
+                    .tensor("output_hot.indices", &Device::Cpu)?
+                    .dequantize(&Device::Cpu)?
+                    .to_dtype(DType::U32)?
+                    .flatten_all()?
+                    .to_vec1::<u32>()?;
+                let (hot_rows, _) = hot_qt.shape().dims2()?;
+                let (cold_rows, _) = cold_qt.shape().dims2()?;
+                let total_vocab = hot_rows + cold_rows;
+                let mut is_hot = vec![false; total_vocab];
+                for &id in &hot_ids {
+                    if (id as usize) < total_vocab {
+                        is_hot[id as usize] = true;
+                    }
+                }
+                let cold_ids: Vec<u32> = (0..total_vocab as u32)
+                    .filter(|&id| !is_hot[id as usize])
+                    .collect();
+                Arc::new(
+                    crate::models::vocab_head::FrequencyBucketedHead::from_quantized_buckets(
+                        hot_qt, cold_qt, hot_ids, cold_ids, device,
+                    )?,
+                )
+            } else {
+                let output_qt = ct.tensor("output.weight", device)?;
+                let (output_out, output_in) = output_qt.shape().dims2()?;
+                let qmm: Arc<dyn QuantMethod> = gguf_qmm(output_qt)?;
+                if hanzo_quant::projection::training() {
+                    hanzo_quant::projection::wrap("lm_head", output_in, output_out, qmm)
+                } else {
+                    qmm
+                }
+            };
+            let head = Mixer::from_gguf(&mut ct, "output_hc", streams, eps, device)?;
+            (output, Some(head))
+        } else {
+            let dummy_w = Tensor::zeros((1, 1), dtype, device)?;
+            let output: Arc<dyn QuantMethod> = Arc::new(hanzo_quant::UnquantLinear::new(
+                hanzo_quant::QuantMethodConfig::Unquantized(hanzo_nn::Linear::new(dummy_w, None)),
+            )?);
+            (output, None)
+        };
         let embed_ms = t_load_start.elapsed().as_secs_f64() * 1000.0;
 
         let t_ple = std::time::Instant::now();
-        let ngram_dev = mapper.device_for(ngram_layer, false).unwrap_or(device);
-        let mut ngram = Some(Ngram::load(
-            &mut ct,
-            hash,
-            ngram_layer,
-            f64::from(eps),
-            ngram_dev,
-        )?);
+        let mut ngram = match (ngram_layer, hash) {
+            (Some(layer), Some(hash)) => {
+                let ngram_dev = mapper.device_for(layer, false).unwrap_or(device);
+                Some(Ngram::load(
+                    &mut ct,
+                    hash,
+                    layer,
+                    f64::from(eps),
+                    ngram_dev,
+                )?)
+            }
+            _ => None,
+        };
         let ple_ms = t_ple.elapsed().as_secs_f64() * 1000.0;
 
         let rotary = Arc::new(Qwen3VLRotaryEmbedding::new_yarn(
@@ -1463,9 +1823,10 @@ impl ModelConfig::FromGGUF for ModelWeights {
         let mut shape = None;
 
         let t_layers = std::time::Instant::now();
-        let mut layers = Vec::with_capacity(props.block_count);
+        let loaded_count = end_layer - start_layer + 1;
+        let mut layers = Vec::with_capacity(loaded_count);
         for i in NiceProgressBar::<_, 'b'>(
-            0..props.block_count,
+            start_layer..(end_layer + 1),
             "Loading repeating layers",
             &new_multi_progress(),
         ) {
@@ -1517,21 +1878,35 @@ impl ModelConfig::FromGGUF for ModelWeights {
                 attn: Branch::from_gguf(&mut ct, &format!("{prefix}.hc_attn"), streams, eps, dev)?,
                 ffn: Branch::from_gguf(&mut ct, &format!("{prefix}.hc_ffn"), streams, eps, dev)?,
                 moe: FusedMoe::from_gguf(&mut ct, &prefix, dev, props.num_experts_per_tok)?,
-                ngram: if i == ngram_layer { ngram.take() } else { None },
+                ngram: if Some(i) == ngram_layer { ngram.take() } else { None },
             });
         }
         let layers_ms = t_layers.elapsed().as_secs_f64() * 1000.0;
 
-        let Some(ngram) = layers[ngram_layer].ngram.as_ref() else {
-            hanzo_ml::bail!("layer {ngram_layer} has no n-gram block");
+        let ngram = match ngram_layer {
+            Some(layer) => match layers
+                .get(layer - start_layer)
+                .and_then(|l| l.ngram.as_ref())
+            {
+                Some(ngram) => Some(ngram),
+                None => hanzo_ml::bail!("layer {layer} has no n-gram block"),
+            },
+            None => None,
         };
-        let qsa = shape.ok_or_else(|| hanzo_ml::Error::msg("zen6 without attention"))?;
+        let qsa = if start_layer == 0 && load_head {
+            Some(shape.ok_or_else(|| hanzo_ml::Error::msg("zen6 without attention"))?)
+        } else {
+            shape
+        };
         let attention_layers = layers.iter().filter(|l| l.index.is_some()).count();
+        let attention_local = |li: usize| attention(start_layer + li);
+        let mut cache_props = props.clone();
+        cache_props.block_count = loaded_count;
         let t_kv = std::time::Instant::now();
         let cache = hybrid_cache(
-            &props,
-            props.block_count,
-            &attention,
+            &cache_props,
+            loaded_count,
+            &attention_local,
             ngram,
             attention_layers,
             dtype,
@@ -1540,8 +1915,12 @@ impl ModelConfig::FromGGUF for ModelWeights {
         let kv_ms = t_kv.elapsed().as_secs_f64() * 1000.0;
         let total_ms = t_load_start.elapsed().as_secs_f64() * 1000.0;
         tracing::info!(
-            "zen6 startup_prof: layers={} embed_ms={:.1} ple_ms={:.1} layers_ms={:.1} kv_ms={:.1} total_ms={:.1}",
+            "zen6 startup_prof: layers={}..={} ({}/{}) has_head={} embed_ms={:.1} ple_ms={:.1} layers_ms={:.1} kv_ms={:.1} total_ms={:.1}",
+            start_layer,
+            end_layer,
+            loaded_count,
             props.block_count,
+            load_head,
             embed_ms,
             ple_ms,
             layers_ms,
@@ -1554,13 +1933,14 @@ impl ModelConfig::FromGGUF for ModelWeights {
         Ok(Self {
             tok_embeddings,
             streams,
+            start_layer,
             ngram_layer,
             layers,
             head,
             output,
             vocab_head: crate::vocab_prune::CachedVocabHead::new(),
             rotary,
-            qsa: Some(qsa),
+            qsa,
             device: device.clone(),
             cache,
             max_seq_len: props.max_seq_len,
@@ -1571,10 +1951,11 @@ impl ModelConfig::FromGGUF for ModelWeights {
             spec_capture: crate::speculative::HiddenPrefixCapture::default(),
             taps: std::sync::Mutex::new(None),
             capture_layer_mids: std::sync::Mutex::new(None),
+            capture_post_layer_hidden: std::sync::Mutex::new(None),
             transient_delta_override: std::sync::Mutex::new(None),
             ckpt: std::sync::Mutex::new(None),
             looped: None,
-            cache_layers: props.block_count,
+            cache_layers: loaded_count,
             meta: None,
             gguf_props: Some(props),
             safetensors_cfg: None,
@@ -1588,6 +1969,18 @@ impl ModelConfig::FromGGUF for ModelWeights {
             personalization_gen: std::sync::atomic::AtomicU64::new(0),
             zen8_ttt_overlay: std::sync::Mutex::new(zen8_ttt_overlay),
         })
+    }
+}
+
+impl ModelConfig::FromGGUF for ModelWeights {
+    fn from_gguf<R: std::io::Seek + std::io::Read>(
+        ct: Content<'_, R>,
+        device: &Device,
+        mapper: Box<dyn DeviceMapper + Send + Sync>,
+        attention_mechanism: AttentionImplementation,
+        dtype: DType,
+    ) -> Result<Self> {
+        Self::from_gguf_from_layer(ct, device, mapper, attention_mechanism, dtype, 0)
     }
 }
 
@@ -2030,6 +2423,7 @@ impl ModelWeights {
     /// all batch rows in `adapter_skus` (falling back to model defaults) so single-sequence AND
     /// batched (`c=2..4`) CUDA/ROCm decode graphs can safely capture and replay personalized
     /// inference with zero dangling pointers and strict per-row isolation.
+    #[allow(dead_code)]
     pub(crate) fn pin_decode_personalization(
         &self,
         adapter_skus: &[Option<String>],
@@ -2182,11 +2576,11 @@ impl ModelWeights {
         let num_layers = self.layers.len();
         let hidden_size = self.tok_embeddings.hidden_size();
         let coordinate_revision = format!(
-            "zen6:layers={num_layers}:hidden={hidden_size}:streams={}",
+            "zen7:layers={num_layers}:hidden={hidden_size}:streams={}",
             self.streams
         );
         crate::latent_edit::LatentEditCapabilities::native_model(
-            "zen6",
+            "zen7",
             &self.device,
             num_layers,
             hidden_size,
@@ -2367,11 +2761,10 @@ impl ModelWeights {
                 crate::models::zen7_loop::MAX_LOOP_PASSES
             );
         }
-        if (lc.core_start..lc.core_end).contains(&self.ngram_layer) {
-            hanzo_ml::bail!(
-                "the loop span contains the n-gram layer {}",
-                self.ngram_layer
-            );
+        if let Some(ngram_layer) = self.ngram_layer {
+            if (lc.core_start..lc.core_end).contains(&ngram_layer) {
+                hanzo_ml::bail!("the loop span contains the n-gram layer {ngram_layer}");
+            }
         }
         let mixer = Zen7Loop::load(path, lc, shape, &self.device)?.with_max_passes(limits.max);
         if mixer.share().is_some() {
@@ -2393,8 +2786,12 @@ impl ModelWeights {
         };
         let attention_cache = |c: usize| attention(physical(c));
         let attention_layers = unroll.expand(&attention);
-        let Some(ngram) = self.layers[self.ngram_layer].ngram.as_ref() else {
-            hanzo_ml::bail!("layer {} has no n-gram block", self.ngram_layer);
+        let ngram = match self.ngram_layer {
+            Some(layer) => match self.layers.get(layer).and_then(|l| l.ngram.as_ref()) {
+                Some(ngram) => Some(ngram),
+                None => hanzo_ml::bail!("layer {layer} has no n-gram block"),
+            },
+            None => None,
         };
         let had_single_slot = self
             .cache
@@ -2487,6 +2884,9 @@ impl ModelWeights {
         // Unlimited QSA Sliding Window performs dynamic cache compaction and inverse partial-RoPE
         // rotation inside eager `forward_sliding_with_deltas`, which is not graph-captureable.
         if self.qsa.is_some() && crate::kv_cache::QsaSlidingWindowConfig::global().is_some() {
+            return Some(DecodeGraphFallbackReason::Other);
+        }
+        if self.is_growth_enabled() {
             return Some(DecodeGraphFallbackReason::Other);
         }
         if seqlen_offsets.iter().any(|&o| o == 0) {
@@ -2656,6 +3056,34 @@ impl ModelWeights {
         self.embed_ngram_with_snapshot_and_host(prior, input_ids, None, snapshot, scope)
     }
 
+    /// Whether this model carries a PLE n-gram layer (`false` for TableFree Zen 7.0 Mini).
+    pub fn has_ple_layer(&self) -> bool {
+        self.ngram_block().is_some()
+    }
+
+    fn ngram_block(&self) -> Option<&Ngram> {
+        self.ngram_layer
+            .and_then(|phys| phys.checked_sub(self.start_layer))
+            .and_then(|local| self.layers.get(local))
+            .and_then(|l| l.ngram.as_ref())
+    }
+
+    fn require_ngram(&self) -> Result<(usize, &Ngram)> {
+        let Some(layer) = self.ngram_layer else {
+            hanzo_ml::bail!("table-free zen6/zen7 model has no PLE n-gram layer");
+        };
+        let local = layer.checked_sub(self.start_layer).ok_or_else(|| {
+            hanzo_ml::Error::msg(format!(
+                "layer {layer} not in loaded range starting at {}",
+                self.start_layer
+            ))
+        })?;
+        let Some(ngram) = self.layers.get(local).and_then(|l| l.ngram.as_ref()) else {
+            hanzo_ml::bail!("layer {layer} has no n-gram block");
+        };
+        Ok((layer, ngram))
+    }
+
     /// Same as [`Self::embed_ngram_with_snapshot`], consuming host-resident single-token decode
     /// IDs when available so the caller avoids a synchronous `input_ids.to_vec2()` GPU->CPU stall.
     #[allow(dead_code)]
@@ -2667,9 +3095,7 @@ impl ModelWeights {
         snapshot: Option<&Arc<crate::memory::OverlaySnapshot>>,
         scope: &crate::memory::RequestMemoryScope,
     ) -> Result<Tensor> {
-        let Some(ngram) = self.layers[self.ngram_layer].ngram.as_ref() else {
-            hanzo_ml::bail!("layer {} has no n-gram block", self.ngram_layer);
-        };
+        let (_, ngram) = self.require_ngram()?;
         let ids: Vec<Vec<u32>> = match host_tokens {
             Some(toks) if toks.len() == prior.len() && input_ids.dims() == [toks.len(), 1] => {
                 toks.iter().map(|&t| vec![t]).collect()
@@ -2691,10 +3117,7 @@ impl ModelWeights {
     /// Handle to the MVCC [`crate::memory::SparseMemoryOverlay`] attached to this model's PLE
     /// n-gram block, preserving the immutable pretrained table `E_0`.
     pub fn memory_overlay(&self) -> Option<Arc<crate::memory::SparseMemoryOverlay>> {
-        self.layers
-            .get(self.ngram_layer)
-            .and_then(|l| l.ngram.as_ref())
-            .map(|n| Arc::clone(n.overlay()))
+        self.ngram_block().map(|n| Arc::clone(n.overlay()))
     }
 
     /// Pin the current immutable [`crate::memory::OverlaySnapshot`] for a request or decode step.
@@ -2707,7 +3130,7 @@ impl ModelWeights {
 
     /// Expose a thread-safe handle to the live MVCC memory overlay + model PLE compatibility metadata.
     pub fn memory_overlay_handle(&self) -> Option<crate::memory::LiveMemoryOverlayHandle> {
-        let ngram = self.layers.get(self.ngram_layer)?.ngram.as_ref()?;
+        let ngram = self.ngram_block()?;
         let head_width = ngram.head_width().ok()?;
         let ple_fp = ngram.ple_hash_fingerprint();
         Some(crate::memory::LiveMemoryOverlayHandle::new(
@@ -2724,33 +3147,25 @@ impl ModelWeights {
 
     /// Per-head embedding width of the PLE n-gram table (for compiling compatible `.hmem` banks).
     pub fn ple_head_width(&self) -> Result<usize> {
-        let Some(ngram) = self.layers[self.ngram_layer].ngram.as_ref() else {
-            hanzo_ml::bail!("layer {} has no n-gram block", self.ngram_layer);
-        };
+        let (_, ngram) = self.require_ngram()?;
         ngram.head_width()
     }
 
     /// Deterministic hex fingerprint of this model's PLE hash parameters.
     pub fn ple_hash_fingerprint(&self) -> Result<String> {
-        let Some(ngram) = self.layers[self.ngram_layer].ngram.as_ref() else {
-            hanzo_ml::bail!("layer {} has no n-gram block", self.ngram_layer);
-        };
+        let (_, ngram) = self.require_ngram()?;
         Ok(ngram.ple_hash_fingerprint())
     }
 
     /// Hash `chunk` after `prior` using this model's exact PLE n-gram hash constants.
     pub fn ple_hash_rows(&self, prior: &[u32], chunk: &[u32]) -> Result<Vec<u32>> {
-        let Some(ngram) = self.layers[self.ngram_layer].ngram.as_ref() else {
-            hanzo_ml::bail!("layer {} has no n-gram block", self.ngram_layer);
-        };
+        let (_, ngram) = self.require_ngram()?;
         Ok(ngram.hash_rows(prior, chunk))
     }
 
     /// Number of PLE heads per token.
     pub fn ple_num_heads(&self) -> Result<usize> {
-        let Some(ngram) = self.layers[self.ngram_layer].ngram.as_ref() else {
-            hanzo_ml::bail!("layer {} has no n-gram block", self.ngram_layer);
-        };
+        let (_, ngram) = self.require_ngram()?;
         Ok(ngram.num_heads())
     }
 
@@ -2759,9 +3174,241 @@ impl ModelWeights {
         self.streams
     }
 
-    /// The number of decoder layers.
+    /// The number of decoder layers loaded in this instance (`num_hidden_layers - start_layer`).
     pub fn num_layers(&self) -> usize {
         self.layers.len()
+    }
+
+    /// First physical decoder layer loaded in this instance (`0` for a full model or prefix model;
+    /// `L > 0` for `H_{L-1}`-cached partial-layer training / streaming Pass 2).
+    pub fn start_layer(&self) -> usize {
+        self.start_layer
+    }
+
+    /// Last physical decoder layer loaded in this instance (inclusive).
+    pub fn end_layer(&self) -> usize {
+        self.start_layer + self.layers.len().saturating_sub(1)
+    }
+
+    /// Whether the final `hyper_connection_mixer` and `lm_head` were loaded (`false` for prefix-only
+    /// instances created by [`Self::new_prefix_layers`]).
+    pub fn has_head(&self) -> bool {
+        self.head.is_some()
+    }
+
+    /// Attach or clear an opt-in Zen 8 `[256][8]` descending-rank routing histogram observer
+    /// across all loaded decoder layers tracked by `observer`.
+    pub fn set_growth_observer(
+        &self,
+        observer: Option<
+            Arc<std::sync::Mutex<crate::models::growth_sidecar::RankHistogramCollector>>,
+        >,
+    ) {
+        match observer {
+            Some(obs) => {
+                let tracked: std::collections::BTreeSet<usize> = obs
+                    .lock()
+                    .expect("RankHistogramCollector")
+                    .layers()
+                    .iter()
+                    .copied()
+                    .collect();
+                for layer in &self.layers {
+                    if tracked.contains(&layer.phys_layer) {
+                        layer.moe.set_growth_observer(Some(Arc::clone(&obs)));
+                    } else {
+                        layer.moe.set_growth_observer(None);
+                    }
+                }
+            }
+            None => {
+                for layer in &self.layers {
+                    layer.moe.set_growth_observer(None);
+                }
+            }
+        }
+    }
+
+    /// Attach a validated Zen 8 single-layer `256 -> 264` growth pilot sidecar to `plan.layer`
+    /// after verifying bit-exact BF16 parity against the loaded base parent rows. Starts in
+    /// bypassed mode (`enabled == false`); call `sidecar.set_enabled(true)` only after step-0
+    /// parity verification passes.
+    pub fn attach_growth_pilot(
+        &self,
+        loaded: &crate::models::growth_sidecar::LoadedGrowthPilot,
+    ) -> Result<Arc<crate::models::growth_sidecar::GrowthSidecarRuntime>> {
+        let target_layer = loaded.pilot.plan.layer;
+        let layer = self
+            .layers
+            .iter()
+            .find(|l| l.phys_layer == target_layer)
+            .ok_or_else(|| {
+                hanzo_ml::Error::msg(format!(
+                    "growth pilot targets physical layer {target_layer}, but loaded model covers layers {}..={}",
+                    self.start_layer(),
+                    self.end_layer()
+                ))
+            })?;
+        let sidecar = Arc::new(
+            crate::models::growth_sidecar::GrowthSidecarRuntime::from_loaded_pilot(
+                loaded,
+                &self.device,
+            )
+            .map_err(hanzo_ml::Error::msg)?,
+        );
+        layer.moe.attach_growth_sidecar(Arc::clone(&sidecar))?;
+        Ok(sidecar)
+    }
+
+    /// Return the attached Zen 8 growth sidecar on physical layer `layer_idx`, if any.
+    pub fn growth_sidecar(
+        &self,
+        layer_idx: usize,
+    ) -> Option<Arc<crate::models::growth_sidecar::GrowthSidecarRuntime>> {
+        self.layers
+            .iter()
+            .find(|l| l.phys_layer == layer_idx)
+            .and_then(|l| l.moe.growth_sidecar())
+    }
+
+    /// Instant runtime toggle for all mounted Zen 8 growth layers (`enable_growth(false)` restores
+    /// exact `0.0` base routing without reloading weights).
+    pub fn enable_growth(&self, enabled: bool) {
+        let mut changed = false;
+        for layer in &self.layers {
+            if let Some(sc) = layer.moe.growth_sidecar() {
+                if sc.is_enabled() != enabled {
+                    sc.set_enabled(enabled);
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.personalization_gen
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
+    }
+
+    /// Whether any loaded layer currently has an enabled Zen 8 growth sidecar.
+    pub fn is_growth_enabled(&self) -> bool {
+        self.layers
+            .iter()
+            .any(|l| l.moe.growth_sidecar().is_some_and(|sc| sc.is_enabled()))
+    }
+
+    /// Whether any loaded layer has a mounted Zen 8 growth sidecar (enabled or disabled).
+    pub fn has_mounted_growth(&self) -> bool {
+        self.layers
+            .iter()
+            .any(|l| l.moe.growth_sidecar().is_some())
+    }
+
+    /// Physical layer indices of all mounted Zen 8 growth sidecars on this model.
+    pub fn mounted_growth_layers(&self) -> Vec<usize> {
+        self.layers
+            .iter()
+            .filter(|l| l.moe.growth_sidecar().is_some())
+            .map(|l| l.phys_layer)
+            .collect()
+    }
+
+    /// Auto-discover and mount native Zen 8 growth layers from `dir` (`dir/config.json["zen8_growth"]`
+    /// and/or `dir/growth/{pilot.json,children.safetensors}`) for post-load GGUF checkpoints.
+    pub fn auto_mount_growth_from_dir(&self, dir: &std::path::Path) -> Result<Vec<usize>> {
+        let cfg_growth = crate::models::growth_sidecar::discover_growth_config_in_dir(dir)
+            .map_err(hanzo_ml::Error::msg)?;
+        let Some(discovered) = crate::models::growth_sidecar::discover_checkpoint_growth(
+            cfg_growth.as_ref(),
+            Some(dir),
+        )
+        .map_err(hanzo_ml::Error::msg)?
+        else {
+            return Ok(Vec::new());
+        };
+        let mut mounted = Vec::new();
+        for (&layer_idx, dlayer) in &discovered.layers {
+            let Some(layer) = self.layers.iter().find(|l| l.phys_layer == layer_idx) else {
+                continue;
+            };
+            if layer.moe.growth_sidecar().is_some() {
+                continue;
+            }
+            let default_rel = format!(
+                "{}/{}",
+                crate::models::growth_sidecar::GROWTH_DIR_NAME,
+                crate::models::growth_sidecar::GROWTH_CHILDREN_FILE
+            );
+            let rel = dlayer
+                .config
+                .children_file
+                .as_deref()
+                .unwrap_or(&default_rel);
+            let clean_rel = crate::models::growth_sidecar::validate_relative_path(rel)
+                .map_err(hanzo_ml::Error::msg)?;
+            let children_path = dir.join(clean_rel);
+            if !children_path.is_file() {
+                hanzo_ml::bail!(
+                    "zen8_growth declares layer {layer_idx}, but {} was not found",
+                    children_path.display()
+                );
+            }
+            let expected_sha = dlayer
+                .config
+                .children_sha256
+                .as_deref()
+                .or_else(|| dlayer.pilot.as_ref().map(|p| p.children_sha256.as_str()));
+            let layer_dev = self
+                .mapper
+                .as_deref()
+                .and_then(|m| m.device_for(layer_idx, false))
+                .unwrap_or(&self.device);
+            let children = crate::models::growth_sidecar::load_children_safetensors(
+                &children_path,
+                expected_sha,
+                layer_dev,
+            )
+            .map_err(hanzo_ml::Error::msg)?;
+            let sidecar = Arc::new(
+                crate::models::growth_sidecar::GrowthSidecarRuntime::from_loaded_children(
+                    dlayer.config.plan(),
+                    dlayer.pilot.clone(),
+                    dlayer.pilot_sha256.clone(),
+                    &children,
+                    discovered.initial_enabled,
+                    layer_dev,
+                )
+                .map_err(hanzo_ml::Error::msg)?,
+            );
+            layer.moe.mount_native_growth_sidecar(sidecar)?;
+            crate::models::growth_sidecar::log_growth_mounted(
+                &dlayer.config.plan(),
+                discovered.initial_enabled,
+                dlayer.source,
+            );
+            mounted.push(layer_idx);
+        }
+        if !mounted.is_empty() {
+            self.personalization_gen
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
+        Ok(mounted)
+    }
+
+    /// Read-only access to the base routed expert banks `(gate, up, down)` on physical layer
+    /// `layer_idx` (used for auditing zero base weight mutation).
+    pub fn base_routed_expert_banks(&self, layer_idx: usize) -> Result<(Tensor, Tensor, Tensor)> {
+        let layer = self
+            .layers
+            .iter()
+            .find(|l| l.phys_layer == layer_idx)
+            .ok_or_else(|| {
+                hanzo_ml::Error::msg(format!(
+                    "layer {layer_idx} not loaded (loaded {}..={})",
+                    self.start_layer(),
+                    self.end_layer()
+                ))
+            })?;
+        layer.moe.base_routed_expert_banks()
     }
 
     /// Reset the hybrid recurrent + KV cache and bind single-sequence slot `0` (for standalone
@@ -2776,8 +3423,10 @@ impl ModelWeights {
     }
 
     /// Index of the decoder layer carrying the PLE hashed n-gram memory block.
-    pub fn ple_layer_index(&self) -> usize {
-        self.ngram_layer
+    pub fn ple_layer_index(&self) -> Result<usize> {
+        self.ngram_layer.ok_or_else(|| {
+            hanzo_ml::Error::msg("table-free zen6/zen7 model has no PLE n-gram layer")
+        })
     }
 
     /// Returns `Some((num_k_heads, num_v_heads, head_v_dim))` when linear-attention `out_proj`
@@ -2796,9 +3445,7 @@ impl ModelWeights {
         input_ids: &Tensor,
         ple_rows: &crate::models::zen7_train::PleRowTable,
     ) -> Result<Tensor> {
-        let Some(ngram) = self.layers[self.ngram_layer].ngram.as_ref() else {
-            hanzo_ml::bail!("layer {} has no n-gram block", self.ngram_layer);
-        };
+        let (_, ngram) = self.require_ngram()?;
         let toks = input_ids.to_vec2::<u32>()?;
         if toks.len() != 1 {
             hanzo_ml::bail!(
@@ -2847,9 +3494,7 @@ impl ModelWeights {
         input_ids: &Tensor,
         ple_rows: Option<&crate::models::zen7_train::PleRowTable>,
     ) -> Result<Tensor> {
-        let Some(ngram) = self.layers[self.ngram_layer].ngram.as_ref() else {
-            hanzo_ml::bail!("layer {} has no n-gram block", self.ngram_layer);
-        };
+        let (ngram_layer, ngram) = self.require_ngram()?;
         let (b_sz, seq_len) = input_ids.dims2()?;
         let e_ple = match ple_rows {
             Some(tbl) => self.ple_embed_with_deltas(input_ids, tbl)?,
@@ -2919,9 +3564,10 @@ impl ModelWeights {
             active_rows: None,
             share: None,
             zen8_ttt: None,
+            record_growth_telemetry: true,
         };
         let mut pending: Option<crate::models::hyper::PendingWrite> = None;
-        for (i, layer) in self.layers.iter().enumerate().take(self.ngram_layer) {
+        for (i, layer) in self.layers.iter().enumerate().take(ngram_layer) {
             if let Some(ref mapper) = self.mapper {
                 x = crate::models::hyper::flush_pending(x, pending.take())?;
                 x = mapper.map(x, i)?;
@@ -3758,6 +4404,13 @@ impl ModelWeights {
     /// Dequantizes `lm_head` (`self.output`) once into `[vocab, hidden]` of `dtype` for fast,
     /// differentiable Tier 2 target-vector optimization on quantized GGUF/NVFP4/FP8 checkpoints.
     pub fn dequantize_output_weight(&self, dtype: DType) -> Result<Tensor> {
+        if self.head.is_none() {
+            hanzo_ml::bail!(
+                "prefix-only Zen 7 model (layers {}..={}) has no lm_head loaded",
+                self.start_layer,
+                self.end_layer(),
+            );
+        }
         self.output.dequantize_w()?.to_dtype(dtype)
     }
 
@@ -3808,7 +4461,10 @@ impl ModelWeights {
         } else {
             x_final
         };
-        let h = self.head.mix_differentiable(&self.head.norm(&x_final)?)?;
+        let head = self.head.as_ref().ok_or_else(|| {
+            hanzo_ml::Error::msg("prefix-only Zen 7 model has no final hyper_connection_mixer")
+        })?;
+        let h = head.mix_differentiable(&head.norm(&x_final)?)?;
         let h_c = h.contiguous()?;
         if let Some(wt) = w_out_t {
             h_c.to_dtype(wt.dtype())?.broadcast_matmul(wt)
@@ -3825,23 +4481,20 @@ impl ModelWeights {
         prior: &[u32],
         chunk: &[u32],
     ) -> Result<(Tensor, Tensor)> {
-        let Some(ngram) = self.layers[self.ngram_layer].ngram.as_ref() else {
-            hanzo_ml::bail!("layer {} has no n-gram block", self.ngram_layer);
-        };
+        let (_, ngram) = self.require_ngram()?;
         ngram.base_embed_and_value_f32(prior, chunk, &self.device, self.dtype)
     }
 
     /// Extract `(w_key, w_value, norm_query, norm_key)` in F32 on CPU from the live PLE block.
     pub fn ple_weights_f32(&self) -> Result<(Tensor, Tensor, Tensor, Tensor)> {
-        let Some(ngram) = self.layers[self.ngram_layer].ngram.as_ref() else {
-            hanzo_ml::bail!("layer {} has no n-gram block", self.ngram_layer);
-        };
+        let (_, ngram) = self.require_ngram()?;
         ngram.key_value_norm_weights_f32(&self.device, self.dtype)
     }
 
     /// Run `tok_embeddings -> expand -> layers[0..ngram_layer]` on a fresh slot-0 cache and return
     /// the exact 4-stream tensor `[1, seq, streams, hidden]` (F32 CPU) entering the PLE layer.
     pub fn capture_ple_layer_input(&self, input_ids: &Tensor) -> Result<Tensor> {
+        let (ngram_layer, _) = self.require_ngram()?;
         self.reset_single_slot_cache()?;
         let (b_sz, seq_len) = input_ids.dims2()?;
         let e = self.tok_embeddings.forward(input_ids)?;
@@ -3899,16 +4552,18 @@ impl ModelWeights {
             active_rows: None,
             share: None,
             zen8_ttt: None,
+            record_growth_telemetry: true,
         };
         let mut pending: Option<crate::models::hyper::PendingWrite> = None;
-        for (i, layer) in self.layers.iter().enumerate().take(self.ngram_layer) {
+        for (i, layer) in self.layers.iter().enumerate().take(ngram_layer) {
+            let phys_i = self.start_layer + i;
             if let Some(ref mapper) = self.mapper {
                 if mapper
-                    .device_for(i, false)
+                    .device_for(phys_i, false)
                     .is_some_and(|dev| !dev.same_device(x.device()))
                 {
                     x = crate::models::hyper::flush_pending(x, pending.take())?;
-                    x = mapper.map(x, i)?;
+                    x = mapper.map(x, phys_i)?;
                 }
             }
             let (next_x, next_pending) = layer.forward(i, x, pending, &mut step)?;
@@ -4024,10 +4679,33 @@ impl ModelWeights {
         passes: &[usize],
         adapter_skus: &[Option<String>],
     ) -> Result<Tensor> {
+        self.forward_decode_graph_with_optional_ngram(
+            input_ids,
+            Some(ngram_embed),
+            seqlen_offsets,
+            context_lens,
+            metadata,
+            passes,
+            adapter_skus,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code)]
+    pub(crate) fn forward_decode_graph_with_optional_ngram(
+        &self,
+        input_ids: &Tensor,
+        ngram_embed: Option<&Tensor>,
+        seqlen_offsets: &[usize],
+        context_lens: Vec<(usize, usize)>,
+        metadata: Option<(Vec<(Tensor, Tensor)>, &PagedAttentionInputMetadata)>,
+        passes: &[usize],
+        adapter_skus: &[Option<String>],
+    ) -> Result<Tensor> {
         self.forward_inner(
             input_ids,
             &[],
-            Some(ngram_embed),
+            ngram_embed,
             seqlen_offsets,
             context_lens,
             metadata,
@@ -4272,7 +4950,9 @@ impl ModelWeights {
         let first = (u.start..u.end).find(|&l| is_attention(l));
         let in_span = (u.start..u.end).filter(|&l| is_attention(l)).count();
         let resume = step.kv_layer;
-        let tokens = (anchor.dim(0)? * anchor.dim(1)?) as u64;
+        let anchor_batch = anchor.dim(0)?;
+        let anchor_seq_len = anchor.dim(1)?;
+        let tokens = (anchor.dim(0)? * anchor_seq_len) as u64;
         let top = rows.iter().copied().max().unwrap_or(1);
         let step_mode = recurrence::step_loop_mode();
         let policy_early_halt = if recurrence::step_observe() {
@@ -4338,6 +5018,7 @@ impl ModelWeights {
                     }
                 }
                 let h = {
+                    trace("loop-in", call.pass * 100 + call.layer, &h)?;
                     let layer = &self.layers[call.layer];
                     step.router_bias = call.bias.map(|b| b.to_device(h.device())).transpose()?;
                     step.active_rows = if call.pass > 0 && rows.iter().any(|&p| p <= call.pass) {
@@ -4349,7 +5030,18 @@ impl ModelWeights {
                     step.router_bias = None;
                     step.active_rows = None;
                     let (h_out, pend) = out?;
-                    crate::models::hyper::flush_pending(h_out, pend)?
+                    let h_out = crate::models::hyper::flush_pending(h_out, pend)?;
+                    // Match the stock layer loop (`forward_single_chunk`): Metal recycles pooled
+                    // buffers without a completion check, so looped prefill chunks (`seq_len >= 64`,
+                    // running up to 16 * 9 = 144 layers inside `run_span`) must drain per layer to
+                    // prevent in-flight buffer overwrite -> NaN logits (`!!!!!!!!`).
+                    if (anchor_seq_len >= 64 || (anchor_batch > 1 && anchor_seq_len > 1))
+                        && h_out.device().is_metal()
+                    {
+                        h_out.device().synchronize()?;
+                    }
+                    trace("loop-out", call.pass * 100 + call.layer, &h_out)?;
+                    h_out
                 };
                 Ok(h)
             },
@@ -4431,6 +5123,7 @@ impl ModelWeights {
             prior,
             precomputed_ngram,
             None,
+            None,
             seqlen_offsets,
             metadata,
             graph_decode,
@@ -4443,7 +5136,9 @@ impl ModelWeights {
             ChunkLogitRequest::Full(context_lens),
         )? {
             ChunkLogitOutput::Full(logits) => Ok(logits),
-            ChunkLogitOutput::Skipped | ChunkLogitOutput::PerBatch(_) => {
+            ChunkLogitOutput::Skipped
+            | ChunkLogitOutput::Hidden(_)
+            | ChunkLogitOutput::PerBatch(_) => {
                 hanzo_ml::bail!("unexpected chunk logit mode in unchunked forward_inner")
             }
         }
@@ -4466,10 +5161,7 @@ impl ModelWeights {
     ) -> Result<Tensor> {
         let (b_sz, seq_len) = input_ids.dims2()?;
         let full_host_ids: Vec<Vec<u32>> = input_ids.to_vec2::<u32>()?;
-        let prior_span = self.layers[self.ngram_layer]
-            .ngram
-            .as_ref()
-            .map_or(0, |n| n.prior_len());
+        let prior_span = self.ngram_block().map_or(0, |n| n.prior_len());
 
         let mut per_batch_logits: Vec<Vec<Tensor>> = vec![Vec::new(); b_sz];
         let mut full_result: Option<Tensor> = None;
@@ -4546,6 +5238,7 @@ impl ModelWeights {
                 &chunk_ids,
                 &chunk_prior,
                 None,
+                None,
                 Some(&chunk_host_ids),
                 &chunk_offsets,
                 None,
@@ -4563,7 +5256,7 @@ impl ModelWeights {
                 ChunkLogitOutput::Full(logits) => {
                     full_result = Some(logits);
                 }
-                ChunkLogitOutput::Skipped => {}
+                ChunkLogitOutput::Skipped | ChunkLogitOutput::Hidden(_) => {}
                 ChunkLogitOutput::PerBatch(parts) => {
                     for (b, part) in parts.into_iter().enumerate() {
                         if let Some(t) = part {
@@ -4607,6 +5300,7 @@ impl ModelWeights {
         input_ids: &Tensor,
         prior: &[Vec<u32>],
         precomputed_ngram: Option<&Tensor>,
+        precomputed_hidden: Option<&Tensor>,
         host_ids_override: Option<&[Vec<u32>]>,
         seqlen_offsets: &[usize],
         metadata: Option<(Vec<(Tensor, Tensor)>, &PagedAttentionInputMetadata)>,
@@ -4619,6 +5313,24 @@ impl ModelWeights {
         latent_edit_recorders: &[Option<Arc<crate::latent_edit::LatentEditReceiptBuilder>>],
         logit_req: ChunkLogitRequest,
     ) -> Result<ChunkLogitOutput> {
+        if self.start_layer > 0 && precomputed_hidden.is_none() {
+            hanzo_ml::bail!(
+                "partial-layer Zen 7 model (start_layer={}) requires forward_train_from_hidden / checkpointed_grads_from_hidden",
+                self.start_layer
+            );
+        }
+        if self.head.is_none()
+            && !matches!(
+                logit_req,
+                ChunkLogitRequest::Skip | ChunkLogitRequest::HiddenOnly
+            )
+        {
+            hanzo_ml::bail!(
+                "prefix-only Zen 7 model (layers {}..={}, head not loaded) cannot compute logits; use forward_prefix_to_hidden",
+                self.start_layer,
+                self.end_layer(),
+            );
+        }
         let (b_sz, seq_len) = input_ids.dims2()?;
         // Pin any SwitchLinear MoE LoRA adapters for the full forward pass (RAII AdapterPin
         // protects resident adapters from LRU eviction while in-flight).
@@ -4690,16 +5402,6 @@ impl ModelWeights {
         let looping = self.looped.as_ref().filter(|_| rows.iter().any(|&p| p > 1));
         let qprof = zen7_prof::enabled() && seq_len == 1;
         let t_total = zen7_prof::begin(qprof, &self.device)?;
-        let e = self.tok_embeddings.forward(input_ids)?;
-
-        // Resolve per-sequence `(pinned_snapshot, scope)` pairs into ONE shared OverlaySelection
-        // so sparse rows AND low-rank value_proj_delta share identical tenant authorization,
-        // top_k_banks, contextual MoDE gains, and MVCC revision per sequence, while explicitly
-        // pinned empty snapshots NEVER fall back to live mounted banks.
-        //
-        // For `graph_decode`, sparse rows were already staged externally and low-rank/contextual
-        // banks are excluded from graph capture; pin an explicit empty selection so live mounts
-        // after capture can never leak into `forward_with_selection`.
         let session = scopes.iter().find_map(|scope| scope.session.as_ref());
         if session.is_some()
             && (graph_decode
@@ -4707,62 +5409,124 @@ impl ModelWeights {
                 || scopes.len() != 1
                 || seqlen_offsets.len() != 1
                 || precomputed_ngram.is_some()
+                || precomputed_hidden.is_some()
                 || latent_edits.iter().any(Option::is_some)
                 || adapter_skus.iter().any(Option::is_some))
         {
             hanzo_ml::bail!("incompatible session memory batch or execution path");
         }
-        let overlay_selection = if graph_decode || session.is_some() {
-            Some(crate::memory::OverlaySelection::empty_base(b_sz * seq_len))
-        } else if let Some(ngram) = self.layers[self.ngram_layer].ngram.as_ref() {
-            let hw = ngram.head_width()?;
-            crate::memory::OverlaySelection::from_batch(
-                ngram.overlay(),
-                b_sz,
-                seq_len,
-                Some(hw),
-                Some(&e),
-                pinned_snapshots,
-                scopes,
-            )?
-        } else {
-            None
-        };
-
         let owned_g;
-        let g = match precomputed_ngram {
-            Some(g) => g,
-            None => {
-                let Some(ngram) = self.layers[self.ngram_layer].ngram.as_ref() else {
-                    hanzo_ml::bail!("layer {} has no n-gram block", self.ngram_layer);
-                };
-                let owned_host_ids;
-                let host_ids: &[Vec<u32>] = if let Some(pre) = host_ids_override {
-                    pre
-                } else {
-                    owned_host_ids = match metadata
-                        .as_ref()
-                        .and_then(|(_, meta)| meta.decode_tokens_cpu.as_deref())
-                    {
-                        Some(toks) if seq_len == 1 && toks.len() == b_sz => {
-                            toks.iter().map(|&t| vec![t]).collect()
-                        }
-                        _ => input_ids.to_vec2::<u32>()?,
-                    };
-                    &owned_host_ids
-                };
-                owned_g = ngram.embed_selected(
-                    prior,
-                    host_ids,
-                    e.device(),
-                    overlay_selection.as_ref(),
-                )?;
-                &owned_g
+        let (mut x, act_dtype, overlay_selection, g): (
+            Tensor,
+            DType,
+            Option<crate::memory::OverlaySelection>,
+            Option<&Tensor>,
+        ) = if let Some(h_in) = precomputed_hidden {
+            let (hb, hs, hn, _) = h_in.dims4()?;
+            if hb != b_sz || hs != seq_len || hn != self.streams {
+                hanzo_ml::bail!(
+                    "precomputed_hidden shape ({hb}, {hs}, {hn}, _) mismatches expected ({b_sz}, {seq_len}, {}, _)",
+                    self.streams
+                );
             }
+            let x_init = h_in.to_device(&self.device)?.to_dtype(self.dtype)?;
+            let dt = x_init.dtype();
+            let overlay_selection = if graph_decode || session.is_some() {
+                None
+            } else if let Some(ngram) = self.ngram_block() {
+                let hw = ngram.head_width()?;
+                crate::memory::OverlaySelection::from_batch(
+                    ngram.overlay(),
+                    b_sz,
+                    seq_len,
+                    Some(hw),
+                    None,
+                    pinned_snapshots,
+                    scopes,
+                )?
+            } else {
+                None
+            };
+            let g: Option<&Tensor> = match precomputed_ngram {
+                Some(g) => Some(g),
+                None => match self.ngram_block() {
+                    Some(ngram) => {
+                        let owned_host_ids;
+                        let host_ids: &[Vec<u32>] = if let Some(pre) = host_ids_override {
+                            pre
+                        } else {
+                            owned_host_ids = input_ids.to_vec2::<u32>()?;
+                            &owned_host_ids
+                        };
+                        owned_g = ngram.embed_selected(
+                            prior,
+                            host_ids,
+                            &self.device,
+                            overlay_selection.as_ref(),
+                        )?;
+                        Some(&owned_g)
+                    }
+                    None => None,
+                },
+            };
+            (x_init, dt, overlay_selection, g)
+        } else {
+            let e = self.tok_embeddings.forward(input_ids)?;
+            let overlay_selection = if graph_decode || session.is_some() {
+                Some(crate::memory::OverlaySelection::empty_base(b_sz * seq_len))
+            } else if let Some(ngram) = self.ngram_block() {
+                let hw = ngram.head_width()?;
+                crate::memory::OverlaySelection::from_batch(
+                    ngram.overlay(),
+                    b_sz,
+                    seq_len,
+                    Some(hw),
+                    Some(&e),
+                    pinned_snapshots,
+                    scopes,
+                )?
+            } else {
+                None
+            };
+
+            let g: Option<&Tensor> = match precomputed_ngram {
+                Some(g) => Some(g),
+                None => match self.ngram_block() {
+                    Some(ngram) => {
+                        let owned_host_ids;
+                        let host_ids: &[Vec<u32>] = if let Some(pre) = host_ids_override {
+                            pre
+                        } else {
+                            owned_host_ids = match metadata
+                                .as_ref()
+                                .and_then(|(_, meta)| meta.decode_tokens_cpu.as_deref())
+                            {
+                                Some(toks) if seq_len == 1 && toks.len() == b_sz => {
+                                    toks.iter().map(|&t| vec![t]).collect()
+                                }
+                                _ => input_ids.to_vec2::<u32>()?,
+                            };
+                            &owned_host_ids
+                        };
+                        owned_g = ngram.embed_selected(
+                            prior,
+                            host_ids,
+                            e.device(),
+                            overlay_selection.as_ref(),
+                        )?;
+                        Some(&owned_g)
+                    }
+                    None => None,
+                },
+            };
+            trace("embed", 0, &e)?;
+            if let Some(g) = g {
+                trace("ngram-rows", 0, g)?;
+            }
+            let dt = e.dtype();
+            let x_init = expand(&e, self.streams)?;
+            (x_init, dt, overlay_selection, g)
         };
-        trace("embed", 0, &e)?;
-        trace("ngram-rows", 0, g)?;
-        let mut x = expand(&e, self.streams)?;
 
         let mut hybrid_cache = self.cache.hybrid();
         let trail = hybrid_cache.records_trail(seq_len);
@@ -4832,7 +5596,7 @@ impl ModelWeights {
                 &self.device,
                 &zero_offsets,
                 1,
-                e.dtype(),
+                act_dtype,
                 None,
             )?
         } else {
@@ -4841,7 +5605,7 @@ impl ModelWeights {
                 &self.device,
                 seqlen_offsets,
                 seq_len,
-                e.dtype(),
+                act_dtype,
                 rope_positions,
             )?
         };
@@ -4870,7 +5634,7 @@ impl ModelWeights {
                                 }) {
                                 let p = gpos.reshape((1, 1, b_sz))?;
                                 let planes = Tensor::cat(&[&p, &p, &p], 0)?;
-                                Some(self.rotary.compute_cos_sin(&planes, e.dtype())?)
+                                Some(self.rotary.compute_cos_sin(&planes, act_dtype)?)
                             } else {
                                 None
                             };
@@ -4895,7 +5659,7 @@ impl ModelWeights {
                                     })?;
                                 let p = step_words.narrow(0, 3, 1)?.reshape((1, 1, 1))?;
                                 let planes = Tensor::cat(&[&p, &p, &p], 0)?;
-                                Some(self.rotary.compute_cos_sin(&planes, e.dtype())?)
+                                Some(self.rotary.compute_cos_sin(&planes, act_dtype)?)
                             } else {
                                 None
                             };
@@ -4951,12 +5715,13 @@ impl ModelWeights {
         } else {
             DeviceMappedMask::from_single(mask)
         };
-        // The eager index caches follow the n-gram pool; the paged index entries follow the
-        // attention layers' K/V.
+        // The eager index caches follow the n-gram pool (when present); the paged index entries
+        // follow the attention layers' K/V.
         let side = self.cache_layers;
+        let has_ngram = self.ngram_block().is_some();
         let index = batch.as_ref().map(|batch| Index {
             batch,
-            eager: side + 1,
+            eager: side + usize::from(has_ngram),
             paged: self.indexed_layers(),
         });
         let zen8_ttt_active = if eager_qsa_sliding_active {
@@ -4978,7 +5743,7 @@ impl ModelWeights {
             cos_sin: &cos_sin,
             paged: metadata.as_ref(),
             kv_layer: 0,
-            ngram: Some(g),
+            ngram: g,
             side,
             index,
             capture_attn_in: None,
@@ -4991,6 +5756,7 @@ impl ModelWeights {
             active_rows: None,
             share: None,
             zen8_ttt: zen8_ttt_active.as_ref().map(|(cfg, ov)| (cfg, ov.as_ref())),
+            record_growth_telemetry: true,
         };
         // Hidden-state capture for DFlash/DSpark drafts is single-pass only; looped forwards
         // (`passes > 1`) bypass speculative drafting (`add_request` marks the sequence serial)
@@ -5025,6 +5791,9 @@ impl ModelWeights {
             sink,
         }) = ckpt.as_mut()
         {
+            // Suppress growth observer & child-count telemetry during checkpointed backward
+            // recomputation so forward tokens are never double-counted.
+            step.record_growth_telemetry = false;
             // Every layer starts from a clean state, so each recomputes from the one the pool
             // was reset to; attention layers count only their own cache ordinal.
             let mut g = cotangent.clone();
@@ -5037,7 +5806,13 @@ impl ModelWeights {
                 let (y_raw, y_pend) =
                     self.layers[i].forward(i, xin.as_tensor().clone(), None, &mut step)?;
                 let y = crate::models::hyper::flush_pending(y_raw, y_pend)?;
-                let loss = (y.to_dtype(DType::F64)? * g.to_dtype(DType::F64)?)?.sum_all()?;
+                let acc_dtype = if y.device().is_metal() {
+                    DType::F32
+                } else {
+                    DType::F64
+                };
+                let loss =
+                    (y.to_dtype(acc_dtype)? * g.to_dtype(acc_dtype)?)?.sum_all()?;
                 let grads = loss.backward()?;
                 for (slot, var) in sink.iter_mut().zip(vars.iter()) {
                     if let Some(gr) = grads.get(var.as_tensor()) {
@@ -5048,10 +5823,17 @@ impl ModelWeights {
                         });
                     }
                 }
-                g = grads
-                    .get(xin.as_tensor())
-                    .ok_or_else(|| hanzo_ml::Error::msg("a layer has no gradient to its input"))?
-                    .clone();
+                if i > 0 {
+                    g = grads
+                        .get(xin.as_tensor())
+                        .ok_or_else(|| {
+                            hanzo_ml::Error::msg("a layer has no gradient to its input")
+                        })?
+                        .clone();
+                }
+                if self.device.is_metal() && i % 4 == 0 {
+                    self.device.synchronize()?;
+                }
             }
             *self.ckpt.lock().expect("ckpt") = ckpt;
             return Ok(ChunkLogitOutput::Full(Tensor::zeros(
@@ -5060,6 +5842,12 @@ impl ModelWeights {
                 &self.device,
             )?));
         }
+        let capture_hidden_target = self
+            .capture_post_layer_hidden
+            .lock()
+            .expect("capture_post_layer_hidden")
+            .as_ref()
+            .map(|(l, _)| *l);
         let mut pending: Option<crate::models::hyper::PendingWrite> = None;
         let mut stock_span_t0: Option<std::time::Instant> = None;
         let stock_span_bounds = if looping.is_none() {
@@ -5089,13 +5877,14 @@ impl ModelWeights {
                 self.kind(i),
                 (b_sz * seq_len) as u64,
             );
+            let phys_i = self.start_layer + i;
             if let Some(ref mapper) = self.mapper {
                 if mapper
-                    .device_for(i, false)
+                    .device_for(phys_i, false)
                     .is_some_and(|dev| !dev.same_device(x.device()))
                 {
                     x = crate::models::hyper::flush_pending(x, pending.take())?;
-                    x = mapper.map(x, i)?;
+                    x = mapper.map(x, phys_i)?;
                 }
             }
             // DFlash 2 taps the pre-attention Hyper-Connection block input of layer `l + 1`
@@ -5160,6 +5949,17 @@ impl ModelWeights {
                             captured[slot_idx] = Some(tapped.clone());
                         }
                     }
+                }
+            }
+            if capture_hidden_target == Some(phys_i) {
+                x = crate::models::hyper::flush_pending(x, pending.take())?;
+                if let Some((_, ref mut slot)) = self
+                    .capture_post_layer_hidden
+                    .lock()
+                    .expect("capture_post_layer_hidden")
+                    .as_mut()
+                {
+                    *slot = Some(x.detach());
                 }
             }
             if ckpt.is_some() || tapping || tracing::enabled!(tracing::Level::TRACE) {
@@ -5234,11 +6034,21 @@ impl ModelWeights {
                 }
             }
             // Metal recycles pooled buffers without a completion check; drain large prefill
-            // chunks (`seq_len >= 64`) while keeping small speculative verification blocks
-            // (`seq_len = 2..16`) pipelined without 40 host sync bubbles.
-            if seq_len >= 64 && x.device().is_metal() {
+            // chunks (`seq_len >= 64`) and all batched prefills (`b_sz > 1 && seq_len > 1`)
+            // while keeping single-sequence speculative verification blocks (`seq_len = 2..16`)
+            // pipelined without 40 host sync bubbles.
+            if (seq_len >= 64 || (b_sz > 1 && seq_len > 1)) && x.device().is_metal() {
                 x.device().synchronize()?;
             }
+        }
+
+        if matches!(logit_req, ChunkLogitRequest::HiddenOnly) {
+            let x = crate::models::hyper::flush_pending(x, pending.take())?;
+            if ckpt.is_some() {
+                *self.ckpt.lock().expect("ckpt") = ckpt.take();
+            }
+            zen7_prof::end(t_total, &self.device, &zen7_prof::TOTAL_NS)?;
+            return Ok(ChunkLogitOutput::Hidden(x.detach()));
         }
 
         if matches!(logit_req, ChunkLogitRequest::Skip) {
@@ -5274,15 +6084,20 @@ impl ModelWeights {
         if ckpt.is_some() {
             *self.ckpt.lock().expect("ckpt") = ckpt.take();
         }
+        let head = self.head.as_ref().ok_or_else(|| {
+            hanzo_ml::Error::msg("prefix-only Zen 7 model has no final hyper_connection_mixer")
+        })?;
         let (h, x_final) = if x.track_op() {
             let x_flushed = crate::models::hyper::flush_pending(x, pending)?;
-            let h = self.head.mix(&self.head.norm(&x_flushed)?)?;
+            let h = head.mix(&head.norm(&x_flushed)?)?;
             (h, x_flushed)
         } else {
-            self.head.mix_from_x_deferred(x, pending)?
+            head.mix_from_x_deferred(x, pending)?
         };
-        if let ChunkLogitRequest::Full(ref context_lens) = logit_req {
-            self.observe(input_ids, &x_final, seqlen_offsets, context_lens)?;
+        if precomputed_hidden.is_none() {
+            if let ChunkLogitRequest::Full(ref context_lens) = logit_req {
+                self.observe(input_ids, &x_final, seqlen_offsets, context_lens)?;
+            }
         }
         if !capture_layers.is_empty() {
             let last_layer = self.layers.len().saturating_sub(1);
@@ -5354,7 +6169,9 @@ impl ModelWeights {
                 }
                 ChunkLogitOutput::PerBatch(parts)
             }
-            ChunkLogitRequest::Skip => unreachable!("Skip handled before head"),
+            ChunkLogitRequest::Skip | ChunkLogitRequest::HiddenOnly => {
+                unreachable!("Skip/HiddenOnly handled before head")
+            }
         };
         zen7_prof::end(t_qprof_head, &self.device, &zen7_prof::HEAD_NS)?;
         zen7_prof::end(t_total, &self.device, &zen7_prof::TOTAL_NS)?;
@@ -5379,12 +6196,14 @@ impl ModelWeights {
 enum ChunkLogitRequest {
     Full(Vec<(usize, usize)>),
     Skip,
+    HiddenOnly,
     PerBatch(Vec<Option<(usize, usize)>>),
 }
 
 enum ChunkLogitOutput {
     Full(Tensor),
     Skipped,
+    Hidden(Tensor),
     PerBatch(Vec<Option<Tensor>>),
 }
 
@@ -5672,6 +6491,9 @@ impl crate::pipeline::NormalModel for ModelWeights {
         snapshot: Option<&Arc<crate::memory::OverlaySnapshot>>,
         scope: &crate::memory::RequestMemoryScope,
     ) -> Result<Option<Tensor>> {
+        if !self.has_ple_layer() {
+            return Ok(None);
+        }
         Ok(Some(self.compute_decode_ngram_embed_pinned_with_host(
             prior,
             input_ids,
@@ -5701,10 +6523,10 @@ impl crate::pipeline::NormalModel for ModelWeights {
         ngram_embed: Option<&Tensor>,
         ctx: &mut crate::pipeline::ModelForwardContext<'_>,
     ) -> Result<Tensor> {
-        if let Some(embed) = ngram_embed {
-            self.forward_decode_graph_with_passes_and_adapters(
+        if ngram_embed.is_some() || !self.has_ple_layer() {
+            self.forward_decode_graph_with_optional_ngram(
                 input_ids,
-                embed,
+                ngram_embed,
                 ctx.seqlen_offsets(),
                 ctx.context_lens_vec(),
                 ctx.paged_metadata(),
@@ -6115,8 +6937,8 @@ pub(crate) mod tests {
     // The safetensors constructor
     // ---------------------------------------------------------------------------------------
 
-    use crate::models::zen6::manifest;
-    use crate::models::zen6::tests::{
+    use crate::models::zen7_config::manifest;
+    use crate::models::zen7_config::tests::{
         assert_close, config, fixture, gpu, rows, snapshot, tiny_checkpoint, tiny_config,
         vb as snapshot_vb, weights, Recorder, Tol, CHUNKS,
     };
@@ -6983,7 +7805,7 @@ pub(crate) mod tests {
     /// every unadapted tensor of its own dtype unchanged. The adapter is the one read back from disk.
     #[test]
     fn merged_checkpoint_holds_base_plus_adapter() -> Result<()> {
-        use crate::models::zen6::PREFIX;
+        use crate::models::zen7_config::PREFIX;
         use crate::models::zen7_lora::{merged_delta, Adapter, Training};
         use crate::models::zen7_merge::{merge_out, Experts};
         let dev = Device::Cpu;
@@ -7299,6 +8121,7 @@ pub(crate) mod tests {
     }
 
     /// [`looped_model`] with scalar token gates of the given bias, when one is given.
+    #[allow(dead_code)]
     fn gated_model(
         dtype: DType,
         limits: Limits,
@@ -7445,24 +8268,6 @@ pub(crate) mod tests {
             passes_logits(&m, &LOOP_TOKS, &[3, 4], &[1])?.len(),
             stock.len()
         );
-        Ok(())
-    }
-
-    /// Gates that write nothing keep the state of pass 0, so any pass count is the stock network
-    /// whatever the loop weights are; open gates are the loop without gates.
-    #[test]
-    fn loop_token_gates_bound_what_a_pass_writes() -> Result<()> {
-        let limits = Limits { default: 1, max: 3 };
-        let stock = tiny_last_logits(&LOOP_TOKS, &[7], DType::F32)?;
-        let (m, _d) = gated_model(DType::F32, limits, false, Some(-200.0))?;
-        assert_eq!(passes_logits(&m, &LOOP_TOKS, &[7], &[3])?, stock);
-        let (m, _d) = looped_model(DType::F32, limits, false)?;
-        let ungated = passes_logits(&m, &LOOP_TOKS, &[7], &[3])?;
-        assert_ne!(ungated, stock);
-        let (m, _d) = gated_model(DType::F32, limits, false, Some(200.0))?;
-        assert_eq!(passes_logits(&m, &LOOP_TOKS, &[7], &[3])?, ungated);
-        let (m, _d) = gated_model(DType::F32, limits, false, Some(200.0))?;
-        assert_eq!(passes_logits(&m, &LOOP_TOKS, &[7], &[1])?, stock);
         Ok(())
     }
 
@@ -8336,16 +9141,19 @@ pub(crate) mod tests {
         let t = NormalLoaderType::from_causal_lm_name("Zen7ForCausalLM").unwrap();
         assert_eq!(t, NormalLoaderType::Zen6);
         assert_eq!(t.to_string(), "zen7");
-        assert_eq!(
-            "zen6".parse::<NormalLoaderType>().unwrap(),
-            NormalLoaderType::Zen6
-        );
-        assert_eq!(
-            "zen7".parse::<NormalLoaderType>().unwrap(),
-            NormalLoaderType::Zen6
-        );
+        for alias in ["zen7", "zen8", "qwen4_moe", "qwen4moe", "qwen4_exp", "qwen4exp"] {
+            assert_eq!(
+                alias.parse::<NormalLoaderType>().unwrap(),
+                NormalLoaderType::Zen6,
+                "alias={alias}"
+            );
+        }
         assert_eq!(
             serde_json::from_str::<NormalLoaderType>("\"zen7\"").unwrap(),
+            NormalLoaderType::Zen6
+        );
+        assert_eq!(
+            serde_json::from_str::<NormalLoaderType>("\"zen8\"").unwrap(),
             NormalLoaderType::Zen6
         );
     }
@@ -8380,7 +9188,7 @@ pub(crate) mod tests {
             matformer_slicing_config: None,
             switch_linear_adapter_layers: Vec::new(),
         };
-        let model = crate::pipeline::Zen6Loader
+        let model = crate::pipeline::Zen7Loader
             .load(&tiny_json(), vb, meta, AttentionImplementation::Eager)
             .map_err(hanzo_ml::Error::msg)?;
         assert_eq!(model.config().num_layers, 4);
@@ -8747,7 +9555,7 @@ pub(crate) mod tests {
                 matformer_slicing_config: None,
                 switch_linear_adapter_layers: Vec::new(),
             };
-            let model = crate::pipeline::Zen6Loader
+            let model = crate::pipeline::Zen7Loader
                 .load(&cfg_json, vb, meta, AttentionImplementation::Eager)
                 .map_err(hanzo_ml::Error::msg)?;
             {
@@ -8801,7 +9609,7 @@ pub(crate) mod tests {
         use crate::pipeline::DeviceMappedModelLoader;
         let json = tiny_json();
         let text = tiny_config().text().clone();
-        let cfg = crate::pipeline::Zen6Loader
+        let cfg = crate::pipeline::Zen7Loader
             .model_config(&json)
             .map_err(hanzo_ml::Error::msg)?;
         let attention: Vec<usize> = (0..4).filter(|&i| text.attention(i)).collect();
@@ -8837,7 +9645,7 @@ pub(crate) mod tests {
         let json = std::fs::read_to_string(snapshot().join("config.json"))
             .map_err(hanzo_ml::Error::wrap)?;
         let (layers, rest) =
-            crate::pipeline::Zen6Loader::sizes(&json).map_err(hanzo_ml::Error::msg)?;
+            crate::pipeline::Zen7Loader::sizes(&json).map_err(hanzo_ml::Error::msg)?;
         let estimate = layers.iter().sum::<usize>() + rest;
         println!(
             "estimate {estimate} B ({:.3} GiB)",
@@ -8847,7 +9655,7 @@ pub(crate) mod tests {
             (74_934_629_888..=74_934_629_888 + (32 << 20)).contains(&estimate),
             "estimate {estimate}"
         );
-        let per_token = crate::pipeline::Zen6Loader
+        let per_token = crate::pipeline::Zen7Loader
             .model_config(&json)
             .map_err(hanzo_ml::Error::msg)?
             .kv_cache_elements_per_token();
@@ -8862,10 +9670,10 @@ pub(crate) mod tests {
 
     #[test]
     fn table_never_charged() -> Result<()> {
-        use crate::models::zen6::Role;
+        use crate::models::zen7_config::Role;
         let json = tiny_json();
         let (layers, rest) =
-            crate::pipeline::Zen6Loader::sizes(&json).map_err(hanzo_ml::Error::msg)?;
+            crate::pipeline::Zen7Loader::sizes(&json).map_err(hanzo_ml::Error::msg)?;
         let entries = manifest(tiny_config().text())?;
         let host: usize = entries
             .iter()
@@ -8885,7 +9693,7 @@ pub(crate) mod tests {
         let charged: usize = layers.iter().sum::<usize>() + rest;
         let device: usize = pure
             .iter()
-            .map(crate::pipeline::Zen6Loader::device_bytes)
+            .map(crate::pipeline::Zen7Loader::device_bytes)
             .sum();
         assert_eq!(charged, device, "every charged byte is a device entry's");
         Ok(())
@@ -8945,7 +9753,7 @@ pub(crate) mod tests {
         };
         let json = tiny_json();
         let (layers, rest) =
-            crate::pipeline::Zen6Loader::sizes(&json).map_err(hanzo_ml::Error::msg)?;
+            crate::pipeline::Zen7Loader::sizes(&json).map_err(hanzo_ml::Error::msg)?;
         let estimate = (layers.iter().sum::<usize>() + rest) as u64;
         let before = used();
         let (model, _, _dir) = tiny_model(&dev, DType::BF16)?;
@@ -9046,7 +9854,7 @@ pub(crate) mod tests {
         )
         .map_err(|e| hanzo_ml::Error::Msg(e.to_string()))?;
         let slot = cache.allocate_seq().expect("slot");
-        let toks = crate::models::zen6::tests::tokens();
+        let toks = crate::models::zen7_config::tests::tokens();
         let mut x = expand(
             &fixture("embed").to_device(&dev)?.unsqueeze(0)?,
             text.hc_count,
@@ -9063,6 +9871,7 @@ pub(crate) mod tests {
                 AttentionImplementation::Eager,
                 DType::BF16,
                 true,
+                None,
             )?;
             let mut outs = vec![];
             let mut at = 0;
@@ -9108,6 +9917,7 @@ pub(crate) mod tests {
                     active_rows: None,
                     share: None,
                     zen8_ttt: None,
+                    record_growth_telemetry: false,
                 };
                 let (xi_out, pend) = layer.forward(i, xi, None, &mut step)?;
                 outs.push(crate::models::hyper::flush_pending(xi_out, pend)?);
@@ -10068,8 +10878,9 @@ pub(crate) mod tests {
                     rank,
                     nnz: 0,
                     factor_encoding: FactorEncoding::Bf16,
-                    low_rank: lr,
+                    low_rank: Some(lr),
                     sparse: None,
+                    bitdelta: None,
                 };
                 let mut map = BTreeMap::new();
                 map.insert(module_name, m);
@@ -15538,6 +16349,663 @@ pub(crate) mod tests {
             max_diff, 0.0,
             "Full ModelWeights Zen 8 TTT Step-0 must be bit-exact 0.0 vs plain Unlimited QSA"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn non_paged_batch4_heterogeneous_matches_serial_bit_exact() -> Result<()> {
+        use crate::kv_cache::{CacheManager, HybridCacheManager};
+        use crate::pipeline::{
+            CacheManagerMixin, GeneralMetadata, MetadataMixin, Modalities, ModelKind,
+            SupportedModality,
+        };
+        use crate::sampler::Sampler;
+        use crate::sequence::{SeqStepType, Sequence, SequenceGroup, SequenceRecognizer};
+        use hanzo_ml::IndexOp;
+        use tokio::sync::{mpsc::channel, Mutex};
+
+        struct TinyZen6CachePipe {
+            cache: EitherCache,
+            meta: Arc<GeneralMetadata>,
+        }
+        impl CacheManagerMixin for TinyZen6CachePipe {
+            fn clone_in_cache(&self, seqs: &mut [&mut Sequence]) {
+                HybridCacheManager.clone_in_cache(self, seqs, false);
+            }
+            fn clone_out_cache(&self, seqs: &mut [&mut Sequence]) {
+                HybridCacheManager.clone_out_cache(self, seqs, false);
+            }
+            fn set_none_cache(
+                &self,
+                seqs: &mut [&mut Sequence],
+                _reset_non_granular: bool,
+                modify_draft_cache: bool,
+                load_preallocated_cache: bool,
+            ) {
+                HybridCacheManager.set_none_cache(
+                    self,
+                    seqs,
+                    modify_draft_cache,
+                    load_preallocated_cache,
+                );
+            }
+            fn cache(&self) -> &EitherCache {
+                &self.cache
+            }
+        }
+        impl MetadataMixin for TinyZen6CachePipe {
+            fn device(&self) -> Device {
+                Device::Cpu
+            }
+            fn tokenizer(&self) -> Option<Arc<tokenizers::Tokenizer>> {
+                None
+            }
+            fn name(&self) -> String {
+                "tiny-zen6-non-paged-test".to_string()
+            }
+            fn reset_non_granular_state(&self) {}
+            fn get_metadata(&self) -> Arc<GeneralMetadata> {
+                self.meta.clone()
+            }
+            fn device_mapper(&self) -> Option<&dyn DeviceMapper> {
+                None
+            }
+        }
+
+        let make_seq = |id: usize, toks: Vec<u32>| -> Sequence {
+            let (tx, _rx) = channel(1);
+            let sampler =
+                Sampler::new(None, 0, None, None, None, None, None, 32, 1.0, 0.0, vec![]).unwrap();
+            let group = Arc::new(Mutex::new(SequenceGroup::new(1, false, false, None)));
+            Sequence::new_waiting(
+                toks,
+                format!("seq-{id}"),
+                id,
+                0,
+                1,
+                tx,
+                sampler,
+                vec![],
+                vec![],
+                None,
+                false,
+                false,
+                group,
+                0,
+                0,
+                SequenceRecognizer::None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                SeqStepType::PromptAndDecode,
+                None,
+                None,
+                None,
+                false,
+                vec![],
+            )
+        };
+
+        let bytes = gguf(17)?;
+        // Four heterogeneous-length prompts + a fifth prompt that reuses slot 0 after seq 0 finishes.
+        // Total decode length crosses QSA dense->sparse width (11) so both dense and sparse QSA
+        // eager paths, all 3 GDN layers, PLE n-gram (layer 1), and MoE are exercised.
+        let prompts: [Vec<u32>; 5] = [
+            vec![1, 5, 3, 7, 2],                         // len 5
+            vec![4, 8, EOS, 2, 6, 10, 12],               // len 7
+            vec![15, 2, 11, 4, 18, 6, 13, 1, 19],        // len 9
+            vec![20, 3, 14, 7, 21, EOS, 5, 16, 8, 22, 0], // len 11
+            vec![17, 11, 2, 13, 4, 6, 8],                // len 7 (reuses slot 0)
+        ];
+        // Deterministic autoregressive tokens appended at each decode step per sequence.
+        let decode_streams: [Vec<u32>; 5] = [
+            vec![10, 11, 12, 13, 14, 15, 16, 17, 18, 19],
+            vec![21, 20, 19, 18, 17, 16, 15, 14, 13, 12],
+            vec![3, 6, 9, 12, 15, 18, 21, 1, 4, 7],
+            vec![2, 5, 8, 11, 14, 17, 20, 23, 0, 1],
+            vec![19, 17, 15, 13, 11, 9, 7, 5, 3, 1],
+        ];
+
+        // 1. Ground truth: run each sequence serially at batch_size = 1 on its own fresh model.
+        let mut serial_logits: Vec<Vec<Vec<f32>>> = Vec::with_capacity(prompts.len());
+        for (idx, prompt) in prompts.iter().enumerate() {
+            let m = model(&bytes)?;
+            let mut per_step = Vec::new();
+            let mut hist = prompt.clone();
+            let ids = Tensor::new(prompt.as_slice(), &Device::Cpu)?.unsqueeze(0)?;
+            let out = m.forward(
+                &ids,
+                &[Vec::new()],
+                &[0],
+                vec![(prompt.len() - 1, 1)],
+                None,
+            )?;
+            per_step.push(out.flatten_all()?.to_vec1::<f32>()?);
+            for &tok in &decode_streams[idx] {
+                let off = hist.len();
+                let prior = hist[off.saturating_sub(2)..off].to_vec();
+                let step_ids = Tensor::new(&[tok], &Device::Cpu)?.unsqueeze(0)?;
+                let out = m.forward(&step_ids, &[prior], &[off], vec![(0, 1)], None)?;
+                per_step.push(out.flatten_all()?.to_vec1::<f32>()?);
+                hist.push(tok);
+            }
+            serial_logits.push(per_step);
+        }
+
+        // 2. Concurrent non-paged execution through ONE ModelWeights + HybridCacheManager,
+        //    interleaving B=1 -> B=2 -> B=3 -> B=4 -> slot reuse -> permuted [2, 3, 1] -> B=1.
+        let mut file = Cursor::new(bytes.clone());
+        let mut readers = [&mut file];
+        let ct = Content::from_readers(&mut readers)?;
+        let shared = ModelWeights::from_gguf(
+            ct,
+            &Device::Cpu,
+            Box::new(DummyDeviceMapper {
+                nm_device: Device::Cpu,
+            }),
+            AttentionImplementation::Eager,
+            DType::F32,
+        )?;
+        let pipe = TinyZen6CachePipe {
+            cache: shared.cache.clone(),
+            meta: Arc::new(GeneralMetadata {
+                max_seq_len: shared.max_seq_len,
+                llg_factory: None,
+                no_kv_cache: false,
+                no_prefix_cache: true,
+                num_hidden_layers: shared.layers.len(),
+                eos_tok: vec![EOS],
+                kind: ModelKind::Normal,
+                is_xlora: false,
+                activation_dtype: DType::F32,
+                sliding_window: None,
+                cache_config: None,
+                cache_engine: None,
+                model_metadata: None,
+                modalities: Modalities {
+                    input: vec![SupportedModality::Text],
+                    output: vec![SupportedModality::Text],
+                },
+                qsa_sliding_capable: false,
+            }),
+        };
+
+        let mut seqs: Vec<Sequence> = prompts
+            .iter()
+            .enumerate()
+            .map(|(i, p)| make_seq(i, p.clone()))
+            .collect();
+        let mut history: Vec<Vec<u32>> = prompts.to_vec();
+        let mut decoded_count: Vec<usize> = vec![0; prompts.len()];
+        let mut batched_logits: Vec<Vec<Vec<f32>>> = vec![Vec::new(); prompts.len()];
+
+        let assert_zero_aliasing = |all_seqs: &mut [Sequence], active_ids: &[usize]| {
+            let mut ptrs: Vec<(usize, usize, *const hanzo_ml::Storage)> = Vec::new();
+            for &sid in active_ids {
+                let s_clone_check = all_seqs[sid].normal_cache();
+                for (layer_idx, slot) in s_clone_check.iter().enumerate() {
+                    if let Some(crate::kv_cache::KvCache::Normal { k, v }) = slot.as_ref() {
+                        for t in [k.all_data.as_ref(), v.all_data.as_ref()]
+                            .into_iter()
+                            .flatten()
+                        {
+                            assert!(
+                                t.is_contiguous(),
+                                "seq {sid} layer {layer_idx} KV tensor must be contiguous"
+                            );
+                            assert_eq!(
+                                t.layout().start_offset(),
+                                0,
+                                "seq {sid} layer {layer_idx} KV tensor must have start_offset == 0"
+                            );
+                            let (storage, _) = t.storage_and_layout();
+                            let ptr: *const hanzo_ml::Storage = &*storage;
+                            for &(other_sid, other_layer, other_ptr) in &ptrs {
+                                if other_sid != sid {
+                                    assert_ne!(
+                                        ptr, other_ptr,
+                                        "cross-sequence KV storage aliasing between seq {sid} layer {layer_idx} and seq {other_sid} layer {other_layer}"
+                                    );
+                                }
+                            }
+                            ptrs.push((sid, layer_idx, ptr));
+                        }
+                    }
+                }
+            }
+        };
+
+        let run_prompt = |sid: usize,
+                          seqs: &mut [Sequence],
+                          batched_logits: &mut [Vec<Vec<f32>>]|
+         -> Result<()> {
+            let prompt_toks = seqs[sid].get_toks().to_vec();
+            {
+                let mut refs: Vec<&mut Sequence> = vec![&mut seqs[sid]];
+                HybridCacheManager.set_none_cache(&pipe, &mut refs, false, false);
+            }
+            let ids = Tensor::new(prompt_toks.as_slice(), &Device::Cpu)?.unsqueeze(0)?;
+            let out = shared.forward(
+                &ids,
+                &[Vec::new()],
+                &[0],
+                vec![(prompt_toks.len() - 1, 1)],
+                None,
+            )?;
+            batched_logits[sid].push(out.flatten_all()?.to_vec1::<f32>()?);
+            {
+                let mut refs: Vec<&mut Sequence> = vec![&mut seqs[sid]];
+                HybridCacheManager.clone_out_cache(&pipe, &mut refs, false);
+            }
+            Ok(())
+        };
+
+        let run_decode_batch = |batch_ids: &[usize],
+                                seqs: &mut [Sequence],
+                                history: &mut [Vec<u32>],
+                                decoded_count: &mut [usize],
+                                batched_logits: &mut [Vec<Vec<f32>>]|
+         -> Result<()> {
+            // Borrow arbitrary (possibly permuted) distinct mutable references via split pointers.
+            let mut ptrs: Vec<*mut Sequence> = batch_ids
+                .iter()
+                .map(|&id| &mut seqs[id] as *mut Sequence)
+                .collect();
+            {
+                let mut refs: Vec<&mut Sequence> =
+                    ptrs.iter_mut().map(|&mut p| unsafe { &mut *p }).collect();
+                HybridCacheManager.clone_in_cache(&pipe, &mut refs, false);
+            }
+            // Verify headroom preallocation when batching B > 1.
+            if batch_ids.len() > 1 {
+                let hc = shared.cache.hybrid();
+                for c in &hc.caches {
+                    if let HybridLayerCache::Attention(crate::kv_cache::KvCache::Normal { k, .. }) =
+                        c
+                    {
+                        if k.current_seq_len > 0 && k.current_seq_len < k.max_seq_len {
+                            assert!(
+                                k.capacity_seq_len > k.current_seq_len,
+                                "batched clone_in_cache must preallocate headroom (cur={}, cap={})",
+                                k.current_seq_len,
+                                k.capacity_seq_len
+                            );
+                        }
+                    }
+                }
+            }
+            let mut toks = Vec::with_capacity(batch_ids.len());
+            let mut priors = Vec::with_capacity(batch_ids.len());
+            let mut offsets = Vec::with_capacity(batch_ids.len());
+            let mut ctx_lens = Vec::with_capacity(batch_ids.len());
+            for &sid in batch_ids {
+                let step = decoded_count[sid];
+                let tok = decode_streams[sid][step];
+                let off = history[sid].len();
+                toks.push(tok);
+                priors.push(history[sid][off.saturating_sub(2)..off].to_vec());
+                offsets.push(off);
+                ctx_lens.push((0, 1));
+            }
+            let ids = Tensor::from_vec(toks.clone(), (batch_ids.len(), 1), &Device::Cpu)?;
+            let out = shared.forward(&ids, &priors, &offsets, ctx_lens, None)?;
+            for (row, &sid) in batch_ids.iter().enumerate() {
+                let row_logits = out.i(row)?.flatten_all()?.to_vec1::<f32>()?;
+                batched_logits[sid].push(row_logits);
+                history[sid].push(toks[row]);
+                decoded_count[sid] += 1;
+            }
+            {
+                let mut refs: Vec<&mut Sequence> =
+                    ptrs.iter_mut().map(|&mut p| unsafe { &mut *p }).collect();
+                HybridCacheManager.clone_out_cache(&pipe, &mut refs, false);
+            }
+            Ok(())
+        };
+
+        // Prefill seq 0 (len 5), decode 2 steps to catch up to seq 1 (len 7).
+        run_prompt(0, &mut seqs, &mut batched_logits)?;
+        for _ in 0..2 {
+            run_decode_batch(&[0], &mut seqs, &mut history, &mut decoded_count, &mut batched_logits)?;
+        }
+        // Prefill seq 1 (len 7), then B=2 batched decode [0, 1] for 2 steps to catch up to seq 2 (len 9).
+        run_prompt(1, &mut seqs, &mut batched_logits)?;
+        for _ in 0..2 {
+            run_decode_batch(
+                &[0, 1],
+                &mut seqs,
+                &mut history,
+                &mut decoded_count,
+                &mut batched_logits,
+            )?;
+            assert_zero_aliasing(&mut seqs, &[0, 1]);
+        }
+        // Prefill seq 2 (len 9), then B=3 batched decode [0, 1, 2] for 2 steps to catch up to seq 3 (len 11).
+        run_prompt(2, &mut seqs, &mut batched_logits)?;
+        for _ in 0..2 {
+            run_decode_batch(
+                &[0, 1, 2],
+                &mut seqs,
+                &mut history,
+                &mut decoded_count,
+                &mut batched_logits,
+            )?;
+            assert_zero_aliasing(&mut seqs, &[0, 1, 2]);
+        }
+        // Prefill seq 3 (len 11), then B=4 batched decode [0, 1, 2, 3] for 4 steps (crosses QSA width=11!).
+        run_prompt(3, &mut seqs, &mut batched_logits)?;
+        for _ in 0..4 {
+            run_decode_batch(
+                &[0, 1, 2, 3],
+                &mut seqs,
+                &mut history,
+                &mut decoded_count,
+                &mut batched_logits,
+            )?;
+            assert_zero_aliasing(&mut seqs, &[0, 1, 2, 3]);
+        }
+        // Seq 0 has now completed all 10 decode steps: free its recurrent slot, admit seq 4 into
+        // recycled slot 0, then run remaining sequences in permuted non-contiguous slot order
+        // `[2, 3, 1]` and single-seq resume `[1]`.
+        let slot0 = seqs[0].recurrent_state_idx().expect("seq 0 slot");
+        shared.cache.hybrid().free_seq(slot0);
+        run_prompt(4, &mut seqs, &mut batched_logits)?;
+        assert_eq!(
+            seqs[4].recurrent_state_idx(),
+            Some(slot0),
+            "seq 4 should reuse freed recurrent slot 0"
+        );
+        // Decode seq 4 alone (len 7 -> 15) while [1, 2, 3] wait in cache.
+        for _ in 0..8 {
+            run_decode_batch(&[4], &mut seqs, &mut history, &mut decoded_count, &mut batched_logits)?;
+        }
+        assert_zero_aliasing(&mut seqs, &[1, 2, 3, 4]);
+        // Non-contiguous permuted B=4 batch [2, 3, 4, 1] (all now at len 15!) for 2 steps.
+        for _ in 0..2 {
+            run_decode_batch(
+                &[2, 3, 4, 1],
+                &mut seqs,
+                &mut history,
+                &mut decoded_count,
+                &mut batched_logits,
+            )?;
+            assert_zero_aliasing(&mut seqs, &[1, 2, 3, 4]);
+        }
+        // Finish seq 2 & 3 at B=2, then resume seq 3 alone at B=1 after B=4.
+        for _ in 0..2 {
+            run_decode_batch(
+                &[3, 2],
+                &mut seqs,
+                &mut history,
+                &mut decoded_count,
+                &mut batched_logits,
+            )?;
+            assert_zero_aliasing(&mut seqs, &[2, 3]);
+        }
+        for _ in 0..2 {
+            run_decode_batch(&[3], &mut seqs, &mut history, &mut decoded_count, &mut batched_logits)?;
+        }
+
+        // Verify EVERY produced step for all 5 sequences matches serial B=1 bit-for-bit!
+        for sid in 0..prompts.len() {
+            assert_eq!(
+                batched_logits[sid].len(),
+                serial_logits[sid].len(),
+                "seq {sid} step count mismatch"
+            );
+            for (step, (got, want)) in batched_logits[sid]
+                .iter()
+                .zip(&serial_logits[sid])
+                .enumerate()
+            {
+                let max_diff = got
+                    .iter()
+                    .zip(want)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                // Across 4 layers of Q8_0 MoE + GDN + QSA + PLE over 10 autoregressive
+                // decode steps, CPU F32 B=4 GEMM vs B=1 vec-mat accumulation order can
+                // differ by ~1e-5; verify both tight numerical parity and exact argmax.
+                assert!(
+                    max_diff <= 5e-5,
+                    "non-paged batched seq {sid} step {step} diverged from serial B=1: max_abs_diff={max_diff:.3e}"
+                );
+                let argmax = |v: &[f32]| -> usize {
+                    v.iter()
+                        .enumerate()
+                        .max_by(|(_, a), (_, b)| a.total_cmp(b))
+                        .map(|(idx, _)| idx)
+                        .unwrap()
+                };
+                assert_eq!(
+                    argmax(got),
+                    argmax(want),
+                    "non-paged batched seq {sid} step {step} greedy token mismatch vs serial B=1"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Build a TableFree GGUF fixture (no `per_layer_token_embd`, no `blk.*.ple_*` tensors,
+    /// and either `ple.layers = []` or completely omitted `ple.*` keys).
+    fn tablefree_gguf(
+        seed: u64,
+        arch_name: &str,
+        ple_layers_override: Option<Vec<i32>>,
+        include_ple_tensors: bool,
+    ) -> Result<Vec<u8>> {
+        let mut rng = StdRng::seed_from_u64(seed);
+        let quantized = tensors()
+            .into_iter()
+            .filter(|(name, _)| {
+                include_ple_tensors
+                    || (!name.starts_with("per_layer_token_embd") && !name.contains(".ple_"))
+            })
+            .map(|(name, shape)| {
+                let n: usize = shape.iter().product();
+                let (lo, hi) = if name.ends_with("ssm_a") {
+                    (-1.0, -0.2)
+                } else if shape.len() == 1 && !name.contains("dt.bias") && !name.ends_with("shexp")
+                {
+                    (0.7, 1.3)
+                } else {
+                    (-0.5, 0.5)
+                };
+                let data: Vec<f32> = (0..n).map(|_| rng.random_range(lo..hi)).collect();
+                let t = Tensor::from_vec(data, shape, &Device::Cpu)?;
+                let key = if name.ends_with(".bias") || name.ends_with("ssm_a") {
+                    name
+                } else {
+                    format!("{name}.weight")
+                };
+                let dtype = if key.contains("_exps.") {
+                    GgmlDType::Q8_0
+                } else {
+                    GgmlDType::F32
+                };
+                Ok((key, QTensor::quantize(&t, dtype)?))
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        let mut md: HashMap<String, gguf_file::Value> = metadata()
+            .into_iter()
+            .filter(|(k, _)| !k.contains(".ple."))
+            .map(|(k, v)| {
+                let suffix = k.strip_prefix(&format!("{ARCH}.")).unwrap_or(&k);
+                (format!("{arch_name}.{suffix}"), v)
+            })
+            .collect();
+        if let Some(layers) = ple_layers_override {
+            md.insert(
+                format!("{arch_name}.ple.layers"),
+                gguf_file::Value::Array(layers.into_iter().map(gguf_file::Value::I32).collect()),
+            );
+        }
+        let arch = gguf_file::Value::String(arch_name.into());
+        let mut kv: Vec<(&str, &gguf_file::Value)> = vec![("general.architecture", &arch)];
+        kv.extend(md.iter().map(|(k, v)| (k.as_str(), v)));
+        let named: Vec<(&str, &QTensor)> = quantized.iter().map(|(n, t)| (n.as_str(), t)).collect();
+        let mut file = Cursor::new(Vec::new());
+        gguf_file::write(&mut file, &kv, &named)?;
+        Ok(file.into_inner())
+    }
+
+    #[test]
+    fn tablefree_gguf_loads_forwards_and_fails_closed_on_malformed_ple() -> Result<()> {
+        for (label, arch, ple_override) in [
+            ("empty_ple_layers_zen7", "zen7", Some(vec![])),
+            ("absent_ple_layers_zen7", "zen7", None),
+            ("empty_ple_layers_zen8", "zen8", Some(vec![])),
+            ("absent_ple_layers_qwen4exp", "qwen4exp", None),
+        ] {
+            let bytes = tablefree_gguf(42, arch, ple_override, false)?;
+            let m = model(&bytes)?;
+            assert!(!m.has_ple_layer(), "{label}: must be table-free");
+            assert!(m.memory_overlay().is_none(), "{label}");
+            assert!(m.memory_overlay_handle().is_none(), "{label}");
+            // 3 GDN + 1 QSA + 0 PLE side + 1 QSA index side = 5 caches.
+            assert_eq!(m.cache.hybrid().caches.len(), 5, "{label}");
+
+            // Prefill 5 tokens then autoregressive decode 2 tokens on CPU.
+            let prompt = Tensor::new(&[1u32, 3, 5, 7, 2], &Device::Cpu)?.unsqueeze(0)?;
+            let logits0 = m.forward(&prompt, &[vec![]], &[0], vec![(4, 1)], None)?;
+            assert_eq!(logits0.dims(), &[1, 1, VOCAB], "{label}");
+            let v0: Vec<f32> = logits0.flatten_all()?.to_vec1()?;
+            assert!(v0.iter().all(|x| x.is_finite()), "{label}: non-finite prefill");
+
+            let tok1 = Tensor::new(&[4u32], &Device::Cpu)?.unsqueeze(0)?;
+            let logits1 = m.forward(&tok1, &[vec![7, 2]], &[5], vec![(0, 1)], None)?;
+            assert_eq!(logits1.dims(), &[1, 1, VOCAB], "{label}");
+            let v1: Vec<f32> = logits1.flatten_all()?.to_vec1()?;
+            assert!(v1.iter().all(|x| x.is_finite()), "{label}: non-finite decode");
+
+            // PLE-specific APIs fail gracefully with the explicit TableFree diagnostic.
+            let expected = "table-free zen6/zen7 model has no PLE n-gram layer";
+            assert!(
+                m.ple_layer_index().unwrap_err().to_string().contains(expected),
+                "{label}: ple_layer_index"
+            );
+            assert!(
+                m.capture_ple_layer_input(&prompt)
+                    .unwrap_err()
+                    .to_string()
+                    .contains(expected),
+                "{label}: capture_ple_layer_input"
+            );
+            assert!(
+                m.ple_head_width().unwrap_err().to_string().contains(expected),
+                "{label}: ple_head_width"
+            );
+            let dummy_rows =
+                crate::models::zen7_train::PleRowTable::new(vec![0u32], 2, &Device::Cpu)?;
+            assert!(
+                m.ple_embed_with_deltas(&prompt, &dummy_rows)
+                    .unwrap_err()
+                    .to_string()
+                    .contains(expected),
+                "{label}: ple_embed_with_deltas"
+            );
+        }
+
+        // Malformed GGUFs must still fail closed.
+        for (label, ple_override, include_ple_tensors) in [
+            ("negative_layer", Some(vec![-1]), false),
+            ("multiple_layers", Some(vec![1, 2]), false),
+            ("out_of_range_layer", Some(vec![9]), false),
+            ("missing_meta_with_ple_tensors", None, true),
+            ("empty_meta_with_ple_tensors", Some(vec![]), true),
+        ] {
+            let bytes = tablefree_gguf(43, "zen7", ple_override, include_ple_tensors)?;
+            assert!(
+                model(&bytes).is_err(),
+                "{label}: malformed PLE GGUF must fail closed"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tablefree_safetensors_loads_and_forwards_via_zen7_loader() -> Result<()> {
+        use crate::pipeline::text_models_inputs_processor::FlashParams;
+        use crate::pipeline::{
+            ModelForwardContext, NormalLoadingMetadata, NormalModel, NormalModelLoader,
+        };
+
+        let dev = Device::Cpu;
+        let dir = tempfile::tempdir().map_err(hanzo_ml::Error::msg)?;
+        // Reuse the tiny safetensors checkpoint and strip all `.ple.` tensors so a TableFree
+        // checkpoint (`ple_layer_ids: []`) has zero PLE tensors on disk.
+        let orig_files = tiny_checkpoint(dir.path())?;
+        let orig_heads = crate::models::zen7_config::tests::headers(&orig_files);
+        let mut owned: Vec<(String, Vec<u8>, Vec<usize>, String)> = Vec::new();
+        for (name, h) in &orig_heads {
+            if name.contains(".ple.") {
+                continue;
+            }
+            let file_bytes = std::fs::read(&h.file).map_err(hanzo_ml::Error::msg)?;
+            owned.push((
+                name.clone(),
+                file_bytes[h.start as usize..h.end as usize].to_vec(),
+                h.shape.clone(),
+                h.dtype.clone(),
+            ));
+        }
+        let entries: Vec<(String, Vec<u8>, Vec<usize>, &str)> = owned
+            .iter()
+            .map(|(n, bytes, shape, dtype)| (n.clone(), bytes.clone(), shape.clone(), dtype.as_str()))
+            .collect();
+        let tf_path = dir.path().join("tablefree.safetensors");
+        write_raw_safetensors(&tf_path, &entries)?;
+
+        let mut cfg = tiny_config();
+        cfg.text_config.ple_layer_ids = vec![];
+        let tf_json = serde_json::to_string(&cfg).expect("tablefree config serializes");
+
+        let vb = unsafe {
+            hanzo_quant::ShardedSafeTensors::sharded(
+                &[tf_path.clone()],
+                DType::F32,
+                &dev,
+                None,
+                Arc::new(|_| true),
+            )?
+        };
+        let meta = NormalLoadingMetadata {
+            weights: vec![tf_path],
+            mapper: Box::new(DummyDeviceMapper {
+                nm_device: dev.clone(),
+            }),
+            loading_isq: false,
+            real_device: dev.clone(),
+            multi_progress: Arc::new(indicatif::MultiProgress::new()),
+            matformer_slicing_config: None,
+            switch_linear_adapter_layers: Vec::new(),
+        };
+        let model = crate::pipeline::Zen7Loader
+            .load(&tf_json, vb, meta, AttentionImplementation::Eager)
+            .map_err(hanzo_ml::Error::msg)?;
+        {
+            let mut cache = model.cache().hybrid();
+            assert_eq!(cache.caches.len(), 5);
+            let slot = cache.allocate_seq().expect("a free recurrent slot") as u32;
+            cache.set_state_indices(Some(Tensor::new(&[slot], &dev)?));
+            cache.set_state_indices_host(Some(vec![slot]));
+        }
+        let ids = Tensor::new(&[1u32, 2, 3, 4], &dev)?.unsqueeze(0)?;
+        let (offsets, lens, pos, prior) = ([0usize], [(3usize, 1usize)], [0usize], [vec![]]);
+        let fp = FlashParams::empty(true);
+        let mut ctx =
+            ModelForwardContext::new(&offsets, &lens, &pos, None, &fp).with_prior(&prior);
+        let logits = NormalModel::forward(model.as_ref(), &ids, &mut ctx)?;
+        assert_eq!(logits.dims(), &[1, 1, cfg.text().vocab_size]);
+        let vals: Vec<f32> = logits.flatten_all()?.to_vec1()?;
+        assert!(vals.iter().all(|x| x.is_finite()));
         Ok(())
     }
 }

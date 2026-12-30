@@ -66,7 +66,7 @@ use lora::merge_lora_weights;
 use regex::Regex;
 pub use safetensors::{Shard, ShardedSafeTensors, ShardedVarBuilder};
 
-pub use afq::ops::afq_dequantize_op;
+pub use afq::ops::{afq_dequantize_op, afq_quantize_op};
 #[cfg(feature = "metal")]
 pub use afq::ops::{
     afq_gather_qmm_rhs_sorted, afq_gather_qmm_rhs_sorted_gate_up, afq_moe_down_weighted_decode,
@@ -75,7 +75,7 @@ pub use afq::ops::{
     metal_hc_stream_norm, metal_moe_softmax_topk_renorm, metal_moe_weighted_reduce_add_shared,
     metal_moe_weighted_reduce_flat,
 };
-pub use afq::{AfqBits, AfqGroupSize, AfqInner, AfqLayer};
+pub use afq::{afq_expert_bank_registry_stats, AfqBits, AfqGroupSize, AfqInner, AfqLayer};
 pub use bitsandbytes::{BnbLinear, BnbQuantParams, BnbQuantType};
 pub use blockwise_fp8::{
     blockwise_fp8_act, blockwise_fp8_moe, fp8_blockwise_dequantize, fp8_blockwise_quantize,
@@ -115,7 +115,10 @@ pub use gguf::fast_mmq::{
     grouped as grouped_moe_mmq, grouped_from_glu_pair as grouped_moe_mmq_from_glu_pair,
     grouped_pair as grouped_moe_mmq_pair, supports as supports_mmq,
 };
-pub use gguf::GgufMatMul;
+pub use gguf::{
+    blake3_gguf_expert_bank_digest, get_or_load_gguf_expert_bank, gguf_expert_bank_registry_stats,
+    GgufExpertBankKey, GgufMatMul, SharedGgufExpertBank,
+};
 pub use gptq::GptqLayer;
 pub use hqq::{HqqAxis, HqqBits, HqqConfig, HqqLayer};
 pub use imatrix::{CollectedImatrixData, ImatrixLayerStats};
@@ -124,8 +127,8 @@ pub use lora::{
     LoraAdapter, LoraConfig, StaticLoraConfig, MULTI_LORA_DELIMITER,
 };
 pub use lowbit_residual::{
-    HadamardRotation, LowBitCompressionReport, LowBitResidualLinear, LowRankResidual,
-    SparseCsrResidual,
+    BitDeltaResidual, HadamardRotation, LowBitCompressionReport, LowBitResidualLinear,
+    LowRankResidual, SparseCsrResidual,
 };
 pub use mxfp4::MXFP4Layer;
 pub use nvfp4::{
@@ -1715,6 +1718,18 @@ pub trait QuantMethod: Send + Sync + Debug + QuantizedSerde {
     /// (used by frequency-bucketed Cauchy-Schwarz vocabulary head pruning).
     fn gguf_qtensor(&self) -> Option<Arc<hanzo_ml::quantized::QTensor>> {
         None
+    }
+
+    /// True when [`Self::dequantize_expert`] dequantizes a single expert slice `[out, in]`
+    /// without materializing the entire `[E, out, in]` routed expert bank.
+    fn supports_single_expert_dequant(&self) -> bool {
+        false
+    }
+
+    /// Dequantize a single routed expert `expert` (`[out, in]`) from a 3D expert bank
+    /// `[E, out, in]`. Default implementation slices `self.dequantize_w()?.get(expert)`.
+    fn dequantize_expert(&self, expert: usize) -> Result<Tensor> {
+        self.dequantize_w()?.get(expert)
     }
 
     /// Compute matmul of `self` and `a`. `self` should contain the weights.

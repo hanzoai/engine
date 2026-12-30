@@ -617,6 +617,7 @@ dependencies = [
  "cfg-if",
  "constant_time_eq",
  "cpufeatures 0.3.2",
+ "rayon-core",
 ]
 
 [[package]]
@@ -3796,6 +3797,7 @@ name = "hanzo-quant"
 version = "1.7.121"
 dependencies = [
  "anyhow",
+ "blake3",
  "byteorder",
  "clap",
  "cuda-async",

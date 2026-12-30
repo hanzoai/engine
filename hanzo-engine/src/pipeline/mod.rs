@@ -87,6 +87,8 @@ pub use loaders::{
     Qwen3_5MoeLoader, QwenImageLoader, SmolLm3Loader, Starcoder2Loader, TokenSource, VLlama4Loader,
     VLlamaLoader, VoxtralLoader, XLMRobertaLoader, Zen6Loader,
 };
+#[cfg(test)]
+pub(crate) use loaders::Zen6Loader as Zen7Loader;
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn get_device_layers_for_loader(
     loader: &dyn loaders::DeviceMappedModelLoader,

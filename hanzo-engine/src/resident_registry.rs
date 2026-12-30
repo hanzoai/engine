@@ -1,13 +1,15 @@
 //! Canonical single-flight `Weak<T>` resident registry for `hanzo-engine`.
 //!
-//! Consolidates the shared resident NVFP4 and PLE caches across `hanzo-quant` and `hanzo-engine`
-//! behind one unified primitive (`hanzo_quant::ResidentRegistry`):
+//! Consolidates the shared resident NVFP4, AFQ, GGUF expert-bank, and PLE caches across
+//! `hanzo-quant` and `hanzo-engine` behind one unified primitive (`hanzo_quant::ResidentRegistry`):
 //! - NVFP4 fused Blackwell expert banks (`Weak<Nvfp4FusedExperts>`) in `hanzo-quant`
 //! - NVFP4 stacked expert banks (`Weak<NVFP4Layer>`) in `hanzo-quant`
+//! - MLX/AFQ packed expert banks (`Weak<AfqLayer>`) in `hanzo-quant`
+//! - GGUF quantized MoE routed-expert banks (`Weak<SharedGgufExpertBank>`) in `hanzo-quant`
 //! - FP8 PLE host-mmap n-gram tables (`Weak<Fp8Table>`)
 //! - AFQ PLE host-mmap n-gram tables (`Weak<AfqTable>`)
 //!
-//! GGUF tensors are shared through `hanzo_ml::resident`, not here.
+//! General non-MoE GGUF tensors are shared through `hanzo_ml::resident`.
 //!
 //! Every registry enforces:
 //! 1. **Weak ownership (`Weak<T>`):** dropping the last model `Arc<T>` frees VRAM/mmaps
@@ -19,8 +21,9 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 
 pub use hanzo_quant::resident_registry::{RegistryStats, ResidentRegistry};
+pub use hanzo_quant::{afq_expert_bank_registry_stats, gguf_expert_bank_registry_stats};
 
-use crate::models::ngram::{AfqTable, Fp8Table};
+use crate::models::ngram::{AfqTable, DenseTable, Fp8Table};
 
 /// Canonical file-identity key for host-mapped PLE tables (used for path-level single-flight).
 #[derive(Clone, Hash, PartialEq, Eq, Debug)]
@@ -44,7 +47,10 @@ pub(crate) struct AfqTableKey {
 pub struct CanonicalResidentStats {
     pub nvfp4_fused: RegistryStats,
     pub nvfp4_stacked: RegistryStats,
+    pub afq_packed: RegistryStats,
+    pub gguf_experts: RegistryStats,
     pub fp8_ple: RegistryStats,
+    pub dense_ple: RegistryStats,
     pub afq_ple: RegistryStats,
 }
 
@@ -61,6 +67,18 @@ pub(crate) fn fp8_ple_tables() -> &'static ResidentRegistry<[u8; 32], Fp8Table> 
     REGISTRY.get_or_init(ResidentRegistry::new)
 }
 
+/// Path-level single-flight gate for `DenseTable::open_shared` (BF16/F16/F32 PLE shards).
+pub(crate) fn dense_ple_open_flight() -> &'static ResidentRegistry<PleFileSetKey, DenseTable> {
+    static REGISTRY: OnceLock<ResidentRegistry<PleFileSetKey, DenseTable>> = OnceLock::new();
+    REGISTRY.get_or_init(ResidentRegistry::new)
+}
+
+/// Content-addressed canonical registry for `DenseTable` (BF16/F16/F32 host-mmap PLE tables).
+pub(crate) fn dense_ple_tables() -> &'static ResidentRegistry<[u8; 32], DenseTable> {
+    static REGISTRY: OnceLock<ResidentRegistry<[u8; 32], DenseTable>> = OnceLock::new();
+    REGISTRY.get_or_init(ResidentRegistry::new)
+}
+
 /// Canonical single-flight `Weak<AfqTable>` registry.
 pub(crate) fn afq_ple_tables() -> &'static ResidentRegistry<AfqTableKey, AfqTable> {
     static REGISTRY: OnceLock<ResidentRegistry<AfqTableKey, AfqTable>> = OnceLock::new();
@@ -72,7 +90,10 @@ pub fn canonical_stats() -> CanonicalResidentStats {
     CanonicalResidentStats {
         nvfp4_fused: hanzo_quant::nvfp4::fused_experts_registry_stats(),
         nvfp4_stacked: hanzo_quant::nvfp4::stacked_experts_registry_stats(),
+        afq_packed: hanzo_quant::afq_expert_bank_registry_stats(),
+        gguf_experts: hanzo_quant::gguf_expert_bank_registry_stats(),
         fp8_ple: fp8_ple_tables().stats(),
+        dense_ple: dense_ple_tables().stats(),
         afq_ple: afq_ple_tables().stats(),
     }
 }

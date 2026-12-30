@@ -663,8 +663,9 @@ impl Gemm {
 
 /// The routed experts' gate, up and down banks.
 pub(crate) enum Banks {
-    /// GGUF stacked banks for the indexed matmul.
-    Gguf([QMatMul; 3]),
+    /// GGUF stacked banks for the indexed matmul, shared across co-loaded models via the
+    /// canonical `hanzo_quant::ResidentRegistry` (parallel SIMD BLAKE3 dedup).
+    Gguf([Arc<hanzo_quant::SharedGgufExpertBank>; 3]),
     /// Quantized stacked banks (NVFP4/AFQ experts), run through `gather_forward`.
     Quant([Arc<dyn QuantMethod>; 3]),
     /// Native Blackwell SM120/SM121 CUTLASS block-scaled NVFP4 fused MoE (`kernels/moe/nvfp4.cu`).
@@ -684,6 +685,8 @@ pub(crate) struct FusedMoe {
     num_experts_per_tok: usize,
     /// The decoder layer this block belongs to, for the calibration tap.
     layer: usize,
+    hidden_size: usize,
+    moe_intermediate_size: usize,
     /// The dtype router logits are rounded to before the f32 softmax: F32 for GGUF, the
     /// activation dtype (bf16) for the served bf16 router GEMM.
     router_dtype: DType,
@@ -693,6 +696,17 @@ pub(crate) struct FusedMoe {
     shexp_gate_had: Option<Arc<DeviceHadamard>>,
     shexp_up_had: Option<Arc<DeviceHadamard>>,
     shexp_down_had: Option<Arc<DeviceHadamard>>,
+    /// Lock-free guard: `false` unless a Zen 8 growth sidecar or rank-histogram observer is
+    /// attached to this MoE block.
+    has_growth_hooks: std::sync::atomic::AtomicBool,
+    /// Opt-in Zen 8 single-layer `256 -> 264` child expert sidecar (`plan.layer` only).
+    growth_sidecar: std::sync::Mutex<
+        Option<Arc<crate::models::growth_sidecar::GrowthSidecarRuntime>>,
+    >,
+    /// Opt-in Zen 8 `[256][8]` descending-rank routing histogram collector (`L16..=39`).
+    growth_observer: std::sync::Mutex<
+        Option<Arc<std::sync::Mutex<crate::models::growth_sidecar::RankHistogramCollector>>>,
+    >,
 }
 
 /// `silu(g) · u` in f32 with one rounding to `dtype` (`triton_poi_fused_mul_silu_slice_0`, and
@@ -714,9 +728,10 @@ impl FusedMoe {
         num_experts_per_tok: usize,
     ) -> Result<Self> {
         let gate = ct.tensor(&format!("{prefix}.ffn_gate_inp.weight"), dev)?;
-        let gate_experts = ct.tensor(&format!("{prefix}.ffn_gate_exps.weight"), dev)?;
-        let up_experts = ct.tensor(&format!("{prefix}.ffn_up_exps.weight"), dev)?;
-        let down_experts = ct.tensor(&format!("{prefix}.ffn_down_exps.weight"), dev)?;
+        let gate_experts = ct.shared_expert_bank(&format!("{prefix}.ffn_gate_exps.weight"), dev)?;
+        let up_experts = ct.shared_expert_bank(&format!("{prefix}.ffn_up_exps.weight"), dev)?;
+        let down_experts = ct.shared_expert_bank(&format!("{prefix}.ffn_down_exps.weight"), dev)?;
+        let (_, moe_intermediate_size, hidden_size) = gate_experts.shape().dims3()?;
         let shared_gate = ct.tensor(&format!("{prefix}.ffn_gate_inp_shexp.weight"), dev)?;
         let sh_gate_t = ct.tensor(&format!("{prefix}.ffn_gate_shexp.weight"), dev)?;
         let sh_up_t = ct.tensor(&format!("{prefix}.ffn_up_shexp.weight"), dev)?;
@@ -745,13 +760,15 @@ impl FusedMoe {
         let shared_up_proj = wrap_2d("mlp.shared_expert.up_proj", sh_up_t)?;
         let shared_down_proj = wrap_2d("mlp.shared_expert.down_proj", sh_down_t)?;
         let (gate_gemm, banks) = if training {
-            let wrap_3d = |proj: &str, q: QTensor| -> Result<Arc<dyn QuantMethod>> {
-                let (_, out_dim, in_dim) = q.shape().dims3()?;
+            let wrap_3d = |proj: &str,
+                           bank: Arc<hanzo_quant::SharedGgufExpertBank>|
+             -> Result<Arc<dyn QuantMethod>> {
+                let (_, out_dim, in_dim) = bank.shape().dims3()?;
                 Ok(hanzo_quant::projection::wrap(
                     &format!("layers.{layer}.mlp.switch_mlp.{proj}"),
                     in_dim,
                     out_dim,
-                    gguf_qmm(q)?,
+                    Arc::new(GgufMatMul::from_shared_bank(bank)),
                 ))
             };
             (
@@ -765,11 +782,7 @@ impl FusedMoe {
         } else {
             (
                 Gemm::Gguf(QMatMul::from_qtensor(gate)?),
-                Banks::Gguf([
-                    QMatMul::from_qtensor(gate_experts)?,
-                    QMatMul::from_qtensor(up_experts)?,
-                    QMatMul::from_qtensor(down_experts)?,
-                ]),
+                Banks::Gguf([gate_experts, up_experts, down_experts]),
             )
         };
         Ok(Self {
@@ -788,6 +801,8 @@ impl FusedMoe {
             norm_topk_prob: true,
             num_experts_per_tok,
             layer,
+            hidden_size,
+            moe_intermediate_size,
             router_dtype: DType::F32,
             gate_exps_had: None,
             up_exps_had: None,
@@ -795,7 +810,138 @@ impl FusedMoe {
             shexp_gate_had: None,
             shexp_up_had: None,
             shexp_down_had: None,
+            has_growth_hooks: std::sync::atomic::AtomicBool::new(false),
+            growth_sidecar: std::sync::Mutex::new(None),
+            growth_observer: std::sync::Mutex::new(None),
         })
+    }
+
+    pub(crate) fn with_layer(mut self, layer: usize) -> Self {
+        self.layer = layer;
+        self
+    }
+
+    /// Extract the base routed expert weight banks `(gate, up, down)` as read-only tensors
+    /// (`[E, I, H]`, `[E, I, H]`, `[E, H, I]`) without mutating any base weights.
+    pub(crate) fn base_routed_expert_banks(&self) -> Result<(Tensor, Tensor, Tensor)> {
+        match &self.banks {
+            Banks::Quant([gate, up, down]) => Ok((
+                gate.dequantize_w()?,
+                up.dequantize_w()?,
+                down.dequantize_w()?,
+            )),
+            Banks::Gguf([gate_bank, up_bank, down_bank]) => Ok((
+                gate_bank.qmatmul().dequantize_f16()?,
+                up_bank.qmatmul().dequantize_f16()?,
+                down_bank.qmatmul().dequantize_f16()?,
+            )),
+            Banks::Nvfp4Fused(_) => {
+                hanzo_ml::bail!(
+                    "Zen 8 growth sidecar requires non-fused BF16/Quant expert banks, not Nvfp4Fused"
+                )
+            }
+        }
+    }
+
+    /// Attach or clear an opt-in Zen 8 `[256][8]` rank-histogram observer on this MoE block.
+    pub(crate) fn set_growth_observer(
+        &self,
+        observer: Option<
+            Arc<std::sync::Mutex<crate::models::growth_sidecar::RankHistogramCollector>>,
+        >,
+    ) {
+        let has_obs = observer.is_some();
+        *self.growth_observer.lock().expect("growth_observer") = observer;
+        let has_sc = self
+            .growth_sidecar
+            .lock()
+            .expect("growth_sidecar")
+            .is_some();
+        self.has_growth_hooks
+            .store(has_obs || has_sc, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Attach a validated Zen 8 growth sidecar to this MoE block after proving bit-exact BF16
+    /// parity between the 8 initial child rows and their declared base parent rows.
+    pub(crate) fn attach_growth_sidecar(
+        &self,
+        sidecar: Arc<crate::models::growth_sidecar::GrowthSidecarRuntime>,
+    ) -> Result<()> {
+        if sidecar.layer() != self.layer {
+            hanzo_ml::bail!(
+                "growth sidecar targets layer {}, but MoE block is layer {}",
+                sidecar.layer(),
+                self.layer
+            );
+        }
+        let mut guard = self.growth_sidecar.lock().expect("growth_sidecar");
+        if guard.is_some() {
+            hanzo_ml::bail!(
+                "layer {} already has an attached Zen 8 growth sidecar",
+                self.layer
+            );
+        }
+        let (base_g, base_u, base_d) = self.base_routed_expert_banks()?;
+        sidecar
+            .verify_matches_base_parents(&base_g, &base_u, &base_d)
+            .map_err(hanzo_ml::Error::msg)?;
+        *guard = Some(sidecar);
+        self.has_growth_hooks
+            .store(true, std::sync::atomic::Ordering::Release);
+        Ok(())
+    }
+
+    /// Mount a validated native Zen 8 growth sidecar (from `config.json["zen8_growth"]`,
+    /// `<model_dir>/growth/`, or embedded native tensors) for zero-sidecar serving.
+    /// Does not require child rows to match base parents (trained children intentionally differ),
+    /// but fails closed on layer/dimension mismatches, fused NVFP4 banks, or duplicate mounts.
+    pub(crate) fn mount_native_growth_sidecar(
+        &self,
+        sidecar: Arc<crate::models::growth_sidecar::GrowthSidecarRuntime>,
+    ) -> Result<()> {
+        if sidecar.layer() != self.layer {
+            hanzo_ml::bail!(
+                "native growth sidecar targets layer {}, but MoE block is layer {}",
+                sidecar.layer(),
+                self.layer
+            );
+        }
+        if matches!(self.banks, Banks::Nvfp4Fused(_)) {
+            hanzo_ml::bail!(
+                "native growth sidecar on layer {} cannot execute on fused NVFP4 bank",
+                self.layer
+            );
+        }
+        if sidecar.hidden_size() != self.hidden_size
+            || sidecar.moe_intermediate_size() != self.moe_intermediate_size
+        {
+            hanzo_ml::bail!(
+                "native growth sidecar dims ({}, {}) mismatch layer {} MoE dims ({}, {})",
+                sidecar.hidden_size(),
+                sidecar.moe_intermediate_size(),
+                self.layer,
+                self.hidden_size,
+                self.moe_intermediate_size
+            );
+        }
+        let mut guard = self.growth_sidecar.lock().expect("growth_sidecar");
+        if guard.is_some() {
+            hanzo_ml::bail!(
+                "layer {} already has an attached Zen 8 growth sidecar",
+                self.layer
+            );
+        }
+        *guard = Some(sidecar);
+        self.has_growth_hooks
+            .store(true, std::sync::atomic::Ordering::Release);
+        Ok(())
+    }
+
+    /// Return the attached Zen 8 growth sidecar, if any.
+    pub(crate) fn growth_sidecar(
+        &self,
+    ) -> Option<Arc<crate::models::growth_sidecar::GrowthSidecarRuntime>> {
+        self.growth_sidecar.lock().expect("growth_sidecar").clone()
     }
 
     pub(crate) fn with_hadamard(
@@ -821,6 +967,7 @@ impl FusedMoe {
     /// `[E, h]`, NVFP4 expert banks (gate and up quantize one input, so they share its
     /// activation scale), the shared expert through `quant` (block FP8), and a bf16
     /// `shared_expert_gate` `[1, h]`.
+    #[allow(dead_code)]
     pub(crate) fn new(
         vb: &hanzo_quant::ShardedVarBuilder,
         props: &PropsGGUF,
@@ -840,14 +987,45 @@ impl FusedMoe {
         dtype: DType,
         allow_fused_nvfp4: bool,
     ) -> Result<Self> {
+        Self::new_with_fused_nvfp4_and_growth(vb, props, quant, dtype, allow_fused_nvfp4, 0, None)
+    }
+
+    /// Variant of [`Self::new_with_fused_nvfp4`] that also mounts native in-shard Zen 8 growth
+    /// child tensors (`[264, 2*I, H]` / `[264, H, I]` stacked experts OR
+    /// `experts.growth_children.{gate_up_proj,down_proj}` `[8, ...]`) when declared in
+    /// `config.json["zen8_growth"]`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_with_fused_nvfp4_and_growth(
+        vb: &hanzo_quant::ShardedVarBuilder,
+        props: &PropsGGUF,
+        quant: &Option<hanzo_quant::QuantizedConfig>,
+        dtype: DType,
+        allow_fused_nvfp4: bool,
+        layer_idx: usize,
+        native_growth: Option<(&crate::models::growth_sidecar::Zen8GrowthLayerConfig, bool)>,
+    ) -> Result<Self> {
+        use crate::models::growth_sidecar::{
+            log_growth_mounted, GrowthSidecarRuntime, GROWTH_CHILDREN_TENSOR_SUBKEY,
+            NUM_GROWTH_CHILDREN,
+        };
         let h = props.embedding_length;
         let e = props.num_experts.unwrap_or(0);
         let ff = props.moe_intermediate_size;
         let lin = |i: usize, o: usize, q: &Option<hanzo_quant::QuantizedConfig>, name: &str| {
             hanzo_quant::linear_no_bias(i, o, q, vb.pp(name))
         };
+        let mlp_prefix = vb.prefix();
+        let wrap_switch = |proj: &str, layer: Arc<dyn QuantMethod>, i: usize, o: usize| {
+            hanzo_quant::projection::wrap(&format!("{mlp_prefix}.switch_mlp.{proj}"), i, o, layer)
+        };
+        let make_unquant_bank = |w: Tensor| -> Result<Arc<dyn QuantMethod>> {
+            Ok(Arc::new(hanzo_quant::UnquantLinear::new(
+                QuantMethodConfig::Unquantized(hanzo_nn::Linear::new(w, None)),
+            )?))
+        };
         let load_nvfp4_banks = |experts: &hanzo_quant::ShardedVarBuilder| -> Result<Banks> {
-            if allow_fused_nvfp4 && !hanzo_quant::projection::training() {
+            if allow_fused_nvfp4 && native_growth.is_none() && !hanzo_quant::projection::training()
+            {
                 if let Some((fused, saved_bytes)) =
                     hanzo_quant::Nvfp4FusedExperts::try_load_shared(experts, e, h, ff, dtype)?
                 {
@@ -869,73 +1047,14 @@ impl FusedMoe {
                     let _ = saved_bytes;
                     Ok(layer)
                 };
-            let mlp = vb.prefix();
-            let held = |proj: &str, layer: Arc<dyn QuantMethod>, i: usize, o: usize| {
-                hanzo_quant::projection::wrap(&format!("{mlp}.switch_mlp.{proj}"), i, o, layer)
-            };
             Ok(Banks::Quant([
-                held("gate_proj", bank("gate_proj", &["up_proj"], ff, h)?, h, ff),
-                held("up_proj", bank("up_proj", &["gate_proj"], ff, h)?, h, ff),
-                held("down_proj", bank("down_proj", &[], h, ff)?, ff, h),
-            ]))
-        };
-        let unquant_bank = |w: Tensor| -> Result<Arc<dyn QuantMethod>> {
-            Ok(Arc::new(hanzo_quant::UnquantLinear::new(
-                QuantMethodConfig::Unquantized(hanzo_nn::Linear::new(w, None)),
-            )?))
-        };
-        let load_unquant_stacked = |experts: &hanzo_quant::ShardedVarBuilder| -> Result<Banks> {
-            let mut gu = experts.get_unchecked_dtype("gate_up_proj", dtype)?;
-            let gu_dims = gu.dims3()?;
-            if gu_dims == (e, h, 2 * ff) && h != 2 * ff {
-                gu = gu.transpose(1, 2)?.contiguous()?;
-            } else if gu_dims != (e, 2 * ff, h) {
-                hanzo_ml::bail!(
-                    "{}.gate_up_proj shape {:?} does not match [{e}, {}, {h}]",
-                    experts.prefix(),
-                    gu_dims,
-                    2 * ff
-                );
-            }
-            let gate = gu.narrow(1, 0, ff)?.contiguous()?;
-            let up = gu.narrow(1, ff, ff)?.contiguous()?;
-            let mut down = experts.get_unchecked_dtype("down_proj", dtype)?;
-            let down_dims = down.dims3()?;
-            if down_dims == (e, ff, h) && h != ff {
-                down = down.transpose(1, 2)?.contiguous()?;
-            } else if down_dims != (e, h, ff) {
-                hanzo_ml::bail!(
-                    "{}.down_proj shape {:?} does not match [{e}, {h}, {ff}]",
-                    experts.prefix(),
-                    down_dims
-                );
-            }
-            Ok(Banks::Quant([
-                unquant_bank(gate)?,
-                unquant_bank(up)?,
-                unquant_bank(down)?,
-            ]))
-        };
-        let load_unquant_per_expert = |experts: &hanzo_quant::ShardedVarBuilder| -> Result<Banks> {
-            let stack_proj = |proj: &str, out_dim: usize, in_dim: usize| -> Result<Tensor> {
-                let mut rows = Vec::with_capacity(e);
-                for idx in 0..e {
-                    rows.push(experts.pp(idx).pp(proj).get_with_hints_dtype(
-                        (out_dim, in_dim),
-                        "weight",
-                        Default::default(),
-                        dtype,
-                    )?);
-                }
-                Tensor::stack(&rows, 0)?.contiguous()
-            };
-            Ok(Banks::Quant([
-                unquant_bank(stack_proj("gate_proj", ff, h)?)?,
-                unquant_bank(stack_proj("up_proj", ff, h)?)?,
-                unquant_bank(stack_proj("down_proj", h, ff)?)?,
+                wrap_switch("gate_proj", bank("gate_proj", &["up_proj"], ff, h)?, h, ff),
+                wrap_switch("up_proj", bank("up_proj", &["gate_proj"], ff, h)?, h, ff),
+                wrap_switch("down_proj", bank("down_proj", &[], h, ff)?, ff, h),
             ]))
         };
         let experts_vb = vb.pp("experts");
+        let mut embedded_children: Option<(Tensor, Tensor, &'static str)> = None;
         let trellis_banks = match quant.as_ref() {
             Some(q) if q.is_oqh_trellis() => {
                 crate::models::zen6_trellis::TrellisExpertBank::try_load(vb, e, h, ff, q, dtype)?
@@ -956,43 +1075,308 @@ impl FusedMoe {
             .filter(|_| vb.pp("switch_mlp.gate_proj").contains_tensor("scales"))
         {
             Banks::Quant([
-                hanzo_quant::AfqLayer::afq_packed_linear_b(
-                    e,
+                wrap_switch(
+                    "gate_proj",
+                    hanzo_quant::AfqLayer::afq_packed_linear_b(
+                        e,
+                        h,
+                        ff,
+                        q,
+                        false,
+                        vb.pp("switch_mlp.gate_proj"),
+                    )?,
                     h,
                     ff,
-                    q,
-                    false,
-                    vb.pp("switch_mlp.gate_proj"),
-                )?,
-                hanzo_quant::AfqLayer::afq_packed_linear_b(
-                    e,
+                ),
+                wrap_switch(
+                    "up_proj",
+                    hanzo_quant::AfqLayer::afq_packed_linear_b(
+                        e,
+                        h,
+                        ff,
+                        q,
+                        false,
+                        vb.pp("switch_mlp.up_proj"),
+                    )?,
                     h,
                     ff,
-                    q,
-                    false,
-                    vb.pp("switch_mlp.up_proj"),
-                )?,
-                hanzo_quant::AfqLayer::afq_packed_linear_b(
-                    e,
+                ),
+                wrap_switch(
+                    "down_proj",
+                    hanzo_quant::AfqLayer::afq_packed_linear_b(
+                        e,
+                        ff,
+                        h,
+                        q,
+                        false,
+                        vb.pp("switch_mlp.down_proj"),
+                    )?,
                     ff,
                     h,
-                    q,
-                    false,
-                    vb.pp("switch_mlp.down_proj"),
-                )?,
+                ),
             ])
         } else if experts_vb.contains_tensor("gate_up_proj")
             && experts_vb.contains_tensor("down_proj")
+            && !experts_vb.contains_tensor("gate_up_proj.weight_scale_inv")
+            && !experts_vb.contains_tensor("down_proj.weight_scale_inv")
+            && !experts_vb.contains_tensor("gate_up_proj.scales")
         {
-            load_unquant_stacked(&experts_vb)?
-        } else if experts_vb
-            .pp(0)
-            .pp("gate_proj")
-            .contains_tensor("weight_scale")
+            // Canonical 16-bit BF16/F16/F32 stacked fused MoE experts (`[E, 2*ff, h]` / `[E, h, ff]`
+            // or transposed, plus native `[264, ...]` grown experts when `zen8_growth` is present).
+            // Slice on host and drop combined tensors before uploading so GPU VRAM never holds
+            // `gate_up_proj` simultaneously with split `[gate_w, up_w]`.
+            let dev = vb.device().clone();
+            let host_exp = experts_vb.clone().set_device(Device::Cpu);
+            let gate_up = host_exp.get_unchecked_dtype("gate_up_proj", dtype)?;
+            let (ge, g1, g2) = gate_up.dims3()?;
+            let has_native_264 = ge == e + NUM_GROWTH_CHILDREN;
+            if has_native_264 && native_growth.is_none() {
+                hanzo_ml::bail!(
+                    "{}: gate_up_proj has {ge} experts (expected base {e} + {NUM_GROWTH_CHILDREN} growth children), but config.json has no zen8_growth metadata for layer {layer_idx}",
+                    experts_vb.prefix()
+                );
+            }
+            if ge != e && !has_native_264 {
+                hanzo_ml::bail!(
+                    "{}: gate_up_proj expert count {ge} != expected {e}",
+                    experts_vb.prefix()
+                );
+            }
+            let expected_e = ge;
+            let (gate_w, up_w, down_w, child_pair) = if 2 * ff != h {
+                let transposed = if g1 == 2 * ff && g2 == h {
+                    false
+                } else if g1 == h && g2 == 2 * ff {
+                    true
+                } else {
+                    hanzo_ml::bail!(
+                        "{}: unexpected stacked gate_up_proj shape {:?}; expected [{expected_e}, {}, {h}] or [{expected_e}, {h}, {}]",
+                        experts_vb.prefix(),
+                        gate_up.dims(),
+                        2 * ff,
+                        2 * ff,
+                    );
+                };
+                let base_gu = if has_native_264 {
+                    gate_up.narrow(0, 0, e)?
+                } else {
+                    gate_up.clone()
+                };
+                let child_gu_opt = if has_native_264 {
+                    let raw_c = gate_up.narrow(0, e, NUM_GROWTH_CHILDREN)?;
+                    let canon_c = if transposed {
+                        raw_c.transpose(1, 2)?.contiguous()?
+                    } else {
+                        raw_c.contiguous()?
+                    };
+                    Some(canon_c.to_dtype(DType::BF16)?.to_device(&dev)?)
+                } else {
+                    None
+                };
+                let (gate_w, up_w) = if transposed {
+                    (
+                        base_gu.narrow(2, 0, ff)?.transpose(1, 2)?.contiguous()?,
+                        base_gu.narrow(2, ff, ff)?.transpose(1, 2)?.contiguous()?,
+                    )
+                } else {
+                    (
+                        base_gu.narrow(1, 0, ff)?.contiguous()?,
+                        base_gu.narrow(1, ff, ff)?.contiguous()?,
+                    )
+                };
+                drop(base_gu);
+                drop(gate_up);
+                let gate_w = gate_w.to_device(&dev)?;
+                let up_w = up_w.to_device(&dev)?;
+
+                let down = host_exp.get_unchecked_dtype("down_proj", dtype)?;
+                let (de, d1, d2) = down.dims3()?;
+                let down_ok = de == expected_e
+                    && if transposed {
+                        d1 == ff && d2 == h
+                    } else {
+                        d1 == h && d2 == ff
+                    };
+                if !down_ok {
+                    hanzo_ml::bail!(
+                        "{}: unexpected stacked down_proj shape {:?} (transposed={transposed}); expected [{expected_e}, {}, {}]",
+                        experts_vb.prefix(),
+                        down.dims(),
+                        if transposed { ff } else { h },
+                        if transposed { h } else { ff },
+                    );
+                }
+                let child_dn_opt = if has_native_264 {
+                    let raw_c = down.narrow(0, e, NUM_GROWTH_CHILDREN)?;
+                    let canon_c = if transposed {
+                        raw_c.transpose(1, 2)?.contiguous()?
+                    } else {
+                        raw_c.contiguous()?
+                    };
+                    Some(canon_c.to_dtype(DType::BF16)?.to_device(&dev)?)
+                } else {
+                    None
+                };
+                let base_dn = if has_native_264 {
+                    down.narrow(0, 0, e)?.contiguous()?
+                } else {
+                    down
+                };
+                let down_w = if transposed {
+                    let t = base_dn.transpose(1, 2)?.contiguous()?;
+                    drop(base_dn);
+                    t.to_device(&dev)?
+                } else {
+                    base_dn.contiguous()?.to_device(&dev)?
+                };
+                let pair = match (child_gu_opt, child_dn_opt) {
+                    (Some(cg), Some(cd)) => Some((cg, cd)),
+                    _ => None,
+                };
+                (gate_w, up_w, down_w, pair)
+            } else {
+                let down = host_exp.get_unchecked_dtype("down_proj", dtype)?;
+                let (de, d1, d2) = down.dims3()?;
+                if de != expected_e || g1 != h || g2 != h {
+                    hanzo_ml::bail!(
+                        "{}: unexpected stacked expert shapes gate_up_proj={:?}, down_proj={:?}",
+                        experts_vb.prefix(),
+                        gate_up.dims(),
+                        down.dims(),
+                    );
+                }
+                let transposed = if d1 == h && d2 == ff {
+                    false
+                } else if d1 == ff && d2 == h {
+                    true
+                } else {
+                    hanzo_ml::bail!(
+                        "{}: unexpected stacked down_proj shape {:?}; expected [{expected_e}, {h}, {ff}] or [{expected_e}, {ff}, {h}]",
+                        experts_vb.prefix(),
+                        down.dims(),
+                    );
+                };
+                let child_gu_opt = if has_native_264 {
+                    let raw_c = gate_up.narrow(0, e, NUM_GROWTH_CHILDREN)?;
+                    let canon_c = if transposed {
+                        raw_c.transpose(1, 2)?.contiguous()?
+                    } else {
+                        raw_c.contiguous()?
+                    };
+                    Some(canon_c.to_dtype(DType::BF16)?.to_device(&dev)?)
+                } else {
+                    None
+                };
+                let child_dn_opt = if has_native_264 {
+                    let raw_c = down.narrow(0, e, NUM_GROWTH_CHILDREN)?;
+                    let canon_c = if transposed {
+                        raw_c.transpose(1, 2)?.contiguous()?
+                    } else {
+                        raw_c.contiguous()?
+                    };
+                    Some(canon_c.to_dtype(DType::BF16)?.to_device(&dev)?)
+                } else {
+                    None
+                };
+                let base_gu = if has_native_264 {
+                    gate_up.narrow(0, 0, e)?
+                } else {
+                    gate_up.clone()
+                };
+                let (gate_w, up_w) = if transposed {
+                    (
+                        base_gu.narrow(2, 0, ff)?.transpose(1, 2)?.contiguous()?,
+                        base_gu.narrow(2, ff, ff)?.transpose(1, 2)?.contiguous()?,
+                    )
+                } else {
+                    (
+                        base_gu.narrow(1, 0, ff)?.contiguous()?,
+                        base_gu.narrow(1, ff, ff)?.contiguous()?,
+                    )
+                };
+                drop(base_gu);
+                drop(gate_up);
+                let gate_w = gate_w.to_device(&dev)?;
+                let up_w = up_w.to_device(&dev)?;
+                let base_dn = if has_native_264 {
+                    down.narrow(0, 0, e)?.contiguous()?
+                } else {
+                    down
+                };
+                let down_w = if transposed {
+                    let t = base_dn.transpose(1, 2)?.contiguous()?;
+                    drop(base_dn);
+                    t.to_device(&dev)?
+                } else {
+                    base_dn.contiguous()?.to_device(&dev)?
+                };
+                let pair = match (child_gu_opt, child_dn_opt) {
+                    (Some(cg), Some(cd)) => Some((cg, cd)),
+                    _ => None,
+                };
+                (gate_w, up_w, down_w, pair)
+            };
+            if let Some((cg, cd)) = child_pair {
+                embedded_children = Some((cg, cd, "native_264_experts"));
+            }
+            Banks::Quant([
+                wrap_switch("gate_proj", make_unquant_bank(gate_w)?, h, ff),
+                wrap_switch("up_proj", make_unquant_bank(up_w)?, h, ff),
+                wrap_switch("down_proj", make_unquant_bank(down_w)?, ff, h),
+            ])
+        } else if vb.pp("switch_mlp.gate_proj").contains_tensor("weight")
+            && !vb.pp("switch_mlp.gate_proj").contains_tensor("scales")
         {
-            load_nvfp4_banks(&experts_vb)?
-        } else if experts_vb.pp(0).pp("gate_proj").contains_tensor("weight") {
-            load_unquant_per_expert(&experts_vb)?
+            // Unquantized stacked `switch_mlp.{gate_proj,up_proj,down_proj}.weight`.
+            let gate_w = vb
+                .pp("switch_mlp.gate_proj")
+                .get_with_hints_dtype((e, ff, h), "weight", Default::default(), dtype)?
+                .contiguous()?;
+            let up_w = vb
+                .pp("switch_mlp.up_proj")
+                .get_with_hints_dtype((e, ff, h), "weight", Default::default(), dtype)?
+                .contiguous()?;
+            let down_w = vb
+                .pp("switch_mlp.down_proj")
+                .get_with_hints_dtype((e, h, ff), "weight", Default::default(), dtype)?
+                .contiguous()?;
+            Banks::Quant([
+                wrap_switch("gate_proj", make_unquant_bank(gate_w)?, h, ff),
+                wrap_switch("up_proj", make_unquant_bank(up_w)?, h, ff),
+                wrap_switch("down_proj", make_unquant_bank(down_w)?, ff, h),
+            ])
+        } else if experts_vb.pp(0).pp("gate_proj").contains_tensor("weight")
+            && !experts_vb.pp(0).pp("gate_proj").contains_tensor("weight_scale")
+            && !experts_vb.pp(0).pp("gate_proj").contains_tensor("weight_packed")
+            && !experts_vb
+                .pp(0)
+                .pp("gate_proj")
+                .contains_tensor("weight_scale_inv")
+        {
+            // Per-expert unquantized BF16 layout (`experts.{0..E-1}.{gate,up,down}_proj.weight`),
+            // e.g. output of `zen7_merge::merge_out(..., Experts::Bf16)` on an NVFP4 base.
+            let dev = vb.device().clone();
+            let host_exp = experts_vb.clone().set_device(Device::Cpu);
+            let stack_proj = |proj: &str, out_dim: usize, in_dim: usize| -> Result<Tensor> {
+                let mut rows = Vec::with_capacity(e);
+                for idx in 0..e {
+                    rows.push(host_exp.pp(idx).pp(proj).get_with_hints_dtype(
+                        (out_dim, in_dim),
+                        "weight",
+                        Default::default(),
+                        dtype,
+                    )?);
+                }
+                Tensor::stack(&rows, 0)?.contiguous()?.to_device(&dev)
+            };
+            let gate_w = stack_proj("gate_proj", ff, h)?;
+            let up_w = stack_proj("up_proj", ff, h)?;
+            let down_w = stack_proj("down_proj", h, ff)?;
+            Banks::Quant([
+                wrap_switch("gate_proj", make_unquant_bank(gate_w)?, h, ff),
+                wrap_switch("up_proj", make_unquant_bank(up_w)?, h, ff),
+                wrap_switch("down_proj", make_unquant_bank(down_w)?, ff, h),
+            ])
         } else {
             load_nvfp4_banks(&experts_vb)?
         };
@@ -1085,6 +1469,88 @@ impl FusedMoe {
         } else {
             None
         };
+        // Check for optional native in-shard `experts.growth_children.{gate_up_proj,down_proj}`
+        // `[8, 2*I, H]` / `[8, H, I]` tensors when not already sliced from `[264, ...]`.
+        if embedded_children.is_none() {
+            let gc_vb = vb.pp("experts").pp(GROWTH_CHILDREN_TENSOR_SUBKEY);
+            let has_gc_gu = gc_vb.contains_tensor("gate_up_proj");
+            let has_gc_dn = gc_vb.contains_tensor("down_proj");
+            if has_gc_gu || has_gc_dn {
+                if !has_gc_gu || !has_gc_dn {
+                    hanzo_ml::bail!(
+                        "{}: incomplete growth_children tensors (need both gate_up_proj and down_proj)",
+                        gc_vb.prefix()
+                    );
+                }
+                if native_growth.is_none() {
+                    hanzo_ml::bail!(
+                        "{}: found growth_children tensors on layer {layer_idx}, but config.json has no zen8_growth metadata for layer {layer_idx}",
+                        gc_vb.prefix()
+                    );
+                }
+                let raw_gu = gc_vb.get_unchecked_dtype("gate_up_proj", DType::BF16)?;
+                let raw_dn = gc_vb.get_unchecked_dtype("down_proj", DType::BF16)?;
+                let (ge, g1, g2) = raw_gu.dims3()?;
+                let (de, d1, d2) = raw_dn.dims3()?;
+                if ge != NUM_GROWTH_CHILDREN || de != NUM_GROWTH_CHILDREN {
+                    hanzo_ml::bail!(
+                        "{}: expected {NUM_GROWTH_CHILDREN} growth children, got gate_up={:?}, down={:?}",
+                        gc_vb.prefix(),
+                        raw_gu.dims(),
+                        raw_dn.dims()
+                    );
+                }
+                let transposed = if d1 == h && d2 == ff && g1 == 2 * ff && g2 == h {
+                    false
+                } else if d1 == ff && d2 == h && g1 == h && g2 == 2 * ff {
+                    true
+                } else {
+                    hanzo_ml::bail!(
+                        "{}: unexpected growth_children shapes gate_up={:?}, down={:?}",
+                        gc_vb.prefix(),
+                        raw_gu.dims(),
+                        raw_dn.dims()
+                    );
+                };
+                let cg = if transposed {
+                    raw_gu.transpose(1, 2)?.contiguous()?
+                } else {
+                    raw_gu.contiguous()?
+                };
+                let cd = if transposed {
+                    raw_dn.transpose(1, 2)?.contiguous()?
+                } else {
+                    raw_dn.contiguous()?
+                };
+                embedded_children = Some((cg, cd, "native_growth_children_tensors"));
+            }
+        }
+        let mounted_growth = if let (Some((cg, cd, source)), Some((lcfg, initial_enabled))) =
+            (embedded_children, native_growth)
+        {
+            if matches!(banks, Banks::Nvfp4Fused(_)) {
+                hanzo_ml::bail!(
+                    "native growth children on layer {layer_idx} cannot mount on fused NVFP4 bank"
+                );
+            }
+            let sc = Arc::new(
+                GrowthSidecarRuntime::from_plan_and_tensors(
+                    lcfg.plan(),
+                    &cg,
+                    &cd,
+                    h,
+                    ff,
+                    initial_enabled,
+                    vb.device(),
+                )
+                .map_err(hanzo_ml::Error::msg)?,
+            );
+            log_growth_mounted(&lcfg.plan(), initial_enabled, source);
+            Some(sc)
+        } else {
+            None
+        };
+        let has_native_growth = mounted_growth.is_some();
         Ok(Self {
             gate: Gemm::Quant(lin(h, e, gate_quant, "gate")?),
             banks,
@@ -1095,7 +1561,9 @@ impl FusedMoe {
             shared_down_proj: shared(sff, h, "shared_expert.down_proj")?,
             norm_topk_prob: true,
             num_experts_per_tok: props.num_experts_per_tok,
-            layer: 0,
+            layer: layer_idx,
+            hidden_size: h,
+            moe_intermediate_size: ff,
             router_dtype: dtype,
             gate_exps_had: None,
             up_exps_had: None,
@@ -1103,6 +1571,9 @@ impl FusedMoe {
             shexp_gate_had: None,
             shexp_up_had: None,
             shexp_down_had: None,
+            has_growth_hooks: std::sync::atomic::AtomicBool::new(has_native_growth),
+            growth_sidecar: std::sync::Mutex::new(mounted_growth),
+            growth_observer: std::sync::Mutex::new(None),
         })
     }
 
@@ -1146,9 +1617,10 @@ impl FusedMoe {
             Some(had) => Some(had.forward(xs)?),
             None => None,
         };
-        self.experts_with_rot(xs, xs_rot.as_ref(), ids, weights, None, None)
+        self.experts_with_rot(xs, xs_rot.as_ref(), ids, weights, None, None, None)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn experts_with_rot(
         &self,
         xs: &Tensor,
@@ -1159,6 +1631,11 @@ impl FusedMoe {
         adapter: Option<(
             usize,
             &crate::models::zen7_adapters::LoadedSwitchLinearAdapter,
+        )>,
+        growth: Option<(
+            &crate::models::growth_sidecar::GrowthSidecarRuntime,
+            usize,
+            bool,
         )>,
     ) -> Result<Tensor> {
         use crate::models::zen7_adapters::SwitchLinearProjection;
@@ -1172,6 +1649,7 @@ impl FusedMoe {
             _ => (None, None, None),
         };
         let has_adapter_delta = gate_delta.is_some() || up_delta.is_some() || down_delta.is_some();
+        let has_growth = growth.is_some();
 
         let (num_tokens, hidden_dim) = xs.dims2()?;
         let xs_e = xs.reshape((num_tokens, 1, hidden_dim))?;
@@ -1191,11 +1669,11 @@ impl FusedMoe {
         };
         let routed = match &self.banks {
             Banks::Nvfp4Fused(fused) => {
-                if has_adapter_delta {
+                if has_adapter_delta || has_growth {
                     let layer_idx = adapter.map_or(self.layer, |(l, _)| l);
                     hanzo_ml::bail!(
-                        "SwitchLinear MoE LoRA delta on layer {layer_idx} cannot execute on fused NVFP4 bank; \
-                         load base with switch_linear_adapter_layers covering layer {layer_idx}"
+                        "SwitchLinear MoE LoRA delta / Zen 8 growth sidecar on layer {layer_idx} cannot execute on fused NVFP4 bank; \
+                         load base with non-fused BF16/Quant banks covering layer {layer_idx}"
                     );
                 }
                 crate::models::zen7_telemetry::record_moe_nvfp4_fused();
@@ -1206,7 +1684,9 @@ impl FusedMoe {
                     out.to_dtype(xs.dtype())
                 };
             }
-            Banks::Gguf([gate, up, down]) => {
+            Banks::Gguf([gate_bank, up_bank, down_bank]) => {
+                let (gate, up, down) =
+                    (gate_bank.qmatmul(), up_bank.qmatmul(), down_bank.qmatmul());
                 if !xs.device().is_cpu() && crate::models::compiled_graph::compiled_graph_enabled()
                 {
                     let rt = crate::models::compiled_graph::global_compiled_graph_runtime();
@@ -1270,6 +1750,7 @@ impl FusedMoe {
                     None => act,
                 };
                 if down_delta.is_none()
+                    && !has_growth
                     && xs.device().is_cuda()
                     && num_tokens <= 16
                     && !act.track_op()
@@ -1302,6 +1783,8 @@ impl FusedMoe {
                 let ids = ids.to_dtype(DType::U32)?;
                 #[cfg(feature = "metal")]
                 if !has_adapter_delta
+                    && !xs.track_op()
+                    && !has_growth
                     && xs.device().is_metal()
                     && num_tokens > 1
                     && self.gate_exps_had.is_none()
@@ -1443,6 +1926,7 @@ impl FusedMoe {
                     }
                 };
                 if !has_adapter_delta
+                    && !has_growth
                     && !xs.device().is_cpu()
                     && self.gate_exps_had.is_some() == self.up_exps_had.is_some()
                 {
@@ -1685,6 +2169,34 @@ impl FusedMoe {
                     out
                 }
             }
+        };
+        // Opt-in Zen 8 single-layer `256 -> 264` child expert slot substitution.
+        let routed = if let Some((sc, layer_idx, record_telemetry)) = growth {
+            let gate_2d = if self.gate_exps_had.is_some() {
+                xs_rot.unwrap()
+            } else {
+                xs
+            };
+            let up_2d = if self.up_exps_had.is_some() {
+                xs_rot.unwrap()
+            } else {
+                xs
+            };
+            sc.apply_child_substitution(
+                layer_idx,
+                gate_2d,
+                up_2d,
+                ids,
+                &routed,
+                xs.dtype(),
+                record_telemetry,
+                |act| match &self.down_exps_had {
+                    Some(had) => had.forward(&act),
+                    None => Ok(act),
+                },
+            )?
+        } else {
+            routed
         };
         // Weighted expert-combine (+ optional fused shared-expert residual):
         // out[t,:] = (shared[t,:]?) + sum_e scores[t,e] * routed[t,e,:], accumulated in f32 and
@@ -2070,6 +2582,7 @@ impl FusedMoe {
             &weights,
             Some(&shared),
             adapter,
+            None,
         )?;
         let ffn_out = out
             .reshape((batch, seq_len, hidden_dim))?
@@ -2196,7 +2709,7 @@ impl FusedMoe {
 
     /// [`Self::forward`] with `bias` `[experts]` f32 added to the router logits before the top k.
     pub(crate) fn forward_biased(&self, xs: &Tensor, bias: Option<&Tensor>) -> Result<Tensor> {
-        self.forward_biased_with_single_adapter(xs, bias, None, None)
+        self.forward_biased_with_single_adapter(xs, bias, None, None, self.layer, true)
     }
 
     /// [`Self::forward_biased`] with optional per-batch-row SwitchLinear MoE LoRA adapters
@@ -2223,6 +2736,20 @@ impl FusedMoe {
         adapters: &[Option<Arc<crate::models::zen7_adapters::LoadedSwitchLinearAdapter>>],
         deltas: &[crate::models::zen7_adapters::RowDeltaStack],
     ) -> Result<Tensor> {
+        self.forward_biased_with_adapters_and_deltas_ex(xs, bias, layer_idx, adapters, deltas, true)
+    }
+
+    /// Extended variant of [`Self::forward_biased_with_adapters_and_deltas`] allowing checkpointed
+    /// backward recomputation to suppress duplicate growth-observer / child-count telemetry.
+    pub(crate) fn forward_biased_with_adapters_and_deltas_ex(
+        &self,
+        xs: &Tensor,
+        bias: Option<&Tensor>,
+        layer_idx: usize,
+        adapters: &[Option<Arc<crate::models::zen7_adapters::LoadedSwitchLinearAdapter>>],
+        deltas: &[crate::models::zen7_adapters::RowDeltaStack],
+        record_growth_telemetry: bool,
+    ) -> Result<Tensor> {
         use hanzo_quant::CompressedDeltaTarget;
 
         let any_adapter = adapters
@@ -2243,7 +2770,14 @@ impl FusedMoe {
             })
         });
         if !any_adapter && !any_delta {
-            return self.forward_biased(xs, bias);
+            return self.forward_biased_with_single_adapter(
+                xs,
+                bias,
+                None,
+                None,
+                layer_idx,
+                record_growth_telemetry,
+            );
         }
         let batch = xs.dim(0)?;
         let adapters_uniform = adapters.is_empty()
@@ -2274,7 +2808,14 @@ impl FusedMoe {
                 .and_then(|o| o.as_deref())
                 .map(|ad| (layer_idx, ad));
             let batch_dl = any_delta.then_some((layer_idx, deltas));
-            return self.forward_biased_with_single_adapter(xs, bias, single_ad, batch_dl);
+            return self.forward_biased_with_single_adapter(
+                xs,
+                bias,
+                single_ad,
+                batch_dl,
+                layer_idx,
+                record_growth_telemetry,
+            );
         }
         let mut rows = Vec::with_capacity(batch);
         for b in 0..batch {
@@ -2292,7 +2833,14 @@ impl FusedMoe {
             } else {
                 None
             };
-            rows.push(self.forward_biased_with_single_adapter(&x_row, bias, single_ad, row_dl)?);
+            rows.push(self.forward_biased_with_single_adapter(
+                &x_row,
+                bias,
+                single_ad,
+                row_dl,
+                layer_idx,
+                record_growth_telemetry,
+            )?);
         }
         Tensor::cat(&rows, 0)
     }
@@ -2306,6 +2854,8 @@ impl FusedMoe {
             &crate::models::zen7_adapters::LoadedSwitchLinearAdapter,
         )>,
         deltas: Option<(usize, &[crate::models::zen7_adapters::RowDeltaStack])>,
+        layer_idx: usize,
+        record_growth_telemetry: bool,
     ) -> Result<Tensor> {
         #[cfg(feature = "metal")]
         let has_adapter = adapter.is_some_and(|(l, ad)| ad.has_layer(l))
@@ -2355,6 +2905,42 @@ impl FusedMoe {
             Some(b) => self.route(&logits.to_dtype(DType::F32)?.broadcast_add(b)?)?,
         };
 
+        let active_growth = if self
+            .has_growth_hooks
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            if record_growth_telemetry {
+                let observer = self
+                    .growth_observer
+                    .lock()
+                    .expect("growth_observer")
+                    .clone();
+                if let Some(obs) = observer {
+                    let ids_host = ids
+                        .to_device(&Device::Cpu)?
+                        .to_dtype(DType::U32)?
+                        .flatten_all()?
+                        .to_vec1::<u32>()?;
+                    obs.lock()
+                        .expect("RankHistogramCollector")
+                        .record_route(
+                            layer_idx,
+                            &ids_host,
+                            batch * seq_len,
+                            self.num_experts_per_tok,
+                        )
+                        .map_err(hanzo_ml::Error::msg)?;
+                }
+            }
+            self.growth_sidecar
+                .lock()
+                .expect("growth_sidecar")
+                .clone()
+                .filter(|sc| sc.is_enabled() && sc.layer() == layer_idx)
+        } else {
+            None
+        };
+
         // Metal fused zero-sort AFQ MoE fast path (no Hadamard, no active SwitchLinear LoRA):
         // 1) moe_qmv_fast_gate_up_silu (routed: reads xs once for gate+up+SiLU)
         // 2) moe_qmv_fast_gate_up_silu (shared: reads xs once for gate+up+SiLU)
@@ -2365,6 +2951,8 @@ impl FusedMoe {
         // 10.0x faster on M4 Max) and short prompts / small concurrent batches (avg <= 4 tok/expert).
         #[cfg(feature = "metal")]
         if !has_adapter
+            && !xs.track_op()
+            && active_growth.is_none()
             && xs.device().is_metal()
             && xs.dim(0)? <= 128
             && xs_rot.is_none()
@@ -2488,8 +3076,17 @@ impl FusedMoe {
         }
 
         let shared = self.shared_with_rot(&xs, xs_rot.as_ref(), batch, seq_len, deltas)?;
-        let out =
-            self.experts_with_rot(&xs, xs_rot.as_ref(), &ids, &weights, Some(&shared), adapter)?;
+        let out = self.experts_with_rot(
+            &xs,
+            xs_rot.as_ref(),
+            &ids,
+            &weights,
+            Some(&shared),
+            adapter,
+            active_growth
+                .as_deref()
+                .map(|sc| (sc, layer_idx, record_growth_telemetry)),
+        )?;
         out.reshape((batch, seq_len, hidden_dim))?
             .to_dtype(original_dtype)
     }
@@ -2717,7 +3314,7 @@ impl GatedFullAttention {
     /// with the per-head `[q | gate]` layout GGUF `attn_q` uses, `k_proj`/`v_proj` `[hkv·d, h]`,
     /// `o_proj` `[h, hq·d]`, all through `quant` (block FP8 in a ModelOpt checkpoint), and the
     /// Gemma q/k norms as `1 + w` in f32. Attends with the QSA kernel's math.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code, clippy::too_many_arguments)]
     pub(crate) fn new(
         vb: &hanzo_quant::ShardedVarBuilder,
         props: &PropsGGUF,
@@ -3831,6 +4428,7 @@ impl QGatedDeltaNet {
     }
 
     /// A zeroed conv and recurrent state for one sequence.
+    #[allow(dead_code)]
     pub(crate) fn fresh_cache(&self, device: &Device) -> Result<GdnLayerCache> {
         let conv_dim = 2 * self.key_dim + self.value_dim;
         Ok(GdnLayerCache {
@@ -3885,6 +4483,7 @@ impl QGatedDeltaNet {
     }
 
     /// [`Self::forward`], noting each stored stage in `probe` when given (for the goldens).
+    #[allow(dead_code)]
     pub(crate) fn forward_probed(
         &self,
         x: &Tensor,
@@ -7643,6 +8242,8 @@ mod tests {
                 norm_topk_prob: true,
                 num_experts_per_tok: topk,
                 layer: 0,
+                hidden_size: hidden,
+                moe_intermediate_size: inter,
                 router_dtype: dt,
                 gate_exps_had: None,
                 up_exps_had: None,
@@ -7650,6 +8251,9 @@ mod tests {
                 shexp_gate_had: None,
                 shexp_up_had: None,
                 shexp_down_had: None,
+                has_growth_hooks: std::sync::atomic::AtomicBool::new(false),
+                growth_sidecar: std::sync::Mutex::new(None),
+                growth_observer: std::sync::Mutex::new(None),
             })
         };
 
@@ -7684,7 +8288,7 @@ mod tests {
                 let ids_cpu = Tensor::from_vec(id_vals.clone(), (num_tokens, topk), &Device::Cpu)?;
                 let w_cpu = Tensor::from_vec(w_vals.clone(), (num_tokens, topk), &Device::Cpu)?;
                 let want = moe_cpu
-                    .experts_with_rot(&x_cpu, None, &ids_cpu, &w_cpu, Some(&sh_cpu), None)?
+                    .experts_with_rot(&x_cpu, None, &ids_cpu, &w_cpu, Some(&sh_cpu), None, None)?
                     .to_dtype(DType::F32)?
                     .flatten_all()?
                     .to_vec1::<f32>()?;
@@ -7694,7 +8298,7 @@ mod tests {
                 let ids_gpu = Tensor::from_vec(id_vals, (num_tokens, topk), &dev)?;
                 let w_gpu = Tensor::from_vec(w_vals, (num_tokens, topk), &dev)?;
                 let got = moe_gpu
-                    .experts_with_rot(&x_gpu, None, &ids_gpu, &w_gpu, Some(&sh_gpu), None)?
+                    .experts_with_rot(&x_gpu, None, &ids_gpu, &w_gpu, Some(&sh_gpu), None, None)?
                     .to_dtype(DType::F32)?
                     .flatten_all()?
                     .to_vec1::<f32>()?;
@@ -7797,6 +8401,8 @@ mod tests {
             norm_topk_prob: true,
             num_experts_per_tok: topk,
             layer: 0,
+            hidden_size: hidden,
+            moe_intermediate_size: inter,
             router_dtype: dt,
             gate_exps_had: None,
             up_exps_had: None,
@@ -7804,6 +8410,9 @@ mod tests {
             shexp_gate_had: None,
             shexp_up_had: None,
             shexp_down_had: None,
+            has_growth_hooks: std::sync::atomic::AtomicBool::new(false),
+            growth_sidecar: std::sync::Mutex::new(None),
+            growth_observer: std::sync::Mutex::new(None),
         };
         let dsl_enabled = std::env::var("HANZO_ZEN6_DSL").unwrap_or_else(|_| "1".into());
         for &(num_tokens, iters) in &[(1usize, 30usize), (32usize, 15usize)] {
@@ -7820,12 +8429,12 @@ mod tests {
             let ids = Tensor::from_vec(id_vals, (num_tokens, topk), &dev)?;
             let w = Tensor::from_vec(w_vals, (num_tokens, topk), &dev)?;
             for _ in 0..5 {
-                let _ = moe.experts_with_rot(&x, None, &ids, &w, Some(&sh), None)?;
+                let _ = moe.experts_with_rot(&x, None, &ids, &w, Some(&sh), None, None)?;
             }
             dev.synchronize()?;
             let t0 = std::time::Instant::now();
             for _ in 0..iters {
-                let _ = moe.experts_with_rot(&x, None, &ids, &w, Some(&sh), None)?;
+                let _ = moe.experts_with_rot(&x, None, &ids, &w, Some(&sh), None, None)?;
             }
             dev.synchronize()?;
             let ms = t0.elapsed().as_secs_f64() * 1e3 / iters as f64;
@@ -8091,6 +8700,8 @@ mod tests {
             norm_topk_prob: true,
             num_experts_per_tok: topk,
             layer: 0,
+            hidden_size: hidden,
+            moe_intermediate_size: inter,
             router_dtype: dt,
             gate_exps_had: None,
             up_exps_had: None,
@@ -8098,6 +8709,9 @@ mod tests {
             shexp_gate_had: None,
             shexp_up_had: None,
             shexp_down_had: None,
+            has_growth_hooks: std::sync::atomic::AtomicBool::new(false),
+            growth_sidecar: std::sync::Mutex::new(None),
+            growth_observer: std::sync::Mutex::new(None),
         };
 
         let run_zero_sort = |xs: &Tensor, ids: &Tensor, weights: &Tensor| -> Result<Tensor> {
@@ -8142,7 +8756,7 @@ mod tests {
         let run_sorted_steel =
             |xs: &Tensor, ids: &Tensor, weights: &Tensor, seq_len: usize| -> Result<Tensor> {
                 let shared = moe.shared_with_rot(xs, None, 1, seq_len, None)?;
-                moe.experts_with_rot(xs, None, ids, weights, Some(&shared), None)
+                moe.experts_with_rot(xs, None, ids, weights, Some(&shared), None, None)
             };
 
         for (mode, correlated) in [("dflash_correlated", true), ("uniform_random", false)] {
@@ -8199,6 +8813,197 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn fused_moe_from_gguf_deduplicates_routed_experts_and_misses_on_1_byte_mutation() -> Result<()>
+    {
+        let dev = Device::Cpu;
+        let dir = std::env::temp_dir().join(format!(
+            "hanzo_gguf_moe_shared_expert_dedup_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+
+        let (experts, hidden, inter, topk) = (4usize, 64usize, 32usize, 2usize);
+        let mk_q =
+            |shape: &[usize], seed: f32, dt: hanzo_ml::quantized::GgmlDType| -> Result<QTensor> {
+                let n: usize = shape.iter().product();
+                let vals: Vec<f32> = (0..n)
+                    .map(|i| (((i * 97 + 31) % 257) as f32 - 128.0) * 0.005 + seed)
+                    .collect();
+                QTensor::quantize(&Tensor::from_vec(vals, shape, &dev)?, dt)
+            };
+
+        // Shared routed expert banks (identical across Base & Coder specialist checkpoints).
+        let q_gate_exps = mk_q(
+            &[experts, inter, hidden],
+            0.011,
+            hanzo_ml::quantized::GgmlDType::Q4_0,
+        )?;
+        let q_up_exps = mk_q(
+            &[experts, inter, hidden],
+            -0.013,
+            hanzo_ml::quantized::GgmlDType::Q4_0,
+        )?;
+        let q_down_exps = mk_q(
+            &[experts, hidden, inter],
+            0.017,
+            hanzo_ml::quantized::GgmlDType::Q8_0,
+        )?;
+
+        // Mutated gate_exps: flip exactly 1 raw quantized byte in-place.
+        let mut mutated_gate_bytes = q_gate_exps.data()?.to_vec();
+        let flip_idx = mutated_gate_bytes.len() / 3;
+        mutated_gate_bytes[flip_idx] ^= 0x01;
+        let q_gate_exps_mut = hanzo_ml::quantized::ggml_file::qtensor_from_ggml(
+            hanzo_ml::quantized::GgmlDType::Q4_0,
+            &mutated_gate_bytes,
+            vec![experts, inter, hidden],
+            &dev,
+        )?;
+
+        let write_specialist =
+            |path: &std::path::Path, router_seed: f32, gate_exps: &QTensor| -> Result<()> {
+                let q_gate = mk_q(
+                    &[experts, hidden],
+                    router_seed,
+                    hanzo_ml::quantized::GgmlDType::F32,
+                )?;
+                let q_sgate = mk_q(
+                    &[hidden],
+                    router_seed * 0.5,
+                    hanzo_ml::quantized::GgmlDType::F32,
+                )?;
+                let q_sh_gate = mk_q(
+                    &[inter, hidden],
+                    router_seed * 0.25,
+                    hanzo_ml::quantized::GgmlDType::Q8_0,
+                )?;
+                let q_sh_up = mk_q(
+                    &[inter, hidden],
+                    router_seed * 0.75,
+                    hanzo_ml::quantized::GgmlDType::Q8_0,
+                )?;
+                let q_sh_down = mk_q(
+                    &[hidden, inter],
+                    router_seed * 0.35,
+                    hanzo_ml::quantized::GgmlDType::Q8_0,
+                )?;
+                let arch = gguf_file::Value::String("qwen35moe".to_string());
+                let mut f = std::fs::File::create(path)?;
+                gguf_file::write(
+                    &mut f,
+                    &[("general.architecture", &arch)],
+                    &[
+                        ("blk.0.ffn_gate_inp.weight", &q_gate),
+                        ("blk.0.ffn_gate_exps.weight", gate_exps),
+                        ("blk.0.ffn_up_exps.weight", &q_up_exps),
+                        ("blk.0.ffn_down_exps.weight", &q_down_exps),
+                        ("blk.0.ffn_gate_inp_shexp.weight", &q_sgate),
+                        ("blk.0.ffn_gate_shexp.weight", &q_sh_gate),
+                        ("blk.0.ffn_up_shexp.weight", &q_sh_up),
+                        ("blk.0.ffn_down_shexp.weight", &q_sh_down),
+                    ],
+                )?;
+                f.sync_all()?;
+                Ok(())
+            };
+
+        let path_base = dir.join("zen7_base.gguf");
+        let path_coder = dir.join("zen7_coder.gguf");
+        let path_cyber_mut = dir.join("zen7_cyber_mut.gguf");
+        write_specialist(&path_base, 0.05, &q_gate_exps)?;
+        write_specialist(&path_coder, -0.07, &q_gate_exps)?;
+        write_specialist(&path_cyber_mut, 0.09, &q_gate_exps_mut)?;
+
+        let load_moe_mmap = |path: &std::path::Path| -> Result<FusedMoe> {
+            let mut f = std::fs::File::open(path)?;
+            let mm = Arc::new(unsafe { memmap2::Mmap::map(&f)? });
+            let mut readers = [&mut f];
+            let mut ct = Content::from_readers_with_mmaps(&mut readers, vec![mm])?;
+            FusedMoe::from_gguf(&mut ct, "blk.0", &dev, topk)
+        };
+        let load_moe_reader = |path: &std::path::Path| -> Result<FusedMoe> {
+            let mut f = std::fs::File::open(path)?;
+            let mut readers = [&mut f];
+            let mut ct = Content::from_readers(&mut readers)?;
+            FusedMoe::from_gguf(&mut ct, "blk.0", &dev, topk)
+        };
+
+        let before = hanzo_quant::gguf_expert_bank_registry_stats();
+        let moe_base = load_moe_mmap(&path_base)?;
+        let after_base = hanzo_quant::gguf_expert_bank_registry_stats();
+        assert!(after_base.misses >= before.misses + 3);
+
+        // Second distinct specialist GGUF checkpoint sharing identical routed experts: MUST HIT.
+        let moe_coder = load_moe_mmap(&path_coder)?;
+        let after_coder = hanzo_quant::gguf_expert_bank_registry_stats();
+        assert!(
+            after_coder.hits >= after_base.hits + 3,
+            "second GGUF specialist must hit canonical registry for gate/up/down routed experts"
+        );
+
+        // Reader-only (non-mmap) load must also hit the exact same resident Arc banks.
+        let moe_reader = load_moe_reader(&path_coder)?;
+        let after_reader = hanzo_quant::gguf_expert_bank_registry_stats();
+        assert!(after_reader.hits >= after_coder.hits + 3);
+
+        // Third checkpoint with 1 mutated byte in gate_exps: gate MUST MISS, up/down MUST HIT.
+        let moe_cyber = load_moe_mmap(&path_cyber_mut)?;
+        let after_cyber = hanzo_quant::gguf_expert_bank_registry_stats();
+        assert!(
+            after_cyber.misses >= after_reader.misses + 1,
+            "1-byte mutation in gate_exps must trigger a registry miss"
+        );
+        assert!(
+            after_cyber.hits >= after_reader.hits + 2,
+            "untouched up_exps and down_exps must still hit the registry"
+        );
+
+        fn extract_banks(moe: &FusedMoe) -> &[Arc<hanzo_quant::SharedGgufExpertBank>; 3] {
+            match &moe.banks {
+                Banks::Gguf(b) => b,
+                _ => panic!("expected Banks::Gguf"),
+            }
+        }
+        let [g_base, u_base, d_base] = extract_banks(&moe_base);
+        let [g_coder, u_coder, d_coder] = extract_banks(&moe_coder);
+        let [g_reader, u_reader, d_reader] = extract_banks(&moe_reader);
+        let [g_cyber, u_cyber, d_cyber] = extract_banks(&moe_cyber);
+
+        assert!(Arc::ptr_eq(g_base, g_coder));
+        assert!(Arc::ptr_eq(u_base, u_coder));
+        assert!(Arc::ptr_eq(d_base, d_coder));
+        assert!(Arc::ptr_eq(g_base, g_reader));
+        assert!(Arc::ptr_eq(u_base, u_reader));
+        assert!(Arc::ptr_eq(d_base, d_reader));
+
+        assert!(
+            !Arc::ptr_eq(g_base, g_cyber),
+            "1-byte mutated gate_exps must allocate a distinct Arc (zero false aliasing)"
+        );
+        assert!(Arc::ptr_eq(u_base, u_cyber));
+        assert!(Arc::ptr_eq(d_base, d_cyber));
+
+        // Verify routed-expert forward execution on shared banks produces identical finite outputs.
+        let x_vals: Vec<f32> = (0..(2 * hidden))
+            .map(|i| ((i as f32) * 0.03 - 0.5).sin() * 0.25)
+            .collect();
+        let xs = Tensor::from_vec(x_vals, (2, hidden), &dev)?;
+        let ids = Tensor::from_vec(vec![0u32, 2, 1, 3], (2, topk), &dev)?;
+        let weights = Tensor::from_vec(vec![0.6f32, 0.4, 0.3, 0.7], (2, topk), &dev)?;
+        let y_base = moe_base.experts(&xs, &ids, &weights)?;
+        let y_coder = moe_coder.experts(&xs, &ids, &weights)?;
+        let diff = (&y_base - &y_coder)?.abs()?.max_all()?.to_scalar::<f32>()?;
+        assert_eq!(
+            diff, 0.0,
+            "shared routed expert banks must produce bit-identical outputs"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
 }

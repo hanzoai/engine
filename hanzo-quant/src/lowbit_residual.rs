@@ -614,6 +614,365 @@ mod cuda_ffi {
     }
 }
 
+/// Compile-time lookup table mapping each packed sign byte `b ∈ 0..256` to 8 signed floats
+/// (`bit=1 => +1.0`, `bit=0 => -1.0`, LSB-first).
+const BYTE_SIGN_LUT: [[f32; 8]; 256] = {
+    let mut table = [[0.0f32; 8]; 256];
+    let mut b = 0usize;
+    while b < 256 {
+        let mut bit = 0usize;
+        while bit < 8 {
+            table[b][bit] = if ((b >> bit) & 1) != 0 { 1.0 } else { -1.0 };
+            bit += 1;
+        }
+        b += 1;
+    }
+    table
+};
+
+/// Row tile size for zero-materialization GPU BitDelta unpack (`[TILE_N, K]` scratch, never `[N, K]`).
+const BITDELTA_DEVICE_TILE_N: usize = 64;
+
+fn build_byte_sign_lut_tensor(dev: &Device) -> Result<Tensor> {
+    let mut flat = Vec::with_capacity(256 * 8);
+    for row in &BYTE_SIGN_LUT {
+        flat.extend_from_slice(row);
+    }
+    Tensor::from_vec(flat, (256, 8), &Device::Cpu)?.to_device(dev)
+}
+
+/// Independently writable 1-bit signed BitDelta residual:
+/// `ΔW_bd = gain * (diag(α) · sign(ΔW))` with `α ∈ F16^N` and `sign(ΔW) ∈ {-1, +1}^{N × K}`
+/// packed LSB-first into `U8 [N, ceil(K/8)]` (bit=1 -> `+1`, bit=0 -> `-1`).
+///
+/// Executes exact FP32-accumulated `y += gain * (x @ (diag(α) · sign(ΔW))^T)` with zero dense
+/// `[N, K]` materialization across CPU (branchless 8-wide LUT GEMV/GEMM) and GPU backends
+/// (tiled `[TILE_N, K]` device-native LUT `index_select` + `matmul`).
+#[derive(Clone, Debug)]
+pub struct BitDeltaResidual {
+    pub n_out: usize,
+    pub k_in: usize,
+    pub gain: f32,
+    /// Row-major bit-packed signs `[n_out, ceil(k_in / 8)]` (`U8` on device).
+    pub packed_bits: Tensor,
+    /// Per-row FP16 scale vector `[n_out]` (`F16` on device).
+    pub row_scales: Tensor,
+    /// Host mirror of packed sign bytes `[n_out * ceil(k_in / 8)]` (O(1) clone via `Arc`).
+    packed_bits_host: Arc<[u8]>,
+    /// Host mirror of FP16 scales `[n_out]` (O(1) clone via `Arc`).
+    row_scales_f16_host: Arc<[half::f16]>,
+    /// Host mirror of F32 scales decoded from F16 `[n_out]` for exact host/device parity.
+    row_scales_f32_host: Arc<[f32]>,
+    /// Optional 8 KiB `[256, 8]` F32 byte->8-sign LUT resident on non-CPU devices.
+    lut_dev: Option<Tensor>,
+}
+
+impl BitDeltaResidual {
+    /// Construct from pre-packed `U8` sign bytes `[n_out, ceil(k_in / 8)]` and per-row `F16` scales `[n_out]`.
+    pub fn from_packed(
+        packed_bits: Vec<u8>,
+        row_scales_f16: Vec<half::f16>,
+        n_out: usize,
+        k_in: usize,
+        gain: f32,
+        dev: &Device,
+    ) -> Result<Self> {
+        if n_out == 0 || k_in == 0 {
+            bail!("BitDeltaResidual dims must be non-zero, got ({n_out}, {k_in})");
+        }
+        let packed_cols = k_in.div_ceil(8);
+        let expected_bytes = n_out
+            .checked_mul(packed_cols)
+            .ok_or_else(|| hanzo_ml::Error::msg("BitDeltaResidual packed_bits size overflow"))?;
+        if packed_bits.len() != expected_bytes {
+            bail!(
+                "BitDeltaResidual packed_bits len {} != expected {} ({n_out}x{packed_cols})",
+                packed_bits.len(),
+                expected_bytes
+            );
+        }
+        if row_scales_f16.len() != n_out {
+            bail!(
+                "BitDeltaResidual row_scales len {} != n_out {n_out}",
+                row_scales_f16.len()
+            );
+        }
+        if !gain.is_finite() {
+            bail!("BitDeltaResidual gain must be finite, got {gain}");
+        }
+        let mut row_scales_f32 = Vec::with_capacity(n_out);
+        for (i, &sc) in row_scales_f16.iter().enumerate() {
+            let v = sc.to_f32();
+            if !v.is_finite() {
+                bail!("BitDeltaResidual non-finite scale at row {i}: {v}");
+            }
+            row_scales_f32.push(v);
+        }
+
+        let packed_bits_dev =
+            Tensor::from_slice(&packed_bits, (n_out, packed_cols), &Device::Cpu)?.to_device(dev)?;
+        let row_scales_dev =
+            Tensor::from_slice(&row_scales_f16, (n_out,), &Device::Cpu)?.to_device(dev)?;
+        let lut_dev = if dev.is_cpu() {
+            None
+        } else {
+            Some(build_byte_sign_lut_tensor(dev)?)
+        };
+
+        Ok(Self {
+            n_out,
+            k_in,
+            gain,
+            packed_bits: packed_bits_dev,
+            row_scales: row_scales_dev,
+            packed_bits_host: Arc::from(packed_bits),
+            row_scales_f16_host: Arc::from(row_scales_f16),
+            row_scales_f32_host: Arc::from(row_scales_f32),
+            lut_dev,
+        })
+    }
+
+    /// Encode a dense row-major FP32 delta `[n_out, k_in]` into 1-bit BitDelta with closed-form
+    /// MSE-optimal per-row L1 scale `α_i = mean(|ΔW_{i,:}|)`.
+    pub fn encode_from_f32(
+        delta: &[f32],
+        n_out: usize,
+        k_in: usize,
+        gain: f32,
+        dev: &Device,
+    ) -> Result<Self> {
+        if n_out == 0 || k_in == 0 {
+            bail!("BitDeltaResidual dims must be non-zero, got ({n_out}, {k_in})");
+        }
+        if delta.len() != n_out * k_in {
+            bail!(
+                "BitDeltaResidual delta len {} != expected {} ({n_out}x{k_in})",
+                delta.len(),
+                n_out * k_in
+            );
+        }
+        let packed_cols = k_in.div_ceil(8);
+        let mut packed_bits = vec![0u8; n_out * packed_cols];
+        let mut row_scales_f16 = Vec::with_capacity(n_out);
+        let inv_k = 1.0f64 / (k_in as f64);
+
+        for n in 0..n_out {
+            let src_row = &delta[n * k_in..(n + 1) * k_in];
+            let dst_row = &mut packed_bits[n * packed_cols..(n + 1) * packed_cols];
+            let mut abs_sum = 0.0f64;
+            for (k, &v) in src_row.iter().enumerate() {
+                if !v.is_finite() {
+                    bail!("BitDeltaResidual non-finite delta at ({n},{k}): {v}");
+                }
+                abs_sum += f64::from(v.abs());
+                if v >= 0.0 {
+                    dst_row[k >> 3] |= 1u8 << (k & 7);
+                }
+            }
+            let alpha = (abs_sum * inv_k) as f32;
+            row_scales_f16.push(half::f16::from_f32(alpha));
+        }
+        Self::from_packed(packed_bits, row_scales_f16, n_out, k_in, gain, dev)
+    }
+
+    #[inline]
+    pub fn packed_cols(&self) -> usize {
+        self.k_in.div_ceil(8)
+    }
+
+    /// Exact device-resident payload bytes: `N * ceil(K / 8)` (1-bit signs) + `2 * N` (F16 scales).
+    #[inline]
+    pub fn resident_bytes(&self) -> usize {
+        self.n_out
+            .saturating_mul(self.packed_cols())
+            .saturating_add(self.n_out.saturating_mul(2))
+    }
+
+    #[inline]
+    pub fn packed_bits_host(&self) -> &[u8] {
+        &self.packed_bits_host
+    }
+
+    #[inline]
+    pub fn row_scales_f16_host(&self) -> &[half::f16] {
+        &self.row_scales_f16_host
+    }
+
+    /// Evaluate `gain * (x_2d @ (diag(α) · sign(ΔW))^T)` for `x_2d [M, K]` -> `[M, N]` in `out_dtype`,
+    /// accumulating in F32 without ever materializing dense `[N, K]`.
+    pub fn forward_2d(&self, x_2d: &Tensor, out_dtype: DType) -> Result<Tensor> {
+        let (m_rows, k_in) = x_2d.dims2()?;
+        if k_in != self.k_in {
+            bail!(
+                "BitDeltaResidual input K={k_in} != expected {}",
+                self.k_in
+            );
+        }
+        if m_rows == 0 || self.gain == 0.0 {
+            return Tensor::zeros((m_rows, self.n_out), out_dtype, x_2d.device());
+        }
+        match x_2d.device() {
+            Device::Cpu => self.forward_2d_cpu(x_2d, out_dtype),
+            _ => self.forward_2d_device_generic(x_2d, out_dtype),
+        }
+    }
+
+    /// Add `gain * (x_2d @ (diag(α) · sign(ΔW))^T)` into `y_2d [M, N]` accumulating in F32 and
+    /// rounding once back to `y_2d.dtype()`, without materializing dense `[N, K]`.
+    pub fn add_to_output_2d(&self, x_2d: &Tensor, y_2d: &Tensor) -> Result<Tensor> {
+        let (m_rows, k_in) = x_2d.dims2()?;
+        let (m_y, n_out) = y_2d.dims2()?;
+        if m_rows != m_y || k_in != self.k_in || n_out != self.n_out {
+            bail!(
+                "BitDeltaResidual shape mismatch: x=({m_rows},{k_in}), y=({m_y},{n_out}), W=({},{})",
+                self.n_out,
+                self.k_in
+            );
+        }
+        if m_rows == 0 || self.gain == 0.0 {
+            return Ok(y_2d.clone());
+        }
+        let orig_dtype = y_2d.dtype();
+        let delta_f32 = self.forward_2d(x_2d, DType::F32)?;
+        let delta_f32 = if delta_f32.device().same_device(y_2d.device()) {
+            delta_f32
+        } else {
+            delta_f32.to_device(y_2d.device())?
+        };
+        let y_f32 = if orig_dtype == DType::F32 {
+            y_2d.clone()
+        } else {
+            y_2d.to_dtype(DType::F32)?
+        };
+        let out = y_f32.add(&delta_f32)?;
+        if orig_dtype != DType::F32 {
+            out.to_dtype(orig_dtype)
+        } else {
+            Ok(out)
+        }
+    }
+
+    /// Fast deterministic CPU bit-unpack GEMV/GEMM (zero `[N, K]` allocation, 8-wide LUT FMA).
+    fn forward_2d_cpu(&self, x_2d: &Tensor, out_dtype: DType) -> Result<Tensor> {
+        let (m_rows, k_in) = x_2d.dims2()?;
+        let x_f32 = x_2d
+            .to_dtype(DType::F32)?
+            .contiguous()?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        let packed_cols = self.packed_cols();
+        let full_bytes = k_in / 8;
+        let rem_bits = k_in % 8;
+        let mut out_f32 = vec![0.0f32; m_rows * self.n_out];
+
+        for m in 0..m_rows {
+            let x_row = &x_f32[m * k_in..(m + 1) * k_in];
+            let y_row = &mut out_f32[m * self.n_out..(m + 1) * self.n_out];
+            for n in 0..self.n_out {
+                let scale = self.row_scales_f32_host[n] * self.gain;
+                if scale == 0.0 {
+                    continue;
+                }
+                let bits_row = &self.packed_bits_host[n * packed_cols..(n + 1) * packed_cols];
+                let mut acc = 0.0f32;
+                for b in 0..full_bytes {
+                    let signs = &BYTE_SIGN_LUT[bits_row[b] as usize];
+                    let base = b * 8;
+                    acc += x_row[base] * signs[0]
+                        + x_row[base + 1] * signs[1]
+                        + x_row[base + 2] * signs[2]
+                        + x_row[base + 3] * signs[3]
+                        + x_row[base + 4] * signs[4]
+                        + x_row[base + 5] * signs[5]
+                        + x_row[base + 6] * signs[6]
+                        + x_row[base + 7] * signs[7];
+                }
+                if rem_bits > 0 {
+                    let signs = &BYTE_SIGN_LUT[bits_row[full_bytes] as usize];
+                    let base = full_bytes * 8;
+                    for j in 0..rem_bits {
+                        acc += x_row[base + j] * signs[j];
+                    }
+                }
+                y_row[n] = acc * scale;
+            }
+        }
+
+        let out = Tensor::from_vec(out_f32, (m_rows, self.n_out), &Device::Cpu)?;
+        if out_dtype != DType::F32 {
+            out.to_dtype(out_dtype)
+        } else {
+            Ok(out)
+        }
+    }
+
+    /// Pure device-native tiled bit-unpack + GEMM (`Metal` / `CUDA` / `ROCm` / `WGPU` — zero host
+    /// syncs, zero dense `[N, K]` materialization, exact FP32 accumulation).
+    pub(crate) fn forward_2d_device_generic(
+        &self,
+        x_2d: &Tensor,
+        out_dtype: DType,
+    ) -> Result<Tensor> {
+        let dev = x_2d.device();
+        let packed_cols = self.packed_cols();
+        let x_f32 = x_2d.to_dtype(DType::F32)?.contiguous()?;
+
+        let packed_dev = if self.packed_bits.device().same_device(dev) {
+            self.packed_bits.clone()
+        } else {
+            self.packed_bits.to_device(dev)?
+        };
+        let scales_dev = if self.row_scales.device().same_device(dev) {
+            self.row_scales.clone()
+        } else {
+            self.row_scales.to_device(dev)?
+        };
+        let scales_f32 = {
+            let s = scales_dev.to_dtype(DType::F32)?;
+            if (self.gain - 1.0).abs() > 1e-7 {
+                s.affine(f64::from(self.gain), 0.0)?
+            } else {
+                s
+            }
+        };
+        let lut = match &self.lut_dev {
+            Some(l) if l.device().same_device(dev) => l.clone(),
+            _ => build_byte_sign_lut_tensor(dev)?,
+        };
+
+        let mut tiles = Vec::with_capacity(self.n_out.div_ceil(BITDELTA_DEVICE_TILE_N));
+        let mut row_start = 0usize;
+        while row_start < self.n_out {
+            let tile_n = (self.n_out - row_start).min(BITDELTA_DEVICE_TILE_N);
+            let tile_bits = packed_dev.narrow(0, row_start, tile_n)?.contiguous()?;
+            let idx_u32 = tile_bits.flatten_all()?.to_dtype(DType::U32)?;
+            let signs_padded = lut
+                .index_select(&idx_u32, 0)?
+                .reshape((tile_n, packed_cols * 8))?;
+            let signs_tile = if packed_cols * 8 == self.k_in {
+                signs_padded
+            } else {
+                signs_padded.narrow(1, 0, self.k_in)?.contiguous()?
+            };
+            let tile_y = x_f32.matmul(&signs_tile.t()?)?;
+            let tile_scale = scales_f32.narrow(0, row_start, tile_n)?.unsqueeze(0)?;
+            tiles.push(tile_y.broadcast_mul(&tile_scale)?);
+            row_start += tile_n;
+        }
+
+        let out = if tiles.len() == 1 {
+            tiles.pop().unwrap()
+        } else {
+            Tensor::cat(&tiles, 1)?
+        };
+        if out_dtype != DType::F32 {
+            out.to_dtype(out_dtype)
+        } else {
+            Ok(out)
+        }
+    }
+}
+
 /// Offline numerical decomposition telemetry for `LowBitResidualLinear::from_weight`.
 #[derive(Clone, Debug)]
 pub struct LowBitCompressionReport {
@@ -650,6 +1009,8 @@ pub struct LowBitResidualLinear {
     low_rank: Arc<RwLock<Option<LowRankResidual>>>,
     /// Independently writable sparse CSR residual `S`.
     sparse: Arc<RwLock<Option<SparseCsrResidual>>>,
+    /// Independently writable 1-bit BitDelta residual `diag(α) · sign(ΔW)`.
+    bitdelta: Arc<RwLock<Option<BitDeltaResidual>>>,
     /// Optional additive bias `[N]`.
     bias: Option<Tensor>,
 }
@@ -705,6 +1066,7 @@ impl LowBitResidualLinear {
             hadamard,
             low_rank: Arc::new(RwLock::new(low_rank)),
             sparse: Arc::new(RwLock::new(sparse)),
+            bitdelta: Arc::new(RwLock::new(None)),
             bias,
         })
     }
@@ -926,10 +1288,34 @@ impl LowBitResidualLinear {
         Ok(())
     }
 
-    /// Clear both writable residuals, restoring bit-exact `Q_b(W H) H^T` base execution.
+    /// Independently write/replace the 1-bit BitDelta residual `diag(α) · sign(ΔW)` without
+    /// modifying `Q_b(W H)`, `(U, V)`, or `S`.
+    pub fn set_bitdelta(&self, residual: Option<BitDeltaResidual>) -> Result<()> {
+        if let Some(ref bd) = residual {
+            if bd.n_out != self.n_out || bd.k_in != self.k_in {
+                bail!(
+                    "BitDeltaResidual dims ({},{}) != weight ({},{})",
+                    bd.n_out,
+                    bd.k_in,
+                    self.n_out,
+                    self.k_in
+                );
+            }
+        }
+        let mut g = self
+            .bitdelta
+            .write()
+            .map_err(|_| hanzo_ml::Error::msg("bitdelta lock poisoned"))?;
+        *g = residual;
+        Ok(())
+    }
+
+    /// Clear all writable residuals (`low_rank`, `sparse`, and `bitdelta`), restoring bit-exact
+    /// `Q_b(W H) H^T` base execution.
     pub fn clear_residuals(&self) -> Result<()> {
         self.set_low_rank(None)?;
         self.set_sparse(None)?;
+        self.set_bitdelta(None)?;
         Ok(())
     }
 
@@ -986,6 +1372,16 @@ impl LowBitResidualLinear {
             .clone();
         if let Some(ref sp) = sp_snap {
             y = sp.add_to_output_2d(&x_2d, &y)?;
+        }
+
+        // 4b. Independently writable 1-bit BitDelta residual: y += gain_bd * (x @ (diag(α) * sign(ΔW))^T).
+        let bd_snap = self
+            .bitdelta
+            .read()
+            .map_err(|_| hanzo_ml::Error::msg("bitdelta lock poisoned"))?
+            .clone();
+        if let Some(ref bd) = bd_snap {
+            y = bd.add_to_output_2d(&x_2d, &y)?;
         }
 
         // 5. Optional bias.
@@ -1381,6 +1777,19 @@ mod tests {
             }
             let s_t = Tensor::from_vec(s_dense, (n_out, k_in), &Device::Cpu)?;
             res_dense = res_dense.add(&s_t)?;
+        }
+        if let Some(ref bd) = *op.bitdelta.read().unwrap() {
+            let mut bd_dense = vec![0.0f32; n_out * k_in];
+            let pcols = bd.packed_cols();
+            for r in 0..n_out {
+                let sc = bd.row_scales_f32_host[r] * bd.gain;
+                for c in 0..k_in {
+                    let bit = (bd.packed_bits_host[r * pcols + (c >> 3)] >> (c & 7)) & 1;
+                    bd_dense[r * k_in + c] = if bit != 0 { sc } else { -sc };
+                }
+            }
+            let bd_t = Tensor::from_vec(bd_dense, (n_out, k_in), &Device::Cpu)?;
+            res_dense = res_dense.add(&bd_t)?;
         }
         Ok(res_dense)
     }
@@ -1838,6 +2247,96 @@ mod tests {
         assert_eq!(
             y_restored.flatten_all()?.to_vec1::<f32>()?,
             y_base.flatten_all()?.to_vec1::<f32>()?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn bitdelta_cpu_and_device_generic_match_exact_oracle_and_unmount() -> Result<()> {
+        let dev = Device::Cpu;
+        // Exercise both standard multiple-of-8 shape and multi-tile (N > 64) + non-multiple-of-8 K.
+        for (n_out, k_in, gain) in [(64usize, 128usize, 1.0f32), (130usize, 259usize, 0.75f32)] {
+            let delta = deterministic_input(n_out * k_in, 0xB17D_E17A + (n_out as u64));
+            let bd = BitDeltaResidual::encode_from_f32(&delta, n_out, k_in, gain, &dev)?;
+
+            // Build exact dense oracle W_bd = gain * diag(f16(alpha)) * sign(delta)
+            let mut oracle_w = vec![0.0f32; n_out * k_in];
+            for n in 0..n_out {
+                let row = &delta[n * k_in..(n + 1) * k_in];
+                let mean_abs: f32 =
+                    (row.iter().map(|v| f64::from(v.abs())).sum::<f64>() / (k_in as f64)) as f32;
+                let alpha = half::f16::from_f32(mean_abs).to_f32() * gain;
+                for k in 0..k_in {
+                    oracle_w[n * k_in + k] = if row[k] >= 0.0 { alpha } else { -alpha };
+                }
+            }
+            let oracle_w_t = Tensor::from_vec(oracle_w, (n_out, k_in), &dev)?;
+            let x = Tensor::from_vec(
+                deterministic_input(5 * k_in, 0xCAFE_BABE + (k_in as u64)),
+                (5, k_in),
+                &dev,
+            )?;
+            let y_oracle = x.matmul(&oracle_w_t.t()?)?;
+
+            let y_cpu = bd.forward_2d(&x, DType::F32)?;
+            let y_generic = bd.forward_2d_device_generic(&x, DType::F32)?;
+
+            let err_cpu: f32 = y_cpu
+                .sub(&y_oracle)?
+                .abs()?
+                .flatten_all()?
+                .max(0)?
+                .to_scalar()?;
+            let err_generic: f32 = y_generic
+                .sub(&y_oracle)?
+                .abs()?
+                .flatten_all()?
+                .max(0)?
+                .to_scalar()?;
+            assert!(
+                err_cpu < 1e-4,
+                "BitDelta CPU forward diverged ({n_out}x{k_in}): max_err={err_cpu}"
+            );
+            assert!(
+                err_generic < 1e-4,
+                "BitDelta device-generic tiled forward diverged ({n_out}x{k_in}): max_err={err_generic}"
+            );
+        }
+
+        // Verify LowBitResidualLinear::set_bitdelta + clear_residuals restores bit-exact base.
+        let (n_out, k_in) = (64usize, 128usize);
+        let w = Tensor::from_vec(
+            synthetic_heavy_tailed_weight(n_out, k_in, 314),
+            (n_out, k_in),
+            &dev,
+        )?;
+        let (op, _) =
+            LowBitResidualLinear::from_weight(&w, GgmlDType::Q8_0, 0, 0, 0, 0.0, None, &dev)?;
+        let x = Tensor::from_vec(deterministic_input(3 * k_in, 777), (3, k_in), &dev)?;
+        let y_base = op.forward(&x)?;
+
+        let delta = deterministic_input(n_out * k_in, 888)
+            .into_iter()
+            .map(|v| v * 0.05)
+            .collect::<Vec<_>>();
+        let bd = BitDeltaResidual::encode_from_f32(&delta, n_out, k_in, 1.0, &dev)?;
+        let expected_delta = bd.forward_2d(&x, DType::F32)?;
+        op.set_bitdelta(Some(bd))?;
+        let y_with_bd = op.forward(&x)?;
+        let mount_err: f32 = y_with_bd
+            .sub(&y_base.add(&expected_delta)?)?
+            .abs()?
+            .flatten_all()?
+            .max(0)?
+            .to_scalar()?;
+        assert!(mount_err < 1e-5, "set_bitdelta mount_err={mount_err}");
+
+        op.clear_residuals()?;
+        let y_cleared = op.forward(&x)?;
+        assert_eq!(
+            y_cleared.flatten_all()?.to_vec1::<f32>()?,
+            y_base.flatten_all()?.to_vec1::<f32>()?,
+            "clear_residuals must restore bit-exact base after set_bitdelta"
         );
         Ok(())
     }

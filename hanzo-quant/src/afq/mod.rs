@@ -28,6 +28,11 @@ mod tests;
 #[cfg(feature = "cuda")]
 pub(crate) mod ffi;
 
+/// Snapshot of AFQ packed expert bank registry counters.
+pub fn afq_expert_bank_registry_stats() -> crate::resident_registry::RegistryStats {
+    crate::resident_registry::RegistryStats::default()
+}
+
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AfqBits {
@@ -274,6 +279,26 @@ impl QuantMethod for AfqLayer {
             self.group_size,
             self.bits,
         )?;
+        if let Some(ref signs) = self.signs {
+            fwht_typed(&w, self.hadamard_block, signs, true, w.dtype())
+        } else {
+            Ok(w)
+        }
+    }
+
+    fn supports_single_expert_dequant(&self) -> bool {
+        self.w_q.rank() == 3
+    }
+
+    fn dequantize_expert(&self, expert: usize) -> Result<hanzo_ml::Tensor> {
+        if self.w_q.rank() != 3 {
+            return self.dequantize_w()?.get(expert);
+        }
+        let idx = Tensor::new(&[expert as u32], self.w_q.device())?;
+        let w_q_e = self.w_q.index_select(&idx, 0)?.squeeze(0)?;
+        let sc_e = self.scales.index_select(&idx, 0)?.squeeze(0)?;
+        let bi_e = self.biases.index_select(&idx, 0)?.squeeze(0)?;
+        let w = ops::afq_dequantize_op(&w_q_e, &sc_e, &bi_e, self.group_size, self.bits)?;
         if let Some(ref signs) = self.signs {
             fwht_typed(&w, self.hadamard_block, signs, true, w.dtype())
         } else {

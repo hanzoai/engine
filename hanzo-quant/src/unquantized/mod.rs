@@ -52,6 +52,14 @@ impl QuantMethod for UnquantLinear {
         Ok(self.w.clone())
     }
 
+    fn supports_single_expert_dequant(&self) -> bool {
+        self.w.rank() == 3
+    }
+
+    fn dequantize_expert(&self, expert: usize) -> Result<Tensor> {
+        self.w.get(expert)
+    }
+
     fn forward_raw(&self, a: &Tensor) -> Result<Tensor> {
         // Align activation dtype to weight dtype when callers pass mixed precision
         // (e.g. BF16 hidden states into F32 GDN alpha/beta projections, or F32 GDN
