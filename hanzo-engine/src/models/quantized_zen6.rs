@@ -619,19 +619,38 @@ impl Layer {
 
 /// Token embedding table: dense tensor for safetensors checkpoints or resident quantized
 /// `QTensor` for GGUF checkpoints (eliminates the 1.63-2.03 GiB FP32 dequantize spike at load).
+///
+/// When `target_device` is `Some(dev)` (low-VRAM `<= 8.5 GiB` discrete-GPU mode), the embedding
+/// table stays on `Device::Cpu` (host RAM / SSD-mmap, saving `0.50–0.95 GiB` GPU VRAM), and
+/// `forward` gathers rows on CPU before transferring only the tiny `[B, S, H]` activation slice
+/// to `dev`.
 #[derive(Clone)]
 pub(crate) enum TokenEmbedding {
-    Dense(Embedding),
+    Dense {
+        embedding: Embedding,
+        target_device: Option<Device>,
+    },
     Quant {
         weight: Arc<hanzo_ml::quantized::QTensor>,
         vocab: usize,
         hidden: usize,
+        target_device: Option<Device>,
     },
 }
 
 impl TokenEmbedding {
     pub(crate) fn dense(weight: Tensor, hidden: usize) -> Self {
-        Self::Dense(Embedding::new(weight, hidden))
+        Self::Dense {
+            embedding: Embedding::new(weight, hidden),
+            target_device: None,
+        }
+    }
+
+    pub(crate) fn dense_on_host(weight: Tensor, hidden: usize, target_device: Device) -> Self {
+        Self::Dense {
+            embedding: Embedding::new(weight, hidden),
+            target_device: Some(target_device),
+        }
     }
 
     pub(crate) fn quant(weight: hanzo_ml::quantized::QTensor) -> Result<Self> {
@@ -640,19 +659,33 @@ impl TokenEmbedding {
             weight: Arc::new(weight),
             vocab,
             hidden,
+            target_device: None,
+        })
+    }
+
+    pub(crate) fn quant_on_host(
+        weight: hanzo_ml::quantized::QTensor,
+        target_device: Device,
+    ) -> Result<Self> {
+        let (vocab, hidden) = weight.shape().dims2()?;
+        Ok(Self::Quant {
+            weight: Arc::new(weight),
+            vocab,
+            hidden,
+            target_device: Some(target_device),
         })
     }
 
     pub(crate) fn vocab_size(&self) -> Result<usize> {
         match self {
-            Self::Dense(e) => e.embeddings().dim(0),
+            Self::Dense { embedding, .. } => embedding.embeddings().dim(0),
             Self::Quant { vocab, .. } => Ok(*vocab),
         }
     }
 
     pub(crate) fn hidden_size(&self) -> usize {
         match self {
-            Self::Dense(e) => e.hidden_size(),
+            Self::Dense { embedding, .. } => embedding.hidden_size(),
             Self::Quant { hidden, .. } => *hidden,
         }
     }
@@ -663,22 +696,71 @@ impl TokenEmbedding {
 
     pub(crate) fn dtype(&self) -> DType {
         match self {
-            Self::Dense(e) => e.embeddings().dtype(),
+            Self::Dense { embedding, .. } => embedding.embeddings().dtype(),
             Self::Quant { .. } => DType::F32,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_host_offloaded(&self) -> bool {
+        match self {
+            Self::Dense { target_device, .. } | Self::Quant { target_device, .. } => {
+                target_device.is_some()
+            }
         }
     }
 
     pub(crate) fn forward(&self, ids: &Tensor) -> Result<Tensor> {
         match self {
-            Self::Dense(e) => e.forward(ids),
-            Self::Quant { weight, .. } => weight.embedding(ids),
+            Self::Dense {
+                embedding,
+                target_device: None,
+            } => embedding.forward(ids),
+            Self::Dense {
+                embedding,
+                target_device: Some(dev),
+            } => {
+                let cpu_ids = if ids.device().is_cpu() {
+                    ids.clone()
+                } else {
+                    ids.to_device(&Device::Cpu)?
+                };
+                let emb = embedding.forward(&cpu_ids)?;
+                if emb.device().same_device(dev) {
+                    Ok(emb)
+                } else {
+                    emb.to_device(dev)
+                }
+            }
+            Self::Quant {
+                weight,
+                target_device: None,
+                ..
+            } => weight.embedding(ids),
+            Self::Quant {
+                weight,
+                target_device: Some(dev),
+                ..
+            } => {
+                let cpu_ids = if ids.device().is_cpu() {
+                    ids.clone()
+                } else {
+                    ids.to_device(&Device::Cpu)?
+                };
+                let emb = weight.embedding(&cpu_ids)?;
+                if emb.device().same_device(dev) {
+                    Ok(emb)
+                } else {
+                    emb.to_device(dev)
+                }
+            }
         }
     }
 
     #[cfg(test)]
     pub(crate) fn dequantize_table(&self) -> Result<Tensor> {
         match self {
-            Self::Dense(e) => Ok(e.embeddings().clone()),
+            Self::Dense { embedding, .. } => Ok(embedding.embeddings().clone()),
             Self::Quant { weight, .. } => weight.dequantize(&weight.device()),
         }
     }
@@ -1172,8 +1254,14 @@ impl ModelWeights {
         let lm = vb.pp(prefix);
 
         let t_load_start = std::time::Instant::now();
+        let host_embed =
+            crate::models::zen8_vram_budget::host_embed_tokens_enabled() && !device.is_cpu();
         let tok_embeddings = if start_layer == 0 {
-            let emb_vb = mapper.set_nm_device(lm.pp("embed_tokens"), false);
+            let emb_vb = if host_embed {
+                lm.pp("embed_tokens").set_device(Device::Cpu)
+            } else {
+                mapper.set_nm_device(lm.pp("embed_tokens"), false)
+            };
             crate::models::zen6_trellis::load_oqh_embed(
                 text.vocab_size,
                 text.hidden_size,
@@ -1486,7 +1574,11 @@ impl ModelWeights {
         }
         let zen8_ttt_overlay = load_zen8_ttt_overlay_if_active(&layers, text.hidden_size, &device)?;
         Ok(Self {
-            tok_embeddings: TokenEmbedding::dense(tok_embeddings, text.hidden_size),
+            tok_embeddings: if host_embed && start_layer == 0 {
+                TokenEmbedding::dense_on_host(tok_embeddings, text.hidden_size, device.clone())
+            } else {
+                TokenEmbedding::dense(tok_embeddings, text.hidden_size)
+            },
             streams,
             start_layer,
             ngram_layer,
@@ -1739,7 +1831,14 @@ impl ModelWeights {
 
         let t_load_start = std::time::Instant::now();
         let tok_embeddings = if start_layer == 0 {
-            TokenEmbedding::quant(ct.tensor("token_embd.weight", device)?)?
+            if crate::models::zen8_vram_budget::host_embed_tokens_enabled() && !device.is_cpu() {
+                TokenEmbedding::quant_on_host(
+                    ct.tensor("token_embd.weight", &Device::Cpu)?,
+                    device.clone(),
+                )?
+            } else {
+                TokenEmbedding::quant(ct.tensor("token_embd.weight", device)?)?
+            }
         } else {
             TokenEmbedding::dense(
                 Tensor::zeros((1, props.embedding_length), dtype, device)?,
@@ -17006,6 +17105,45 @@ pub(crate) mod tests {
         assert_eq!(logits.dims(), &[1, 1, cfg.text().vocab_size]);
         let vals: Vec<f32> = logits.flatten_all()?.to_vec1()?;
         assert!(vals.iter().all(|x| x.is_finite()));
+        Ok(())
+    }
+
+    #[test]
+    fn token_embedding_host_offload_matches_resident_bit_for_bit() -> Result<()> {
+        let dev = Device::Cpu;
+        let vocab = 16usize;
+        let hidden = 32usize;
+        let raw: Vec<f32> = (0..(vocab * hidden))
+            .map(|i| ((i as f32) * 0.125 - 10.0) * 0.05)
+            .collect();
+        let w = Tensor::from_vec(raw, (vocab, hidden), &dev)?;
+        let ids = Tensor::new(&[0u32, 3, 7, 15, 2], &dev)?.unsqueeze(0)?;
+
+        // Dense host-offloaded vs resident parity.
+        let dense_res = TokenEmbedding::dense(w.clone(), hidden);
+        let dense_host = TokenEmbedding::dense_on_host(w.clone(), hidden, dev.clone());
+        assert!(!dense_res.is_host_offloaded());
+        assert!(dense_host.is_host_offloaded());
+        let y_dense_res: Vec<f32> = dense_res.forward(&ids)?.flatten_all()?.to_vec1()?;
+        let y_dense_host: Vec<f32> = dense_host.forward(&ids)?.flatten_all()?.to_vec1()?;
+        assert_eq!(y_dense_res, y_dense_host);
+
+        // Quantized (Q8_0) host-offloaded vs resident parity.
+        let qt_res = hanzo_ml::quantized::QTensor::quantize(
+            &w,
+            hanzo_ml::quantized::GgmlDType::Q8_0,
+        )?;
+        let qt_host = hanzo_ml::quantized::QTensor::quantize(
+            &w,
+            hanzo_ml::quantized::GgmlDType::Q8_0,
+        )?;
+        let quant_res = TokenEmbedding::quant(qt_res)?;
+        let quant_host = TokenEmbedding::quant_on_host(qt_host, dev)?;
+        assert!(!quant_res.is_host_offloaded());
+        assert!(quant_host.is_host_offloaded());
+        let y_q_res: Vec<f32> = quant_res.forward(&ids)?.flatten_all()?.to_vec1()?;
+        let y_q_host: Vec<f32> = quant_host.forward(&ids)?.flatten_all()?.to_vec1()?;
+        assert_eq!(y_q_res, y_q_host);
         Ok(())
     }
 }

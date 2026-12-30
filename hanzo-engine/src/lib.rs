@@ -121,6 +121,13 @@ pub use kv_cache::{
     ENV_ENGINE_SPARSE_KV_HOT_PAGES, ENV_ENGINE_SPARSE_KV_NVME_DIR, ENV_ENGINE_SPARSE_KV_TIER,
     PROTECTED_DENSE_WRITE_PREFIXES,
 };
+pub use models::zen8_vram_budget::{
+    self, apply_low_vram_preset, host_embed_tokens_enabled, plan_zen8_vram_budget,
+    set_host_embed_tokens, set_vram_budget_bytes, vram_budget_bytes, GpuVramTier,
+    WeightPrecision, Zen8ArchSpec, Zen8VramPlan, GPU4G_MAX_DETECTED_VRAM_BYTES,
+    GPU4G_MIN_DRIVER_HEADROOM_BYTES, GPU4G_VRAM_CAP_BYTES, GPU8G_MAX_DETECTED_VRAM_BYTES,
+    GPU8G_MIN_DRIVER_HEADROOM_BYTES, GPU8G_VRAM_CAP_BYTES, ZEN7_PLE_BRIDGE_BYTES,
+};
 pub use models::compiled_graph::{
     compiled_graph_enabled, detect_hw_profile, dtype_to_quant_format,
     global_compiled_graph_runtime, set_compiled_graph_override, CompiledGraphRuntime,

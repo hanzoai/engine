@@ -1022,7 +1022,7 @@ impl ServerBuilder {
             crate::auto_profile::resolve_dflash_for_model_with_headroom(
                 &model_hint,
                 self.dflash.as_ref(),
-                self.no_dflash,
+                self.no_dflash || (self.dflash.is_none() && auto_profile.low_vram_gpu.is_some()),
                 available_headroom_bytes,
             )?
         };
@@ -1037,9 +1037,19 @@ impl ServerBuilder {
             effective_qsa_sliding,
         );
 
+        let effective_pa_gpu_mem = self.paged_attn_gpu_mem.or_else(|| {
+            if self.paged_attn_gpu_mem_usage.is_none() && self.paged_ctxt_len.is_none() {
+                auto_profile
+                    .low_vram_gpu
+                    .as_ref()
+                    .map(|l| l.recommended_pa_memory_mb)
+            } else {
+                None
+            }
+        });
         let cache_config = init_cache_config(
             self.paged_attn_block_size,
-            self.paged_attn_gpu_mem,
+            effective_pa_gpu_mem,
             self.paged_attn_gpu_mem_usage,
             self.paged_ctxt_len,
             effective_cache_type,
@@ -1315,7 +1325,7 @@ impl ServerBuilder {
             crate::auto_profile::resolve_dflash_for_model_with_headroom(
                 &multi_model_hint,
                 self.dflash.as_ref(),
-                self.no_dflash,
+                self.no_dflash || (self.dflash.is_none() && auto_profile.low_vram_gpu.is_some()),
                 available_headroom_bytes,
             )?
         };
@@ -1336,9 +1346,19 @@ impl ServerBuilder {
             effective_qsa_sliding,
         );
 
+        let effective_pa_gpu_mem = self.paged_attn_gpu_mem.or_else(|| {
+            if self.paged_attn_gpu_mem_usage.is_none() && self.paged_ctxt_len.is_none() {
+                auto_profile
+                    .low_vram_gpu
+                    .as_ref()
+                    .map(|l| l.recommended_pa_memory_mb)
+            } else {
+                None
+            }
+        });
         let cache_config = init_cache_config(
             self.paged_attn_block_size,
-            self.paged_attn_gpu_mem,
+            effective_pa_gpu_mem,
             self.paged_attn_gpu_mem_usage,
             self.paged_ctxt_len,
             effective_cache_type,
