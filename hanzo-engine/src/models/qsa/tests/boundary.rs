@@ -74,6 +74,9 @@ fn scores_prefill_gemm_matches_reference() -> Result<()> {
         .collect();
 
     let devices = {
+        #[cfg(not(feature = "metal"))]
+        let devs = vec![Device::Cpu];
+        #[cfg(feature = "metal")]
         let mut devs = vec![Device::Cpu];
         #[cfg(feature = "metal")]
         if let Ok(d) = Device::new_metal(0) {

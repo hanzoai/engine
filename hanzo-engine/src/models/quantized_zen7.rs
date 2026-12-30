@@ -903,6 +903,51 @@ impl ModelWeights {
         )
     }
 
+    /// [`Self::new_from_layer`] with explicit recurrent loop pass count (`1` disables looping with
+    /// zero overhead even if the checkpoint ships `zen7_loop_weights.safetensors`; `2..=9` loads
+    /// `zen7_loop_weights.safetensors` and allocates per-pass cache banks for `train_loop_passes`).
+    #[allow(private_interfaces, clippy::too_many_arguments)]
+    pub fn new_from_layer_with_loop_passes(
+        cfg: &crate::models::zen7_config::Config,
+        vb: ShardedVarBuilder,
+        weights: &[std::path::PathBuf],
+        mapper: Box<dyn DeviceMapper + Send + Sync>,
+        attention_mechanism: AttentionImplementation,
+        dtype: DType,
+        start_layer: usize,
+        train_loop_passes: usize,
+    ) -> Result<Self> {
+        if train_loop_passes == 0 || train_loop_passes > crate::models::zen7_loop::MAX_LOOP_PASSES {
+            hanzo_ml::bail!(
+                "train_loop_passes={train_loop_passes} outside 1..={}",
+                crate::models::zen7_loop::MAX_LOOP_PASSES
+            );
+        }
+        if train_loop_passes > 1 && start_layer > 0 {
+            hanzo_ml::bail!(
+                "train_loop_passes={train_loop_passes} requires full model (start_layer=0, got {start_layer})"
+            );
+        }
+        let limits = Limits {
+            default: train_loop_passes,
+            max: train_loop_passes,
+        };
+        Self::with_limits_and_adapter_layers_range(
+            cfg,
+            vb,
+            weights,
+            mapper,
+            attention_mechanism,
+            dtype,
+            limits,
+            &[],
+            start_layer,
+            None,
+            true,
+            false,
+        )
+    }
+
     /// [`Self::new`] loading ONLY `embed_tokens` + on-demand PLE (`HANZO_PLE_NO_PREFAULT=1`
     /// semantics via [`crate::models::ngram::PleNoPrefaultGuard`]) + prefix decoder layers
     /// `0..=end_layer_inclusive`. Suffix layers `(end_layer_inclusive + 1)..num_hidden_layers`,
@@ -2532,6 +2577,29 @@ impl ModelWeights {
         self.looped.as_ref().map(|l| l.limits)
     }
 
+    /// Active default recurrent loop pass count (`1` when unlooped / single-pass).
+    pub fn active_loop_passes(&self) -> usize {
+        self.looped.as_ref().map_or(1, |l| l.limits.default)
+    }
+
+    /// Promote attached `Zen7Loop` weights into differentiable `F32` [`hanzo_ml::Var`]s for
+    /// recurrent-pass training. Returns an empty list with zero overhead when single-pass.
+    pub fn enable_loop_training_vars(&mut self) -> Result<Vec<(String, hanzo_ml::Var)>> {
+        match self.looped.as_mut() {
+            Some(lp) => lp.mixer.enable_training_vars(),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// Export attached `Zen7Loop` weights to `path` (`zen7_loop_weights.safetensors`), returning
+    /// the new SHA-256 hex digest, or `Ok(None)` when single-pass.
+    pub fn save_loop_weights(&self, path: &std::path::Path) -> Result<Option<String>> {
+        match self.looped.as_ref() {
+            Some(lp) => lp.mixer.save_safetensors(path).map(Some),
+            None => Ok(None),
+        }
+    }
+
     /// Discover and attach a sibling `zen7_loop_weights.safetensors` sidecar from `dir` using the
     /// active server/env pass limits (`pass_limits()`).
     ///
@@ -3530,6 +3598,28 @@ impl ModelWeights {
     /// Logits `[1, seq, vocab]` for every position of one sequence from a clean state, for training.
     pub fn forward_train(&self, input_ids: &Tensor) -> Result<Tensor> {
         self.forward_train_with_ple_rows(input_ids, None)
+    }
+
+    /// Differentiable training forward executing an explicit recurrent pass count `passes`
+    /// (`1` = stock single pass; `2..=max_passes` = looped span with full BPTT across passes).
+    pub fn forward_train_with_passes(&self, input_ids: &Tensor, passes: usize) -> Result<Tensor> {
+        let seq = input_ids.dim(1)?;
+        self.reset_single_slot_cache()?;
+        self.forward_inner(
+            input_ids,
+            &[vec![]],
+            None,
+            &[0],
+            vec![(0, seq)],
+            None,
+            false,
+            &[],
+            &[],
+            &[passes],
+            &[],
+            &[],
+            &[],
+        )
     }
 
     /// Run a full [`Self::forward_train`] pass and also capture the flushed post-layer residual

@@ -30,6 +30,7 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
@@ -59,6 +60,7 @@ use crate::models::growth_sidecar::{
 };
 use crate::models::quantized_zen7::ModelWeights;
 use crate::models::zen7_config::Config as Zen7Config;
+use crate::models::zen7_loop::MAX_LOOP_PASSES;
 use crate::models::zen7_lora::{
     merged_delta, solve_optimal_ternary_group, Adapter, CompressedDeltaExportOptions, LoraSpec,
     RoutedSteMode, Training,
@@ -66,15 +68,42 @@ use crate::models::zen7_lora::{
 use crate::models::zen7_merge::{merge_out, Experts};
 use crate::models::zen7_train::{sft_loss, Example, Schedule};
 use crate::paged_attention::AttentionImplementation;
+use crate::recurrence::{Limits, LoopMode};
 
 pub const TEACHER_CACHE_SCHEMA: &str = "zen7-qat-teacher-cache/v1";
 pub const TEACHER_HIDDEN_FILE: &str = "teacher_hidden.safetensors";
 pub const QAT_RECEIPT_SCHEMA: &str = "zen7-qat-recovery-receipt/v1";
+pub const QAT_CHECKPOINT_SCHEMA: &str = "zen7-qat-checkpoint/v1";
 pub const FUSE_TERNARY_RECEIPT_SCHEMA: &str = "zen7-qat-fuse-ternary-mlx/v1";
 pub const MERGE_GGUF_RECEIPT_SCHEMA: &str = "zen7-qat-merge-gguf/v1";
 pub const DEFAULT_HEAD_CHUNK_TOKENS: usize = 64;
+pub const DEFAULT_RLVR_CLIP_EPS: f64 = 0.2;
+pub const DEFAULT_RLVR_KL_BETA: f64 = 0.04;
+pub const PAUSE_EXIT_CODE: i32 = 75;
 pub const CANONICAL_ORGANIZATION: &str = "Hanzo AI, Inc. · San Francisco, CA";
 pub const CANONICAL_URL: &str = "https://hanzo.ai";
+
+/// Sentinel error returned when a resumable `zen7-qat` run pauses cleanly on SIGTERM/SIGINT.
+#[derive(Debug, Clone)]
+pub struct QatPausedError {
+    pub step_completed: usize,
+    pub total_steps: usize,
+    pub checkpoint_dir: PathBuf,
+}
+
+impl std::fmt::Display for QatPausedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "zen7-qat paused cleanly at step {}/{} (checkpoint saved to {})",
+            self.step_completed,
+            self.total_steps,
+            self.checkpoint_dir.display()
+        )
+    }
+}
+
+impl std::error::Error for QatPausedError {}
 
 /// Exact `BlockPTQ1_0` block constants matching `hanzo_ml::quantized::BlockPTQ1_0` (28 B / 128 trits).
 pub const QK_PTQ1_0: usize = 128;
@@ -133,8 +162,11 @@ pub struct Cli {
 pub enum Commands {
     /// Capture teacher completions and exact full-sequence top-K teacher log-prob distributions.
     CaptureTeacher(CaptureTeacherArgs),
-    /// Train pure-Rust Logit-KL + CE QAT recovery directly through a quantized Zen 7 student.
+    /// Train pure-Rust Logit-KL + CE / GRPO-RLVR recovery directly through a Zen 7 BF16/quantized student.
     Recover(RecoverArgs),
+    /// Run full-model BF16 GRPO-RLVR (group-normalized advantage-weighted PPO-clip + Schulman K3 KL)
+    /// directly over real 40-layer Zen 7 token log-probs (supporting both positive and negative advantages).
+    GrpoRlvr(GrpoRlvrArgs),
     /// Merge a trained adapter into a GGUF file or BF16/NVFP4 safetensors checkpoint.
     MergeGguf(MergeGgufArgs),
     /// Fuse dense deltas + routed expert LoRA into an exact ternary AFQ-2 MLX checkpoint (`0 q==3`).
@@ -359,6 +391,52 @@ pub struct RecoverArgs {
     /// (defaults to `<out_dir>/growth_telemetry.json` when `--growth-pilot` is set).
     #[arg(long)]
     pub growth_telemetry_out: Option<PathBuf>,
+    /// Save a resumable F32 adapter + optimizer + RNG/cursor checkpoint every `N` steps
+    /// (`0` disables periodic saves; SIGTERM/SIGINT always saves on pause).
+    #[arg(long, default_value_t = 50)]
+    pub save_every: usize,
+    /// Resume an interrupted/paused multi-day run from `--checkpoint-dir`
+    /// (or `<out_dir>/resume_checkpoint`). Also honors `HANZO_RUN_RESUME=1` when present.
+    #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
+    pub resume: bool,
+    /// Directory for resumable checkpoints (`checkpoint_state.json`, `adapters_f32.safetensors`,
+    /// `optimizer.safetensors`). Defaults to `<out_dir>/resume_checkpoint`.
+    #[arg(long)]
+    pub checkpoint_dir: Option<PathBuf>,
+    /// Optional early-completion step target (finish cleanly at step `N` while preserving `steps`
+    /// in resume checkpoint fingerprints).
+    #[arg(long)]
+    pub finish_at_step: Option<usize>,
+    /// Optional LoRA adapter directory or `.safetensors` file used to warm-start weights on a
+    /// fresh run (`--resume=false`).
+    #[arg(long)]
+    pub init_adapter: Option<PathBuf>,
+    /// Optional JSONL advantage field name (e.g. `advantage`) enabling real full-model GRPO-RLVR
+    /// PPO-clip + Schulman K3 KL loss over `--sft-jsonl` rollouts (supports both positive and
+    /// negative advantages, plus optional `old_logprobs` / `ref_logprobs`).
+    #[arg(long)]
+    pub rlvr_advantage_field: Option<String>,
+    /// PPO clipping epsilon (`1 - eps <= r_t <= 1 + eps`) for GRPO-RLVR mode.
+    #[arg(long, default_value_t = DEFAULT_RLVR_CLIP_EPS)]
+    pub rlvr_clip_eps: f64,
+    /// Schulman K3 unbiased KL penalty coefficient (`beta * (exp(d) - d - 1)`) for GRPO-RLVR mode.
+    #[arg(long, default_value_t = DEFAULT_RLVR_KL_BETA)]
+    pub rlvr_kl_beta: f64,
+    /// When `true` and an RLVR JSONL row omits `--rlvr-advantage-field` but supplies `reward` +
+    /// `group_id`, compute exact group-relative GRPO advantages `(r - mean) / (std + 1e-8)`.
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    pub rlvr_group_normalize: bool,
+    /// Optional recurrent latent loop pass count (`1` = stock single pass with zero overhead;
+    /// `2..=9` loads `zen7_loop_weights.safetensors` and runs differentiable multi-pass BPTT).
+    #[arg(long, default_value_t = 1)]
+    pub train_loop_passes: usize,
+    /// Recurrent loop execution mode (`fixed` or `adaptive`) when `--train-loop-passes > 1`.
+    #[arg(long, default_value = "fixed")]
+    pub loop_mode: String,
+    /// Include `zen7_loop_weights.safetensors` parameters in the optimizer and export updated
+    /// `<out_dir>/zen7_loop_weights.safetensors` when `--train-loop-passes > 1`.
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    pub train_loop_weights: bool,
     /// Deterministic shuffle seed.
     #[arg(long, default_value_t = 20261224)]
     pub seed: u64,
@@ -368,6 +446,22 @@ pub struct RecoverArgs {
     /// Compute dtype (`auto`, `bf16`, `f16`, `f32`).
     #[arg(long, default_value = "auto")]
     pub dtype: String,
+}
+
+/// Dedicated full-model BF16 GRPO-RLVR CLI (`zen7-qat grpo-rlvr`) consuming scored rollout JSONL
+/// (e.g. from `gen-bench bench reward`, AA-Omniscience calibration, or `hanzo-vm` sandboxes).
+#[derive(Parser, Debug, Clone)]
+pub struct GrpoRlvrArgs {
+    /// Scored rollout JSONL path (`advantage` / `reward`+`group_id`, optional `old_logprobs` /
+    /// `ref_logprobs`, plus `messages` or `prompt` + `completion`/`response`).
+    #[arg(long)]
+    pub rollouts: PathBuf,
+    /// Advantage field name in `--rollouts` JSONL (default: `advantage`).
+    #[arg(long, default_value = "advantage")]
+    pub advantage_field: String,
+    /// Shared recovery / model / LoRA / loop / resume configuration.
+    #[command(flatten)]
+    pub recover: RecoverArgs,
 }
 
 #[derive(Parser, Debug, Clone)]
@@ -582,6 +676,37 @@ pub struct TeacherCacheManifest {
     pub examples: Vec<CachedExampleMeta>,
 }
 
+/// Optional per-example GRPO / RLVR policy-gradient metadata attached to a
+/// [`LoadedTeacherExample`] when loaded with `--rlvr-advantage-field` or `zen7-qat grpo-rlvr`.
+#[derive(Debug, Clone)]
+pub struct RlvrExampleData {
+    /// Signed group-normalized advantage (`> 0` reinforces rollout tokens; `< 0` suppresses
+    /// wrong hallucinations or failing VM-sandbox trajectories; `0.0` produces zero policy grad).
+    pub advantage: f32,
+    /// Optional per-token behavior-policy log-probabilities `log pi_old(y_t | x, y_<t)`
+    /// (`len == learned_len`). When `None`, defaults to detached current `log pi_theta(y_t)`.
+    pub old_logprobs: Option<Vec<f32>>,
+    /// Optional per-token reference-policy log-probabilities `log pi_ref(y_t | x, y_<t)`
+    /// (`len == learned_len`) for unbiased non-negative Schulman K3 KL anchoring.
+    pub ref_logprobs: Option<Vec<f32>>,
+}
+
+/// Loss hyperparameters for full-model GRPO-RLVR PPO-clip + Schulman K3 KL updates.
+#[derive(Debug, Clone, Copy)]
+pub struct RlvrLossConfig {
+    pub clip_eps: f64,
+    pub kl_beta: f64,
+}
+
+impl Default for RlvrLossConfig {
+    fn default() -> Self {
+        Self {
+            clip_eps: DEFAULT_RLVR_CLIP_EPS,
+            kl_beta: DEFAULT_RLVR_KL_BETA,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct LoadedTeacherExample {
     pub meta: CachedExampleMeta,
@@ -602,6 +727,8 @@ pub struct LoadedTeacherExample {
     pub hidden_mmap: Option<Arc<hanzo_ml::safetensors::MmapedSafetensors>>,
     /// Tensor key (`h_start_{idx}`) inside `hidden_mmap`.
     pub hidden_key: Option<String>,
+    /// Optional GRPO-RLVR advantage and per-token old/reference log-probabilities.
+    pub rlvr: Option<RlvrExampleData>,
 }
 
 impl std::fmt::Debug for LoadedTeacherExample {
@@ -615,6 +742,7 @@ impl std::fmt::Debug for LoadedTeacherExample {
             .field("has_hidden_state", &self.hidden_state.is_some())
             .field("has_hidden_mmap", &self.hidden_mmap.is_some())
             .field("hidden_key", &self.hidden_key)
+            .field("has_rlvr", &self.rlvr.is_some())
             .finish()
     }
 }
@@ -966,6 +1094,51 @@ pub fn load_zen7_model_from_layer(
     dtype: DType,
     start_layer: usize,
 ) -> Result<(ModelWeights, usize, Vec<u32>)> {
+    load_zen7_model_from_layer_with_loop_passes(model_path, ple_gguf, device, dtype, start_layer, 1)
+}
+
+/// Validate `--train-loop-passes`, `--loop-mode`, and `--from-hidden-layer` compatibility.
+pub fn validate_train_loop_args(
+    train_loop_passes: usize,
+    loop_mode: &str,
+    from_hidden_layer: Option<usize>,
+) -> Result<LoopMode> {
+    if train_loop_passes == 0 || train_loop_passes > MAX_LOOP_PASSES {
+        bail!(
+            "--train-loop-passes={train_loop_passes} is outside valid range 1..={MAX_LOOP_PASSES}"
+        );
+    }
+    if train_loop_passes > 1 && from_hidden_layer.is_some() {
+        bail!(
+            "--train-loop-passes={train_loop_passes} requires full model (--from-hidden-layer must be unset)"
+        );
+    }
+    loop_mode
+        .parse::<LoopMode>()
+        .map_err(|e| anyhow::anyhow!("invalid --loop-mode '{loop_mode}': {e}"))
+}
+
+/// Load a Zen 7 `ModelWeights` starting at `start_layer`, optionally loading
+/// `zen7_loop_weights.safetensors` for `train_loop_passes > 1` (`1` = stock single pass with
+/// zero loop overhead).
+pub fn load_zen7_model_from_layer_with_loop_passes(
+    model_path: &Path,
+    ple_gguf: Option<&Path>,
+    device: &Device,
+    dtype: DType,
+    start_layer: usize,
+    train_loop_passes: usize,
+) -> Result<(ModelWeights, usize, Vec<u32>)> {
+    if train_loop_passes == 0 || train_loop_passes > MAX_LOOP_PASSES {
+        bail!(
+            "--train-loop-passes={train_loop_passes} is outside valid range 1..={MAX_LOOP_PASSES}"
+        );
+    }
+    if train_loop_passes > 1 && start_layer > 0 {
+        bail!(
+            "--train-loop-passes={train_loop_passes} requires start_layer=0 (got {start_layer})"
+        );
+    }
     if model_path.is_file()
         && model_path
             .extension()
@@ -994,7 +1167,7 @@ pub fn load_zen7_model_from_layer(
             .get("tokenizer.ggml.eos_token_id")
             .and_then(|v| v.to_u32().ok())
             .unwrap_or(248044);
-        let model = ModelWeights::from_gguf_from_layer(
+        let mut model = ModelWeights::from_gguf_from_layer(
             ct,
             device,
             Box::new(DummyDeviceMapper {
@@ -1006,6 +1179,18 @@ pub fn load_zen7_model_from_layer(
         )?;
         if let Some(dir) = model_path.parent() {
             model.auto_mount_growth_from_dir(dir)?;
+            if train_loop_passes > 1 {
+                let limits = Limits {
+                    default: train_loop_passes,
+                    max: train_loop_passes,
+                };
+                model.attach_loop_from_dir_with_limits(dir, limits)?;
+            }
+        } else if train_loop_passes > 1 {
+            bail!(
+                "--train-loop-passes={train_loop_passes} cannot locate sibling zen7_loop_weights.safetensors for {}",
+                model_path.display()
+            );
         }
         model.reset_single_slot_cache()?;
         return Ok((model, num_experts, vec![eos_id]));
@@ -1038,7 +1223,7 @@ pub fn load_zen7_model_from_layer(
     let vb = unsafe {
         ShardedSafeTensors::sharded(&shards, dtype, device, None, Arc::new(|_| true))?
     };
-    let model = ModelWeights::new_from_layer(
+    let model = ModelWeights::new_from_layer_with_loop_passes(
         &cfg,
         vb,
         &shards,
@@ -1048,6 +1233,7 @@ pub fn load_zen7_model_from_layer(
         AttentionImplementation::Eager,
         dtype,
         start_layer,
+        train_loop_passes,
     )?;
     model.reset_single_slot_cache()?;
     Ok((model, num_experts, eos_ids.into_iter().collect()))
@@ -1482,10 +1668,127 @@ pub fn effective_ce_weight(ce_weight: f64, kl_lock: bool) -> f64 {
     }
 }
 
-/// Compute combined pure-Rust `ce_weight * L_CE + kl_beta * L_KL` from `logits` (`[1, seq, vocab]`)
-/// for one cached teacher example. When `ex.meta.kl_lock` is `true`, effective `ce_weight` is
-/// forced to `0.0` so the example contributes pure teacher logit-KL anchor loss (`kl_beta * L_KL`).
-/// Returns `(total_loss, ce_scalar, kl_scalar)`.
+/// Compute exact GRPO PPO-clip surrogate + unbiased non-negative Schulman K3 KL loss over real
+/// token logits `[c_len, vocab]` (`F32`) and target completion token IDs `[c_len]`.
+///
+/// - `advantage`: signed group-normalized advantage `A` (`> 0` reinforces tokens; `< 0` actively
+///   suppresses wrong hallucinations or failing VM-sandbox trajectories; `0.0` gives zero PPO grad).
+/// - `old_logprobs`: optional behavior-policy `log pi_old(y_t | x, y_<t)` (`len == c_len`). When
+///   `None`, defaults to detached `log pi_theta(y_t)` (exact on-policy GRPO step).
+/// - `ref_logprobs`: optional reference-policy `log pi_ref(y_t | x, y_<t)` (`len == c_len`) for
+///   Schulman K3 KL `exp(d) - d - 1 >= 0` where `d = clamp(log pi_ref - log pi_theta, -20, 20)`.
+/// - `clip_eps`: PPO clip epsilon (`> 0`, e.g. `0.2`).
+/// - `kl_beta`: Schulman K3 KL weight (`>= 0`, e.g. `0.04`).
+///
+/// Uses an exact analytic clip mask (`A >= 0` clips `r > 1 + eps`; `A < 0` clips `r < 1 - eps`)
+/// so the gradient in the clipped region is identically `0.0` and unclipped on-policy tokens
+/// (`r == 1.0`) have zero tie-breaking ambiguity.
+///
+/// Returns `(total_loss_tensor, ppo_scalar, k3_kl_scalar, clip_fraction)`.
+pub fn grpo_rlvr_token_loss(
+    logits_f32: &Tensor,
+    target_ids: &[u32],
+    advantage: f64,
+    old_logprobs: Option<&[f32]>,
+    ref_logprobs: Option<&[f32]>,
+    clip_eps: f64,
+    kl_beta: f64,
+) -> hanzo_ml::Result<(Tensor, f64, f64, f64)> {
+    let c_len = target_ids.len();
+    if c_len == 0 {
+        hanzo_ml::bail!("grpo_rlvr_token_loss requires at least 1 target token");
+    }
+    if !advantage.is_finite() {
+        hanzo_ml::bail!("grpo_rlvr_token_loss received non-finite advantage: {advantage}");
+    }
+    if !clip_eps.is_finite() || clip_eps < 0.0 {
+        hanzo_ml::bail!("grpo_rlvr_token_loss requires finite clip_eps >= 0, got {clip_eps}");
+    }
+    if !kl_beta.is_finite() || kl_beta < 0.0 {
+        hanzo_ml::bail!("grpo_rlvr_token_loss requires finite kl_beta >= 0, got {kl_beta}");
+    }
+    let dev = logits_f32.device();
+    let log_probs_all = hanzo_nn::ops::log_softmax(logits_f32, D::Minus1)?; // [c_len, vocab]
+    let ids_col = Tensor::new(target_ids, dev)?.unsqueeze(1)?; // [c_len, 1]
+    let cur_lp = log_probs_all.gather(&ids_col, 1)?.squeeze(1)?; // [c_len] F32
+
+    let old_lp = match old_logprobs {
+        Some(slice) => {
+            if slice.len() != c_len {
+                hanzo_ml::bail!(
+                    "old_logprobs length {} != target_ids length {c_len}",
+                    slice.len()
+                );
+            }
+            Tensor::new(slice, dev)?
+        }
+        None => cur_lp.detach(),
+    };
+
+    let log_ratio = (&cur_lp - &old_lp)?.clamp(-20.0f64, 20.0f64)?;
+    let ratio = log_ratio.exp()?; // [c_len]
+    let ratio_vals = ratio.detach().to_vec1::<f32>()?;
+
+    let hi = 1.0 + clip_eps;
+    let lo = (1.0 - clip_eps).max(0.0);
+    let mut unclipped_mask = vec![0.0f32; c_len];
+    let mut clipped_const = vec![0.0f32; c_len];
+    let mut clipped_count = 0usize;
+
+    for (i, &r_f32) in ratio_vals.iter().enumerate() {
+        let r = r_f32 as f64;
+        if advantage >= 0.0 {
+            if r > hi {
+                clipped_count += 1;
+                clipped_const[i] = (hi * advantage) as f32;
+            } else {
+                unclipped_mask[i] = 1.0;
+            }
+        } else if r < lo {
+            clipped_count += 1;
+            clipped_const[i] = (lo * advantage) as f32;
+        } else {
+            unclipped_mask[i] = 1.0;
+        }
+    }
+
+    let mask_t = Tensor::new(unclipped_mask.as_slice(), dev)?;
+    let clipped_const_t = Tensor::new(clipped_const.as_slice(), dev)?;
+    // Unclipped token: -r_t * A (grad w.r.t. log_p = -r_t * A).
+    // Clipped token: -(bound * A) constant (exact 0.0 grad w.r.t. log_p).
+    let ppo_terms = (((&ratio * (-advantage))? * &mask_t)? - &clipped_const_t)?;
+    let ppo_loss = ppo_terms.mean_all()?;
+    let ppo_val = ppo_loss.to_scalar::<f32>()? as f64;
+    let clip_frac = (clipped_count as f64) / (c_len as f64);
+
+    let mut total = ppo_loss;
+    let mut k3_val = 0.0f64;
+    if kl_beta > 0.0 {
+        if let Some(ref_slice) = ref_logprobs {
+            if ref_slice.len() != c_len {
+                hanzo_ml::bail!(
+                    "ref_logprobs length {} != target_ids length {c_len}",
+                    ref_slice.len()
+                );
+            }
+            let ref_lp = Tensor::new(ref_slice, dev)?;
+            // Schulman K3 unbiased non-negative KL estimator:
+            // d = log pi_ref - log pi_theta; K3 = exp(d) - d - 1 >= 0.
+            let delta = (&ref_lp - &cur_lp)?.clamp(-20.0f64, 20.0f64)?;
+            let k3_terms = ((delta.exp()? - &delta)? - 1.0f64)?;
+            let k3_loss = k3_terms.mean_all()?;
+            k3_val = k3_loss.to_scalar::<f32>()? as f64;
+            let k3_scaled = (k3_loss * kl_beta)?;
+            total = (total + k3_scaled)?;
+        }
+    }
+
+    Ok((total, ppo_val, k3_val, clip_frac))
+}
+
+/// Compute combined pure-Rust `ce_weight * L_CE + kl_beta * L_KL` (or GRPO-RLVR PPO-clip +
+/// Schulman K3 KL when `ex.rlvr.is_some()`) from `logits` (`[1, seq, vocab]`) for one example.
+/// Returns `(total_loss, ce_or_ppo_scalar, kl_or_k3_scalar)`.
 pub fn qat_example_loss(
     logits: &Tensor,
     ex: &LoadedTeacherExample,
@@ -1493,6 +1796,27 @@ pub fn qat_example_loss(
     kl_beta: f64,
     kl_temp: f64,
 ) -> hanzo_ml::Result<(Tensor, f64, f64)> {
+    let (loss, primary, kl, _clip) = qat_example_loss_with_rlvr(
+        logits,
+        ex,
+        ce_weight,
+        kl_beta,
+        kl_temp,
+        RlvrLossConfig::default(),
+    )?;
+    Ok((loss, primary, kl))
+}
+
+/// Full-logit loss supporting both standard QAT (`ce_weight * L_CE + kl_beta * L_KL`) and
+/// full-model BF16 GRPO-RLVR (`PPO-clip + Schulman K3 KL`, returning `(loss, ppo_or_ce, kl_or_k3, clip_frac)`).
+pub fn qat_example_loss_with_rlvr(
+    logits: &Tensor,
+    ex: &LoadedTeacherExample,
+    ce_weight: f64,
+    kl_beta: f64,
+    kl_temp: f64,
+    rlvr_cfg: RlvrLossConfig,
+) -> hanzo_ml::Result<(Tensor, f64, f64, f64)> {
     let dev = logits.device();
     let m = ex.target_positions.len();
     if m == 0 {
@@ -1504,6 +1828,18 @@ pub fn qat_example_loss(
         .squeeze(0)?
         .to_dtype(DType::F32)?
         .index_select(&pos_t, 0)?; // [M, vocab]
+
+    if let Some(ref rlvr) = ex.rlvr {
+        return grpo_rlvr_token_loss(
+            &picked,
+            &ex.target_ids,
+            rlvr.advantage as f64,
+            rlvr.old_logprobs.as_deref(),
+            rlvr.ref_logprobs.as_deref(),
+            rlvr_cfg.clip_eps,
+            rlvr_cfg.kl_beta,
+        );
+    }
 
     let mut total: Option<Tensor> = None;
     let mut ce_val = 0.0f64;
@@ -1563,16 +1899,11 @@ pub fn qat_example_loss(
         }
     };
 
-    Ok((loss, ce_val, kl_val))
+    Ok((loss, ce_val, kl_val, 0.0))
 }
 
-/// Micro-chunked head (`head.norm` + `head.mix` + `lm_head`) + CE/KL loss + exact cotangent
-/// (`dL/d(x_last)`) over learned positions in chunks of at most `chunk_tokens` tokens.
-///
-/// Materializes only `[1, c_len, vocab]` logits per chunk (e.g. `64 * 248320 * 2B = 31 MiB`
-/// instead of full-sequence `763 MiB` + `F32` softmax/KL intermediates) while accumulating the
-/// mathematically identical scalar loss and cotangent `[1, seq_len, streams, hidden]` in
-/// `x_last.dtype()`.
+/// Micro-chunked head (`head.norm` + `head.mix` + `lm_head`) + CE/KL (or GRPO-RLVR) loss + exact
+/// cotangent (`dL/d(x_last)`) over learned positions in chunks of at most `chunk_tokens` tokens.
 pub fn qat_chunked_head_loss_and_cotangent(
     model: &ModelWeights,
     x_last: &Tensor,
@@ -1582,6 +1913,32 @@ pub fn qat_chunked_head_loss_and_cotangent(
     kl_temp: f64,
     chunk_tokens: usize,
 ) -> hanzo_ml::Result<(Tensor, Tensor, f64, f64)> {
+    let (loss, cot, primary, kl, _clip) = qat_chunked_head_loss_and_cotangent_with_rlvr(
+        model,
+        x_last,
+        ex,
+        ce_weight,
+        kl_beta,
+        kl_temp,
+        chunk_tokens,
+        RlvrLossConfig::default(),
+    )?;
+    Ok((loss, cot, primary, kl))
+}
+
+/// Micro-chunked head + loss + exact cotangent supporting both QAT (`CE + KL`) and full-model
+/// GRPO-RLVR (`PPO-clip + Schulman K3 KL`).
+#[allow(clippy::too_many_arguments)]
+pub fn qat_chunked_head_loss_and_cotangent_with_rlvr(
+    model: &ModelWeights,
+    x_last: &Tensor,
+    ex: &LoadedTeacherExample,
+    ce_weight: f64,
+    kl_beta: f64,
+    kl_temp: f64,
+    chunk_tokens: usize,
+    rlvr_cfg: RlvrLossConfig,
+) -> hanzo_ml::Result<(Tensor, Tensor, f64, f64, f64)> {
     let (b_sz, seq_len, streams, hidden) = x_last.dims4()?;
     if b_sz != 1 {
         hanzo_ml::bail!(
@@ -1613,6 +1970,7 @@ pub fn qat_chunked_head_loss_and_cotangent(
     let mut total_val = 0.0f64;
     let mut ce_val = 0.0f64;
     let mut kl_val = 0.0f64;
+    let mut clip_val = 0.0f64;
     let t = kl_temp.max(1e-4);
     let k = ex.top_k;
 
@@ -1627,70 +1985,88 @@ pub fn qat_chunked_head_loss_and_cotangent(
         let logits_chunk = model.forward_head_and_lm(x_chunk_var.as_tensor())?;
         let picked = logits_chunk.squeeze(0)?.to_dtype(DType::F32)?; // [c_len, vocab]
 
-        let mut chunk_total: Option<Tensor> = None;
+        let chunk_loss = if let Some(ref rlvr) = ex.rlvr {
+            let old_slice = rlvr.old_logprobs.as_deref().map(|s| &s[start..end]);
+            let ref_slice = rlvr.ref_logprobs.as_deref().map(|s| &s[start..end]);
+            let (loss, ppo_v, k3_v, cf) = grpo_rlvr_token_loss(
+                &picked,
+                &ex.target_ids[start..end],
+                rlvr.advantage as f64,
+                old_slice,
+                ref_slice,
+                rlvr_cfg.clip_eps,
+                rlvr_cfg.kl_beta,
+            )?;
+            ce_val += weight * ppo_v;
+            kl_val += weight * k3_v;
+            clip_val += weight * cf;
+            loss
+        } else {
+            let mut chunk_total: Option<Tensor> = None;
 
-        if active_ce_weight > 0.0 {
-            let want_t = Tensor::new(&ex.target_ids[start..end], dev)?;
-            let ce = hanzo_nn::loss::cross_entropy(&picked, &want_t)?;
-            ce_val += weight * (ce.to_scalar::<f32>()? as f64);
-            let scaled = if (active_ce_weight - 1.0).abs() > 1e-12 {
-                (ce * active_ce_weight)?
-            } else {
-                ce
-            };
-            chunk_total = Some(scaled);
-        }
+            if active_ce_weight > 0.0 {
+                let want_t = Tensor::new(&ex.target_ids[start..end], dev)?;
+                let ce = hanzo_nn::loss::cross_entropy(&picked, &want_t)?;
+                ce_val += weight * (ce.to_scalar::<f32>()? as f64);
+                let scaled = if (active_ce_weight - 1.0).abs() > 1e-12 {
+                    (ce * active_ce_weight)?
+                } else {
+                    ce
+                };
+                chunk_total = Some(scaled);
+            }
 
-        if use_kl {
-            let scaled_logits = if (t - 1.0).abs() > 1e-9 {
-                (&picked / t)?
-            } else {
-                picked.clone()
-            };
-            let student_log_probs = hanzo_nn::ops::log_softmax(&scaled_logits, D::Minus1)?;
+            if use_kl {
+                let scaled_logits = if (t - 1.0).abs() > 1e-9 {
+                    (&picked / t)?
+                } else {
+                    picked.clone()
+                };
+                let student_log_probs = hanzo_nn::ops::log_softmax(&scaled_logits, D::Minus1)?;
 
-            let topk_ids_t =
-                Tensor::from_slice(&ex.topk_ids[start * k..end * k], (c_len, k), dev)?;
-            let student_topk_lp = student_log_probs.gather(&topk_ids_t, 1)?;
+                let topk_ids_t =
+                    Tensor::from_slice(&ex.topk_ids[start * k..end * k], (c_len, k), dev)?;
+                let student_topk_lp = student_log_probs.gather(&topk_ids_t, 1)?;
 
-            let raw_teacher_lp =
-                Tensor::from_slice(&ex.topk_log_probs[start * k..end * k], (c_len, k), dev)?;
-            let scaled_teacher = if (t - 1.0).abs() > 1e-9 {
-                (&raw_teacher_lp / t)?
-            } else {
-                raw_teacher_lp
-            };
-            let teacher_lp = hanzo_nn::ops::log_softmax(&scaled_teacher, D::Minus1)?.detach();
-            let teacher_p = teacher_lp.exp()?.detach();
+                let raw_teacher_lp =
+                    Tensor::from_slice(&ex.topk_log_probs[start * k..end * k], (c_len, k), dev)?;
+                let scaled_teacher = if (t - 1.0).abs() > 1e-9 {
+                    (&raw_teacher_lp / t)?
+                } else {
+                    raw_teacher_lp
+                };
+                let teacher_lp = hanzo_nn::ops::log_softmax(&scaled_teacher, D::Minus1)?.detach();
+                let teacher_p = teacher_lp.exp()?.detach();
 
-            let kl = ((&teacher_p * (&teacher_lp - &student_topk_lp)?)?
-                .sum(D::Minus1)?
-                .mean_all()?
-                * (t * t))?;
-            kl_val += weight * (kl.to_scalar::<f32>()? as f64);
-            let kl_scaled = (kl * kl_beta)?;
-            chunk_total = Some(match chunk_total {
-                Some(acc) => (acc + kl_scaled)?,
-                None => kl_scaled,
-            });
-        }
+                let kl = ((&teacher_p * (&teacher_lp - &student_topk_lp)?)?
+                    .sum(D::Minus1)?
+                    .mean_all()?
+                    * (t * t))?;
+                kl_val += weight * (kl.to_scalar::<f32>()? as f64);
+                let kl_scaled = (kl * kl_beta)?;
+                chunk_total = Some(match chunk_total {
+                    Some(acc) => (acc + kl_scaled)?,
+                    None => kl_scaled,
+                });
+            }
 
-        let chunk_loss = chunk_total.expect("at least CE or KL loss must be active");
+            chunk_total.expect("at least CE or KL loss must be active")
+        };
+
         let weighted_loss = (chunk_loss * weight)?;
         total_val += weighted_loss.to_scalar::<f32>()? as f64;
 
         let grads = weighted_loss.backward()?;
-        let gx = grads
-            .get(x_chunk_var.as_tensor())
-            .ok_or_else(|| {
-                hanzo_ml::Error::msg("chunked head has no gradient to the last layer hidden chunk")
-            })?
-            .squeeze(0)?
-            .to_dtype(DType::F32)?
-            .contiguous()?;
-        cotangent_flat = cotangent_flat.index_add(&pos_t, &gx, 0)?;
+        if let Some(gx_raw) = grads.get(x_chunk_var.as_tensor()) {
+            let gx = gx_raw
+                .squeeze(0)?
+                .to_dtype(DType::F32)?
+                .contiguous()?;
+            cotangent_flat = cotangent_flat.index_add(&pos_t, &gx, 0)?;
+        } else if ex.rlvr.is_none() {
+            hanzo_ml::bail!("chunked head has no gradient to the last layer hidden chunk");
+        }
 
-        drop(gx);
         drop(grads);
         drop(weighted_loss);
         drop(picked);
@@ -1705,7 +2081,7 @@ pub fn qat_chunked_head_loss_and_cotangent(
 
     let cotangent = cotangent_flat.unsqueeze(0)?.to_dtype(x_dtype)?.detach();
     let loss_t = Tensor::new(total_val as f32, dev)?;
-    Ok((loss_t, cotangent, ce_val, kl_val))
+    Ok((loss_t, cotangent, ce_val, kl_val, clip_val))
 }
 
 /// Apply exact zero-materialization Frobenius trust-region projection to every adapted module:
@@ -3137,6 +3513,7 @@ pub fn load_teacher_cache_for_start_layer(
             hidden_state: None,
             hidden_mmap: ex_hidden_mmap,
             hidden_key: ex_hidden_key,
+            rlvr: None,
         });
     }
     if out.is_empty() {
@@ -3206,12 +3583,64 @@ pub fn load_sft_jsonl_examples(
     stop_tok: u32,
     max_seq_len: usize,
 ) -> Result<Vec<LoadedTeacherExample>> {
+    load_sft_jsonl_examples_with_rlvr(path, tokenizer, stop_tok, max_seq_len, None, false)
+}
+
+fn parse_optional_f32_vec(
+    val: &serde_json::Value,
+    field: &str,
+    line_no: usize,
+    learned_len: usize,
+) -> Result<Option<Vec<f32>>> {
+    let Some(arr) = val.get(field).and_then(|v| v.as_array()) else {
+        return Ok(None);
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for (idx, item) in arr.iter().enumerate() {
+        let Some(v) = item.as_f64() else {
+            bail!("RLVR JSONL line {line_no} field '{field}[{idx}]' is not a number");
+        };
+        let f = v as f32;
+        if !f.is_finite() {
+            bail!("RLVR JSONL line {line_no} field '{field}[{idx}]' is non-finite ({f})");
+        }
+        out.push(f);
+    }
+    if out.len() < learned_len {
+        bail!(
+            "RLVR JSONL line {line_no} field '{field}' length {} < learned_len {}",
+            out.len(),
+            learned_len
+        );
+    }
+    out.truncate(learned_len);
+    Ok(Some(out))
+}
+
+/// Load and tokenize an SFT or scored GRPO-RLVR JSONL corpus (compatible with `gen-bench bench
+/// reward`, AA-Omniscience calibration, and `hanzo-vm` sandbox rollouts).
+///
+/// When `rlvr_advantage_field` is `Some(field)`:
+/// - Reads signed finite `advantage` from `row[field]` (supports both positive and negative values).
+/// - If `row[field]` is absent and `group_normalize == true`, groups rows by `group_id` (falling
+///   back to `prompt_id` or prompt text) and computes exact group-relative GRPO advantages
+///   `A_i = (r_i - mean_g) / (std_g + 1e-8)` from `row["reward"]`.
+/// - Parses optional per-token `old_logprobs` and `ref_logprobs` arrays (`len >= learned_len`).
+pub fn load_sft_jsonl_examples_with_rlvr(
+    path: &Path,
+    tokenizer: &Tokenizer,
+    stop_tok: u32,
+    max_seq_len: usize,
+    rlvr_advantage_field: Option<&str>,
+    group_normalize: bool,
+) -> Result<Vec<LoadedTeacherExample>> {
     if max_seq_len < 2 {
         bail!("--max-seq-len must be >= 2, got {max_seq_len}");
     }
-    let file = File::open(path).with_context(|| format!("open SFT JSONL {}", path.display()))?;
+    let file = File::open(path).with_context(|| format!("open SFT/RLVR JSONL {}", path.display()))?;
     let reader = BufReader::new(file);
     let mut out = Vec::new();
+    let mut pending_rewards: Vec<Option<(String, f64)>> = Vec::new();
     let mut skipped_long = 0usize;
 
     for (line_idx, line) in reader.lines().enumerate() {
@@ -3220,8 +3649,11 @@ pub fn load_sft_jsonl_examples(
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        let row: SftJsonlRow = serde_json::from_str(trimmed)
-            .with_context(|| format!("parse SFT JSONL line {} in {}", line_idx + 1, path.display()))?;
+        let line_no = line_idx + 1;
+        let raw_val: serde_json::Value = serde_json::from_str(trimmed)
+            .with_context(|| format!("parse JSONL line {line_no} in {}", path.display()))?;
+        let row: SftJsonlRow = serde_json::from_value(raw_val.clone())
+            .with_context(|| format!("parse SFT/RLVR row line {line_no} in {}", path.display()))?;
 
         let (prompt_display, prompt_formatted, completion_str) =
             if let Some(ref msgs) = row.messages {
@@ -3230,16 +3662,12 @@ pub fn load_sft_jsonl_examples(
                     .rposition(|m| m.role.trim().eq_ignore_ascii_case("assistant"))
                     .ok_or_else(|| {
                         anyhow::anyhow!(
-                            "SFT JSONL line {} has `messages` without an assistant turn",
-                            line_idx + 1
+                            "SFT JSONL line {line_no} has `messages` without an assistant turn"
                         )
                     })?;
                 let comp = msgs[last_asst_pos].content.trim().to_string();
                 if comp.is_empty() {
-                    bail!(
-                        "SFT JSONL line {} has empty assistant completion",
-                        line_idx + 1
-                    );
+                    bail!("SFT JSONL line {line_no} has empty assistant completion");
                 }
                 let prefix = &msgs[..last_asst_pos];
                 let formatted = format_zen7_chat_messages(row.system.as_deref(), prefix);
@@ -3259,8 +3687,7 @@ pub fn load_sft_jsonl_examples(
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| {
                         anyhow::anyhow!(
-                            "SFT JSONL line {} has `prompt` but neither `completion` nor `response`",
-                            line_idx + 1
+                            "SFT JSONL line {line_no} has `prompt` but neither `completion` nor `response`"
                         )
                     })?
                     .to_string();
@@ -3268,17 +3695,16 @@ pub fn load_sft_jsonl_examples(
                 (prompt.clone(), formatted, comp)
             } else {
                 bail!(
-                    "SFT JSONL line {} must contain either `messages` or `prompt` + `response`/`completion`",
-                    line_idx + 1
+                    "SFT JSONL line {line_no} must contain either `messages` or `prompt` + `response`/`completion`"
                 );
             };
 
         validate_privacy_text(&completion_str)
-            .with_context(|| format!("SFT JSONL line {}", line_idx + 1))?;
+            .with_context(|| format!("SFT JSONL line {line_no}"))?;
 
         let prompt_enc = tokenizer
             .encode(prompt_formatted.as_str(), true)
-            .map_err(|e| anyhow::anyhow!("tokenize SFT prompt line {}: {e}", line_idx + 1))?;
+            .map_err(|e| anyhow::anyhow!("tokenize SFT prompt line {line_no}: {e}"))?;
         let prompt_ids: Vec<u32> = prompt_enc.get_ids().to_vec();
         if prompt_ids.is_empty() || prompt_ids.len() >= max_seq_len {
             skipped_long += 1;
@@ -3287,7 +3713,7 @@ pub fn load_sft_jsonl_examples(
 
         let comp_enc = tokenizer
             .encode(completion_str.as_str(), true)
-            .map_err(|e| anyhow::anyhow!("tokenize SFT completion line {}: {e}", line_idx + 1))?;
+            .map_err(|e| anyhow::anyhow!("tokenize SFT completion line {line_no}: {e}"))?;
         let mut completion_ids: Vec<u32> = comp_enc.get_ids().to_vec();
         if completion_ids.last().copied() != Some(stop_tok) {
             completion_ids.push(stop_tok);
@@ -3316,9 +3742,69 @@ pub fn load_sft_jsonl_examples(
             .collect();
         let target_ids: Vec<u32> = full_ids[prompt_len..].to_vec();
 
+        let (rlvr_data, pending_rew) = if let Some(adv_field) = rlvr_advantage_field {
+            let old_lp = parse_optional_f32_vec(&raw_val, "old_logprobs", line_no, learned_len)?;
+            let ref_lp = parse_optional_f32_vec(&raw_val, "ref_logprobs", line_no, learned_len)?;
+            if let Some(adv_v) = raw_val.get(adv_field).and_then(|v| v.as_f64()) {
+                let adv = adv_v as f32;
+                if !adv.is_finite() {
+                    bail!("RLVR JSONL line {line_no} field '{adv_field}' is non-finite ({adv})");
+                }
+                (
+                    Some(RlvrExampleData {
+                        advantage: adv,
+                        old_logprobs: old_lp,
+                        ref_logprobs: ref_lp,
+                    }),
+                    None,
+                )
+            } else if group_normalize {
+                let Some(rew) = raw_val.get("reward").and_then(|v| v.as_f64()) else {
+                    bail!(
+                        "RLVR JSONL line {line_no} missing both '{adv_field}' and 'reward' for group normalization"
+                    );
+                };
+                if !rew.is_finite() {
+                    bail!("RLVR JSONL line {line_no} has non-finite 'reward' ({rew})");
+                }
+                let group_key = raw_val
+                    .get("group_id")
+                    .and_then(|v| v.as_str())
+                    .or_else(|| raw_val.get("prompt_id").and_then(|v| v.as_str()))
+                    .map(str::to_string)
+                    .unwrap_or_else(|| prompt_display.clone());
+                (
+                    Some(RlvrExampleData {
+                        advantage: 0.0,
+                        old_logprobs: old_lp,
+                        ref_logprobs: ref_lp,
+                    }),
+                    Some((group_key, rew)),
+                )
+            } else {
+                bail!("RLVR JSONL line {line_no} missing required advantage field '{adv_field}'");
+            }
+        } else {
+            (None, None)
+        };
+
         let idx = out.len();
-        let ex_id = row.id.unwrap_or_else(|| format!("sft_{idx:05}"));
-        let cat = row.category.unwrap_or_else(|| "sft".to_string());
+        let ex_id = row
+            .id
+            .or_else(|| {
+                raw_val
+                    .get("candidate_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| format!("sft_{idx:05}"));
+        let cat = row.category.unwrap_or_else(|| {
+            if rlvr_data.is_some() {
+                "rlvr".to_string()
+            } else {
+                "sft".to_string()
+            }
+        });
         out.push(LoadedTeacherExample {
             meta: CachedExampleMeta {
                 index: idx,
@@ -3348,7 +3834,45 @@ pub fn load_sft_jsonl_examples(
             hidden_state: None,
             hidden_mmap: None,
             hidden_key: None,
+            rlvr: rlvr_data,
         });
+        pending_rewards.push(pending_rew);
+    }
+
+    // Apply exact group-relative GRPO advantage normalization `A_i = (r_i - mean) / (std + 1e-8)`
+    // for any rows that provided `reward` + `group_id` without a pre-normalized advantage field.
+    const GRPO_STD_EPS: f64 = 1e-8;
+    let mut groups: BTreeMap<String, Vec<(usize, f64)>> = BTreeMap::new();
+    for (idx, item) in pending_rewards.into_iter().enumerate() {
+        if let Some((gkey, rew)) = item {
+            groups.entry(gkey).or_default().push((idx, rew));
+        }
+    }
+    for members in groups.values() {
+        let count = members.len() as f64;
+        if count <= 1.0 {
+            for &(idx, _) in members {
+                if let Some(ref mut rlvr) = out[idx].rlvr {
+                    rlvr.advantage = 0.0;
+                }
+            }
+            continue;
+        }
+        let mean = members.iter().map(|(_, r)| *r).sum::<f64>() / count;
+        let var = members
+            .iter()
+            .map(|(_, r)| {
+                let d = *r - mean;
+                d * d
+            })
+            .sum::<f64>()
+            / count;
+        let std = var.sqrt();
+        for &(idx, r) in members {
+            if let Some(ref mut rlvr) = out[idx].rlvr {
+                rlvr.advantage = ((r - mean) / (std + GRPO_STD_EPS)) as f32;
+            }
+        }
     }
 
     if skipped_long > 0 {
@@ -3357,9 +3881,48 @@ pub fn load_sft_jsonl_examples(
         );
     }
     if out.is_empty() {
-        bail!("SFT JSONL {} produced 0 trainable examples", path.display());
+        bail!("SFT/RLVR JSONL {} produced 0 trainable examples", path.display());
     }
     Ok(out)
+}
+
+/// Snapshot exact per-token reference log-probabilities `log pi_ref(y_t | x, y_<t)` from the
+/// initial BF16 base model (prior to optimizer step 0) for any RLVR example that lacks
+/// pre-computed `ref_logprobs`. Enables exact Schulman K3 KL anchoring even on offline
+/// `gen-bench bench reward` JSONLs that only store completions and group-normalized advantages.
+pub fn populate_missing_rlvr_ref_logprobs(
+    model: &ModelWeights,
+    examples: &mut [LoadedTeacherExample],
+    dev: &Device,
+) -> Result<usize> {
+    let mut populated = 0usize;
+    for ex in examples.iter_mut() {
+        let needs_ref = ex
+            .rlvr
+            .as_ref()
+            .is_some_and(|r| r.ref_logprobs.is_none());
+        if !needs_ref {
+            continue;
+        }
+        let logits = forward_example_logits(model, ex, dev)?;
+        let pos_t = Tensor::new(ex.target_positions.as_slice(), dev)?;
+        let picked = logits
+            .squeeze(0)?
+            .to_dtype(DType::F32)?
+            .index_select(&pos_t, 0)?;
+        let lp_all = hanzo_nn::ops::log_softmax(&picked, D::Minus1)?;
+        let ids_col = Tensor::new(ex.target_ids.as_slice(), dev)?.unsqueeze(1)?;
+        let ref_lp = lp_all
+            .gather(&ids_col, 1)?
+            .squeeze(1)?
+            .detach()
+            .to_vec1::<f32>()?;
+        if let Some(ref mut rlvr) = ex.rlvr {
+            rlvr.ref_logprobs = Some(ref_lp);
+        }
+        populated += 1;
+    }
+    Ok(populated)
 }
 
 /// Extract the numeric layer index `L` from a canonical adapter module key `layers.{L}.{module}`.
@@ -3388,6 +3951,334 @@ pub struct QatLoopConfig {
     pub kl_only_layers: Option<RangeInclusive<usize>>,
     pub checkpoint: bool,
     pub seed: u64,
+}
+
+/// Fingerprint guarding resume checkpoint compatibility (`--resume`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QatCheckpointFingerprint {
+    pub layers: String,
+    pub from_hidden_layer: Option<usize>,
+    pub rank: usize,
+    pub alpha_bits: u64,
+    pub attention: bool,
+    pub shared: bool,
+    pub linear_attn_out: bool,
+    pub moe_gate: bool,
+    pub routed: bool,
+    pub batch_size: usize,
+    pub steps: usize,
+    pub num_examples: usize,
+    pub seed: u64,
+    #[serde(default = "default_train_loop_passes")]
+    pub train_loop_passes: usize,
+}
+
+fn default_train_loop_passes() -> usize {
+    1
+}
+
+/// Persistent resume checkpoint metadata (`checkpoint_state.json`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QatCheckpointState {
+    pub schema_version: String,
+    pub fingerprint: QatCheckpointFingerprint,
+    pub step_completed: usize,
+    pub rng_state: u64,
+    pub order: Vec<usize>,
+    pub cursor: usize,
+    pub initial_total_loss: f64,
+    pub initial_ce_loss: f64,
+    pub initial_kl_loss: f64,
+    pub final_total_loss: f64,
+    pub final_ce_loss: f64,
+    pub final_kl_loss: f64,
+    pub total_dense_clamps: usize,
+    pub total_routed_clamps: usize,
+    pub kl_only_steps_applied: usize,
+    pub kl_only_steps_skipped: usize,
+    pub prior_elapsed_secs: f64,
+}
+
+/// Options controlling periodic and pause-on-signal checkpointing + `--resume`.
+#[derive(Debug, Clone)]
+pub struct QatCheckpointOpts {
+    pub checkpoint_dir: PathBuf,
+    pub save_every: usize,
+    pub resume: bool,
+    pub fingerprint: QatCheckpointFingerprint,
+    pub base_label: String,
+    pub finish_at_step: Option<usize>,
+}
+
+/// Optional extensions passed to [`run_qat_training_loop_with_extras`].
+pub struct QatRunExtras<'a> {
+    pub head_chunk_tokens: usize,
+    pub rlvr: RlvrLossConfig,
+    pub checkpoint_opts: Option<&'a QatCheckpointOpts>,
+    pub external_stop: Option<&'a AtomicBool>,
+    pub loop_vars: &'a [(String, Var)],
+    pub loop_passes: usize,
+    pub loop_mode: LoopMode,
+}
+
+impl Default for QatRunExtras<'_> {
+    fn default() -> Self {
+        Self {
+            head_chunk_tokens: DEFAULT_HEAD_CHUNK_TOKENS,
+            rlvr: RlvrLossConfig::default(),
+            checkpoint_opts: None,
+            external_stop: None,
+            loop_vars: &[],
+            loop_passes: 1,
+            loop_mode: LoopMode::Fixed,
+        }
+    }
+}
+
+const QAT_CKPT_STATE_FILE: &str = "checkpoint_state.json";
+const QAT_CKPT_ADAPTERS_F32_FILE: &str = "adapters_f32.safetensors";
+const QAT_CKPT_OPTIM_FILE: &str = "optimizer.safetensors";
+
+static QAT_STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(unix)]
+extern "C" fn handle_qat_stop_signal(_sig: libc::c_int) {
+    QAT_STOP_REQUESTED.store(true, Ordering::Release);
+}
+
+#[cfg(unix)]
+struct StopSignalGuard {
+    prev_term: libc::sighandler_t,
+    prev_int: libc::sighandler_t,
+}
+
+#[cfg(unix)]
+impl StopSignalGuard {
+    fn install() -> Self {
+        QAT_STOP_REQUESTED.store(false, Ordering::Release);
+        let handler = handle_qat_stop_signal as *const () as libc::sighandler_t;
+        let prev_term = unsafe { libc::signal(libc::SIGTERM, handler) };
+        let prev_int = unsafe { libc::signal(libc::SIGINT, handler) };
+        Self {
+            prev_term,
+            prev_int,
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for StopSignalGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = libc::signal(libc::SIGTERM, self.prev_term);
+            let _ = libc::signal(libc::SIGINT, self.prev_int);
+        }
+        QAT_STOP_REQUESTED.store(false, Ordering::Release);
+    }
+}
+
+fn save_qat_resume_checkpoint(
+    dir: &Path,
+    adapter: &Adapter,
+    loop_vars: &[(String, Var)],
+    m_buf: &[Var],
+    v_buf: &[Var],
+    state: &QatCheckpointState,
+    base_label: &str,
+) -> Result<()> {
+    let parent = dir
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let name = dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("resume_checkpoint");
+    let tmp = parent.join(format!(".{name}.tmp.{}.{stamp}", std::process::id()));
+    let bak = parent.join(format!(".{name}.bak.{}.{stamp}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp)?;
+
+    let write_all = || -> Result<()> {
+        if !adapter.modules.is_empty() {
+            adapter.save(&tmp, base_label)?;
+        }
+        let mut f32_tensors = HashMap::new();
+        for (key, f) in &adapter.modules {
+            f32_tensors.insert(
+                format!("{key}.lora_a"),
+                f.a.as_tensor()
+                    .detach()
+                    .to_dtype(DType::F32)?
+                    .to_device(&Device::Cpu)?,
+            );
+            f32_tensors.insert(
+                format!("{key}.lora_b"),
+                f.b.as_tensor()
+                    .detach()
+                    .to_dtype(DType::F32)?
+                    .to_device(&Device::Cpu)?,
+            );
+        }
+        for (key, v) in loop_vars {
+            f32_tensors.insert(
+                format!("loop.{key}"),
+                v.as_tensor()
+                    .detach()
+                    .to_dtype(DType::F32)?
+                    .to_device(&Device::Cpu)?,
+            );
+        }
+        hanzo_ml::safetensors::save(&f32_tensors, tmp.join(QAT_CKPT_ADAPTERS_F32_FILE))?;
+
+        let mut opt_tensors = HashMap::new();
+        for (idx, (m, v)) in m_buf.iter().zip(v_buf).enumerate() {
+            opt_tensors.insert(
+                format!("m.{idx}"),
+                m.as_tensor()
+                    .detach()
+                    .to_dtype(DType::F32)?
+                    .to_device(&Device::Cpu)?,
+            );
+            opt_tensors.insert(
+                format!("v.{idx}"),
+                v.as_tensor()
+                    .detach()
+                    .to_dtype(DType::F32)?
+                    .to_device(&Device::Cpu)?,
+            );
+        }
+        hanzo_ml::safetensors::save(&opt_tensors, tmp.join(QAT_CKPT_OPTIM_FILE))?;
+
+        let state_txt = serde_json::to_string_pretty(state)?;
+        fs::write(tmp.join(QAT_CKPT_STATE_FILE), state_txt)?;
+        Ok(())
+    };
+
+    if let Err(err) = write_all() {
+        let _ = fs::remove_dir_all(&tmp);
+        return Err(err);
+    }
+
+    if dir.exists() {
+        let _ = fs::remove_dir_all(&bak);
+        fs::rename(dir, &bak)?;
+        if let Err(err) = fs::rename(&tmp, dir) {
+            let _ = fs::rename(&bak, dir);
+            let _ = fs::remove_dir_all(&tmp);
+            return Err(err.into());
+        }
+        let _ = fs::remove_dir_all(&bak);
+    } else {
+        fs::rename(&tmp, dir)?;
+    }
+    Ok(())
+}
+
+fn load_qat_resume_checkpoint(
+    dir: &Path,
+    expected: &QatCheckpointFingerprint,
+    adapter: &Adapter,
+    loop_vars: &[(String, Var)],
+    m_buf: &[Var],
+    v_buf: &[Var],
+    dev: &Device,
+) -> Result<QatCheckpointState> {
+    let state_path = dir.join(QAT_CKPT_STATE_FILE);
+    if !state_path.is_file() {
+        bail!(
+            "cannot resume: missing checkpoint state file {}",
+            state_path.display()
+        );
+    }
+    let raw = fs::read_to_string(&state_path)?;
+    let state: QatCheckpointState = serde_json::from_str(&raw)?;
+    if state.schema_version != QAT_CHECKPOINT_SCHEMA {
+        bail!(
+            "cannot resume: checkpoint schema '{}' != expected '{QAT_CHECKPOINT_SCHEMA}'",
+            state.schema_version
+        );
+    }
+    if &state.fingerprint != expected {
+        bail!(
+            "cannot resume: checkpoint fingerprint mismatch\n  saved:    {:?}\n  expected: {:?}",
+            state.fingerprint,
+            expected
+        );
+    }
+    let f32_tensors = hanzo_ml::safetensors::load(dir.join(QAT_CKPT_ADAPTERS_F32_FILE), dev)?;
+    for (key, f) in &adapter.modules {
+        let a = f32_tensors
+            .get(&format!("{key}.lora_a"))
+            .ok_or_else(|| anyhow::anyhow!("missing {key}.lora_a in resume checkpoint"))?;
+        let b = f32_tensors
+            .get(&format!("{key}.lora_b"))
+            .ok_or_else(|| anyhow::anyhow!("missing {key}.lora_b in resume checkpoint"))?;
+        f.a.set(&a.to_dtype(DType::F32)?)?;
+        f.b.set(&b.to_dtype(DType::F32)?)?;
+    }
+    for (key, v) in loop_vars {
+        let t = f32_tensors
+            .get(&format!("loop.{key}"))
+            .ok_or_else(|| anyhow::anyhow!("missing loop.{key} in resume checkpoint"))?;
+        v.set(&t.to_dtype(DType::F32)?)?;
+    }
+    let opt_tensors = hanzo_ml::safetensors::load(dir.join(QAT_CKPT_OPTIM_FILE), dev)?;
+    for (idx, (m, v)) in m_buf.iter().zip(v_buf).enumerate() {
+        let mt = opt_tensors
+            .get(&format!("m.{idx}"))
+            .ok_or_else(|| anyhow::anyhow!("missing m.{idx} in optimizer checkpoint"))?;
+        let vt = opt_tensors
+            .get(&format!("v.{idx}"))
+            .ok_or_else(|| anyhow::anyhow!("missing v.{idx} in optimizer checkpoint"))?;
+        m.set(&mt.to_dtype(DType::F32)?)?;
+        v.set(&vt.to_dtype(DType::F32)?)?;
+    }
+    Ok(state)
+}
+
+fn warm_start_adapter_from_path(adapter: &Adapter, path: &Path, dev: &Device) -> Result<usize> {
+    let file = if path.is_dir() {
+        let f32_ckpt = path.join(QAT_CKPT_ADAPTERS_F32_FILE);
+        if f32_ckpt.is_file() {
+            f32_ckpt
+        } else {
+            path.join(crate::models::zen7_lora::ADAPTER_FILE)
+        }
+    } else {
+        path.to_path_buf()
+    };
+    if !file.is_file() {
+        bail!("--init-adapter file not found: {}", file.display());
+    }
+    let tensors = hanzo_ml::safetensors::load(&file, dev)?;
+    let mut loaded = 0usize;
+    for (key, f) in &adapter.modules {
+        let a = tensors
+            .get(&format!("{key}.lora_a"))
+            .or_else(|| tensors.get(&format!("{key}.a")));
+        let b = tensors
+            .get(&format!("{key}.lora_b"))
+            .or_else(|| tensors.get(&format!("{key}.b")));
+        if let (Some(a), Some(b)) = (a, b) {
+            f.a.set(&a.to_dtype(DType::F32)?)?;
+            f.b.set(&b.to_dtype(DType::F32)?)?;
+            loaded += 1;
+        }
+    }
+    if loaded == 0 {
+        bail!(
+            "--init-adapter {} matched 0 of {} adapted modules",
+            file.display(),
+            adapter.modules.len()
+        );
+    }
+    Ok(loaded)
 }
 
 /// Core reusable QAT / SFT training step runner (used by both CLI `recover` and unit tests).
@@ -3422,13 +4313,43 @@ pub fn run_qat_training_loop_with_head_chunk(
     cfg: &QatLoopConfig,
     head_chunk_tokens: usize,
 ) -> Result<QatRunMetrics> {
+    let extras = QatRunExtras {
+        head_chunk_tokens,
+        ..Default::default()
+    };
+    run_qat_training_loop_with_extras(
+        model,
+        adapter,
+        base_norms,
+        routed_base_norms,
+        examples,
+        cfg,
+        &extras,
+    )
+}
+
+/// Unified QAT / SFT / GRPO-RLVR / recurrent-loop BPTT training loop supporting:
+/// - Standard Logit-KL + CE QAT (dense + routed-STE)
+/// - Full-model BF16 GRPO-RLVR (signed advantage PPO-clip + Schulman K3 KL)
+/// - Multi-pass recurrent latent loop BPTT (`--train-loop-passes 2..=9`, `loop_vars`)
+/// - Resumable F32 checkpoints (`--resume`, `--save-every`, `--finish-at-step`, SIGTERM/SIGINT)
+pub fn run_qat_training_loop_with_extras(
+    model: &ModelWeights,
+    adapter: &Adapter,
+    base_norms: &BTreeMap<String, f64>,
+    routed_base_norms: &BTreeMap<String, Vec<f64>>,
+    examples: &[LoadedTeacherExample],
+    cfg: &QatLoopConfig,
+    extras: &QatRunExtras<'_>,
+) -> Result<QatRunMetrics> {
     struct ParamEntry {
         var: Var,
         is_routed: bool,
         is_kl_only: bool,
     }
 
-    let mut entries: Vec<ParamEntry> = Vec::with_capacity(adapter.modules.len() * 2);
+    let mut entries: Vec<ParamEntry> =
+        Vec::with_capacity(adapter.modules.len() * 2 + extras.loop_vars.len());
     for (key, f) in &adapter.modules {
         let is_routed = f.experts().is_some() || key.contains("switch_mlp");
         let layer = parse_module_layer(key);
@@ -3447,8 +4368,15 @@ pub fn run_qat_training_loop_with_head_chunk(
             is_kl_only,
         });
     }
+    for (_name, var) in extras.loop_vars {
+        entries.push(ParamEntry {
+            var: var.clone(),
+            is_routed: false,
+            is_kl_only: false,
+        });
+    }
     if entries.is_empty() {
-        bail!("adapter has 0 trainable parameters — check --layers / --attention / --shared flags");
+        bail!("adapter has 0 trainable parameters — check --layers / --attention / --shared / --train-loop-passes flags");
     }
     let vars: Vec<Var> = entries.iter().map(|e| e.var.clone()).collect();
     let dev = vars[0].device().clone();
@@ -3468,45 +4396,91 @@ pub fn run_qat_training_loop_with_head_chunk(
     let bs = cfg.batch_size.max(1).min(n);
     let mut order: Vec<usize> = (0..n).collect();
     let mut rng_state = cfg.seed ^ 0x9E37_79B9_7F4A_7C15;
-    let mut next_u64 = || -> u64 {
-        rng_state = rng_state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = rng_state;
+    let next_u64 = |state: &mut u64| -> u64 {
+        *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = *state;
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
         z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
         z ^ (z >> 31)
     };
-    let shuffle = |arr: &mut [usize], rng: &mut dyn FnMut() -> u64| {
+    let shuffle = |arr: &mut [usize], state: &mut u64| {
         for i in (1..arr.len()).rev() {
-            let j = (rng() as usize) % (i + 1);
+            let j = (next_u64(state) as usize) % (i + 1);
             arr.swap(i, j);
         }
     };
-    shuffle(&mut order, &mut next_u64);
+    shuffle(&mut order, &mut rng_state);
 
     let mut cursor = 0usize;
+    let mut start_step = 0usize;
     let mut initial_total_loss = 0.0f64;
     let mut initial_ce_loss = 0.0f64;
     let mut initial_kl_loss = 0.0f64;
     let mut final_total_loss = 0.0f64;
     let mut final_ce_loss = 0.0f64;
     let mut final_kl_loss = 0.0f64;
+    let mut final_rlvr_clip_frac = 0.0f64;
     let mut total_dense_clamps = 0usize;
     let mut total_routed_clamps = 0usize;
     let mut kl_only_steps_applied = 0usize;
     let mut kl_only_steps_skipped = 0usize;
-    let t_start = Instant::now();
+    let mut prior_elapsed_secs = 0.0f64;
+    let mut loop_passes_executed_sum = 0usize;
+    let mut loop_forward_count = 0usize;
 
-    for step in 0..cfg.steps {
+    if let Some(opts) = extras.checkpoint_opts {
+        if opts.resume {
+            let restored = load_qat_resume_checkpoint(
+                &opts.checkpoint_dir,
+                &opts.fingerprint,
+                adapter,
+                extras.loop_vars,
+                &m_buf,
+                &v_buf,
+                &dev,
+            )?;
+            start_step = restored.step_completed.min(cfg.steps);
+            rng_state = restored.rng_state;
+            order = restored.order;
+            cursor = restored.cursor;
+            initial_total_loss = restored.initial_total_loss;
+            initial_ce_loss = restored.initial_ce_loss;
+            initial_kl_loss = restored.initial_kl_loss;
+            final_total_loss = restored.final_total_loss;
+            final_ce_loss = restored.final_ce_loss;
+            final_kl_loss = restored.final_kl_loss;
+            total_dense_clamps = restored.total_dense_clamps;
+            total_routed_clamps = restored.total_routed_clamps;
+            kl_only_steps_applied = restored.kl_only_steps_applied;
+            kl_only_steps_skipped = restored.kl_only_steps_skipped;
+            prior_elapsed_secs = restored.prior_elapsed_secs;
+            eprintln!(
+                "[zen7-qat recover] resumed from step {start_step}/{} (elapsed={prior_elapsed_secs:.1}s, total_loss={final_total_loss:.4})",
+                cfg.steps
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    let _sig_guard = extras.checkpoint_opts.map(|_| StopSignalGuard::install());
+    let t_start = Instant::now();
+    let head_chunk_tokens = extras.head_chunk_tokens;
+    let active_loop_passes = extras.loop_passes.max(1);
+    let use_looped_forward = active_loop_passes > 1 && model.active_loop_passes() > 1;
+    let mut steps_executed = start_step;
+
+    for step in start_step..cfg.steps {
         let step_t0 = Instant::now();
         let mut sums: Vec<Option<Tensor>> = vec![None; vars.len()];
         let mut step_total = 0.0f64;
         let mut step_ce = 0.0f64;
         let mut step_kl = 0.0f64;
+        let mut step_clip_frac = 0.0f64;
         let mut batch_kl_examples = 0usize;
 
         for _ in 0..bs {
             if cursor >= n {
-                shuffle(&mut order, &mut next_u64);
+                shuffle(&mut order, &mut rng_state);
                 cursor = 0;
             }
             let ex = &examples[order[cursor]];
@@ -3519,6 +4493,7 @@ pub fn run_qat_training_loop_with_head_chunk(
 
             let ce_cell = std::cell::Cell::new(0.0f64);
             let kl_cell = std::cell::Cell::new(0.0f64);
+            let clip_cell = std::cell::Cell::new(0.0f64);
 
             let (loss_t, found): (Tensor, Vec<Option<Tensor>>) = if model.start_layer() > 0 {
                 let h_in = ex.load_hidden_state(&dev).with_context(|| {
@@ -3533,8 +4508,8 @@ pub fn run_qat_training_loop_with_head_chunk(
                         &h_in,
                         &vars,
                         |m, x_last| {
-                            let (loss, cotangent, ce_v, kl_v) =
-                                qat_chunked_head_loss_and_cotangent(
+                            let (loss, cotangent, ce_v, kl_v, cf_v) =
+                                qat_chunked_head_loss_and_cotangent_with_rlvr(
                                     m,
                                     x_last,
                                     ex,
@@ -3542,18 +4517,27 @@ pub fn run_qat_training_loop_with_head_chunk(
                                     cfg.kl_beta,
                                     cfg.kl_temp,
                                     head_chunk_tokens,
+                                    extras.rlvr,
                                 )?;
                             ce_cell.set(ce_v);
                             kl_cell.set(kl_v);
+                            clip_cell.set(cf_v);
                             Ok((loss, cotangent))
                         },
                     )?
                 } else {
                     let logits = model.forward_train_from_hidden(&h_in)?;
-                    let (loss, ce_v, kl_v) =
-                        qat_example_loss(&logits, ex, cfg.ce_weight, cfg.kl_beta, cfg.kl_temp)?;
+                    let (loss, ce_v, kl_v, cf_v) = qat_example_loss_with_rlvr(
+                        &logits,
+                        ex,
+                        cfg.ce_weight,
+                        cfg.kl_beta,
+                        cfg.kl_temp,
+                        extras.rlvr,
+                    )?;
                     ce_cell.set(ce_v);
                     kl_cell.set(kl_v);
+                    clip_cell.set(cf_v);
                     let grads = loss.backward()?;
                     let found = vars
                         .iter()
@@ -3565,27 +4549,53 @@ pub fn run_qat_training_loop_with_head_chunk(
                 res
             } else {
                 let ids_t = Tensor::new(ex.example.ids.as_slice(), &dev)?.unsqueeze(0)?;
-                if cfg.checkpoint {
+                if cfg.checkpoint && !use_looped_forward {
                     model.checkpointed_grads_with_cotangent(&ids_t, &vars, |m, x_last| {
-                        let (loss, cotangent, ce_v, kl_v) = qat_chunked_head_loss_and_cotangent(
-                            m,
-                            x_last,
-                            ex,
-                            cfg.ce_weight,
-                            cfg.kl_beta,
-                            cfg.kl_temp,
-                            head_chunk_tokens,
-                        )?;
+                        let (loss, cotangent, ce_v, kl_v, cf_v) =
+                            qat_chunked_head_loss_and_cotangent_with_rlvr(
+                                m,
+                                x_last,
+                                ex,
+                                cfg.ce_weight,
+                                cfg.kl_beta,
+                                cfg.kl_temp,
+                                head_chunk_tokens,
+                                extras.rlvr,
+                            )?;
                         ce_cell.set(ce_v);
                         kl_cell.set(kl_v);
+                        clip_cell.set(cf_v);
                         Ok((loss, cotangent))
                     })?
                 } else {
-                    let logits = model.forward_train(&ids_t)?;
-                    let (loss, ce_v, kl_v) =
-                        qat_example_loss(&logits, ex, cfg.ce_weight, cfg.kl_beta, cfg.kl_temp)?;
+                    let logits = if use_looped_forward {
+                        crate::recurrence::begin_step_observation_with_mode(
+                            extras.loop_mode == LoopMode::Adaptive,
+                            extras.loop_mode,
+                        );
+                        let res = model.forward_train_with_passes(&ids_t, active_loop_passes);
+                        let trace = crate::recurrence::take_step_trace();
+                        let logits = res?;
+                        let executed = trace
+                            .map(|t| t.passes_executed)
+                            .unwrap_or(active_loop_passes);
+                        loop_passes_executed_sum += executed;
+                        loop_forward_count += 1;
+                        logits
+                    } else {
+                        model.forward_train(&ids_t)?
+                    };
+                    let (loss, ce_v, kl_v, cf_v) = qat_example_loss_with_rlvr(
+                        &logits,
+                        ex,
+                        cfg.ce_weight,
+                        cfg.kl_beta,
+                        cfg.kl_temp,
+                        extras.rlvr,
+                    )?;
                     ce_cell.set(ce_v);
                     kl_cell.set(kl_v);
+                    clip_cell.set(cf_v);
                     let grads = loss.backward()?;
                     let found = vars
                         .iter()
@@ -3602,10 +4612,11 @@ pub fn run_qat_training_loop_with_head_chunk(
             step_total += lv;
             step_ce += ce_cell.get();
             step_kl += kl_cell.get();
+            step_clip_frac += clip_cell.get();
 
             for ((dst, entry), src) in sums.iter_mut().zip(&entries).zip(found) {
                 // Selective per-layer teacher-KL-only mask: parameters inside `--kl-only-layers`
-                // strictly ignore gradients from CE-only (`use_kl = false`) examples.
+                // strictly ignore gradients from CE-only / RLVR (`use_kl = false`) examples.
                 if entry.is_kl_only && !ex_has_kl {
                     continue;
                 }
@@ -3629,12 +4640,13 @@ pub fn run_qat_training_loop_with_head_chunk(
         step_total *= inv_bs;
         step_ce *= inv_bs;
         step_kl *= inv_bs;
+        step_clip_frac *= inv_bs;
 
         let mut grads: Vec<Option<Tensor>> = Vec::with_capacity(vars.len());
         let mut sq_norm = 0.0f64;
         for (sum, entry) in sums.into_iter().zip(&entries) {
             if entry.is_kl_only && batch_kl_examples == 0 {
-                // Pure CE-only batch: keep `kl_only_layers` parameters bit-for-bit untouched
+                // Pure CE-only/RLVR batch: keep `kl_only_layers` parameters bit-for-bit untouched
                 // (skip AdamW so neither weight decay nor prior momentum drifts them).
                 grads.push(None);
                 continue;
@@ -3722,15 +4734,20 @@ pub fn run_qat_training_loop_with_head_chunk(
         final_total_loss = step_total;
         final_ce_loss = step_ce;
         final_kl_loss = step_kl;
+        final_rlvr_clip_frac = step_clip_frac;
 
-        if step == 0 || (step + 1) % 10 == 0 || step + 1 == cfg.steps {
+        let completed = step + 1;
+        steps_executed = completed;
+
+        if step == 0 || completed % 10 == 0 || completed == cfg.steps {
             eprintln!(
-                "[zen7-qat recover] step {:>4}/{} total={:.4} ce={:.4} kl={:.4} gnorm={:.3} lr={:.2e} routed_lr={:.2e} clamps={} (dense={}, routed={}) ({:.2}s)",
-                step + 1,
+                "[zen7-qat recover] step {:>4}/{} total={:.4} ce/ppo={:.4} kl/k3={:.4} clip_f={:.3} gnorm={:.3} lr={:.2e} routed_lr={:.2e} clamps={} (dense={}, routed={}) ({:.2}s)",
+                completed,
                 cfg.steps,
                 step_total,
                 step_ce,
                 step_kl,
+                step_clip_frac,
                 grad_norm,
                 dense_rate,
                 routed_rate,
@@ -3740,16 +4757,84 @@ pub fn run_qat_training_loop_with_head_chunk(
                 step_t0.elapsed().as_secs_f64()
             );
         }
+
+        let early_finish = extras
+            .checkpoint_opts
+            .and_then(|opts| opts.finish_at_step)
+            .is_some_and(|target| completed >= target);
+        let pause_requested = extras
+            .external_stop
+            .is_some_and(|f| f.load(Ordering::Acquire))
+            || QAT_STOP_REQUESTED.load(Ordering::Acquire);
+        if let Some(opts) = extras.checkpoint_opts {
+            let need_periodic = opts.save_every > 0
+                && completed % opts.save_every == 0
+                && completed < cfg.steps
+                && !early_finish;
+            if (pause_requested && completed < cfg.steps && !early_finish) || need_periodic {
+                let ckpt_state = QatCheckpointState {
+                    schema_version: QAT_CHECKPOINT_SCHEMA.to_string(),
+                    fingerprint: opts.fingerprint.clone(),
+                    step_completed: completed,
+                    rng_state,
+                    order: order.clone(),
+                    cursor,
+                    initial_total_loss,
+                    initial_ce_loss,
+                    initial_kl_loss,
+                    final_total_loss,
+                    final_ce_loss,
+                    final_kl_loss,
+                    total_dense_clamps,
+                    total_routed_clamps,
+                    kl_only_steps_applied,
+                    kl_only_steps_skipped,
+                    prior_elapsed_secs: prior_elapsed_secs + t_start.elapsed().as_secs_f64(),
+                };
+                save_qat_resume_checkpoint(
+                    &opts.checkpoint_dir,
+                    adapter,
+                    extras.loop_vars,
+                    &m_buf,
+                    &v_buf,
+                    &ckpt_state,
+                    &opts.base_label,
+                )?;
+                if pause_requested {
+                    return Err(QatPausedError {
+                        step_completed: completed,
+                        total_steps: cfg.steps,
+                        checkpoint_dir: opts.checkpoint_dir.clone(),
+                    }
+                    .into());
+                }
+            }
+        }
+        if early_finish {
+            eprintln!(
+                "[zen7-qat recover] reached --finish-at-step {completed}/{}; completing cleanly",
+                cfg.steps
+            );
+            break;
+        }
     }
 
+    let mean_loop_passes = if loop_forward_count > 0 {
+        (loop_passes_executed_sum as f64) / (loop_forward_count as f64)
+    } else {
+        1.0
+    };
+
     Ok(QatRunMetrics {
-        steps: cfg.steps,
+        steps: steps_executed,
         initial_total_loss,
         initial_ce_loss,
         initial_kl_loss,
         final_total_loss,
         final_ce_loss,
         final_kl_loss,
+        final_rlvr_clip_frac,
+        mean_loop_passes_executed: mean_loop_passes,
         total_trust_region_clamps: total_dense_clamps + total_routed_clamps,
         dense_trust_region_clamps: total_dense_clamps,
         routed_trust_region_clamps: total_routed_clamps,
@@ -3757,7 +4842,7 @@ pub fn run_qat_training_loop_with_head_chunk(
         peak_routed_lr: cfg.routed_schedule.peak,
         kl_only_steps_applied,
         kl_only_steps_skipped,
-        elapsed_secs: t_start.elapsed().as_secs_f64(),
+        elapsed_secs: prior_elapsed_secs + t_start.elapsed().as_secs_f64(),
     })
 }
 
@@ -3770,6 +4855,10 @@ pub struct QatRunMetrics {
     pub final_total_loss: f64,
     pub final_ce_loss: f64,
     pub final_kl_loss: f64,
+    #[serde(default)]
+    pub final_rlvr_clip_frac: f64,
+    #[serde(default = "default_one_f64")]
+    pub mean_loop_passes_executed: f64,
     pub total_trust_region_clamps: usize,
     pub dense_trust_region_clamps: usize,
     pub routed_trust_region_clamps: usize,
@@ -3778,6 +4867,10 @@ pub struct QatRunMetrics {
     pub kl_only_steps_applied: usize,
     pub kl_only_steps_skipped: usize,
     pub elapsed_secs: f64,
+}
+
+fn default_one_f64() -> f64 {
+    1.0
 }
 
 /// Step-0 parity probe report proving `enabled == true` vs `enabled == false` produces
@@ -4307,6 +5400,8 @@ pub fn run_growth_child_training_loop(
         final_total_loss,
         final_ce_loss,
         final_kl_loss,
+        final_rlvr_clip_frac: 0.0,
+        mean_loop_passes_executed: 1.0,
         total_trust_region_clamps: 0,
         dense_trust_region_clamps: 0,
         routed_trust_region_clamps: 0,
@@ -4476,6 +5571,15 @@ fn run_recover_growth_pilot(args: &RecoverArgs) -> Result<()> {
     Ok(())
 }
 
+pub fn run_grpo_rlvr(args: &GrpoRlvrArgs) -> Result<()> {
+    let mut recover = args.recover.clone();
+    recover.sft_jsonl = Some(args.rollouts.clone());
+    if recover.rlvr_advantage_field.is_none() {
+        recover.rlvr_advantage_field = Some(args.advantage_field.clone());
+    }
+    run_recover(&recover)
+}
+
 pub fn run_recover(args: &RecoverArgs) -> Result<()> {
     if args.export_growth_children.is_some() && args.growth_pilot.is_none() {
         bail!("FAIL-CLOSED: --export-growth-children requires --growth-pilot <PILOT_DIR>");
@@ -4483,6 +5587,26 @@ pub fn run_recover(args: &RecoverArgs) -> Result<()> {
     if args.growth_pilot.is_some() {
         return run_recover_growth_pilot(args);
     }
+    let loop_mode = validate_train_loop_args(
+        args.train_loop_passes,
+        &args.loop_mode,
+        args.from_hidden_layer,
+    )?;
+    if let Some(target) = args.finish_at_step {
+        if target == 0 || target > args.steps {
+            bail!("--finish-at-step ({target}) must be in 1..={}", args.steps);
+        }
+    }
+    if !args.rlvr_clip_eps.is_finite() || args.rlvr_clip_eps < 0.0 {
+        bail!("--rlvr-clip-eps must be finite >= 0, got {}", args.rlvr_clip_eps);
+    }
+    if !args.rlvr_kl_beta.is_finite() || args.rlvr_kl_beta < 0.0 {
+        bail!("--rlvr-kl-beta must be finite >= 0, got {}", args.rlvr_kl_beta);
+    }
+    if args.rlvr_advantage_field.is_some() && args.sft_jsonl.is_none() {
+        bail!("--rlvr-advantage-field requires --sft-jsonl <PATH> (or use `zen7-qat grpo-rlvr --rollouts <PATH>`)");
+    }
+
     let t0 = Instant::now();
     let device = select_device(&args.device)?;
     let dtype = select_dtype(&args.dtype, &device)?;
@@ -4532,20 +5656,36 @@ pub fn run_recover(args: &RecoverArgs) -> Result<()> {
     if let Some(ref sft_path) = args.sft_jsonl {
         let tokenizer = load_tokenizer(&args.student, args.tokenizer.as_deref())?;
         let stop_tok = tokenizer.token_to_id("<|im_end|>").unwrap_or(248044);
-        let sft_examples =
-            load_sft_jsonl_examples(sft_path, &tokenizer, stop_tok, args.max_seq_len)?;
+        let sft_examples = load_sft_jsonl_examples_with_rlvr(
+            sft_path,
+            &tokenizer,
+            stop_tok,
+            args.max_seq_len,
+            args.rlvr_advantage_field.as_deref(),
+            args.rlvr_group_normalize,
+        )?;
         let sft_toks: usize = sft_examples.iter().map(|e| e.meta.learned_len).sum();
         eprintln!(
-            "[zen7-qat recover] loaded {} SFT/RFT examples ({} assistant tokens, max_seq_len={}, pure_sft_mode={}) from {}",
+            "[zen7-qat recover] loaded {} SFT/RLVR examples ({} assistant tokens, max_seq_len={}, pure_sft_mode={}, rlvr_field={:?}) from {}",
             sft_examples.len(),
             sft_toks,
             args.max_seq_len,
             pure_sft_mode,
+            args.rlvr_advantage_field,
             sft_path.display()
         );
         examples.extend(sft_examples);
     }
     let kl_lock_examples = examples.iter().filter(|e| e.meta.kl_lock).count();
+    let rlvr_examples = examples.iter().filter(|e| e.rlvr.is_some()).count();
+    let rlvr_pos_examples = examples
+        .iter()
+        .filter(|e| e.rlvr.as_ref().is_some_and(|r| r.advantage > 0.0))
+        .count();
+    let rlvr_neg_examples = examples
+        .iter()
+        .filter(|e| e.rlvr.as_ref().is_some_and(|r| r.advantage < 0.0))
+        .count();
 
     // Determine num_experts before building Training hook
     let num_experts = if args.student.is_dir() {
@@ -4566,7 +5706,7 @@ pub fn run_recover(args: &RecoverArgs) -> Result<()> {
     };
 
     eprintln!(
-        "[zen7-qat recover] loading student={} device={:?} dtype={:?} layers={:?} from_hidden_layer={:?} kl_only_layers={:?} rank={} alpha={} lr={:.2e} routed_lr={:.2e} max_rel_frob={} routed_max_rel_frob={} attn={} shared={} linear_attn_out={} moe_gate={} routed={} routed_ste={} routed_layers={:?} routed_rank={:?} examples={} kl_lock_examples={}",
+        "[zen7-qat recover] loading student={} device={:?} dtype={:?} layers={:?} from_hidden_layer={:?} kl_only_layers={:?} rank={} alpha={} lr={:.2e} routed_lr={:.2e} max_rel_frob={} routed_max_rel_frob={} attn={} shared={} linear_attn_out={} moe_gate={} routed={} routed_ste={} routed_layers={:?} routed_rank={:?} examples={} kl_lock_examples={} rlvr_examples={} (pos={}, neg={}) train_loop_passes={} loop_mode={}",
         args.student.display(),
         device,
         dtype,
@@ -4589,6 +5729,11 @@ pub fn run_recover(args: &RecoverArgs) -> Result<()> {
         args.routed_rank,
         examples.len(),
         kl_lock_examples,
+        rlvr_examples,
+        rlvr_pos_examples,
+        rlvr_neg_examples,
+        args.train_loop_passes,
+        loop_mode,
     );
 
     let train = Training::new(spec, num_experts, device.clone())
@@ -4601,15 +5746,23 @@ pub fn run_recover(args: &RecoverArgs) -> Result<()> {
         .with_routed_alpha(args.routed_alpha)
         .with_routed_ste(routed_ste, args.routed_ste_group_size);
 
-    let (model, _n_exp, _eos) = train.load(|| {
-        load_zen7_model_from_layer(
+    let (mut model, _n_exp, _eos) = train.load(|| {
+        load_zen7_model_from_layer_with_loop_passes(
             &args.student,
             args.ple_gguf.as_deref(),
             &device,
             dtype,
             start_layer,
+            args.train_loop_passes,
         )
     })?;
+    let loop_vars = if args.train_loop_passes > 1 && args.train_loop_weights {
+        model.enable_loop_training_vars()?
+    } else {
+        Vec::new()
+    };
+    let loop_trainable_params: usize = loop_vars.iter().map(|(_, v)| v.elem_count()).sum();
+
     let adapter = train.adapter();
     let base_norms = train.base_norms();
     let routed_base_norms = train.routed_base_norms();
@@ -4620,17 +5773,29 @@ pub fn run_recover(args: &RecoverArgs) -> Result<()> {
         .count();
     let dense_modules = adapter.modules.len() - routed_modules;
     eprintln!(
-        "[zen7-qat recover] loaded {} decoder layers (start_layer={}), wrapped {} modules (dense={}, routed={}, {} trainable params, {} dense base norms, {} routed base norm banks) in {:.1}s",
+        "[zen7-qat recover] loaded {} decoder layers (start_layer={}, active_loop_passes={}), wrapped {} modules (dense={}, routed={}, {} adapter params, {} loop params, {} dense base norms, {} routed base norm banks) in {:.1}s",
         model.num_layers(),
         model.start_layer(),
+        model.active_loop_passes(),
         adapter.modules.len(),
         dense_modules,
         routed_modules,
         adapter.trainable_params(),
+        loop_trainable_params,
         base_norms.len(),
         routed_base_norms.len(),
         t0.elapsed().as_secs_f64()
     );
+
+    if rlvr_examples > 0 && args.rlvr_kl_beta > 0.0 {
+        let populated = populate_missing_rlvr_ref_logprobs(&model, &mut examples, &device)?;
+        if populated > 0 {
+            eprintln!(
+                "[zen7-qat grpo-rlvr] snapshotted base BF16 reference log-probs for {populated}/{rlvr_examples} RLVR examples (Schulman K3 kl_beta={})",
+                args.rlvr_kl_beta
+            );
+        }
+    }
 
     if let Some(ref windows_out) = args.collect_growth_windows {
         let base_sha = if args.student.is_dir() {
@@ -4643,6 +5808,29 @@ pub fn run_recover(args: &RecoverArgs) -> Result<()> {
             "[zen7-qat recover] wrote PR #92 rank-histogram windows to {}",
             windows_out.display()
         );
+    }
+
+    let base_label = args
+        .student
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("zen7-student");
+    let ckpt_dir = args
+        .checkpoint_dir
+        .clone()
+        .unwrap_or_else(|| args.out_dir.join("resume_checkpoint"));
+    let auto_resume_env = std::env::var("HANZO_RUN_RESUME").as_deref() == Ok("1");
+    let do_resume =
+        args.resume || (auto_resume_env && ckpt_dir.join(QAT_CKPT_STATE_FILE).is_file());
+
+    if !do_resume {
+        if let Some(ref init_path) = args.init_adapter {
+            let loaded = warm_start_adapter_from_path(&adapter, init_path, &device)?;
+            eprintln!(
+                "[zen7-qat recover] warm-started {loaded} modules from --init-adapter {}",
+                init_path.display()
+            );
+        }
     }
 
     let warmup = args.warmup_steps.min(args.steps.max(1));
@@ -4677,23 +5865,62 @@ pub fn run_recover(args: &RecoverArgs) -> Result<()> {
         seed: args.seed,
     };
 
-    let metrics = run_qat_training_loop_with_head_chunk(
+    let ckpt_opts = QatCheckpointOpts {
+        checkpoint_dir: ckpt_dir,
+        save_every: args.save_every,
+        resume: do_resume,
+        fingerprint: QatCheckpointFingerprint {
+            layers: args.layers.clone(),
+            from_hidden_layer: args.from_hidden_layer,
+            rank: args.rank,
+            alpha_bits: args.alpha.to_bits(),
+            attention: args.attention,
+            shared: args.shared,
+            linear_attn_out: args.linear_attn_out,
+            moe_gate: args.moe_gate,
+            routed: args.routed,
+            batch_size: args.batch_size,
+            steps: args.steps,
+            num_examples: examples.len(),
+            seed: args.seed,
+            train_loop_passes: args.train_loop_passes,
+        },
+        base_label: base_label.to_string(),
+        finish_at_step: args.finish_at_step,
+    };
+    let extras = QatRunExtras {
+        head_chunk_tokens: args.head_chunk_tokens,
+        rlvr: RlvrLossConfig {
+            clip_eps: args.rlvr_clip_eps,
+            kl_beta: args.rlvr_kl_beta,
+        },
+        checkpoint_opts: Some(&ckpt_opts),
+        external_stop: None,
+        loop_vars: &loop_vars,
+        loop_passes: args.train_loop_passes,
+        loop_mode,
+    };
+
+    let metrics = run_qat_training_loop_with_extras(
         &model,
         &adapter,
         &base_norms,
         &routed_base_norms,
         &examples,
         &loop_cfg,
-        args.head_chunk_tokens,
+        &extras,
     )?;
 
     fs::create_dir_all(&args.out_dir)?;
-    let base_label = args
-        .student
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("zen7-student");
-    adapter.save(&args.out_dir, base_label)?;
+    if !adapter.modules.is_empty() {
+        adapter.save(&args.out_dir, base_label)?;
+    }
+
+    let loop_weights_sha256 = if args.train_loop_passes > 1 && !loop_vars.is_empty() {
+        model.save_loop_weights(&args.out_dir.join("zen7_loop_weights.safetensors"))?
+    } else {
+        None
+    };
 
     let key_prefix = match args.delta_prefix.as_str() {
         "auto" => {
@@ -4710,7 +5937,9 @@ pub fn run_recover(args: &RecoverArgs) -> Result<()> {
         .export_delta
         .clone()
         .unwrap_or_else(|| args.out_dir.join("delta_f32.safetensors"));
-    let (deltas_exported, max_abs_delta) = if args.routed {
+    let (deltas_exported, max_abs_delta) = if adapter.modules.is_empty() {
+        (0usize, 0.0f64)
+    } else if args.routed {
         // Export dense deltas only; routed LoRA factors stay compact in `adapters.safetensors`
         // for `zen7-qat fuse-ternary-mlx` / `merge-gguf` (avoiding 77+ GiB F32 routed materialization).
         export_adapter_dense_delta_f32(&adapter, &delta_path, &key_prefix)?
@@ -4735,43 +5964,66 @@ pub fn run_recover(args: &RecoverArgs) -> Result<()> {
     } else {
         routed_ste.default_group_size()
     };
-    let receipt = json!({
-        "schema_version": QAT_RECEIPT_SCHEMA,
-        "organization": CANONICAL_ORGANIZATION,
-        "url": CANONICAL_URL,
-        "adapted_modules": adapter.modules.len(),
-        "dense_modules": dense_modules,
-        "routed_modules": routed_modules,
-        "trainable_params": adapter.trainable_params(),
-        "layers": args.layers,
-        "from_hidden_layer": args.from_hidden_layer,
-        "loaded_layers": model.num_layers(),
-        "routed_layers": args.routed_layers.as_deref().unwrap_or(&args.layers),
-        "kl_only_layers": args.kl_only_layers,
-        "rank": args.rank,
-        "routed_rank": args.routed_rank.unwrap_or(args.rank),
-        "alpha": args.alpha,
-        "lr": args.lr,
-        "routed_lr": effective_routed_lr,
-        "max_rel_frob": args.max_rel_frob,
-        "routed_max_rel_frob": effective_routed_max_rel_frob,
-        "pure_sft_mode": pure_sft_mode,
-        "sft_jsonl": args.sft_jsonl.as_ref().map(|p| p.display().to_string()),
-        "teacher_cache": args.teacher_cache.as_ref().map(|p| p.display().to_string()),
-        "effective_ce_weight": effective_ce_weight,
-        "effective_kl_beta": effective_kl_beta,
-        "routed_experts_touched": args.routed,
-        "routed_ste": routed_ste.to_string(),
-        "routed_ste_group_size": effective_ste_gs,
-        "head_chunk_tokens": args.head_chunk_tokens,
-        "num_examples": examples.len(),
-        "kl_lock_examples": kl_lock_examples,
-        "deltas_exported": deltas_exported,
-        "max_abs_delta": max_abs_delta,
-        "compressed_delta_bytes": compressed_bytes,
-        "metrics": metrics,
-        "total_elapsed_secs": t0.elapsed().as_secs_f64(),
-    });
+    let mut receipt_map = serde_json::Map::new();
+    receipt_map.insert("schema_version".into(), json!(QAT_RECEIPT_SCHEMA));
+    receipt_map.insert("organization".into(), json!(CANONICAL_ORGANIZATION));
+    receipt_map.insert("url".into(), json!(CANONICAL_URL));
+    receipt_map.insert("adapted_modules".into(), json!(adapter.modules.len()));
+    receipt_map.insert("dense_modules".into(), json!(dense_modules));
+    receipt_map.insert("routed_modules".into(), json!(routed_modules));
+    receipt_map.insert("trainable_params".into(), json!(adapter.trainable_params()));
+    receipt_map.insert("loop_trainable_params".into(), json!(loop_trainable_params));
+    receipt_map.insert("train_loop_passes".into(), json!(args.train_loop_passes));
+    receipt_map.insert("loop_mode".into(), json!(loop_mode.as_str()));
+    receipt_map.insert("loop_weights_sha256".into(), json!(loop_weights_sha256));
+    receipt_map.insert("layers".into(), json!(args.layers));
+    receipt_map.insert("from_hidden_layer".into(), json!(args.from_hidden_layer));
+    receipt_map.insert("loaded_layers".into(), json!(model.num_layers()));
+    receipt_map.insert(
+        "routed_layers".into(),
+        json!(args.routed_layers.as_deref().unwrap_or(&args.layers)),
+    );
+    receipt_map.insert("kl_only_layers".into(), json!(args.kl_only_layers));
+    receipt_map.insert("rank".into(), json!(args.rank));
+    receipt_map.insert("routed_rank".into(), json!(args.routed_rank.unwrap_or(args.rank)));
+    receipt_map.insert("alpha".into(), json!(args.alpha));
+    receipt_map.insert("lr".into(), json!(args.lr));
+    receipt_map.insert("routed_lr".into(), json!(effective_routed_lr));
+    receipt_map.insert("max_rel_frob".into(), json!(args.max_rel_frob));
+    receipt_map.insert(
+        "routed_max_rel_frob".into(),
+        json!(effective_routed_max_rel_frob),
+    );
+    receipt_map.insert("pure_sft_mode".into(), json!(pure_sft_mode));
+    receipt_map.insert(
+        "sft_jsonl".into(),
+        json!(args.sft_jsonl.as_ref().map(|p| p.display().to_string())),
+    );
+    receipt_map.insert(
+        "teacher_cache".into(),
+        json!(args.teacher_cache.as_ref().map(|p| p.display().to_string())),
+    );
+    receipt_map.insert("rlvr_advantage_field".into(), json!(args.rlvr_advantage_field));
+    receipt_map.insert("rlvr_clip_eps".into(), json!(args.rlvr_clip_eps));
+    receipt_map.insert("rlvr_kl_beta".into(), json!(args.rlvr_kl_beta));
+    receipt_map.insert("rlvr_examples".into(), json!(rlvr_examples));
+    receipt_map.insert("rlvr_pos_examples".into(), json!(rlvr_pos_examples));
+    receipt_map.insert("rlvr_neg_examples".into(), json!(rlvr_neg_examples));
+    receipt_map.insert("resumed".into(), json!(do_resume));
+    receipt_map.insert("effective_ce_weight".into(), json!(effective_ce_weight));
+    receipt_map.insert("effective_kl_beta".into(), json!(effective_kl_beta));
+    receipt_map.insert("routed_experts_touched".into(), json!(args.routed));
+    receipt_map.insert("routed_ste".into(), json!(routed_ste.to_string()));
+    receipt_map.insert("routed_ste_group_size".into(), json!(effective_ste_gs));
+    receipt_map.insert("head_chunk_tokens".into(), json!(args.head_chunk_tokens));
+    receipt_map.insert("num_examples".into(), json!(examples.len()));
+    receipt_map.insert("kl_lock_examples".into(), json!(kl_lock_examples));
+    receipt_map.insert("deltas_exported".into(), json!(deltas_exported));
+    receipt_map.insert("max_abs_delta".into(), json!(max_abs_delta));
+    receipt_map.insert("compressed_delta_bytes".into(), json!(compressed_bytes));
+    receipt_map.insert("metrics".into(), json!(metrics));
+    receipt_map.insert("total_elapsed_secs".into(), json!(t0.elapsed().as_secs_f64()));
+    let receipt = serde_json::Value::Object(receipt_map);
     let receipt_txt = serde_json::to_string_pretty(&receipt)?;
     validate_privacy_text(&receipt_txt)?;
     fs::write(args.out_dir.join("qat_receipt.json"), &receipt_txt)?;
@@ -6664,6 +7916,7 @@ pub fn run_cli() -> Result<()> {
     match cli.command {
         Commands::CaptureTeacher(args) => run_capture_teacher(&args),
         Commands::Recover(args) => run_recover(&args),
+        Commands::GrpoRlvr(args) => run_grpo_rlvr(&args),
         Commands::MergeGguf(args) => run_merge_gguf(&args),
         Commands::FuseTernaryMlx(args) => {
             let _ = run_fuse_ternary_mlx(&args)?;
@@ -6742,6 +7995,7 @@ mod tests {
             hidden_state: None,
             hidden_mmap: None,
             hidden_key: None,
+            rlvr: None,
         };
 
         // Self-KL on full support (K = vocab = 6) must be ~0.0; on top-4 is tiny and strictly smaller than perturbed!
@@ -6813,6 +8067,7 @@ mod tests {
                 hidden_state: None,
                 hidden_mmap: None,
                 hidden_key: None,
+                rlvr: None,
             });
         }
 
@@ -7432,6 +8687,7 @@ mod tests {
                 hidden_state: None,
                 hidden_mmap: None,
                 hidden_key: None,
+                rlvr: None,
             });
         }
 
@@ -7898,6 +9154,7 @@ mod tests {
             hidden_state: None,
             hidden_mmap: None,
             hidden_key: None,
+            rlvr: None,
         };
 
         let spec = LoraSpec {
@@ -8233,6 +9490,7 @@ mod tests {
                 hidden_state: None,
                 hidden_mmap: None,
                 hidden_key: None,
+                rlvr: None,
             })
         };
 
@@ -8509,6 +9767,7 @@ mod tests {
                     hidden_state: None,
                     hidden_mmap: None,
                     hidden_key: None,
+                    rlvr: None,
                 }
             })
             .collect();
@@ -8766,6 +10025,7 @@ mod tests {
             hidden_state: None,
             hidden_mmap: None,
             hidden_key: None,
+            rlvr: None,
         };
         let sched = Schedule {
             peak: 2e-2,
@@ -9801,6 +11061,7 @@ mod tests {
             hidden_state: None,
             hidden_mmap: None,
             hidden_key: None,
+            rlvr: None,
         };
 
         let student_logits =
@@ -10253,6 +11514,18 @@ mod tests {
             growth_pilot: None,
             export_growth_children: None,
             growth_telemetry_out: None,
+            save_every: 0,
+            resume: false,
+            checkpoint_dir: None,
+            finish_at_step: None,
+            init_adapter: None,
+            rlvr_advantage_field: None,
+            rlvr_clip_eps: DEFAULT_RLVR_CLIP_EPS,
+            rlvr_kl_beta: DEFAULT_RLVR_KL_BETA,
+            rlvr_group_normalize: true,
+            train_loop_passes: 1,
+            loop_mode: "fixed".to_string(),
+            train_loop_weights: true,
             seed: 20261225,
             device: "cpu".to_string(),
             dtype: "bf16".to_string(),
@@ -10617,6 +11890,7 @@ mod tests {
                 hidden_state: Some(h_1.clone()),
                 hidden_mmap: None,
                 hidden_key: None,
+                rlvr: None,
             };
 
             // Load BOTH partial-layer (start_layer=2) and full-layer (start_layer=0) models
@@ -11206,6 +12480,7 @@ mod tests {
                 hidden_state: Some(h_in),
                 hidden_mmap: None,
                 hidden_key: None,
+                rlvr: None,
             });
         }
         Ok(examples)
@@ -11660,15 +12935,20 @@ mod tests {
         let mut bad_args = RecoverArgs {
             student: ckpt_dir.clone(),
             ple_gguf: None,
-            teacher_cache: cache_dir.clone(),
+            teacher_cache: Some(cache_dir.clone()),
+            sft_jsonl: None,
+            tokenizer: None,
+            max_seq_len: 2048,
             out_dir: out_dir.clone(),
             layers: "38..=39".to_string(),
+            kl_only_layers: None,
             from_hidden_layer: Some(38),
             rank: 2,
             alpha: 4.0,
             steps: 2,
             batch_size: 2,
             lr: 0.05,
+            routed_lr: None,
             warmup_steps: 1,
             kl_beta: 1.0,
             kl_temp: 1.0,
@@ -11676,11 +12956,17 @@ mod tests {
             weight_decay: 0.0,
             clip: 1.0,
             max_rel_frob: 0.0,
+            routed_max_rel_frob: None,
             attention: false,
             shared: false,
             linear_attn_out: false,
             moe_gate: false,
             routed: false,
+            routed_ste: "none".to_string(),
+            routed_ste_group_size: 0,
+            routed_layers: None,
+            routed_rank: None,
+            routed_alpha: None,
             checkpoint: true,
             head_chunk_tokens: 8,
             export_delta: None,
@@ -11690,6 +12976,18 @@ mod tests {
             growth_pilot: None,
             export_growth_children: Some(trained_out.clone()),
             growth_telemetry_out: Some(telemetry_out.clone()),
+            save_every: 0,
+            resume: false,
+            checkpoint_dir: None,
+            finish_at_step: None,
+            init_adapter: None,
+            rlvr_advantage_field: None,
+            rlvr_clip_eps: DEFAULT_RLVR_CLIP_EPS,
+            rlvr_kl_beta: DEFAULT_RLVR_KL_BETA,
+            rlvr_group_normalize: true,
+            train_loop_passes: 1,
+            loop_mode: "fixed".to_string(),
+            train_loop_weights: true,
             seed: 20261225,
             device: "cpu".to_string(),
             dtype: "bf16".to_string(),
@@ -12169,6 +13467,961 @@ mod tests {
             )?,
             0.0
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_unified_zen7_qat_cli_flags_and_grpo_rlvr_subcommand() -> Result<()> {
+        // 1. Unified `recover` command parses BOTH Dec 28 routed-STE flags AND Dec 29
+        //    growth/resume flags PLUS new GRPO-RLVR & `--train-loop-passes` flags.
+        let cli = Cli::try_parse_from([
+            "zen7-qat",
+            "recover",
+            "--student",
+            "/tmp/model",
+            "--sft-jsonl",
+            "/tmp/rollouts.jsonl",
+            "--out-dir",
+            "/tmp/out",
+            "--layers",
+            "16..=39",
+            "--kl-only-layers",
+            "0..=15",
+            "--from-hidden-layer",
+            "16",
+            "--routed",
+            "true",
+            "--routed-layers",
+            "16..=39",
+            "--routed-rank",
+            "8",
+            "--routed-lr",
+            "0.00015",
+            "--routed-max-rel-frob",
+            "0.04",
+            "--routed-ste",
+            "afq2",
+            "--collect-growth-windows",
+            "/tmp/win.json",
+            "--growth-pilot",
+            "/tmp/pilot",
+            "--resume",
+            "true",
+            "--save-every",
+            "25",
+            "--finish-at-step",
+            "100",
+            "--init-adapter",
+            "/tmp/init",
+            "--rlvr-advantage-field",
+            "advantage",
+            "--rlvr-clip-eps",
+            "0.25",
+            "--rlvr-kl-beta",
+            "0.05",
+            "--train-loop-passes",
+            "1",
+            "--loop-mode",
+            "fixed",
+            "--train-loop-weights",
+            "true",
+        ])?;
+        match cli.command {
+            Commands::Recover(r) => {
+                assert_eq!(r.from_hidden_layer, Some(16));
+                assert_eq!(r.kl_only_layers.as_deref(), Some("0..=15"));
+                assert!(r.routed);
+                assert_eq!(r.routed_layers.as_deref(), Some("16..=39"));
+                assert_eq!(r.routed_rank, Some(8));
+                assert_eq!(r.routed_lr, Some(0.00015));
+                assert_eq!(r.routed_max_rel_frob, Some(0.04));
+                assert_eq!(r.routed_ste, "afq2");
+                assert!(r.collect_growth_windows.is_some());
+                assert!(r.growth_pilot.is_some());
+                assert!(r.resume);
+                assert_eq!(r.save_every, 25);
+                assert_eq!(r.finish_at_step, Some(100));
+                assert!(r.init_adapter.is_some());
+                assert_eq!(r.rlvr_advantage_field.as_deref(), Some("advantage"));
+                assert!((r.rlvr_clip_eps - 0.25).abs() < 1e-12);
+                assert!((r.rlvr_kl_beta - 0.05).abs() < 1e-12);
+                assert_eq!(r.train_loop_passes, 1);
+                assert_eq!(r.loop_mode, "fixed");
+                assert!(r.train_loop_weights);
+            }
+            other => bail!("expected Commands::Recover, got {other:?}"),
+        }
+
+        // 2. Dedicated `grpo-rlvr` subcommand with `--train-loop-passes 3 --loop-mode adaptive`.
+        let grpo_cli = Cli::try_parse_from([
+            "zen7-qat",
+            "grpo-rlvr",
+            "--rollouts",
+            "/tmp/scored_grpo.jsonl",
+            "--student",
+            "/tmp/zen7-bf16",
+            "--out-dir",
+            "/tmp/grpo-out",
+            "--train-loop-passes",
+            "3",
+            "--loop-mode",
+            "adaptive",
+        ])?;
+        match grpo_cli.command {
+            Commands::GrpoRlvr(g) => {
+                assert_eq!(g.rollouts, PathBuf::from("/tmp/scored_grpo.jsonl"));
+                assert_eq!(g.advantage_field, "advantage");
+                assert_eq!(g.recover.train_loop_passes, 3);
+                assert_eq!(g.recover.loop_mode, "adaptive");
+                assert!((g.recover.rlvr_clip_eps - DEFAULT_RLVR_CLIP_EPS).abs() < 1e-12);
+                assert!((g.recover.rlvr_kl_beta - DEFAULT_RLVR_KL_BETA).abs() < 1e-12);
+            }
+            other => bail!("expected Commands::GrpoRlvr, got {other:?}"),
+        }
+
+        // 3. `materialize-growth` subcommand still present in unified binary.
+        let mat_cli = Cli::try_parse_from([
+            "zen7-qat",
+            "materialize-growth",
+            "--base",
+            "/tmp/base",
+            "--pilot",
+            "/tmp/pilot",
+            "--trained",
+            "/tmp/trained.safetensors",
+            "--out",
+            "/tmp/out",
+        ])?;
+        assert!(matches!(mat_cli.command, Commands::MaterializeGrowth(_)));
+
+        // 4. Fail-closed validation on `--train-loop-passes` and `--loop-mode`.
+        assert_eq!(validate_train_loop_args(1, "fixed", Some(16))?, LoopMode::Fixed);
+        assert_eq!(validate_train_loop_args(3, "adaptive", None)?, LoopMode::Adaptive);
+        assert_eq!(validate_train_loop_args(MAX_LOOP_PASSES, "fixed", None)?, LoopMode::Fixed);
+        assert!(validate_train_loop_args(0, "fixed", None).is_err());
+        assert!(validate_train_loop_args(MAX_LOOP_PASSES + 1, "fixed", None).is_err());
+        assert!(validate_train_loop_args(3, "fixed", Some(16)).is_err());
+        assert!(validate_train_loop_args(3, "bogus_mode", None).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn test_grpo_rlvr_positive_vs_negative_advantage_gradient_sign_clip_bounds_and_schulman_k3(
+    ) -> Result<()> {
+        use hanzo_ml::IndexOp;
+        let dev = Device::Cpu;
+        let base_logits = Tensor::from_slice(&[0.4f32, -0.2, 1.1, -0.7, 0.0, 0.3], (1, 6), &dev)?;
+        let target_ids = [2u32];
+        let cur_lp = hanzo_nn::ops::log_softmax(&base_logits, D::Minus1)?
+            .i((0, 2))?
+            .to_scalar::<f32>()?;
+
+        // 1. Positive advantage (unclipped on-policy r=1.0): dL/dz_target < 0 so GD increases P(target).
+        let z_pos = Var::from_tensor(&base_logits)?;
+        let (loss_pos, ppo_pos, k3_pos, cf_pos) = grpo_rlvr_token_loss(
+            z_pos.as_tensor(),
+            &target_ids,
+            1.5,
+            Some(&[cur_lp]),
+            Some(&[cur_lp]),
+            0.2,
+            0.04,
+        )?;
+        assert!((ppo_pos - (-1.5)).abs() < 1e-5, "ppo_pos={ppo_pos}");
+        assert!(k3_pos.abs() < 1e-6, "Schulman K3 at identity must be 0, got {k3_pos}");
+        assert_eq!(cf_pos, 0.0);
+        let g_pos = loss_pos.backward()?.get(z_pos.as_tensor()).unwrap().to_vec2::<f32>()?;
+        assert!(
+            g_pos[0][2] < -0.1,
+            "positive advantage must give negative dL/dz_target to reinforce target, got {}",
+            g_pos[0][2]
+        );
+
+        // 2. Negative advantage (unclipped on-policy r=1.0): dL/dz_target > 0 so GD SUPPRESSES P(target).
+        let z_neg = Var::from_tensor(&base_logits)?;
+        let (loss_neg, ppo_neg, k3_neg, cf_neg) = grpo_rlvr_token_loss(
+            z_neg.as_tensor(),
+            &target_ids,
+            -1.5,
+            Some(&[cur_lp]),
+            Some(&[cur_lp]),
+            0.2,
+            0.04,
+        )?;
+        assert!((ppo_neg - 1.5).abs() < 1e-5, "ppo_neg={ppo_neg}");
+        assert!(k3_neg.abs() < 1e-6);
+        assert_eq!(cf_neg, 0.0);
+        let g_neg = loss_neg.backward()?.get(z_neg.as_tensor()).unwrap().to_vec2::<f32>()?;
+        assert!(
+            g_neg[0][2] > 0.1,
+            "negative advantage must give positive dL/dz_target to suppress hallucination, got {}",
+            g_neg[0][2]
+        );
+        // Exact antisymmetry at r = 1.0, ref = cur: g_neg == -g_pos!
+        for j in 0..6 {
+            assert!(
+                (g_pos[0][j] + g_neg[0][j]).abs() < 1e-5,
+                "antisymmetry failed at j={j}: pos={} neg={}",
+                g_pos[0][j],
+                g_neg[0][j]
+            );
+        }
+
+        // 3. Zero advantage produces exact 0.0 PPO gradient (None or all-zero tensor).
+        let z_zero = Var::from_tensor(&base_logits)?;
+        let (loss_zero, ppo_zero, _, _) =
+            grpo_rlvr_token_loss(z_zero.as_tensor(), &target_ids, 0.0, Some(&[cur_lp]), None, 0.2, 0.0)?;
+        assert!(ppo_zero.abs() < 1e-7);
+        if let Some(g_zero) = loss_zero.backward()?.get(z_zero.as_tensor()) {
+            assert!(g_zero.to_vec2::<f32>()?[0].iter().all(|&v| v.abs() < 1e-7));
+        }
+
+        // 4. Positive advantage clipping upper bound: r = exp(0.5) ~= 1.6487 > 1.2 => clipped, exact 0 grad.
+        let z_pos_clip = Var::from_tensor(&base_logits)?;
+        let (loss_pc, ppo_pc, _, cf_pc) = grpo_rlvr_token_loss(
+            z_pos_clip.as_tensor(),
+            &target_ids,
+            1.5,
+            Some(&[cur_lp - 0.5]),
+            None,
+            0.2,
+            0.0,
+        )?;
+        assert_eq!(cf_pc, 1.0);
+        assert!(
+            (ppo_pc - (-1.2 * 1.5)).abs() < 1e-5,
+            "clipped positive loss must equal -(1+eps)*A, got {ppo_pc}"
+        );
+        if let Some(g_pc) = loss_pc.backward()?.get(z_pos_clip.as_tensor()) {
+            let v = g_pc.to_vec2::<f32>()?;
+            assert!(
+                v[0].iter().all(|&x| x.abs() < 1e-7),
+                "clipped positive token must have exact 0.0 gradient, got {:?}",
+                v[0]
+            );
+        }
+
+        // 5. Positive advantage below 1 - eps (r = exp(-0.5) ~= 0.6065 < 0.8): NOT clipped!
+        let z_pos_low = Var::from_tensor(&base_logits)?;
+        let (loss_pl, _, _, cf_pl) = grpo_rlvr_token_loss(
+            z_pos_low.as_tensor(),
+            &target_ids,
+            1.5,
+            Some(&[cur_lp + 0.5]),
+            None,
+            0.2,
+            0.0,
+        )?;
+        assert_eq!(cf_pl, 0.0);
+        let g_pl = loss_pl.backward()?.get(z_pos_low.as_tensor()).unwrap().to_vec2::<f32>()?;
+        assert!(g_pl[0][2] < -0.05);
+
+        // 6. Negative advantage clipping lower bound: r = exp(-0.5) ~= 0.6065 < 0.8 => clipped, exact 0 grad.
+        let z_neg_clip = Var::from_tensor(&base_logits)?;
+        let (loss_nc, ppo_nc, _, cf_nc) = grpo_rlvr_token_loss(
+            z_neg_clip.as_tensor(),
+            &target_ids,
+            -1.5,
+            Some(&[cur_lp + 0.5]),
+            None,
+            0.2,
+            0.0,
+        )?;
+        assert_eq!(cf_nc, 1.0);
+        assert!(
+            (ppo_nc - (0.8 * 1.5)).abs() < 1e-5,
+            "clipped negative loss must equal -(1-eps)*A = +(1-eps)*|A|, got {ppo_nc}"
+        );
+        if let Some(g_nc) = loss_nc.backward()?.get(z_neg_clip.as_tensor()) {
+            let v = g_nc.to_vec2::<f32>()?;
+            assert!(
+                v[0].iter().all(|&x| x.abs() < 1e-7),
+                "clipped negative token must have exact 0.0 gradient, got {:?}",
+                v[0]
+            );
+        }
+
+        // 7. Negative advantage above 1 + eps (r = exp(0.5) ~= 1.6487 > 1.2): NOT clipped (still suppresses)!
+        let z_neg_hi = Var::from_tensor(&base_logits)?;
+        let (loss_nh, _, _, cf_nh) = grpo_rlvr_token_loss(
+            z_neg_hi.as_tensor(),
+            &target_ids,
+            -1.5,
+            Some(&[cur_lp - 0.5]),
+            None,
+            0.2,
+            0.0,
+        )?;
+        assert_eq!(cf_nh, 0.0);
+        let g_nh = loss_nh.backward()?.get(z_neg_hi.as_tensor()).unwrap().to_vec2::<f32>()?;
+        assert!(g_nh[0][2] > 0.1);
+
+        // 8. Schulman K3 KL strictly non-negative and pulls policy back toward pi_ref from both sides.
+        let z_hi = Var::from_tensor(&base_logits)?;
+        let (loss_k3_hi, _, k3_hi, _) = grpo_rlvr_token_loss(
+            z_hi.as_tensor(),
+            &target_ids,
+            0.0,
+            Some(&[cur_lp]),
+            Some(&[cur_lp - 0.4]), // pi_theta > pi_ref => d = -0.4 => K3 = e^-0.4 + 0.4 - 1 > 0
+            0.2,
+            1.0,
+        )?;
+        let expected_k3_hi = (-0.4f64).exp() + 0.4 - 1.0;
+        assert!((k3_hi - expected_k3_hi).abs() < 1e-5 && k3_hi > 0.0);
+        let g_k3_hi = loss_k3_hi.backward()?.get(z_hi.as_tensor()).unwrap().to_vec2::<f32>()?;
+        assert!(
+            g_k3_hi[0][2] > 0.0,
+            "when pi_theta > pi_ref, K3 KL must push log pi_theta DOWN (grad > 0), got {}",
+            g_k3_hi[0][2]
+        );
+
+        let z_lo = Var::from_tensor(&base_logits)?;
+        let (loss_k3_lo, _, k3_lo, _) = grpo_rlvr_token_loss(
+            z_lo.as_tensor(),
+            &target_ids,
+            0.0,
+            Some(&[cur_lp]),
+            Some(&[cur_lp + 0.4]), // pi_theta < pi_ref => d = +0.4 => K3 = e^0.4 - 0.4 - 1 > 0
+            0.2,
+            1.0,
+        )?;
+        let expected_k3_lo = (0.4f64).exp() - 0.4 - 1.0;
+        assert!((k3_lo - expected_k3_lo).abs() < 1e-5 && k3_lo > 0.0);
+        let g_k3_lo = loss_k3_lo.backward()?.get(z_lo.as_tensor()).unwrap().to_vec2::<f32>()?;
+        assert!(
+            g_k3_lo[0][2] < 0.0,
+            "when pi_theta < pi_ref, K3 KL must push log pi_theta UP (grad < 0), got {}",
+            g_k3_lo[0][2]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_grpo_rlvr_full_model_positive_reinforces_negative_suppresses_and_jsonl_loader(
+    ) -> Result<()> {
+        let dev = Device::Cpu;
+        // 1. Verify RLVR JSONL loader handles explicit +/- advantages, old/ref logprobs, AND
+        //    group-relative GRPO normalization fallback `(r - mean) / (std + 1e-8)`.
+        let tmp = tempfile::tempdir()?;
+        let tok_path = tmp.path().join("tokenizer.json");
+        let tok_json = serde_json::json!({
+            "version": "1.0",
+            "model": {
+                "type": "WordLevel",
+                "vocab": {
+                    "<unk>": 0,
+                    "<|im_start|>": 1,
+                    "<|im_end|>": 2,
+                    "<think>": 3,
+                    "</think>": 4,
+                    "system": 5,
+                    "user": 6,
+                    "assistant": 7,
+                    "Reasoning": 8,
+                    "effort": 9,
+                    "is": 10,
+                    "set": 11,
+                    "to": 12,
+                    "off.": 13,
+                    "good": 14,
+                    "bad": 15,
+                    "question": 16
+                },
+                "unk_token": "<unk>"
+            },
+            "pre_tokenizer": { "type": "Whitespace" }
+        });
+        fs::write(&tok_path, serde_json::to_string(&tok_json)?)?;
+        let tok = Tokenizer::from_file(&tok_path).map_err(|e| anyhow::anyhow!("{e}"))?;
+
+        let rlvr_jsonl = tmp.path().join("scored_grpo.jsonl");
+        let lines = [
+            serde_json::json!({
+                "prompt_id": "q1",
+                "group_id": "g1",
+                "candidate_id": "c_pos",
+                "prompt": "question",
+                "completion": "good",
+                "reward": 1.0,
+                "advantage": 1.25,
+                "old_logprobs": [-1.5, -0.5],
+                "ref_logprobs": [-1.4, -0.4]
+            })
+            .to_string(),
+            serde_json::json!({
+                "prompt_id": "q1",
+                "group_id": "g1",
+                "candidate_id": "c_neg",
+                "prompt": "question",
+                "completion": "bad",
+                "reward": -1.0,
+                "advantage": -1.25,
+                "old_logprobs": [-1.2, -0.3],
+                "ref_logprobs": [-1.1, -0.2]
+            })
+            .to_string(),
+            // Group-normalization fallback rows (no `advantage` field; normalized within `g2`).
+            serde_json::json!({
+                "group_id": "g2",
+                "candidate_id": "g2_win",
+                "prompt": "question",
+                "completion": "good",
+                "reward": 1.0
+            })
+            .to_string(),
+            serde_json::json!({
+                "group_id": "g2",
+                "candidate_id": "g2_fail",
+                "prompt": "question",
+                "completion": "bad",
+                "reward": 0.0
+            })
+            .to_string(),
+        ];
+        fs::write(&rlvr_jsonl, lines.join("\n"))?;
+        let loaded = load_sft_jsonl_examples_with_rlvr(
+            &rlvr_jsonl,
+            &tok,
+            2,
+            128,
+            Some("advantage"),
+            true,
+        )?;
+        assert_eq!(loaded.len(), 4);
+        assert!((loaded[0].rlvr.as_ref().unwrap().advantage - 1.25).abs() < 1e-6);
+        assert!((loaded[1].rlvr.as_ref().unwrap().advantage - (-1.25)).abs() < 1e-6);
+        assert!(loaded[0].rlvr.as_ref().unwrap().old_logprobs.is_some());
+        assert!(loaded[0].rlvr.as_ref().unwrap().ref_logprobs.is_some());
+        let g2_win = loaded[2].rlvr.as_ref().unwrap().advantage;
+        let g2_fail = loaded[3].rlvr.as_ref().unwrap().advantage;
+        assert!(g2_win > 0.99 && g2_fail < -0.99 && (g2_win + g2_fail).abs() < 1e-5);
+
+        // 2. Real multi-layer Zen 7 model: verify positive advantage increases completion
+        //    log-prob while negative advantage strictly DECREASES completion log-prob.
+        let mean_target_lp = |model: &ModelWeights, ex: &LoadedTeacherExample| -> Result<f64> {
+            let logits = forward_example_logits(model, ex, &dev)?;
+            let pos_t = Tensor::new(ex.target_positions.as_slice(), &dev)?;
+            let picked = logits
+                .squeeze(0)?
+                .to_dtype(DType::F32)?
+                .index_select(&pos_t, 0)?;
+            let lp = hanzo_nn::ops::log_softmax(&picked, D::Minus1)?;
+            let ids_col = Tensor::new(ex.target_ids.as_slice(), &dev)?.unsqueeze(1)?;
+            let vals = lp.gather(&ids_col, 1)?.squeeze(1)?.to_vec1::<f32>()?;
+            Ok(vals.iter().map(|&v| v as f64).sum::<f64>() / (vals.len() as f64))
+        };
+
+        let make_rlvr_example = |adv: f32| -> LoadedTeacherExample {
+            let ids = vec![1u32, 5, 9, 3, 7, 2];
+            let prompt_len = 3usize;
+            let learned_len = ids.len() - prompt_len;
+            let mut learn = vec![false; ids.len()];
+            for f in learn.iter_mut().skip(prompt_len) {
+                *f = true;
+            }
+            let target_positions: Vec<u32> =
+                (prompt_len..ids.len()).map(|t| (t - 1) as u32).collect();
+            let target_ids: Vec<u32> = ids[prompt_len..].to_vec();
+            LoadedTeacherExample {
+                meta: CachedExampleMeta {
+                    index: 0,
+                    id: format!("rlvr_{adv}"),
+                    category: "rlvr".into(),
+                    prompt: "p".into(),
+                    completion: "c".into(),
+                    ids: ids.clone(),
+                    prompt_len,
+                    learned_len,
+                    top_k: 0,
+                    topk_ids_key: String::new(),
+                    topk_log_probs_key: String::new(),
+                    hidden_key: None,
+                    use_kl: false,
+                    kl_lock: false,
+                },
+                example: Example { ids, learn },
+                target_positions,
+                target_ids,
+                topk_ids: Vec::new(),
+                topk_log_probs: Vec::new(),
+                top_k: 0,
+                hidden_state: None,
+                hidden_mmap: None,
+                hidden_key: None,
+                rlvr: Some(RlvrExampleData {
+                    advantage: adv,
+                    old_logprobs: None,
+                    ref_logprobs: None,
+                }),
+            }
+        };
+
+        let run_rlvr_polarity = |adv: f32| -> Result<(f64, f64)> {
+            let spec = LoraSpec {
+                rank: 2,
+                alpha: 4.0,
+                layers: 0..=3,
+                attention: true,
+                shared: true,
+                routed: false,
+            };
+            let train = Training::new(spec, tiny_config().text().num_experts, dev.clone())
+                .with_linear_attn_out(true);
+            let (student, _, _sdir) = train.load(|| tiny_model(&dev, DType::F32))?;
+            let adapter = train.adapter();
+            let mut exs = vec![make_rlvr_example(adv)];
+            assert_eq!(populate_missing_rlvr_ref_logprobs(&student, &mut exs, &dev)?, 1);
+
+            let lp_before = mean_target_lp(&student, &exs[0])?;
+            let sched = Schedule {
+                peak: 5e-3,
+                floor: 5e-3,
+                warmup: 1,
+                total: 4,
+            };
+            let cfg = QatLoopConfig {
+                steps: 4,
+                batch_size: 1,
+                dense_schedule: sched,
+                routed_schedule: sched,
+                weight_decay: 0.0,
+                clip: 1.0,
+                ce_weight: 0.0,
+                kl_beta: 0.0,
+                kl_temp: 1.0,
+                max_rel_frob: 0.0,
+                routed_max_rel_frob: 0.0,
+                kl_only_layers: None,
+                checkpoint: true,
+                seed: 7,
+            };
+            let extras = QatRunExtras {
+                head_chunk_tokens: 2,
+                rlvr: RlvrLossConfig {
+                    clip_eps: 0.2,
+                    kl_beta: 0.01,
+                },
+                ..Default::default()
+            };
+            let _m = run_qat_training_loop_with_extras(
+                &student,
+                &adapter,
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                &exs,
+                &cfg,
+                &extras,
+            )?;
+            let lp_after = mean_target_lp(&student, &exs[0])?;
+            Ok((lp_before, lp_after))
+        };
+
+        let (pos_before, pos_after) = run_rlvr_polarity(1.5)?;
+        let (neg_before, neg_after) = run_rlvr_polarity(-1.5)?;
+        assert!(
+            pos_after > pos_before + 1e-3,
+            "positive advantage must reinforce completion log-prob: before={pos_before} after={pos_after}"
+        );
+        assert!(
+            neg_after < neg_before - 1e-3,
+            "negative advantage must actively suppress completion log-prob: before={neg_before} after={neg_after}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_train_loop_passes_zero_overhead_and_multipass_bptt_step_invariants() -> Result<()> {
+        use crate::models::zen7_loop::{tests as loop_fixture, Shape as LoopShape, Zen7Loop};
+
+        let dev = Device::Cpu;
+        // Build a real tiny 4-layer Zen 7 safetensors checkpoint directory carrying a valid
+        // `zen7_loop` block + `zen7_loop_weights.safetensors` over core span `2..4` (3 passes).
+        let (_tmp_m, _n_exp, ckpt_dir) = tiny_model(&dev, DType::F32)?;
+        let mut cfg = tiny_config();
+        let mut lc = loop_fixture::cfg(3, (2, 4), &[3]);
+        lc.pass_bias_shape = vec![2, 2, cfg.text().num_experts];
+        let shape = LoopShape {
+            streams: cfg.text().hc_count,
+            hidden: cfg.text().hidden_size,
+            layers: cfg.text().num_hidden_layers,
+            experts: cfg.text().num_experts,
+        };
+        let loop_bytes = loop_fixture::file(&lc, &shape, false);
+        fs::write(ckpt_dir.path().join(&lc.weights_file), &loop_bytes)?;
+        cfg.zen7_loop = Some(lc.clone());
+        fs::write(
+            ckpt_dir.path().join("config.json"),
+            serde_json::to_string_pretty(&cfg)?,
+        )?;
+
+        // 1. Default `--train-loop-passes 1`: zero loop overhead even when loop sidecar exists.
+        let (mut m_single, _, _) =
+            load_zen7_model_from_layer_with_loop_passes(ckpt_dir.path(), None, &dev, DType::F32, 0, 1)?;
+        assert_eq!(m_single.active_loop_passes(), 1);
+        assert!(m_single.loop_sha256().is_none());
+        assert!(m_single.enable_loop_training_vars()?.is_empty());
+
+        // 2. Multi-pass `--train-loop-passes 3`: loads `zen7_loop_weights.safetensors`, enables
+        //    trainable loop `Var`s, executes 3 recurrent passes per step with BPTT into BOTH
+        //    adapter and loop weights, and exports a valid reloadable `zen7_loop_weights.safetensors`.
+        let spec = LoraSpec {
+            rank: 2,
+            alpha: 4.0,
+            layers: 2..=3,
+            attention: true,
+            shared: true,
+            routed: false,
+        };
+        let train = Training::new(spec, cfg.text().num_experts, dev.clone())
+            .with_linear_attn_out(true);
+        let (mut m_loop, _, _) = train.load(|| {
+            load_zen7_model_from_layer_with_loop_passes(
+                ckpt_dir.path(),
+                None,
+                &dev,
+                DType::F32,
+                0,
+                3,
+            )
+        })?;
+        assert_eq!(m_loop.active_loop_passes(), 3);
+        let orig_sha = m_loop
+            .loop_sha256()
+            .expect("looped model must report loop sha256")
+            .to_string();
+        let loop_vars = m_loop.enable_loop_training_vars()?;
+        assert!(!loop_vars.is_empty(), "enable_loop_training_vars must expose trainable loop vars");
+        let loop_before: Vec<Vec<f32>> = loop_vars
+            .iter()
+            .map(|(_, v)| v.as_tensor().flatten_all().unwrap().to_vec1::<f32>().unwrap())
+            .collect();
+
+        let adapter = train.adapter();
+        let ids = vec![1u32, 5, 9, 3, 7, 2];
+        let prompt_len = 3usize;
+        let mut learn = vec![false; ids.len()];
+        for f in learn.iter_mut().skip(prompt_len) {
+            *f = true;
+        }
+        let ex = LoadedTeacherExample {
+            meta: CachedExampleMeta {
+                index: 0,
+                id: "loop_ex".into(),
+                category: "loop".into(),
+                prompt: "p".into(),
+                completion: "c".into(),
+                ids: ids.clone(),
+                prompt_len,
+                learned_len: ids.len() - prompt_len,
+                top_k: 0,
+                topk_ids_key: String::new(),
+                topk_log_probs_key: String::new(),
+                hidden_key: None,
+                use_kl: false,
+                kl_lock: false,
+            },
+            example: Example { ids, learn },
+            target_positions: vec![2, 3, 4],
+            target_ids: vec![3, 7, 2],
+            topk_ids: Vec::new(),
+            topk_log_probs: Vec::new(),
+            top_k: 0,
+            hidden_state: None,
+            hidden_mmap: None,
+            hidden_key: None,
+            rlvr: None,
+        };
+        let sched = Schedule {
+            peak: 1e-2,
+            floor: 1e-2,
+            warmup: 1,
+            total: 3,
+        };
+        let loop_cfg = QatLoopConfig {
+            steps: 3,
+            batch_size: 1,
+            dense_schedule: sched,
+            routed_schedule: sched,
+            weight_decay: 0.0,
+            clip: 1.0,
+            ce_weight: 1.0,
+            kl_beta: 0.0,
+            kl_temp: 1.0,
+            max_rel_frob: 0.0,
+            routed_max_rel_frob: 0.0,
+            kl_only_layers: None,
+            checkpoint: true, // automatically uses unrolled looped BPTT when loop_passes > 1
+            seed: 42,
+        };
+        let extras = QatRunExtras {
+            head_chunk_tokens: 4,
+            loop_vars: &loop_vars,
+            loop_passes: 3,
+            loop_mode: LoopMode::Fixed,
+            ..Default::default()
+        };
+        let metrics = run_qat_training_loop_with_extras(
+            &m_loop,
+            &adapter,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &[ex],
+            &loop_cfg,
+            &extras,
+        )?;
+        assert_eq!(metrics.steps, 3);
+        assert!(
+            (metrics.mean_loop_passes_executed - 3.0).abs() < 1e-9,
+            "expected 3.0 loop passes executed, got {}",
+            metrics.mean_loop_passes_executed
+        );
+        assert!(
+            metrics.final_total_loss < metrics.initial_total_loss,
+            "3-pass looped training loss must decrease: init={} final={}",
+            metrics.initial_total_loss,
+            metrics.final_total_loss
+        );
+
+        let changed_loop_vars = loop_vars
+            .iter()
+            .zip(&loop_before)
+            .filter(|((_, v), before)| {
+                let after = v.as_tensor().flatten_all().unwrap().to_vec1::<f32>().unwrap();
+                after
+                    .iter()
+                    .zip(before.iter())
+                    .any(|(a, b)| (a - b).abs() > 1e-6)
+            })
+            .count();
+        assert!(
+            changed_loop_vars > 0,
+            "multi-pass BPTT must update zen7_loop_weights.safetensors parameters"
+        );
+
+        // Export updated `zen7_loop_weights.safetensors` and verify fresh `Zen7Loop::load` succeeds.
+        let out_loop_path = ckpt_dir.path().join("trained_zen7_loop_weights.safetensors");
+        let new_sha = m_loop
+            .save_loop_weights(&out_loop_path)?
+            .expect("looped model must export updated loop weights");
+        assert_ne!(new_sha, orig_sha, "trained loop weights SHA-256 must update");
+        let mut reload_lc = lc;
+        reload_lc.sha256 = Some(new_sha.clone());
+        let reloaded = Zen7Loop::load(&out_loop_path, &reload_lc, shape, &dev)?;
+        assert_eq!(reloaded.sha256(), new_sha);
+        Ok(())
+    }
+
+    #[test]
+    fn test_unified_qat_pause_and_resume_exact_parity() -> Result<()> {
+        let dev = Device::Cpu;
+        let ids = vec![1u32, 5, 9, 3, 7, 2];
+        let prompt_len = 3usize;
+        let mut learn = vec![false; ids.len()];
+        for f in learn.iter_mut().skip(prompt_len) {
+            *f = true;
+        }
+        let exs = vec![
+            LoadedTeacherExample {
+                meta: CachedExampleMeta {
+                    index: 0,
+                    id: "r0".into(),
+                    category: "sft".into(),
+                    prompt: "p".into(),
+                    completion: "c".into(),
+                    ids: ids.clone(),
+                    prompt_len,
+                    learned_len: ids.len() - prompt_len,
+                    top_k: 0,
+                    topk_ids_key: String::new(),
+                    topk_log_probs_key: String::new(),
+                    hidden_key: None,
+                    use_kl: false,
+                    kl_lock: false,
+                },
+                example: Example {
+                    ids: ids.clone(),
+                    learn: learn.clone(),
+                },
+                target_positions: vec![2, 3, 4],
+                target_ids: vec![3, 7, 2],
+                topk_ids: Vec::new(),
+                topk_log_probs: Vec::new(),
+                top_k: 0,
+                hidden_state: None,
+                hidden_mmap: None,
+                hidden_key: None,
+                rlvr: None,
+            },
+            LoadedTeacherExample {
+                meta: CachedExampleMeta {
+                    index: 1,
+                    id: "r1".into(),
+                    category: "sft".into(),
+                    prompt: "p2".into(),
+                    completion: "c2".into(),
+                    ids: vec![2, 6, 4, 8, 1, 5],
+                    prompt_len,
+                    learned_len: 3,
+                    top_k: 0,
+                    topk_ids_key: String::new(),
+                    topk_log_probs_key: String::new(),
+                    hidden_key: None,
+                    use_kl: false,
+                    kl_lock: false,
+                },
+                example: Example {
+                    ids: vec![2, 6, 4, 8, 1, 5],
+                    learn,
+                },
+                target_positions: vec![2, 3, 4],
+                target_ids: vec![8, 1, 5],
+                topk_ids: Vec::new(),
+                topk_log_probs: Vec::new(),
+                top_k: 0,
+                hidden_state: None,
+                hidden_mmap: None,
+                hidden_key: None,
+                rlvr: None,
+            },
+        ];
+
+        let make_student = || -> Result<(ModelWeights, Adapter, tempfile::TempDir)> {
+            let spec = LoraSpec {
+                rank: 2,
+                alpha: 4.0,
+                layers: 2..=3,
+                attention: true,
+                shared: true,
+                routed: false,
+            };
+            let train = Training::new(spec, tiny_config().text().num_experts, dev.clone())
+                .with_linear_attn_out(true);
+            let (m, _, d) = train.load(|| tiny_model(&dev, DType::F32))?;
+            Ok((m, train.adapter(), d))
+        };
+        let sched = Schedule {
+            peak: 3e-3,
+            floor: 1e-3,
+            warmup: 1,
+            total: 3,
+        };
+        let cfg = QatLoopConfig {
+            steps: 3,
+            batch_size: 2,
+            dense_schedule: sched,
+            routed_schedule: sched,
+            weight_decay: 0.01,
+            clip: 1.0,
+            ce_weight: 1.0,
+            kl_beta: 0.0,
+            kl_temp: 1.0,
+            max_rel_frob: 0.0,
+            routed_max_rel_frob: 0.0,
+            kl_only_layers: None,
+            checkpoint: false,
+            seed: 99,
+        };
+
+        // Snapshot initial weights so both uninterrupted & paused/resumed start identically.
+        let (m_full, a_full, _d1) = make_student()?;
+        let (m_pause, a_pause, _d2) = make_student()?;
+        let (m_res, a_res, _d3) = make_student()?;
+        for (k, f_src) in &a_full.modules {
+            a_pause.modules[k].a.set(f_src.a.as_tensor())?;
+            a_pause.modules[k].b.set(f_src.b.as_tensor())?;
+            a_res.modules[k].a.set(f_src.a.as_tensor())?;
+            a_res.modules[k].b.set(f_src.b.as_tensor())?;
+        }
+
+        let m_unint = run_qat_training_loop_with_extras(
+            &m_full,
+            &a_full,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &exs,
+            &cfg,
+            &QatRunExtras::default(),
+        )?;
+
+        let ckpt_tmp = tempfile::tempdir()?;
+        let fp = QatCheckpointFingerprint {
+            layers: "2..=3".into(),
+            from_hidden_layer: None,
+            rank: 2,
+            alpha_bits: 4.0f64.to_bits(),
+            attention: true,
+            shared: true,
+            linear_attn_out: true,
+            moe_gate: false,
+            routed: false,
+            batch_size: 2,
+            steps: 3,
+            num_examples: exs.len(),
+            seed: 99,
+            train_loop_passes: 1,
+        };
+        let opts_pause = QatCheckpointOpts {
+            checkpoint_dir: ckpt_tmp.path().join("ckpt"),
+            save_every: 0,
+            resume: false,
+            fingerprint: fp.clone(),
+            base_label: "tiny".into(),
+            finish_at_step: None,
+        };
+        let stop_flag = AtomicBool::new(true);
+        let pause_err = run_qat_training_loop_with_extras(
+            &m_pause,
+            &a_pause,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &exs,
+            &cfg,
+            &QatRunExtras {
+                checkpoint_opts: Some(&opts_pause),
+                external_stop: Some(&stop_flag),
+                ..Default::default()
+            },
+        )
+        .expect_err("stop_flag must trigger clean pause");
+        let paused = pause_err
+            .downcast_ref::<QatPausedError>()
+            .expect("error must be QatPausedError");
+        assert_eq!(paused.step_completed, 1);
+
+        let opts_resume = QatCheckpointOpts {
+            resume: true,
+            ..opts_pause
+        };
+        let m_resumed = run_qat_training_loop_with_extras(
+            &m_res,
+            &a_res,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &exs,
+            &cfg,
+            &QatRunExtras {
+                checkpoint_opts: Some(&opts_resume),
+                ..Default::default()
+            },
+        )?;
+
+        assert!((m_unint.final_total_loss - m_resumed.final_total_loss).abs() < 1e-6);
+        for (key, f_full) in &a_full.modules {
+            let f_res = &a_res.modules[key];
+            let da = (f_full.a.as_tensor() - f_res.a.as_tensor())?
+                .abs()?
+                .max_all()?
+                .to_scalar::<f32>()?;
+            let db = (f_full.b.as_tensor() - f_res.b.as_tensor())?
+                .abs()?
+                .max_all()?
+                .to_scalar::<f32>()?;
+            assert!(
+                da < 1e-6 && db < 1e-6,
+                "resume parity drift on {key}: da={da} db={db}"
+            );
+        }
         Ok(())
     }
 }
