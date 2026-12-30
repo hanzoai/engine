@@ -34,6 +34,9 @@ fn qwen35_config_resolves_27b_and_9b_hadamard_blocks() {
 
 #[test]
 fn qwen35_decode_mrope_position_ids_tracks_device_rope_positions() -> Result<()> {
+    #[cfg(not(any(feature = "cuda", feature = "metal")))]
+    let devices = vec![Device::Cpu];
+    #[cfg(any(feature = "cuda", feature = "metal"))]
     let mut devices = vec![Device::Cpu];
     #[cfg(feature = "cuda")]
     if let Ok(cuda_dev) = Device::new_cuda(0) {

@@ -719,7 +719,7 @@ mod tests {
             let yd = dense_ref(&x, [&dg, &du, &dd], &ids, &wts)?;
             let yo = dense_ref(&x, [&gw, &uw, &dw], &ids, &wts)?;
             assert!(cos(&f32v(&bank.forward(&x, &ids, &wts)?)?, &yo) > 0.94);
-            for (dt, ct, mt) in [
+            for (dt, ct, _mt) in [
                 (DType::F32, 1e-4, 1e-3),
                 (DType::F16, 1e-2, 1e-2),
                 (DType::BF16, 2e-2, 1e-2),

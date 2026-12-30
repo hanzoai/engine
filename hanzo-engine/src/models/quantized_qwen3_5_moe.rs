@@ -2101,6 +2101,8 @@ impl FusedMoe {
             norm_topk_prob: true,
             num_experts_per_tok,
             layer: 0,
+            hidden_size: 0,
+            moe_intermediate_size: 0,
             router_dtype,
             gate_exps_had: None,
             up_exps_had: None,
@@ -2108,6 +2110,9 @@ impl FusedMoe {
             shexp_gate_had: None,
             shexp_up_had: None,
             shexp_down_had: None,
+            has_growth_hooks: std::sync::atomic::AtomicBool::new(false),
+            growth_sidecar: std::sync::Mutex::new(None),
+            growth_observer: std::sync::Mutex::new(None),
         }
     }
 

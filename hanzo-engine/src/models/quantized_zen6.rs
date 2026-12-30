@@ -881,6 +881,153 @@ impl ModelWeights {
         )
     }
 
+    /// [`Self::new`] loading ONLY decoder layers `start_layer..num_hidden_layers` plus the final
+    /// hyper-connection mixer and `lm_head`. When `start_layer > 0`, `embed_tokens`, the Layer-2
+    /// PLE n-gram table, and frozen layers `0..start_layer` are NEVER loaded from disk or RAM.
+    /// Forward/backward runs via [`Self::forward_train_from_hidden`] and
+    /// [`Self::checkpointed_grads_from_hidden`] consuming cached `H_{start_layer - 1}`.
+    #[allow(private_interfaces)]
+    pub fn new_from_layer(
+        cfg: &crate::models::zen6::Config,
+        vb: ShardedVarBuilder,
+        weights: &[std::path::PathBuf],
+        mapper: Box<dyn DeviceMapper + Send + Sync>,
+        attention_mechanism: AttentionImplementation,
+        dtype: DType,
+        start_layer: usize,
+    ) -> Result<Self> {
+        let limits = if start_layer == 0 {
+            resolve_pass_limits(has_loop_weights(cfg, weights)?)?
+        } else {
+            Limits { default: 1, max: 1 }
+        };
+        Self::with_limits_and_adapter_layers_range(
+            cfg,
+            vb,
+            weights,
+            mapper,
+            attention_mechanism,
+            dtype,
+            limits,
+            &[],
+            start_layer,
+            None,
+            true,
+            false,
+        )
+    }
+
+    /// [`Self::new_from_layer`] with explicit recurrent loop pass count (`1` disables looping with
+    /// zero overhead even if the checkpoint ships `zen7_loop_weights.safetensors`; `2..=9` loads
+    /// `zen7_loop_weights.safetensors` and allocates per-pass cache banks for `train_loop_passes`).
+    #[allow(private_interfaces, clippy::too_many_arguments)]
+    pub fn new_from_layer_with_loop_passes(
+        cfg: &crate::models::zen7_config::Config,
+        vb: ShardedVarBuilder,
+        weights: &[std::path::PathBuf],
+        mapper: Box<dyn DeviceMapper + Send + Sync>,
+        attention_mechanism: AttentionImplementation,
+        dtype: DType,
+        start_layer: usize,
+        train_loop_passes: usize,
+    ) -> Result<Self> {
+        if train_loop_passes == 0 || train_loop_passes > crate::models::zen7_loop::MAX_LOOP_PASSES {
+            hanzo_ml::bail!(
+                "train_loop_passes={train_loop_passes} outside 1..={}",
+                crate::models::zen7_loop::MAX_LOOP_PASSES
+            );
+        }
+        if train_loop_passes > 1 && start_layer > 0 {
+            hanzo_ml::bail!(
+                "train_loop_passes={train_loop_passes} requires full model (start_layer=0, got {start_layer})"
+            );
+        }
+        let limits = Limits {
+            default: train_loop_passes,
+            max: train_loop_passes,
+        };
+        Self::with_limits_and_adapter_layers_range(
+            cfg,
+            vb,
+            weights,
+            mapper,
+            attention_mechanism,
+            dtype,
+            limits,
+            &[],
+            start_layer,
+            None,
+            true,
+            false,
+        )
+    }
+
+    /// [`Self::new`] loading ONLY `embed_tokens` + on-demand PLE (`HANZO_PLE_NO_PREFAULT=1`
+    /// semantics via [`crate::models::ngram::PleNoPrefaultGuard`]) + prefix decoder layers
+    /// `0..=end_layer_inclusive`. Suffix layers `(end_layer_inclusive + 1)..num_hidden_layers`,
+    /// `hyper_connection_mixer`, and `lm_head` are NEVER read or allocated.
+    /// Forward runs via [`Self::forward_prefix_to_hidden`] returning exact flushed 4-stream `H_L`.
+    #[allow(private_interfaces)]
+    pub fn new_prefix_layers(
+        cfg: &crate::models::zen7_config::Config,
+        vb: ShardedVarBuilder,
+        weights: &[std::path::PathBuf],
+        mapper: Box<dyn DeviceMapper + Send + Sync>,
+        attention_mechanism: AttentionImplementation,
+        dtype: DType,
+        end_layer_inclusive: usize,
+    ) -> Result<Self> {
+        let _ple_guard = crate::models::ngram::PleNoPrefaultGuard::enter();
+        Self::with_limits_and_adapter_layers_range(
+            cfg,
+            vb,
+            weights,
+            mapper,
+            attention_mechanism,
+            dtype,
+            Limits { default: 1, max: 1 },
+            &[],
+            0,
+            Some(end_layer_inclusive),
+            false,
+            false,
+        )
+    }
+
+    /// [`Self::new`] loading ONLY decoder layers in `layer_range` (`start..=end`), optionally
+    /// loading the final `hyper_connection_mixer` + `lm_head` when `load_head` is `true`.
+    /// Supports arbitrary contiguous chunk boundaries (including chunks ending before or starting
+    /// at the PLE n-gram layer) for low-memory multi-chunk streaming teacher capture.
+    #[allow(private_interfaces, clippy::too_many_arguments)]
+    pub fn new_layer_range(
+        cfg: &crate::models::zen7_config::Config,
+        vb: ShardedVarBuilder,
+        weights: &[std::path::PathBuf],
+        mapper: Box<dyn DeviceMapper + Send + Sync>,
+        attention_mechanism: AttentionImplementation,
+        dtype: DType,
+        layer_range: std::ops::RangeInclusive<usize>,
+        load_head: bool,
+    ) -> Result<Self> {
+        let start_layer = *layer_range.start();
+        let end_layer_inclusive = *layer_range.end();
+        let _ple_guard = (!load_head).then(crate::models::ngram::PleNoPrefaultGuard::enter);
+        Self::with_limits_and_adapter_layers_range(
+            cfg,
+            vb,
+            weights,
+            mapper,
+            attention_mechanism,
+            dtype,
+            Limits { default: 1, max: 1 },
+            &[],
+            start_layer,
+            Some(end_layer_inclusive),
+            load_head,
+            true,
+        )
+    }
+
     /// [`Self::new`] keeping 3-bank `Banks::Quant` on any layer covered by `adapter_layers` (so
     /// SwitchLinear MoE LoRA deltas apply cleanly on NVFP4) while keeping `Banks::Nvfp4Fused` on
     /// all unadapted layers.
@@ -2083,6 +2230,29 @@ impl ModelWeights {
         self.looped.as_ref().map(|l| l.limits)
     }
 
+    /// Active default recurrent loop pass count (`1` when unlooped / single-pass).
+    pub fn active_loop_passes(&self) -> usize {
+        self.looped.as_ref().map_or(1, |l| l.limits.default)
+    }
+
+    /// Promote attached `Zen7Loop` weights into differentiable `F32` [`hanzo_ml::Var`]s for
+    /// recurrent-pass training. Returns an empty list with zero overhead when single-pass.
+    pub fn enable_loop_training_vars(&mut self) -> Result<Vec<(String, hanzo_ml::Var)>> {
+        match self.looped.as_mut() {
+            Some(lp) => lp.mixer.enable_training_vars(),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// Export attached `Zen7Loop` weights to `path` (`zen7_loop_weights.safetensors`), returning
+    /// the new SHA-256 hex digest, or `Ok(None)` when single-pass.
+    pub fn save_loop_weights(&self, path: &std::path::Path) -> Result<Option<String>> {
+        match self.looped.as_ref() {
+            Some(lp) => lp.mixer.save_safetensors(path).map(Some),
+            None => Ok(None),
+        }
+    }
+
     /// Discover and attach a sibling `zen7_loop_weights.safetensors` sidecar from `dir` using the
     /// active server/env pass limits (`pass_limits()`).
     ///
@@ -2849,6 +3019,527 @@ impl ModelWeights {
     /// Logits `[1, seq, vocab]` for every position of one sequence from a clean state, for training.
     pub fn forward_train(&self, input_ids: &Tensor) -> Result<Tensor> {
         self.forward_train_with_ple_rows(input_ids, None)
+    }
+
+    /// Differentiable training forward executing an explicit recurrent pass count `passes`
+    /// (`1` = stock single pass; `2..=max_passes` = looped span with full BPTT across passes).
+    pub fn forward_train_with_passes(&self, input_ids: &Tensor, passes: usize) -> Result<Tensor> {
+        let seq = input_ids.dim(1)?;
+        self.reset_single_slot_cache()?;
+        self.forward_inner(
+            input_ids,
+            &[vec![]],
+            None,
+            &[0],
+            vec![(0, seq)],
+            None,
+            false,
+            &[],
+            &[],
+            &[passes],
+            &[],
+            &[],
+            &[],
+        )
+    }
+
+    /// Run a full [`Self::forward_train`] pass and also capture the flushed post-layer residual
+    /// streams `H_L` (`[1, seq, streams, hidden]`) immediately after physical layer `capture_layer`
+    /// (which is the exact input to layer `capture_layer + 1`).
+    pub fn forward_train_capturing_hidden(
+        &self,
+        input_ids: &Tensor,
+        capture_layer: usize,
+    ) -> Result<(Tensor, Tensor)> {
+        if self.start_layer != 0 {
+            hanzo_ml::bail!(
+                "forward_train_capturing_hidden requires a full model (start_layer=0, got {})",
+                self.start_layer
+            );
+        }
+        if capture_layer >= self.layers.len() {
+            hanzo_ml::bail!(
+                "capture_layer={capture_layer} out of range for {} layers",
+                self.layers.len()
+            );
+        }
+        *self
+            .capture_post_layer_hidden
+            .lock()
+            .expect("capture_post_layer_hidden") = Some((capture_layer, None));
+        let logits_res = self.forward_train(input_ids);
+        let captured = self
+            .capture_post_layer_hidden
+            .lock()
+            .expect("capture_post_layer_hidden")
+            .take()
+            .and_then(|(_, slot)| slot);
+        let logits = logits_res?;
+        let hidden = captured.ok_or_else(|| {
+            hanzo_ml::Error::msg(format!(
+                "forward_train_capturing_hidden did not capture post-layer hidden state at layer {capture_layer}"
+            ))
+        })?;
+        Ok((logits, hidden))
+    }
+
+    /// Run ONLY the loaded prefix layers (`0..=self.end_layer()`) from token IDs `[1, seq]` and
+    /// return the exact flushed post-layer residual streams `H_L` (`[1, seq, streams, hidden]`)
+    /// without evaluating `hyper_connection_mixer` or `lm_head`.
+    ///
+    /// Bit-exact with the `H_L` captured by [`Self::forward_train_capturing_hidden`], enabling
+    /// 2-stage low-memory streaming teacher capture (`~37 GiB` Pass 1 + `~26 GiB` Pass 2 on 40L
+    /// BF16 Zen 7 with `L=23`).
+    pub fn forward_prefix_to_hidden(&self, input_ids: &Tensor) -> Result<Tensor> {
+        if self.start_layer != 0 {
+            hanzo_ml::bail!(
+                "forward_prefix_to_hidden requires a prefix/full model starting at layer 0 (got start_layer={})",
+                self.start_layer
+            );
+        }
+        let (b_sz, _) = input_ids.dims2()?;
+        if b_sz != 1 {
+            hanzo_ml::bail!(
+                "forward_prefix_to_hidden expects batch size 1, got {b_sz}"
+            );
+        }
+        self.reset_single_slot_cache()?;
+        match self.forward_single_chunk(
+            input_ids,
+            &[vec![]],
+            None,
+            None,
+            None,
+            &[0],
+            None,
+            false,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            ChunkLogitRequest::HiddenOnly,
+        )? {
+            ChunkLogitOutput::Hidden(h) => Ok(h),
+            ChunkLogitOutput::Full(_)
+            | ChunkLogitOutput::Skipped
+            | ChunkLogitOutput::PerBatch(_) => {
+                hanzo_ml::bail!("unexpected chunk logit mode in forward_prefix_to_hidden")
+            }
+        }
+    }
+
+    /// Run ONLY the loaded chunk layers (`self.start_layer..=self.end_layer()`) starting from
+    /// flushed 4-stream `hidden_states` (`[1, seq, streams, hidden]`, exact output of layer
+    /// `self.start_layer - 1`) and return the exact flushed post-layer residual streams
+    /// `H_{self.end_layer()}` without evaluating `hyper_connection_mixer` or `lm_head`.
+    ///
+    /// When this chunk contains the PLE n-gram layer (`self.has_ple_layer()`), `input_ids`
+    /// (`[1, seq]`) MUST be provided so the exact n-gram embeddings are gathered for that layer.
+    pub fn forward_hidden_to_hidden(
+        &self,
+        hidden_states: &Tensor,
+        input_ids: Option<&Tensor>,
+    ) -> Result<Tensor> {
+        let (b_sz, seq_len, streams, _) = hidden_states.dims4()?;
+        if b_sz != 1 {
+            hanzo_ml::bail!(
+                "forward_hidden_to_hidden expects batch size 1, got {b_sz}"
+            );
+        }
+        if streams != self.streams {
+            hanzo_ml::bail!(
+                "forward_hidden_to_hidden expects {} streams, got {streams}",
+                self.streams
+            );
+        }
+        if self.has_ple_layer() && input_ids.is_none() {
+            hanzo_ml::bail!(
+                "forward_hidden_to_hidden on chunk {}..={} containing PLE layer requires input_ids",
+                self.start_layer,
+                self.end_layer()
+            );
+        }
+        let dummy_ids;
+        let ids_t = match input_ids {
+            Some(ids) => {
+                let (ib, iseq) = ids.dims2()?;
+                if ib != b_sz || iseq != seq_len {
+                    hanzo_ml::bail!(
+                        "forward_hidden_to_hidden input_ids shape ({ib}, {iseq}) mismatches hidden ({b_sz}, {seq_len})"
+                    );
+                }
+                ids
+            }
+            None => {
+                dummy_ids = Tensor::zeros((b_sz, seq_len), DType::U32, &self.device)?;
+                &dummy_ids
+            }
+        };
+        self.reset_single_slot_cache()?;
+        match self.forward_single_chunk(
+            ids_t,
+            &[vec![]],
+            None,
+            Some(hidden_states),
+            None,
+            &[0],
+            None,
+            false,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            ChunkLogitRequest::HiddenOnly,
+        )? {
+            ChunkLogitOutput::Hidden(h) => Ok(h),
+            ChunkLogitOutput::Full(_)
+            | ChunkLogitOutput::Skipped
+            | ChunkLogitOutput::PerBatch(_) => {
+                hanzo_ml::bail!("unexpected chunk logit mode in forward_hidden_to_hidden")
+            }
+        }
+    }
+
+    /// Differentiable training forward starting from cached post-layer residual streams
+    /// `hidden_states` (`[1, seq, streams, hidden]`, the exact input to `self.start_layer`),
+    /// executing ONLY `self.layers` (`self.start_layer..num_hidden_layers`) + `head` + `lm_head`.
+    pub fn forward_train_from_hidden(&self, hidden_states: &Tensor) -> Result<Tensor> {
+        let (b_sz, seq_len, streams, _) = hidden_states.dims4()?;
+        if b_sz != 1 {
+            hanzo_ml::bail!(
+                "forward_train_from_hidden expects batch size 1, got {b_sz}"
+            );
+        }
+        if streams != self.streams {
+            hanzo_ml::bail!(
+                "forward_train_from_hidden expects {} streams, got {streams}",
+                self.streams
+            );
+        }
+        let dummy_ids = Tensor::zeros((b_sz, seq_len), DType::U32, &self.device)?;
+        self.reset_single_slot_cache()?;
+        match self.forward_single_chunk(
+            &dummy_ids,
+            &[vec![]],
+            None,
+            Some(hidden_states),
+            None,
+            &[0],
+            None,
+            false,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            ChunkLogitRequest::Full(vec![(0, seq_len)]),
+        )? {
+            ChunkLogitOutput::Full(logits) => Ok(logits),
+            ChunkLogitOutput::Skipped
+            | ChunkLogitOutput::Hidden(_)
+            | ChunkLogitOutput::PerBatch(_) => {
+                hanzo_ml::bail!("unexpected chunk logit mode in forward_train_from_hidden")
+            }
+        }
+    }
+
+    /// Activation-checkpointed forward + backward strictly over `self.layers`
+    /// (`self.start_layer..num_hidden_layers`) + `head` + `lm_head`, consuming cached
+    /// `hidden_states` (`[1, seq, streams, hidden]`) as the input to `self.start_layer`.
+    pub fn checkpointed_grads_from_hidden(
+        &self,
+        hidden_states: &Tensor,
+        vars: &[hanzo_ml::Var],
+        loss: impl Fn(&Tensor) -> Result<Tensor>,
+    ) -> Result<(Tensor, Vec<Option<Tensor>>)> {
+        let (b_sz, seq_len, streams, _) = hidden_states.dims4()?;
+        if b_sz != 1 {
+            hanzo_ml::bail!(
+                "checkpointed_grads_from_hidden expects batch size 1, got {b_sz}"
+            );
+        }
+        if streams != self.streams {
+            hanzo_ml::bail!(
+                "checkpointed_grads_from_hidden expects {} streams, got {streams}",
+                self.streams
+            );
+        }
+        let dummy_ids = Tensor::zeros((b_sz, seq_len), DType::U32, &self.device)?;
+        let run = || -> Result<Tensor> {
+            self.reset_single_slot_cache()?;
+            match self.forward_single_chunk(
+                &dummy_ids,
+                &[vec![]],
+                None,
+                Some(hidden_states),
+                None,
+                &[0],
+                None,
+                false,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                ChunkLogitRequest::Full(vec![(0, seq_len)]),
+            )? {
+                ChunkLogitOutput::Full(logits) => Ok(logits),
+                ChunkLogitOutput::Skipped
+                | ChunkLogitOutput::Hidden(_)
+                | ChunkLogitOutput::PerBatch(_) => {
+                    hanzo_ml::bail!("unexpected chunk logit mode in checkpointed_grads_from_hidden")
+                }
+            }
+        };
+        *self.ckpt.lock().expect("ckpt") = Some(Ckpt::Forward {
+            inputs: Vec::new(),
+            last: None,
+        });
+        let logits = run();
+        let held = self.ckpt.lock().expect("ckpt").take();
+        let (
+            logits,
+            Some(Ckpt::Forward {
+                inputs,
+                last: Some(last),
+            }),
+        ) = (logits?, held)
+        else {
+            hanzo_ml::bail!("the checkpointed partial-layer forward kept nothing");
+        };
+        let value = loss(&logits)?;
+        let grads = value.backward()?;
+        let cotangent = grads
+            .get(last.as_tensor())
+            .ok_or_else(|| hanzo_ml::Error::msg("the head has no gradient to the last layer"))?
+            .clone();
+        *self.ckpt.lock().expect("ckpt") = Some(Ckpt::Backward {
+            inputs,
+            cotangent,
+            vars: vars.to_vec(),
+            sink: vec![None; vars.len()],
+        });
+        let again = run();
+        let held = self.ckpt.lock().expect("ckpt").take();
+        again?;
+        let Some(Ckpt::Backward { sink, .. }) = held else {
+            hanzo_ml::bail!("the partial-layer recompute pass kept nothing");
+        };
+        Ok((value.detach(), sink))
+    }
+
+    /// Apply the final hyper-connection mixer (`head.norm` + `head.mix`) and `lm_head`
+    /// (`self.output`) strictly token-wise to flushed 4-stream hidden states
+    /// `[1, chunk_len, streams, hidden]`, returning `[1, chunk_len, vocab]`.
+    pub fn forward_head_and_lm(&self, x_hidden: &Tensor) -> Result<Tensor> {
+        let head = self.head.as_ref().ok_or_else(|| {
+            hanzo_ml::Error::msg("prefix-only Zen 7 model has no final hyper_connection_mixer")
+        })?;
+        let x_dev = if x_hidden.device().same_device(&self.device) {
+            x_hidden.clone()
+        } else {
+            x_hidden.to_device(&self.device)?
+        };
+        let h = head.mix(&head.norm(&x_dev)?)?;
+        self.output.forward(&h.contiguous()?)
+    }
+
+    /// Activation-checkpointed forward + backward strictly over `self.layers`
+    /// (`self.start_layer..num_hidden_layers`), consuming cached `hidden_states`
+    /// (`[1, seq, streams, hidden]`) and delegating head + `lm_head` + loss + cotangent
+    /// (`dL/d(x_last)`) computation to `compute_head`.
+    ///
+    /// Uses `ChunkLogitRequest::HiddenOnly` during forward so full-sequence `[1, seq, vocab]`
+    /// logits are never materialized; `compute_head` may micro-chunk `x_last` through
+    /// [`Self::forward_head_and_lm`] to keep peak VRAM bounded.
+    pub fn checkpointed_grads_from_hidden_with_cotangent<F>(
+        &self,
+        hidden_states: &Tensor,
+        vars: &[hanzo_ml::Var],
+        compute_head: F,
+    ) -> Result<(Tensor, Vec<Option<Tensor>>)>
+    where
+        F: FnOnce(&Self, &Tensor) -> Result<(Tensor, Tensor)>,
+    {
+        let (b_sz, seq_len, streams, _) = hidden_states.dims4()?;
+        if b_sz != 1 {
+            hanzo_ml::bail!(
+                "checkpointed_grads_from_hidden_with_cotangent expects batch size 1, got {b_sz}"
+            );
+        }
+        if streams != self.streams {
+            hanzo_ml::bail!(
+                "checkpointed_grads_from_hidden_with_cotangent expects {} streams, got {streams}",
+                self.streams
+            );
+        }
+        let dummy_ids = Tensor::zeros((b_sz, seq_len), DType::U32, &self.device)?;
+        *self.ckpt.lock().expect("ckpt") = Some(Ckpt::Forward {
+            inputs: Vec::new(),
+            last: None,
+        });
+        self.reset_single_slot_cache()?;
+        let fwd_res = self.forward_single_chunk(
+            &dummy_ids,
+            &[vec![]],
+            None,
+            Some(hidden_states),
+            None,
+            &[0],
+            None,
+            false,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            ChunkLogitRequest::HiddenOnly,
+        );
+        let held = self.ckpt.lock().expect("ckpt").take();
+        let x_last = match fwd_res? {
+            ChunkLogitOutput::Hidden(h) => h,
+            ChunkLogitOutput::Full(_)
+            | ChunkLogitOutput::Skipped
+            | ChunkLogitOutput::PerBatch(_) => {
+                hanzo_ml::bail!(
+                    "unexpected chunk logit mode in checkpointed_grads_from_hidden_with_cotangent"
+                )
+            }
+        };
+        let Some(Ckpt::Forward { inputs, .. }) = held else {
+            hanzo_ml::bail!("the checkpointed partial-layer forward kept nothing");
+        };
+        let (loss_val, cotangent) = compute_head(self, &x_last)?;
+        drop(x_last);
+        *self.ckpt.lock().expect("ckpt") = Some(Ckpt::Backward {
+            inputs,
+            cotangent,
+            vars: vars.to_vec(),
+            sink: vec![None; vars.len()],
+        });
+        self.reset_single_slot_cache()?;
+        let again = self.forward_single_chunk(
+            &dummy_ids,
+            &[vec![]],
+            None,
+            Some(hidden_states),
+            None,
+            &[0],
+            None,
+            false,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            ChunkLogitRequest::HiddenOnly,
+        );
+        let held = self.ckpt.lock().expect("ckpt").take();
+        again?;
+        let Some(Ckpt::Backward { sink, .. }) = held else {
+            hanzo_ml::bail!("the partial-layer recompute pass kept nothing");
+        };
+        Ok((loss_val.detach(), sink))
+    }
+
+    /// Activation-checkpointed forward + backward across the full model (`start_layer == 0`),
+    /// delegating head + `lm_head` + loss + cotangent (`dL/d(x_last)`) computation to
+    /// `compute_head` so full-sequence `[1, seq, vocab]` logits are never materialized.
+    pub fn checkpointed_grads_with_cotangent<F>(
+        &self,
+        input_ids: &Tensor,
+        vars: &[hanzo_ml::Var],
+        compute_head: F,
+    ) -> Result<(Tensor, Vec<Option<Tensor>>)>
+    where
+        F: FnOnce(&Self, &Tensor) -> Result<(Tensor, Tensor)>,
+    {
+        if self.start_layer != 0 {
+            hanzo_ml::bail!(
+                "checkpointed_grads_with_cotangent requires a full model (start_layer=0, got {})",
+                self.start_layer
+            );
+        }
+        let (b_sz, _) = input_ids.dims2()?;
+        if b_sz != 1 {
+            hanzo_ml::bail!(
+                "checkpointed_grads_with_cotangent expects batch size 1, got {b_sz}"
+            );
+        }
+        *self.ckpt.lock().expect("ckpt") = Some(Ckpt::Forward {
+            inputs: Vec::new(),
+            last: None,
+        });
+        self.reset_single_slot_cache()?;
+        let fwd_res = self.forward_single_chunk(
+            input_ids,
+            &[vec![]],
+            None,
+            None,
+            None,
+            &[0],
+            None,
+            false,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            ChunkLogitRequest::HiddenOnly,
+        );
+        let held = self.ckpt.lock().expect("ckpt").take();
+        let x_last = match fwd_res? {
+            ChunkLogitOutput::Hidden(h) => h,
+            ChunkLogitOutput::Full(_)
+            | ChunkLogitOutput::Skipped
+            | ChunkLogitOutput::PerBatch(_) => {
+                hanzo_ml::bail!("unexpected chunk logit mode in checkpointed_grads_with_cotangent")
+            }
+        };
+        let Some(Ckpt::Forward { inputs, .. }) = held else {
+            hanzo_ml::bail!("the checkpointed forward kept nothing");
+        };
+        let (loss_val, cotangent) = compute_head(self, &x_last)?;
+        drop(x_last);
+        *self.ckpt.lock().expect("ckpt") = Some(Ckpt::Backward {
+            inputs,
+            cotangent,
+            vars: vars.to_vec(),
+            sink: vec![None; vars.len()],
+        });
+        self.reset_single_slot_cache()?;
+        let again = self.forward_single_chunk(
+            input_ids,
+            &[vec![]],
+            None,
+            None,
+            None,
+            &[0],
+            None,
+            false,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            ChunkLogitRequest::HiddenOnly,
+        );
+        let held = self.ckpt.lock().expect("ckpt").take();
+        again?;
+        let Some(Ckpt::Backward { sink, .. }) = held else {
+            hanzo_ml::bail!("the recompute pass kept nothing");
+        };
+        Ok((loss_val.detach(), sink))
     }
 
     /// [`Self::forward_train`] with optional differentiable sparse PLE row deltas injected into

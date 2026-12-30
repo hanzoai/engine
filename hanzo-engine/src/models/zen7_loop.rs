@@ -30,7 +30,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use hanzo_ml::{DType, Device, Result, Tensor, D};
+use hanzo_ml::{DType, Device, Result, Tensor, Var, D};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -96,22 +96,51 @@ pub(crate) struct Shape {
     pub(crate) experts: usize,
 }
 
+/// Frozen inference tensor or differentiable `F32` training [`Var`].
+/// Inference keeps `Frozen` everywhere (zero allocation or autograd overhead).
+#[derive(Clone)]
+enum LoopParam {
+    Frozen(Tensor),
+    Trainable(Var),
+}
+
+impl LoopParam {
+    #[inline]
+    fn as_tensor(&self) -> &Tensor {
+        match self {
+            Self::Frozen(t) => t,
+            Self::Trainable(v) => v.as_tensor(),
+        }
+    }
+
+    fn make_trainable(&mut self) -> Result<Var> {
+        match self {
+            Self::Trainable(v) => Ok(v.clone()),
+            Self::Frozen(t) => {
+                let v = Var::from_tensor(&t.to_dtype(DType::F32)?)?;
+                *self = Self::Trainable(v.clone());
+                Ok(v)
+            }
+        }
+    }
+}
+
 struct Entry {
-    norm_a: Tensor,
-    norm_s: Tensor,
-    a: Tensor,
-    b: Tensor,
-    gs: Vec<Tensor>,
-    gm: Vec<Tensor>,
+    norm_a: LoopParam,
+    norm_s: LoopParam,
+    a: LoopParam,
+    b: LoopParam,
+    gs: Vec<LoopParam>,
+    gm: Vec<LoopParam>,
 }
 
 struct Mix {
     layer: usize,
-    norm: Tensor,
-    a: Tensor,
-    b: Tensor,
-    gamma: Vec<Tensor>,
-    kappa: Vec<Tensor>,
+    norm: LoopParam,
+    a: LoopParam,
+    b: LoopParam,
+    gamma: Vec<LoopParam>,
+    kappa: Vec<LoopParam>,
 }
 
 pub(crate) struct Zen7Loop {
@@ -124,7 +153,7 @@ pub(crate) struct Zen7Loop {
     entry: Entry,
     mixers: Vec<Mix>,
     /// `[pass - 1][layer - core_start]`, `[experts]` f32.
-    bias: Vec<Vec<Tensor>>,
+    bias: Vec<Vec<LoopParam>>,
     gates: Option<TokenGates>,
     /// Cached mean per-token RMS of `embed_weight` for `PrefixRegister::from_ref_rms`, avoiding
     /// repeated `[V, D]` F32 reductions across calls.
@@ -554,19 +583,19 @@ impl Zen7Loop {
         let extra = 1..cfg.num_passes;
         let one_plus = |w: Tensor| w + 1.0;
         let entry = Entry {
-            norm_a: one_plus(take(&oc("workspace_entry.norm_a.weight"))?)?,
-            norm_s: one_plus(take(&oc("workspace_entry.norm_s.weight"))?)?,
-            a: take(&oc("workspace_entry.entry_a_t"))?,
-            b: take(&oc("workspace_entry.entry_b_t"))?,
+            norm_a: LoopParam::Frozen(one_plus(take(&oc("workspace_entry.norm_a.weight"))?)?),
+            norm_s: LoopParam::Frozen(one_plus(take(&oc("workspace_entry.norm_s.weight"))?)?),
+            a: LoopParam::Frozen(take(&oc("workspace_entry.entry_a_t"))?),
+            b: LoopParam::Frozen(take(&oc("workspace_entry.entry_b_t"))?),
             gs: extra
                 .clone()
-                .map(|p| take(&oc(&format!("pass.{p}.workspace_entry.gs_tanh"))))
+                .map(|p| take(&oc(&format!("pass.{p}.workspace_entry.gs_tanh"))).map(LoopParam::Frozen))
                 .collect::<Result<_>>()?,
             gm: extra
                 .clone()
                 .map(|p| {
                     let g = if cfg.delta_rms_match { "gm_tanh" } else { "gm" };
-                    take(&oc(&format!("pass.{p}.workspace_entry.{g}")))
+                    take(&oc(&format!("pass.{p}.workspace_entry.{g}"))).map(LoopParam::Frozen)
                 })
                 .collect::<Result<_>>()?,
         };
@@ -579,16 +608,16 @@ impl Zen7Loop {
             };
             mixers.push(Mix {
                 layer,
-                norm: one_plus(take(&oc(&format!("mixer.{layer}.norm.weight")))?)?,
-                a: take(&oc(&format!("mixer.{layer}.mix_a_t")))?,
-                b: take(&oc(&format!("mixer.{layer}.mix_b_t")))?,
+                norm: LoopParam::Frozen(one_plus(take(&oc(&format!("mixer.{layer}.norm.weight")))?)?),
+                a: LoopParam::Frozen(take(&oc(&format!("mixer.{layer}.mix_a_t")))?),
+                b: LoopParam::Frozen(take(&oc(&format!("mixer.{layer}.mix_b_t")))?),
                 gamma: extra
                     .clone()
-                    .map(|p| take(&oc(&format!("pass.{p}.mixer.{layer}.{gamma}"))))
+                    .map(|p| take(&oc(&format!("pass.{p}.mixer.{layer}.{gamma}"))).map(LoopParam::Frozen))
                     .collect::<Result<_>>()?,
                 kappa: extra
                     .clone()
-                    .map(|p| take(&oc(&format!("pass.{p}.mixer.{layer}.{kappa}"))))
+                    .map(|p| take(&oc(&format!("pass.{p}.mixer.{layer}.{kappa}"))).map(LoopParam::Frozen))
                     .collect::<Result<_>>()?,
             });
         }
@@ -596,7 +625,7 @@ impl Zen7Loop {
         let bias = (0..cfg.num_passes - 1)
             .map(|p| {
                 (0..cfg.core_end - cfg.core_start)
-                    .map(|l| pb.get(p)?.get(l)?.contiguous())
+                    .map(|l| pb.get(p)?.get(l)?.contiguous().map(LoopParam::Frozen))
                     .collect::<Result<Vec<_>>>()
             })
             .collect::<Result<Vec<_>>>()?;
@@ -760,6 +789,179 @@ impl Zen7Loop {
             run_pass,
             project_slots,
         )
+    }
+
+    /// Promote all loop entry, mixer, gate, and router-bias tensors into differentiable `F32`
+    /// [`Var`]s for recurrent-pass BPTT training (`--train-loop-passes > 1`).
+    pub(crate) fn enable_training_vars(&mut self) -> Result<Vec<(String, Var)>> {
+        let oc = |k: &str| format!("{OPEN_CHANNEL}{k}");
+        let mut vars = Vec::new();
+        vars.push((
+            oc("workspace_entry.norm_a.weight"),
+            self.entry.norm_a.make_trainable()?,
+        ));
+        vars.push((
+            oc("workspace_entry.norm_s.weight"),
+            self.entry.norm_s.make_trainable()?,
+        ));
+        vars.push((
+            oc("workspace_entry.entry_a_t"),
+            self.entry.a.make_trainable()?,
+        ));
+        vars.push((
+            oc("workspace_entry.entry_b_t"),
+            self.entry.b.make_trainable()?,
+        ));
+        for (i, gs) in self.entry.gs.iter_mut().enumerate() {
+            let p = i + 1;
+            vars.push((
+                oc(&format!("pass.{p}.workspace_entry.gs_tanh")),
+                gs.make_trainable()?,
+            ));
+        }
+        let gm_key = if self.cfg.delta_rms_match {
+            "gm_tanh"
+        } else {
+            "gm"
+        };
+        for (i, gm) in self.entry.gm.iter_mut().enumerate() {
+            let p = i + 1;
+            vars.push((
+                oc(&format!("pass.{p}.workspace_entry.{gm_key}")),
+                gm.make_trainable()?,
+            ));
+        }
+        let (gamma_key, kappa_key) = if self.cfg.delta_rms_match {
+            ("gamma_tanh", "one_plus_dkappa_tanh")
+        } else {
+            ("gamma", "one_plus_dkappa")
+        };
+        for m in &mut self.mixers {
+            let l = m.layer;
+            vars.push((oc(&format!("mixer.{l}.norm.weight")), m.norm.make_trainable()?));
+            vars.push((oc(&format!("mixer.{l}.mix_a_t")), m.a.make_trainable()?));
+            vars.push((oc(&format!("mixer.{l}.mix_b_t")), m.b.make_trainable()?));
+            for (i, g) in m.gamma.iter_mut().enumerate() {
+                let p = i + 1;
+                vars.push((
+                    oc(&format!("pass.{p}.mixer.{l}.{gamma_key}")),
+                    g.make_trainable()?,
+                ));
+            }
+            for (i, k) in m.kappa.iter_mut().enumerate() {
+                let p = i + 1;
+                vars.push((
+                    oc(&format!("pass.{p}.mixer.{l}.{kappa_key}")),
+                    k.make_trainable()?,
+                ));
+            }
+        }
+        for (pi, pass_biases) in self.bias.iter_mut().enumerate() {
+            let p = pi + 1;
+            for (li, b) in pass_biases.iter_mut().enumerate() {
+                let l = self.cfg.core_start + li;
+                vars.push((
+                    format!("{PREFIX}pass_bias.pass.{p}.layer.{l}"),
+                    b.make_trainable()?,
+                ));
+            }
+        }
+        Ok(vars)
+    }
+
+    /// Export all loop tensors to `zen7_loop_weights.safetensors` matching the exact closed
+    /// manifest (`BF16` projections, `F32` zero-centered norms/gates/`pass_bias`), validate the
+    /// serialized bytes, write atomically, and return the SHA-256 hex digest.
+    pub(crate) fn save_safetensors(&self, path: &Path) -> Result<String> {
+        let oc = |k: &str| format!("{OPEN_CHANNEL}{k}");
+        let mut tensors: std::collections::HashMap<String, Tensor> =
+            std::collections::HashMap::new();
+        let cpu_f32 = |p: &LoopParam| -> Result<Tensor> {
+            p.as_tensor()
+                .detach()
+                .to_dtype(DType::F32)?
+                .to_device(&Device::Cpu)?
+                .contiguous()
+        };
+        let cpu_bf16 = |p: &LoopParam| -> Result<Tensor> {
+            p.as_tensor()
+                .detach()
+                .to_dtype(DType::BF16)?
+                .to_device(&Device::Cpu)?
+                .contiguous()
+        };
+        let minus_one = |t: Tensor| t - 1.0;
+
+        tensors.insert(
+            oc("workspace_entry.norm_a.weight"),
+            minus_one(cpu_f32(&self.entry.norm_a)?)?,
+        );
+        tensors.insert(
+            oc("workspace_entry.norm_s.weight"),
+            minus_one(cpu_f32(&self.entry.norm_s)?)?,
+        );
+        tensors.insert(
+            oc("workspace_entry.entry_a_t"),
+            cpu_bf16(&self.entry.a)?,
+        );
+        tensors.insert(
+            oc("workspace_entry.entry_b_t"),
+            cpu_bf16(&self.entry.b)?,
+        );
+        for (i, (gs, gm)) in self.entry.gs.iter().zip(&self.entry.gm).enumerate() {
+            let p = i + 1;
+            let gs_t = cpu_f32(gs)?;
+            let gm_t = cpu_f32(gm)?;
+            tensors.insert(oc(&format!("pass.{p}.workspace_entry.gs_tanh")), gs_t);
+            tensors.insert(oc(&format!("pass.{p}.workspace_entry.gm")), gm_t.clone());
+            tensors.insert(oc(&format!("pass.{p}.workspace_entry.gm_tanh")), gm_t);
+        }
+        for m in &self.mixers {
+            let l = m.layer;
+            tensors.insert(
+                oc(&format!("mixer.{l}.norm.weight")),
+                minus_one(cpu_f32(&m.norm)?)?,
+            );
+            tensors.insert(oc(&format!("mixer.{l}.mix_a_t")), cpu_bf16(&m.a)?);
+            tensors.insert(oc(&format!("mixer.{l}.mix_b_t")), cpu_bf16(&m.b)?);
+            for (i, (g, k)) in m.gamma.iter().zip(&m.kappa).enumerate() {
+                let p = i + 1;
+                let g_t = cpu_f32(g)?;
+                let k_t = cpu_f32(k)?;
+                tensors.insert(oc(&format!("pass.{p}.mixer.{l}.gamma")), g_t.clone());
+                tensors.insert(oc(&format!("pass.{p}.mixer.{l}.gamma_tanh")), g_t);
+                tensors.insert(
+                    oc(&format!("pass.{p}.mixer.{l}.one_plus_dkappa")),
+                    k_t.clone(),
+                );
+                tensors.insert(
+                    oc(&format!("pass.{p}.mixer.{l}.one_plus_dkappa_tanh")),
+                    k_t,
+                );
+            }
+        }
+        let mut pass_rows: Vec<Tensor> = Vec::with_capacity(self.bias.len());
+        for pb in &self.bias {
+            let layers: Vec<Tensor> = pb.iter().map(cpu_f32).collect::<Result<_>>()?;
+            pass_rows.push(Tensor::stack(&layers, 0)?);
+        }
+        let pass_bias = Tensor::stack(&pass_rows, 0)?.contiguous()?;
+        tensors.insert(format!("{PREFIX}pass_bias"), pass_bias);
+
+        let tmp = path.with_extension("safetensors.tmp");
+        hanzo_ml::safetensors::save(&tensors, &tmp)?;
+        let bytes = std::fs::read(&tmp).map_err(|e| {
+            hanzo_ml::Error::Msg(format!("read serialized zen7 loop weights {}: {e}", tmp.display()))
+        })?;
+        validate(&bytes, &self.cfg, &self.shape)?;
+        let digest = hex(&Sha256::digest(&bytes));
+        std::fs::rename(&tmp, path).map_err(|e| {
+            hanzo_ml::Error::Msg(format!(
+                "atomic rename zen7 loop weights to {}: {e}",
+                path.display()
+            ))
+        })?;
+        Ok(digest)
     }
 
     /// Number of decoder layers inside the looped core span (`core_end - core_start`).
@@ -1384,8 +1586,8 @@ impl Mixer for Zen7Loop {
         let (b, s, n, h) = anchor.dims4()?;
         let af = anchor.to_dtype(DType::F32)?;
         let sf = prev.to_dtype(DType::F32)?;
-        let na = norm(&af, &e.norm_a)?;
-        let ns = norm(&sf, &e.norm_s)?;
+        let na = norm(&af, e.norm_a.as_tensor())?;
+        let ns = norm(&sf, e.norm_s.as_tensor())?;
         let s_hat = if self.cfg.s_hat_mode == "rms_match" {
             rms_match(&ns, &af)?
         } else {
@@ -1396,13 +1598,20 @@ impl Mixer for Zen7Loop {
             &[&ns.reshape((b, s, n * h))?, &na.reshape((b, s, n * h))?],
             D::Minus1,
         )?;
-        let mut delta = project(&cat, &e.a, &e.b, &[b, s, n, h])?;
+        let mut delta = project(&cat, e.a.as_tensor(), e.b.as_tensor(), &[b, s, n, h])?;
         if self.cfg.delta_rms_match {
             delta = rms_match(&delta, &af)?;
         }
-        let gate = (s_hat - &af)?.broadcast_mul(&e.gs[idx])?;
-        let out = ((&af + gate)? + delta.broadcast_mul(&e.gm[idx])?)?;
-        out.to_dtype(anchor.dtype())
+        let gate = (s_hat - &af)?.broadcast_mul(e.gs[idx].as_tensor())?;
+        let out = ((&af + gate)? + delta.broadcast_mul(e.gm[idx].as_tensor())?)?
+            .to_dtype(anchor.dtype())?;
+        // Metal recycles pooled buffers without a completion check; `enter` allocates multiple
+        // large F32 workspace tensors (`af`, `sf`, `na`, `ns`, `cat`, `delta`, `gate`) that are
+        // dropped immediately on return before the first looped layer allocates from the same pool.
+        if s >= 64 && out.device().is_metal() {
+            out.device().synchronize()?;
+        }
+        Ok(out)
     }
 
     fn carry(
@@ -1417,14 +1626,22 @@ impl Mixer for Zen7Loop {
         };
         let idx = (pass - 1).min(m.kappa.len() - 1);
         let (b, s, n, d) = h.dims4()?;
-        let u = norm(&prev.to_dtype(DType::F32)?, &m.norm)?.reshape((b, s, n * d))?;
+        let u = norm(&prev.to_dtype(DType::F32)?, m.norm.as_tensor())?.reshape((b, s, n * d))?;
         let xf = h.to_dtype(DType::F32)?;
-        let mut delta = project(&u, &m.a, &m.b, &[b, s, n, d])?;
+        let mut delta = project(&u, m.a.as_tensor(), m.b.as_tensor(), &[b, s, n, d])?;
         if self.cfg.delta_rms_match {
             delta = rms_match(&delta, &xf)?;
         }
-        let out = (xf.broadcast_mul(&m.kappa[idx])? + delta.broadcast_mul(&m.gamma[idx])?)?;
-        Ok(Some(out.to_dtype(h.dtype())?))
+        let out = (xf.broadcast_mul(m.kappa[idx].as_tensor())?
+            + delta.broadcast_mul(m.gamma[idx].as_tensor())?)?
+        .to_dtype(h.dtype())?;
+        // Drain `carry` temporaries on Metal prefill before the immediately-following QSA attention
+        // layer allocates its own buffers from the shared Metal pool (fixes `prompt > 2051` +
+        // `passes >= 2` buffer-reuse `NaN` / `!!!!!`).
+        if s >= 64 && out.device().is_metal() {
+            out.device().synchronize()?;
+        }
+        Ok(Some(out))
     }
 
     fn exit(&self, prev: &Tensor, raw: Tensor, pass: usize) -> Result<Tensor> {
@@ -1439,6 +1656,7 @@ impl Mixer for Zen7Loop {
         self.bias
             .get(idx)?
             .get(layer.checked_sub(self.cfg.core_start)?)
+            .map(LoopParam::as_tensor)
     }
 }
 
