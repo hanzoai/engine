@@ -58,6 +58,7 @@ pub(crate) async fn start_server(
 ) -> Result<EmbeddedServerHandle> {
     crate::ensure_cuda_device_order();
     initialize_logging();
+    let port = claim(&server.host, server.port).await?;
 
     let defaults = server.defaults.clone().validated()?;
     hanzo_engine::set_default_inference_policy(defaults.inference_policy())
@@ -261,8 +262,7 @@ pub(crate) async fn start_server(
     }
 
     let hanzo_for_handle = hanzo_for_mdns.clone();
-    let listener =
-        tokio::net::TcpListener::bind(format!("{}:{}", server.host, server.port)).await?;
+    let listener = port.listen(1024)?;
     let bound_port = listener.local_addr()?.port();
 
     info!("Server listening on http://{}:{}", server.host, bound_port);
@@ -280,6 +280,25 @@ pub(crate) async fn start_server(
         advertiser,
         zap_handle,
     )
+}
+
+/// The server's port, taken before the model loads. It refuses connections until `listen`.
+/// A load lasts minutes, and a free port can go to an outgoing connection meanwhile.
+pub(crate) async fn claim(host: &str, port: u16) -> Result<tokio::net::TcpSocket> {
+    let at = tokio::net::lookup_host((host, port))
+        .await?
+        .next()
+        .with_context(|| format!("{host} has no address"))?;
+    let socket = match at.is_ipv4() {
+        true => tokio::net::TcpSocket::new_v4()?,
+        false => tokio::net::TcpSocket::new_v6()?,
+    };
+    #[cfg(unix)]
+    socket.set_reuseaddr(true)?;
+    socket
+        .bind(at)
+        .with_context(|| format!("{at} cannot be served on"))?;
+    Ok(socket)
 }
 
 /// Start the Pure-PQ native binary ZAP listener (`--zap-addr` / `HANZO_ZAP_ADDR`,
@@ -1269,6 +1288,16 @@ mod tests {
 
     use super::*;
     use crate::args::{SandboxNetworkMode, SandboxProfileArg};
+
+    #[tokio::test]
+    async fn a_claimed_port_is_kept_and_refuses_until_it_listens() {
+        let port = claim("127.0.0.1", 0).await.unwrap();
+        let at = port.local_addr().unwrap();
+        assert!(tokio::net::TcpStream::connect(at).await.is_err());
+        let _listener = port.listen(8).unwrap();
+        assert!(tokio::net::TcpStream::connect(at).await.is_ok());
+        assert!(claim("127.0.0.1", at.port()).await.is_err());
+    }
 
     fn options(mode: SandboxMode) -> SandboxOptions {
         SandboxOptions {

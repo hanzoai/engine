@@ -15,9 +15,9 @@ use crate::commands::run::interactive_mode;
 #[cfg(feature = "code-execution")]
 use crate::commands::serve::build_code_exec_config;
 use crate::commands::serve::{
-    apply_agent_mode, convert_to_model_selected, default_sandbox_profile, extract_sandbox_settings,
-    load_mcp_config, log_agent_runtime, log_api_surfaces, start_advertiser, start_engine_zap,
-    validate_agent_options,
+    apply_agent_mode, claim, convert_to_model_selected, default_sandbox_profile,
+    extract_sandbox_settings, load_mcp_config, log_agent_runtime, log_api_surfaces,
+    start_advertiser, start_engine_zap, validate_agent_options,
 };
 use crate::config::{load_cli_config, CliConfig};
 use crate::embed::EmbeddedServerHandle;
@@ -50,6 +50,7 @@ pub(crate) async fn start_serve_config(
         kai,
     } = cfg;
 
+    let port = claim(&server.host, server.port).await?;
     let global = global.to_global_options()?;
     let defaults = server.defaults.clone().validated()?;
     if defaults.has_served_names() {
@@ -206,8 +207,7 @@ pub(crate) async fn start_serve_config(
         info!("UI available at http://{}:{}/ui", server.host, server.port);
     }
 
-    let listener =
-        tokio::net::TcpListener::bind(format!("{}:{}", server.host, server.port)).await?;
+    let listener = port.listen(1024)?;
     let bound_port = listener.local_addr()?.port();
 
     info!("Server listening on http://{}:{}", server.host, bound_port);
