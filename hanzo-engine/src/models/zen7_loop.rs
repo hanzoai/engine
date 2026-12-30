@@ -126,6 +126,10 @@ pub(crate) struct Zen7Loop {
     /// `[pass - 1][layer - core_start]`, `[experts]` f32.
     bias: Vec<Vec<Tensor>>,
     gates: Option<TokenGates>,
+    /// Cached mean per-token RMS of `embed_weight` for `PrefixRegister::from_ref_rms`, avoiding
+    /// repeated `[V, D]` F32 reductions across calls.
+    #[cfg_attr(not(test), allow(dead_code))]
+    prefix_ref_rms: std::sync::OnceLock<f32>,
 }
 
 /// What the file must hold: tensor name (without the prefix of the file) -> dtype and shape.
@@ -610,6 +614,7 @@ impl Zen7Loop {
             mixers,
             bias,
             gates,
+            prefix_ref_rms: std::sync::OnceLock::new(),
         })
     }
 
@@ -641,6 +646,7 @@ impl Zen7Loop {
     }
 
     /// Checkpoint-configured [`PrefixRegisterConfig`], when present in `config.json["zen7_loop"]`.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn prefix_register_config(&self) -> Option<&PrefixRegisterConfig> {
         self.cfg.prefix_register.as_ref()
     }
@@ -648,6 +654,7 @@ impl Zen7Loop {
     /// Resolve the active [`PrefixRegisterConfig`] for this loop checkpoint, preferring explicit
     /// checkpoint settings and otherwise autotuning from model hidden width, vocabulary size, and
     /// trained pass depth.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn resolved_prefix_register(
         &self,
         vocab_size: usize,
@@ -665,6 +672,7 @@ impl Zen7Loop {
 
     /// Return the active [`PrefixRegisterConfig`] when enabled by the checkpoint or by
     /// `ENGINE_PREFIX_REGISTER=1` (default-OFF `None` for legacy checkpoints).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn active_prefix_register(
         &self,
         vocab_size: usize,
@@ -685,6 +693,7 @@ impl Zen7Loop {
     /// active [`crate::recurrence::PrefixRegister`] configuration (checkpoint config or
     /// `ENGINE_PREFIX_REGISTER=1` autotune). When the prefix register is disabled, runs a single
     /// direct pass (`hop = 0`) and returns empty slot history for bit-exact baseline behavior.
+    #[cfg_attr(not(test), allow(dead_code))]
     #[allow(clippy::too_many_arguments)]
     pub fn run_with_prefix_register(
         &self,
@@ -699,7 +708,12 @@ impl Zen7Loop {
         if hops == 0 {
             hanzo_ml::bail!("Zen7Loop::run_with_prefix_register requires hops >= 1");
         }
-        let (vocab_size, _) = embed_weight.dims2()?;
+        let (vocab_size, embed_d) = embed_weight.dims2()?;
+        if vocab_size == 0 || embed_d == 0 {
+            hanzo_ml::bail!(
+                "Zen7Loop::run_with_prefix_register requires non-empty 2D embed_weight [V, D], got ({vocab_size}, {embed_d})"
+            );
+        }
         let Some(cfg) = self.active_prefix_register(vocab_size, is_hybrid_recurrent) else {
             let (b, t, d) = prompt_embeds.dims3()?;
             if b == 0 || t == 0 || d == 0 {
@@ -718,9 +732,26 @@ impl Zen7Loop {
                 }
             }
             let out = run_pass(0, &prompt_embeds, attention_mask.as_ref())?;
+            if out.dims().is_empty() || out.elem_count() == 0 {
+                hanzo_ml::bail!(
+                    "Zen7Loop::run_with_prefix_register received empty hidden state on hop 0: {:?}",
+                    out.dims()
+                );
+            }
             return Ok((out, Vec::new()));
         };
-        let register = crate::recurrence::PrefixRegister::new(cfg, embed_weight)?;
+        let ref_rms = if cfg.match_embed_rms {
+            if let Some(&cached) = self.prefix_ref_rms.get() {
+                cached
+            } else {
+                let computed = crate::recurrence::PrefixRegister::embed_mean_rms(embed_weight)?;
+                let _ = self.prefix_ref_rms.set(computed);
+                *self.prefix_ref_rms.get().unwrap_or(&computed)
+            }
+        } else {
+            1.0
+        };
+        let register = crate::recurrence::PrefixRegister::from_ref_rms(cfg, ref_rms)?;
         crate::recurrence::run_with_prefix_register(
             &register,
             hops,
@@ -2311,6 +2342,29 @@ pub(crate) mod tests {
         assert_eq!(lens, vec![(0, 3), (1, 5), (2, 5)]);
         assert_eq!(out_on.dims(), &[1, 2, 4]);
         assert_eq!(hist_on.len(), 2);
+        let cached_rms = loop_on
+            .prefix_ref_rms
+            .get()
+            .copied()
+            .expect("prefix_ref_rms should be cached after first call");
+        assert!((cached_rms - 0.5).abs() < 1e-4, "cached_rms={cached_rms}");
+        // Second call reuses cached ref_rms cleanly.
+        let (out_on_2, hist_on_2) = loop_on
+            .run_with_prefix_register(
+                &embed,
+                true,
+                2,
+                prompt.clone(),
+                None,
+                |hop, seq, _| {
+                    assert_eq!(seq.dims()[1], if hop == 0 { 3 } else { 5 });
+                    Tensor::from_vec(vec![8.0f32, 0.0, 0.0, 0.0, 0.0, 8.0, 0.0, 0.0], (1, 2, 4), &Device::Cpu)
+                },
+                |h| Ok(reg.project_hidden_to_embed(h, &lm_head, &embed)?.0),
+            )
+            .unwrap();
+        assert_eq!(out_on_2.dims(), &[1, 2, 4]);
+        assert_eq!(hist_on_2.len(), 1);
         for slots in &hist_on {
             for row in &slots.to_vec3::<f32>().unwrap()[0] {
                 let rms = (row.iter().map(|x| x * x).sum::<f32>() / 4.0).sqrt();
@@ -2318,7 +2372,22 @@ pub(crate) mod tests {
             }
         }
 
-        // Without checkpoint prefix_register (and env unset), falls back directly to 1 pass.
+        // Empty embed_weight is rejected up front.
+        let empty_embed = Tensor::zeros((0, 4), DType::F32, &Device::Cpu).unwrap();
+        assert!(loop_on
+            .run_with_prefix_register(
+                &empty_embed,
+                true,
+                2,
+                prompt.clone(),
+                None,
+                |_, seq, _| Ok(seq.clone()),
+                |h| Ok(h.clone()),
+            )
+            .is_err());
+
+        // Without checkpoint prefix_register (and env unset), falls back directly to 1 pass
+        // and rejects empty hidden state output identically to the enabled path.
         if std::env::var_os(crate::recurrence::ENV_PREFIX_REGISTER).is_none() {
             let cfg_off = cfg(3, (1, 4), &[2]);
             let loop_off = load(&cfg_off, &file(&cfg_off, &shape, false)).unwrap();
@@ -2341,6 +2410,17 @@ pub(crate) mod tests {
             assert_eq!(off_calls, 1);
             assert_eq!(out_off.dims(), &[1, 3, 4]);
             assert!(hist_off.is_empty());
+            assert!(loop_off
+                .run_with_prefix_register(
+                    &embed,
+                    true,
+                    3,
+                    prompt.clone(),
+                    None,
+                    |_, _, _| Tensor::zeros((1, 0, 4), DType::F32, &Device::Cpu),
+                    |h| Ok(h.clone()),
+                )
+                .is_err());
         }
         assert!(loop_on
             .run_with_prefix_register(

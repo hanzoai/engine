@@ -1075,6 +1075,10 @@ impl Sequence {
     }
 
     pub fn set_inference_policy(&mut self, policy: Option<crate::policy::InferencePolicy>) {
+        self.reasoning_guard = policy
+            .as_ref()
+            .and_then(|p| p.reasoning_guard())
+            .or_else(crate::recurrence::reasoning_guard_from_env);
         self.inference_policy = policy;
     }
 
@@ -1354,7 +1358,8 @@ impl Sequence {
             self.commit(&bytes);
         }
         let mut guard_halted = false;
-        if stop.is_none() && is_done.is_none() {
+        let observe_guard = self.reasoning_parser.is_none() || was_reasoning;
+        if observe_guard && stop.is_none() && is_done.is_none() {
             if let Some(guard) = self.reasoning_guard.as_mut() {
                 let action = guard.observe(tok.token);
                 if matches!(
@@ -3546,5 +3551,45 @@ mod tests {
             push(&mut stop_str_first, 3, "ok STOP rest"),
             Some(StopReason::StopString { .. })
         ));
+    }
+
+    #[test]
+    fn reasoning_guard_gates_on_think_block_and_never_truncates_final_answer() {
+        // With a reasoning parser active, tokens after `</think>` must never be halted by
+        // reasoning_guard even when both max_slots and repetition n-gram limits would trigger.
+        let mut seq = thinking_sequence();
+        seq.set_state(SequenceState::RunningCompletion);
+        seq.set_reasoning_guard(Some(crate::recurrence::RepetitionHaltGuard::new(4, 2, 2)));
+        assert_eq!(push(&mut seq, 10, "ponder"), None);
+        assert_eq!(push(&mut seq, 11, "</think>"), None);
+        assert!(!seq.in_reasoning());
+
+        for (tok, txt) in [
+            (20, "{"),
+            (21, "\"k\":"),
+            (20, "1,"),
+            (21, "\"v\":"),
+            (20, "1,"),
+            (21, "}"),
+        ] {
+            assert_eq!(push(&mut seq, tok, txt), None);
+        }
+        assert_eq!(seq.getstate(), SequenceState::RunningCompletion);
+        assert!(!seq.is_finished_paged_attn());
+        seq.finalize_reasoning();
+        assert_eq!(seq.get_response_content().as_deref(), Some("{\"k\":1,\"v\":1,}"));
+
+        // Inside `<think>` (`was_reasoning == true`), a repeating cycle still halts cleanly.
+        let mut looping_think = thinking_sequence();
+        looping_think.set_state(SequenceState::RunningCompletion);
+        looping_think.set_reasoning_guard(Some(crate::recurrence::RepetitionHaltGuard::new(64, 2, 2)));
+        assert_eq!(push(&mut looping_think, 30, "a"), None);
+        assert_eq!(push(&mut looping_think, 31, "b"), None);
+        assert_eq!(push(&mut looping_think, 30, "a"), None);
+        assert_eq!(push(&mut looping_think, 31, "b"), Some(StopReason::Length(4)));
+        assert_eq!(
+            looping_think.getstate(),
+            SequenceState::Done(StopReason::Length(4))
+        );
     }
 }
