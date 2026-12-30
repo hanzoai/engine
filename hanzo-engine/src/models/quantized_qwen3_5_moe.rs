@@ -707,6 +707,8 @@ pub(crate) struct FusedMoe {
     growth_observer: std::sync::Mutex<
         Option<Arc<std::sync::Mutex<crate::models::growth_sidecar::RankHistogramCollector>>>,
     >,
+    /// Optional Hybrid GPU-Hot / CPU-Cold split MoE attachment (`--hybrid-cold-cpu`).
+    hybrid_cold: Option<Arc<crate::moe::HybridColdGgufAttachment>>,
 }
 
 /// `silu(g) · u` in f32 with one rounding to `dtype` (`triton_poi_fused_mul_silu_slice_0`, and
@@ -813,7 +815,17 @@ impl FusedMoe {
             has_growth_hooks: std::sync::atomic::AtomicBool::new(false),
             growth_sidecar: std::sync::Mutex::new(None),
             growth_observer: std::sync::Mutex::new(None),
+            hybrid_cold: None,
         })
+    }
+
+    /// Attach a Hybrid GPU-Hot / CPU-Cold split MoE planner + host-mmap cold bank to this layer.
+    #[allow(dead_code)]
+    pub(crate) fn attach_hybrid_cold_cpu(
+        &mut self,
+        attachment: Option<Arc<crate::moe::HybridColdGgufAttachment>>,
+    ) {
+        self.hybrid_cold = attachment;
     }
 
     pub(crate) fn with_layer(mut self, layer: usize) -> Self {
@@ -1574,6 +1586,7 @@ impl FusedMoe {
             has_growth_hooks: std::sync::atomic::AtomicBool::new(has_native_growth),
             growth_sidecar: std::sync::Mutex::new(mounted_growth),
             growth_observer: std::sync::Mutex::new(None),
+            hybrid_cold: None,
         })
     }
 
@@ -1693,6 +1706,34 @@ impl FusedMoe {
             Banks::Gguf([gate_bank, up_bank, down_bank]) => {
                 let (gate, up, down) =
                     (gate_bank.qmatmul(), up_bank.qmatmul(), down_bank.qmatmul());
+                // Hybrid GPU-Hot / CPU-Cold split MoE + DFlash batched cold-expert deduplication.
+                // Check `self.hybrid_cold` FIRST: single null-pointer branch when unattached.
+                if let Some(ref hybrid) = self.hybrid_cold {
+                    if crate::perf_flags::hybrid_cold_cpu_enabled()
+                        && !has_adapter_delta
+                        && !has_growth
+                        && !xs.track_op()
+                        && !weights.track_op()
+                        && self.gate_exps_had.is_none()
+                        && self.up_exps_had.is_none()
+                        && self.down_exps_had.is_none()
+                    {
+                        let (combined, _plan) =
+                            hybrid.forward_gguf(xs, ids, weights, gate, up, down)?;
+                        let out = match shared {
+                            Some(sh) => {
+                                let dt = combined.dtype();
+                                (combined + sh.to_dtype(dt)?)?
+                            }
+                            None => combined,
+                        };
+                        return if out.dtype() == xs.dtype() {
+                            Ok(out)
+                        } else {
+                            out.to_dtype(xs.dtype())
+                        };
+                    }
+                }
                 if !xs.device().is_cpu() && crate::models::compiled_graph::compiled_graph_enabled()
                 {
                     let rt = crate::models::compiled_graph::global_compiled_graph_runtime();
@@ -2632,6 +2673,7 @@ impl FusedMoe {
             has_growth_hooks: std::sync::atomic::AtomicBool::new(false),
             growth_sidecar: std::sync::Mutex::new(None),
             growth_observer: std::sync::Mutex::new(None),
+            hybrid_cold: None,
         }
     }
 
@@ -8260,6 +8302,7 @@ mod tests {
                 has_growth_hooks: std::sync::atomic::AtomicBool::new(false),
                 growth_sidecar: std::sync::Mutex::new(None),
                 growth_observer: std::sync::Mutex::new(None),
+                hybrid_cold: None,
             })
         };
 
@@ -8419,6 +8462,7 @@ mod tests {
             has_growth_hooks: std::sync::atomic::AtomicBool::new(false),
             growth_sidecar: std::sync::Mutex::new(None),
             growth_observer: std::sync::Mutex::new(None),
+            hybrid_cold: None,
         };
         let dsl_enabled = std::env::var("HANZO_ZEN6_DSL").unwrap_or_else(|_| "1".into());
         for &(num_tokens, iters) in &[(1usize, 30usize), (32usize, 15usize)] {
@@ -8718,6 +8762,7 @@ mod tests {
             has_growth_hooks: std::sync::atomic::AtomicBool::new(false),
             growth_sidecar: std::sync::Mutex::new(None),
             growth_observer: std::sync::Mutex::new(None),
+            hybrid_cold: None,
         };
 
         let run_zero_sort = |xs: &Tensor, ids: &Tensor, weights: &Tensor| -> Result<Tensor> {

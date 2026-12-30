@@ -304,7 +304,16 @@ pub fn load_zen7_safetensors_for_compile(
 pub use load_zen6_gguf_for_compile as load_zen7_gguf_for_compile;
 mod paged_attention;
 mod perf_flags;
-pub use perf_flags::{set_vocab_prune_eps, vocab_prune_eps};
+pub use moe::{
+    hybrid_cold_telemetry, reset_hybrid_cold_telemetry, ColdExpertBank, ColdExpertGroup,
+    CpuTensorExpertBank, GgufCpuExpertBank, GgufHotExpertEvaluator, HotExpertAssignment,
+    HotExpertEvaluator, HotExpertSet, HybridColdGgufAttachment, HybridColdTelemetry,
+    HybridDispatchPlan, HybridExpertDispatch, QuantMethodExpertBank, TensorHotExpertEvaluator,
+    TokenAssignment,
+};
+pub use perf_flags::{
+    hybrid_cold_cpu_enabled, set_hybrid_cold_cpu, set_vocab_prune_eps, vocab_prune_eps,
+};
 pub mod vocab_prune;
 pub use vocab_prune::{vocab_prune_stats, VocabPruneStats};
 mod pipeline;

@@ -56,6 +56,12 @@ pub struct CacheOptions {
     #[serde(default)]
     pub adaptive_memory: bool,
 
+    /// Execute cold (non-VRAM-resident) MoE experts directly on CPU/mmap with DFlash batched
+    /// cross-token deduplication, transferring only `[m, hidden]` outputs over PCIe.
+    #[arg(long = "hybrid-cold-cpu", default_value_t = false)]
+    #[serde(default)]
+    pub hybrid_cold_cpu: bool,
+
     /// Cauchy-Schwarz bucketed vocabulary head tolerance (`0` = lossless exact greedy/top-k early
     /// exit; `0 < eps <= 0.5` = certified TV-bounded softmax `TV(p_approx, p_exact) <= eps`).
     #[arg(long = "vocab-prune-eps", value_parser = parse_vocab_prune_eps)]
@@ -86,6 +92,9 @@ impl CacheOptions {
         }
         hanzo_engine::set_expert_cache_policy(self.expert_cache_policy.into_engine());
         hanzo_engine::set_expert_prefetch_enabled(!self.no_expert_prefetch);
+        if self.hybrid_cold_cpu {
+            hanzo_engine::set_hybrid_cold_cpu(true);
+        }
         hanzo_engine::set_vocab_prune_eps(self.vocab_prune_eps);
     }
 }
