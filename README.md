@@ -28,7 +28,8 @@ Hanzo Engine runs any Hugging Face model with zero config, quantizes it for your
 - **Adaptive speculative decoding & fast tokenization**: DFlash2 + built-in MTP + `O(1)` Suffix Automaton (`SA_SPEC`) draft bypass + `GuardedDraft` acceptance cooldowns, paired with pure-Rust SWAR tokenization (`hanzo-tokenizer`) and a self-bypassing `PromptTokenCache`.
 - **KV cache fabric & intelligent routing**: `hanzo-kv-fabric` (non-prefix RAG CacheBlend composition, S-LoRA multi-tenant adapter paging, disk-first cross-restart KV persistence) and `hanzo-router` (Bidaw KV-residency-aware scheduling + per-org prefix cache salting).
 - **Frontier & omni-modal models**: **Hunyuan v1** (Dense & MoE), **Zen-6**, **DeepSeek-V4 / V3.2**, **GLM-5 MoE**, **MiniMax-M2**, **Qwen3-Omni** (text/image/video/audio in → text + 24kHz speech out), **Qwen3.5**, **Gemma 4**, and **Kimi-K2**. [Supported models](https://hanzoai.github.io/engine/reference/supported-models/)
-- **Anthropic Messages, OpenAI & Active Inference Worlds APIs**: `hanzo-engine serve` exposes OpenAI `/v1` (Chat, Responses, Embeddings, Audio, Images), Anthropic `POST /v1/messages` (streaming, tool use, Claude Code), and `hanzo-worlds` `/v1/worlds/{world}/inference` from one binary. [Examples](examples/server/)
+- **Pure Native Binary PQ ZAP (`:36901`) & Native Binary WebSocket (`/v1/ws`)**: `hanzo-engine serve` speaks 100% Pure Native Zero-Copy Binary PQ ZAP (`MsgTypeOpRequest 0x82` / `MsgTypeOpResponse 0x83` / `MsgTypeStreamFrame 0x84`) over Strict Pure-PQ mTLS 1.3 (`ML-KEM-1024` + FIPS 204 `ML-DSA-65`, zero `ZAP-HTTP`/`zap-stream/1`, NIST P-256 banned) via `--zap-addr` / `HANZO_ZAP_ADDR` (auto-enabled on `0.0.0.0:36901` when certs exist in `HANZO_PQ_TLS_DIR` / `ZAP_TLS_DIR` / `/etc/hanzo/pq-zap-tls`), plus real-time native binary WebSocket streaming on `ws://<host>:<port>/v1/ws` alongside OpenAI `/v1` and Anthropic `POST /v1/messages` routes.
+- **Anthropic Messages, OpenAI & Active Inference Worlds APIs**: `hanzo-engine serve` exposes OpenAI `/v1` (Chat, Responses, Embeddings, Audio, Images), Anthropic `POST /v1/messages` (streaming, tool use, Claude Code), native binary WebSocket `/v1/ws`, and `hanzo-worlds` `/v1/worlds/{world}/inference` from one binary. [Examples](examples/server/)
 - **Hardened agentic runtime**: sandboxed local Python execution (`hanzo-sandbox`, `hanzo-code-exec`), MCP integration (`hanzo-llm-mcp`), SSRF-guarded remote fetch (`remote_fetch` blocking private/NAT64/6to4/link-local ranges across media, video, and web search), bounded GIF/audio decoding, and validated web-UI session paths. [Guide](https://hanzoai.github.io/engine/tutorials/05-build-an-agent/)
 - **Continuous Learning Alpha (Hierarchical Memory (HMEM), Kai Governance, `.hmempkg`, Adaptive Recovery)**: default-off, local-private-by-default native Rust learning engine (`ENGINE_CONTINUOUS_LEARNING` / `ENGINE_LEARNING_CONSENT`, `ENGINE_ADAPTIVE_RECOVERY`) with 4-scope HMEM memory & proof-verified skills (`Project > User > Organization > Semantic`), Kai selective retrieval & conflict quarantine, AES-256-GCM `.hmempkg` (`HMEMPKG2`) checkpoints, Immutable Safety Boundary, and `/v1/learning/*` control-plane routes in `hanzo-server-core`.
 
@@ -48,13 +49,19 @@ Hanzo Engine runs any Hugging Face model with zero config, quantizes it for your
 ### Quick install
 
 ```bash
-npm i -g hanzo                    # any OS; or, on macOS/Linux: curl -fsSL https://hanzo.sh | sh
+# macOS / Linux / WSL / Git Bash:
+curl -fsSL https://hanzo.sh | sh
+# Windows PowerShell:
+# irm https://hanzo.sh/install.ps1 | iex
+
 hanzo engine serve <model>        # e.g. hanzo engine serve zenlm/zen-nano-0.6b
 ```
 
-`npm i -g hanzo` installs the [Hanzo CLI](https://github.com/hanzoai/cli) launcher; the first
-`hanzo engine` fetches the prebuilt `hanzo-engine` binary (linux amd64/arm64, macOS) and checks its
-SHA-256. For a CUDA or ROCm build, or any other feature set, build from source as below.
+`https://hanzo.sh` installs prebuilt, SHA-256 verified native binaries including the
+[Hanzo CLI](https://git.hanzo.ai/hanzoai/cli) and `hanzod` (which embeds the inference
+engine); `hanzo engine` fetches or runs the native `hanzo-engine` binary with zero package
+manager or runtime dependencies. For a CUDA or ROCm build, or any other feature set, build
+from source via Factory (`git@git.hanzo.zt:hanzoai/engine.git`) as below.
 
 ### Binaries
 
@@ -97,7 +104,7 @@ curl 127.0.0.1:1234/v1/models
 
 `hanzoai` has no default port: give it `--port`, or `-i` for an interactive session. `--serve-ip` defaults to `0.0.0.0`, every interface. OpenAI-compatible clients use `http://127.0.0.1:1234/v1`.
 
-`hanzo-engine serve -m <model>` listens on `0.0.0.0:1234` unless given `-p` and `--host`, serves a web UI at `/ui`, and advertises itself over mDNS unless given `--no-advertise`. `hanzo-engine tune -m <model> --emit-config config.toml` recommends a quantization and device map for the machine, and `hanzo-engine from-config -f config.toml` runs it.
+`hanzo-engine serve -m <model>` listens on `0.0.0.0:1234` unless given `-p` and `--host`, serves a web UI at `/ui`, exposes native binary WebSocket streaming at `ws://<host>:<port>/v1/ws`, auto-starts the Pure Native Binary PQ ZAP listener on `--zap-addr` (`HANZO_ZAP_ADDR`, default `0.0.0.0:36901` when `HANZO_PQ_TLS_DIR` / `ZAP_TLS_DIR` / `/etc/hanzo/pq-zap-tls` certs exist; pass `--zap-addr off` to disable), and advertises itself over `.zt` / local discovery unless given `--no-advertise`. `hanzo-engine tune -m <model> --emit-config config.toml` recommends a quantization and device map for the machine, and `hanzo-engine from-config -f config.toml` runs it.
 
 ### Blackwell NVFP4 (RTX PRO 6000 / RTX 5090 & DGX Spark GB10)
 
@@ -186,7 +193,7 @@ target/debug/hanzo-engine serve --host 127.0.0.1 -p 1235 --no-advertise --no-ui 
 Once both servers are listening, run:
 
 ```bash
-python3 scripts/smoke_zen_nano.py
+uv run scripts/smoke_zen_nano.py
 ```
 
 The script checks the UI entry page, its JavaScript bundle and the capabilities
@@ -382,7 +389,7 @@ hanzo bench \
 ## Python SDK
 
 ```bash
-pip install hanzo  # or hanzo-cuda, hanzo-metal, hanzo-mkl, hanzo-accelerate
+uv pip install hanzo  # or hanzo-cuda, hanzo-metal, hanzo-mkl, hanzo-accelerate
 ```
 
 ```python
