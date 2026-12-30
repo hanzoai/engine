@@ -26,10 +26,20 @@ pub struct CacheOptions {
     #[serde(default, deserialize_with = "deserialize_opt_byte_size")]
     pub mem_budget: Option<u64>,
 
-    /// Stream routed MoE expert banks from disk through a bounded LRU cache (auto-enabled by `--mem-budget`).
+    /// Stream routed MoE expert banks from disk through a bounded cache (auto-enabled by `--mem-budget`).
     #[arg(long = "stream-experts", default_value_t = false)]
     #[serde(default)]
     pub stream_experts: bool,
+
+    /// Eviction/admission policy for streamed MoE expert caches (`w-tinylfu` [default] or `lru`).
+    #[arg(long = "expert-cache-policy", default_value = "w-tinylfu", value_enum)]
+    #[serde(default)]
+    pub expert_cache_policy: ExpertCachePolicyArg,
+
+    /// Disable cross-layer `L+1` predictive router lookahead prefetching when streaming experts.
+    #[arg(long = "no-expert-prefetch", default_value_t = false)]
+    #[serde(default)]
+    pub no_expert_prefetch: bool,
 
     /// Bypass OS file page cache (`F_NOCACHE` / `MADV_DONTNEED`) for deterministic low-RAM runs & benchmarks.
     #[arg(long = "no-page-cache", default_value_t = false)]
@@ -70,10 +80,34 @@ impl CacheOptions {
         if let Some(bytes) = self.mem_budget {
             hanzo_ml::quantized::expert_stream::set_budget_bytes(Some(bytes));
             hanzo_ml::quantized::expert_stream::set_enabled(true);
+            hanzo_engine::set_expert_cache_budget_bytes(Some(bytes));
         } else if self.stream_experts {
             hanzo_ml::quantized::expert_stream::set_enabled(true);
         }
+        hanzo_engine::set_expert_cache_policy(self.expert_cache_policy.into_engine());
+        hanzo_engine::set_expert_prefetch_enabled(!self.no_expert_prefetch);
         hanzo_engine::set_vocab_prune_eps(self.vocab_prune_eps);
+    }
+}
+
+/// CLI / config selector for streamed MoE expert cache policy.
+#[derive(Clone, Copy, Debug, ValueEnum, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ExpertCachePolicyArg {
+    /// Zipf-aware W-TinyLFU + SLRU (Probation ~20% / Protected ~80% + 4-bit CMS with aging).
+    #[default]
+    #[serde(alias = "wtinylfu", alias = "slru")]
+    WTinyLfu,
+    /// Classic single-queue LRU eviction baseline.
+    Lru,
+}
+
+impl ExpertCachePolicyArg {
+    pub const fn into_engine(self) -> hanzo_engine::ExpertCachePolicy {
+        match self {
+            Self::WTinyLfu => hanzo_engine::ExpertCachePolicy::WTinyLfu,
+            Self::Lru => hanzo_engine::ExpertCachePolicy::Lru,
+        }
     }
 }
 

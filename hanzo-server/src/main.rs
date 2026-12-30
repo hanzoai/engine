@@ -152,9 +152,17 @@ struct Args {
     #[arg(long = "mem-budget", value_parser = parse_mem_budget)]
     mem_budget: Option<u64>,
 
-    /// Stream routed MoE expert banks from disk through a bounded LRU cache (auto-enabled by `--mem-budget`).
+    /// Stream routed MoE expert banks from disk through a bounded cache (auto-enabled by `--mem-budget`).
     #[arg(long = "stream-experts", default_value_t = false)]
     stream_experts: bool,
+
+    /// Eviction/admission policy for streamed MoE expert caches (`w-tinylfu` [default] or `lru`).
+    #[arg(long = "expert-cache-policy", default_value = "w-tinylfu")]
+    expert_cache_policy: hanzo_engine::ExpertCachePolicy,
+
+    /// Disable cross-layer `L+1` predictive router lookahead prefetching when streaming experts.
+    #[arg(long = "no-expert-prefetch", default_value_t = false)]
+    no_expert_prefetch: bool,
 
     /// Bypass OS file page cache (`F_NOCACHE` / `MADV_DONTNEED`) for deterministic low-RAM runs & benchmarks.
     #[arg(long = "no-page-cache", default_value_t = false)]
@@ -427,9 +435,12 @@ async fn main() -> Result<()> {
     if let Some(bytes) = args.mem_budget {
         hanzo_ml::quantized::expert_stream::set_budget_bytes(Some(bytes));
         hanzo_ml::quantized::expert_stream::set_enabled(true);
+        hanzo_engine::set_expert_cache_budget_bytes(Some(bytes));
     } else if args.stream_experts {
         hanzo_ml::quantized::expert_stream::set_enabled(true);
     }
+    hanzo_engine::set_expert_cache_policy(args.expert_cache_policy);
+    hanzo_engine::set_expert_prefetch_enabled(!args.no_expert_prefetch);
     hanzo_engine::set_vocab_prune_eps(args.vocab_prune_eps);
 
     initialize_logging();

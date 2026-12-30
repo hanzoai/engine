@@ -56,7 +56,16 @@ pub use metal::moe::{
     METAL_INDEXED_MOE_ROWS_PER_TG, METAL_INDEXED_MOE_SIMD_WIDTH, METAL_INDEXED_MOE_SOURCE,
 };
 mod model_loader;
-mod moe;
+pub mod moe;
+pub use moe::{
+    active_expert_cache_policy, expert_cache_budget_bytes, expert_prefetch_enabled,
+    predict_topk_from_logits_tensor, predict_topk_from_router_weights,
+    set_expert_cache_budget_bytes, set_expert_cache_policy, set_expert_prefetch_enabled,
+    CallbackPrefetchBackend, CountMinSketch4, ExpertCache, ExpertCacheConfig, ExpertCachePolicy,
+    ExpertCacheStats, ExpertKey, ExpertPrefetcher, InsertOutcome, LayerTransitionPredictor,
+    MmapBankExtent, MmapExpertRegistry, MmapWillNeedBackend, PrefetchBackend, PrefetchConfig,
+    PrefetchStats, ShardedExpertCache,
+};
 mod ops;
 pub mod poi;
 pub mod poi_forward;
