@@ -16,7 +16,8 @@ use crate::commands::run::interactive_mode;
 use crate::commands::serve::build_code_exec_config;
 use crate::commands::serve::{
     apply_agent_mode, convert_to_model_selected, default_sandbox_profile, extract_sandbox_settings,
-    load_mcp_config, log_agent_runtime, log_api_surfaces, start_advertiser, validate_agent_options,
+    load_mcp_config, log_agent_runtime, log_api_surfaces, start_advertiser, start_engine_zap,
+    validate_agent_options,
 };
 use crate::config::{load_cli_config, CliConfig};
 use crate::embed::EmbeddedServerHandle;
@@ -212,6 +213,7 @@ pub(crate) async fn start_serve_config(
     info!("Server listening on http://{}:{}", server.host, bound_port);
     log_api_surfaces(&server.host, bound_port);
 
+    let zap_handle = start_engine_zap(&server, app.clone()).await?;
     let advertiser = start_advertiser(&server, bound_port, hanzo_for_mdns, kai_model_ids.clone());
 
     EmbeddedServerHandle::spawn(
@@ -221,6 +223,7 @@ pub(crate) async fn start_serve_config(
         hanzo_for_handle,
         kai_model_ids,
         advertiser,
+        zap_handle,
     )
 }
 

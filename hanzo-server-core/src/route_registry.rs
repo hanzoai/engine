@@ -201,6 +201,7 @@ pub const DISAGG_DECODE_ROUTE: RouteInfo =
     RouteInfo::new("/v1/internal/disagg/decode", "POST", RouteKind::Hanzo);
 pub const DISAGG_POLICY_ROUTE: RouteInfo =
     RouteInfo::new("/v1/internal/disagg/policy", "GET", RouteKind::Hanzo);
+pub const WS_ROUTE: RouteInfo = RouteInfo::new("/v1/ws", "GET", RouteKind::Hanzo);
 
 /// Every route the router registers, besides the docs.
 pub const API_ROUTES: &[RouteInfo] = &[
@@ -283,6 +284,7 @@ pub const API_ROUTES: &[RouteInfo] = &[
     DISAGG_PREFILL_ROUTE,
     DISAGG_DECODE_ROUTE,
     DISAGG_POLICY_ROUTE,
+    WS_ROUTE,
     ROUTE_ROUTE,
     ROUTING_ROUTE,
 ];

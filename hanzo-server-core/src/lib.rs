@@ -280,3 +280,4 @@ pub mod util;
 pub mod video;
 pub mod video_generation;
 pub mod worlds;
+pub mod zap_server;

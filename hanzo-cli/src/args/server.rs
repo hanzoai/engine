@@ -29,6 +29,13 @@ pub struct ServerOptions {
     #[serde(default)]
     pub no_advertise: bool,
 
+    /// Pure-PQ native binary ZAP bind address (e.g. `0.0.0.0:36901`, or `off` to disable).
+    /// Defaults to `0.0.0.0:36901` when Pure-PQ mTLS certs exist (`HANZO_PQ_TLS_DIR` /
+    /// `ZAP_TLS_DIR` / `/etc/hanzo/pq-zap-tls`). Env fallback: `HANZO_ZAP_ADDR`.
+    #[arg(long)]
+    #[serde(default)]
+    pub zap_addr: Option<String>,
+
     /// Default maximum tool-call rounds for the agentic loop.
     /// Per-request values from the HTTP API override this. Safety cap: 256 if unset.
     #[arg(long)]
@@ -114,6 +121,7 @@ impl Default for ServerOptions {
             host: "0.0.0.0".to_string(),
             no_ui: false,
             no_advertise: false,
+            zap_addr: None,
             max_tool_rounds: None,
             tool_dispatch_url: None,
             defaults: Defaults::default(),

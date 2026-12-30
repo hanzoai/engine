@@ -15,6 +15,7 @@ use hanzo_server_core::{
     route_registry::{RouteInfo, RouteKind, API_ROUTES},
     router::RouterBuilder,
     server::ServerBuilder,
+    zap_server::{EngineZapConfig, EngineZapHandle, EngineZapServer},
 };
 
 use crate::args::{
@@ -267,6 +268,7 @@ pub(crate) async fn start_server(
     info!("Server listening on http://{}:{}", server.host, bound_port);
     log_api_surfaces(&server.host, bound_port);
 
+    let zap_handle = start_engine_zap(&server, app.clone()).await?;
     let advertiser = start_advertiser(&server, bound_port, hanzo_for_mdns, kai_model_ids.clone());
 
     EmbeddedServerHandle::spawn(
@@ -276,7 +278,31 @@ pub(crate) async fn start_server(
         hanzo_for_handle,
         kai_model_ids,
         advertiser,
+        zap_handle,
     )
+}
+
+/// Start the Pure-PQ native binary ZAP listener (`--zap-addr` / `HANZO_ZAP_ADDR`,
+/// defaulting to `0.0.0.0:36901` when Pure-PQ mTLS certs are present).
+/// Fails closed whenever explicitly configured without valid Pure-PQ mTLS certs.
+pub(crate) async fn start_engine_zap(
+    server: &ServerOptions,
+    app: axum::Router,
+) -> Result<Option<EngineZapHandle>> {
+    let zap_cfg = EngineZapConfig::from_cli_and_env(server.zap_addr.as_deref())
+        .map_err(anyhow::Error::msg)?;
+    let Some(cfg) = zap_cfg else {
+        return Ok(None);
+    };
+    let explicit = cfg.explicit;
+    match EngineZapServer::serve(cfg, app).await {
+        Ok(handle) => Ok(Some(handle)),
+        Err(e) if explicit => Err(anyhow::Error::msg(e)),
+        Err(e) => {
+            tracing::warn!("Auto-enabled Pure-PQ ZAP listener skipped: {e}");
+            Ok(None)
+        }
+    }
 }
 
 /// Returns `true` when `host` is a loopback bind address (`127.0.0.1`, `::1`, `localhost`,
@@ -399,6 +425,7 @@ pub(crate) fn log_api_surfaces(host: &str, port: u16) {
 
     info!("OpenAI-compatible API: {root}/v1");
     info!("Anthropic-compatible API: {root}");
+    info!("Native Binary WebSocket API: ws://{client_host}:{port}/v1/ws");
     info!("Swagger UI docs: {root}/docs");
 
     log_routes(API_ROUTES, RouteKind::OpenAi);

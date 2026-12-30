@@ -200,8 +200,9 @@ struct Args {
     #[arg(long)]
     mcp_port: Option<u16>,
 
-    /// Optional native ZAP bind address (e.g. `127.0.0.1:9999`), dispatching directly in-process.
-    /// Env fallback: `HANZO_ZAP_ADDR`.
+    /// Optional Pure-PQ native binary ZAP bind address (e.g. `0.0.0.0:36901`, or `off` to disable).
+    /// Defaults to `0.0.0.0:36901` when Pure-PQ mTLS certs exist (`HANZO_PQ_TLS_DIR` / `ZAP_TLS_DIR` /
+    /// `/etc/hanzo/pq-zap-tls`). Env fallback: `HANZO_ZAP_ADDR`.
     #[arg(long)]
     zap_addr: Option<String>,
 
@@ -620,24 +621,26 @@ async fn main() -> Result<()> {
             .build()
             .await?;
 
-        let zap_bind = args
-            .zap_addr
-            .clone()
-            .or_else(|| std::env::var("HANZO_ZAP_ADDR").ok())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        if let Some(zap_addr) = zap_bind {
-            let zap_app = app.clone();
-            tokio::spawn(async move {
-                if let Err(e) = zap_server::start_zap_server(&zap_addr, zap_app).await {
-                    error!("Engine ZAP server error: {e}");
+        let zap_cfg = zap_server::EngineZapConfig::from_cli_and_env(args.zap_addr.as_deref())
+            .map_err(anyhow::Error::msg)?;
+        let zap_handle = if let Some(cfg) = zap_cfg {
+            let explicit = cfg.explicit;
+            match zap_server::EngineZapServer::serve(cfg, app.clone()).await {
+                Ok(h) => Some(h),
+                Err(e) if explicit => return Err(anyhow::Error::msg(e)),
+                Err(e) => {
+                    warn!("Auto-enabled Pure-PQ ZAP listener skipped: {e}");
+                    None
                 }
-            });
-        }
+            }
+        } else {
+            None
+        };
 
         info!("OpenAI-compatible server listening on http://{ip}:{port}.");
 
         tokio::spawn(async move {
+            let _zap_guard = zap_handle;
             if let Err(e) = axum::serve(listener, app).await {
                 eprintln!("OpenAI server error: {e}");
             }
@@ -672,11 +675,23 @@ fn parse_low_mem(
 
 fn parse_mem_budget(raw: &str) -> std::result::Result<u64, String> {
     let s = raw.trim().to_ascii_uppercase();
-    let (num_str, mult): (&str, f64) = if let Some(v) = s.strip_suffix("GIB").or_else(|| s.strip_suffix("GB")).or_else(|| s.strip_suffix('G')) {
+    let (num_str, mult): (&str, f64) = if let Some(v) = s
+        .strip_suffix("GIB")
+        .or_else(|| s.strip_suffix("GB"))
+        .or_else(|| s.strip_suffix('G'))
+    {
         (v, 1024.0 * 1024.0 * 1024.0)
-    } else if let Some(v) = s.strip_suffix("MIB").or_else(|| s.strip_suffix("MB")).or_else(|| s.strip_suffix('M')) {
+    } else if let Some(v) = s
+        .strip_suffix("MIB")
+        .or_else(|| s.strip_suffix("MB"))
+        .or_else(|| s.strip_suffix('M'))
+    {
         (v, 1024.0 * 1024.0)
-    } else if let Some(v) = s.strip_suffix("KIB").or_else(|| s.strip_suffix("KB")).or_else(|| s.strip_suffix('K')) {
+    } else if let Some(v) = s
+        .strip_suffix("KIB")
+        .or_else(|| s.strip_suffix("KB"))
+        .or_else(|| s.strip_suffix('K'))
+    {
         (v, 1024.0)
     } else if let Some(v) = s.strip_suffix('B') {
         (v, 1.0)

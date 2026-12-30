@@ -12,6 +12,7 @@ use anyhow::{bail, Result};
 use axum::Router;
 use clap::Parser;
 use hanzo_server_core::types::SharedState;
+use hanzo_server_core::zap_server::EngineZapHandle;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -43,6 +44,7 @@ pub struct EmbeddedServerHandle {
     port: u16,
     hanzo: SharedState,
     kai_models: Vec<String>,
+    zap_handle: Option<EngineZapHandle>,
     shutdown_tx: Option<oneshot::Sender<()>>,
     task: Option<JoinHandle<Result<()>>>,
 }
@@ -55,6 +57,7 @@ impl EmbeddedServerHandle {
         hanzo: SharedState,
         kai_models: Vec<String>,
         advertiser: Option<Arc<Advertiser>>,
+        zap_handle: Option<EngineZapHandle>,
     ) -> Result<Self> {
         let port = listener.local_addr()?.port();
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
@@ -74,9 +77,15 @@ impl EmbeddedServerHandle {
             port,
             hanzo,
             kai_models,
+            zap_handle,
             shutdown_tx: Some(shutdown_tx),
             task: Some(task),
         })
+    }
+
+    /// Actual bound Pure-PQ native binary ZAP address, if enabled.
+    pub fn zap_addr(&self) -> Option<std::net::SocketAddr> {
+        self.zap_handle.as_ref().map(EngineZapHandle::listen_addr)
     }
 
     /// Configured bind host (e.g. `127.0.0.1` or `0.0.0.0`).
@@ -122,6 +131,9 @@ impl EmbeddedServerHandle {
 
     /// Signals the embedded HTTP server to shut down gracefully without waiting.
     pub fn trigger_shutdown(&mut self) {
+        if let Some(zap) = self.zap_handle.take() {
+            zap.stop();
+        }
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
@@ -433,6 +445,8 @@ mod tests {
             "36900",
             "--host",
             "127.0.0.1",
+            "--zap-addr",
+            "0.0.0.0:36901",
             "--no-ui",
             "--no-advertise",
             "text",
@@ -442,6 +456,9 @@ mod tests {
             "3",
         ])
         .expect("serve args must parse");
-        assert!(matches!(parsed.command, Command::Serve { .. }));
+        assert!(matches!(
+            parsed.command,
+            Command::Serve { ref server, .. } if server.zap_addr.as_deref() == Some("0.0.0.0:36901")
+        ));
     }
 }

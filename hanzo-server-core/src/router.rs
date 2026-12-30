@@ -584,5 +584,5 @@ fn init_router(
         .layer(Extension(disagg))
         .with_state(state);
 
-    Ok(router)
+    Ok(crate::zap_server::with_binary_ws(router))
 }
