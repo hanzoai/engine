@@ -5,8 +5,9 @@ use std::time::Instant;
 
 use hanzo_ml::{DType, Device, Result, Tensor};
 
+use super::checkpoint;
 use super::config::DFlash2Config;
-use super::gguf::{dflash_varbuilder, resolve_gguf_checkpoint};
+use super::gguf::dflash_varbuilder;
 use super::model::Qwen3DFlash2;
 use crate::speculative::{
     SpeculativeProposal, SpeculativeProposalBatch, SpeculativeProposeBatchCtx, SpeculativeProposer,
@@ -523,9 +524,8 @@ impl DFlash2Proposer {
         }
     }
 
-    /// Load the draft at `path` — either a standalone `.gguf` archive (`general.architecture = "dflash"`)
-    /// or a directory holding `config.json` + `model.safetensors` — beside a target that lends
-    /// `heads`. A non-zero `block_size` shortens the drafted block: fewer masked slots
+    /// Load the file selected at measurement alongside a target that lends `heads`.
+    /// A non-zero `block_size` shortens the drafted block: fewer masked slots
     /// is a valid draft, while a block longer than the trained one asks for positions the
     /// draft never learned to fill. The draft runs F32 on CPU and BF16 on accelerators — its
     /// dtype moves the accept rate only, since the target verify decides every emitted token.
@@ -540,16 +540,16 @@ impl DFlash2Proposer {
         } else {
             DType::BF16
         };
-        if let Some(gguf_path) = resolve_gguf_checkpoint(path)? {
-            let mut file = std::fs::File::open(&gguf_path)
-                .map_err(|e| hanzo_ml::Error::msg(format!("{}: {e}", gguf_path.display())))?;
+        let Some(config_path) = checkpoint::config_for(path) else {
+            let mut file = hanzo_quant::pinned::reader(path)
+                .map_err(|e| hanzo_ml::Error::msg(format!("{}: {e}", path.display())))?;
             return Ok(Self::new(
                 Qwen3DFlash2::load_gguf(&mut file, block_size, device, dtype)?,
                 heads,
             ));
-        }
+        };
 
-        let mut cfg = DFlash2Config::from_json_file(path.join("config.json"))?;
+        let mut cfg = DFlash2Config::from_json_file(config_path)?;
         if block_size != 0 {
             if !(2..=cfg.block_size()).contains(&block_size) {
                 hanzo_ml::bail!(
@@ -559,7 +559,7 @@ impl DFlash2Proposer {
             }
             cfg.dflash_config.block_size = block_size;
         }
-        let vb = dflash_varbuilder(&path.join("model.safetensors"), dtype, device)?;
+        let vb = dflash_varbuilder(path, dtype, device)?;
         Ok(Self::new(Qwen3DFlash2::load(cfg, vb)?, heads))
     }
 

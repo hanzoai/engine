@@ -4120,8 +4120,10 @@ impl Pipeline for GGUFPipeline {
         &mut self,
         config: crate::speculative::SpeculativeConfig,
     ) -> Result<(), hanzo_ml::Error> {
-        self.measured
-            .attach_drafter(&config)
+        let mut config = config;
+        let pending = self
+            .measured
+            .prepare_drafter(&mut config)
             .map_err(|e| hanzo_ml::Error::msg(e.to_string()))?;
         match self.model {
             Model::Qwen35(ref model) => model.set_store_spec(false),
@@ -4162,6 +4164,7 @@ impl Pipeline for GGUFPipeline {
                 )?;
                 spec_capture.request(proposer.capture_request());
                 let info = crate::speculative::SpeculativeAttachInfo::dflash(proposer.block_size());
+                self.measured.commit_dflash(pending);
                 crate::speculative::logging::log_attach(&info);
                 self.drafter = Some(info);
                 self.draft_proposer = Some(Box::new(proposer));

@@ -6,6 +6,8 @@
 //! identity before the pipeline is handed back. No digest is declared, configured, or taken from
 //! a directory shared with another model.
 
+mod draft;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::ops::RangeInclusive;
@@ -722,48 +724,20 @@ impl Measured {
 
     /// Measured files of a model that serves beside this one, under `label` (a draft model).
     pub fn attach(&self, label: &str, measured: Vec<Opened>) {
-        let mut files = self.files.write().expect("files lock");
+        Self::attach_to(
+            &mut self.files.write().expect("files lock"),
+            label,
+            measured,
+        );
+    }
+
+    fn attach_to(files: &mut Vec<Opened>, label: &str, measured: Vec<Opened>) {
         for mut f in measured {
             f.name = format!("{label}/{}", f.name);
             f.companion = true;
             files.retain(|e| !(e.companion && e.name == f.name));
             files.push(f);
         }
-    }
-
-    /// Measure what a speculative decoder drafts with, before it is loaded, and record it beside
-    /// this model: a run that used the drafter ran those weights too. A drafter that names no
-    /// file this load can hash is recorded as unmeasured.
-    pub fn attach_drafter(&self, config: &crate::speculative::SpeculativeConfig) -> Result<()> {
-        use crate::speculative::SpeculativeConfig as C;
-        match config {
-            C::Off | C::PromptLookup { .. } => {}
-            C::Dspark { path, .. } | C::Dflash { path, .. } => {
-                self.attach("draft", measure_dir(Path::new(path))?);
-            }
-            C::DraftModel { draft, .. } => {
-                let draft = draft
-                    .try_lock()
-                    .map_err(|_| anyhow!("draft pipeline is not exclusively owned"))?;
-                match draft.measured() {
-                    Some(m) => self.attach("draft", m.files()),
-                    None => self.attach_unmeasured(
-                        "draft",
-                        "the draft pipeline does not measure its files",
-                    ),
-                }
-            }
-            C::Mtp(mtp) if mtp.model != "self" => {
-                let path = Path::new(&mtp.model);
-                if path.exists() {
-                    self.attach("mtp", measure_path(path)?);
-                } else {
-                    self.attach_unmeasured("mtp", &mtp.model);
-                }
-            }
-            C::Mtp(_) => {}
-        }
-        Ok(())
     }
 
     /// A model that serves beside this one and cannot be hashed (its weights are not files),

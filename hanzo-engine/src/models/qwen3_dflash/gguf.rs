@@ -432,47 +432,6 @@ fn gguf_rms_norm<R: std::io::Read + std::io::Seek>(
     )
 }
 
-pub(super) fn resolve_gguf_checkpoint(
-    path: &std::path::Path,
-) -> Result<Option<std::path::PathBuf>> {
-    if path.is_file() {
-        let is_gguf = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("gguf"));
-        if !is_gguf {
-            hanzo_ml::bail!(
-                "dflash checkpoint `{}` is a file but not a .gguf archive",
-                path.display()
-            );
-        }
-        return Ok(Some(path.to_path_buf()));
-    }
-    if path.is_dir() && !path.join("config.json").exists() {
-        let mut ggufs: Vec<std::path::PathBuf> = std::fs::read_dir(path)
-            .map_err(|e| hanzo_ml::Error::msg(e.to_string()))?
-            .filter_map(|e| e.ok().map(|ent| ent.path()))
-            .filter(|p| {
-                p.is_file()
-                    && p.extension()
-                        .and_then(|e| e.to_str())
-                        .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
-            })
-            .collect();
-        ggufs.sort();
-        if ggufs.len() == 1 {
-            return Ok(Some(ggufs.remove(0)));
-        }
-        if ggufs.len() > 1 {
-            hanzo_ml::bail!(
-                "dflash directory `{}` has multiple .gguf files and no config.json; pass the .gguf path directly",
-                path.display()
-            );
-        }
-    }
-    Ok(None)
-}
-
 /// Build a root VarBuilder over one DFlash 2 safetensors shard.
 pub fn dflash_varbuilder(
     path: &std::path::Path,

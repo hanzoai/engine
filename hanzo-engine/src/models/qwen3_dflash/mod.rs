@@ -2,6 +2,7 @@
 
 //! **DFlash 2** block-diffusion speculative draft model for Qwen3.
 
+pub(crate) mod checkpoint;
 mod config;
 mod gguf;
 mod layers;
