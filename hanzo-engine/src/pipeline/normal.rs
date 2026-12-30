@@ -1569,6 +1569,7 @@ impl NormalPipeline {
         self.model.set_speculative_capture_paused(false);
         self.drafter = None;
         self.draft_proposer = None;
+        self.measured.clear_drafter();
     }
 }
 
@@ -2404,14 +2405,11 @@ impl Pipeline for NormalPipeline {
 
     fn attach_speculative(
         &mut self,
-        config: crate::speculative::SpeculativeConfig,
+        mut config: crate::speculative::SpeculativeConfig,
     ) -> hanzo_ml::Result<()> {
-        let mut config = config;
-        let pending = self
-            .measured
-            .prepare_drafter(&mut config)
-            .map_err(|e| hanzo_ml::Error::msg(e.to_string()))?;
         self.detach_speculative();
+        let pending = crate::pipeline::Measured::prepare_drafter(&mut config)
+            .map_err(|e| hanzo_ml::Error::msg(e.to_string()))?;
         if self.get_metadata().cache_engine.is_none()
             && !matches!(
                 config,
@@ -2454,6 +2452,7 @@ impl Pipeline for NormalPipeline {
                 proposer.proposal_len(),
             );
             crate::speculative::logging::log_attach(&info);
+            self.measured.commit_drafter(pending);
             self.drafter = Some(info);
             self.draft_proposer = Some(proposer);
             return Ok(());
@@ -2470,6 +2469,7 @@ impl Pipeline for NormalPipeline {
                 ngram_min, ngram_max, gamma,
             );
             crate::speculative::logging::log_attach(&info);
+            self.measured.commit_drafter(pending);
             self.drafter = Some(info);
             self.draft_proposer = Some(Box::new(proposer));
             return Ok(());
@@ -2511,6 +2511,7 @@ impl Pipeline for NormalPipeline {
             let info =
                 crate::speculative::SpeculativeAttachInfo::dspark(block_size, confidence_threshold);
             crate::speculative::logging::log_attach(&info);
+            self.measured.commit_drafter(pending);
             self.drafter = Some(info);
             self.draft_proposer = Some(Box::new(proposer));
             return Ok(());
@@ -2530,8 +2531,8 @@ impl Pipeline for NormalPipeline {
             self.model
                 .request_speculative_capture(proposer.capture_request());
             let info = crate::speculative::SpeculativeAttachInfo::dflash(proposer.block_size());
-            self.measured.commit_dflash(pending);
             crate::speculative::logging::log_attach(&info);
+            self.measured.commit_drafter(pending);
             self.drafter = Some(info);
             self.draft_proposer = Some(Box::new(proposer));
             return Ok(());
@@ -2558,12 +2559,14 @@ impl Pipeline for NormalPipeline {
             let proposer = crate::speculative::DraftModelProposer::new(draft, gamma)?;
             let info = crate::speculative::SpeculativeAttachInfo::draft_model(gamma);
             crate::speculative::logging::log_attach(&info);
+            self.measured.commit_drafter(pending);
             self.drafter = Some(info);
             self.draft_proposer = Some(Box::new(proposer));
             return Ok(());
         }
         if let Some(info) = self.model.attach_speculative(config)? {
             self.model.log_speculative_attach(&info);
+            self.measured.commit_drafter(pending);
             self.drafter = Some(info);
         }
         Ok(())

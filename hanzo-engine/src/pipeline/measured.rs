@@ -69,6 +69,16 @@ impl Opened {
         }
     }
 
+    fn unmeasured(label: &str, description: &str) -> Self {
+        let mut setting = Self::setting(
+            Role::Config,
+            format!("unmeasured/{label}"),
+            description.as_bytes(),
+        );
+        setting.companion = true;
+        setting
+    }
+
     fn is_file(&self) -> bool {
         self.pinned.is_some()
     }
@@ -743,12 +753,7 @@ impl Measured {
     /// A model that serves beside this one and cannot be hashed (its weights are not files),
     /// recorded as unmeasured with what is known of it. A run that used it says so.
     pub fn attach_unmeasured(&self, label: &str, description: &str) {
-        let mut setting = Opened::setting(
-            Role::Config,
-            format!("unmeasured/{label}"),
-            description.as_bytes(),
-        );
-        setting.companion = true;
+        let setting = Opened::unmeasured(label, description);
         let mut files = self.files.write().expect("files lock");
         files.retain(|e| e.name != setting.name);
         files.push(setting);

@@ -1623,12 +1623,17 @@ impl Pipeline for MultimodalPipeline {
 
     fn attach_speculative(
         &mut self,
-        config: crate::speculative::SpeculativeConfig,
+        mut config: crate::speculative::SpeculativeConfig,
     ) -> hanzo_ml::Result<()> {
-        let mut config = config;
-        let pending = self
-            .measured
-            .prepare_drafter(&mut config)
+        let _ = self
+            .model
+            .attach_speculative(crate::speculative::SpeculativeConfig::Off)?;
+        self.drafter = None;
+        self.measured.clear_drafter();
+        if matches!(config, crate::speculative::SpeculativeConfig::Off) {
+            return Ok(());
+        }
+        let pending = crate::pipeline::Measured::prepare_drafter(&mut config)
             .map_err(|e| hanzo_ml::Error::msg(e.to_string()))?;
         if matches!(config, crate::speculative::SpeculativeConfig::Mtp(_))
             && self.get_metadata().cache_engine.is_none()
@@ -1638,8 +1643,8 @@ impl Pipeline for MultimodalPipeline {
             );
         }
         if let Some(info) = self.model.attach_speculative(config)? {
-            self.measured.commit_dflash(pending);
             self.model.log_speculative_attach(&info);
+            self.measured.commit_drafter(pending);
             self.drafter = Some(info);
         }
         Ok(())

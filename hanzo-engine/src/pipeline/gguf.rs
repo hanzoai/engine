@@ -4118,18 +4118,26 @@ impl Pipeline for GGUFPipeline {
 
     fn attach_speculative(
         &mut self,
-        config: crate::speculative::SpeculativeConfig,
+        mut config: crate::speculative::SpeculativeConfig,
     ) -> Result<(), hanzo_ml::Error> {
-        let mut config = config;
-        let pending = self
-            .measured
-            .prepare_drafter(&mut config)
-            .map_err(|e| hanzo_ml::Error::msg(e.to_string()))?;
+        self.draft_proposer = None;
+        self.drafter = None;
         match self.model {
-            Model::Qwen35(ref model) => model.set_store_spec(false),
-            Model::Zen6(ref model) => model.detach_mtp(),
+            Model::Qwen35(ref model) => {
+                model.set_store_spec(false);
+                model.spec_capture.request(Default::default());
+                model.spec_capture.set_forward_paused(false);
+            }
+            Model::Zen6(ref model) => {
+                model.detach_mtp();
+                model.spec_capture.request(Default::default());
+                model.spec_capture.set_forward_paused(false);
+            }
             _ => {}
         }
+        self.measured.clear_drafter();
+        let pending = crate::pipeline::Measured::prepare_drafter(&mut config)
+            .map_err(|e| hanzo_ml::Error::msg(e.to_string()))?;
         match config {
             crate::speculative::SpeculativeConfig::Off => Ok(()),
             crate::speculative::SpeculativeConfig::Dspark { .. } => {
@@ -4164,8 +4172,8 @@ impl Pipeline for GGUFPipeline {
                 )?;
                 spec_capture.request(proposer.capture_request());
                 let info = crate::speculative::SpeculativeAttachInfo::dflash(proposer.block_size());
-                self.measured.commit_dflash(pending);
                 crate::speculative::logging::log_attach(&info);
+                self.measured.commit_drafter(pending);
                 self.drafter = Some(info);
                 self.draft_proposer = Some(Box::new(proposer));
                 Ok(())
@@ -4181,6 +4189,7 @@ impl Pipeline for GGUFPipeline {
                     ngram_min, ngram_max, gamma,
                 );
                 crate::speculative::logging::log_attach(&info);
+                self.measured.commit_drafter(pending);
                 self.drafter = Some(info);
                 self.draft_proposer = Some(Box::new(proposer));
                 Ok(())
@@ -4214,6 +4223,7 @@ impl Pipeline for GGUFPipeline {
                 let proposer = crate::speculative::DraftModelProposer::new(draft, gamma)?;
                 let info = crate::speculative::SpeculativeAttachInfo::draft_model(gamma);
                 crate::speculative::logging::log_attach(&info);
+                self.measured.commit_drafter(pending);
                 self.drafter = Some(info);
                 self.draft_proposer = Some(Box::new(proposer));
                 Ok(())
@@ -4260,6 +4270,7 @@ impl Pipeline for GGUFPipeline {
                     proposer.proposal_len(),
                 );
                 crate::speculative::logging::log_attach(&info);
+                self.measured.commit_drafter(pending);
                 self.drafter = Some(info);
                 self.draft_proposer = Some(proposer);
                 Ok(())

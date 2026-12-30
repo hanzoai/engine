@@ -67,7 +67,8 @@ pub struct DSparkConfig {
 
 impl DSparkConfig {
     pub fn from_json_file<P: AsRef<std::path::Path>>(path: P) -> Result<Self> {
-        let s = std::fs::read_to_string(path).map_err(|e| hanzo_ml::Error::msg(e.to_string()))?;
+        let s = hanzo_quant::pinned::read_to_string(path.as_ref())
+            .map_err(|e| hanzo_ml::Error::msg(e.to_string()))?;
         serde_json::from_str(&s).map_err(|e| hanzo_ml::Error::msg(e.to_string()))
     }
 

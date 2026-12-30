@@ -2,78 +2,126 @@ use std::path::Path;
 
 use anyhow::{anyhow, Result};
 
-use super::{hash_files, measure_dir, measure_path, Measured, Opened, Role};
+use super::{hash_files, measure_path, Measured, Opened, Role};
 use crate::models::qwen3_dflash::checkpoint;
 use crate::speculative::SpeculativeConfig;
 
 impl Measured {
-    /// Measure what a speculative decoder drafts with, before it is loaded, and record it beside
-    /// this model: a run that used the drafter ran those weights too. A drafter that names no
-    /// file this load can hash is recorded as unmeasured.
+    /// Record the files of an already selected drafter without changing the caller's config.
     pub fn attach_drafter(&self, config: &SpeculativeConfig) -> Result<()> {
-        let pending = self.prepare_drafter(&mut config.clone())?;
-        self.commit_dflash(pending);
+        let pending = Self::prepare_drafter(&mut config.clone())?;
+        self.commit_drafter(pending);
         Ok(())
     }
 
-    /// Keep the selected files pinned through loading. A failed load drops the pins only.
+    /// Hold pins during the load. The pipeline commits the evidence only after activation.
     pub(in crate::pipeline) fn prepare_drafter(
-        &self,
         config: &mut SpeculativeConfig,
-    ) -> Result<Option<Vec<Opened>>> {
+    ) -> Result<Vec<Opened>> {
         use crate::speculative::SpeculativeConfig as C;
+        let mut pending = Vec::new();
         match config {
             C::Off | C::PromptLookup { .. } => {}
             C::Dflash { path, .. } => {
-                let weights = checkpoint::resolve(Path::new(path))?;
-                let mut files = vec![(Role::Weights, weights.clone(), true)];
-                if let Some(config) = checkpoint::config_for(&weights) {
-                    files.push((Role::Config, config, true));
-                }
-                *path = weights
-                    .into_os_string()
-                    .into_string()
-                    .map_err(|_| anyhow!("DFlash checkpoint path is not UTF-8"))?;
-                return Ok(Some(hash_files(files)?));
+                Self::attach_to(&mut pending, "draft", dflash_files(path)?);
             }
             C::Dspark { path, .. } => {
-                self.attach("draft", measure_dir(Path::new(path))?);
+                let dir = Path::new(path);
+                let files = hash_files(vec![
+                    (Role::Weights, dir.join("model.safetensors"), true),
+                    (Role::Config, dir.join("config.json"), true),
+                ])?;
+                Self::attach_to(&mut pending, "draft", files);
             }
             C::DraftModel { draft, .. } => {
                 let draft = draft
                     .try_lock()
                     .map_err(|_| anyhow!("draft pipeline is not exclusively owned"))?;
                 match draft.measured() {
-                    Some(m) => self.attach("draft", m.files()),
-                    None => self.attach_unmeasured(
+                    Some(m) => Self::attach_to(&mut pending, "draft", m.files()),
+                    None => pending.push(Opened::unmeasured(
                         "draft",
                         "the draft pipeline does not measure its files",
-                    ),
+                    )),
                 }
             }
             C::Mtp(mtp) if mtp.model != "self" => {
                 let path = Path::new(&mtp.model);
                 if path.exists() {
-                    self.attach("mtp", measure_path(path)?);
+                    Self::attach_to(&mut pending, "mtp", measure_path(path)?);
                 } else {
-                    self.attach_unmeasured("mtp", &mtp.model);
+                    pending.push(Opened::unmeasured("mtp", &mtp.model));
                 }
             }
             C::Mtp(_) => {}
         }
-        Ok(None)
+        Ok(pending)
     }
 
-    /// Replace the previous companion atomically, including files the new format lacks.
-    pub(in crate::pipeline) fn commit_dflash(&self, pending: Option<Vec<Opened>>) {
-        let Some(draft) = pending else { return };
-        let mut files = self.files.write().expect("files lock");
-        files.retain(|f| {
-            !f.companion
-                || !(f.name.starts_with("draft/")
-                    || f.name.starts_with("mtp/")
-                    || matches!(f.name.as_str(), "unmeasured/draft" | "unmeasured/mtp"))
-        });
-        Self::attach_to(&mut files, "draft", draft);
+    pub(in crate::pipeline) fn clear_drafter(&self) {
+        self.commit_drafter(Vec::new());
+    }
+
+    pub(in crate::pipeline) fn commit_drafter(&self, pending: Vec<Opened>) {
+        replace_drafter(&mut self.files.write().expect("files lock"), pending);
+    }
+}
+
+fn dflash_files(path: &mut String) -> Result<Vec<Opened>> {
+    let weights = checkpoint::resolve(Path::new(path))?;
+    let mut files = vec![(Role::Weights, weights.clone(), true)];
+    if let Some(config) = checkpoint::config_for(&weights) {
+        files.push((Role::Config, config, true));
+    }
+    *path = weights
+        .into_os_string()
+        .into_string()
+        .map_err(|_| anyhow!("DFlash checkpoint path is not UTF-8"))?;
+    hash_files(files)
+}
+
+/// Keep the base and unrelated companions, even when their file names overlap.
+fn replace_drafter(files: &mut Vec<Opened>, pending: Vec<Opened>) {
+    files.retain(|f| {
+        let draft = f.name.starts_with("draft/")
+            || f.name.starts_with("mtp/")
+            || matches!(f.name.as_str(), "unmeasured/draft" | "unmeasured/mtp");
+        !(f.companion && draft)
+    });
+    files.extend(pending);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replacement_and_detach_retain_the_target_and_other_companions() {
+        let config = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        let mut files = hash_files(vec![(Role::Config, config, true)]).unwrap();
+        let digest = files[0].sha256.clone();
+        files.push(Opened::unmeasured("anymoe", "unrelated"));
+        files.push(Opened::unmeasured("mtp", "prior"));
+        let mut draft = Vec::new();
+        Measured::attach_to(&mut draft, "draft", vec![files[0].clone()]);
+        replace_drafter(&mut files, draft);
+        assert_eq!(files.len(), 3);
+        assert_eq!(files[2].name, "draft/Cargo.toml");
+        assert!(files[2].companion);
+        replace_drafter(&mut files, vec![Opened::unmeasured("draft", "prior")]);
+        assert_eq!(files.len(), 3);
+        replace_drafter(&mut files, Vec::new());
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0].sha256, digest);
+        assert_eq!(files[1].name, "unmeasured/anymoe");
+    }
+
+    #[test]
+    fn missing_selected_weights_cannot_silently_measure_a_sibling() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::File::create(dir.path().join("config.json")).unwrap();
+        std::fs::File::create(dir.path().join("sibling.gguf")).unwrap();
+        let mut path = dir.path().to_str().unwrap().to_owned();
+        assert!(dflash_files(&mut path).is_err());
     }
 }
