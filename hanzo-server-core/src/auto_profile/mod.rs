@@ -866,7 +866,7 @@ impl AutoHardwareProfile {
         self.recommended_max_seqs = max_seqs.max(1);
     }
 
-    /// Record whether DFlash 2 was actually enabled after headroom checks.
+    /// Record whether DFlash 2 was actually attached.
     pub fn set_effective_dflash_auto(&mut self, enabled: bool) {
         self.dflash_auto_discover = enabled;
     }
@@ -927,6 +927,11 @@ impl AutoHardwareProfile {
     /// `ENGINE_SPARSE_KV_TIER=0`), and auto-activate `< 8 GiB` / `< 4 GiB` Zen 8 host-embedding
     /// + bounded hot-expert LRU caching when a low-VRAM discrete GPU is detected.
     pub fn apply_runtime_defaults(&self, device: &Device) {
+        self.apply_sparse_kv_defaults(device);
+        self.record_active_profile(device);
+    }
+
+    pub(crate) fn apply_sparse_kv_defaults(&self, device: &Device) {
         let cfg = if let Some(wgpu) = &self.wgpu {
             SparseKvTierConfig::for_wgpu_tier(
                 wgpu.memory_tier,
@@ -965,6 +970,10 @@ impl AutoHardwareProfile {
                 hanzo_ml::quantized::expert_stream::set_no_page_cache(true);
             }
         }
+    }
+
+    /// Publish the final configuration to health after loading the selected drafter.
+    pub(crate) fn record_active_profile(&self, device: &Device) {
         ACTIVE_PROFILES
             .write()
             .unwrap_or_else(|e| e.into_inner())

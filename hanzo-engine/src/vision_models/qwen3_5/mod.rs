@@ -645,6 +645,10 @@ impl Qwen3_5Model {
 }
 
 impl crate::speculative::SpeculativeTargetMixin for Qwen3_5Model {
+    fn supports_multimodal_dflash(&self) -> bool {
+        true
+    }
+
     /// Hosts either a DFlash 2 draft (`--dflash`) or the checkpoint's own MTP head (`--mtp`).
     fn attach_speculative(
         &mut self,

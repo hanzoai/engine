@@ -19,7 +19,30 @@ pub struct SpeculativeSharedHeads {
 /// One target layer, lent as a function of its input.
 pub type SharedLayer = Arc<dyn Fn(&Tensor) -> Result<Tensor> + Send + Sync>;
 
+pub(crate) fn multimodal_dflash_blocker(supported: bool, paged: bool) -> Option<&'static str> {
+    if !supported {
+        Some("This multimodal model does not support DFlash.")
+    } else if !paged {
+        Some("DFlash verification requires PagedAttention on this multimodal pipeline.")
+    } else {
+        None
+    }
+}
+
+#[test]
+fn multimodal_dflash_requires_both_target_and_verifier() {
+    assert!(multimodal_dflash_blocker(false, false).is_some());
+    assert!(multimodal_dflash_blocker(false, true).is_some());
+    assert!(multimodal_dflash_blocker(true, false).is_some());
+    assert!(multimodal_dflash_blocker(true, true).is_none());
+}
+
 pub trait SpeculativeTargetMixin {
+    /// Whether this target implements DFlash directly for the multimodal pipeline.
+    fn supports_multimodal_dflash(&self) -> bool {
+        false
+    }
+
     fn attach_speculative(
         &mut self,
         config: SpeculativeConfig,

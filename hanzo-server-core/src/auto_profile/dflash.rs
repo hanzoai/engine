@@ -256,6 +256,30 @@ pub fn resolve_dflash_with_roots_and_headroom(
     Ok(None)
 }
 
+fn should_attach_dflash(explicit: bool, unavailable: Option<&str>) -> anyhow::Result<bool> {
+    let Some(reason) = unavailable else {
+        return Ok(true);
+    };
+    if explicit {
+        anyhow::bail!("{reason}");
+    }
+    tracing::warn!("Skipping automatic DFlash. {reason}");
+    Ok(false)
+}
+
+pub(crate) async fn attach_dflash(
+    pipeline: &crate::types::LoadedPipeline,
+    (path, block_size): (String, usize),
+    explicit: bool,
+) -> anyhow::Result<bool> {
+    let mut pipeline = pipeline.lock().await;
+    if !should_attach_dflash(explicit, pipeline.dflash_unavailable_reason())? {
+        return Ok(false);
+    }
+    pipeline.attach_speculative(hanzo_engine::SpeculativeConfig::Dflash { path, block_size })?;
+    Ok(true)
+}
+
 /// Resolve effective PagedAttention enablement when a DFlash drafter is attached.
 ///
 /// Leaving `paged_attn=off` silently disables DFlash 2 verification on Metal/Vulkan and costs
@@ -291,6 +315,15 @@ pub fn auto_paged_attn_for_dflash(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_known_blocker_can_skip_automatic_dflash() {
+        let blocker = Some("PagedAttention required");
+        assert!(should_attach_dflash(true, blocker).is_err());
+        assert!(!should_attach_dflash(false, blocker).unwrap());
+        assert!(should_attach_dflash(true, None).unwrap());
+        assert!(should_attach_dflash(false, None).unwrap());
+    }
 
     #[test]
     fn dflash_auto_discovery_finds_sibling_and_respects_opt_out_and_model_family() {

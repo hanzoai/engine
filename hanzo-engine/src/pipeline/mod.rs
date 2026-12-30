@@ -1562,6 +1562,11 @@ pub trait Pipeline:
         resolve_paged_prefill_chunk_size()
     }
 
+    /// A known blocker before attempting a DFlash load. None does not guarantee attachment.
+    fn dflash_unavailable_reason(&self) -> Option<&'static str> {
+        None
+    }
+
     fn attach_speculative(
         &mut self,
         _config: crate::speculative::SpeculativeConfig,

@@ -1026,9 +1026,7 @@ impl ServerBuilder {
                 available_headroom_bytes,
             )?
         };
-        auto_profile.set_effective_dflash_auto(effective_dflash.is_some());
-        auto_profile.apply_runtime_defaults(&device);
-        auto_profile.log_startup();
+        auto_profile.apply_sparse_kv_defaults();
         let mapper = init_mapper(&self.num_device_layers, &auto_device_map_params);
         let paged_attn = resolve_qsa_sliding_paged_attn(
             &device,
@@ -1087,11 +1085,11 @@ impl ServerBuilder {
         )?;
         info!("Model loaded.");
 
-        if let Some((path, block_size)) = effective_dflash.clone() {
-            pipeline
-                .lock()
-                .await
-                .attach_speculative(hanzo_engine::SpeculativeConfig::Dflash { path, block_size })?;
+        auto_profile.set_effective_dflash_auto(false);
+        if let Some(draft) = effective_dflash {
+            auto_profile.set_effective_dflash_auto(
+                crate::auto_profile::attach_dflash(&pipeline, draft, self.dflash.is_some()).await?,
+            );
         } else if let Some(draft_model) = self.draft_model.clone() {
             let draft_loader = LoaderBuilder::new(draft_model).build()?;
             let draft_pipeline = draft_loader.load_model_from_hf(
@@ -1131,6 +1129,8 @@ impl ServerBuilder {
             )?;
         }
 
+        auto_profile.record_active_profile(&device);
+        auto_profile.log_startup();
         let scheduler_config = init_scheduler_config(&cache_config, &pipeline, self.max_seqs).await;
 
         let search_embedding_model =
@@ -1329,9 +1329,7 @@ impl ServerBuilder {
                 available_headroom_bytes,
             )?
         };
-        auto_profile.set_effective_dflash_auto(effective_dflash.is_some());
-        auto_profile.apply_runtime_defaults(&device);
-        auto_profile.log_startup();
+        auto_profile.apply_sparse_kv_defaults();
         let mapper = init_mapper(
             &first_model
                 .num_device_layers
@@ -1379,11 +1377,11 @@ impl ServerBuilder {
             isq,
             cache_config,
         )?;
-        if let Some((path, block_size)) = effective_dflash.clone() {
-            pipeline
-                .lock()
-                .await
-                .attach_speculative(hanzo_engine::SpeculativeConfig::Dflash { path, block_size })?;
+        auto_profile.set_effective_dflash_auto(false);
+        if let Some(draft) = effective_dflash {
+            auto_profile.set_effective_dflash_auto(
+                crate::auto_profile::attach_dflash(&pipeline, draft, self.dflash.is_some()).await?,
+            );
         } else if let Some(draft_model) = self.draft_model.clone() {
             let draft_loader = LoaderBuilder::new(draft_model).build()?;
             let draft_pipeline = draft_loader.load_model_from_hf(
@@ -1422,6 +1420,8 @@ impl ServerBuilder {
                 },
             )?;
         }
+        auto_profile.record_active_profile(&device);
+        auto_profile.log_startup();
         let first_pipeline_name = pipeline.lock().await.name();
         let first_primary_id = first_model
             .alias

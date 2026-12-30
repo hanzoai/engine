@@ -1621,6 +1621,13 @@ impl Pipeline for MultimodalPipeline {
         self.model.note_speculative_forward(seq_ids);
     }
 
+    fn dflash_unavailable_reason(&self) -> Option<&'static str> {
+        crate::speculative::target::multimodal_dflash_blocker(
+            self.model.supports_multimodal_dflash(),
+            self.get_metadata().cache_engine.is_some(),
+        )
+    }
+
     fn attach_speculative(
         &mut self,
         mut config: crate::speculative::SpeculativeConfig,
@@ -1631,6 +1638,11 @@ impl Pipeline for MultimodalPipeline {
         self.measured.clear_drafter();
         if matches!(config, SpeculativeConfig::Off) {
             return Ok(());
+        }
+        if matches!(config, SpeculativeConfig::Dflash { .. }) {
+            if let Some(reason) = self.dflash_unavailable_reason() {
+                hanzo_ml::bail!("{reason}");
+            }
         }
         let pending = crate::pipeline::Measured::prepare_drafter(&mut config)
             .map_err(|e| hanzo_ml::Error::msg(e.to_string()))?;
