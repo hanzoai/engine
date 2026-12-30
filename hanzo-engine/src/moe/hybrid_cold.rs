@@ -360,7 +360,17 @@ impl GgufCpuExpertBank {
         down: Arc<QTensor>,
     ) -> Result<Self> {
         let (e, inter, hidden) = gate.shape().dims3()?;
-        let _ = (e, inter, hidden);
+        let (eu, iu, hu) = up.shape().dims3()?;
+        let (ed, hd, id) = down.shape().dims3()?;
+        if e == 0 || e != eu || e != ed || inter != iu || inter != id || hidden != hu || hidden != hd
+        {
+            hanzo_ml::bail!(
+                "GgufCpuExpertBank shape mismatch: gate={:?}, up={:?}, down={:?}",
+                gate.shape(),
+                up.shape(),
+                down.shape()
+            );
+        }
         let bytes_of = |qt: &QTensor| -> usize {
             let elems = qt.shape().elem_count();
             let bs = qt.dtype().block_size();
@@ -445,6 +455,12 @@ impl ColdExpertBank for QuantMethodExpertBank {
         act: Activation,
         swiglu_limit: Option<f32>,
     ) -> Result<Tensor> {
+        if expert_id >= self.gate.len() {
+            hanzo_ml::bail!(
+                "QuantMethodExpertBank: expert_id {expert_id} out of bounds for num_experts={}",
+                self.gate.len()
+            );
+        }
         let g = self.gate[expert_id].forward(x_cpu)?;
         let u = self.up[expert_id].forward(x_cpu)?;
         let (g, u) = crate::ops::swiglu_clamp(&g, &u, swiglu_limit)?;
@@ -644,23 +660,33 @@ impl HybridExpertDispatch {
 
     /// Partition `[num_tokens, topk]` routing indices into VRAM-hot assignments and
     /// cross-token deduplicated CPU-cold expert groups (sorted by `expert_id`).
+    ///
+    /// Fails closed if `topk_ids` / `topk_weights` lengths do not equal `num_tokens * topk`
+    /// or if any `expert_id >= self.hot_set.num_experts()`.
     pub fn plan(
         &self,
         topk_ids: &[u32],
         topk_weights: &[f32],
         num_tokens: usize,
         topk: usize,
-    ) -> HybridDispatchPlan {
-        let total = num_tokens * topk;
-        debug_assert_eq!(topk_ids.len(), total);
-        debug_assert_eq!(topk_weights.len(), total);
+    ) -> Result<HybridDispatchPlan> {
+        let total = num_tokens.checked_mul(topk).ok_or_else(|| {
+            hanzo_ml::Error::Msg(format!(
+                "HybridExpertDispatch: num_tokens={num_tokens} * topk={topk} overflow"
+            ))
+        })?;
+        if topk_ids.len() != total || topk_weights.len() != total {
+            hanzo_ml::bail!(
+                "HybridExpertDispatch: routing length mismatch: expected {total} ({num_tokens}x{topk}), got topk_ids={} topk_weights={}",
+                topk_ids.len(),
+                topk_weights.len()
+            );
+        }
 
         let num_experts = self.hot_set.num_experts();
         let mut hot_gpu_assignments = Vec::with_capacity(total);
         // Direct O(1) slot table indexed by expert_id (zero hashing, exact ascending order).
         let mut cold_buckets: Vec<Vec<TokenAssignment>> = vec![Vec::new(); num_experts];
-        let mut extra_cold: std::collections::BTreeMap<usize, Vec<TokenAssignment>> =
-            std::collections::BTreeMap::new();
         let mut cold_token_mask = vec![false; num_tokens];
         let mut raw_cold_assignments = 0usize;
 
@@ -668,6 +694,11 @@ impl HybridExpertDispatch {
             let base = token_idx * topk;
             for slot_idx in 0..topk {
                 let expert_id = topk_ids[base + slot_idx] as usize;
+                if expert_id >= num_experts {
+                    hanzo_ml::bail!(
+                        "HybridExpertDispatch: expert_id {expert_id} out of bounds for num_experts={num_experts} (token={token_idx}, slot={slot_idx})"
+                    );
+                }
                 let weight = topk_weights[base + slot_idx];
                 if self.hot_set.is_hot(expert_id) {
                     hot_gpu_assignments.push(HotExpertAssignment {
@@ -679,26 +710,13 @@ impl HybridExpertDispatch {
                 } else {
                     raw_cold_assignments += 1;
                     cold_token_mask[token_idx] = true;
-                    let assign = TokenAssignment { token_idx, weight };
-                    if expert_id < num_experts {
-                        cold_buckets[expert_id].push(assign);
-                    } else {
-                        extra_cold.entry(expert_id).or_default().push(assign);
-                    }
+                    cold_buckets[expert_id].push(TokenAssignment { token_idx, weight });
                 }
             }
         }
 
         let mut cold_cpu_groups = Vec::new();
         for (expert_id, assignments) in cold_buckets.into_iter().enumerate() {
-            if !assignments.is_empty() {
-                cold_cpu_groups.push(ColdExpertGroup {
-                    expert_id,
-                    assignments,
-                });
-            }
-        }
-        for (expert_id, assignments) in extra_cold {
             if !assignments.is_empty() {
                 cold_cpu_groups.push(ColdExpertGroup {
                     expert_id,
@@ -714,7 +732,7 @@ impl HybridExpertDispatch {
             .collect();
         let unique_cold_experts = cold_cpu_groups.len();
 
-        HybridDispatchPlan {
+        Ok(HybridDispatchPlan {
             num_tokens,
             topk,
             hot_gpu_assignments,
@@ -722,7 +740,7 @@ impl HybridExpertDispatch {
             cold_token_indices,
             raw_cold_assignments,
             unique_cold_experts,
-        }
+        })
     }
 
     /// Execute hybrid GPU-hot / CPU-cold split MoE over `xs_flat: [num_tokens, hidden_dim]`,
@@ -752,6 +770,12 @@ impl HybridExpertDispatch {
                 "HybridExpertDispatch token mismatch: xs has {num_tokens}, topk_ids has {id_tokens}"
             );
         }
+        let (w_tokens, w_topk) = topk_weights.dims2()?;
+        if w_tokens != num_tokens || w_topk != topk {
+            hanzo_ml::bail!(
+                "HybridExpertDispatch topk_weights shape mismatch: expected ({num_tokens}, {topk}), got ({w_tokens}, {w_topk})"
+            );
+        }
 
         let ids_host = topk_ids
             .to_device(&Device::Cpu)?
@@ -764,7 +788,7 @@ impl HybridExpertDispatch {
             .flatten_all()?
             .to_vec1::<f32>()?;
 
-        let plan = self.plan(&ids_host, &weights_host, num_tokens, topk);
+        let plan = self.plan(&ids_host, &weights_host, num_tokens, topk)?;
         let out = self.execute_plan(xs_flat, &plan, hot_eval, cold_bank, hidden_dim)?;
         Ok((out, plan))
     }
@@ -1308,7 +1332,7 @@ mod tests {
         );
 
         // 3. Verify Zen 7/8 PCIe bandwidth savings math (H=2048 BF16: 4 KB/tok vs 220 KB/expert):
-        let single_tok_plan = dispatch.plan(&ids_vec[0..topk], &w_vec[0..topk], 1, topk);
+        let single_tok_plan = dispatch.plan(&ids_vec[0..topk], &w_vec[0..topk], 1, topk)?;
         // 1 token with 6 cold experts: D2H+H2D = 8 KB vs 6 * 220 KB = 1320 KB -> 165x PCIe savings!
         let pcie_ratio_1tok = single_tok_plan.pcie_bandwidth_reduction_ratio(2048, 2, 220 * 1024);
         assert!(
@@ -1316,7 +1340,7 @@ mod tests {
             "expected >= 55x PCIe bandwidth reduction, got {pcie_ratio_1tok:.1}x"
         );
         // Single-expert baseline: 1 cold expert (220 KB) vs 4 KB output (8 KB round-trip) = 27.5x–55x.
-        let one_cold_plan = dispatch.plan(&[40], &[1.0], 1, 1);
+        let one_cold_plan = dispatch.plan(&[40], &[1.0], 1, 1)?;
         assert_eq!(one_cold_plan.pcie_transfer_bytes_hybrid(2048, 2), 8 * 1024);
         assert_eq!(
             one_cold_plan.pcie_transfer_bytes_weight_upload(220 * 1024),
@@ -1499,6 +1523,87 @@ mod tests {
         assert_eq!(plan_cold.unique_cold_experts, 7); // {0,1,2,3,4,5,6}
         assert_eq!(cold_counting_2.fetches(), 7);
         assert!(max_abs_diff(&out_cold, &ref_out)? < 1e-4);
+        Ok(())
+    }
+
+    #[test]
+    fn fail_closed_on_oob_expert_id_and_shape_mismatches() -> Result<()> {
+        let num_experts = 16usize;
+        let hidden = 32usize;
+        let inter = 32usize;
+        let hot_set = HotExpertSet::from_resident_ids(num_experts, 0..4);
+        let dispatch = HybridExpertDispatch::new(hot_set, Activation::Silu, None);
+
+        // 1. OOB expert_id in plan() returns Err instead of panicking.
+        let oob_plan = dispatch.plan(&[0, 16], &[0.5, 0.5], 1, 2);
+        assert!(
+            oob_plan.is_err(),
+            "OOB expert_id=16 for num_experts=16 must return Err"
+        );
+
+        // 2. Routing length mismatch in plan() returns Err.
+        let bad_len = dispatch.plan(&[0, 1], &[0.5], 1, 2);
+        assert!(bad_len.is_err(), "mismatched topk_weights len must return Err");
+
+        let gate = Tensor::zeros((num_experts, inter, hidden), DType::F32, &Device::Cpu)?;
+        let up = Tensor::zeros((num_experts, inter, hidden), DType::F32, &Device::Cpu)?;
+        let down = Tensor::zeros((num_experts, hidden, inter), DType::F32, &Device::Cpu)?;
+        let hot_eval = TensorHotExpertEvaluator::new(
+            gate.clone(),
+            up.clone(),
+            down.clone(),
+            Activation::Silu,
+            None,
+        );
+        let cold_bank = CpuTensorExpertBank::new(gate.clone(), up.clone(), down.clone())?;
+        let xs = Tensor::zeros((2, hidden), DType::F32, &Device::Cpu)?;
+
+        // 3. OOB expert_id in forward() returns Err cleanly.
+        let oob_ids = Tensor::from_vec(vec![0u32, 99u32, 1u32, 2u32], (2, 2), &Device::Cpu)?;
+        let ok_w = Tensor::from_vec(vec![0.5f32; 4], (2, 2), &Device::Cpu)?;
+        assert!(
+            dispatch
+                .forward(&xs, &oob_ids, &ok_w, &hot_eval, &cold_bank)
+                .is_err(),
+            "forward() must return Err on OOB expert_id"
+        );
+
+        // 4. topk_weights shape mismatch in forward() returns Err cleanly.
+        let ok_ids = Tensor::from_vec(vec![0u32, 5u32, 1u32, 6u32], (2, 2), &Device::Cpu)?;
+        let bad_w_rows = Tensor::from_vec(vec![0.5f32; 2], (1, 2), &Device::Cpu)?;
+        let bad_w_cols = Tensor::from_vec(vec![0.25f32; 6], (2, 3), &Device::Cpu)?;
+        assert!(
+            dispatch
+                .forward(&xs, &ok_ids, &bad_w_rows, &hot_eval, &cold_bank)
+                .is_err(),
+            "forward() must reject mismatched topk_weights rows"
+        );
+        assert!(
+            dispatch
+                .forward(&xs, &ok_ids, &bad_w_cols, &hot_eval, &cold_bank)
+                .is_err(),
+            "forward() must reject mismatched topk_weights topk width"
+        );
+
+        // 5. GgufCpuExpertBank::from_qtensors rejects mismatched up/down shapes.
+        let gate_qt = Arc::new(QTensor::quantize(&gate, GgmlDType::Q8_0)?);
+        let bad_up = Tensor::zeros((num_experts - 1, inter, hidden), DType::F32, &Device::Cpu)?;
+        let bad_up_qt = Arc::new(QTensor::quantize(&bad_up, GgmlDType::Q8_0)?);
+        let down_qt = Arc::new(QTensor::quantize(&down, GgmlDType::Q8_0)?);
+        assert!(
+            GgufCpuExpertBank::from_qtensors(gate_qt.clone(), bad_up_qt, down_qt.clone()).is_err(),
+            "GgufCpuExpertBank must reject mismatched expert counts"
+        );
+
+        // 6. QuantMethodExpertBank::forward_expert_batch rejects OOB expert_id.
+        let empty_qbank = QuantMethodExpertBank::new(vec![], vec![], vec![], 0)?;
+        let x1 = Tensor::zeros((1, hidden), DType::F32, &Device::Cpu)?;
+        assert!(
+            empty_qbank
+                .forward_expert_batch(0, &x1, Activation::Silu, None)
+                .is_err(),
+            "QuantMethodExpertBank must return Err on OOB expert_id"
+        );
         Ok(())
     }
 }

@@ -1701,17 +1701,17 @@ impl FusedMoe {
                 let (gate, up, down) =
                     (gate_bank.qmatmul(), up_bank.qmatmul(), down_bank.qmatmul());
                 // Hybrid GPU-Hot / CPU-Cold split MoE + DFlash batched cold-expert deduplication.
-                // Zero overhead when `--hybrid-cold-cpu` is off or no cold bank is attached.
-                if crate::perf_flags::hybrid_cold_cpu_enabled()
-                    && !has_adapter_delta
-                    && !has_growth
-                    && !xs.track_op()
-                    && !weights.track_op()
-                    && self.gate_exps_had.is_none()
-                    && self.up_exps_had.is_none()
-                    && self.down_exps_had.is_none()
-                {
-                    if let Some(ref hybrid) = self.hybrid_cold {
+                // Check `self.hybrid_cold` FIRST: single null-pointer branch when unattached.
+                if let Some(ref hybrid) = self.hybrid_cold {
+                    if crate::perf_flags::hybrid_cold_cpu_enabled()
+                        && !has_adapter_delta
+                        && !has_growth
+                        && !xs.track_op()
+                        && !weights.track_op()
+                        && self.gate_exps_had.is_none()
+                        && self.up_exps_had.is_none()
+                        && self.down_exps_had.is_none()
+                    {
                         let (combined, _plan) =
                             hybrid.forward_gguf(xs, ids, weights, gate, up, down)?;
                         let out = match shared {
