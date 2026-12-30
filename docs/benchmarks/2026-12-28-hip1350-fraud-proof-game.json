@@ -1,0 +1,212 @@
+{
+  "schema": "hip1350/v1",
+  "issue": "hanzoai/engine#67",
+  "reference": "ORA opML (MIT)",
+  "environment": {
+    "python": "3.13.5",
+    "platform": "Linux-6.12.115+-x86_64-with-glibc2.41",
+    "machine": "x86_64"
+  },
+  "scaling": [
+    {
+      "num_steps": 64,
+      "tokens": 1,
+      "bisection_rounds": 6,
+      "expected_log2_rounds": 6,
+      "arbiter_steps_executed": 1,
+      "arbiter_work_fraction": 0.015625,
+      "trace_commit_p50_ms": 0.5,
+      "trace_steps_per_sec": 128075.6,
+      "dispute_p50_ms": 0.12,
+      "dispute_p95_ms": 0.155,
+      "dispute_p99_ms": 0.161,
+      "full_reexec_usd_per_m_tokens": 1.2,
+      "optimistic_usd_per_m_tokens_by_challenge_rate": {
+        "0.0%": 0.603,
+        "0.1%": 20.6036,
+        "1.0%": 200.6091,
+        "5.0%": 1000.6335
+      }
+    },
+    {
+      "num_steps": 256,
+      "tokens": 4,
+      "bisection_rounds": 8,
+      "expected_log2_rounds": 8,
+      "arbiter_steps_executed": 1,
+      "arbiter_work_fraction": 0.003906,
+      "trace_commit_p50_ms": 1.954,
+      "trace_steps_per_sec": 131040.7,
+      "dispute_p50_ms": 0.175,
+      "dispute_p95_ms": 0.182,
+      "dispute_p99_ms": 0.183,
+      "full_reexec_usd_per_m_tokens": 1.2,
+      "optimistic_usd_per_m_tokens_by_challenge_rate": {
+        "0.0%": 0.603,
+        "0.1%": 5.6036,
+        "1.0%": 50.609,
+        "5.0%": 250.6331
+      }
+    },
+    {
+      "num_steps": 1024,
+      "tokens": 16,
+      "bisection_rounds": 10,
+      "expected_log2_rounds": 10,
+      "arbiter_steps_executed": 1,
+      "arbiter_work_fraction": 0.000977,
+      "trace_commit_p50_ms": 7.729,
+      "trace_steps_per_sec": 132487.5,
+      "dispute_p50_ms": 0.281,
+      "dispute_p95_ms": 0.297,
+      "dispute_p99_ms": 0.3,
+      "full_reexec_usd_per_m_tokens": 1.2,
+      "optimistic_usd_per_m_tokens_by_challenge_rate": {
+        "0.0%": 0.603,
+        "0.1%": 1.8536,
+        "1.0%": 13.109,
+        "5.0%": 63.133
+      }
+    },
+    {
+      "num_steps": 4096,
+      "tokens": 64,
+      "bisection_rounds": 12,
+      "expected_log2_rounds": 12,
+      "arbiter_steps_executed": 1,
+      "arbiter_work_fraction": 0.000244,
+      "trace_commit_p50_ms": 31.409,
+      "trace_steps_per_sec": 130407.6,
+      "dispute_p50_ms": 0.566,
+      "dispute_p95_ms": 0.602,
+      "dispute_p99_ms": 0.603,
+      "full_reexec_usd_per_m_tokens": 1.2,
+      "optimistic_usd_per_m_tokens_by_challenge_rate": {
+        "0.0%": 0.603,
+        "0.1%": 0.9161,
+        "1.0%": 3.734,
+        "5.0%": 16.258
+      }
+    },
+    {
+      "num_steps": 16384,
+      "tokens": 256,
+      "bisection_rounds": 14,
+      "expected_log2_rounds": 14,
+      "arbiter_steps_executed": 1,
+      "arbiter_work_fraction": 6.1e-05,
+      "trace_commit_p50_ms": 132.106,
+      "trace_steps_per_sec": 124021.8,
+      "dispute_p50_ms": 1.691,
+      "dispute_p95_ms": 1.86,
+      "dispute_p99_ms": 1.893,
+      "full_reexec_usd_per_m_tokens": 1.2,
+      "optimistic_usd_per_m_tokens_by_challenge_rate": {
+        "0.0%": 0.603,
+        "0.1%": 0.6817,
+        "1.0%": 1.3903,
+        "5.0%": 4.5393
+      }
+    }
+  ],
+  "adversarial_scenarios": [
+    {
+      "scenario": "first_step_bitflip",
+      "expected_step": 0,
+      "detected_step": 0,
+      "status": "prover_slashed_fraud",
+      "winner": "challenger",
+      "rounds": 10,
+      "arbiter_steps": 1,
+      "passed": true
+    },
+    {
+      "scenario": "mid_step_activation_drift",
+      "expected_step": 512,
+      "detected_step": 512,
+      "status": "prover_slashed_fraud",
+      "winner": "challenger",
+      "rounds": 10,
+      "arbiter_steps": 1,
+      "passed": true
+    },
+    {
+      "scenario": "last_step_logit_tamper",
+      "expected_step": 1023,
+      "detected_step": 1023,
+      "status": "prover_slashed_fraud",
+      "winner": "challenger",
+      "rounds": 10,
+      "arbiter_steps": 1,
+      "passed": true
+    },
+    {
+      "scenario": "multi_step_fault_locates_earliest",
+      "expected_step": 200,
+      "detected_step": 200,
+      "status": "prover_slashed_fraud",
+      "winner": "challenger",
+      "rounds": 10,
+      "arbiter_steps": 1,
+      "passed": true
+    },
+    {
+      "scenario": "malicious_false_challenge",
+      "expected_step": null,
+      "detected_step": 1023,
+      "status": "challenger_slashed_false_challenge",
+      "winner": "prover",
+      "rounds": 10,
+      "arbiter_steps": 1,
+      "passed": true
+    },
+    {
+      "scenario": "prover_midgame_equivocation",
+      "expected_step": null,
+      "detected_step": 384,
+      "status": "prover_slashed_equivocation",
+      "winner": "challenger",
+      "rounds": 3,
+      "arbiter_steps": 0,
+      "passed": true
+    },
+    {
+      "scenario": "challenger_stall_timeout",
+      "expected_step": null,
+      "detected_step": null,
+      "status": "challenger_slashed_timeout",
+      "winner": "prover",
+      "rounds": 2,
+      "arbiter_steps": 0,
+      "passed": true
+    },
+    {
+      "scenario": "prover_stall_timeout",
+      "expected_step": null,
+      "detected_step": null,
+      "status": "prover_slashed_timeout",
+      "winner": "challenger",
+      "rounds": 4,
+      "arbiter_steps": 0,
+      "passed": true
+    },
+    {
+      "scenario": "late_challenge_rejected",
+      "expected_step": null,
+      "detected_step": null,
+      "status": "rejected_late_challenge",
+      "winner": "prover",
+      "rounds": 0,
+      "arbiter_steps": 0,
+      "passed": true
+    }
+  ],
+  "summary": {
+    "scenarios_passed": 9,
+    "scenarios_total": 9,
+    "fault_detection_rate": 1.0,
+    "false_challenge_rejection_rate": 1.0,
+    "decentralization_hanzo_free_share": 1.0,
+    "sovereignty_exportable_receipts": true
+  }
+}
