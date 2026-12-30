@@ -105,7 +105,8 @@ impl CacheOptions {
 pub enum ExpertCachePolicyArg {
     /// Zipf-aware W-TinyLFU + SLRU (Probation ~20% / Protected ~80% + 4-bit CMS with aging).
     #[default]
-    #[serde(alias = "wtinylfu", alias = "slru")]
+    #[value(name = "w-tinylfu", alias = "w-tiny-lfu", alias = "wtinylfu", alias = "slru")]
+    #[serde(rename = "w-tinylfu", alias = "w-tiny-lfu", alias = "wtinylfu", alias = "slru")]
     WTinyLfu,
     /// Classic single-queue LRU eviction baseline.
     Lru,
