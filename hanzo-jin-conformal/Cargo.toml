@@ -1,0 +1,25 @@
+[package]
+name = "hanzo-jin-conformal"
+readme = "../README.md"
+authors = ["Hanzo AI"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Pure-Rust Jin multimodal Cl(4,1) conformal latent alignment, off-shell modal witnesses, and simplicial modal 2-horn filling (ZIP-0904, ZIP-0905, ZIP-0906; HIP-1518..1521)."
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+license.workspace = true
+homepage.workspace = true
+
+[lib]
+name = "jin_conformal"
+path = "src/lib.rs"
+
+[dependencies]
+hanzo-zen8-witness.workspace = true
+hex.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true

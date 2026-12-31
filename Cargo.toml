@@ -26,6 +26,8 @@ members = [
     "hanzo-receipt",
     "hanzo-wgpu",
     "hanzo-zen8-witness",
+    "hanzo-jin-conformal",
+    "hanzo-sekai-world",
 ]
 resolver = "2"
 
@@ -242,6 +244,8 @@ hanzo-train = { version = "1.7.51", path = "hanzo-train" }
 hanzo-tokenizer = { version = "1.7.41", path = "hanzo-tokenizer" }
 hanzo-kv-fabric = { version = "1.7.41", path = "hanzo-kv-fabric" }
 hanzo-zen8-witness = { version = "1.7.41", path = "hanzo-zen8-witness" }
+hanzo-jin-conformal = { version = "1.7.121", path = "hanzo-jin-conformal" }
+hanzo-sekai-world = { version = "1.7.121", path = "hanzo-sekai-world" }
 hanzo-zap = { version = "0.2.1" }
 
 # Hanzo native-ML extension crates (federated training, quantization, zen5 inference)

@@ -3419,6 +3419,7 @@ dependencies = [
  "hanzo-code-exec",
  "hanzo-flash-attn",
  "hanzo-flash-attn-v3",
+ "hanzo-jin-conformal",
  "hanzo-kernel",
  "hanzo-llm-mcp",
  "hanzo-metal-kernels",
@@ -3427,6 +3428,7 @@ dependencies = [
  "hanzo-paged-attn",
  "hanzo-quant",
  "hanzo-sandbox",
+ "hanzo-sekai-world",
  "hanzo-tokenizer",
  "hanzo-train",
  "hanzo-transformers",
@@ -3586,6 +3588,18 @@ dependencies = [
  "hanzo-flash-attn-build 0.11.10 (registry+https://github.com/rust-lang/crates.io-index)",
  "hanzo-ml",
  "rayon",
+]
+
+[[package]]
+name = "hanzo-jin-conformal"
+version = "1.7.121"
+dependencies = [
+ "hanzo-zen8-witness",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.18",
 ]
 
 [[package]]
@@ -3910,6 +3924,18 @@ dependencies = [
  "thiserror 2.0.18",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "hanzo-sekai-world"
+version = "1.7.121"
+dependencies = [
+ "hanzo-zen8-witness",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.18",
 ]
 
 [[package]]

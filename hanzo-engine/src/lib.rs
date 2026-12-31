@@ -194,6 +194,8 @@ pub mod npu;
 pub mod network;
 pub mod zen;
 pub mod zen8;
+pub use jin_conformal as jin;
+pub use sekai_world as sekai;
 /// Load a llama-family base model into a `hanzo_train::BaseModel` from an engine-loaded
 /// `Llama`, for engine-backed LoRA training.
 pub use models::llama_train::load_llama_base_for_training;

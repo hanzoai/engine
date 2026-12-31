@@ -1,0 +1,25 @@
+[package]
+name = "hanzo-sekai-world"
+readme = "../README.md"
+authors = ["Hanzo AI"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Pure-Rust Sekai conformal CSG/SDF world geometry, off-shell physics residual witnesses, and multi-agent epistemic world society (ZIP-0904, ZIP-0905, ZIP-0908; HIP-1518..1521)."
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+license.workspace = true
+homepage.workspace = true
+
+[lib]
+name = "sekai_world"
+path = "src/lib.rs"
+
+[dependencies]
+hanzo-zen8-witness.workspace = true
+hex.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
