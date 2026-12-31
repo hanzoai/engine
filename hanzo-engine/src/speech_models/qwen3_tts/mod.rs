@@ -18,8 +18,13 @@ mod talker;
 #[cfg(test)]
 mod tests;
 
-pub use config::{CodecConfig, Qwen3TtsConfig, SpeakerEncoderConfig};
-pub use model::{ChunkedCodecStreamer, CodecDecoder, Qwen3TtsModel, SpeakerEncoder};
+pub use config::{
+    CodePredictorConfig, CodecConfig, CodecDecoderConfig, Qwen3TtsConfig, SpeakerEncoderConfig,
+    TalkerConfig,
+};
+pub use model::{
+    ChunkedCodecStreamer, CodePredictor, CodecDecoder, Qwen3TtsModel, SpeakerEncoder, Talker,
+};
 pub use speaker_encoder::{decode_base64_audio, speaker_mel_spectrogram};
 
 use crate::pipeline::KvCache;

@@ -36,7 +36,7 @@ use hanzo_quant::{IsqType, ShardedVarBuilder};
 pub use audio::Qwen3AsrAudioProcessor;
 pub use config::{AudioEncoderConfig, Qwen3AsrConfig, TextDecoderConfig};
 use decoder::Qwen3AsrTextDecoder;
-use encoder::Qwen3AsrAudioEncoder;
+pub use encoder::Qwen3AsrAudioEncoder;
 pub use pipeline::{normalize_asr_language, Qwen3AsrPipeline};
 
 use crate::pipeline::KvCache;

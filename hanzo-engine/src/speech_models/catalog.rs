@@ -7,6 +7,7 @@ pub enum SpeechTask {
     Asr,
     Tts,
     Music,
+    FullDuplex,
 }
 
 /// Permissive SPDX open-source / open-weights license identifier.
@@ -231,6 +232,23 @@ pub const SOTA_SPEECH_CATALOG: &[SpeechCatalogEntry] = &[
             recommended_isq: Some(IsqType::Q8_0),
             supported_isq: TINY_INT8_PROFILE,
             approx_footprint_mb: 640,
+        },
+    },
+    SpeechCatalogEntry {
+        id: "llada3.0-live",
+        aliases: &["llada3_live", "llada3-live", "llada-live"],
+        hf_repo: "inclusionAI/LLaDA3.0-Live",
+        task: SpeechTask::FullDuplex,
+        arch: "llada3_live",
+        backend: SpeechBackendKind::NativeCandleSafetensors,
+        license: SpeechLicense::Apache2,
+        sample_rate_hz: 24_000,
+        streaming_capable: true,
+        quant_profile: SpeechQuantProfile {
+            preferred_dtype: "bf16",
+            recommended_isq: Some(IsqType::Q4K),
+            supported_isq: QWEN3_ISQ_SUPPORTED,
+            approx_footprint_mb: 9_600,
         },
     },
 ];
