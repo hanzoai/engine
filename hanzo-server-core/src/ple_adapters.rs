@@ -11,7 +11,8 @@
 //! - Supports binary `.plebank` containers (`PLEBANK\0` + JSON header + binary payload), JSON /
 //!   JSONL structured knowledge banks, and raw binary PLE tables.
 //! - Optional prompt context injection (`inject_context = true`) retrieves up to `top_k` entries
-//!   scoring `>= min_score` deterministically without mutating base model weights.
+//!   scoring `>= min_score` deterministically without mutating base model weights, merging into
+//!   any existing leading `system` message instead of injecting a duplicate `system` turn.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -32,6 +33,13 @@ use crate::types::{ExtractedState, SharedState};
 
 /// Binary container magic prefix for structured `.plebank` files (`PLEBANK\0`).
 pub const PLEBANK_MAGIC: &[u8; 8] = b"PLEBANK\0";
+/// Maximum permitted JSON metadata header length inside a `PLEBANK\0` container (`64 MiB`).
+pub const MAX_PLEBANK_HEADER_BYTES: usize = 64 * 1024 * 1024;
+/// Threshold above which fingerprinting hashes bounded leading/trailing windows + file length
+/// instead of faulting every page of a multi-GB memory-mapped `.plebank` table at startup.
+const FULL_HASH_THRESHOLD_BYTES: usize = 16 * 1024 * 1024;
+/// Window size sampled at head and tail for large-file fingerprints (`64 KiB`).
+const SAMPLED_HASH_WINDOW_BYTES: usize = 64 * 1024;
 /// Default number of top retrieved entries injected per prompt when `inject_context = true`.
 pub const DEFAULT_PLE_TOP_K: usize = 4;
 /// Maximum permitted `top_k` for PLE bank retrieval.
@@ -94,20 +102,19 @@ impl PleBankConfig {
         if self.path.as_os_str().is_empty() {
             bail!("ple_bank.path must be non-empty");
         }
-        if !(1..=MAX_PLE_TOP_K).contains(&self.top_k) {
-            bail!(
-                "ple_bank.top_k ({}) must be in 1..={MAX_PLE_TOP_K}",
-                self.top_k
-            );
-        }
-        if !self.min_score.is_finite() || !(0.0..=1.0).contains(&self.min_score) {
-            bail!(
-                "ple_bank.min_score ({}) must be a finite value in 0.0..=1.0",
-                self.min_score
-            );
-        }
-        Ok(())
+        validate_ple_params(self.top_k, self.min_score)
     }
+}
+
+/// Validate `top_k` (`1..=64`) and `min_score` (finite in `0.0..=1.0`) independently of path.
+pub fn validate_ple_params(top_k: usize, min_score: f32) -> Result<()> {
+    if !(1..=MAX_PLE_TOP_K).contains(&top_k) {
+        bail!("ple_bank.top_k ({top_k}) must be in 1..={MAX_PLE_TOP_K}");
+    }
+    if !min_score.is_finite() || !(0.0..=1.0).contains(&min_score) {
+        bail!("ple_bank.min_score ({min_score}) must be a finite value in 0.0..=1.0");
+    }
+    Ok(())
 }
 
 /// Detected container format of a `.plebank` file.
@@ -184,8 +191,12 @@ impl PleBankRuntime {
                 config.path.to_string_lossy()
             )
         })?;
-        let meta = std::fs::metadata(&canon)
-            .with_context(|| format!("cannot stat ple_bank '{}'", canon.display()))?;
+        // Open first and inspect metadata on the open file descriptor (no TOCTOU).
+        let file = File::open(&canon)
+            .with_context(|| format!("failed to open ple_bank '{}'", canon.display()))?;
+        let meta = file
+            .metadata()
+            .with_context(|| format!("cannot stat open ple_bank '{}'", canon.display()))?;
         if !meta.is_file() {
             bail!("ple_bank '{}' is not a regular file", canon.display());
         }
@@ -193,8 +204,6 @@ impl PleBankRuntime {
             bail!("ple_bank '{}' is empty (0 bytes)", canon.display());
         }
 
-        let file = File::open(&canon)
-            .with_context(|| format!("failed to open ple_bank '{}'", canon.display()))?;
         // SAFETY: The `.plebank` file is opened read-only and treated as an immutable
         // memory-mapped table/artifact for the lifetime of this runtime.
         let mmap = unsafe {
@@ -202,9 +211,8 @@ impl PleBankRuntime {
                 .with_context(|| format!("failed to mmap ple_bank '{}'", canon.display()))?
         };
 
-        let digest = Sha256::digest(&mmap[..]);
-        let sha256 = hex::encode(digest);
-        let (format, raw_entries) = parse_plebank_bytes(&mmap[..])?;
+        let sha256 = compute_plebank_fingerprint(&mmap[..]);
+        let (format, raw_entries) = parse_plebank_bytes(&canon, &mmap[..])?;
         let entries = raw_entries
             .into_iter()
             .enumerate()
@@ -327,11 +335,7 @@ impl PleBankRuntime {
                 })
             })
             .collect();
-        hits.sort_by(|a, b| {
-            b.score
-                .total_cmp(&a.score)
-                .then_with(|| a.id.cmp(&b.id))
-        });
+        hits.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
         hits.truncate(self.config.top_k);
         hits
     }
@@ -347,7 +351,10 @@ impl PleBankRuntime {
         }
         let mut out = String::from("[PLE Bank Context]\n");
         for hit in hits {
-            out.push_str(&format!("- [{}] (score={:.2}): {}\n", hit.id, hit.score, hit.text));
+            out.push_str(&format!(
+                "- [{}] (score={:.2}): {}\n",
+                hit.id, hit.score, hit.text
+            ));
         }
         Some(out)
     }
@@ -525,8 +532,13 @@ pub async fn ple_bank_status(
     }
 }
 
-/// Optionally prepend retrieved PLE bank context to a chat completion request when
+/// Optionally inject retrieved PLE bank context into a chat completion request when
 /// `inject_context = true`.
+///
+/// Preserves single-system chat templates and caller prefix caches: when `msgs[0]` already has
+/// `role == "system"`, appends the retrieved PLE context block onto that existing `system`
+/// message after caller instructions. Inserts a new `system` message at index `0` only when no
+/// leading `system` message is present.
 pub(crate) fn maybe_inject_ple_context(
     runtime: &PleBankRuntime,
     request: &mut ChatCompletionRequest,
@@ -552,17 +564,27 @@ pub(crate) fn maybe_inject_ple_context(
 
     match &mut request.messages {
         Either::Left(msgs) => {
-            msgs.insert(
-                0,
-                Message {
-                    content: Some(MessageContent::from_text(context_block)),
-                    role: "system".to_string(),
-                    name: None,
-                    tool_calls: None,
-                    tool_call_id: None,
-                    reasoning_content: None,
-                },
-            );
+            if let Some(first) = msgs.first_mut().filter(|m| m.role == "system") {
+                let merged = match first.content.as_ref().and_then(MessageContent::to_text) {
+                    Some(existing) if !existing.trim().is_empty() => {
+                        format!("{existing}\n\n{context_block}")
+                    }
+                    _ => context_block,
+                };
+                first.content = Some(MessageContent::from_text(merged));
+            } else {
+                msgs.insert(
+                    0,
+                    Message {
+                        content: Some(MessageContent::from_text(context_block)),
+                        role: "system".to_string(),
+                        name: None,
+                        tool_calls: None,
+                        tool_call_id: None,
+                        reasoning_content: None,
+                    },
+                );
+            }
         }
         Either::Right(prompt) => {
             *prompt = format!("{context_block}\n{prompt}");
@@ -570,12 +592,33 @@ pub(crate) fn maybe_inject_ple_context(
     }
 }
 
-fn parse_plebank_bytes(bytes: &[u8]) -> Result<(PleBankFormat, Vec<PleBankEntry>)> {
+/// Compute a deterministic SHA-256 fingerprint without page-faulting multi-GB raw tables:
+/// - Files `<= 16 MiB`: full-file SHA-256.
+/// - Files `> 16 MiB`: bounded SHA-256 over domain tag + exact byte length + head/tail 64 KiB.
+fn compute_plebank_fingerprint(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    if bytes.len() <= FULL_HASH_THRESHOLD_BYTES {
+        hasher.update(bytes);
+    } else {
+        hasher.update(b"PLEBANK-SAMPLED-V1");
+        hasher.update((bytes.len() as u64).to_le_bytes());
+        hasher.update(&bytes[..SAMPLED_HASH_WINDOW_BYTES]);
+        hasher.update(&bytes[bytes.len() - SAMPLED_HASH_WINDOW_BYTES..]);
+    }
+    hex::encode(hasher.finalize())
+}
+
+fn parse_plebank_bytes(path: &Path, bytes: &[u8]) -> Result<(PleBankFormat, Vec<PleBankEntry>)> {
     if bytes.starts_with(PLEBANK_MAGIC) {
         if bytes.len() < PLEBANK_MAGIC.len() + 4 {
             bail!("truncated PLEBANK binary container header");
         }
         let header_len = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
+        if header_len > MAX_PLEBANK_HEADER_BYTES {
+            bail!(
+                "PLEBANK header length ({header_len} bytes) exceeds maximum allowed ({MAX_PLEBANK_HEADER_BYTES} bytes)"
+            );
+        }
         let header_end = 12usize
             .checked_add(header_len)
             .ok_or_else(|| anyhow::anyhow!("PLEBANK header length overflow"))?;
@@ -594,30 +637,80 @@ fn parse_plebank_bytes(bytes: &[u8]) -> Result<(PleBankFormat, Vec<PleBankEntry>
         return Ok((PleBankFormat::BinaryContainer, env.entries));
     }
 
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase());
+    let is_explicit_json = matches!(ext.as_deref(), Some("json"));
+    let is_explicit_jsonl = matches!(ext.as_deref(), Some("jsonl"));
+
+    // For giant files without an explicit JSON/JSONL extension, avoid scanning multi-GB raw tables
+    // for UTF-8 at startup.
+    if bytes.len() > FULL_HASH_THRESHOLD_BYTES && !is_explicit_json && !is_explicit_jsonl {
+        return Ok((PleBankFormat::RawTable, Vec::new()));
+    }
+
     if let Ok(text) = std::str::from_utf8(bytes) {
         let trimmed = text.trim();
-        if trimmed.starts_with('{') {
-            if let Ok(env) = serde_json::from_str::<PleBankJsonEnvelope>(trimmed) {
-                return Ok((PleBankFormat::Json, env.entries));
-            }
-        } else if trimmed.starts_with('[') {
-            if let Ok(entries) = serde_json::from_str::<Vec<PleBankEntry>>(trimmed) {
-                return Ok((PleBankFormat::Json, entries));
-            }
-        }
-        let mut jsonl_entries = Vec::new();
-        let mut all_jsonl = true;
-        for line in trimmed.lines().map(str::trim).filter(|l| !l.is_empty()) {
-            if let Ok(entry) = serde_json::from_str::<PleBankEntry>(line) {
+        if is_explicit_jsonl {
+            let mut jsonl_entries = Vec::new();
+            for (line_no, line) in trimmed
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .enumerate()
+            {
+                let entry: PleBankEntry = serde_json::from_str(line).with_context(|| {
+                    format!(
+                        "malformed JSONL entry at line {} in '{}'",
+                        line_no + 1,
+                        path.display()
+                    )
+                })?;
                 jsonl_entries.push(entry);
-            } else {
-                all_jsonl = false;
-                break;
             }
-        }
-        if all_jsonl && !jsonl_entries.is_empty() {
             return Ok((PleBankFormat::Jsonl, jsonl_entries));
         }
+
+        if is_explicit_json || trimmed.starts_with('{') || trimmed.starts_with('[') {
+            if trimmed.starts_with('[') {
+                let entries: Vec<PleBankEntry> = serde_json::from_str(trimmed)
+                    .with_context(|| format!("malformed JSON array in '{}'", path.display()))?;
+                return Ok((PleBankFormat::Json, entries));
+            }
+            if trimmed.starts_with('{') {
+                if let Ok(env) = serde_json::from_str::<PleBankJsonEnvelope>(trimmed) {
+                    return Ok((PleBankFormat::Json, env.entries));
+                }
+                // Try JSONL when multiple `{...}` lines appear in a `.plebank` file.
+                let lines: Vec<&str> = trimmed
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .collect();
+                if !is_explicit_json && lines.len() > 1 {
+                    let mut jsonl_entries = Vec::with_capacity(lines.len());
+                    for (idx, line) in lines.iter().enumerate() {
+                        let entry: PleBankEntry = serde_json::from_str(line).with_context(|| {
+                            format!(
+                                "malformed JSONL entry at line {} in '{}'",
+                                idx + 1,
+                                path.display()
+                            )
+                        })?;
+                        jsonl_entries.push(entry);
+                    }
+                    return Ok((PleBankFormat::Jsonl, jsonl_entries));
+                }
+                bail!("malformed JSON object in '{}'", path.display());
+            }
+            bail!("malformed JSON document in '{}'", path.display());
+        }
+    } else if is_explicit_json || is_explicit_jsonl {
+        bail!(
+            "ple_bank '{}' has JSON/JSONL extension but is not valid UTF-8",
+            path.display()
+        );
     }
 
     Ok((PleBankFormat::RawTable, Vec::new()))
@@ -635,8 +728,7 @@ mod tests {
     use super::*;
     use std::io::Write;
 
-    #[test]
-    fn shared_ple_bank_mounts_once_across_zen_stack_with_arc_ptr_eq() {
+    fn sample_ple_runtime(inject_context: bool) -> (tempfile::NamedTempFile, Arc<PleBankRuntime>) {
         let mut tmp = tempfile::NamedTempFile::new().expect("create temp plebank");
         let payload = serde_json::json!({
             "entries": [
@@ -648,10 +740,28 @@ mod tests {
         tmp.flush().unwrap();
 
         let cfg = PleBankConfig::new(tmp.path())
-            .with_inject_context(true)
+            .with_inject_context(inject_context)
             .with_top_k(2)
             .with_min_score(0.2);
-        let shared = PleBankRuntime::open(cfg).expect("open shared .plebank");
+        let rt = PleBankRuntime::open(cfg).expect("open shared .plebank");
+        (tmp, rt)
+    }
+
+    fn make_chat_request(messages: Vec<(&str, &str)>) -> ChatCompletionRequest {
+        let msg_json: Vec<serde_json::Value> = messages
+            .into_iter()
+            .map(|(role, content)| serde_json::json!({ "role": role, "content": content }))
+            .collect();
+        serde_json::from_value(serde_json::json!({
+            "model": "zen7-35b-a3b",
+            "messages": msg_json
+        }))
+        .expect("deserialize ChatCompletionRequest")
+    }
+
+    #[test]
+    fn shared_ple_bank_mounts_once_across_zen_stack_with_arc_ptr_eq() {
+        let (_tmp, shared) = sample_ple_runtime(true);
         assert_eq!(shared.vram_bytes(), 0);
         assert_eq!(shared.format(), PleBankFormat::Json);
         assert_eq!(shared.entry_count(), 2);
@@ -664,7 +774,6 @@ mod tests {
         ];
         let mount_map = PleBankMountMap::mount_for_models(Arc::clone(&shared), &models);
 
-        // Every model in the Zen stack MUST hold the exact same Arc<PleBankRuntime>.
         for id in &models {
             let model_rt = mount_map.get(id).expect("model must have shared PLE mount");
             assert!(
@@ -683,7 +792,6 @@ mod tests {
         assert_eq!(status.models, models);
         assert!(status.mount_id.is_some());
 
-        // Verify deterministic retrieval, ranking, and context formatting.
         let hits = shared.query("shared speculative drafter nano");
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[0].id, "nano-draft");
@@ -695,8 +803,70 @@ mod tests {
     }
 
     #[test]
+    fn maybe_inject_ple_context_merges_existing_system_and_respects_all_edge_cases() {
+        // 1. inject_context = false -> no-op.
+        let (_tmp_off, rt_off) = sample_ple_runtime(false);
+        let mut req_off = make_chat_request(vec![("user", "shared speculative drafter nano")]);
+        maybe_inject_ple_context(&rt_off, &mut req_off);
+        let msgs_off = req_off.messages.unwrap_left();
+        assert_eq!(msgs_off.len(), 1);
+        assert_eq!(msgs_off[0].role, "user");
+
+        // 2. Existing leading `system` message -> merged into 1 system message with caller prompt first.
+        let (_tmp_on, rt_on) = sample_ple_runtime(true);
+        let mut req_sys = make_chat_request(vec![
+            ("system", "You are Zen."),
+            ("user", "shared speculative drafter nano"),
+        ]);
+        maybe_inject_ple_context(&rt_on, &mut req_sys);
+        let msgs_sys = req_sys.messages.unwrap_left();
+        assert_eq!(
+            msgs_sys.len(),
+            2,
+            "must NOT insert a duplicate system message when leading system already exists"
+        );
+        assert_eq!(msgs_sys[0].role, "system");
+        let merged_text = msgs_sys[0].content.as_ref().unwrap().to_text().unwrap();
+        assert!(
+            merged_text.starts_with("You are Zen.\n\n[PLE Bank Context]"),
+            "caller system prompt must precede PLE context, got: {merged_text}"
+        );
+        assert!(merged_text.contains("nano-draft"));
+        assert_eq!(msgs_sys[1].role, "user");
+
+        // 3. No leading `system` message -> inserts 1 new system message at index 0.
+        let mut req_no_sys = make_chat_request(vec![("user", "shared speculative drafter nano")]);
+        maybe_inject_ple_context(&rt_on, &mut req_no_sys);
+        let msgs_no_sys = req_no_sys.messages.unwrap_left();
+        assert_eq!(msgs_no_sys.len(), 2);
+        assert_eq!(msgs_no_sys[0].role, "system");
+        assert!(msgs_no_sys[0]
+            .content
+            .as_ref()
+            .unwrap()
+            .to_text()
+            .unwrap()
+            .starts_with("[PLE Bank Context]"));
+        assert_eq!(msgs_no_sys[1].role, "user");
+
+        // 4. System-only messages (no user message) -> no-op.
+        let mut req_sys_only = make_chat_request(vec![("system", "You are Zen.")]);
+        maybe_inject_ple_context(&rt_on, &mut req_sys_only);
+        let msgs_sys_only = req_sys_only.messages.unwrap_left();
+        assert_eq!(msgs_sys_only.len(), 1);
+        assert_eq!(
+            msgs_sys_only[0].content.as_ref().unwrap().to_text().unwrap(),
+            "You are Zen."
+        );
+
+        // 5. Empty messages -> no-op.
+        let mut req_empty = make_chat_request(vec![]);
+        maybe_inject_ple_context(&rt_on, &mut req_empty);
+        assert!(req_empty.messages.unwrap_left().is_empty());
+    }
+
+    #[test]
     fn binary_plebank_container_and_raw_table_open_zero_copy() {
-        // Binary container: PLEBANK\0 + u32 LE header len + JSON + raw embedding bytes.
         let mut bin_file = tempfile::NamedTempFile::new().unwrap();
         let header = br#"{"entries":[{"id":"e1","text":"zero copy mmap","tags":["ple"]}]}"#;
         bin_file.write_all(PLEBANK_MAGIC).unwrap();
@@ -713,9 +883,10 @@ mod tests {
         assert_eq!(rt.vram_bytes(), 0);
         assert!(rt.as_bytes().ends_with(&[0xDE, 0xAD, 0xBE, 0xEF]));
 
-        // Raw binary table (non-UTF8 bytes).
         let mut raw_file = tempfile::NamedTempFile::new().unwrap();
-        raw_file.write_all(&[0xFF, 0x00, 0xAB, 0xCD, 0x12, 0x34]).unwrap();
+        raw_file
+            .write_all(&[0xFF, 0x00, 0xAB, 0xCD, 0x12, 0x34])
+            .unwrap();
         raw_file.flush().unwrap();
 
         let raw_rt = PleBankRuntime::open(PleBankConfig::new(raw_file.path())).unwrap();
@@ -751,11 +922,9 @@ mod tests {
     }
 
     #[test]
-    fn ple_bank_open_rejects_empty_missing_and_truncated_container_files() {
-        // Missing file fails closed.
+    fn ple_bank_open_rejects_empty_missing_oversized_header_and_malformed_json() {
         assert!(PleBankRuntime::open(PleBankConfig::new("/nonexistent/missing.plebank")).is_err());
 
-        // Empty 0-byte file fails closed.
         let empty = tempfile::NamedTempFile::new().unwrap();
         assert!(PleBankRuntime::open(PleBankConfig::new(empty.path())).is_err());
 
@@ -766,6 +935,35 @@ mod tests {
         trunc.write_all(b"{}").unwrap();
         trunc.flush().unwrap();
         assert!(PleBankRuntime::open(PleBankConfig::new(trunc.path())).is_err());
+
+        // Oversized PLEBANK header (> 64 MiB cap) fails closed.
+        let mut oversized = tempfile::NamedTempFile::new().unwrap();
+        oversized.write_all(PLEBANK_MAGIC).unwrap();
+        oversized
+            .write_all(&((MAX_PLEBANK_HEADER_BYTES as u32) + 1).to_le_bytes())
+            .unwrap();
+        oversized.write_all(b"{}").unwrap();
+        oversized.flush().unwrap();
+        let err = PleBankRuntime::open(PleBankConfig::new(oversized.path()))
+            .expect_err("oversized PLEBANK header must fail closed");
+        assert!(err.to_string().contains("exceeds maximum allowed"), "{err}");
+
+        // Malformed .json file fails closed instead of silently falling back to RawTable.
+        let dir = tempfile::tempdir().unwrap();
+        let bad_json = dir.path().join("broken.json");
+        std::fs::write(&bad_json, b"{ \"entries\": [ broken }").unwrap();
+        assert!(
+            PleBankRuntime::open(PleBankConfig::new(&bad_json)).is_err(),
+            "malformed .json plebank must fail closed"
+        );
+
+        // Malformed .jsonl file fails closed instead of silently falling back to RawTable.
+        let bad_jsonl = dir.path().join("broken.jsonl");
+        std::fs::write(&bad_jsonl, b"{\"id\":\"ok\",\"text\":\"hi\"}\nnot-json\n").unwrap();
+        assert!(
+            PleBankRuntime::open(PleBankConfig::new(&bad_jsonl)).is_err(),
+            "malformed .jsonl plebank must fail closed"
+        );
 
         // Unmounted status reports mounted=false, shared=false, vram_bytes=0.
         let unmounted = PleBankStatus::unmounted(vec!["zen7".to_string()]);

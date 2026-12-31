@@ -257,6 +257,7 @@ mod learning_tier2_fit;
 mod local_enso;
 pub mod memory_banks;
 pub mod model_registry;
+pub mod multi_model_config;
 pub mod music_generation;
 pub mod observe;
 pub mod openai;

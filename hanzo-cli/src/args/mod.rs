@@ -1512,11 +1512,14 @@ impl BenchRuntimeOptions {
     }
 
     pub fn effective_draft_gamma(&self) -> anyhow::Result<usize> {
-        let g = self
-            .draft_gamma
-            .or(self.gamma)
-            .unwrap_or(DEFAULT_SPECULATIVE_GAMMA);
-        hanzo_server_core::server::validate_draft_gamma(g)
+        if let Some(g) = self.draft_gamma {
+            return hanzo_server_core::server::validate_draft_gamma(g);
+        }
+        if self.draft_model.is_some() {
+            let g = self.gamma.unwrap_or(DEFAULT_SPECULATIVE_GAMMA);
+            return hanzo_server_core::server::validate_draft_gamma(g);
+        }
+        Ok(DEFAULT_SPECULATIVE_GAMMA)
     }
 
     pub fn lsa_config(&self) -> Option<hanzo_engine::LsaConfig> {
@@ -1623,18 +1626,31 @@ impl RuntimeOptions {
     }
 
     pub fn effective_draft_gamma(&self) -> anyhow::Result<usize> {
-        let g = self
-            .draft_gamma
-            .or(self.gamma)
-            .unwrap_or(DEFAULT_SPECULATIVE_GAMMA);
-        hanzo_server_core::server::validate_draft_gamma(g)
+        if let Some(g) = self.draft_gamma {
+            return hanzo_server_core::server::validate_draft_gamma(g);
+        }
+        if self.draft_model.is_some() {
+            let g = self.gamma.unwrap_or(DEFAULT_SPECULATIVE_GAMMA);
+            return hanzo_server_core::server::validate_draft_gamma(g);
+        }
+        Ok(DEFAULT_SPECULATIVE_GAMMA)
     }
 
     /// Build a validated shared [`hanzo_server_core::ple_adapters::PleBankConfig`] from CLI/TOML
-    /// `--ple-bank` options, if configured.
+    /// `--ple-bank` options, if configured. Always validates `--ple-top-k` and `--ple-min-score`
+    /// even when `--ple-bank` is unset so invalid flag values fail closed.
     pub fn ple_bank_config(
         &self,
     ) -> anyhow::Result<Option<hanzo_server_core::ple_adapters::PleBankConfig>> {
+        if self.ple_top_k.is_some() || self.ple_min_score.is_some() {
+            let top_k = self
+                .ple_top_k
+                .unwrap_or(hanzo_server_core::ple_adapters::DEFAULT_PLE_TOP_K);
+            let min_score = self
+                .ple_min_score
+                .unwrap_or(hanzo_server_core::ple_adapters::DEFAULT_PLE_MIN_SCORE);
+            hanzo_server_core::ple_adapters::validate_ple_params(top_k, min_score)?;
+        }
         let Some(ref path) = self.ple_bank else {
             return Ok(None);
         };
@@ -1935,11 +1951,25 @@ fn parse_draft_gamma(s: &str) -> Result<usize, String> {
     hanzo_server_core::server::validate_draft_gamma(val).map_err(|e| e.to_string())
 }
 
+fn expand_tilde_path(raw: &str) -> String {
+    if let Some(rest) = raw.strip_prefix("~/") {
+        if let Some(home) = dirs::home_dir() {
+            return home.join(rest).to_string_lossy().into_owned();
+        }
+    } else if raw == "~" {
+        if let Some(home) = dirs::home_dir() {
+            return home.to_string_lossy().into_owned();
+        }
+    }
+    raw.to_string()
+}
+
 fn looks_like_local_path(raw: &str) -> bool {
     raw.starts_with('/')
         || raw.starts_with("./")
         || raw.starts_with("../")
         || raw.starts_with("~/")
+        || raw == "~"
         || raw.ends_with(".gguf")
         || raw.ends_with(".GGUF")
 }
@@ -1965,18 +1995,22 @@ pub(crate) fn build_draft_model_selected(
         anyhow::bail!("--draft-model must be a non-empty model ID or local path");
     }
 
+    let is_local = looks_like_local_path(trimmed);
+    let expanded = expand_tilde_path(trimmed);
+    let effective = expanded.as_str();
+
     let explicit_file = draft_quantized_file
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let path = std::path::Path::new(trimmed);
+    let path = std::path::Path::new(effective);
 
     if let Some(qfile) = explicit_file {
-        if looks_like_local_path(trimmed) && !path.exists() {
-            anyhow::bail!("--draft-model path '{}' does not exist", trimmed);
+        if is_local && !path.exists() {
+            anyhow::bail!("--draft-model path '{}' does not exist", effective);
         }
         return Ok(Some(
             hanzo_server_core::server::select_draft_model_from_path(
-                trimmed,
+                effective,
                 Some(qfile),
                 max_seq_len,
                 max_batch_size,
@@ -1990,11 +2024,11 @@ pub(crate) fn build_draft_model_selected(
         .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
     {
         if !path.is_file() {
-            anyhow::bail!("--draft-model GGUF file '{}' does not exist", trimmed);
+            anyhow::bail!("--draft-model GGUF file '{}' does not exist", effective);
         }
         return Ok(Some(
             hanzo_server_core::server::select_draft_model_from_path(
-                trimmed,
+                effective,
                 None,
                 max_seq_len,
                 max_batch_size,
@@ -2006,7 +2040,7 @@ pub(crate) fn build_draft_model_selected(
         if hanzo_server_core::server::is_local_safetensors_dir(path) {
             return Ok(Some(
                 hanzo_server_core::server::select_draft_model_from_path(
-                    trimmed,
+                    effective,
                     None,
                     max_seq_len,
                     max_batch_size,
@@ -2028,12 +2062,12 @@ pub(crate) fn build_draft_model_selected(
         if !has_gguf {
             anyhow::bail!(
                 "--draft-model directory '{}' contains neither config.json + *.safetensors nor *.gguf weights",
-                trimmed
+                effective
             );
         }
         return Ok(Some(
             hanzo_server_core::server::select_draft_model_from_path(
-                trimmed,
+                effective,
                 None,
                 max_seq_len,
                 max_batch_size,
@@ -2041,13 +2075,13 @@ pub(crate) fn build_draft_model_selected(
         ));
     }
 
-    if looks_like_local_path(trimmed) && !path.exists() {
-        anyhow::bail!("--draft-model path '{}' does not exist", trimmed);
+    if is_local && !path.exists() {
+        anyhow::bail!("--draft-model path '{}' does not exist", effective);
     }
 
     Ok(Some(
         hanzo_server_core::server::select_draft_model_from_path(
-            trimmed,
+            effective,
             None,
             max_seq_len,
             max_batch_size,
@@ -2356,8 +2390,18 @@ mod zen_tests {
             "17",
         ])
         .is_err());
-        // Direct struct validation also rejects out-of-bounds gamma (e.g. from TOML).
+        // Direct struct validation also rejects out-of-bounds draft_gamma (e.g. from TOML),
+        // while leaving unrelated `--gamma` untouched when no draft model is configured.
         let mut rt = RuntimeOptions::default();
+        rt.gamma = Some(0);
+        assert_eq!(
+            rt.effective_draft_gamma().unwrap(),
+            DEFAULT_SPECULATIVE_GAMMA
+        );
+        rt.draft_model = Some("zen6-nano-0.8b".to_string());
+        assert!(rt.effective_draft_gamma().is_err());
+        rt.draft_model = None;
+        rt.gamma = None;
         rt.draft_gamma = Some(0);
         assert!(rt.effective_draft_gamma().is_err());
         rt.draft_gamma = Some(17);
@@ -2393,7 +2437,16 @@ mod zen_tests {
         assert_eq!(cfg.top_k, 6);
         assert!((cfg.min_score - 0.3).abs() < 1e-6);
 
-        // Invalid PLE bounds fail closed.
+        // Invalid PLE bounds fail closed even when --ple-bank is NOT set.
+        let mut unset_bad_k = RuntimeOptions::default();
+        unset_bad_k.ple_top_k = Some(0);
+        assert!(unset_bad_k.ple_bank_config().is_err());
+
+        let mut unset_bad_score = RuntimeOptions::default();
+        unset_bad_score.ple_min_score = Some(2.0);
+        assert!(unset_bad_score.ple_bank_config().is_err());
+
+        // Invalid PLE bounds also fail closed when --ple-bank IS set.
         let mut bad = RuntimeOptions::default();
         bad.ple_bank = Some(PathBuf::from("/data/ple/zen-shared.plebank"));
         bad.ple_top_k = Some(0);
@@ -2401,5 +2454,23 @@ mod zen_tests {
         bad.ple_top_k = Some(4);
         bad.ple_min_score = Some(1.5);
         assert!(bad.ple_bank_config().is_err());
+    }
+
+    #[test]
+    fn tilde_draft_path_expands_home_and_rejects_missing_local_target() {
+        let expanded = expand_tilde_path("~/models/zen6-nano-0.8b");
+        if let Some(home) = dirs::home_dir() {
+            assert_eq!(
+                expanded,
+                home.join("models/zen6-nano-0.8b").to_string_lossy()
+            );
+        }
+        assert!(build_draft_model_selected(
+            Some("~/definitely-nonexistent-zen-draft-dir-999999"),
+            None,
+            4096,
+            2
+        )
+        .is_err());
     }
 }

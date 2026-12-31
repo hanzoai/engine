@@ -197,11 +197,18 @@ fn validate_config(config: &CliConfig) -> Result<()> {
         }
     }
 
+    // Match `build_model_configs`: each entry's effective runtime key is `alias.unwrap_or(model_id)`.
     let mut id_to_idx = std::collections::HashMap::new();
     for (idx, model) in models.iter().enumerate() {
-        id_to_idx.insert(model.model_id.as_str(), idx);
-        if let Some(ref alias) = model.alias {
-            id_to_idx.insert(alias.as_str(), idx);
+        let effective_id = model.alias.as_deref().unwrap_or(model.model_id.as_str());
+        if effective_id.trim().is_empty() {
+            anyhow::bail!("models[{idx}] effective model_id/alias must be non-empty");
+        }
+        if let Some(prev) = id_to_idx.insert(effective_id, idx) {
+            anyhow::bail!(
+                "Duplicate effective model id '{}' in [[models]] (indices {prev} and {idx})",
+                effective_id
+            );
         }
     }
 
@@ -209,6 +216,11 @@ fn validate_config(config: &CliConfig) -> Result<()> {
     for (idx, model) in models.iter().enumerate() {
         if let Some(gamma) = model.draft_gamma {
             hanzo_server_core::server::validate_draft_gamma(gamma)?;
+        }
+        if let Some(ref path) = model.draft_model_path {
+            if path.trim().is_empty() {
+                anyhow::bail!("model '{}' has empty draft_model_path", model.model_id);
+            }
         }
         if model.draft_model_id.is_some() && model.draft_model_path.is_some() {
             anyhow::bail!(
@@ -218,9 +230,12 @@ fn validate_config(config: &CliConfig) -> Result<()> {
         }
         if let Some(ref draft_id) = model.draft_model_id {
             let trimmed = draft_id.trim();
+            if trimmed.is_empty() {
+                anyhow::bail!("model '{}' has empty draft_model_id", model.model_id);
+            }
             let Some(&target_idx) = id_to_idx.get(trimmed) else {
                 anyhow::bail!(
-                    "model '{}' references unknown draft_model_id '{}'",
+                    "model '{}' references unknown draft_model_id '{}' (must match another model's effective alias/model_id)",
                     model.model_id,
                     draft_id
                 );
@@ -544,6 +559,38 @@ draft_model_id = "zen6-nano"
 draft_gamma = 17
 "#;
         let parsed: CliConfig = toml::from_str(bad_gamma).unwrap();
+        assert!(validate_config(&parsed).is_err());
+
+        // Referencing raw model_id path when alias overrides it must fail validation
+        // (matching `build_model_configs` effective runtime key).
+        let raw_path_ref = r#"
+command = "serve"
+
+[[models]]
+kind = "text"
+alias = "zen6-nano"
+model_id = "/data/models/zen6-nano"
+
+[[models]]
+kind = "text"
+alias = "zen7"
+model_id = "/data/models/zen7"
+draft_model_id = "/data/models/zen6-nano"
+"#;
+        let parsed: CliConfig = toml::from_str(raw_path_ref).unwrap();
+        assert!(validate_config(&parsed).is_err());
+
+        // Empty draft_model_path fails validation.
+        let blank_path = r#"
+command = "serve"
+
+[[models]]
+kind = "text"
+alias = "zen7"
+model_id = "/data/models/zen7"
+draft_model_path = "   "
+"#;
+        let parsed: CliConfig = toml::from_str(blank_path).unwrap();
         assert!(validate_config(&parsed).is_err());
     }
 }
