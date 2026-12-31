@@ -4,23 +4,28 @@
 //!    optimizer steps from `target_epochs`, `train_rows`, and `batch_size`.
 //! 2. **Cosine annealing LR schedule with floor** (`scheduled_lr`, `cosine_lr`) —
 //!    optional linear warmup + cosine decay from `lr` down to `lr * min_lr_ratio`.
-//! 3. **Held-out first-token / BOS collapse detector** (`detect_bos_collapse`) —
-//!    flags greedy first-token collapse onto repeated non-alphanumeric junk
-//!    tokens (e.g. `>35%` stray `"!"`) using already-computed logits (zero extra
-//!    forward passes).
+//! 3. **Held-out first-token / BOS collapse detector** (`detect_bos_collapse`,
+//!    `detect_bos_collapse_detailed`) — flags greedy first-token collapse onto
+//!    repeated non-alphanumeric junk or special/EOS/BOS tokens (e.g. `>35%`
+//!    stray `"!"`, `<|im_end|>`, `</s>`) using already-computed logits (zero
+//!    extra forward passes).
 //! 4. **Early-stopping & best-adapter tracker** (`EvalTracker`) — tracks best
-//!    `(held_out_ce, step)`, enforces patience, memorization guard
+//!    `(held_out_ce, step)` (unconditionally excluding BOS-collapsed or
+//!    non-finite checkpoints), enforces patience, memorization guard
 //!    (`train_ce < min_train_ce` with `< 0.005` held-out improvement), and
 //!    optional BOS-collapse abort while preserving `best_adapter/`.
-//! 5. **Artifact writers** (`write_json_0644`) — writes `best_adapter_meta.json`
-//!    and `distill_summary.json` with explicit `0644` permissions on Unix.
+//! 5. **Atomic artifact writers** (`write_json_0644`, `swap_dir_atomic`) —
+//!    writes `best_adapter_meta.json` and `distill_summary.json` atomically via
+//!    `NamedTempFile` + `sync_all` + explicit `0644` permissions on Unix.
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use anyhow::{bail, ensure, Result};
+use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
+use tempfile::NamedTempFile;
 
 /// Maximum permitted `--target-epochs` value to guard against runaway cooking.
 pub const MAX_TARGET_EPOCHS: f64 = 20.0;
@@ -29,8 +34,8 @@ pub const MAX_TARGET_EPOCHS: f64 = 20.0;
 /// prevent the `--min-train-ce` memorization guard from stopping training.
 pub const MEMORIZATION_MIN_HELD_OUT_IMPROVEMENT: f64 = 0.005;
 
-/// Default share threshold above which an identical non-alphanumeric greedy
-/// first token across held-out rows is flagged as BOS / first-token collapse.
+/// Default share threshold above which an identical non-content greedy first
+/// token across held-out rows is flagged as BOS / first-token collapse.
 pub const DEFAULT_BOS_COLLAPSE_SHARE: f64 = 0.35;
 
 /// Filename for best-adapter metadata inside `<out>/best_adapter/`.
@@ -38,6 +43,53 @@ pub const BEST_ADAPTER_META_FILENAME: &str = "best_adapter_meta.json";
 
 /// Filename for the compact end-of-run summary inside `<out>/`.
 pub const DISTILL_SUMMARY_FILENAME: &str = "distill_summary.json";
+
+/// Custom serde adapter that serializes finite `f64` as a JSON number and
+/// non-finite `f64` (`NaN`/`±Inf`) as JSON `null`, deserializing `null` back
+/// to `f64::NAN` so `distill_summary.json` always round-trips through `serde_json`.
+mod json_safe_f64 {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S>(v: &f64, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        if v.is_finite() {
+            serializer.serialize_f64(*v)
+        } else {
+            serializer.serialize_none()
+        }
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<f64, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        Ok(Option::<f64>::deserialize(deserializer)?.unwrap_or(f64::NAN))
+    }
+}
+
+/// Custom serde adapter for `Option<f64>` that drops non-finite values to `null`/`None`.
+mod json_safe_opt_f64 {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S>(v: &Option<f64>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match v.filter(|x| x.is_finite()) {
+            Some(x) => serializer.serialize_some(&x),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Option<f64>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        Ok(Option::<f64>::deserialize(deserializer)?.filter(|x| x.is_finite()))
+    }
+}
 
 /// Opt-in safeguards attached to [`crate::SftConfig`] and [`crate::DistillConfig`].
 ///
@@ -185,6 +237,10 @@ pub fn plan_training_steps(
 
 /// Learning rate for 1-indexed `step` in `1..=total_steps` under linear warmup
 /// + cosine annealing down to `base_lr * min_lr_ratio`.
+///
+/// Safely guards non-finite `min_lr_ratio` (clamping to `0.0`) and non-finite
+/// or non-positive `base_lr` (returning `0.0`) so direct library callers never
+/// propagate `NaN` into optimizer updates.
 pub fn cosine_lr(
     base_lr: f64,
     step: usize,
@@ -192,10 +248,17 @@ pub fn cosine_lr(
     warmup_steps: usize,
     min_lr_ratio: f64,
 ) -> f64 {
+    if !base_lr.is_finite() || base_lr <= 0.0 {
+        return 0.0;
+    }
     if total_steps <= 1 {
         return base_lr;
     }
-    let ratio = min_lr_ratio.clamp(0.0, 1.0);
+    let ratio = if min_lr_ratio.is_finite() {
+        min_lr_ratio.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     let min_lr = base_lr * ratio;
     let clamped_step = step.clamp(1, total_steps);
     let effective_warmup = warmup_steps.min(total_steps);
@@ -236,17 +299,32 @@ pub fn scheduled_lr(
     }
 }
 
+/// One held-out row's greedy first-token prediction with both raw
+/// (`skip_special_tokens = false`) text for diagnostics and a flag indicating
+/// whether the tokenizer marks the token as special/EOS/BOS.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FirstTokenPred {
+    pub token_id: u32,
+    /// Raw decoded text (`tokenizer.decode(&[token_id], false)`), preserved in
+    /// `BosCollapseReport::top_token_text` for operator diagnostics.
+    pub raw_text: String,
+    /// True when the token is an EOS/BOS/special token (e.g. `decode(true)` is
+    /// empty/whitespace while `decode(false)` is non-empty).
+    pub is_special_token: bool,
+}
+
 /// Result of analyzing greedy first-predicted tokens across held-out rows.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct BosCollapseReport {
     /// Fraction of held-out rows sharing the most frequent predicted first token.
+    #[serde(with = "json_safe_f64")]
     pub bos_top_token_share: f64,
-    /// True when predictions collapse onto a repeated non-alphanumeric junk token.
+    /// True when predictions collapse onto a repeated non-content/junk/special token.
     pub bos_collapse_detected: bool,
     /// Token id of the dominant first prediction, if any rows were evaluated.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub top_token_id: Option<u32>,
-    /// Decoded string of the dominant first prediction, if any rows were evaluated.
+    /// Decoded string (`decode(&[id], false)`) of the dominant first prediction.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub top_token_text: Option<String>,
     /// Number of rows matching `top_token_id`.
@@ -261,9 +339,45 @@ pub fn is_non_alphanumeric_token(decoded: &str) -> bool {
     !decoded.chars().any(char::is_alphanumeric)
 }
 
+/// Returns true when `decoded` matches a common LLM special/EOS/BOS/control
+/// token marker (e.g. `<|im_end|>`, `<|endoftext|>`, `</s>`, `<s>`, `<eos>`,
+/// `<bos>`, `<pad>`, `<end_of_turn>`, `<start_of_turn>`).
+pub fn is_special_token_marker(decoded: &str) -> bool {
+    let t = decoded.trim();
+    if t.is_empty() {
+        return true;
+    }
+    if t.starts_with("<|") && t.ends_with("|>") && t.len() >= 4 {
+        return true;
+    }
+    matches!(
+        t.to_ascii_lowercase().as_str(),
+        "</s>"
+            | "<s>"
+            | "<eos>"
+            | "<bos>"
+            | "<pad>"
+            | "<unk>"
+            | "<end_of_turn>"
+            | "<start_of_turn>"
+            | "[eos]"
+            | "[bos]"
+            | "[pad]"
+            | "[cls]"
+            | "[sep]"
+    )
+}
+
+/// Returns true when a token is a collapsible non-content token: either
+/// non-alphanumeric punctuation/junk, a common special/EOS/BOS marker, or
+/// explicitly marked special by the tokenizer (`is_special_token == true`).
+pub fn is_collapsible_non_content_token(raw_text: &str, is_special_token: bool) -> bool {
+    is_special_token || is_non_alphanumeric_token(raw_text) || is_special_token_marker(raw_text)
+}
+
 /// Detect whether greedy first predicted tokens across held-out rows collapse
-/// onto a single repeated non-alphanumeric punctuation/junk token (e.g. `>35%`
-/// of rows starting with `"!"`).
+/// onto a single repeated non-content/junk/special token (e.g. `>35%` of rows
+/// starting with `"!"`, `<|im_end|>`, or `</s>`).
 pub fn detect_bos_collapse(
     first_predictions: &[(u32, String)],
     share_threshold: f64,
@@ -279,17 +393,38 @@ pub fn detect_bos_collapse_with_targets(
     first_targets: Option<&[u32]>,
     share_threshold: f64,
 ) -> BosCollapseReport {
+    let detailed: Vec<FirstTokenPred> = first_predictions
+        .iter()
+        .map(|(id, raw)| FirstTokenPred {
+            token_id: *id,
+            raw_text: raw.clone(),
+            is_special_token: false,
+        })
+        .collect();
+    detect_bos_collapse_detailed(&detailed, first_targets, share_threshold)
+}
+
+/// Full BOS / first-token collapse detector accepting tokenizer-level
+/// `is_special_token` classification alongside `raw_text` (`decode(false)`).
+pub fn detect_bos_collapse_detailed(
+    first_predictions: &[FirstTokenPred],
+    first_targets: Option<&[u32]>,
+    share_threshold: f64,
+) -> BosCollapseReport {
     let total_rows = first_predictions.len();
     if total_rows == 0 {
         return BosCollapseReport::default();
     }
 
-    let mut counts: BTreeMap<u32, (usize, &str)> = BTreeMap::new();
-    for (tok_id, text) in first_predictions {
+    let mut counts: BTreeMap<u32, (usize, &str, bool)> = BTreeMap::new();
+    for pred in first_predictions {
         counts
-            .entry(*tok_id)
-            .and_modify(|(c, _)| *c += 1)
-            .or_insert((1, text.as_str()));
+            .entry(pred.token_id)
+            .and_modify(|(c, _, is_sp)| {
+                *c += 1;
+                *is_sp |= pred.is_special_token;
+            })
+            .or_insert((1, pred.raw_text.as_str(), pred.is_special_token));
     }
 
     // BTreeMap iterates in ascending token_id order; pick highest count,
@@ -297,11 +432,13 @@ pub fn detect_bos_collapse_with_targets(
     let mut top_id = 0u32;
     let mut top_count = 0usize;
     let mut top_text = "";
-    for (tok_id, (count, text)) in counts {
+    let mut top_is_special = false;
+    for (tok_id, (count, text, is_sp)) in counts {
         if count > top_count {
             top_id = tok_id;
             top_count = count;
             top_text = text;
+            top_is_special = is_sp;
         }
     }
 
@@ -317,7 +454,7 @@ pub fn detect_bos_collapse_with_targets(
 
     let collapsed = top_count >= 2
         && share > share_threshold
-        && is_non_alphanumeric_token(top_text)
+        && is_collapsible_non_content_token(top_text, top_is_special)
         && !matches_ground_truth_prefix;
 
     BosCollapseReport {
@@ -334,10 +471,15 @@ pub fn detect_bos_collapse_with_targets(
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EvalSnapshot {
     pub step: usize,
+    #[serde(with = "json_safe_f64")]
     pub train_ce: f64,
+    #[serde(with = "json_safe_f64")]
     pub held_out_ce: f64,
+    #[serde(with = "json_safe_f64")]
     pub held_out_top1: f64,
+    #[serde(with = "json_safe_f64")]
     pub held_out_exact: f64,
+    #[serde(with = "json_safe_f64")]
     pub bos_top_token_share: f64,
     pub bos_collapse_detected: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -348,9 +490,13 @@ pub struct EvalSnapshot {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BestAdapterMeta {
     pub step: usize,
+    #[serde(with = "json_safe_f64")]
     pub train_ce: f64,
+    #[serde(with = "json_safe_f64")]
     pub held_out_ce: f64,
+    #[serde(with = "json_safe_f64")]
     pub held_out_top1: f64,
+    #[serde(with = "json_safe_f64")]
     pub held_out_exact: f64,
 }
 
@@ -373,9 +519,13 @@ pub struct DistillSummary {
     pub early_stopped: bool,
     pub early_stop_reason: Option<String>,
     pub best_step: Option<usize>,
+    #[serde(with = "json_safe_opt_f64")]
     pub best_held_out_ce: Option<f64>,
+    #[serde(with = "json_safe_opt_f64")]
     pub final_train_ce: Option<f64>,
+    #[serde(with = "json_safe_opt_f64")]
     pub final_held_out_ce: Option<f64>,
+    #[serde(with = "json_safe_opt_f64")]
     pub bos_top_token_share: Option<f64>,
     pub bos_collapse_detected: bool,
     pub eval_history: Vec<EvalSnapshot>,
@@ -384,8 +534,8 @@ pub struct DistillSummary {
 /// Action returned by [`EvalTracker::record`] after each held-out evaluation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EvalDecision {
-    /// True when this step achieved a strictly better `held_out_ce` and is
-    /// eligible to become the new `best_adapter/`.
+    /// True when this step achieved a strictly better finite `held_out_ce`,
+    /// did not exhibit BOS collapse, and is eligible for `best_adapter/`.
     pub is_new_best: bool,
     /// Non-None when training should stop cleanly immediately after this step.
     pub stop_reason: Option<String>,
@@ -462,7 +612,9 @@ impl EvalTracker {
         // healthy best_adapter/ and stop immediately.
         if self.abort_on_bos_collapse && snapshot.bos_collapse_detected {
             let reason = "bos_collapse".to_string();
-            self.prev_held_out_ce = Some(snapshot.held_out_ce);
+            if snapshot.held_out_ce.is_finite() {
+                self.prev_held_out_ce = Some(snapshot.held_out_ce);
+            }
             self.eval_history.push(snapshot);
             self.early_stopped = true;
             self.early_stop_reason = Some(reason.clone());
@@ -472,7 +624,10 @@ impl EvalTracker {
             };
         }
 
-        let improved_best = snapshot.held_out_ce.is_finite()
+        // Unconditionally refuse to promote a BOS-collapsed or non-finite
+        // checkpoint into `best_adapter/`, even when `abort_on_bos_collapse` is false.
+        let improved_best = !snapshot.bos_collapse_detected
+            && snapshot.held_out_ce.is_finite()
             && self
                 .best_held_out_ce
                 .is_none_or(|best| snapshot.held_out_ce < best);
@@ -487,10 +642,10 @@ impl EvalTracker {
 
         let mut stop_reason: Option<String> = None;
 
-        // Memorization guard: train_ce below floor AND held_out_ce failed to
-        // improve by at least 0.005 since the previous check.
+        // Memorization guard: require finite `train_ce < min_ce` AND held-out
+        // improvement < 0.005 since the last valid finite check.
         if let Some(min_ce) = self.min_train_ce {
-            if snapshot.train_ce < min_ce {
+            if snapshot.train_ce.is_finite() && snapshot.train_ce < min_ce {
                 if let Some(prev_ce) = self.prev_held_out_ce {
                     let improvement = prev_ce - snapshot.held_out_ce;
                     if !improvement.is_finite()
@@ -512,7 +667,11 @@ impl EvalTracker {
             }
         }
 
-        self.prev_held_out_ce = Some(snapshot.held_out_ce);
+        // Only advance `prev_held_out_ce` on finite observations so a transient
+        // NaN/Inf spike never poisons future finite recovery steps.
+        if snapshot.held_out_ce.is_finite() {
+            self.prev_held_out_ce = Some(snapshot.held_out_ce);
+        }
         self.eval_history.push(snapshot);
 
         if let Some(ref reason) = stop_reason {
@@ -533,16 +692,18 @@ impl EvalTracker {
         final_train_ce: Option<f64>,
     ) -> DistillSummary {
         let last = self.eval_history.last();
-        let final_held_out_ce = last.map(|e| e.held_out_ce);
-        let bos_top_token_share = last.map(|e| e.bos_top_token_share);
+        let final_held_out_ce = last.map(|e| e.held_out_ce).filter(|v| v.is_finite());
+        let bos_top_token_share = last
+            .map(|e| e.bos_top_token_share)
+            .filter(|v| v.is_finite());
         let bos_collapse_detected = last.is_some_and(|e| e.bos_collapse_detected);
         DistillSummary {
             steps_completed,
             early_stopped: self.early_stopped,
             early_stop_reason: self.early_stop_reason,
             best_step: self.best_step,
-            best_held_out_ce: self.best_held_out_ce,
-            final_train_ce,
+            best_held_out_ce: self.best_held_out_ce.filter(|v| v.is_finite()),
+            final_train_ce: final_train_ce.filter(|v| v.is_finite()),
             final_held_out_ce,
             bos_top_token_share,
             bos_collapse_detected,
@@ -551,21 +712,89 @@ impl EvalTracker {
     }
 }
 
-/// Serialize `value` as pretty JSON with a trailing newline and explicitly set
-/// `0644` file permissions on Unix (independent of process umask).
+/// Atomically serialize `value` as pretty JSON with a trailing newline into
+/// `path`: writes to a sibling [`NamedTempFile`], sets explicit `0644`
+/// permissions on Unix, calls `sync_all()`, and atomically `persist()`s over
+/// `path` so readers never observe partial JSON or restrictive `0600` modes.
 pub fn write_json_0644<T: Serialize>(path: impl AsRef<Path>, value: &T) -> Result<()> {
     let path = path.as_ref();
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => {
+            if !p.exists() {
+                fs::create_dir_all(p)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(p, fs::Permissions::from_mode(0o755))?;
+                }
+            }
+            p
         }
-    }
+        _ => Path::new("."),
+    };
+
     let payload = format!("{}\n", serde_json::to_string_pretty(value)?);
-    fs::write(path, payload)?;
+    let mut tmp = NamedTempFile::new_in(parent)
+        .with_context(|| format!("failed to create temp file in {}", parent.display()))?;
+    tmp.as_file_mut().write_all(payload.as_bytes())?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o644))?;
+        fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o644))?;
+    }
+    tmp.as_file().sync_all()?;
+    tmp.persist(path)
+        .map_err(|e| anyhow::anyhow!("failed to persist {}: {}", path.display(), e.error))?;
+    Ok(())
+}
+
+/// Atomically replace `target_dir` with a fully-populated sibling `staging_dir`.
+///
+/// If `target_dir` already exists, it is moved aside to a sibling backup before
+/// promoting `staging_dir`, and restored if promotion fails — so a crash or
+/// error mid-save never corrupts an existing healthy `best_adapter/`.
+pub fn swap_dir_atomic(staging_dir: &Path, target_dir: &Path, step: usize) -> Result<()> {
+    let parent = target_dir
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let base_name = target_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("best_adapter");
+
+    if target_dir.exists() {
+        let backup = parent.join(format!(".{base_name}.old.{}.{step}", std::process::id()));
+        if backup.exists() {
+            let _ = fs::remove_dir_all(&backup);
+        }
+        fs::rename(target_dir, &backup).with_context(|| {
+            format!(
+                "failed to rotate previous {} -> {}",
+                target_dir.display(),
+                backup.display()
+            )
+        })?;
+        if let Err(err) = fs::rename(staging_dir, target_dir) {
+            let _ = fs::rename(&backup, target_dir);
+            let _ = fs::remove_dir_all(staging_dir);
+            return Err(err).with_context(|| {
+                format!(
+                    "failed to promote {} -> {}",
+                    staging_dir.display(),
+                    target_dir.display()
+                )
+            });
+        }
+        let _ = fs::remove_dir_all(&backup);
+    } else {
+        fs::rename(staging_dir, target_dir).with_context(|| {
+            format!(
+                "failed to promote {} -> {}",
+                staging_dir.display(),
+                target_dir.display()
+            )
+        })?;
     }
     Ok(())
 }
@@ -579,288 +808,4 @@ pub fn ensure_positive_lr(lr: f64) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    // ---- 1. Epoch-aware step planning ----
-
-    #[test]
-    fn target_epochs_computes_exact_and_rounded_steps() {
-        // Exact integer result: 100 rows * 1.2 epochs / batch 4 = 30 steps.
-        let plan = plan_training_steps(100, 4, 999, Some(1.2)).unwrap();
-        assert_eq!(plan.steps, 30);
-        assert!(plan.from_target_epochs);
-        assert!((plan.effective_epochs - 1.2).abs() < 1e-9);
-
-        // IEEE-754 decimal fuzz case: 100 * 1.1 / 10 = 11.000000000000002 -> must be 11, not 12.
-        let plan = plan_training_steps(100, 10, 50, Some(1.1)).unwrap();
-        assert_eq!(plan.steps, 11);
-
-        // Genuine fractional ceiling: 101 rows * 1.0 / batch 4 = 25.25 -> 26 steps.
-        let plan = plan_training_steps(101, 4, 50, Some(1.0)).unwrap();
-        assert_eq!(plan.steps, 26);
-        assert!((plan.effective_epochs - (104.0 / 101.0)).abs() < 1e-9);
-
-        // Tiny target epochs clamps at >= 1 step.
-        let plan = plan_training_steps(10, 32, 50, Some(0.01)).unwrap();
-        assert_eq!(plan.steps, 1);
-
-        // Max boundary 20.0 is accepted.
-        let plan = plan_training_steps(50, 5, 10, Some(20.0)).unwrap();
-        assert_eq!(plan.steps, 200);
-
-        // Unset target_epochs preserves configured steps verbatim.
-        let plan = plan_training_steps(100, 2, 75, None).unwrap();
-        assert_eq!(plan.steps, 75);
-        assert!(!plan.from_target_epochs);
-        assert!((plan.effective_epochs - 1.5).abs() < 1e-9);
-    }
-
-    #[test]
-    fn target_epochs_rejects_invalid_values() {
-        for bad in [0.0, -0.5, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 20.01] {
-            assert!(
-                plan_training_steps(100, 2, 10, Some(bad)).is_err(),
-                "expected error for target_epochs={bad}"
-            );
-        }
-        assert!(plan_training_steps(0, 2, 10, Some(1.0)).is_err());
-        assert!(plan_training_steps(10, 0, 10, Some(1.0)).is_err());
-    }
-
-    // ---- 2. Cosine LR schedule ----
-
-    #[test]
-    fn cosine_lr_warmup_and_decay_boundaries() {
-        let base = 1e-4;
-        let min_ratio = 0.1;
-
-        // Warmup of 10 steps over 100 total steps.
-        assert!((cosine_lr(base, 1, 100, 10, min_ratio) - 1e-5).abs() < 1e-12);
-        assert!((cosine_lr(base, 5, 100, 10, min_ratio) - 5e-5).abs() < 1e-12);
-        assert!((cosine_lr(base, 10, 100, 10, min_ratio) - base).abs() < 1e-12);
-
-        // Exact decay midpoint (step 55 = 10 + 45 of 90 decay steps) -> 0.5 * (1.0 + 0.1) * base.
-        let mid = cosine_lr(base, 55, 100, 10, min_ratio);
-        assert!((mid - 0.55 * base).abs() < 1e-12, "mid={mid}");
-
-        // Final step reaches exact floor base * min_lr_ratio.
-        let end = cosine_lr(base, 100, 100, 10, min_ratio);
-        assert!((end - base * min_ratio).abs() < 1e-12, "end={end}");
-
-        // Monotonically non-increasing across decay phase.
-        let mut prev = cosine_lr(base, 10, 100, 10, min_ratio);
-        for s in 11..=100 {
-            let cur = cosine_lr(base, s, 100, 10, min_ratio);
-            assert!(cur <= prev + 1e-15, "step {s}: cur={cur} > prev={prev}");
-            assert!(cur >= base * min_ratio - 1e-15);
-            prev = cur;
-        }
-    }
-
-    #[test]
-    fn cosine_lr_without_warmup_and_flat_fallback() {
-        let base = 2e-4;
-        // Without warmup: step 1 == base_lr, final step == base_lr * ratio.
-        assert!((cosine_lr(base, 1, 50, 0, 0.1) - base).abs() < 1e-12);
-        assert!((cosine_lr(base, 50, 50, 0, 0.1) - 0.1 * base).abs() < 1e-12);
-
-        // Single-step schedule returns base_lr.
-        assert!((cosine_lr(base, 1, 1, 0, 0.1) - base).abs() < 1e-12);
-
-        // scheduled_lr with None/None stays strictly flat (backwards-compatible default).
-        for step in [1, 25, 50] {
-            assert!((scheduled_lr(base, step, 50, None, None) - base).abs() < 1e-12);
-        }
-
-        // Validation rejects out-of-range ratios.
-        for bad in [-0.01, 1.01, f64::NAN, f64::INFINITY] {
-            assert!(validate_min_lr_ratio(bad).is_err());
-        }
-        assert!(validate_min_lr_ratio(0.0).is_ok());
-        assert!(validate_min_lr_ratio(0.1).is_ok());
-        assert!(validate_min_lr_ratio(1.0).is_ok());
-    }
-
-    // ---- 3. Early-stopping & best-adapter state machine ----
-
-    fn snap(step: usize, train_ce: f64, held_out_ce: f64, bos_collapse: bool) -> EvalSnapshot {
-        EvalSnapshot {
-            step,
-            train_ce,
-            held_out_ce,
-            held_out_top1: 0.7,
-            held_out_exact: 0.2,
-            bos_top_token_share: if bos_collapse { 0.6 } else { 0.15 },
-            bos_collapse_detected: bos_collapse,
-            bos_top_token: Some(if bos_collapse { "!" } else { "def" }.to_string()),
-        }
-    }
-
-    #[test]
-    fn early_stop_patience_triggers_and_preserves_step_700_over_step_1400() {
-        let mut tracker = EvalTracker::new(Some(2), None, false);
-
-        // Step 700 sets the best checkpoint.
-        let d1 = tracker.record(snap(700, 0.35, 1.12, false));
-        assert!(d1.is_new_best);
-        assert_eq!(d1.stop_reason, None);
-
-        // Step 1050 regresses (streak = 1 < 2).
-        let d2 = tracker.record(snap(1050, 0.18, 1.19, false));
-        assert!(!d2.is_new_best);
-        assert_eq!(d2.stop_reason, None);
-
-        // Step 1400 regresses again (streak = 2 >= 2) -> triggers patience stop.
-        let d3 = tracker.record(snap(1400, 0.09, 1.27, false));
-        assert!(!d3.is_new_best);
-        assert_eq!(d3.stop_reason.as_deref(), Some("early_stop_patience"));
-
-        let summary = tracker.into_summary(1400, Some(0.09));
-        assert!(summary.early_stopped);
-        assert_eq!(
-            summary.early_stop_reason.as_deref(),
-            Some("early_stop_patience")
-        );
-        assert_eq!(summary.best_step, Some(700));
-        assert_eq!(summary.best_held_out_ce, Some(1.12));
-        assert_eq!(summary.final_held_out_ce, Some(1.27));
-        assert_eq!(summary.eval_history.len(), 3);
-    }
-
-    #[test]
-    fn memorization_guard_triggers_only_when_held_out_stalls() {
-        let mut tracker = EvalTracker::new(None, Some(0.05), false);
-
-        // Initial check: train_ce still above 0.05.
-        let d1 = tracker.record(snap(400, 0.08, 1.20, false));
-        assert!(d1.is_new_best);
-        assert_eq!(d1.stop_reason, None);
-
-        // Train CE drops below 0.05, BUT held-out improves by 0.02 (>= 0.005) -> continue!
-        let d2 = tracker.record(snap(800, 0.04, 1.18, false));
-        assert!(d2.is_new_best);
-        assert_eq!(d2.stop_reason, None);
-
-        // Train CE stays below 0.05 and held-out improves by only 0.002 (< 0.005) -> stop!
-        let d3 = tracker.record(snap(1200, 0.03, 1.178, false));
-        assert_eq!(d3.stop_reason.as_deref(), Some("memorization_guard"));
-        assert!(tracker.early_stopped());
-        assert_eq!(tracker.early_stop_reason(), Some("memorization_guard"));
-    }
-
-    #[test]
-    fn bos_collapse_abort_stops_and_preserves_prior_best_adapter() {
-        let mut tracker = EvalTracker::new(Some(5), Some(0.05), true);
-
-        let d1 = tracker.record(snap(500, 0.30, 1.25, false));
-        assert!(d1.is_new_best);
-        assert_eq!(d1.stop_reason, None);
-
-        // Even if raw held_out_ce looks slightly lower, BOS collapse abort must
-        // NOT overwrite best_adapter/ and must stop immediately.
-        let d2 = tracker.record(snap(1000, 0.12, 1.20, true));
-        assert!(!d2.is_new_best);
-        assert_eq!(d2.stop_reason.as_deref(), Some("bos_collapse"));
-        assert_eq!(tracker.best_step(), Some(500));
-        assert_eq!(tracker.best_held_out_ce(), Some(1.25));
-    }
-
-    // ---- 4. BOS / first-token collapse detector ----
-
-    #[test]
-    fn bos_collapse_catches_zen2_stray_bang_and_passes_diverse_tokens() {
-        // Zen2 failure mode: 5/10 held-out rows predict stray "!" (50% > 35%).
-        let collapsed: Vec<(u32, String)> = vec![
-            (33, "!".into()),
-            (33, "!".into()),
-            (33, "!".into()),
-            (33, "!".into()),
-            (33, "!".into()),
-            (10, "def".into()),
-            (11, "Here".into()),
-            (12, "To".into()),
-            (13, "The".into()),
-            (14, "import".into()),
-        ];
-        let report = detect_bos_collapse(&collapsed, DEFAULT_BOS_COLLAPSE_SHARE);
-        assert!(report.bos_collapse_detected, "{report:?}");
-        assert!((report.bos_top_token_share - 0.5).abs() < 1e-9);
-        assert_eq!(report.top_token_id, Some(33));
-        assert_eq!(report.top_token_text.as_deref(), Some("!"));
-
-        // Normal diverse first tokens (even with an alphanumeric majority like "def" at 50%).
-        let diverse_alpha: Vec<(u32, String)> = vec![
-            (10, "def".into()),
-            (10, "def".into()),
-            (10, "def".into()),
-            (10, "def".into()),
-            (10, "def".into()),
-            (11, "class".into()),
-            (12, "import".into()),
-            (13, "Here".into()),
-            (14, "To".into()),
-            (15, "The".into()),
-        ];
-        let report = detect_bos_collapse(&diverse_alpha, DEFAULT_BOS_COLLAPSE_SHARE);
-        assert!(!report.bos_collapse_detected, "{report:?}");
-        assert!((report.bos_top_token_share - 0.5).abs() < 1e-9);
-
-        // At or below 35% threshold (3/10 = 30%) does not trigger.
-        let low_share: Vec<(u32, String)> = vec![
-            (33, "!".into()),
-            (33, "!".into()),
-            (33, "!".into()),
-            (10, "def".into()),
-            (11, "class".into()),
-            (12, "import".into()),
-            (13, "Here".into()),
-            (14, "To".into()),
-            (15, "The".into()),
-            (16, "In".into()),
-        ];
-        let report = detect_bos_collapse(&low_share, DEFAULT_BOS_COLLAPSE_SHARE);
-        assert!(!report.bos_collapse_detected, "{report:?}");
-        assert!((report.bos_top_token_share - 0.3).abs() < 1e-9);
-
-        // Legitimate ground-truth non-alphanumeric prefix (e.g. ``` code fences
-        // present in targets too) is not falsely flagged as model collapse.
-        let code_fences: Vec<(u32, String)> = (0..6).map(|_| (99, "```".into())).collect();
-        let targets = vec![99u32; 6];
-        let report =
-            detect_bos_collapse_with_targets(&code_fences, Some(&targets), DEFAULT_BOS_COLLAPSE_SHARE);
-        assert!(!report.bos_collapse_detected, "{report:?}");
-
-        // Same ``` prediction when ground-truth targets are normal prose IS flagged.
-        let prose_targets = vec![10u32, 11, 12, 13, 14, 15];
-        let report = detect_bos_collapse_with_targets(
-            &code_fences,
-            Some(&prose_targets),
-            DEFAULT_BOS_COLLAPSE_SHARE,
-        );
-        assert!(report.bos_collapse_detected, "{report:?}");
-    }
-
-    // ---- 5. 0644 permissions on distill_summary.json ----
-
-    #[test]
-    fn write_json_0644_writes_valid_summary_with_0644_mode() {
-        let dir = tempfile::tempdir().unwrap();
-        let summary_path = dir.path().join(DISTILL_SUMMARY_FILENAME);
-        let tracker = EvalTracker::new(Some(2), Some(0.05), true);
-        let summary = tracker.into_summary(120, Some(0.14));
-
-        write_json_0644(&summary_path, &summary).unwrap();
-
-        let loaded: DistillSummary =
-            serde_json::from_str(&fs::read_to_string(&summary_path).unwrap()).unwrap();
-        assert_eq!(loaded, summary);
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = fs::metadata(&summary_path).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o644, "expected 0644 mode, got {:04o}", mode);
-        }
-    }
-}
+mod tests;

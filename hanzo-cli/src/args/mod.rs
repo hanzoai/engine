@@ -367,7 +367,7 @@ pub enum Command {
         warmup_steps: Option<usize>,
 
         /// Optional held-out {"prompt", "completion"} JSONL evaluated every --score-every steps.
-        #[arg(long)]
+        #[arg(long, alias = "held")]
         held_out: Option<PathBuf>,
 
         /// Evaluate --held-out every N optimizer steps.

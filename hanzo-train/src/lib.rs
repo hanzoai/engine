@@ -42,9 +42,10 @@ pub use provenance::{
 };
 pub use run::{run_sft, run_sft_with_client, SftConfig, SftReport};
 pub use safeguards::{
-    cosine_lr, detect_bos_collapse, detect_bos_collapse_with_targets, plan_training_steps,
-    scheduled_lr, write_json_0644, BestAdapterMeta, BosCollapseReport, DistillSummary,
-    EvalDecision, EvalSnapshot, EvalTracker, StepPlan, TrainingSafeguards,
+    cosine_lr, detect_bos_collapse, detect_bos_collapse_detailed,
+    detect_bos_collapse_with_targets, plan_training_steps, scheduled_lr, swap_dir_atomic,
+    write_json_0644, BestAdapterMeta, BosCollapseReport, DistillSummary, EvalDecision,
+    EvalSnapshot, EvalTracker, FirstTokenPred, StepPlan, TrainingSafeguards,
     BEST_ADAPTER_META_FILENAME, DEFAULT_BOS_COLLAPSE_SHARE, DISTILL_SUMMARY_FILENAME,
     MAX_TARGET_EPOCHS, MEMORIZATION_MIN_HELD_OUT_IMPROVEMENT,
 };

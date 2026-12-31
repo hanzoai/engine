@@ -23,7 +23,7 @@ use crate::loader::{load_base_model, BaseModel};
 use crate::model::LoraModel;
 use crate::provenance::{HardwareFingerprint, TrainingProvenanceReceipt};
 use crate::safeguards::{
-    detect_bos_collapse_with_targets, BosCollapseReport, DEFAULT_BOS_COLLAPSE_SHARE,
+    detect_bos_collapse_detailed, BosCollapseReport, FirstTokenPred, DEFAULT_BOS_COLLAPSE_SHARE,
 };
 use crate::save::SaveProvenanceContext;
 use crate::types::{
@@ -340,7 +340,7 @@ impl TrainingClient {
         let mut total_tokens = 0usize;
         let mut exact_rows = 0usize;
         let mut rows_evaluated = 0usize;
-        let mut first_preds: Vec<(u32, String)> = Vec::with_capacity(data.len());
+        let mut first_preds: Vec<FirstTokenPred> = Vec::with_capacity(data.len());
         let mut first_targets: Vec<u32> = Vec::with_capacity(data.len());
 
         for datum in data {
@@ -408,11 +408,22 @@ impl TrainingClient {
             rows_evaluated += 1;
 
             let first_pred = preds[0];
-            let decoded = self
+            let raw_text = self
                 .tokenizer
                 .decode(&[first_pred], false)
                 .unwrap_or_default();
-            first_preds.push((first_pred, decoded));
+            let clean_text = self
+                .tokenizer
+                .decode(&[first_pred], true)
+                .unwrap_or_default();
+            let is_special_token = Some(first_pred) == self.eos_token_id
+                || Some(first_pred) == self.bos_token_id
+                || (!raw_text.is_empty() && clean_text.trim().is_empty());
+            first_preds.push(FirstTokenPred {
+                token_id: first_pred,
+                raw_text,
+                is_special_token,
+            });
             first_targets.push(active_targets[0]);
         }
 
@@ -421,7 +432,7 @@ impl TrainingClient {
             "held-out dataset has no supervised tokens (all loss weights are zero)"
         );
 
-        let bos_report = detect_bos_collapse_with_targets(
+        let bos_report = detect_bos_collapse_detailed(
             &first_preds,
             Some(&first_targets),
             DEFAULT_BOS_COLLAPSE_SHARE,

@@ -18,8 +18,9 @@ use crate::device::{
 };
 use crate::provenance::{sha256_file_streaming, TrainingProvenanceReceipt};
 use crate::safeguards::{
-    ensure_positive_lr, plan_training_steps, scheduled_lr, write_json_0644, BestAdapterMeta,
-    DistillSummary, EvalSnapshot, EvalTracker, TrainingSafeguards, BEST_ADAPTER_META_FILENAME,
+    ensure_positive_lr, plan_training_steps, scheduled_lr, swap_dir_atomic, write_json_0644,
+    BestAdapterMeta, DistillSummary, EvalSnapshot, EvalTracker, TrainingSafeguards,
+    BEST_ADAPTER_META_FILENAME,
 };
 use crate::types::{AdamParams, LoraConfig, ModelInput, SamplingParams};
 
@@ -296,11 +297,7 @@ pub fn run_sft_with_client(
                 let decision = tracker.record(snapshot.clone());
                 if decision.is_new_best {
                     if let Some(ref best_dir) = best_adapter_dir {
-                        client.save_weights_with_receipt(best_dir, None, None)?;
-                        write_json_0644(
-                            best_dir.join(BEST_ADAPTER_META_FILENAME),
-                            &BestAdapterMeta::from(&snapshot),
-                        )?;
+                        save_best_adapter_atomic(&client, best_dir, &snapshot)?;
                         saved_best_adapter = Some(best_dir.clone());
                         tracing::info!(
                             step,
@@ -398,6 +395,46 @@ pub fn run_sft_with_client(
         best_adapter: saved_best_adapter,
         summary: Some(summary),
     })
+}
+
+/// Stage a best-adapter checkpoint + `0644` `best_adapter_meta.json` into a
+/// sibling temp directory and swap it atomically onto `best_dir` so a crash or
+/// I/O error mid-save never corrupts an existing healthy `best_adapter/`.
+fn save_best_adapter_atomic(
+    client: &TrainingClient,
+    best_dir: &std::path::Path,
+    snapshot: &EvalSnapshot,
+) -> anyhow::Result<()> {
+    let parent = best_dir
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let base_name = best_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("best_adapter");
+    let staging = parent.join(format!(
+        ".{base_name}.tmp.{}.{}",
+        std::process::id(),
+        snapshot.step
+    ));
+    if staging.exists() {
+        let _ = std::fs::remove_dir_all(&staging);
+    }
+    let stage_result = (|| -> anyhow::Result<()> {
+        client.save_weights_with_receipt(&staging, None, None)?;
+        write_json_0644(
+            staging.join(BEST_ADAPTER_META_FILENAME),
+            &BestAdapterMeta::from(snapshot),
+        )?;
+        Ok(())
+    })();
+    if let Err(err) = stage_result {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(err);
+    }
+    swap_dir_atomic(&staging, best_dir, snapshot.step)
 }
 
 #[cfg(test)]

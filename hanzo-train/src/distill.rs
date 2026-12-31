@@ -19,7 +19,7 @@ use crate::data::Example;
 use crate::device::{select_training_device_and_dtype, TrainDType, TrainDevice};
 use crate::run::{run_sft, SftConfig, SftReport};
 use crate::safeguards::{
-    DistillSummary, TrainingSafeguards, DISTILL_SUMMARY_FILENAME,
+    ensure_positive_lr, DistillSummary, TrainingSafeguards, DISTILL_SUMMARY_FILENAME,
 };
 use crate::types::{LoraConfig, ModelInput, SamplingParams};
 
@@ -105,11 +105,32 @@ pub fn write_examples(path: impl AsRef<Path>, examples: &[Example]) -> anyhow::R
     Ok(())
 }
 
+/// Validate [`DistillConfig`] fail-closed before loading the teacher model.
+pub fn validate_distill_config(cfg: &DistillConfig) -> anyhow::Result<()> {
+    ensure_positive_lr(cfg.lr)?;
+    anyhow::ensure!(
+        cfg.batch_size >= 1,
+        "batch_size must be >= 1, got {}",
+        cfg.batch_size
+    );
+    cfg.safeguards.validate()?;
+    if let Some(ref held_out) = cfg.safeguards.held_out {
+        File::open(held_out).map_err(|e| {
+            anyhow::anyhow!(
+                "failed to open --held-out dataset `{}`: {e}",
+                held_out.display()
+            )
+        })?;
+    }
+    Ok(())
+}
+
 /// Run distillation to completion. Blocking; call from a thread that may
 /// compute for a while.
 pub fn run_distill(cfg: &DistillConfig) -> anyhow::Result<DistillReport> {
-    // Fail fast on invalid safeguard flags before loading the teacher model.
-    cfg.safeguards.validate()?;
+    // Fail fast on invalid lr, batch_size, safeguard flags, or unreadable
+    // --held-out file BEFORE loading the teacher model.
+    validate_distill_config(cfg)?;
     let prompts = load_prompts(&cfg.prompts)?;
 
     let (device, dtype) = select_training_device_and_dtype(TrainDevice::Auto, TrainDType::Auto)?;
@@ -259,5 +280,51 @@ mod tests {
         assert_eq!(back[0].prompt, "2+2=");
         assert_eq!(back[1].prompt, "with \"quotes\"\nand newline");
         assert_eq!(back[1].completion, " spaced ");
+    }
+
+    #[test]
+    fn validate_distill_config_fails_fast_before_loading_teacher() {
+        let dir = tempfile::tempdir().unwrap();
+        let prompts = dir.path().join("prompts.jsonl");
+        fs::write(&prompts, "{\"prompt\": \"hi\"}\n").unwrap();
+        let held_out = dir.path().join("held_out.jsonl");
+        fs::write(&held_out, "{\"prompt\": \"hi\", \"completion\": \"ok\"}\n").unwrap();
+
+        let base_cfg = || DistillConfig {
+            teacher: "nonexistent/teacher".into(),
+            student: "nonexistent/student".into(),
+            prompts: prompts.clone(),
+            max_tokens: 16,
+            temperature: 0.0,
+            lora: LoraConfig::default(),
+            lr: 1e-4,
+            steps: 10,
+            batch_size: 1,
+            out: dir.path().join("out"),
+            seed: 0,
+            sample_prompt: None,
+            safeguards: TrainingSafeguards {
+                held_out: Some(held_out.clone()),
+                ..TrainingSafeguards::default()
+            },
+        };
+
+        assert!(validate_distill_config(&base_cfg()).is_ok());
+
+        let mut bad_lr = base_cfg();
+        bad_lr.lr = 0.0;
+        assert!(validate_distill_config(&bad_lr).is_err());
+
+        let mut nan_lr = base_cfg();
+        nan_lr.lr = f64::NAN;
+        assert!(validate_distill_config(&nan_lr).is_err());
+
+        let mut zero_bs = base_cfg();
+        zero_bs.batch_size = 0;
+        assert!(validate_distill_config(&zero_bs).is_err());
+
+        let mut missing_held = base_cfg();
+        missing_held.safeguards.held_out = Some(dir.path().join("does_not_exist.jsonl"));
+        assert!(validate_distill_config(&missing_held).is_err());
     }
 }
