@@ -310,6 +310,9 @@ pub(super) fn run(
         if cfg.score_every > 0 && step % cfg.score_every == 0 && step < cfg.steps {
             noisy = None;
             drawn = 0;
+            if client.is_metal() {
+                client.device().synchronize()?;
+            }
             let now = scores(&client, &upper, cfg.round_group, cfg.head_chunk_tokens, sets)?;
             tracing::info!(
                 step,

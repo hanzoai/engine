@@ -146,15 +146,74 @@ mod tests {
 
     #[test]
     fn chunked_dim0_round_matches_direct_bit_for_bit() {
-        let v: Vec<f32> = (0..11 * 64)
-            .map(|i| ((i * 53 + 17) % 199) as f32 * 0.013 - 1.1)
+        // Non-divisible d0 (11 rows, 3 rows/chunk) with group_size = 32 and 64.
+        for group_size in [32usize, 64] {
+            let v: Vec<f32> = (0..11 * 64)
+                .map(|i| ((i * 53 + 17) % 199) as f32 * 0.013 - 1.1)
+                .collect();
+            let w = Tensor::from_vec(v, (11, 64), &Device::Cpu).unwrap();
+            let direct = round_direct(&w, group_size).unwrap();
+            let chunked = chunked_dim0(&w, group_size, 3 * 64, round_direct).unwrap();
+            assert_eq!(direct.dims(), chunked.dims());
+            assert_eq!(
+                direct.flatten_all().unwrap().to_vec1::<f32>().unwrap(),
+                chunked.flatten_all().unwrap().to_vec1::<f32>().unwrap()
+            );
+        }
+
+        // Exact divisor: d0 % rows_per_chunk == 0 (12 rows, 3 rows/chunk).
+        let v_div: Vec<f32> = (0..12 * 64)
+            .map(|i| ((i * 41 + 9) % 173) as f32 * 0.011 - 0.9)
             .collect();
-        let w = Tensor::from_vec(v, (11, 64), &Device::Cpu).unwrap();
-        let direct = round_direct(&w, 32).unwrap();
-        let chunked = chunked_dim0(&w, 32, 3 * 64, round_direct).unwrap();
-        assert_eq!(direct.dims(), chunked.dims());
-        let a = direct.flatten_all().unwrap().to_vec1::<f32>().unwrap();
-        let b = chunked.flatten_all().unwrap().to_vec1::<f32>().unwrap();
-        assert_eq!(a, b);
+        let w_div = Tensor::from_vec(v_div, (12, 64), &Device::Cpu).unwrap();
+        let direct_div = round_direct(&w_div, 64).unwrap();
+        let chunked_div = chunked_dim0(&w_div, 64, 3 * 64, round_direct).unwrap();
+        assert_eq!(
+            direct_div.flatten_all().unwrap().to_vec1::<f32>().unwrap(),
+            chunked_div.flatten_all().unwrap().to_vec1::<f32>().unwrap()
+        );
+
+        // Pass-through when d0 <= rows_per_chunk.
+        let direct_small = round_direct(&w_div, 64).unwrap();
+        let chunked_small = chunked_dim0(&w_div, 64, 16 * 64, round_direct).unwrap();
+        assert_eq!(
+            direct_small.flatten_all().unwrap().to_vec1::<f32>().unwrap(),
+            chunked_small
+                .flatten_all()
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn chunked_dim0_handles_3d_stacked_experts_and_noise() {
+        // 3D stacked-expert weight shape [E=5, out=4, in=64], chunked at 2 experts per chunk.
+        let v: Vec<f32> = (0..5 * 4 * 64)
+            .map(|i| ((i * 29 + 7) % 157) as f32 * 0.015 - 1.2)
+            .collect();
+        let w = Tensor::from_vec(v, (5, 4, 64), &Device::Cpu).unwrap();
+        let direct = round_direct(&w, 64).unwrap();
+        let chunked = chunked_dim0(&w, 64, 2 * 4 * 64, round_direct).unwrap();
+        assert_eq!(chunked.dims(), &[5, 4, 64]);
+        assert_eq!(
+            direct.flatten_all().unwrap().to_vec1::<f32>().unwrap(),
+            chunked.flatten_all().unwrap().to_vec1::<f32>().unwrap()
+        );
+
+        // Chunked noise keeps every element within half a quantization step of its 64-group.
+        let noisy = chunked_dim0(&w, 64, 2 * 4 * 64, noise_direct).unwrap();
+        assert_eq!(noisy.dims(), w.dims());
+        assert_eq!(noisy.dtype(), w.dtype());
+        let w_flat = w.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+        let n_flat = noisy.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+        for (wg, ng) in w_flat.chunks(64).zip(n_flat.chunks(64)) {
+            let (lo, hi) = wg
+                .iter()
+                .fold((f32::MAX, f32::MIN), |(l, h), &x| (l.min(x), h.max(x)));
+            let half = (hi - lo) / 30.0 + 1e-6;
+            assert!(wg.iter().zip(ng).all(|(a, b)| (a - b).abs() <= half));
+            assert!(wg != ng, "chunked noise must perturb weights");
+        }
     }
 }

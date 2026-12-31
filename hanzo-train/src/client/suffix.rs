@@ -500,38 +500,69 @@ mod tests {
         let upper = client.upper_layers().unwrap();
         let row_refs: Vec<&SuffixRow> = rows.iter().collect();
 
-        // 1) Scoring parity across chunk = 4, 16, and unchunked (usize::MAX).
-        let score_ref = client
-            .score_suffix_refs_chunked(&upper, true, &row_refs, usize::MAX)
-            .unwrap();
-        for chunk in [4usize, 16] {
-            let score_c = client
-                .score_suffix_refs_chunked(&upper, true, &row_refs, chunk)
+        // 1) Scoring parity across chunk = 0 (default fallback), 4, 16, and unchunked, for both
+        // exact = true and exact = false (rounded states + non-zero state_shift).
+        for exact in [true, false] {
+            let score_ref = client
+                .score_suffix_refs_chunked(&upper, exact, &row_refs, usize::MAX)
                 .unwrap();
-            assert_eq!(score_c.rows, score_ref.rows);
-            assert_eq!(score_c.tokens, score_ref.tokens);
-            assert_eq!(score_c.exact_rows, score_ref.exact_rows);
-            assert!((score_c.ce - score_ref.ce).abs() < 1e-5, "chunk={chunk}");
-            assert!((score_c.top1_rate - score_ref.top1_rate).abs() < 1e-9);
+            if exact {
+                assert_eq!(score_ref.state_shift, 0.0);
+            } else {
+                assert!(
+                    score_ref.state_shift > 0.0,
+                    "rounded scoring must report positive state_shift"
+                );
+            }
+            for chunk in [0usize, 4, 16] {
+                let score_c = client
+                    .score_suffix_refs_chunked(&upper, exact, &row_refs, chunk)
+                    .unwrap();
+                assert_eq!(score_c.rows, score_ref.rows);
+                assert_eq!(score_c.tokens, score_ref.tokens);
+                assert_eq!(score_c.exact_rows, score_ref.exact_rows);
+                assert!(
+                    (score_c.ce - score_ref.ce).abs() < 1e-5,
+                    "exact={exact} chunk={chunk}"
+                );
+                assert!((score_c.top1_rate - score_ref.top1_rate).abs() < 1e-9);
+                assert!((score_c.state_shift - score_ref.state_shift).abs() < 1e-9);
+            }
         }
 
-        // 2) Training loss + LoRA gradient parity for both kl_beta = 0.8 and kl_beta = 0.0.
+        // 2) Training loss + LoRA gradient parity for (ce, kl) = (1.0, 0.8), (1.0, 0.0), (0.0, 0.8),
+        // across both exact = true and exact = false, and chunk = 0 (default), 4, 16.
         let vars = client.trainable_vars();
-        for kl_beta in [0.8f64, 0.0f64] {
+        for (exact, ce_weight, kl_beta) in [
+            (true, 1.0f64, 0.8f64),
+            (true, 1.0, 0.0),
+            (true, 0.0, 0.8),
+            (false, 1.0, 0.8),
+        ] {
             let ref_out = client
-                .forward_backward_suffix_chunked(&upper, true, &row_refs, 1.0, kl_beta, 1.2, usize::MAX)
+                .forward_backward_suffix_chunked(
+                    &upper,
+                    exact,
+                    &row_refs,
+                    ce_weight,
+                    kl_beta,
+                    1.2,
+                    usize::MAX,
+                )
                 .unwrap();
             let ref_grads = client.take_grads().unwrap();
 
-            for chunk in [4usize, 16] {
+            for chunk in [0usize, 4, 16] {
                 let got_out = client
-                    .forward_backward_suffix_chunked(&upper, true, &row_refs, 1.0, kl_beta, 1.2, chunk)
+                    .forward_backward_suffix_chunked(
+                        &upper, exact, &row_refs, ce_weight, kl_beta, 1.2, chunk,
+                    )
                     .unwrap();
                 let got_grads = client.take_grads().unwrap();
 
                 assert!(
                     (got_out.loss - ref_out.loss).abs() < 1e-5,
-                    "kl_beta={kl_beta} chunk={chunk}: loss {} vs {}",
+                    "exact={exact} ce={ce_weight} kl={kl_beta} chunk={chunk}: loss {} vs {}",
                     got_out.loss,
                     ref_out.loss
                 );
@@ -547,7 +578,7 @@ mod tests {
                         let diff = max_abs_diff(want, got);
                         assert!(
                             diff < 1e-4,
-                            "kl_beta={kl_beta} chunk={chunk} var {:?}: max grad diff {diff}",
+                            "exact={exact} ce={ce_weight} kl={kl_beta} chunk={chunk} var {:?}: max grad diff {diff}",
                             var.dims()
                         );
                         compared += 1;
@@ -561,62 +592,121 @@ mod tests {
     #[test]
     fn chunked_kl_non_suffix_matches_unchunked_and_handles_edge_cases() {
         let mut client = initialized_client(None);
-        // Mixed active counts: 0 (fully masked), 3 (<4), 4 (==4), 16 (==16), 19 (% != 0).
+        // Mixed active counts: 0 (fully masked), 3 (<4), 4 (==4), 16 (==16), 19 (% != 0),
+        // plus non-contiguous fractional weights.
+        let mut frac_datum = make_datum(0, 11, 15);
+        frac_datum.weights = vec![0.0, 0.25, 0.0, 1.5, 0.0, 0.75, 0.5, 0.0, 2.0, 0.0, 0.5];
         let batch = vec![
             make_datum(4, 0, 10),
             make_datum(2, 3, 11),
             make_datum(2, 4, 12),
             make_datum(2, 16, 13),
             make_datum(2, 19, 14),
+            frac_datum,
         ];
-        // Precompute teacher logits for unchunked reference call.
-        let t_logits: Vec<Tensor> = batch
+        // Precompute self-teacher logits for unchunked reference call.
+        let self_t_logits: Vec<Tensor> = batch
             .iter()
             .map(|d| {
                 let n = d.model_input.len();
-                let inp = Tensor::from_slice(d.model_input.to_ints(), (1, n), &Device::Cpu).unwrap();
+                let inp =
+                    Tensor::from_slice(d.model_input.to_ints(), (1, n), &Device::Cpu).unwrap();
                 client.forward_base_logits(&inp).unwrap()
             })
             .collect();
 
+        // Separate teacher with perturbed LoRA weights (different distribution from student base).
+        let teacher = initialized_client(None);
+        for (idx, var) in teacher.trainable_vars().iter().enumerate() {
+            let n = var.elem_count();
+            let vals: Vec<f32> = (0..n)
+                .map(|j| (((j * 23 + idx * 19) % 89) as f32 - 44.0) * 0.015)
+                .collect();
+            let t = Tensor::from_vec(vals, var.dims(), &Device::Cpu).unwrap();
+            var.set(&t).unwrap();
+        }
+        let sep_t_logits: Vec<Tensor> = batch
+            .iter()
+            .map(|d| {
+                let n = d.model_input.len();
+                let inp =
+                    Tensor::from_slice(d.model_input.to_ints(), (1, n), &Device::Cpu).unwrap();
+                teacher.forward_logits(&inp).unwrap()
+            })
+            .collect();
+
         let vars = client.trainable_vars();
-        for (ce_weight, kl_beta) in [(1.0, 0.8), (1.0, 0.0), (0.0, 1.0)] {
-            let ref_out = client
-                .forward_backward_kl(&batch, &t_logits, ce_weight, kl_beta, 1.5)
-                .unwrap();
-            let ref_grads = client.take_grads().unwrap();
+        let trainable_ids: std::collections::HashSet<_> =
+            vars.iter().map(|v| v.as_tensor().id()).collect();
 
-            for chunk in [4usize, 16] {
-                let got_out = client
-                    .forward_backward_kl_chunked(&batch, None, ce_weight, kl_beta, 1.5, chunk)
+        for (teacher_opt, t_logits) in [(None, &self_t_logits), (Some(&teacher), &sep_t_logits)] {
+            for (ce_weight, kl_beta) in [(1.0, 0.8), (1.0, 0.0), (0.0, 1.0)] {
+                let ref_out = client
+                    .forward_backward_kl(&batch, t_logits, ce_weight, kl_beta, 1.5)
                     .unwrap();
-                let got_grads = client.take_grads().unwrap();
+                let ref_grads = client.take_grads().unwrap();
 
-                assert!(
-                    (got_out.loss - ref_out.loss).abs() < 1e-5,
-                    "ce={ce_weight} kl={kl_beta} chunk={chunk}: loss {} vs {}",
-                    got_out.loss,
-                    ref_out.loss
-                );
-                assert!((got_out.metrics["ce"] - ref_out.metrics["ce"]).abs() < 1e-5);
-                assert!((got_out.metrics["kl"] - ref_out.metrics["kl"]).abs() < 1e-5);
+                for chunk in [4usize, 16] {
+                    let got_out = client
+                        .forward_backward_kl_chunked(
+                            &batch,
+                            teacher_opt,
+                            ce_weight,
+                            kl_beta,
+                            1.5,
+                            chunk,
+                        )
+                        .unwrap();
+                    let got_grads = client.take_grads().unwrap();
 
-                let mut compared = 0usize;
-                for var in &vars {
-                    if let Some(want) = ref_grads.get(var.as_tensor()) {
-                        let got = got_grads
-                            .get(var.as_tensor())
-                            .expect("chunked kl backward missing LoRA grad");
-                        let diff = max_abs_diff(want, got);
+                    // BLOCKER #1 invariant: pruned GradStore contains ONLY trainable vars and
+                    // ZERO frozen base weights, RmsNorm weights, or per-datum cotangents.
+                    let mut pruned_count = 0usize;
+                    for id in got_grads.get_ids() {
                         assert!(
-                            diff < 1e-4,
-                            "ce={ce_weight} kl={kl_beta} chunk={chunk} var {:?}: diff={diff}",
-                            var.dims()
+                            trainable_ids.contains(id),
+                            "forward_backward_kl_chunked leaked non-trainable tensor id {id:?}"
                         );
-                        compared += 1;
+                        pruned_count += 1;
                     }
+                    assert!(
+                        pruned_count >= 4 && pruned_count <= trainable_ids.len(),
+                        "unexpected pruned grad count {pruned_count} (trainable={})",
+                        trainable_ids.len()
+                    );
+                    assert!(
+                        ref_grads.get_ids().count() > pruned_count,
+                        "sanity check: raw backward GradStore includes frozen/intermediate nodes"
+                    );
+
+                    assert!(
+                        (got_out.loss - ref_out.loss).abs() < 1e-5,
+                        "sep_teacher={} ce={ce_weight} kl={kl_beta} chunk={chunk}: loss {} vs {}",
+                        teacher_opt.is_some(),
+                        got_out.loss,
+                        ref_out.loss
+                    );
+                    assert!((got_out.metrics["ce"] - ref_out.metrics["ce"]).abs() < 1e-5);
+                    assert!((got_out.metrics["kl"] - ref_out.metrics["kl"]).abs() < 1e-5);
+
+                    let mut compared = 0usize;
+                    for var in &vars {
+                        if let Some(want) = ref_grads.get(var.as_tensor()) {
+                            let got = got_grads
+                                .get(var.as_tensor())
+                                .expect("chunked kl backward missing LoRA grad");
+                            let diff = max_abs_diff(want, got);
+                            assert!(
+                                diff < 1e-4,
+                                "sep_teacher={} ce={ce_weight} kl={kl_beta} chunk={chunk} var {:?}: diff={diff}",
+                                teacher_opt.is_some(),
+                                var.dims()
+                            );
+                            compared += 1;
+                        }
+                    }
+                    assert!(compared >= 4);
                 }
-                assert!(compared >= 4);
             }
         }
 
@@ -625,6 +715,18 @@ mod tests {
         assert!(client
             .forward_backward_kl_chunked(&empty_only, None, 1.0, 0.8, 1.0, 4)
             .is_err());
+
+        // Edge cases: NaN, +Inf, and negative loss weights are rejected fail-closed.
+        for bad_w in [f32::NAN, f32::INFINITY, -1.0f32] {
+            let mut bad_datum = make_datum(2, 3, 100);
+            bad_datum.weights[2] = bad_w;
+            assert!(
+                client
+                    .forward_backward_kl_chunked(&[bad_datum], None, 1.0, 0.8, 1.0, 4)
+                    .is_err(),
+                "expected invalid weight {bad_w} to be rejected"
+            );
+        }
     }
 
     #[test]

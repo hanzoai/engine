@@ -321,15 +321,22 @@ impl TrainingClient {
         let mut total_weight = 0f32;
         for datum in data {
             datum.validate()?;
+            for &w in &datum.weights {
+                anyhow::ensure!(
+                    w.is_finite() && w >= 0.0,
+                    "datum contains invalid loss weight {w} (expected finite >= 0)"
+                );
+            }
             total_weight += datum.trained_tokens();
         }
-        if total_weight <= 0.0 {
-            anyhow::bail!("batch has no supervised tokens (all loss weights are zero)");
+        if !(total_weight > 0.0 && total_weight.is_finite()) {
+            anyhow::bail!("batch has no valid supervised tokens (total_weight={total_weight})");
         }
 
         let inv_total_weight = 1.0 / f64::from(total_weight);
         let chunk = crate::suffix::resolve_head_chunk_tokens(head_chunk_tokens);
         let metal = self.is_metal();
+        let vars = self.varmap.all_vars();
         let mut total_ce = 0.0f64;
         let mut total_kl = 0.0f64;
 
@@ -354,89 +361,111 @@ impl TrainingClient {
                 continue;
             }
 
-            let input = Tensor::from_slice(datum.model_input.to_ints(), (1, n), &self.device)?;
-            let t_hidden_2d = if kl_weight > 0.0 {
-                let h = match teacher {
-                    Some(t) => t.model.forward_hidden(&input, false)?.detach(),
-                    None => self.model.forward_hidden(&input, true)?.detach(),
-                };
-                let dim = h.dim(D::Minus1)?;
-                Some(h.reshape((n, dim))?)
-            } else {
-                None
-            };
-
-            let s_hidden = self.model.forward_hidden(&input, false)?;
-            let hidden_dim = s_hidden.dim(D::Minus1)?;
-            let s_hidden_2d = s_hidden.reshape((n, hidden_dim))?;
-            let s_hidden_det = s_hidden_2d.detach();
-
-            let mut cotangent = Tensor::zeros((n, hidden_dim), DType::F32, &self.device)?;
-            let total_active = active_idx.len();
-            let mut offset = 0usize;
-            while offset < total_active {
-                let len = (total_active - offset).min(chunk);
-                let idx_slice = &active_idx[offset..offset + len];
-                let tgt_slice = &active_targets[offset..offset + len];
-                let w_slice = &active_weights[offset..offset + len];
-                {
-                    let idx_t = Tensor::from_slice(idx_slice, (len,), &self.device)?;
-                    let tgt_t = Tensor::from_slice(tgt_slice, (len,), &self.device)?;
-                    let w_t = Tensor::from_slice(w_slice, (len,), &self.device)?;
-
-                    let s_chunk = s_hidden_det.index_select(&idx_t, 0)?;
-                    let s_var = Var::from_tensor(&s_chunk)?;
-                    let s_logits = self.model.project_logits(s_var.as_tensor())?;
-
-                    let t_logits = match &t_hidden_2d {
-                        Some(th) => {
-                            let t_chunk = th.index_select(&idx_t, 0)?;
-                            match teacher {
-                                Some(t) => t.model.project_logits(&t_chunk)?.detach(),
-                                None => self.model.project_logits(&t_chunk)?.detach(),
-                            }
-                        }
-                        None => s_logits.detach(),
+            // Scope all forward-graph tensors, per-datum cotangent, and raw backward GradStore so
+            // they drop BEFORE Metal pool synchronization, keeping only trainable LoRA gradients.
+            let staged_grads: Vec<(Var, Tensor)> = {
+                let input =
+                    Tensor::from_slice(datum.model_input.to_ints(), (1, n), &self.device)?;
+                let t_hidden_2d = if kl_weight > 0.0 {
+                    let h = match teacher {
+                        Some(t) => t.model.forward_hidden(&input, false)?.detach(),
+                        None => self.model.forward_hidden(&input, true)?.detach(),
                     };
+                    let dim = h.dim(D::Minus1)?;
+                    Some(h.reshape((n, dim))?)
+                } else {
+                    None
+                };
 
-                    let (chunk_loss, ce_sum, kl_sum) = crate::loss::masked_kl_ce_sum(
-                        &s_logits,
-                        &t_logits,
-                        &tgt_t,
-                        &w_t,
-                        ce_weight,
-                        kl_weight,
-                        temperature,
-                    )?;
-                    total_ce += f64::from(ce_sum);
-                    total_kl += f64::from(kl_sum);
+                let s_hidden = self.model.forward_hidden(&input, false)?;
+                let hidden_dim = s_hidden.dim(D::Minus1)?;
+                let s_hidden_2d = s_hidden.reshape((n, hidden_dim))?;
+                let s_hidden_det = s_hidden_2d.detach();
 
-                    let scaled = (chunk_loss * inv_total_weight)?;
-                    let mut grads = scaled.backward()?;
-                    if let Some(gs) = grads.remove(s_var.as_tensor()) {
-                        let gs_f32 = gs.detach().to_dtype(DType::F32)?.contiguous()?;
-                        cotangent = cotangent.index_add(&idx_t, &gs_f32, 0)?;
+                let mut cotangent = Tensor::zeros((n, hidden_dim), DType::F32, &self.device)?;
+                let total_active = active_idx.len();
+                let mut offset = 0usize;
+                while offset < total_active {
+                    let len = (total_active - offset).min(chunk);
+                    let idx_slice = &active_idx[offset..offset + len];
+                    let tgt_slice = &active_targets[offset..offset + len];
+                    let w_slice = &active_weights[offset..offset + len];
+                    {
+                        let idx_t = Tensor::from_slice(idx_slice, (len,), &self.device)?;
+                        let tgt_t = Tensor::from_slice(tgt_slice, (len,), &self.device)?;
+                        let w_t = Tensor::from_slice(w_slice, (len,), &self.device)?;
+
+                        let s_chunk = s_hidden_det.index_select(&idx_t, 0)?;
+                        let s_var = Var::from_tensor(&s_chunk)?;
+                        let s_logits = self.model.project_logits(s_var.as_tensor())?;
+
+                        let t_logits = match &t_hidden_2d {
+                            Some(th) => {
+                                let t_chunk = th.index_select(&idx_t, 0)?;
+                                match teacher {
+                                    Some(t) => t.model.project_logits(&t_chunk)?.detach(),
+                                    None => self.model.project_logits(&t_chunk)?.detach(),
+                                }
+                            }
+                            None => s_logits.detach(),
+                        };
+
+                        let (chunk_loss, ce_sum, kl_sum) = crate::loss::masked_kl_ce_sum(
+                            &s_logits,
+                            &t_logits,
+                            &tgt_t,
+                            &w_t,
+                            ce_weight,
+                            kl_weight,
+                            temperature,
+                        )?;
+                        total_ce += f64::from(ce_sum);
+                        total_kl += f64::from(kl_sum);
+
+                        let scaled = (chunk_loss * inv_total_weight)?;
+                        let mut grads = scaled.backward()?;
+                        if let Some(gs) = grads.remove(s_var.as_tensor()) {
+                            let gs_f32 = gs.detach().to_dtype(DType::F32)?.contiguous()?;
+                            cotangent = cotangent.index_add(&idx_t, &gs_f32, 0)?;
+                        }
+                    }
+                    if metal {
+                        self.device.synchronize()?;
+                    }
+                    offset += len;
+                }
+                drop(t_hidden_2d);
+                drop(s_hidden_det);
+
+                let vjp = (s_hidden_2d.to_dtype(DType::F32)? * cotangent)?.sum_all()?;
+                let mut full_grads = vjp.backward()?;
+                let mut kept = Vec::with_capacity(vars.len());
+                for var in &vars {
+                    if let Some(g) = full_grads.remove(var.as_tensor()) {
+                        let g_out = if metal {
+                            g.detach().force_contiguous()?.to_device(&Device::Cpu)?
+                        } else {
+                            g.detach()
+                        };
+                        kept.push((var.clone(), g_out));
                     }
                 }
-                if metal {
-                    self.device.synchronize()?;
-                }
-                offset += len;
-            }
-            drop(t_hidden_2d);
-            drop(s_hidden_det);
-
-            let vjp = (s_hidden_2d.to_dtype(DType::F32)? * cotangent)?.sum_all()?;
-            let grads = vjp.backward()?;
-            match self.grads.take() {
-                None => self.grads = Some(grads),
-                Some(mut acc) => {
-                    acc.extend(grads)?;
-                    self.grads = Some(acc);
-                }
-            }
+                kept
+            };
             if metal {
                 self.device.synchronize()?;
+            }
+            let mut pruned = GradStore::default();
+            for (var, g) in staged_grads {
+                let g_dev = if metal { g.to_device(&self.device)? } else { g };
+                pruned.insert(var.as_tensor(), g_dev);
+            }
+            match self.grads.take() {
+                None => self.grads = Some(pruned),
+                Some(mut acc) => {
+                    acc.extend(pruned)?;
+                    self.grads = Some(acc);
+                }
             }
         }
 

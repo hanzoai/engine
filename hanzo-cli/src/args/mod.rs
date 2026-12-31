@@ -2140,5 +2140,51 @@ mod zen_tests {
         assert!(skip_initial_score);
         assert_eq!(score_train_sample, 128);
         assert_eq!(head_chunk_tokens, 16);
+
+        // `--head-chunk-tokens 0` parses and resolves safely to the default (64).
+        let Command::Distill {
+            head_chunk_tokens, ..
+        } = Cli::try_parse_from([
+            "hanzo",
+            "distill",
+            "--teacher",
+            "m",
+            "--student",
+            "m",
+            "--prompts",
+            "train.jsonl",
+            "--head-chunk-tokens",
+            "0",
+        ])
+        .unwrap()
+        .command
+        else {
+            unreachable!("parses `distill` with zero head-chunk-tokens")
+        };
+        assert_eq!(head_chunk_tokens, 0);
+        assert_eq!(
+            hanzo_train::resolve_head_chunk_tokens(head_chunk_tokens),
+            64
+        );
+
+        // Negative or non-numeric `--head-chunk-tokens` values are rejected by clap.
+        for bad in ["-1", "abc"] {
+            assert!(
+                Cli::try_parse_from([
+                    "hanzo",
+                    "distill",
+                    "--teacher",
+                    "m",
+                    "--student",
+                    "m",
+                    "--prompts",
+                    "train.jsonl",
+                    "--head-chunk-tokens",
+                    bad,
+                ])
+                .is_err(),
+                "expected `--head-chunk-tokens {bad}` to be rejected"
+            );
+        }
     }
 }

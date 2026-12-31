@@ -542,14 +542,16 @@ impl<B: Block> Suffix<B> {
                         .forward(&self.norm.forward_diff(x_var.as_tensor())?)?
                         .squeeze(0)?;
                     let mut grads = loss(row, offset, len, &logits)?.backward()?;
-                    let g = match grads.remove(x_var.as_tensor()) {
-                        Some(g) => g.detach(),
-                        None => Tensor::zeros((1, len, hidden), xs_dtype, dev)?,
-                    };
-                    if metal {
-                        g.force_contiguous()?.to_device(&Device::Cpu)?
-                    } else {
-                        g
+                    match grads.remove(x_var.as_tensor()) {
+                        Some(g) => {
+                            let g = g.detach();
+                            if metal {
+                                g.force_contiguous()?.to_device(&Device::Cpu)?
+                            } else {
+                                g
+                            }
+                        }
+                        None => Tensor::zeros((1, len, hidden), xs_dtype, pull_dev)?,
                     }
                 };
                 if metal {
