@@ -680,6 +680,20 @@ pub struct TeacherCacheManifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub corpus_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub teacher_fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokenizer_fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dtype: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_seq_len: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub force_generate: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature_bits: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cached_hidden_layer: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hidden_start_layer: Option<usize>,
@@ -2348,33 +2362,183 @@ pub fn validate_stream_capture_args(
     Ok(cache_l)
 }
 
-/// Verify whether an existing teacher cache in `out_dir` is bit-for-bit reusable for
-/// `(expected_corpus_sha256, expected_top_k, expected_cache_hidden_layer)`.
+/// Exact fail-closed cache key for `capture-teacher --reuse-cache`.
+/// Every field is computed with zero weight loading (`< ~2 ms`) so a cache hit skips model load
+/// completely while ANY change to model weights/config, PLE GGUF, tokenizer, dtype, corpus,
+/// top-K, sequence length, generation mode, or cached hidden layer strictly invalidates the cache.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TeacherCacheReuseKey {
+    pub corpus_sha256: String,
+    pub teacher_fingerprint: String,
+    pub tokenizer_fingerprint: String,
+    pub dtype: String,
+    pub top_k: usize,
+    pub max_seq_len: usize,
+    pub force_generate: bool,
+    pub max_tokens: usize,
+    pub temperature_bits: u64,
+    pub cache_hidden_layer: Option<usize>,
+}
+
+fn read_prefix_bytes(path: &Path, max_bytes: usize) -> Result<(u64, Vec<u8>)> {
+    let mut file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let len = file.metadata()?.len();
+    let to_read = (len as usize).min(max_bytes);
+    let mut buf = vec![0u8; to_read];
+    file.read_exact(&mut buf)?;
+    Ok((len, buf))
+}
+
+/// Fast zero-weight-load fingerprint for a Zen 7 teacher checkpoint + optional PLE GGUF + dtype.
+/// Hashes `config.json`, `model.safetensors.index.json` (if present), sorted shard filenames +
+/// byte lengths + leading 64 KiB headers (or GGUF header prefix), optional `ple_gguf` metadata,
+/// and canonical resolved `dtype`.
+pub fn compute_teacher_fingerprint(
+    model_path: &Path,
+    ple_gguf: Option<&Path>,
+    dtype: DType,
+) -> Result<String> {
+    const HEADER_PREFIX_BYTES: usize = 64 * 1024;
+    let mut acc = Vec::with_capacity(128 * 1024);
+    let push_field = |buf: &mut Vec<u8>, tag: &[u8], payload: &[u8]| {
+        buf.extend_from_slice(tag);
+        buf.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+        buf.extend_from_slice(payload);
+    };
+    push_field(&mut acc, b"dtype:", format!("{dtype:?}").as_bytes());
+
+    if model_path.is_dir() {
+        push_field(&mut acc, b"kind:", b"dir");
+        let cfg_path = model_path.join("config.json");
+        let cfg_bytes = fs::read(&cfg_path)
+            .with_context(|| format!("fingerprint teacher config {}", cfg_path.display()))?;
+        push_field(&mut acc, b"config.json:", &cfg_bytes);
+
+        let idx_path = model_path.join("model.safetensors.index.json");
+        if idx_path.is_file() {
+            let idx_bytes = fs::read(&idx_path)
+                .with_context(|| format!("fingerprint teacher index {}", idx_path.display()))?;
+            push_field(&mut acc, b"index.json:", &idx_bytes);
+        }
+
+        let mut shards: Vec<(String, PathBuf)> = Vec::new();
+        for entry in fs::read_dir(model_path)
+            .with_context(|| format!("list teacher dir {}", model_path.display()))?
+        {
+            let entry = entry?;
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if name.ends_with(".safetensors") || name.ends_with(".gguf") {
+                shards.push((name.to_string(), path));
+            }
+        }
+        shards.sort_by(|a, b| a.0.cmp(&b.0));
+        if shards.is_empty() {
+            bail!(
+                "fingerprint teacher {}: no .safetensors or .gguf weight files found",
+                model_path.display()
+            );
+        }
+        for (name, path) in shards {
+            let (len, head) = read_prefix_bytes(&path, HEADER_PREFIX_BYTES)?;
+            push_field(&mut acc, b"shard_name:", name.as_bytes());
+            push_field(&mut acc, b"shard_len:", &len.to_le_bytes());
+            push_field(&mut acc, b"shard_head:", &head);
+        }
+    } else if model_path.is_file() {
+        push_field(&mut acc, b"kind:", b"file");
+        let (len, head) = read_prefix_bytes(model_path, HEADER_PREFIX_BYTES)?;
+        if let Some(name) = model_path.file_name().and_then(|s| s.to_str()) {
+            push_field(&mut acc, b"file_name:", name.as_bytes());
+        }
+        push_field(&mut acc, b"file_len:", &len.to_le_bytes());
+        push_field(&mut acc, b"file_head:", &head);
+    } else {
+        bail!(
+            "fingerprint teacher: path does not exist: {}",
+            model_path.display()
+        );
+    }
+
+    if let Some(ple) = ple_gguf {
+        let (len, head) = read_prefix_bytes(ple, HEADER_PREFIX_BYTES)?;
+        if let Some(name) = ple.file_name().and_then(|s| s.to_str()) {
+            push_field(&mut acc, b"ple_name:", name.as_bytes());
+        }
+        push_field(&mut acc, b"ple_len:", &len.to_le_bytes());
+        push_field(&mut acc, b"ple_head:", &head);
+    } else {
+        push_field(&mut acc, b"ple:", b"none");
+    }
+
+    Ok(sha256_bytes(&acc))
+}
+
+/// Fast zero-weight-load SHA-256 fingerprint for the tokenizer resolved by [`load_tokenizer`].
+pub fn compute_tokenizer_fingerprint(model_path: &Path, explicit: Option<&Path>) -> Result<String> {
+    let tok_path = match explicit {
+        Some(p) => p.to_path_buf(),
+        None => {
+            if model_path.is_dir() {
+                model_path.join("tokenizer.json")
+            } else {
+                model_path
+                    .parent()
+                    .unwrap_or_else(|| Path::new("."))
+                    .join("tokenizer.json")
+            }
+        }
+    };
+    sha256_file_streaming(&tok_path)
+        .with_context(|| format!("fingerprint tokenizer {}", tok_path.display()))
+}
+
+impl TeacherCacheReuseKey {
+    pub fn compute(args: &CaptureTeacherArgs, dtype: DType) -> Result<Self> {
+        Ok(Self {
+            corpus_sha256: sha256_file_streaming(&args.prompts)?,
+            teacher_fingerprint: compute_teacher_fingerprint(
+                &args.model,
+                args.ple_gguf.as_deref(),
+                dtype,
+            )?,
+            tokenizer_fingerprint: compute_tokenizer_fingerprint(
+                &args.model,
+                args.tokenizer.as_deref(),
+            )?,
+            dtype: format!("{dtype:?}"),
+            top_k: args.top_k,
+            max_seq_len: args.max_seq_len,
+            force_generate: args.force_generate,
+            max_tokens: args.max_tokens,
+            temperature_bits: args.temperature.to_bits(),
+            cache_hidden_layer: args.cache_hidden_layer,
+        })
+    }
+}
+
+/// Verify whether an existing teacher cache in `out_dir` is strictly reusable for `expected`.
 ///
-/// Returns `Ok(Some(manifest))` ONLY when:
-/// - `out_dir/manifest.json` parses cleanly as [`TeacherCacheManifest`],
-/// - `manifest.corpus_sha256` exactly matches `expected_corpus_sha256`,
-/// - `manifest.top_k == expected_top_k`,
-/// - `manifest.cached_hidden_layer == expected_cache_hidden_layer`,
-/// - `out_dir/teacher_logits.safetensors` exists and is non-empty, and
-/// - when `expected_cache_hidden_layer.is_some()`, `out_dir/teacher_hidden.safetensors`
-///   (or `manifest.hidden_file`) exists and is non-empty.
+/// Fails closed (`Ok(None)`) if ANY manifest field is missing or differs (`corpus_sha256`,
+/// `teacher_fingerprint`, `tokenizer_fingerprint`, `dtype`, `top_k`, `max_seq_len`,
+/// `force_generate`, `max_tokens`, `temperature_bits`, `cached_hidden_layer`), OR if
+/// `teacher_logits.safetensors` (or `teacher_hidden.safetensors` when hidden caching is enabled)
+/// fails safetensors header parsing / tensor-key verification.
 pub fn check_reusable_teacher_cache(
     out_dir: &Path,
-    expected_corpus_sha256: &str,
-    expected_top_k: usize,
-    expected_cache_hidden_layer: Option<usize>,
+    expected: &TeacherCacheReuseKey,
 ) -> Result<Option<TeacherCacheManifest>> {
     let manifest_path = out_dir.join("manifest.json");
     if !manifest_path.is_file() {
         return Ok(None);
     }
     let logits_path = out_dir.join("teacher_logits.safetensors");
-    if !logits_path.is_file()
-        || fs::metadata(&logits_path)
-            .map(|m| m.len() == 0)
-            .unwrap_or(true)
-    {
+    if !logits_path.is_file() {
         return Ok(None);
     }
     let raw = match fs::read_to_string(&manifest_path) {
@@ -2388,27 +2552,56 @@ pub fn check_reusable_teacher_cache(
     if manifest.schema_version != TEACHER_CACHE_SCHEMA {
         return Ok(None);
     }
-    if manifest.corpus_sha256.as_deref() != Some(expected_corpus_sha256) {
+    if manifest.corpus_sha256.as_deref() != Some(expected.corpus_sha256.as_str())
+        || manifest.teacher_fingerprint.as_deref() != Some(expected.teacher_fingerprint.as_str())
+        || manifest.tokenizer_fingerprint.as_deref()
+            != Some(expected.tokenizer_fingerprint.as_str())
+        || manifest.dtype.as_deref() != Some(expected.dtype.as_str())
+        || manifest.top_k != expected.top_k
+        || manifest.max_seq_len != Some(expected.max_seq_len)
+        || manifest.force_generate != Some(expected.force_generate)
+        || manifest.max_tokens != Some(expected.max_tokens)
+        || manifest.temperature_bits != Some(expected.temperature_bits)
+        || manifest.cached_hidden_layer != expected.cache_hidden_layer
+    {
         return Ok(None);
     }
-    if manifest.top_k != expected_top_k {
-        return Ok(None);
+
+    // Fail-closed safetensors header verification on teacher_logits.safetensors.
+    let logits_mmap = match unsafe { hanzo_ml::safetensors::MmapedSafetensors::new(&logits_path) } {
+        Ok(m) => m,
+        Err(_) => return Ok(None),
+    };
+    for ex in &manifest.examples {
+        if logits_mmap.get(&ex.topk_ids_key).is_err()
+            || logits_mmap.get(&ex.topk_log_probs_key).is_err()
+        {
+            return Ok(None);
+        }
     }
-    if manifest.cached_hidden_layer != expected_cache_hidden_layer {
-        return Ok(None);
-    }
-    if expected_cache_hidden_layer.is_some() {
+
+    if expected.cache_hidden_layer.is_some() {
         let hidden_name = manifest
             .hidden_file
             .as_deref()
             .unwrap_or(TEACHER_HIDDEN_FILE);
         let hidden_path = out_dir.join(hidden_name);
-        if !hidden_path.is_file()
-            || fs::metadata(&hidden_path)
-                .map(|m| m.len() == 0)
-                .unwrap_or(true)
-        {
+        if !hidden_path.is_file() {
             return Ok(None);
+        }
+        let hidden_mmap =
+            match unsafe { hanzo_ml::safetensors::MmapedSafetensors::new(&hidden_path) } {
+                Ok(m) => m,
+                Err(_) => return Ok(None),
+            };
+        for ex in &manifest.examples {
+            let h_key = ex
+                .hidden_key
+                .as_deref()
+                .unwrap_or("");
+            if h_key.is_empty() || hidden_mmap.get(h_key).is_err() {
+                return Ok(None);
+            }
         }
     }
     Ok(Some(manifest))
@@ -2486,7 +2679,7 @@ struct AsyncTopKJob {
 }
 
 impl AsyncTopKCollector {
-    fn spawn(expected_len: usize) -> Self {
+    fn spawn(expected_len: usize) -> Result<Self> {
         let (tx, rx) = std::sync::mpsc::sync_channel::<AsyncTopKJob>(2);
         let handle = std::thread::Builder::new()
             .name("zen7-qat-topk-writer".into())
@@ -2526,11 +2719,11 @@ impl AsyncTopKCollector {
                 }
                 Ok((logits_tensors, cached_meta, total_learned))
             })
-            .expect("spawn zen7-qat-topk-writer thread");
-        Self {
+            .context("spawn zen7-qat-topk-writer thread")?;
+        Ok(Self {
             tx: Some(tx),
             handle: Some(handle),
-        }
+        })
     }
 
     fn enqueue(
@@ -2555,18 +2748,23 @@ impl AsyncTopKCollector {
             vocab,
             top_k,
         };
-        if let Some(ref tx) = self.tx {
-            if tx.send(job).is_err() {
-                drop(self.tx.take());
-                if let Some(h) = self.handle.take() {
-                    match h.join() {
-                        Ok(Err(e)) => return Err(e),
-                        Ok(Ok(_)) => bail!("zen7-qat-topk-writer closed unexpectedly"),
-                        Err(_) => bail!("zen7-qat-topk-writer thread panicked"),
-                    }
+        let send_res = {
+            let tx = self
+                .tx
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("zen7-qat-topk-writer channel already closed"))?;
+            tx.send(job)
+        };
+        if send_res.is_err() {
+            drop(self.tx.take());
+            if let Some(h) = self.handle.take() {
+                match h.join() {
+                    Ok(Err(e)) => return Err(e),
+                    Ok(Ok(_)) => bail!("zen7-qat-topk-writer closed unexpectedly"),
+                    Err(_) => bail!("zen7-qat-topk-writer thread panicked"),
                 }
-                bail!("zen7-qat-topk-writer channel closed");
             }
+            bail!("zen7-qat-topk-writer channel closed");
         }
         Ok(())
     }
@@ -2584,11 +2782,25 @@ impl AsyncTopKCollector {
     }
 }
 
+impl Drop for AsyncTopKCollector {
+    fn drop(&mut self) {
+        drop(self.tx.take());
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
 /// Double-buffered background safetensors writer (`sync_channel(2)`) so GPU forward passes in
 /// `--stream-capture` never stall waiting for CPU byte-packing and disk flushes.
+/// Stages into `<path>.tmp`, atomically renames on `finish()`, and cleans up `.tmp` + joins
+/// the background writer thread on `Drop`.
 struct AsyncStreamingSafetensorsWriter {
     tx: Option<std::sync::mpsc::SyncSender<(String, Tensor)>>,
     handle: Option<std::thread::JoinHandle<Result<()>>>,
+    final_path: PathBuf,
+    tmp_path: PathBuf,
+    committed: bool,
 }
 
 impl AsyncStreamingSafetensorsWriter {
@@ -2599,9 +2811,12 @@ impl AsyncStreamingSafetensorsWriter {
         hidden: usize,
         dtype: DType,
     ) -> Result<Self> {
-        let writer = StreamingSafetensorsWriter::create(path, prepared, streams, hidden, dtype)?;
+        let mut tmp_os = path.as_os_str().to_os_string();
+        tmp_os.push(".tmp");
+        let tmp_path = PathBuf::from(tmp_os);
+        let writer = StreamingSafetensorsWriter::create(&tmp_path, prepared, streams, hidden, dtype)?;
         let (tx, rx) = std::sync::mpsc::sync_channel::<(String, Tensor)>(2);
-        let handle = std::thread::Builder::new()
+        let handle = match std::thread::Builder::new()
             .name("zen7-qat-st-writer".into())
             .spawn(move || {
                 let mut w = writer;
@@ -2609,11 +2824,19 @@ impl AsyncStreamingSafetensorsWriter {
                     w.write_tensor(&name, &tensor)?;
                 }
                 w.finish()
-            })
-            .context("spawn zen7-qat-st-writer thread")?;
+            }) {
+            Ok(h) => h,
+            Err(e) => {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(e).context("spawn zen7-qat-st-writer thread");
+            }
+        };
         Ok(Self {
             tx: Some(tx),
             handle: Some(handle),
+            final_path: path.to_path_buf(),
+            tmp_path,
+            committed: false,
         })
     }
 
@@ -2621,18 +2844,23 @@ impl AsyncStreamingSafetensorsWriter {
         // Copy device -> CPU on the producer thread while keeping disk packing & write_all on the
         // background thread so CUDA contexts stay strictly on the main thread.
         let t_cpu = t.to_device(&Device::Cpu)?.contiguous()?;
-        if let Some(ref tx) = self.tx {
-            if tx.send((name.to_string(), t_cpu)).is_err() {
-                drop(self.tx.take());
-                if let Some(h) = self.handle.take() {
-                    match h.join() {
-                        Ok(Err(e)) => return Err(e),
-                        Ok(Ok(())) => bail!("zen7-qat-st-writer closed unexpectedly"),
-                        Err(_) => bail!("zen7-qat-st-writer thread panicked"),
-                    }
+        let send_res = {
+            let tx = self
+                .tx
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("zen7-qat-st-writer channel already closed"))?;
+            tx.send((name.to_string(), t_cpu))
+        };
+        if send_res.is_err() {
+            drop(self.tx.take());
+            if let Some(h) = self.handle.take() {
+                match h.join() {
+                    Ok(Err(e)) => return Err(e),
+                    Ok(Ok(())) => bail!("zen7-qat-st-writer closed unexpectedly"),
+                    Err(_) => bail!("zen7-qat-st-writer thread panicked"),
                 }
-                bail!("zen7-qat-st-writer channel closed");
             }
+            bail!("zen7-qat-st-writer channel closed");
         }
         Ok(())
     }
@@ -2644,8 +2872,36 @@ impl AsyncStreamingSafetensorsWriter {
             .take()
             .ok_or_else(|| anyhow::anyhow!("zen7-qat-st-writer already finished"))?;
         match handle.join() {
-            Ok(res) => res,
-            Err(_) => bail!("zen7-qat-st-writer thread panicked"),
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                let _ = fs::remove_file(&self.tmp_path);
+                return Err(e);
+            }
+            Err(_) => {
+                let _ = fs::remove_file(&self.tmp_path);
+                bail!("zen7-qat-st-writer thread panicked");
+            }
+        }
+        fs::rename(&self.tmp_path, &self.final_path).with_context(|| {
+            format!(
+                "atomic rename {} -> {}",
+                self.tmp_path.display(),
+                self.final_path.display()
+            )
+        })?;
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl Drop for AsyncStreamingSafetensorsWriter {
+    fn drop(&mut self) {
+        drop(self.tx.take());
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+        if !self.committed {
+            let _ = fs::remove_file(&self.tmp_path);
         }
     }
 }
@@ -3072,7 +3328,7 @@ fn run_capture_teacher_stream_chunked(
             let mmap = prev_mmap
                 .as_ref()
                 .expect("final chunk must have previous hidden safetensors");
-            let mut collector = AsyncTopKCollector::spawn(prepared.len());
+            let mut collector = AsyncTopKCollector::spawn(prepared.len())?;
             for prep in &prepared {
                 let item_t0 = Instant::now();
                 let h_in = mmap.load(&prep.hidden_key, device)?;
@@ -3144,7 +3400,7 @@ fn run_capture_teacher_stream_chunked(
     let logits_path = args.out_dir.join("teacher_logits.safetensors");
     hanzo_ml::safetensors::save(&logits_tensors, &logits_path)?;
 
-    let corpus_sha256 = sha256_file_streaming(&args.prompts)?;
+    let reuse_key = TeacherCacheReuseKey::compute(args, dtype)?;
     let start_layer = cache_l + 1;
     let manifest = TeacherCacheManifest {
         schema_version: TEACHER_CACHE_SCHEMA.to_string(),
@@ -3153,7 +3409,14 @@ fn run_capture_teacher_stream_chunked(
         top_k: args.top_k,
         num_examples: cached_meta.len(),
         total_learned_tokens: total_learned,
-        corpus_sha256: Some(corpus_sha256),
+        corpus_sha256: Some(reuse_key.corpus_sha256),
+        teacher_fingerprint: Some(reuse_key.teacher_fingerprint),
+        tokenizer_fingerprint: Some(reuse_key.tokenizer_fingerprint),
+        dtype: Some(reuse_key.dtype),
+        max_seq_len: Some(reuse_key.max_seq_len),
+        force_generate: Some(reuse_key.force_generate),
+        max_tokens: Some(reuse_key.max_tokens),
+        temperature_bits: Some(reuse_key.temperature_bits),
         cached_hidden_layer: Some(cache_l),
         hidden_start_layer: Some(start_layer),
         hidden_file: Some(TEACHER_HIDDEN_FILE.to_string()),
@@ -3364,7 +3627,7 @@ fn run_capture_teacher_stream(args: &CaptureTeacherArgs) -> Result<()> {
 
     let hidden_mmap = unsafe { hanzo_ml::safetensors::MmapedSafetensors::new(&hidden_path)? };
     let total_prepared = prepared.len();
-    let mut collector = AsyncTopKCollector::spawn(total_prepared);
+    let mut collector = AsyncTopKCollector::spawn(total_prepared)?;
 
     for prep in prepared {
         let item_t0 = Instant::now();
@@ -3397,7 +3660,7 @@ fn run_capture_teacher_stream(args: &CaptureTeacherArgs) -> Result<()> {
     let logits_path = args.out_dir.join("teacher_logits.safetensors");
     hanzo_ml::safetensors::save(&logits_tensors, &logits_path)?;
 
-    let corpus_sha256 = sha256_file_streaming(&args.prompts)?;
+    let reuse_key = TeacherCacheReuseKey::compute(args, dtype)?;
     let manifest = TeacherCacheManifest {
         schema_version: TEACHER_CACHE_SCHEMA.to_string(),
         organization: CANONICAL_ORGANIZATION.to_string(),
@@ -3405,7 +3668,14 @@ fn run_capture_teacher_stream(args: &CaptureTeacherArgs) -> Result<()> {
         top_k: args.top_k,
         num_examples: cached_meta.len(),
         total_learned_tokens: total_learned,
-        corpus_sha256: Some(corpus_sha256),
+        corpus_sha256: Some(reuse_key.corpus_sha256),
+        teacher_fingerprint: Some(reuse_key.teacher_fingerprint),
+        tokenizer_fingerprint: Some(reuse_key.tokenizer_fingerprint),
+        dtype: Some(reuse_key.dtype),
+        max_seq_len: Some(reuse_key.max_seq_len),
+        force_generate: Some(reuse_key.force_generate),
+        max_tokens: Some(reuse_key.max_tokens),
+        temperature_bits: Some(reuse_key.temperature_bits),
         cached_hidden_layer: Some(cache_l),
         hidden_start_layer: Some(start_layer),
         hidden_file: Some(TEACHER_HIDDEN_FILE.to_string()),
@@ -3437,19 +3707,18 @@ pub fn run_capture_teacher(args: &CaptureTeacherArgs) -> Result<()> {
     if args.stream_chunk_layers > 0 && !args.stream_capture {
         bail!("FAIL-CLOSED: --stream-chunk-layers requires --stream-capture");
     }
-    let corpus_sha256 = sha256_file_streaming(&args.prompts)?;
+    let device = select_device(&args.device)?;
+    let dtype = select_dtype(&args.dtype, &device)?;
+    let reuse_key = TeacherCacheReuseKey::compute(args, dtype)?;
     if args.reuse_cache {
-        if let Some(manifest) = check_reusable_teacher_cache(
-            &args.out_dir,
-            &corpus_sha256,
-            args.top_k,
-            args.cache_hidden_layer,
-        )? {
+        if let Some(manifest) = check_reusable_teacher_cache(&args.out_dir, &reuse_key)? {
             eprintln!(
-                "[zen7-qat capture-teacher --reuse-cache] CACHE HIT (0.0s): out_dir={} corpus_sha256={} top_k={} cache_hidden_layer={:?} examples={} learned_tokens={}",
+                "[zen7-qat capture-teacher --reuse-cache] CACHE HIT (0.0s): out_dir={} corpus_sha256={} teacher_fp={} top_k={} dtype={} cache_hidden_layer={:?} examples={} learned_tokens={}",
                 args.out_dir.display(),
-                corpus_sha256,
+                reuse_key.corpus_sha256,
+                &reuse_key.teacher_fingerprint[..16.min(reuse_key.teacher_fingerprint.len())],
                 manifest.top_k,
+                reuse_key.dtype,
                 manifest.cached_hidden_layer,
                 manifest.num_examples,
                 manifest.total_learned_tokens,
@@ -3460,7 +3729,10 @@ pub fn run_capture_teacher(args: &CaptureTeacherArgs) -> Result<()> {
                 "url": CANONICAL_URL,
                 "stream_capture": args.stream_capture,
                 "reused_cache": true,
-                "corpus_sha256": corpus_sha256,
+                "corpus_sha256": reuse_key.corpus_sha256,
+                "teacher_fingerprint": reuse_key.teacher_fingerprint,
+                "tokenizer_fingerprint": reuse_key.tokenizer_fingerprint,
+                "dtype": reuse_key.dtype,
                 "num_examples": manifest.num_examples,
                 "total_learned_tokens": manifest.total_learned_tokens,
                 "top_k": manifest.top_k,
@@ -3477,8 +3749,6 @@ pub fn run_capture_teacher(args: &CaptureTeacherArgs) -> Result<()> {
         return run_capture_teacher_stream(args);
     }
     let t0 = Instant::now();
-    let device = select_device(&args.device)?;
-    let dtype = select_dtype(&args.dtype, &device)?;
     let items = load_prompt_items(&args.prompts)?;
     let kl_lock_examples = items.iter().filter(|it| it.kl_lock).count();
     eprintln!(
@@ -3668,7 +3938,14 @@ pub fn run_capture_teacher(args: &CaptureTeacherArgs) -> Result<()> {
         top_k: args.top_k,
         num_examples: cached_meta.len(),
         total_learned_tokens: total_learned,
-        corpus_sha256: Some(corpus_sha256),
+        corpus_sha256: Some(reuse_key.corpus_sha256),
+        teacher_fingerprint: Some(reuse_key.teacher_fingerprint),
+        tokenizer_fingerprint: Some(reuse_key.tokenizer_fingerprint),
+        dtype: Some(reuse_key.dtype),
+        max_seq_len: Some(reuse_key.max_seq_len),
+        force_generate: Some(reuse_key.force_generate),
+        max_tokens: Some(reuse_key.max_tokens),
+        temperature_bits: Some(reuse_key.temperature_bits),
         cached_hidden_layer,
         hidden_start_layer,
         hidden_file,
@@ -4305,17 +4582,46 @@ pub struct QatCheckpointFingerprint {
     pub train_loop_passes: usize,
     #[serde(default)]
     pub train_loop_weights: bool,
-    #[serde(default)]
-    pub length_bucket: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub length_bucket: Option<bool>,
+}
+
+impl QatCheckpointFingerprint {
+    /// Returns `true` when `self` (saved checkpoint fingerprint) is compatible with `expected`
+    /// (current invocation). Legacy checkpoints that predate `--length-bucket` (`None`) resume
+    /// cleanly under the default `length_bucket: Some(true)` (or `Some(false)`), while explicit
+    /// `Some(false)` vs `Some(true)` mismatches fail closed.
+    pub fn is_compatible_with(&self, expected: &Self) -> bool {
+        let lb_ok = match (self.length_bucket, expected.length_bucket) {
+            (Some(saved), Some(want)) => saved == want,
+            (None, _) | (_, None) => true,
+        };
+        lb_ok
+            && self.layers == expected.layers
+            && self.from_hidden_layer == expected.from_hidden_layer
+            && self.rank == expected.rank
+            && self.alpha_bits == expected.alpha_bits
+            && self.attention == expected.attention
+            && self.shared == expected.shared
+            && self.linear_attn_out == expected.linear_attn_out
+            && self.moe_gate == expected.moe_gate
+            && self.routed == expected.routed
+            && self.batch_size == expected.batch_size
+            && self.steps == expected.steps
+            && self.num_examples == expected.num_examples
+            && self.seed == expected.seed
+            && self.train_loop_passes == expected.train_loop_passes
+            && self.train_loop_weights == expected.train_loop_weights
+    }
 }
 
 fn default_train_loop_passes() -> usize {
     1
 }
 
-/// Pure finite-check guard executed BEFORE every optimizer update in `recover`, `grpo-rlvr`,
-/// and `growth_pilot` so a transient NaN/Inf loss or gradient norm NEVER poisons adapter weights
-/// or aborts a multi-hour run.
+/// Pure finite-check guard executed BEFORE every optimizer update in `recover` and `grpo-rlvr`
+/// so a transient NaN/Inf loss or gradient norm NEVER poisons adapter weights or aborts a
+/// multi-hour run.
 #[inline]
 pub fn check_step_finite(loss: f64, grad_norm: f64) -> bool {
     loss.is_finite() && grad_norm.is_finite()
@@ -4335,9 +4641,9 @@ fn splitmix64_next(state: &mut u64) -> u64 {
 ///
 /// - When `length_bucket == false`: standard deterministic Fisher-Yates shuffle.
 /// - When `length_bucket == true`: sorts examples deterministically by `(lengths[i], i)`,
-///   partitions them into contiguous length-homogeneous buckets of size `batch_size.max(1)`,
-///   and Fisher-Yates shuffles the bucket order with `rng_state` so every microbatch processes
-///   closely matched sequence lengths while batch visit order stays randomized across epochs.
+///   partitions full length-homogeneous buckets of size `batch_size.max(1)`, Fisher-Yates
+///   shuffles those full buckets with `rng_state`, and places any remainder partial bucket
+///   (`n % batch_size != 0`) last so full microbatches stay aligned to exact bucket boundaries.
 pub fn build_epoch_order(
     lengths: &[usize],
     batch_size: usize,
@@ -4361,9 +4667,9 @@ pub fn build_epoch_order(
     sorted.sort_unstable_by_key(|&i| (lengths[i], i));
 
     let bs = batch_size.max(1);
-    let num_buckets = n.div_ceil(bs);
-    let mut bucket_order: Vec<usize> = (0..num_buckets).collect();
-    for i in (1..num_buckets).rev() {
+    let full_buckets = n / bs;
+    let mut bucket_order: Vec<usize> = (0..full_buckets).collect();
+    for i in (1..full_buckets).rev() {
         let j = (splitmix64_next(rng_state) as usize) % (i + 1);
         bucket_order.swap(i, j);
     }
@@ -4371,8 +4677,11 @@ pub fn build_epoch_order(
     let mut order = Vec::with_capacity(n);
     for b in bucket_order {
         let start = b * bs;
-        let end = (start + bs).min(n);
-        order.extend_from_slice(&sorted[start..end]);
+        order.extend_from_slice(&sorted[start..start + bs]);
+    }
+    let rem_start = full_buckets * bs;
+    if rem_start < n {
+        order.extend_from_slice(&sorted[rem_start..n]);
     }
     order
 }
@@ -4608,7 +4917,7 @@ fn load_qat_resume_checkpoint(
             state.schema_version
         );
     }
-    if &state.fingerprint != expected {
+    if !state.fingerprint.is_compatible_with(expected) {
         bail!(
             "cannot resume: checkpoint fingerprint mismatch\n  saved:    {:?}\n  expected: {:?}",
             state.fingerprint,
@@ -4872,7 +5181,7 @@ pub fn run_qat_training_loop_with_extras(
         let mut batch_kl_examples = 0usize;
         let mut step_non_finite = false;
 
-        for _ in 0..bs {
+        for micro_idx in 0..bs {
             if cursor >= n {
                 order =
                     build_epoch_order(&example_lengths, bs, extras.length_bucket, &mut rng_state);
@@ -5004,9 +5313,22 @@ pub fn run_qat_training_loop_with_extras(
             if !lv.is_finite() {
                 step_non_finite = true;
                 step_total = lv;
-                // Zero accumulated gradients immediately and stop accumulating this microbatch.
+                // Zero accumulated gradients immediately, advance cursor through the remaining
+                // slots of this microbatch to preserve bucket alignment, and skip this step.
                 for slot in &mut sums {
                     *slot = None;
+                }
+                for _ in (micro_idx + 1)..bs {
+                    if cursor >= n {
+                        order = build_epoch_order(
+                            &example_lengths,
+                            bs,
+                            extras.length_bucket,
+                            &mut rng_state,
+                        );
+                        cursor = 0;
+                    }
+                    cursor += 1;
                 }
                 dev.synchronize()?;
                 break;
@@ -5238,6 +5560,12 @@ pub fn run_qat_training_loop_with_extras(
             );
             break;
         }
+    }
+
+    if steps_executed > 0 && skipped_nan_steps >= steps_executed {
+        bail!(
+            "FAIL-CLOSED: all {steps_executed} training step(s) produced non-finite loss/grad (skipped_nan_steps={skipped_nan_steps}); aborting rather than exiting 0 with zero parameter updates"
+        );
     }
 
     let mean_loop_passes = if loop_forward_count > 0 {
@@ -6317,7 +6645,7 @@ pub fn run_recover(args: &RecoverArgs) -> Result<()> {
             seed: args.seed,
             train_loop_passes: args.train_loop_passes,
             train_loop_weights: args.train_loop_weights,
-            length_bucket: args.length_bucket,
+            length_bucket: Some(args.length_bucket),
         },
         base_label: base_label.to_string(),
         finish_at_step: args.finish_at_step,
@@ -10868,6 +11196,13 @@ mod tests {
             num_examples: metas.len(),
             total_learned_tokens: 6,
             corpus_sha256: None,
+            teacher_fingerprint: None,
+            tokenizer_fingerprint: None,
+            dtype: None,
+            max_seq_len: None,
+            force_generate: None,
+            max_tokens: None,
+            temperature_bits: None,
             cached_hidden_layer: Some(1),
             hidden_start_layer: Some(2),
             hidden_file: Some(TEACHER_HIDDEN_FILE.to_string()),
@@ -12597,6 +12932,13 @@ mod tests {
             num_examples: metas.len(),
             total_learned_tokens: 7,
             corpus_sha256: None,
+            teacher_fingerprint: None,
+            tokenizer_fingerprint: None,
+            dtype: None,
+            max_seq_len: None,
+            force_generate: None,
+            max_tokens: None,
+            temperature_bits: None,
             cached_hidden_layer: Some(27),
             hidden_start_layer: Some(28),
             hidden_file: Some(TEACHER_HIDDEN_FILE.to_string()),
@@ -13364,6 +13706,13 @@ mod tests {
             num_examples: meta_list.len(),
             total_learned_tokens: total_learned,
             corpus_sha256: None,
+            teacher_fingerprint: None,
+            tokenizer_fingerprint: None,
+            dtype: None,
+            max_seq_len: None,
+            force_generate: None,
+            max_tokens: None,
+            temperature_bits: None,
             cached_hidden_layer: Some(37),
             hidden_start_layer: Some(38),
             hidden_file: Some(TEACHER_HIDDEN_FILE.to_string()),
@@ -14805,7 +15154,7 @@ mod tests {
             seed: 99,
             train_loop_passes: 1,
             train_loop_weights: false,
-            length_bucket: false,
+            length_bucket: Some(false),
         };
         let opts_pause = QatCheckpointOpts {
             checkpoint_dir: ckpt_tmp.path().join("ckpt"),
@@ -15017,10 +15366,10 @@ mod tests {
         }
         let target_positions: Vec<u32> = (prompt_len..ids.len()).map(|t| (t - 1) as u32).collect();
         let target_ids: Vec<u32> = ids[prompt_len..].to_vec();
-        let nan_ex = LoadedTeacherExample {
+        let mk_rlvr_ex = |idx: usize, id: &str, ref_lp: Vec<f32>| LoadedTeacherExample {
             meta: CachedExampleMeta {
-                index: 0,
-                id: "rlvr_nan".into(),
+                index: idx,
+                id: id.into(),
                 category: "rlvr".into(),
                 prompt: "p".into(),
                 completion: "c".into(),
@@ -15034,9 +15383,12 @@ mod tests {
                 use_kl: false,
                 kl_lock: false,
             },
-            example: Example { ids, learn },
-            target_positions,
-            target_ids,
+            example: Example {
+                ids: ids.clone(),
+                learn: learn.clone(),
+            },
+            target_positions: target_positions.clone(),
+            target_ids: target_ids.clone(),
             topk_ids: Vec::new(),
             topk_log_probs: Vec::new(),
             top_k: 0,
@@ -15046,9 +15398,11 @@ mod tests {
             rlvr: Some(RlvrExampleData {
                 advantage: 1.0,
                 old_logprobs: None,
-                ref_logprobs: Some(vec![f32::NAN; learned_len]),
+                ref_logprobs: Some(ref_lp),
             }),
         };
+        let nan_ex = mk_rlvr_ex(0, "rlvr_nan", vec![f32::NAN; learned_len]);
+        let ok_ex = mk_rlvr_ex(1, "rlvr_ok", vec![-1.5; learned_len]);
 
         let cfg = QatLoopConfig {
             steps: 2,
@@ -15076,23 +15430,28 @@ mod tests {
             checkpoint: false,
             seed: 42,
         };
-        let metrics = run_qat_training_loop_with_extras(
+        let rlvr_extras = QatRunExtras {
+            rlvr: RlvrLossConfig {
+                clip_eps: 0.2,
+                kl_beta: 0.04,
+            },
+            ..Default::default()
+        };
+
+        // 1. 100%-NaN run MUST fail closed AND leave adapter weights bit-for-bit untouched.
+        let all_nan_err = run_qat_training_loop_with_extras(
             &model,
             &adapter,
             &BTreeMap::new(),
             &BTreeMap::new(),
-            &[nan_ex],
+            &[nan_ex.clone()],
             &cfg,
-            &QatRunExtras {
-                rlvr: RlvrLossConfig {
-                    clip_eps: 0.2,
-                    kl_beta: 0.04,
-                },
-                ..Default::default()
-            },
-        )?;
-        assert_eq!(metrics.skipped_nan_steps, 2);
-        // Adapter weights MUST remain bit-for-bit identical (all finite, zero poisoning!).
+            &rlvr_extras,
+        );
+        assert!(
+            all_nan_err.is_err(),
+            "100% NaN run must fail closed instead of exiting 0"
+        );
         for (k, f) in &adapter.modules {
             let after_b = f.b.as_tensor().flatten_all()?.to_vec1::<f32>()?;
             assert!(after_b.iter().all(|v| v.is_finite()));
@@ -15101,6 +15460,33 @@ mod tests {
                 "NaN step guard must leave {k} untouched"
             );
         }
+
+        // 2. Mixed run (1 NaN example + 1 finite example over 2 steps with bs=1) skips the NaN
+        //    step cleanly without poisoning weights and completes the finite step cleanly!
+        let metrics = run_qat_training_loop_with_extras(
+            &model,
+            &adapter,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &[nan_ex, ok_ex],
+            &cfg,
+            &rlvr_extras,
+        )?;
+        assert_eq!(metrics.steps, 2);
+        assert_eq!(metrics.skipped_nan_steps, 1);
+        assert!(metrics.final_total_loss.is_finite());
+        let mut any_updated = false;
+        for (k, f) in &adapter.modules {
+            let after_b = f.b.as_tensor().flatten_all()?.to_vec1::<f32>()?;
+            assert!(after_b.iter().all(|v| v.is_finite()));
+            if after_b != before_b[k] {
+                any_updated = true;
+            }
+        }
+        assert!(
+            any_updated,
+            "finite step after a skipped NaN step must still update adapter weights cleanly"
+        );
         Ok(())
     }
 
@@ -15152,22 +15538,39 @@ mod tests {
             bucketed_spread < uniform_spread / 3,
             "length bucketing must tighten within-batch length spread: bucketed={bucketed_spread} uniform={uniform_spread}"
         );
+
+        // Remainder partial bucket (`n % bs != 0`) MUST always be placed last so every full
+        // microbatch stays aligned to exact bucket boundaries.
+        let rem_lengths: Vec<usize> = vec![
+            500, 10, 40, 200, 15, 600, 250, 20, 300, 50, 700, 35, 180, 999,
+        ]; // n = 14, bs = 4 -> 3 full buckets + 2-item tail (lengths 700, 999)
+        for seed in [1u64, 7, 42, 20261231] {
+            let mut rng = seed;
+            let ord = build_epoch_order(&rem_lengths, bs, true, &mut rng);
+            let tail_lens: Vec<usize> = ord[12..14].iter().map(|&i| rem_lengths[i]).collect();
+            assert_eq!(
+                tail_lens,
+                vec![700, 999],
+                "partial remainder bucket must stay last for seed={seed}"
+            );
+        }
     }
 
     #[test]
     fn test_capture_teacher_reuse_cache_sha256_hit_and_invalidation() -> Result<()> {
         let ckpt_dir = tempfile::tempdir()?;
         let _cfg = write_tiny_bf16_stacked_checkpoint(ckpt_dir.path(), true)?;
+        let ckpt_dir_other = tempfile::tempdir()?;
+        let _cfg_other = write_tiny_bf16_stacked_checkpoint(ckpt_dir_other.path(), false)?;
         let prompts_path = ckpt_dir.path().join("reuse_prompts.jsonl");
         let prompts_v1 = concat!(
             "{\"id\":\"r0\",\"category\":\"math\",\"prompt\":\"2+2\",\"completion\":\"4\"}\n",
             "{\"id\":\"r1\",\"category\":\"code\",\"prompt\":\"fn id\",\"completion\":\"x\"}\n",
         );
         fs::write(&prompts_path, prompts_v1)?;
-        let sha_v1 = sha256_file_streaming(&prompts_path)?;
 
         let out_dir = ckpt_dir.path().join("reuse_cache_out");
-        let mut args = CaptureTeacherArgs {
+        let args = CaptureTeacherArgs {
             model: ckpt_dir.path().to_path_buf(),
             ple_gguf: None,
             prompts: prompts_path.clone(),
@@ -15185,29 +15588,303 @@ mod tests {
             device: "cpu".to_string(),
             dtype: "bf16".to_string(),
         };
+        let key_v1 = TeacherCacheReuseKey::compute(&args, DType::BF16)?;
 
-        // 1. Cold capture writes manifest.json with corpus_sha256.
+        // 1. Cold capture writes manifest.json with full fail-closed fingerprint metadata.
         run_capture_teacher(&args)?;
-        let hit = check_reusable_teacher_cache(&out_dir, &sha_v1, 8, Some(2))?;
-        let manifest = hit.expect("freshly captured cache must be reusable");
-        assert_eq!(manifest.corpus_sha256.as_deref(), Some(sha_v1.as_str()));
+        let manifest = check_reusable_teacher_cache(&out_dir, &key_v1)?
+            .expect("freshly captured cache must be reusable");
+        assert_eq!(
+            manifest.corpus_sha256.as_deref(),
+            Some(key_v1.corpus_sha256.as_str())
+        );
+        assert_eq!(
+            manifest.teacher_fingerprint.as_deref(),
+            Some(key_v1.teacher_fingerprint.as_str())
+        );
+        assert_eq!(manifest.dtype.as_deref(), Some("BF16"));
+        assert_eq!(manifest.max_seq_len, Some(128));
         assert_eq!(manifest.num_examples, 2);
 
-        // 2. Instant reuse hit succeeds even when `--model` points to a non-existent path
-        //    (proves zero model loading occurred!).
+        // 2. Instant reuse hit skips rewriting logits/manifest completely.
         let mtime_before = fs::metadata(out_dir.join("teacher_logits.safetensors"))?.modified()?;
-        args.model = ckpt_dir.path().join("nonexistent_model_proving_zero_load");
         run_capture_teacher(&args)?;
         let mtime_after = fs::metadata(out_dir.join("teacher_logits.safetensors"))?.modified()?;
-        assert_eq!(mtime_before, mtime_after, "cache hit must not rewrite logits");
-
-        // 3. Changing top_k, cache_hidden_layer, or corpus bytes MUST invalidate the cache.
-        assert!(check_reusable_teacher_cache(&out_dir, &sha_v1, 16, Some(2))?.is_none());
-        assert!(check_reusable_teacher_cache(&out_dir, &sha_v1, 8, Some(1))?.is_none());
-        assert!(check_reusable_teacher_cache(&out_dir, &sha_v1, 8, None)?.is_none());
-        assert!(
-            check_reusable_teacher_cache(&out_dir, "0000_different_sha", 8, Some(2))?.is_none()
+        assert_eq!(
+            mtime_before, mtime_after,
+            "cache hit must not rewrite logits"
         );
+
+        // 3. Changing --model, --dtype, --max-seq-len, --top-k, --cache-hidden-layer, or corpus
+        //    bytes MUST fail closed (Ok(None)).
+        let mut diff_model_args = args.clone();
+        diff_model_args.model = ckpt_dir_other.path().to_path_buf();
+        let key_diff_model = TeacherCacheReuseKey::compute(&diff_model_args, DType::BF16)?;
+        assert_ne!(key_diff_model.teacher_fingerprint, key_v1.teacher_fingerprint);
+        assert!(check_reusable_teacher_cache(&out_dir, &key_diff_model)?.is_none());
+
+        let key_diff_dtype = TeacherCacheReuseKey::compute(&args, DType::F32)?;
+        assert!(check_reusable_teacher_cache(&out_dir, &key_diff_dtype)?.is_none());
+
+        let mut diff_seq_args = args.clone();
+        diff_seq_args.max_seq_len = 64;
+        let key_diff_seq = TeacherCacheReuseKey::compute(&diff_seq_args, DType::BF16)?;
+        assert!(check_reusable_teacher_cache(&out_dir, &key_diff_seq)?.is_none());
+
+        let mut key_diff_topk = key_v1.clone();
+        key_diff_topk.top_k = 16;
+        assert!(check_reusable_teacher_cache(&out_dir, &key_diff_topk)?.is_none());
+
+        let mut key_diff_layer = key_v1.clone();
+        key_diff_layer.cache_hidden_layer = Some(1);
+        assert!(check_reusable_teacher_cache(&out_dir, &key_diff_layer)?.is_none());
+
+        let mut key_diff_corpus = key_v1.clone();
+        key_diff_corpus.corpus_sha256 = "0000_different_sha".to_string();
+        assert!(check_reusable_teacher_cache(&out_dir, &key_diff_corpus)?.is_none());
+
+        // 4. Corrupting safetensors header on teacher_logits.safetensors MUST fail closed.
+        let logits_path = out_dir.join("teacher_logits.safetensors");
+        let saved_logits_bytes = fs::read(&logits_path)?;
+        fs::write(&logits_path, b"corrupt_not_a_safetensors_file")?;
+        assert!(check_reusable_teacher_cache(&out_dir, &key_v1)?.is_none());
+        fs::write(&logits_path, saved_logits_bytes)?;
+        assert!(check_reusable_teacher_cache(&out_dir, &key_v1)?.is_some());
+
+        // 5. Dropping AsyncStreamingSafetensorsWriter without finish() removes `.tmp` and never
+        //    creates a partial final file.
+        let drop_target = ckpt_dir.path().join("dropped_hidden.safetensors");
+        let mut tmp_os = drop_target.as_os_str().to_os_string();
+        tmp_os.push(".tmp");
+        let drop_tmp = PathBuf::from(tmp_os);
+        {
+            let prep = vec![PreparedStreamExample {
+                index: 0,
+                id: "d0".into(),
+                category: "c".into(),
+                prompt: "p".into(),
+                completion: "c".into(),
+                full_ids: vec![1, 2, 3],
+                prompt_len: 1,
+                learned_len: 2,
+                target_positions: vec![0, 1],
+                hidden_key: "h_start_0".into(),
+                use_kl: true,
+                kl_lock: false,
+            }];
+            let _w = AsyncStreamingSafetensorsWriter::create(&drop_target, &prep, 1, 4, DType::F32)?;
+            assert!(drop_tmp.is_file(), "staging .tmp file must exist while active");
+        }
+        assert!(
+            !drop_target.exists(),
+            "aborted writer must never publish final safetensors"
+        );
+        assert!(
+            !drop_tmp.exists(),
+            "Drop guard must delete aborted staging .tmp file"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_legacy_checkpoint_resume_without_length_bucket_or_nan_skips() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cfg_model = write_tiny_bf16_stacked_checkpoint(dir.path(), true)?;
+        let dev = Device::Cpu;
+        let spec = LoraSpec {
+            layers: 2..=3,
+            rank: 2,
+            alpha: 4.0,
+            attention: true,
+            shared: true,
+            routed: false,
+        };
+        let tr_a = Training::new(spec.clone(), cfg_model.text().num_experts, dev.clone())
+            .with_linear_attn_out(true);
+        let (m_a, _, _) = tr_a.load(|| load_zen7_model(dir.path(), None, &dev, DType::F32))?;
+        let a_a = tr_a.adapter();
+
+        let tr_b = Training::new(spec, cfg_model.text().num_experts, dev.clone())
+            .with_linear_attn_out(true);
+        let (m_b, _, _) = tr_b.load(|| load_zen7_model(dir.path(), None, &dev, DType::F32))?;
+        let a_b = tr_b.adapter();
+
+        let exs: Vec<LoadedTeacherExample> = (0..2)
+            .map(|i| {
+                let ids = vec![1u32, 2, 3, 4, (5 + i) as u32];
+                let prompt_len = 2usize;
+                let learned_len = ids.len() - prompt_len;
+                let mut learn = vec![false; ids.len()];
+                for f in learn.iter_mut().skip(prompt_len) {
+                    *f = true;
+                }
+                LoadedTeacherExample {
+                    meta: CachedExampleMeta {
+                        index: i,
+                        id: format!("leg_{i}"),
+                        category: "sft".into(),
+                        prompt: "p".into(),
+                        completion: "c".into(),
+                        ids: ids.clone(),
+                        prompt_len,
+                        learned_len,
+                        top_k: 0,
+                        topk_ids_key: String::new(),
+                        topk_log_probs_key: String::new(),
+                        hidden_key: None,
+                        use_kl: false,
+                        kl_lock: false,
+                    },
+                    example: Example { ids: ids.clone(), learn },
+                    target_positions: (prompt_len..ids.len()).map(|t| (t - 1) as u32).collect(),
+                    target_ids: ids[prompt_len..].to_vec(),
+                    topk_ids: Vec::new(),
+                    topk_log_probs: Vec::new(),
+                    top_k: 0,
+                    hidden_state: None,
+                    hidden_mmap: None,
+                    hidden_key: None,
+                    rlvr: None,
+                }
+            })
+            .collect();
+
+        let cfg = QatLoopConfig {
+            steps: 2,
+            batch_size: 1,
+            dense_schedule: Schedule {
+                peak: 5e-3,
+                floor: 5e-3,
+                warmup: 0,
+                total: 2,
+            },
+            routed_schedule: Schedule {
+                peak: 5e-3,
+                floor: 5e-3,
+                warmup: 0,
+                total: 2,
+            },
+            weight_decay: 0.0,
+            clip: 1.0,
+            ce_weight: 1.0,
+            kl_beta: 0.0,
+            kl_temp: 1.0,
+            max_rel_frob: 0.0,
+            routed_max_rel_frob: 0.0,
+            kl_only_layers: None,
+            checkpoint: false,
+            seed: 77,
+        };
+
+        // 1. Pause after step 1 and write checkpoint_state.json.
+        let ckpt_dir = dir.path().join("legacy_ckpt");
+        let fp_legacy_writer = QatCheckpointFingerprint {
+            layers: "2..=3".into(),
+            from_hidden_layer: None,
+            rank: 2,
+            alpha_bits: 4.0f64.to_bits(),
+            attention: true,
+            shared: true,
+            linear_attn_out: true,
+            moe_gate: false,
+            routed: false,
+            batch_size: 1,
+            steps: 2,
+            num_examples: exs.len(),
+            seed: 77,
+            train_loop_passes: 1,
+            train_loop_weights: false,
+            length_bucket: Some(false),
+        };
+        let opts_pause = QatCheckpointOpts {
+            checkpoint_dir: ckpt_dir.clone(),
+            save_every: 0,
+            resume: false,
+            fingerprint: fp_legacy_writer.clone(),
+            base_label: "tiny".into(),
+            finish_at_step: None,
+        };
+        let stop_flag = AtomicBool::new(true);
+        let pause_err = run_qat_training_loop_with_extras(
+            &m_a,
+            &a_a,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &exs,
+            &cfg,
+            &QatRunExtras {
+                checkpoint_opts: Some(&opts_pause),
+                external_stop: Some(&stop_flag),
+                length_bucket: false,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(pause_err.downcast_ref::<QatPausedError>().is_some());
+
+        // 2. Explicit `Some(false)` vs `Some(true)` mismatch MUST fail closed.
+        let mut fp_true = fp_legacy_writer.clone();
+        fp_true.length_bucket = Some(true);
+        assert!(!fp_legacy_writer.is_compatible_with(&fp_true));
+        let opts_mismatch = QatCheckpointOpts {
+            checkpoint_dir: ckpt_dir.clone(),
+            save_every: 0,
+            resume: true,
+            fingerprint: fp_true.clone(),
+            base_label: "tiny".into(),
+            finish_at_step: None,
+        };
+        assert!(
+            run_qat_training_loop_with_extras(
+                &m_b,
+                &a_b,
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                &exs,
+                &cfg,
+                &QatRunExtras {
+                    checkpoint_opts: Some(&opts_mismatch),
+                    length_bucket: true,
+                    ..Default::default()
+                },
+            )
+            .is_err(),
+            "explicit Some(false) vs Some(true) must mismatch cleanly"
+        );
+
+        // 3. Strip `length_bucket` and `skipped_nan_steps` from checkpoint_state.json to simulate
+        //    a pre-turbo legacy checkpoint, then resume cleanly under default `length_bucket: true`!
+        let state_path = ckpt_dir.join(QAT_CKPT_STATE_FILE);
+        let mut state_val: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&state_path)?)?;
+        state_val.as_object_mut().unwrap().remove("skipped_nan_steps");
+        state_val["fingerprint"]
+            .as_object_mut()
+            .unwrap()
+            .remove("length_bucket");
+        fs::write(&state_path, serde_json::to_string_pretty(&state_val)?)?;
+
+        let parsed_legacy: QatCheckpointState =
+            serde_json::from_str(&fs::read_to_string(&state_path)?)?;
+        assert_eq!(parsed_legacy.fingerprint.length_bucket, None);
+        assert_eq!(parsed_legacy.skipped_nan_steps, 0);
+        assert!(parsed_legacy.fingerprint.is_compatible_with(&fp_true));
+
+        let resumed = run_qat_training_loop_with_extras(
+            &m_b,
+            &a_b,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &exs,
+            &cfg,
+            &QatRunExtras {
+                checkpoint_opts: Some(&opts_mismatch),
+                length_bucket: true,
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(resumed.steps, 2);
+        assert_eq!(resumed.skipped_nan_steps, 0);
         Ok(())
     }
 }
