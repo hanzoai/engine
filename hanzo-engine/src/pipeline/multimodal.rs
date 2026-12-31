@@ -10,6 +10,7 @@ use super::{
 use super::{
     Gemma3nLoader, Gemma4Loader, Idefics2Loader, Idefics3Loader, LLaVALoader, LLaVANextLoader,
     Mistral3Loader, MultimodalLoaderType, Phi3VLoader, Qwen2_5VLLoader, VoxtralLoader,
+    Zen7VLLoader,
 };
 use crate::attention::ATTENTION_CHUNK_SIZE;
 use crate::device_map::{self, DeviceMapper};
@@ -255,6 +256,7 @@ impl MultimodalLoaderBuilder {
             Some(MultimodalLoaderType::Qwen3Omni) => Box::new(Qwen3OmniLoader),
             Some(MultimodalLoaderType::Voxtral) => Box::new(VoxtralLoader),
             Some(MultimodalLoaderType::Gemma4) => Box::new(Gemma4Loader),
+            Some(MultimodalLoaderType::Zen7VL) => Box::new(Zen7VLLoader),
             None => Box::new(AutoMultimodalLoader),
         };
         Box::new(MultimodalLoader {

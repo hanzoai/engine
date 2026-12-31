@@ -67,6 +67,7 @@ pub use isq::{
 pub(crate) use isq::{IsqModelLoader, UqffFullSer};
 pub use jepa_encoder::JepaEncoderLoader;
 use llguidance::toktrie::TokEnv;
+pub(crate) use loaders::NonMappedSubModel;
 pub(crate) use loaders::QuantizationConfigShim;
 pub use loaders::{
     animation_loader, AdapterKind, AnimationComponents, AnimationLoaderType, AnimationModelLoader,
@@ -87,7 +88,7 @@ pub use loaders::{
     QuantizationKind, Qwen2Loader, Qwen2VLLoader, Qwen2_5VLLoader, Qwen3EmbeddingLoader,
     Qwen3Loader, Qwen3MoELoader, Qwen3NextLoader, Qwen3OmniLoader, Qwen3VLLoader, Qwen3VLMoELoader,
     Qwen3_5Loader, Qwen3_5MoeLoader, QwenImageLoader, SmolLm3Loader, Starcoder2Loader, TokenSource,
-    VLlama4Loader, VLlamaLoader, VoxtralLoader, XLMRobertaLoader, Zen6Loader,
+    VLlama4Loader, VLlamaLoader, VoxtralLoader, XLMRobertaLoader, Zen6Loader, Zen7VLLoader,
 };
 #[cfg(test)]
 pub(crate) use loaders::Zen6Loader as Zen7Loader;

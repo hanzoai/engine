@@ -288,12 +288,34 @@ fn infer_kind(config: &str, sentence_transformers: bool) -> Result<TuneKind> {
     #[derive(Deserialize)]
     struct AutoConfig {
         architectures: Vec<String>,
+        #[serde(default)]
+        vision_config: Option<serde_json::Value>,
+        #[serde(default)]
+        language_model_only: Option<bool>,
     }
     let cfg: AutoConfig = serde_json::from_str(config)?;
     if cfg.architectures.len() != 1 {
         anyhow::bail!("Expected exactly one architecture in config");
     }
     let name = &cfg.architectures[0];
+    let has_vision = cfg.vision_config.as_ref().is_some_and(|v| !v.is_null())
+        && !cfg.language_model_only.unwrap_or(false);
+    if matches!(
+        name.as_str(),
+        "Zen6ForCausalLM"
+            | "Zen6ForConditionalGeneration"
+            | "Zen7ForCausalLM"
+            | "Zen7ForConditionalGeneration"
+            | "Zen7MoeForConditionalGeneration"
+            | "Zen7VLForConditionalGeneration"
+    ) || crate::legacy::is_architecture(name)
+    {
+        return Ok(if has_vision {
+            TuneKind::Multimodal
+        } else {
+            TuneKind::Normal
+        });
+    }
     if MultimodalLoaderType::from_causal_lm_name(name).is_ok() {
         return Ok(TuneKind::Multimodal);
     }

@@ -37,6 +37,7 @@ pub(crate) mod qwen3_vl_moe;
 pub(crate) mod s3fd;
 pub(crate) mod siglip;
 pub(crate) mod voxtral;
+pub(crate) mod zen7_vl;
 
 use crate::pipeline::text_models_inputs_processor::{FlashParams, PagedAttentionInputMetadata};
 

@@ -191,10 +191,38 @@ struct AutoConfig {
     model_type: Option<String>,
     #[serde(default)]
     base_model_type: Option<String>,
+    #[serde(default)]
+    vision_config: Option<serde_json::Value>,
+    #[serde(default)]
+    language_model_only: Option<bool>,
+}
+
+impl AutoConfig {
+    fn has_vision_config(&self) -> bool {
+        self.vision_config.as_ref().is_some_and(|v| !v.is_null())
+            && !self.language_model_only.unwrap_or(false)
+    }
+}
+
+fn is_zen7_architecture(name: &str) -> bool {
+    matches!(
+        name,
+        "Zen6ForCausalLM"
+            | "Zen6ForConditionalGeneration"
+            | "Zen7ForCausalLM"
+            | "Zen7ForConditionalGeneration"
+            | "Zen7MoeForConditionalGeneration"
+            | "Zen7VLForConditionalGeneration"
+    ) || crate::legacy::is_architecture(name)
 }
 
 /// The loader for a config that names a `model_type` and no architectures.
+#[cfg(test)]
 fn from_model_type(model_type: &str) -> Option<Detected> {
+    from_model_type_with_vision(model_type, false)
+}
+
+fn from_model_type_with_vision(model_type: &str, has_vision: bool) -> Option<Detected> {
     match model_type {
         "prism_hadamard_qwen35" | "qwen3_5" => {
             Some(Detected::Multimodal(MultimodalLoaderType::Qwen3_5))
@@ -202,8 +230,16 @@ fn from_model_type(model_type: &str) -> Option<Detected> {
         "qwen3_5_moe" | "qwen3_5moe" => {
             Some(Detected::Multimodal(MultimodalLoaderType::Qwen3_5Moe))
         }
-        "zen6" | "zen7" => Some(Detected::Normal(NormalLoaderType::Zen6)),
-        m if crate::legacy::is_model_type(m) => Some(Detected::Normal(NormalLoaderType::Zen6)),
+        "zen6" | "zen7" => Some(if has_vision {
+            Detected::Multimodal(MultimodalLoaderType::Zen7VL)
+        } else {
+            Detected::Normal(NormalLoaderType::Zen6)
+        }),
+        m if crate::legacy::is_model_type(m) => Some(if has_vision {
+            Detected::Multimodal(MultimodalLoaderType::Zen7VL)
+        } else {
+            Detected::Normal(NormalLoaderType::Zen6)
+        }),
         _ => None,
     }
 }
@@ -422,13 +458,14 @@ impl AutoLoader {
             }
         })?;
         let cfg: AutoConfig = serde_json::from_str(config)?;
+        let has_vision = cfg.has_vision_config();
         if cfg.architectures.is_empty() {
             let mt = cfg
                 .model_type
                 .as_deref()
                 .or(cfg.base_model_type.as_deref())
                 .unwrap_or("");
-            if let Some(detected) = from_model_type(mt) {
+            if let Some(detected) = from_model_type_with_vision(mt, has_vision) {
                 return Ok(detected);
             }
         }
@@ -438,6 +475,13 @@ impl AutoLoader {
         let name = &cfg.architectures[0];
         if name == "LLaDAModelLM" {
             return Ok(Detected::DiffusionLm);
+        }
+        if is_zen7_architecture(name) {
+            return Ok(if has_vision {
+                Detected::Multimodal(MultimodalLoaderType::Zen7VL)
+            } else {
+                Detected::Normal(NormalLoaderType::Zen6)
+            });
         }
         if let Ok(tp) = MultimodalLoaderType::from_causal_lm_name(name) {
             return Ok(Detected::Multimodal(tp));
@@ -612,6 +656,48 @@ mod tests {
         assert!(matches!(
             detected,
             Some(Detected::Normal(NormalLoaderType::Zen6))
+        ));
+    }
+
+    #[test]
+    fn zen7_auto_detects_multimodal_only_when_vision_config_is_active() {
+        let loader = AutoLoader {
+            model_id: "zen7-test".to_string(),
+            normal_builder: Mutex::new(None),
+            multimodal_builder: Mutex::new(None),
+            embedding_builder: Mutex::new(None),
+            loader: Mutex::new(None),
+            hf_cache_path: None,
+        };
+        let make_artifacts = |json: &str| ConfigArtifacts {
+            contents: Some(json.to_string()),
+            sentence_transformers_present: false,
+            repo_files: vec![],
+            remote_access_issue: None,
+        };
+
+        let with_vision = format!(
+            r#"{{"architectures":["{}"],"language_model_only":false,"vision_config":{{"model_type":"qwen4_moe_vision","depth":27}}}}"#,
+            crate::legacy::spellings::ARCHITECTURE
+        );
+        assert!(matches!(
+            loader.detect(&make_artifacts(&with_vision)).unwrap(),
+            Detected::Multimodal(MultimodalLoaderType::Zen7VL)
+        ));
+
+        let with_null_vision = format!(
+            r#"{{"architectures":["{}"],"vision_config":null}}"#,
+            crate::legacy::spellings::ARCHITECTURE
+        );
+        assert!(matches!(
+            loader.detect(&make_artifacts(&with_null_vision)).unwrap(),
+            Detected::Normal(NormalLoaderType::Zen6)
+        ));
+
+        let lm_only = r#"{"architectures":["Zen7ForConditionalGeneration"],"language_model_only":true,"vision_config":{"depth":27}}"#;
+        assert!(matches!(
+            loader.detect(&make_artifacts(lm_only)).unwrap(),
+            Detected::Normal(NormalLoaderType::Zen6)
         ));
     }
 }

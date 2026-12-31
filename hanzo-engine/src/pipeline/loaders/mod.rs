@@ -6,7 +6,7 @@ mod multimodal_loaders;
 mod nomic_bert_loader;
 mod normal_loaders;
 pub use auto_device_map::AutoDeviceMapParams;
-use auto_device_map::NonMappedSubModel;
+pub(crate) use auto_device_map::NonMappedSubModel;
 
 use std::{
     fmt::{self, Debug},
@@ -37,7 +37,7 @@ pub use multimodal_loaders::{
     Idefics3Loader, LLaVALoader, LLaVANextLoader, MiniCpmOLoader, Mistral3Loader,
     MultimodalLoaderType, MultimodalModel, MultimodalModelLoader, Phi3VLoader, Phi4MMLoader,
     Qwen2VLLoader, Qwen2_5VLLoader, Qwen3OmniLoader, Qwen3VLLoader, Qwen3VLMoELoader,
-    Qwen3_5Loader, Qwen3_5MoeLoader, VLlama4Loader, VLlamaLoader, VoxtralLoader,
+    Qwen3_5Loader, Qwen3_5MoeLoader, VLlama4Loader, VLlamaLoader, VoxtralLoader, Zen7VLLoader,
 };
 
 pub use nomic_bert_loader::NomicBertLoader;

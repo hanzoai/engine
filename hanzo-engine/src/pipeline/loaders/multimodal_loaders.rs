@@ -78,6 +78,7 @@ use crate::vision_models::qwen3_vl_moe::{
 };
 use crate::vision_models::voxtral::config::VoxtralConfig;
 use crate::vision_models::voxtral::{VoxtralModel, VoxtralProcessor};
+pub use crate::vision_models::zen7_vl::Zen7VLLoader;
 use crate::vision_models::{minicpmo, phi4};
 
 pub trait MultimodalModel: IsqModel + AnyMoeBaseModelMixin + SpeculativeTargetMixin {
@@ -258,6 +259,8 @@ pub enum MultimodalLoaderType {
     Voxtral,
     #[serde(rename = "gemma4")]
     Gemma4,
+    #[serde(rename = "zen7vl")]
+    Zen7VL,
 }
 
 // https://github.com/huggingface/transformers/blob/cff06aac6fad28019930be03f5d467055bf62177/src/transformers/models/auto/modeling_auto.py#L448
@@ -300,6 +303,10 @@ impl MultimodalLoaderType {
             }
             "VoxtralForConditionalGeneration"
             | "VoxtralRealtimeForConditionalGeneration" => Ok(Self::Voxtral),
+            "Zen7VLForConditionalGeneration"
+            | "Zen7ForConditionalGeneration"
+            | "Zen7MoeForConditionalGeneration" => Ok(Self::Zen7VL),
+            a if crate::legacy::is_architecture(a) => Ok(Self::Zen7VL),
             other => anyhow::bail!(
                 "Unsupported Hugging Face Transformers -CausalLM model class `{other}`. Please raise an issue."
             ),
@@ -332,7 +339,8 @@ impl FromStr for MultimodalLoaderType {
             "qwen3_5moe" | "zen6-flash" => Ok(Self::Qwen3_5Moe),
             "qwen3_omni_moe" | "qwen3-omni" | "zen3omni" | "zen3-omni" => Ok(Self::Qwen3Omni),
             "voxtral" => Ok(Self::Voxtral),
-            a => Err(format!("Unknown architecture `{a}`. Possible architectures: `phi3v`, `idefics2`, `llava_next`, `llava`, `vllama`, `qwen2vl`, `idefics3`, `minicpmo`, `phi4mm`, `qwen2_5vl`, `gemma3`, `mistral3`, `llama4`, `gemma3n`, `gemma4`, `qwen3vl`, `qwen3vlmoe`, `qwen3_5`, `qwen3_5moe`, `qwen3_omni_moe`, `voxtral`.")),
+            "zen7vl" | "zen7-vl" | "zen7_vl" => Ok(Self::Zen7VL),
+            a => Err(format!("Unknown architecture `{a}`. Possible architectures: `phi3v`, `idefics2`, `llava_next`, `llava`, `vllama`, `qwen2vl`, `idefics3`, `minicpmo`, `phi4mm`, `qwen2_5vl`, `gemma3`, `mistral3`, `llama4`, `gemma3n`, `gemma4`, `qwen3vl`, `qwen3vlmoe`, `qwen3_5`, `qwen3_5moe`, `qwen3_omni_moe`, `voxtral`, `zen7vl`.")),
         }
     }
 }
@@ -361,6 +369,7 @@ impl std::fmt::Display for MultimodalLoaderType {
             MultimodalLoaderType::Qwen3Omni => "qwen3_omni_moe",
             MultimodalLoaderType::Voxtral => "voxtral",
             MultimodalLoaderType::Gemma4 => "gemma4",
+            MultimodalLoaderType::Zen7VL => "zen7vl",
         };
         write!(f, "{name}")
     }
@@ -408,6 +417,14 @@ impl AutoMultimodalLoader {
                     once_log_debug("Automatic loader type determined to be `qwen3_5moe`");
                     return Ok(Box::new(Qwen3_5MoeLoader));
                 }
+                "zen7" | "zen7vl" | "zen7-vl" => {
+                    once_log_debug("Automatic loader type determined to be `zen7vl`");
+                    return Ok(Box::new(Zen7VLLoader));
+                }
+                m if crate::legacy::is_model_type(m) => {
+                    once_log_debug("Automatic loader type determined to be `zen7vl`");
+                    return Ok(Box::new(Zen7VLLoader));
+                }
                 _ => {}
             }
         }
@@ -444,6 +461,7 @@ impl AutoMultimodalLoader {
             MultimodalLoaderType::Qwen3Omni => Box::new(Qwen3OmniLoader),
             MultimodalLoaderType::Voxtral => Box::new(VoxtralLoader),
             MultimodalLoaderType::Gemma4 => Box::new(Gemma4Loader),
+            MultimodalLoaderType::Zen7VL => Box::new(Zen7VLLoader),
         })
     }
 }

@@ -5032,6 +5032,72 @@ impl ModelWeights {
         )
     }
 
+    /// Multimodal forward hook for [`crate::vision_models::zen7_vl::Zen7VLModel`]: accepts
+    /// pre-scattered token+visual embeddings (`[batch, seq_len, hidden_size]`) and 3D interleaved
+    /// M-RoPE `position_ids` (`[3, batch, seq_len]`), delegating directly to the full Zen 7
+    /// hybrid GDN + QSA + MoE + HyperConnections + PLE + Loop stack.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_with_embeds_and_mrope(
+        &self,
+        input_ids: &Tensor,
+        inputs_embeds_override: Option<&Tensor>,
+        position_ids_override: Option<&Tensor>,
+        prior: &[Vec<u32>],
+        seqlen_offsets: &[usize],
+        context_lens: Vec<(usize, usize)>,
+        metadata: Option<(Vec<(Tensor, Tensor)>, &PagedAttentionInputMetadata)>,
+        scopes: &[crate::memory::RequestMemoryScope],
+        pinned_snapshots: &[Option<Arc<crate::memory::OverlaySnapshot>>],
+        passes: &[usize],
+        adapter_skus: &[Option<String>],
+        latent_edits: &[Option<Arc<crate::latent_edit::LatentEditPlan>>],
+        latent_edit_recorders: &[Option<Arc<crate::latent_edit::LatentEditReceiptBuilder>>],
+    ) -> Result<Tensor> {
+        if inputs_embeds_override.is_none() && position_ids_override.is_none() {
+            return self.forward_inner(
+                input_ids,
+                prior,
+                None,
+                seqlen_offsets,
+                context_lens,
+                metadata,
+                false,
+                scopes,
+                pinned_snapshots,
+                passes,
+                adapter_skus,
+                latent_edits,
+                latent_edit_recorders,
+            );
+        }
+        match self.forward_single_chunk_multimodal(
+            input_ids,
+            inputs_embeds_override,
+            position_ids_override,
+            prior,
+            None,
+            None,
+            None,
+            seqlen_offsets,
+            metadata,
+            false,
+            scopes,
+            pinned_snapshots,
+            passes,
+            adapter_skus,
+            latent_edits,
+            latent_edit_recorders,
+            ChunkLogitRequest::Full(context_lens),
+        )? {
+            ChunkLogitOutput::Full(logits) => Ok(logits),
+            ChunkLogitOutput::Skipped
+            | ChunkLogitOutput::Hidden(_)
+            | ChunkLogitOutput::PerBatch(_) => {
+                hanzo_ml::bail!("unexpected chunk logit mode in forward_with_embeds_and_mrope")
+            }
+        }
+    }
+
     /// Same as [`Self::forward`], accepting an optional precomputed PLE n-gram tensor `g`
     /// staged outside CUDA graph capture to avoid `input_ids.to_vec2()` `DtoH` syncs.
     #[allow(dead_code)]
@@ -5473,6 +5539,48 @@ impl ModelWeights {
         latent_edit_recorders: &[Option<Arc<crate::latent_edit::LatentEditReceiptBuilder>>],
         logit_req: ChunkLogitRequest,
     ) -> Result<ChunkLogitOutput> {
+        self.forward_single_chunk_multimodal(
+            input_ids,
+            None,
+            None,
+            prior,
+            precomputed_ngram,
+            precomputed_hidden,
+            host_ids_override,
+            seqlen_offsets,
+            metadata,
+            graph_decode,
+            scopes,
+            pinned_snapshots,
+            passes,
+            adapter_skus,
+            latent_edits,
+            latent_edit_recorders,
+            logit_req,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_single_chunk_multimodal(
+        &self,
+        input_ids: &Tensor,
+        inputs_embeds_override: Option<&Tensor>,
+        position_ids_override: Option<&Tensor>,
+        prior: &[Vec<u32>],
+        precomputed_ngram: Option<&Tensor>,
+        precomputed_hidden: Option<&Tensor>,
+        host_ids_override: Option<&[Vec<u32>]>,
+        seqlen_offsets: &[usize],
+        metadata: Option<(Vec<(Tensor, Tensor)>, &PagedAttentionInputMetadata)>,
+        graph_decode: bool,
+        scopes: &[crate::memory::RequestMemoryScope],
+        pinned_snapshots: &[Option<Arc<crate::memory::OverlaySnapshot>>],
+        passes: &[usize],
+        adapter_skus: &[Option<String>],
+        latent_edits: &[Option<Arc<crate::latent_edit::LatentEditPlan>>],
+        latent_edit_recorders: &[Option<Arc<crate::latent_edit::LatentEditReceiptBuilder>>],
+        logit_req: ChunkLogitRequest,
+    ) -> Result<ChunkLogitOutput> {
         if self.start_layer > 0 && precomputed_hidden.is_none() {
             hanzo_ml::bail!(
                 "partial-layer Zen 7 model (start_layer={}) requires forward_train_from_hidden / checkpointed_grads_from_hidden",
@@ -5631,7 +5739,10 @@ impl ModelWeights {
             };
             (x_init, dt, overlay_selection, g)
         } else {
-            let e = self.tok_embeddings.forward(input_ids)?;
+            let e = match inputs_embeds_override {
+                Some(embeds) => embeds.to_device(&self.device)?.to_dtype(self.dtype)?,
+                None => self.tok_embeddings.forward(input_ids)?,
+            };
             let overlay_selection = if graph_decode || session.is_some() {
                 Some(crate::memory::OverlaySelection::empty_base(b_sz * seq_len))
             } else if let Some(ngram) = self.ngram_block() {
@@ -5730,8 +5841,10 @@ impl ModelWeights {
             .layers
             .iter()
             .all(|l| !matches!(l.mix, LayerImpl::FullAttention(_)) || l.index.is_some());
-        let eager_qsa_sliding_active =
-            qsa_sliding_global.is_some() && metadata.is_none() && self.qsa.is_some();
+        let eager_qsa_sliding_active = position_ids_override.is_none()
+            && qsa_sliding_global.is_some()
+            && metadata.is_none()
+            && self.qsa.is_some();
         if qsa_sliding_global.is_some() && metadata.is_some() && self.qsa.is_some() {
             static WARNED_PAGED_QSA_SLIDING: std::sync::Once = std::sync::Once::new();
             WARNED_PAGED_QSA_SLIDING.call_once(|| {
@@ -5748,7 +5861,14 @@ impl ModelWeights {
             .and_then(|(_, meta)| meta.rope_positions.as_ref())
             .and_then(|rp| rp.get(&self.device.location()));
         let zero_offsets = vec![0usize; b_sz];
-        let cos_sin = if eager_qsa_sliding_active && all_attn_indexed {
+        let cos_sin = if let Some(pos_ids) = position_ids_override {
+            let pos_ids = if pos_ids.device().same_device(&self.device) {
+                pos_ids.clone()
+            } else {
+                pos_ids.to_device(&self.device)?
+            };
+            self.rotary.compute_cos_sin(&pos_ids, act_dtype)?
+        } else if eager_qsa_sliding_active && all_attn_indexed {
             // Each QSA layer computes exact bounded logical RoPE inside `forward_sliding_with_deltas`;
             // avoid evaluating OOD positions when `seqlen_offsets` exceeds `max_position_embeddings`.
             text_mrope(

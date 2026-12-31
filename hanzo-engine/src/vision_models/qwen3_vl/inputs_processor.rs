@@ -178,7 +178,9 @@ impl InputsProcessor for Qwen3VLImageProcessor {
         let config = other_config.expect("Need a PreProcessorConfig config.");
         let config: &PreProcessorConfig = config.downcast_ref().expect("Downcast failed.");
 
-        let has_images = input_seqs.iter().all(|seq| seq.has_images());
+        let has_vision = input_seqs
+            .iter()
+            .all(|seq| seq.has_images() || seq.has_videos());
 
         let (
             new_input,
@@ -187,7 +189,7 @@ impl InputsProcessor for Qwen3VLImageProcessor {
             mut video_grid_thw,
             mut continuous_img_pad,
             mut continuous_vid_pad,
-        ) = if has_images {
+        ) = if has_vision {
             let mut pixel_values_accum = Vec::new();
             let mut image_grid_thw_accum = Vec::new();
             let mut video_grid_thw_accum = Vec::new();
@@ -229,9 +231,12 @@ impl InputsProcessor for Qwen3VLImageProcessor {
                             num_crops: _,
                         } = self
                             .preprocess(
-                                seq.clone_images()
-                                    .expect("Need to have images by this point."),
-                                vec![],
+                                seq.clone_images().unwrap_or_default(),
+                                seq.clone_videos()
+                                    .unwrap_or_default()
+                                    .into_iter()
+                                    .map(|v| v.frames)
+                                    .collect(),
                                 config,
                                 device,
                                 (usize::MAX, usize::MAX), // Don't use it here...
@@ -319,29 +324,46 @@ impl InputsProcessor for Qwen3VLImageProcessor {
 
                 if let Some(ref video_grid_thw_accum) = video_grid_thw_accum {
                     let merge_length = Qwen3VLImageProcessor::merge_size(config).pow(2);
-                    let mut index = 0;
+                    const VISION_START: &str = "<|vision_start|>";
+                    const VISION_END: &str = "<|vision_end|>";
+                    let wrapped_video_pad = format!(
+                        "{VISION_START}{}{VISION_END}",
+                        Qwen3VLProcessor::VIDEO_PAD
+                    );
                     for ((batch, text), seq) in
                         detok_seqs.iter_mut().enumerate().zip(input_seqs.iter_mut())
                     {
                         if seq.multimodal.has_changed_prompt {
                             continue;
                         }
+                        let mut index = 0;
                         while text.contains(Qwen3VLProcessor::VIDEO_PAD) {
-                            *text = replace_first_occurrence(
-                                text,
-                                Qwen3VLProcessor::VIDEO_PAD,
-                                &Qwen3VLProcessor::PLACEHOLDER.repeat(
-                                    video_grid_thw_accum[batch]
-                                        .i(index)
-                                        .unwrap()
-                                        .to_vec1::<u32>()
-                                        .unwrap()
-                                        .iter()
-                                        .product::<u32>()
-                                        as usize
-                                        / merge_length,
-                                ),
-                            );
+                            let grid = video_grid_thw_accum[batch]
+                                .i(index)
+                                .unwrap()
+                                .to_vec1::<u32>()
+                                .unwrap();
+                            let num_frames = grid[0] as usize;
+                            let frame_seqlen =
+                                (grid[1] as usize * grid[2] as usize) / merge_length;
+                            if num_frames > 1 && text.contains(&wrapped_video_pad) {
+                                let per_frame = format!(
+                                    "{VISION_START}{}{VISION_END}",
+                                    Qwen3VLProcessor::PLACEHOLDER.repeat(frame_seqlen)
+                                );
+                                *text = replace_first_occurrence(
+                                    text,
+                                    &wrapped_video_pad,
+                                    &per_frame.repeat(num_frames),
+                                );
+                            } else {
+                                *text = replace_first_occurrence(
+                                    text,
+                                    Qwen3VLProcessor::VIDEO_PAD,
+                                    &Qwen3VLProcessor::PLACEHOLDER
+                                        .repeat(num_frames * frame_seqlen),
+                                );
+                            }
                             index += 1;
                         }
                         *text = text

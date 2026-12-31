@@ -50,6 +50,10 @@ pub(crate) const MAX_LOOP_PASSES: usize = 9;
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct LoopConfig {
+    /// Optional human-readable architecture tag (e.g. `"Zen7-35B-A3B-Loop"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[allow(dead_code)]
+    pub(crate) architecture: Option<String>,
     pub(crate) weights_file: String,
     pub(crate) num_passes: usize,
     pub(crate) core_start: usize,
@@ -363,6 +367,7 @@ pub(crate) fn hex(digest: &[u8]) -> String {
 /// Default Zen 7 35B-A3B loop schema (40 layers, 256 experts, 3 passes over core `12..28`).
 pub(crate) fn default_zen7_35b_config(weights_file: String) -> LoopConfig {
     LoopConfig {
+        architecture: None,
         weights_file,
         num_passes: 3,
         core_start: 12,
@@ -1782,6 +1787,7 @@ pub(crate) mod tests {
 
     pub(crate) fn cfg(passes: usize, layers: (usize, usize), mixers: &[usize]) -> LoopConfig {
         LoopConfig {
+            architecture: None,
             weights_file: "zen7_loop_weights.safetensors".into(),
             num_passes: passes,
             core_start: layers.0,
