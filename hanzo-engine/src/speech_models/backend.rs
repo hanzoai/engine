@@ -433,6 +433,7 @@ mod tests {
             ("ResembleAI/chatterbox-turbo-ONNX", "MIT"),
             ("YatharthS/LuxTTS", "Apache-2.0"),
             ("nvidia/parakeet-tdt-0.6b-v3", "CC-BY-4.0"),
+            ("inclusionAI/LLaDA3.0-Live", "Apache-2.0"),
             ("openbmb/MiniCPM-o-5_5", "Apache-2.0"),
             ("Qwen/Qwen3-Omni-30B-A3B-Instruct", "Apache-2.0"),
         ];

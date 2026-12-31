@@ -254,6 +254,7 @@ where
                 language: None,
                 instructions: cfg.instructions.clone(),
                 speaker_embedding: None,
+                reference_audio: None,
             },
         }
     } else {
