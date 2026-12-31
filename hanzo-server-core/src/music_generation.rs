@@ -41,9 +41,15 @@ pub async fn music_generation(
         model,
         input,
         response_format,
+        voice: None,
+        instructions: None,
+        language: None,
+        speaker_embedding: None,
+        stream: None,
+        speed: None,
     };
 
-    let (request, response_format) = match parse_request(speech_request, state.clone(), tx) {
+    let (request, response_format, _) = match parse_request(speech_request, state.clone(), tx) {
         Ok(x) => x,
         Err(e) => return handle_error(state, e.into()),
     };

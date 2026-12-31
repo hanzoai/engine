@@ -38,6 +38,15 @@ pub enum ImageGenerationResponseFormat {
     B64Json,
 }
 
+/// Optional speaker, language, and style controls for speech synthesis.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct SpeechSynthesisOptions {
+    pub voice: Option<String>,
+    pub language: Option<String>,
+    pub instructions: Option<String>,
+    pub speaker_embedding: Option<Vec<f32>>,
+}
+
 pub type MessageContent = Either<String, Vec<IndexMap<String, Value>>>;
 
 /// Reasoning effort level for models that support it (e.g., GPT-OSS with Harmony format).
@@ -109,6 +118,10 @@ pub enum RequestMessage {
     },
     SpeechGeneration {
         prompt: String,
+    },
+    SpeechGenerationWithOptions {
+        prompt: String,
+        options: SpeechSynthesisOptions,
     },
     AudioTranscription {
         #[serde(skip)]

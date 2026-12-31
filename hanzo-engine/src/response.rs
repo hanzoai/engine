@@ -439,6 +439,12 @@ pub enum Response {
         rate: usize,
         channels: usize,
     },
+    SpeechChunk {
+        pcm: Arc<Vec<f32>>,
+        rate: usize,
+        channels: usize,
+        is_final: bool,
+    },
     // Animation (lip-sync / dub): raw frames; the server-core handler muxes to a container.
     Frames {
         frames: Arc<Vec<image::DynamicImage>>,
@@ -490,6 +496,12 @@ pub enum ResponseOk {
         pcm: Arc<Vec<f32>>,
         rate: usize,
         channels: usize,
+    },
+    SpeechChunk {
+        pcm: Arc<Vec<f32>>,
+        rate: usize,
+        channels: usize,
+        is_final: bool,
     },
     // Animation (lip-sync / dub)
     Frames {
@@ -595,6 +607,17 @@ impl Response {
                 pcm,
                 rate,
                 channels,
+            }),
+            Self::SpeechChunk {
+                pcm,
+                rate,
+                channels,
+                is_final,
+            } => Ok(ResponseOk::SpeechChunk {
+                pcm,
+                rate,
+                channels,
+                is_final,
             }),
             Self::Frames { frames, fps } => Ok(ResponseOk::Frames { frames, fps }),
             Self::Transcription { text } => Ok(ResponseOk::Transcription { text }),

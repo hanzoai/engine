@@ -1,4 +1,6 @@
+pub mod backend;
 mod bs1770;
+pub mod catalog;
 mod dia;
 pub mod qwen3_asr;
 pub mod qwen3_tts;
@@ -7,6 +9,15 @@ pub mod whisper;
 
 use std::{str::FromStr, sync::Arc};
 
+pub use backend::{
+    resolve_speech_dispatch, CatalogSpeechAdapter, ChatterboxOnnxConfig, CohereTranscribeConfig,
+    KokoroConfig, LuxTtsConfig, ParakeetTdtConfig, SpeechBackend, SpeechDispatchRoute,
+    StreamingPcmChunker, TinyAsrStreamConfig, TinyAsrTzfHeader, VocosConfig,
+};
+pub use catalog::{
+    lookup_speech_catalog, speech_catalog_for_task, SpeechBackendKind, SpeechCatalogEntry,
+    SpeechLicense, SpeechQuantProfile, SpeechTask, SOTA_SPEECH_CATALOG,
+};
 pub use dia::{DiaConfig, DiaPipeline};
 pub use qwen3_asr::{Qwen3AsrConfig, Qwen3AsrModel, Qwen3AsrPipeline};
 pub use qwen3_tts::{CodecConfig as Qwen3TtsCodecConfig, Qwen3TtsConfig, Qwen3TtsPipeline};
@@ -21,10 +32,18 @@ pub enum AsrLoaderType {
     Qwen3Asr,
 }
 
+impl std::fmt::Display for AsrLoaderType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Qwen3Asr => f.write_str("qwen3_asr"),
+        }
+    }
+}
+
 impl FromStr for AsrLoaderType {
     type Err = String;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
+        match s.to_ascii_lowercase().as_str() {
             "qwen3_asr" | "qwen3-asr" | "zen3_asr" | "zen3-asr" => Ok(Self::Qwen3Asr),
             a => Err(format!(
                 "Unknown ASR architecture `{a}`. Possible architectures: `qwen3_asr`."
@@ -40,14 +59,21 @@ impl AsrLoaderType {
     /// parse as a `Qwen3AsrConfig`. Extend this when adding new ASR pipelines.
     pub fn auto_detect_from_config(config: &str) -> Option<Self> {
         let v: serde_json::Value = serde_json::from_str(config).ok()?;
-        let name_signal = v.get("model_type").and_then(|m| m.as_str()) == Some("qwen3_asr")
-            || v.get("architectures")
-                .and_then(|a| a.as_array())
-                .is_some_and(|arr| {
-                    arr.iter()
-                        .filter_map(|x| x.as_str())
-                        .any(|n| n.contains("Qwen3ASR") || n.contains("Qwen3Asr"))
-                });
+        let mt = v.get("model_type").and_then(|m| m.as_str());
+        let name_signal = matches!(
+            mt,
+            Some("qwen3_asr" | "qwen3-asr" | "zen3_asr" | "zen3-asr")
+        ) || v
+            .get("architectures")
+            .and_then(|a| a.as_array())
+            .is_some_and(|arr| {
+                arr.iter().filter_map(|x| x.as_str()).any(|n| {
+                    n.contains("Qwen3ASR")
+                        || n.contains("Qwen3Asr")
+                        || n.contains("Zen3ASR")
+                        || n.contains("Zen3Asr")
+                })
+            });
         if name_signal && serde_json::from_str::<Qwen3AsrConfig>(config).is_ok() {
             return Some(Self::Qwen3Asr);
         }
@@ -66,10 +92,20 @@ pub enum SpeechLoaderType {
     AceStep,
 }
 
+impl std::fmt::Display for SpeechLoaderType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Dia => f.write_str("dia"),
+            Self::Qwen3Tts => f.write_str("qwen3_tts"),
+            Self::AceStep => f.write_str("ace_step"),
+        }
+    }
+}
+
 impl FromStr for SpeechLoaderType {
     type Err = String;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
+        match s.to_ascii_lowercase().as_str() {
             "dia" => Ok(Self::Dia),
             "qwen3_tts" | "qwen3-tts" | "zen3_tts" | "zen3-tts" => Ok(Self::Qwen3Tts),
             "ace_step" | "ace-step" | "acestep" | "zen-musician" | "zen_musician"
@@ -90,8 +126,22 @@ impl SpeechLoaderType {
             if v.get("_class_name").and_then(|m| m.as_str()) == Some("ACEStepTransformer2DModel") {
                 return Some(Self::AceStep);
             }
-            // qwen3_tts is checked next: its config has a distinct `talker_config`/`model_type`.
-            if v.get("model_type").and_then(|m| m.as_str()) == Some("qwen3_tts") {
+            let mt = v.get("model_type").and_then(|m| m.as_str());
+            let qwen3_tts_signal = matches!(
+                mt,
+                Some("qwen3_tts" | "qwen3-tts" | "zen3_tts" | "zen3-tts")
+            ) || v
+                .get("architectures")
+                .and_then(|a| a.as_array())
+                .is_some_and(|arr| {
+                    arr.iter().filter_map(|x| x.as_str()).any(|n| {
+                        n.contains("Qwen3TTS")
+                            || n.contains("Qwen3Tts")
+                            || n.contains("Zen3TTS")
+                            || n.contains("Zen3Tts")
+                    })
+                });
+            if qwen3_tts_signal {
                 return Some(Self::Qwen3Tts);
             }
         }
@@ -103,6 +153,49 @@ impl SpeechLoaderType {
         }
         None
     }
+}
+
+/// Infer a [`SpeechLoaderType`] from a repository ID or local directory name when `--arch`
+/// was omitted and `config.json` has not yet been downloaded.
+pub fn infer_speech_loader_from_model_id(model_id: &str) -> Option<SpeechLoaderType> {
+    let lower = model_id.to_ascii_lowercase();
+    if lower.contains("qwen3-tts")
+        || lower.contains("qwen3_tts")
+        || lower.contains("zen3-tts")
+        || lower.contains("zen3_tts")
+    {
+        return Some(SpeechLoaderType::Qwen3Tts);
+    }
+    if lower.contains("ace-step")
+        || lower.contains("ace_step")
+        || lower.contains("acestep")
+        || lower.contains("zen-musician")
+        || lower.contains("zen_musician")
+        || lower.contains("zen3-musician")
+    {
+        return Some(SpeechLoaderType::AceStep);
+    }
+    if lower.ends_with("/dia")
+        || lower.contains("dia-1.")
+        || lower.contains("dia_1.")
+        || lower.contains("/dia-")
+    {
+        return Some(SpeechLoaderType::Dia);
+    }
+    None
+}
+
+/// Infer an [`AsrLoaderType`] from a repository ID or local directory name.
+pub fn infer_asr_loader_from_model_id(model_id: &str) -> Option<AsrLoaderType> {
+    let lower = model_id.to_ascii_lowercase();
+    if lower.contains("qwen3-asr")
+        || lower.contains("qwen3_asr")
+        || lower.contains("zen3-asr")
+        || lower.contains("zen3_asr")
+    {
+        return Some(AsrLoaderType::Qwen3Asr);
+    }
+    None
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -198,5 +291,63 @@ mod tests {
             frames,
             10 * ACE_STEP_SAMPLE_RATE / ACE_STEP_SAMPLES_PER_FRAME
         );
+    }
+
+    #[test]
+    fn auto_detect_qwen3_tts_custom_voice_and_asr() {
+        let custom_voice = r#"{
+            "model_type": "qwen3_tts",
+            "tts_model_type": "custom_voice",
+            "talker_config": {
+                "hidden_size": 1024, "intermediate_size": 3072,
+                "num_hidden_layers": 28, "num_attention_heads": 16, "num_key_value_heads": 8,
+                "num_code_groups": 16, "vocab_size": 3072, "text_vocab_size": 151936, "text_hidden_size": 2048,
+                "rope_scaling": null,
+                "code_predictor_config": {
+                    "hidden_size": 1024, "intermediate_size": 3072,
+                    "num_hidden_layers": 5, "num_attention_heads": 16, "num_key_value_heads": 8,
+                    "num_code_groups": 16, "vocab_size": 2048
+                },
+                "codec_bos_id": 2149, "codec_eos_token_id": 2150, "codec_pad_id": 2148
+            },
+            "tts_bos_token_id": 151672,
+            "tts_eos_token_id": 151673,
+            "tts_pad_token_id": 151671
+        }"#;
+        assert_eq!(
+            SpeechLoaderType::auto_detect_from_config(custom_voice),
+            Some(SpeechLoaderType::Qwen3Tts)
+        );
+        let asr_cfg = r#"{
+            "model_type": "qwen3_asr",
+            "architectures": ["Qwen3ASRForConditionalGeneration"],
+            "thinker_config": {
+                "audio_start_token_id": 151669,
+                "audio_end_token_id": 151670,
+                "audio_token_id": 151676,
+                "audio_config": {
+                    "num_mel_bins": 128, "d_model": 896, "encoder_layers": 18,
+                    "encoder_attention_heads": 14, "encoder_ffn_dim": 3584,
+                    "downsample_hidden_size": 480, "output_dim": 1024
+                },
+                "text_config": {
+                    "vocab_size": 151936, "hidden_size": 1024, "intermediate_size": 3072,
+                    "num_hidden_layers": 28, "num_attention_heads": 16, "num_key_value_heads": 8
+                }
+            }
+        }"#;
+        assert_eq!(
+            AsrLoaderType::auto_detect_from_config(asr_cfg),
+            Some(AsrLoaderType::Qwen3Asr)
+        );
+        assert_eq!(
+            infer_speech_loader_from_model_id("Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice"),
+            Some(SpeechLoaderType::Qwen3Tts)
+        );
+        assert_eq!(
+            infer_asr_loader_from_model_id("Qwen/Qwen3-ASR-0.6B"),
+            Some(AsrLoaderType::Qwen3Asr)
+        );
+        assert_eq!("qwen3_tts".parse::<SpeechLoaderType>().unwrap().to_string(), "qwen3_tts");
     }
 }

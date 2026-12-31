@@ -57,7 +57,7 @@ impl ChatCompletionStreamer {
                     Response::CompletionModelError(_, _) => unreachable!(),
                     Response::CompletionChunk(_) => unreachable!(),
                     Response::ImageGeneration(_) => unreachable!(),
-                    Response::Speech { .. } => unreachable!(),
+                    Response::Speech { .. } | Response::SpeechChunk { .. } => unreachable!(),
                     Response::Frames { .. } => unreachable!(),
                     Response::Transcription { .. } => unreachable!(),
                     Response::Raw { .. } => unreachable!(),

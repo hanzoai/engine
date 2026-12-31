@@ -14,17 +14,19 @@ use crate::diffusion_models::t5::Config as T5Config;
 use crate::distributed::{use_ring, WorkerTransferData};
 use crate::pipeline::{ChatTemplate, EmbeddingModulePaths, Modalities, SupportedModality};
 use crate::prefix_cacher::PrefixCacheManagerV2;
+use crate::request::SpeechSynthesisOptions;
 use crate::sequence::Sequence;
 use crate::speech_models::{
-    DiaConfig, DiaPipeline, Qwen3TtsCodecConfig, Qwen3TtsConfig, Qwen3TtsPipeline,
-    SpeechGenerationOutput, SpeechLoaderType, ACE_STEP_SAMPLE_RATE,
+    qwen3_tts::Qwen3TtsGenerateOptions, utils::ImmediateIsqGuard, DiaConfig, DiaPipeline,
+    Qwen3TtsCodecConfig, Qwen3TtsConfig, Qwen3TtsPipeline, SpeechGenerationOutput,
+    SpeechLoaderType, ACE_STEP_SAMPLE_RATE,
 };
 use crate::utils::progress::ProgressScopeGuard;
 use crate::utils::varbuilder_utils::DeviceForLoadTensor;
 use crate::utils::{tokens::get_token, varbuilder_utils::from_mmaped_safetensors};
 use crate::{
-    api_get_file, distributed, DeviceMapSetting, MessageContent, PagedAttentionConfig, Pipeline,
-    SpeechGenerationConfig, TryIntoDType,
+    api_dir_list, api_get_file, distributed, DeviceMapSetting, MessageContent,
+    PagedAttentionConfig, Pipeline, Response, SpeechGenerationConfig, TryIntoDType,
 };
 use anyhow::Result;
 use hanzo_ml::{Device, Tensor};
@@ -178,8 +180,15 @@ impl Processor for SpeechProcessor {
 pub struct SpeechInputsProcessor;
 
 #[derive(Clone)]
+pub struct SpeechRequestItem {
+    pub(crate) prompt: String,
+    pub(crate) options: Option<SpeechSynthesisOptions>,
+    pub(crate) stream_responder: Option<tokio::sync::mpsc::Sender<Response>>,
+}
+
+#[derive(Clone)]
 pub struct ModelInputs {
-    pub(crate) prompts: Vec<String>,
+    pub(crate) prompts: Vec<SpeechRequestItem>,
 }
 
 impl InputsProcessor for SpeechInputsProcessor {
@@ -204,8 +213,19 @@ impl InputsProcessor for SpeechInputsProcessor {
     ) -> Result<InputProcessorOutput> {
         let inputs = ModelInputs {
             prompts: input_seqs
-                .iter()
-                .map(|seq| seq.get_initial_prompt().to_string())
+                .iter_mut()
+                .map(|seq| {
+                    let stream_responder = if seq.get_mut_group().is_streaming {
+                        Some(seq.responder())
+                    } else {
+                        None
+                    };
+                    SpeechRequestItem {
+                        prompt: seq.get_initial_prompt().to_string(),
+                        options: seq.speech_options().cloned(),
+                        stream_responder,
+                    }
+                })
                 .collect(),
         };
         Ok(InputProcessorOutput {
@@ -250,8 +270,9 @@ impl Loader for SpeechLoader {
             let mut codec_config = None;
             let mut tokenizer_dir = None;
 
-            // Dia/Qwen3Tts ship a single root `model.safetensors`; ACE-Step ships four
-            // component checkpoints in sub-folders, so its files are fetched in the arm below.
+            // Dia/Qwen3Tts usually ship `model.safetensors`, or sharded root `*.safetensors`;
+            // ACE-Step ships four component checkpoints in sub-folders.
+            let mut repo_files: Option<Vec<String>> = None;
             let config = if matches!(self.arch, SpeechLoaderType::AceStep) {
                 let api = ApiBuilder::new()
                     .with_progress(!silent)
@@ -305,10 +326,23 @@ impl Loader for SpeechLoader {
                     revision.clone(),
                 ));
                 let model_id = std::path::Path::new(&self.model_id);
-
-                let weight = api_get_file!(api, "model.safetensors", &model_id, &revision);
+                let listed = api_dir_list!(api, &model_id, false, &revision).collect::<Vec<_>>();
+                let mut shards: Vec<&str> = listed
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|f| f.ends_with(".safetensors") && !f.contains('/'))
+                    .collect();
+                shards.sort_unstable();
+                if shards.is_empty() {
+                    let weight = api_get_file!(api, "model.safetensors", &model_id, &revision);
+                    weights.push(weight);
+                } else {
+                    for shard in shards {
+                        weights.push(api_get_file!(api, shard, &model_id, &revision));
+                    }
+                }
                 let config = api_get_file!(api, "config.json", &model_id, &revision);
-                weights.push(weight);
+                repo_files = Some(listed);
                 config
             };
 
@@ -355,13 +389,33 @@ impl Loader for SpeechLoader {
                     );
                     let codec_cfg =
                         api_get_file!(api, "speech_tokenizer/config.json", &model_id, &revision);
-                    let vocab = api_get_file!(api, "vocab.json", &model_id, &revision);
-                    let _merges = api_get_file!(api, "merges.txt", &model_id, &revision);
-                    let _tok_cfg =
-                        api_get_file!(api, "tokenizer_config.json", &model_id, &revision);
+                    let mut downloaded_tok = None;
+                    for tok_file in [
+                        "tokenizer.json",
+                        "vocab.json",
+                        "merges.txt",
+                        "tokenizer_config.json",
+                    ] {
+                        let exists = repo_files
+                            .as_ref()
+                            .is_some_and(|fs| fs.iter().any(|f| f == tok_file));
+                        if exists {
+                            let f = api_get_file!(api, tok_file, &model_id, &revision);
+                            if downloaded_tok.is_none() {
+                                downloaded_tok = Some(f.parent().unwrap().to_path_buf());
+                            }
+                        }
+                    }
+                    if downloaded_tok.is_none() {
+                        let vocab = api_get_file!(api, "vocab.json", &model_id, &revision);
+                        let _merges = api_get_file!(api, "merges.txt", &model_id, &revision);
+                        let _tok_cfg =
+                            api_get_file!(api, "tokenizer_config.json", &model_id, &revision);
+                        downloaded_tok = Some(vocab.parent().unwrap().to_path_buf());
+                    }
                     weights.push(codec_weight);
                     codec_config = Some(codec_cfg);
-                    tokenizer_dir = Some(vocab.parent().unwrap().to_path_buf());
+                    tokenizer_dir = downloaded_tok;
                 }
             }
 
@@ -405,7 +459,12 @@ impl Loader for SpeechLoader {
             anyhow::bail!("Device mapping is not supported for speech models.")
         }
 
-        hanzo_quant::set_immediate_isq(in_situ_quant, vec![Regex::new(".*")?]);
+        let isq_predicates = if matches!(self.arch, SpeechLoaderType::Qwen3Tts) {
+            vec![Regex::new(r"^talker\.")?]
+        } else {
+            vec![Regex::new(".*")?]
+        };
+        let _isq_guard = ImmediateIsqGuard::new(in_situ_quant, isq_predicates);
 
         #[cfg(feature = "cuda")]
         if let Device::Cuda(dev) = &device {
@@ -585,8 +644,16 @@ impl PreProcessingMixin for SpeechPipeline {
 }
 
 impl IsqPipelineMixin for SpeechPipeline {
-    fn re_isq_model(&mut self, _dtype: IsqType) -> Result<()> {
-        anyhow::bail!("Speech models do not support ISQ for now.")
+    fn re_isq_model(&mut self, dtype: IsqType) -> Result<()> {
+        match &mut self.model {
+            SpeechModel::Qwen3Tts { pipeline, .. } => {
+                pipeline.re_isq(dtype)?;
+                Ok(())
+            }
+            SpeechModel::Dia(_) | SpeechModel::AceStep { .. } => {
+                anyhow::bail!("ISQ is currently supported only for Qwen3-TTS speech models.")
+            }
+        }
     }
 }
 
@@ -629,6 +696,20 @@ impl MetadataMixin for SpeechPipeline {
     }
 }
 
+fn emit_speech_chunk(tx: &tokio::sync::mpsc::Sender<Response>, msg: Response) {
+    match tx.try_send(msg) {
+        Ok(()) => {}
+        Err(tokio::sync::mpsc::error::TrySendError::Full(msg)) => {
+            if tokio::runtime::Handle::try_current()
+                .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+            {
+                let _ = tokio::task::block_in_place(|| tx.blocking_send(msg));
+            }
+        }
+        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {}
+    }
+}
+
 #[async_trait::async_trait]
 impl Pipeline for SpeechPipeline {
     fn forward_inputs(
@@ -643,31 +724,82 @@ impl Pipeline for SpeechPipeline {
         let mut pcms = Vec::new();
         let mut rates = Vec::new();
         let mut channels_all = Vec::new();
-        for prompt in prompts {
+        for item in prompts {
+            let prompt = item.prompt;
             let SpeechGenerationOutput {
                 pcm,
                 rate,
                 channels,
             } = match &mut self.model {
-                SpeechModel::Dia(m) => m.generate(&prompt, &cfg)?,
+                SpeechModel::Dia(m) => {
+                    let out = m.generate(&prompt, &cfg)?;
+                    if let Some(ref tx) = item.stream_responder {
+                        emit_speech_chunk(
+                            tx,
+                            Response::SpeechChunk {
+                                pcm: out.pcm.clone(),
+                                rate: out.rate,
+                                channels: out.channels,
+                                is_final: true,
+                            },
+                        );
+                    }
+                    out
+                }
                 SpeechModel::Qwen3Tts {
                     pipeline,
                     tokenizer,
                 } => {
-                    // Apply the assistant chat template, tokenize, and pass the id stream through.
-                    let templated = format!(
-                        "<|im_start|>assistant\n{prompt}<|im_end|>\n<|im_start|>assistant\n"
-                    );
+                    let opts = item.options.unwrap_or_default();
+                    let templated = if let Some(inst) =
+                        opts.instructions.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                    {
+                        format!(
+                            "<|im_start|>user\n{inst}<|im_end|>\n<|im_start|>assistant\n{prompt}<|im_end|>\n<|im_start|>assistant\n"
+                        )
+                    } else {
+                        format!(
+                            "<|im_start|>assistant\n{prompt}<|im_end|>\n<|im_start|>assistant\n"
+                        )
+                    };
                     let enc = tokenizer
                         .encode_fast(templated, false)
                         .map_err(hanzo_ml::Error::msg)?;
-                    let id_stream = enc
-                        .get_ids()
-                        .iter()
-                        .map(|i| i.to_string())
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                    pipeline.generate(&id_stream, &cfg)?
+                    let tts_opts = Qwen3TtsGenerateOptions {
+                        voice: opts.voice,
+                        language: opts.language,
+                        instructions: opts.instructions,
+                        speaker_embedding: opts.speaker_embedding,
+                        chunk_frames: 8,
+                    };
+                    if let Some(ref tx) = item.stream_responder {
+                        let sample_rate = pipeline.codec_sample_rate();
+                        pipeline.generate_streaming_with_options(
+                            enc.get_ids(),
+                            &cfg,
+                            &tts_opts,
+                            |chunk_pcm, is_final| {
+                                emit_speech_chunk(
+                                    tx,
+                                    Response::SpeechChunk {
+                                        pcm: Arc::new(chunk_pcm.to_vec()),
+                                        rate: sample_rate,
+                                        channels: 1,
+                                        is_final,
+                                    },
+                                );
+                                Ok(())
+                            },
+                        )?
+                    } else {
+                        let id_stream = enc
+                            .get_ids()
+                            .iter()
+                            .map(|i| i.to_string())
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        pipeline.generate_with_options(&id_stream, &cfg, &tts_opts)?
+                    }
                 }
                 SpeechModel::AceStep {
                     pipeline,
@@ -701,11 +833,23 @@ impl Pipeline for SpeechPipeline {
                             pcm[i * chans + c] = s;
                         }
                     }
-                    SpeechGenerationOutput {
+                    let out = SpeechGenerationOutput {
                         pcm: Arc::new(pcm),
                         rate: ACE_STEP_SAMPLE_RATE,
                         channels: chans,
+                    };
+                    if let Some(ref tx) = item.stream_responder {
+                        emit_speech_chunk(
+                            tx,
+                            Response::SpeechChunk {
+                                pcm: out.pcm.clone(),
+                                rate: out.rate,
+                                channels: out.channels,
+                                is_final: true,
+                            },
+                        );
                     }
+                    out
                 }
             };
             pcms.push(pcm);

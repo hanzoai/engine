@@ -535,7 +535,8 @@ pub use precompile_bridge::{
 pub use request::{
     ApproximateUserLocation, Constraint, DetokenizationRequest, ImageGenerationResponseFormat,
     LlguidanceGrammar, MessageContent, NormalRequest, ReasoningEffort, Request, RequestMessage,
-    SearchContextSize, TokenizationRequest, WebSearchOptions, WebSearchUserLocation,
+    SearchContextSize, SpeechSynthesisOptions, TokenizationRequest, WebSearchOptions,
+    WebSearchUserLocation,
 };
 pub use response::*;
 pub use rocm::device_info::{
@@ -558,7 +559,13 @@ pub use scheduler::{DefaultSchedulerMethod, SchedulerConfig};
 pub use search::{SearchCallback, SearchFunctionParameters, SearchResult};
 use serde::Serialize;
 pub use speculative::{MtpConfig, SpeculativeConfig};
-pub use speech_models::{utils as speech_utils, SpeechGenerationConfig, SpeechLoaderType};
+pub use speech_models::{
+    infer_asr_loader_from_model_id, infer_speech_loader_from_model_id, lookup_speech_catalog,
+    resolve_speech_dispatch, speech_catalog_for_task, utils as speech_utils, AsrLoaderType,
+    SpeechBackend, SpeechBackendKind, SpeechCatalogEntry, SpeechDispatchRoute,
+    SpeechGenerationConfig, SpeechLicense, SpeechLoaderType, SpeechQuantProfile, SpeechTask,
+    SOTA_SPEECH_CATALOG,
+};
 pub use structured_output::{validate_structured_json, STRUCTURED_OUTPUT_INVALID_PREFIX};
 use tokio::runtime::Runtime;
 use toml_selector::{TomlLoaderArgs, TomlSelector};

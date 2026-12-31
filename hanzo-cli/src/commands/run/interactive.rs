@@ -1232,7 +1232,7 @@ async fn stream_assistant_response(
             Response::CompletionModelError(_, _) => unreachable!(),
             Response::CompletionChunk(_) => unreachable!(),
             Response::ImageGeneration(_) => unreachable!(),
-            Response::Speech { .. } => unreachable!(),
+            Response::Speech { .. } | Response::SpeechChunk { .. } => unreachable!(),
             Response::Raw { .. } => unreachable!(),
             Response::Embeddings { .. } => unreachable!(),
             Response::Frames { .. } => unreachable!(),

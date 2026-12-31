@@ -610,6 +610,17 @@ impl DefaultModelOptions {
                 dtype: self.dtype,
                 device: self.device,
             }),
+            Some(DefaultArch::Speech(arch)) => Ok(ModelType::Speech {
+                model: SpeechSourceOptions {
+                    model_id,
+                    tokenizer: self.tokenizer,
+                    arch: Some(arch.to_string()),
+                    dac_model_id: None,
+                    dtype: self.dtype,
+                },
+                quantization: self.quantization,
+                device: self.device,
+            }),
             arch => Ok(ModelType::Auto {
                 model: ModelSourceOptions {
                     model_id,
@@ -633,10 +644,13 @@ impl DefaultModelOptions {
 
 /// Architecture selector for the default (no-subcommand) path: `--arch` names an
 /// architecture from any category and the category is derived from the name. Text
-/// archs map to the auto loader, `musetalk` to the animation loader.
+/// archs map to the auto loader, speech archs to the speech loader, `musetalk` to
+/// the animation loader.
 #[derive(Clone)]
 pub enum DefaultArch {
     Normal(hanzo_engine::NormalLoaderType),
+    Speech(hanzo_engine::SpeechLoaderType),
+    Asr(hanzo_engine::AsrLoaderType),
     Animation(AnimationLoaderType),
 }
 
@@ -646,9 +660,15 @@ impl FromStr for DefaultArch {
         if let Ok(arch) = s.parse::<AnimationLoaderType>() {
             return Ok(Self::Animation(arch));
         }
+        if let Ok(arch) = s.parse::<hanzo_engine::SpeechLoaderType>() {
+            return Ok(Self::Speech(arch));
+        }
+        if let Ok(arch) = s.parse::<hanzo_engine::AsrLoaderType>() {
+            return Ok(Self::Asr(arch));
+        }
         s.parse::<hanzo_engine::NormalLoaderType>()
             .map(Self::Normal)
-            .map_err(|e| format!("{e} (or `musetalk` for facial animation)"))
+            .map_err(|e| format!("{e} (or speech/asr/`musetalk`)"))
     }
 }
 
@@ -691,8 +711,8 @@ fn model_id(model_type: &ModelType) -> &str {
         | ModelType::Text { model, .. }
         | ModelType::Multimodal { model, .. }
         | ModelType::Diffusion { model, .. }
-        | ModelType::Speech { model, .. }
         | ModelType::Embedding { model, .. } => &model.model_id,
+        ModelType::Speech { model, .. } => &model.model_id,
         ModelType::Animation { model_id, .. } => model_id,
     }
 }
@@ -854,10 +874,13 @@ pub enum ModelType {
         device: DeviceOptions,
     },
 
-    /// Speech synthesis model
+    /// Speech synthesis or ASR model
     Speech {
         #[command(flatten)]
-        model: ModelSourceOptions,
+        model: SpeechSourceOptions,
+
+        #[command(flatten)]
+        quantization: QuantizationOptions,
 
         #[command(flatten)]
         device: DeviceOptions,

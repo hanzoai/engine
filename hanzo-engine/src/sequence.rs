@@ -244,6 +244,8 @@ pub struct MultimodalData {
     pub animation_params: Option<AnimationGenerationParams>,
     /// Teacher-forced output language for ASR transcription; `None` auto-detects.
     pub asr_language: Option<String>,
+    /// Optional speaker/language/style conditioning for speech synthesis.
+    pub speech_options: Option<crate::request::SpeechSynthesisOptions>,
     pub image_gen_save_file: Option<PathBuf>,
     /// Per-item multimodal feature positions for prefix caching block hashing.
     /// Each entry records which token range a multimodal item (image/audio) occupies,
@@ -275,6 +277,7 @@ impl MultimodalData {
             diffusion_params,
             animation_params: None,
             asr_language: None,
+            speech_options: None,
             image_gen_save_file,
             mm_features: Vec::new(),
         }
@@ -2052,6 +2055,14 @@ impl Sequence {
 
     pub fn set_asr_language(&mut self, language: Option<String>) {
         self.multimodal.asr_language = language;
+    }
+
+    pub fn speech_options(&self) -> Option<&crate::request::SpeechSynthesisOptions> {
+        self.multimodal.speech_options.as_ref()
+    }
+
+    pub fn set_speech_options(&mut self, options: Option<crate::request::SpeechSynthesisOptions>) {
+        self.multimodal.speech_options = options;
     }
 
     pub fn eos_tokens(&self) -> &[u32] {

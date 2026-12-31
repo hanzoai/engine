@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 fn default_rope_theta() -> f64 {
@@ -91,6 +93,16 @@ pub struct TalkerConfig {
     pub codec_think_bos_id: u32,
     #[serde(default)]
     pub codec_think_eos_id: u32,
+
+    /// Optional speaker-name -> codec token ID map (`CustomVoice` checkpoints).
+    #[serde(default)]
+    pub spk_id: BTreeMap<String, u32>,
+    /// Optional speaker-name -> dialect metadata (`CustomVoice` checkpoints).
+    #[serde(default)]
+    pub spk_is_dialect: BTreeMap<String, serde_json::Value>,
+    /// Optional language-name -> codec token ID map.
+    #[serde(default)]
+    pub codec_language_id: BTreeMap<String, u32>,
 }
 
 impl TalkerConfig {
@@ -113,7 +125,9 @@ pub struct SpeakerEncoderConfig {
 pub struct Qwen3TtsConfig {
     pub model_type: String,
     pub talker_config: TalkerConfig,
-    pub speaker_encoder_config: SpeakerEncoderConfig,
+    /// Optional because speakerless / `CustomVoice` checkpoints omit or set this to `null`.
+    #[serde(default)]
+    pub speaker_encoder_config: Option<SpeakerEncoderConfig>,
 
     pub tts_bos_token_id: u32,
     pub tts_eos_token_id: u32,
@@ -124,6 +138,10 @@ pub struct Qwen3TtsConfig {
     pub im_end_token_id: u32,
     #[serde(default)]
     pub assistant_token_id: u32,
+    #[serde(default)]
+    pub tts_model_size: Option<String>,
+    #[serde(default)]
+    pub tts_model_type: Option<String>,
 }
 
 fn default_head_dim_64() -> usize {
@@ -187,4 +205,98 @@ pub struct CodecConfig {
     pub encode_downsample_rate: usize,
     pub encoder_valid_num_quantizers: usize,
     pub decoder_config: CodecDecoderConfig,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn minimal_talker_json(extra: &str) -> String {
+        format!(
+            r#"{{
+                "hidden_size": 1024,
+                "intermediate_size": 3072,
+                "num_hidden_layers": 28,
+                "num_attention_heads": 16,
+                "num_key_value_heads": 8,
+                "num_code_groups": 16,
+                "vocab_size": 3072,
+                "text_vocab_size": 151936,
+                "text_hidden_size": 2048,
+                "rope_scaling": null,
+                "code_predictor_config": {{
+                    "hidden_size": 1024,
+                    "intermediate_size": 3072,
+                    "num_hidden_layers": 5,
+                    "num_attention_heads": 16,
+                    "num_key_value_heads": 8,
+                    "num_code_groups": 16,
+                    "vocab_size": 2048
+                }},
+                "codec_bos_id": 2149,
+                "codec_eos_token_id": 2150,
+                "codec_pad_id": 2148
+                {extra}
+            }}"#
+        )
+    }
+
+    #[test]
+    fn custom_voice_config_without_speaker_encoder_deserializes() {
+        let talker = minimal_talker_json(
+            r#",
+            "spk_id": {"vivian": 3065, "ryan": 3061},
+            "codec_language_id": {"english": 2050, "chinese": 2055}
+            "#,
+        );
+        let omitted = format!(
+            r#"{{
+                "model_type": "qwen3_tts",
+                "tts_model_type": "custom_voice",
+                "tts_model_size": "0b6",
+                "talker_config": {talker},
+                "tts_bos_token_id": 151672,
+                "tts_eos_token_id": 151673,
+                "tts_pad_token_id": 151671
+            }}"#
+        );
+        let cfg: Qwen3TtsConfig = serde_json::from_str(&omitted).unwrap();
+        assert!(cfg.speaker_encoder_config.is_none());
+        assert_eq!(cfg.tts_model_type.as_deref(), Some("custom_voice"));
+        assert_eq!(cfg.talker_config.spk_id.get("vivian"), Some(&3065));
+        assert_eq!(cfg.talker_config.codec_language_id.get("english"), Some(&2050));
+
+        let explicit_null = format!(
+            r#"{{
+                "model_type": "qwen3_tts",
+                "talker_config": {talker},
+                "speaker_encoder_config": null,
+                "tts_bos_token_id": 151672,
+                "tts_eos_token_id": 151673,
+                "tts_pad_token_id": 151671
+            }}"#
+        );
+        let cfg_null: Qwen3TtsConfig = serde_json::from_str(&explicit_null).unwrap();
+        assert!(cfg_null.speaker_encoder_config.is_none());
+    }
+
+    #[test]
+    fn base_config_with_speaker_encoder_deserializes() {
+        let talker = minimal_talker_json("");
+        let base_json = format!(
+            r#"{{
+                "model_type": "qwen3_tts",
+                "tts_model_type": "base",
+                "talker_config": {talker},
+                "speaker_encoder_config": {{"enc_dim": 1024, "sample_rate": 24000}},
+                "tts_bos_token_id": 151672,
+                "tts_eos_token_id": 151673,
+                "tts_pad_token_id": 151671
+            }}"#
+        );
+        let cfg: Qwen3TtsConfig = serde_json::from_str(&base_json).unwrap();
+        let spk = cfg.speaker_encoder_config.expect("speaker encoder present");
+        assert_eq!(spk.enc_dim, 1024);
+        assert_eq!(spk.sample_rate, 24000);
+    }
 }

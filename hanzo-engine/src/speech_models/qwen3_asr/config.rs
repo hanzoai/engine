@@ -21,6 +21,8 @@ serde_default_fn!(usize, default_window_size, 400);
 serde_default_fn!(usize, default_conv_channels, 480);
 serde_default_fn!(usize, default_n_window, 50);
 serde_default_fn!(usize, default_n_window_infer, 800);
+serde_default_fn!(usize, default_head_dim, 128);
+serde_default_fn!(usize, default_max_position_embeddings, 32_768);
 
 /// AuT audio encoder configuration (`thinker.audio_tower`).
 ///
@@ -110,6 +112,7 @@ pub struct TextDecoderConfig {
     pub num_hidden_layers: usize,
     pub num_attention_heads: usize,
     pub num_key_value_heads: usize,
+    #[serde(default = "default_head_dim")]
     pub head_dim: usize,
     pub intermediate_size: usize,
     pub vocab_size: usize,
@@ -119,8 +122,20 @@ pub struct TextDecoderConfig {
     pub rms_norm_eps: f64,
     #[serde(default = "default_true")]
     pub tie_word_embeddings: bool,
+    #[serde(default = "default_max_position_embeddings")]
     pub max_position_embeddings: usize,
+    #[serde(default)]
     pub sliding_window: Option<usize>,
+}
+
+impl TextDecoderConfig {
+    pub fn head_dim(&self) -> usize {
+        if self.head_dim != 0 {
+            self.head_dim
+        } else {
+            self.hidden_size / self.num_attention_heads
+        }
+    }
 }
 
 /// The audio + text + token-id fields, shared between the flat layout and the

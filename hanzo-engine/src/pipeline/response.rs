@@ -93,11 +93,14 @@ pub async fn send_speech_responses(
     {
         seq.add_speech_pcm_to_group(pcm.clone(), *rate, *channel);
 
-        let group = seq.get_mut_group();
-        group
-            .maybe_send_speech_response(seq.responder())
-            .await
-            .map_err(hanzo_ml::Error::msg)?;
+        let is_streaming = seq.get_mut_group().is_streaming;
+        if !is_streaming {
+            let group = seq.get_mut_group();
+            group
+                .maybe_send_speech_response(seq.responder())
+                .await
+                .map_err(hanzo_ml::Error::msg)?;
+        }
 
         seq.set_state(SequenceState::Done(StopReason::GeneratedSpeech));
     }

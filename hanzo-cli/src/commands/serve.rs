@@ -6,7 +6,8 @@ use std::sync::Arc;
 use tracing::{debug, info};
 
 use hanzo_engine::{
-    initialize_logging, DiffusionLoaderType, McpClientConfig, ModelSelected, PagedCacheType,
+    infer_asr_loader_from_model_id, infer_speech_loader_from_model_id, initialize_logging,
+    AsrLoaderType, DiffusionLoaderType, McpClientConfig, ModelSelected, PagedCacheType,
     SpeechLoaderType,
 };
 use hanzo_server_core::{
@@ -21,6 +22,7 @@ use crate::args::{
     AdapterOptions, AgentCliOptions, CodeExecPermissionArg, DeviceOptions, FormatOptions,
     GlobalOptions, MatformerSelection, ModelFormat, ModelSourceOptions, ModelType,
     QuantizationOptions, RuntimeOptions, SandboxMode, SandboxOptions, ServerOptions,
+    SpeechSourceOptions,
 };
 use crate::commands::advertise::{spawn_model_observer, Advertiser};
 use crate::embed::EmbeddedServerHandle;
@@ -564,12 +566,11 @@ pub(crate) fn convert_to_model_selected(
             dtype: model.dtype,
         }),
 
-        ModelType::Speech { model, device: _ } => Ok(ModelSelected::Speech {
-            model_id: model.model_id.clone(),
-            dac_model_id: None,
-            arch: SpeechLoaderType::Dia,
-            dtype: model.dtype,
-        }),
+        ModelType::Speech {
+            model,
+            quantization,
+            device,
+        } => convert_speech_model(model, quantization, device),
 
         ModelType::Animation {
             model_id,
@@ -605,6 +606,97 @@ pub(crate) fn convert_to_model_selected(
             hf_cache_path: device.hf_cache.clone(),
         }),
     }
+}
+
+fn convert_speech_model(
+    model: &SpeechSourceOptions,
+    quantization: &QuantizationOptions,
+    device: &DeviceOptions,
+) -> Result<ModelSelected> {
+    let run_selected = || ModelSelected::Run {
+        model_id: model.model_id.clone(),
+        tokenizer_json: model
+            .tokenizer
+            .as_ref()
+            .map(|p| p.to_string_lossy().to_string()),
+        dtype: model.dtype,
+        topology: device
+            .topology
+            .as_ref()
+            .map(|p| p.to_string_lossy().to_string()),
+        organization: quantization.isq_organization,
+        write_uqff: None,
+        from_uqff: quantization.from_uqff.clone(),
+        imatrix: quantization.imatrix.clone(),
+        calibration_file: quantization.calibration_file.clone(),
+        max_edge: None,
+        max_seq_len: device.max_seq_len,
+        max_batch_size: device.max_batch_size,
+        max_num_images: None,
+        max_image_length: None,
+        hf_cache_path: device.hf_cache.clone(),
+        matformer_config_path: None,
+        matformer_slice_name: None,
+    };
+
+    if let Some(ref arch_str) = model.arch {
+        if arch_str.parse::<AsrLoaderType>().is_ok() {
+            return Ok(run_selected());
+        }
+        let arch = arch_str
+            .parse::<SpeechLoaderType>()
+            .map_err(|e| anyhow::anyhow!(e))?;
+        return Ok(ModelSelected::Speech {
+            model_id: model.model_id.clone(),
+            dac_model_id: model.dac_model_id.clone(),
+            arch,
+            dtype: model.dtype,
+        });
+    }
+
+    let local_path = Path::new(&model.model_id);
+    if local_path.exists() {
+        for candidate in [
+            local_path.join("config.json"),
+            local_path.join("model_index.json"),
+        ] {
+            if let Ok(contents) = std::fs::read_to_string(&candidate) {
+                if let Some(arch) = SpeechLoaderType::auto_detect_from_config(&contents) {
+                    return Ok(ModelSelected::Speech {
+                        model_id: model.model_id.clone(),
+                        dac_model_id: model.dac_model_id.clone(),
+                        arch,
+                        dtype: model.dtype,
+                    });
+                }
+                if AsrLoaderType::auto_detect_from_config(&contents).is_some() {
+                    return Ok(run_selected());
+                }
+            }
+        }
+    }
+
+    if let Some(arch) = infer_speech_loader_from_model_id(&model.model_id) {
+        return Ok(ModelSelected::Speech {
+            model_id: model.model_id.clone(),
+            dac_model_id: model.dac_model_id.clone(),
+            arch,
+            dtype: model.dtype,
+        });
+    }
+    if infer_asr_loader_from_model_id(&model.model_id).is_some() {
+        return Ok(run_selected());
+    }
+    if model.dac_model_id.is_some() {
+        return Ok(ModelSelected::Speech {
+            model_id: model.model_id.clone(),
+            dac_model_id: model.dac_model_id.clone(),
+            arch: SpeechLoaderType::Dia,
+            dtype: model.dtype,
+        });
+    }
+
+    Ok(run_selected())
 }
 
 /// Convert text model with orthogonal format/adapter flags
@@ -897,10 +989,9 @@ fn extract_quantization(model_type: &ModelType) -> Option<&crate::args::Quantiza
         ModelType::Auto { quantization, .. } => Some(quantization),
         ModelType::Text { quantization, .. } => Some(quantization),
         ModelType::Multimodal { quantization, .. } => Some(quantization),
+        ModelType::Speech { quantization, .. } => Some(quantization),
         ModelType::Embedding { quantization, .. } => Some(quantization),
-        ModelType::Diffusion { .. } | ModelType::Speech { .. } | ModelType::Animation { .. } => {
-            None
-        }
+        ModelType::Diffusion { .. } | ModelType::Animation { .. } => None,
     }
 }
 
@@ -911,10 +1002,9 @@ pub(crate) fn model_quantization_mut(
         ModelType::Auto { quantization, .. } => Some(quantization),
         ModelType::Text { quantization, .. } => Some(quantization),
         ModelType::Multimodal { quantization, .. } => Some(quantization),
+        ModelType::Speech { quantization, .. } => Some(quantization),
         ModelType::Embedding { quantization, .. } => Some(quantization),
-        ModelType::Diffusion { .. } | ModelType::Speech { .. } | ModelType::Animation { .. } => {
-            None
-        }
+        ModelType::Diffusion { .. } | ModelType::Animation { .. } => None,
     }
 }
 
@@ -971,6 +1061,11 @@ pub(crate) fn apply_sku_alias_resolution(model_type: &mut ModelType) {
             );
         }
         *model_id_mut(model_type) = sku.hf_repo.to_string();
+    } else if let Some(speech_repo) =
+        hanzo_server_core::model_registry::speech_catalog::resolve_speech_hf_repo(raw)
+    {
+        info!("Resolved SOTA speech catalog alias `{raw}` -> `{speech_repo}`");
+        *model_id_mut(model_type) = speech_repo.to_string();
     }
 }
 
@@ -1312,5 +1407,61 @@ mod tests {
         let policy =
             extract_sandbox_settings(sandbox, hanzo_sandbox::SandboxProfile::Developer).unwrap();
         assert_eq!(policy.network, NetworkMode::Loopback);
+    }
+
+    #[test]
+    fn speech_model_selection_respects_arch_and_auto_detection() {
+        let qwen_tts = ModelType::Speech {
+            model: SpeechSourceOptions {
+                model_id: "Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice".to_string(),
+                tokenizer: None,
+                arch: Some("qwen3_tts".to_string()),
+                dac_model_id: None,
+                dtype: hanzo_engine::ModelDType::BF16,
+            },
+            quantization: QuantizationOptions::default(),
+            device: DeviceOptions::default(),
+        };
+        match convert_to_model_selected(&qwen_tts, &MatformerSelection::default()).unwrap() {
+            ModelSelected::Speech { arch, .. } => assert_eq!(arch, SpeechLoaderType::Qwen3Tts),
+            other => panic!("expected Speech(Qwen3Tts), got {other:?}"),
+        }
+
+        let inferred_tts = ModelType::Speech {
+            model: SpeechSourceOptions {
+                model_id: "Qwen/Qwen3-TTS-12Hz-0.6B-Base".to_string(),
+                tokenizer: None,
+                arch: None,
+                dac_model_id: None,
+                dtype: hanzo_engine::ModelDType::Auto,
+            },
+            quantization: QuantizationOptions::default(),
+            device: DeviceOptions::default(),
+        };
+        match convert_to_model_selected(&inferred_tts, &MatformerSelection::default()).unwrap() {
+            ModelSelected::Speech { arch, .. } => assert_eq!(arch, SpeechLoaderType::Qwen3Tts),
+            other => panic!("expected inferred Speech(Qwen3Tts), got {other:?}"),
+        }
+
+        let dia = ModelType::Speech {
+            model: SpeechSourceOptions {
+                model_id: "nari-labs/Dia-1.6B".to_string(),
+                tokenizer: None,
+                arch: Some("dia".to_string()),
+                dac_model_id: Some("descript/dac_44khz".to_string()),
+                dtype: hanzo_engine::ModelDType::F32,
+            },
+            quantization: QuantizationOptions::default(),
+            device: DeviceOptions::default(),
+        };
+        match convert_to_model_selected(&dia, &MatformerSelection::default()).unwrap() {
+            ModelSelected::Speech {
+                arch, dac_model_id, ..
+            } => {
+                assert_eq!(arch, SpeechLoaderType::Dia);
+                assert_eq!(dac_model_id.as_deref(), Some("descript/dac_44khz"));
+            }
+            other => panic!("expected Speech(Dia), got {other:?}"),
+        }
     }
 }

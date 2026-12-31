@@ -232,38 +232,119 @@ impl Sample for i16 {
     }
 }
 
-pub fn write_pcm_as_wav<W: Write, S: Sample>(
+/// Write a standard 44-byte RIFF/WAVE header for signed 16-bit little-endian PCM.
+/// Pass `u32::MAX` for `data_bytes` when streaming chunks of unknown final length.
+pub fn write_wav_header<W: Write>(
     w: &mut W,
-    samples: &[S],
     sample_rate: u32,
     n_channels: u16,
+    data_bytes: u32,
 ) -> std::io::Result<()> {
-    let len = 12u32; // header
-    let len = len + 24u32; // fmt
-    let len = len + samples.len() as u32 * 2 + 8; // data
     let bytes_per_second = sample_rate * 2 * n_channels as u32;
+    let riff_size = if data_bytes == u32::MAX {
+        u32::MAX
+    } else {
+        36u32.saturating_add(data_bytes)
+    };
     w.write_all(b"RIFF")?;
-    w.write_all(&(len - 8).to_le_bytes())?; // total length minus 8 bytes
+    w.write_all(&riff_size.to_le_bytes())?;
     w.write_all(b"WAVE")?;
 
     // Format block
     w.write_all(b"fmt ")?;
     w.write_all(&16u32.to_le_bytes())?; // block len minus 8 bytes
     w.write_all(&1u16.to_le_bytes())?; // PCM
-    w.write_all(&n_channels.to_le_bytes())?; // one channel
+    w.write_all(&n_channels.to_le_bytes())?;
     w.write_all(&sample_rate.to_le_bytes())?;
     w.write_all(&bytes_per_second.to_le_bytes())?;
     let block_align = 2 * n_channels;
-    w.write_all(&block_align.to_le_bytes())?; // 2 bytes of data per sample
+    w.write_all(&block_align.to_le_bytes())?;
     w.write_all(&16u16.to_le_bytes())?; // bits per sample
 
-    // Data block
+    // Data block header
     w.write_all(b"data")?;
-    w.write_all(&(samples.len() as u32 * 2).to_le_bytes())?;
+    w.write_all(&data_bytes.to_le_bytes())
+}
+
+/// Write a streaming RIFF/WAVE header with unknown data size (`u32::MAX`).
+pub fn write_streaming_wav_header<W: Write>(
+    w: &mut W,
+    sample_rate: u32,
+    n_channels: u16,
+) -> std::io::Result<()> {
+    write_wav_header(w, sample_rate, n_channels, u32::MAX)
+}
+
+/// Encode samples into signed 16-bit little-endian PCM bytes (`samples.len() * 2` bytes).
+pub fn encode_s16le_pcm<S: Sample>(samples: &[S]) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(samples.len() * std::mem::size_of::<i16>());
+    for sample in samples {
+        buf.extend_from_slice(&sample.to_i16().to_le_bytes());
+    }
+    buf
+}
+
+pub fn write_pcm_as_wav<W: Write, S: Sample>(
+    w: &mut W,
+    samples: &[S],
+    sample_rate: u32,
+    n_channels: u16,
+) -> std::io::Result<()> {
+    let data_bytes = (samples.len() as u32).saturating_mul(2);
+    write_wav_header(w, sample_rate, n_channels, data_bytes)?;
     for sample in samples.iter() {
         w.write_all(&sample.to_i16().to_le_bytes())?
     }
     Ok(())
+}
+
+/// RAII guard that configures thread-local immediate ISQ on construction and always
+/// clears it on drop so an early error never leaks ISQ state into later loads.
+pub(crate) struct ImmediateIsqGuard {
+    active: bool,
+}
+
+impl ImmediateIsqGuard {
+    pub(crate) fn new(isq: Option<hanzo_quant::IsqType>, predicates: Vec<regex::Regex>) -> Self {
+        if let Some(ty) = isq {
+            hanzo_quant::set_immediate_isq(Some(ty), predicates);
+            Self { active: true }
+        } else {
+            Self { active: false }
+        }
+    }
+}
+
+impl Drop for ImmediateIsqGuard {
+    fn drop(&mut self) {
+        if self.active {
+            hanzo_quant::clear_immediate_isq();
+        }
+    }
+}
+
+/// Apply post-load ISQ to all linear projection slots on a speech or ASR model.
+pub(crate) fn apply_isq_to_layers<'a, I>(
+    layers: I,
+    isq: hanzo_quant::IsqType,
+    device: &hanzo_ml::Device,
+) -> hanzo_ml::Result<usize>
+where
+    I: IntoIterator<Item = &'a mut std::sync::Arc<dyn hanzo_quant::QuantMethod>>,
+{
+    let n_quantized = std::sync::atomic::AtomicUsize::new(0);
+    let guard = hanzo_quant::QuantizeOntoGuard::new();
+    for slot in layers {
+        let updated = slot.clone().apply_isq(
+            Some(isq),
+            device.clone(),
+            &n_quantized,
+            None,
+            guard.clone(),
+        )?;
+        *slot = updated;
+    }
+    Ok(n_quantized.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 #[cfg(test)]

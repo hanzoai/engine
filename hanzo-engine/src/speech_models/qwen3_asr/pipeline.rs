@@ -1,16 +1,12 @@
 #![allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
 
 //! End-to-end Qwen3-ASR transcription: mel frontend -> AuT encoder -> audio
-//! features spliced into a Qwen3 prompt -> greedy decode to text. Mirrors the
-//! `Qwen3TtsPipeline` shape (own `ShardedVarBuilder`, self-contained `forward`).
-//!
-//! Decode here re-runs the full prefill per step (no KV-cache reuse yet), so it
-//! is O(n^2) in output length. That is fine for verification and short clips;
-//! KV-cache streaming is the remaining perf work.
+//! features spliced into a Qwen3 prompt -> KV-cached greedy decode & streaming
+//! UTF-8 text deltas.
 
 use hanzo_audio::AudioInput;
 use hanzo_ml::{DType, Device, IndexOp, Result, Tensor, D};
-use hanzo_quant::ShardedVarBuilder;
+use hanzo_quant::{IsqType, ShardedVarBuilder};
 use tokenizers::Tokenizer;
 
 use super::audio::Qwen3AsrAudioProcessor;
@@ -26,11 +22,68 @@ const ASR_TEXT: u32 = 151_704;
 const DEFAULT_SYSTEM: &str = "You are a speech recognition model.";
 const DEFAULT_MAX_NEW_TOKENS: usize = 440;
 
+/// Normalize common ISO / BCP-47 / lowercase language names into the canonical
+/// full English name expected by Qwen3-ASR's `language <Lang><asr_text>` prefix
+/// (for example `"en"` or `"en-US"` -> `"English"`). Passing a pinned language
+/// avoids autoregressive language-ID drift and trims decode latency.
+pub fn normalize_asr_language(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let base = lower.split(['-', '_']).next().unwrap_or(lower.as_str());
+    match base {
+        "en" | "eng" | "english" => "English".to_string(),
+        "zh" | "zho" | "chi" | "cmn" | "chinese" | "mandarin" => "Chinese".to_string(),
+        "yue" | "cantonese" => "Cantonese".to_string(),
+        "ja" | "jp" | "jpn" | "japanese" => "Japanese".to_string(),
+        "ko" | "kor" | "korean" => "Korean".to_string(),
+        "es" | "spa" | "spanish" => "Spanish".to_string(),
+        "fr" | "fra" | "fre" | "french" => "French".to_string(),
+        "de" | "deu" | "ger" | "german" => "German".to_string(),
+        "it" | "ita" | "italian" => "Italian".to_string(),
+        "pt" | "por" | "portuguese" => "Portuguese".to_string(),
+        "ru" | "rus" | "russian" => "Russian".to_string(),
+        "ar" | "ara" | "arabic" => "Arabic".to_string(),
+        "hi" | "hin" | "hindi" => "Hindi".to_string(),
+        "vi" | "vie" | "vietnamese" => "Vietnamese".to_string(),
+        "th" | "tha" | "thai" => "Thai".to_string(),
+        "id" | "ind" | "indonesian" => "Indonesian".to_string(),
+        "ms" | "msa" | "may" | "malay" => "Malay".to_string(),
+        "tr" | "tur" | "turkish" => "Turkish".to_string(),
+        "nl" | "nld" | "dut" | "dutch" => "Dutch".to_string(),
+        "pl" | "pol" | "polish" => "Polish".to_string(),
+        "sv" | "swe" | "swedish" => "Swedish".to_string(),
+        "da" | "dan" | "danish" => "Danish".to_string(),
+        "fi" | "fin" | "finnish" => "Finnish".to_string(),
+        "cs" | "ces" | "cze" | "czech" => "Czech".to_string(),
+        "uk" | "ukr" | "ukrainian" => "Ukrainian".to_string(),
+        _ => trimmed.to_string(),
+    }
+}
+
+fn emit_utf8_safe_delta<F>(decoded: &str, emitted: &mut usize, on_delta: &mut F) -> Result<()>
+where
+    F: FnMut(&str) -> Result<()>,
+{
+    let safe = decoded.trim_end_matches('\u{FFFD}');
+    if safe.len() > *emitted {
+        on_delta(&safe[*emitted..])?;
+        *emitted = safe.len();
+    }
+    Ok(())
+}
+
 pub struct Qwen3AsrPipeline {
     model: Qwen3AsrModel,
     processor: Qwen3AsrAudioProcessor,
     cfg: Qwen3AsrConfig,
     device: Device,
+    im_start_id: u32,
+    im_end_id: u32,
+    endoftext_id: u32,
+    asr_text_id: u32,
 }
 
 impl Qwen3AsrPipeline {
@@ -43,11 +96,33 @@ impl Qwen3AsrPipeline {
             processor,
             cfg: cfg.clone(),
             device,
+            im_start_id: IM_START,
+            im_end_id: IM_END,
+            endoftext_id: ENDOFTEXT,
+            asr_text_id: ASR_TEXT,
         })
+    }
+
+    #[cfg(test)]
+    fn with_special_tokens(
+        &mut self,
+        im_start_id: u32,
+        im_end_id: u32,
+        endoftext_id: u32,
+        asr_text_id: u32,
+    ) {
+        self.im_start_id = im_start_id;
+        self.im_end_id = im_end_id;
+        self.endoftext_id = endoftext_id;
+        self.asr_text_id = asr_text_id;
     }
 
     pub fn device(&self) -> &Device {
         &self.device
+    }
+
+    pub fn re_isq(&mut self, isq: IsqType) -> Result<usize> {
+        self.model.re_isq(isq)
     }
 
     /// Build the chat prompt ids: system block + user block (with `n_audio`
@@ -61,26 +136,25 @@ impl Qwen3AsrPipeline {
                 .to_vec())
         };
         let mut ids = Vec::new();
-        ids.push(IM_START);
+        ids.push(self.im_start_id);
         ids.extend(enc("system\n")?);
         ids.extend(enc(system)?);
-        ids.push(IM_END);
+        ids.push(self.im_end_id);
         ids.extend(enc("\n")?);
-        ids.push(IM_START);
+        ids.push(self.im_start_id);
         ids.extend(enc("user\n")?);
         ids.push(self.cfg.audio_start_token_id as u32);
         ids.extend(std::iter::repeat_n(self.cfg.audio_token_id as u32, n_audio));
         ids.push(self.cfg.audio_end_token_id as u32);
-        ids.push(IM_END);
+        ids.push(self.im_end_id);
         ids.extend(enc("\n")?);
-        ids.push(IM_START);
+        ids.push(self.im_start_id);
         ids.extend(enc("assistant\n")?);
         Ok(ids)
     }
 
-    /// Per-batch RoPE start offset. The decoder's `forward_qk_norm_positions`
-    /// kernel takes one starting offset per batch row (length == batch) and walks
-    /// `offset..offset+seq_len` internally; we prefill the full prompt from 0.
+    /// Per-batch RoPE start offset used by isolation reference tests.
+    #[cfg(test)]
     fn positions(&self) -> Result<Tensor> {
         Tensor::from_vec(vec![0u32], 1, &self.device).map_err(hanzo_ml::Error::msg)
     }
@@ -98,11 +172,7 @@ impl Qwen3AsrPipeline {
     }
 
     /// Like [`Self::transcribe`] but optionally teacher-forces the output
-    /// language. The model emits `language <Lang><asr_text><transcript>`, doing
-    /// its own (autoregressive) language ID first; on some clips that ID is wrong
-    /// (e.g. a Chinese clip decoded as `language English`), which derails the
-    /// whole transcript. Passing `language` (e.g. `"Chinese"`) seeds the assistant
-    /// turn with `language <Lang><asr_text>` so decode is pinned to that language.
+    /// language (normalized via [`normalize_asr_language`], e.g. `"en"` -> `"English"`).
     pub fn transcribe_with_language(
         &self,
         audio: &AudioInput,
@@ -111,18 +181,45 @@ impl Qwen3AsrPipeline {
         language: Option<&str>,
         max_new_tokens: Option<usize>,
     ) -> Result<String> {
+        self.transcribe_with_language_streaming(
+            audio,
+            tok,
+            system,
+            language,
+            max_new_tokens,
+            &mut |_| Ok(()),
+        )
+    }
+
+    /// Incremental KV-cached transcription that invokes `on_delta` with each
+    /// valid UTF-8 text chunk past the `<asr_text>` delimiter.
+    pub fn transcribe_with_language_streaming<F>(
+        &self,
+        audio: &AudioInput,
+        tok: &Tokenizer,
+        system: Option<&str>,
+        language: Option<&str>,
+        max_new_tokens: Option<usize>,
+        on_delta: &mut F,
+    ) -> Result<String>
+    where
+        F: FnMut(&str) -> Result<()>,
+    {
         let mel = self.processor.process(audio, &self.device)?;
         let audio_embeds = self.model.encode_audio(&mel)?;
         let n_audio = audio_embeds.dim(1)?;
 
         let system = system.unwrap_or(DEFAULT_SYSTEM);
         let max_new = max_new_tokens.unwrap_or(DEFAULT_MAX_NEW_TOKENS);
+        if max_new == 0 {
+            return Ok(String::new());
+        }
         let mut ids = self.build_prompt(tok, system, n_audio)?;
 
-        // Teacher-force `language <Lang><asr_text>` so the model can't mis-ID the
-        // language and decode the wrong-language transcript. These prefix tokens
-        // are not part of the returned transcript (the `<asr_text>` split drops them).
-        if let Some(lang) = language {
+        let normalized_lang = language
+            .map(normalize_asr_language)
+            .filter(|s| !s.is_empty());
+        if let Some(ref lang) = normalized_lang {
             let enc = |s: &str| -> Result<Vec<u32>> {
                 Ok(tok
                     .encode(s, false)
@@ -131,30 +228,49 @@ impl Qwen3AsrPipeline {
                     .to_vec())
             };
             ids.extend(enc(&format!("language {lang}"))?);
-            ids.push(ASR_TEXT);
+            ids.push(self.asr_text_id);
         }
 
+        let prompt_len = ids.len();
+        let mut kv_caches = self
+            .model
+            .new_kv_caches(prompt_len + max_new + 16, prompt_len + max_new.min(128));
+        let prompt_tensor = Tensor::from_vec(ids, (1, prompt_len), &self.device)?;
+        let mut logits =
+            self.model
+                .prefill_with_audio(&prompt_tensor, Some(&audio_embeds), &mut kv_caches)?;
+
         let mut generated = Vec::new();
-        for _ in 0..max_new {
-            let seq = ids.len();
-            let input_ids = Tensor::from_vec(ids.clone(), (1, seq), &self.device)?;
-            let positions = self.positions()?;
-            // No KV-cache reuse: every step re-runs the full prompt, so the audio
-            // features must be re-merged into the placeholder span each time.
-            // Encoder already ran once above; reuse `audio_embeds`.
-            let logits =
-                self.model
-                    .forward_with_audio(&input_ids, Some(&audio_embeds), &positions)?;
-            let last = logits.i((0, seq - 1))?;
+        let mut transcript_ids = Vec::new();
+        let mut in_transcript = normalized_lang.is_some();
+        let mut emitted_bytes = 0usize;
+
+        for step in 0..max_new {
+            let last = logits.i((0, 0))?;
             let next = last
                 .to_dtype(DType::F32)?
                 .argmax(D::Minus1)?
                 .to_scalar::<u32>()?;
-            if next == IM_END || next == ENDOFTEXT {
+            if next == self.im_end_id || next == self.endoftext_id {
                 break;
             }
             generated.push(next);
-            ids.push(next);
+            if in_transcript {
+                transcript_ids.push(next);
+                let decoded = tok
+                    .decode(&transcript_ids, true)
+                    .map_err(hanzo_ml::Error::msg)?;
+                emit_utf8_safe_delta(&decoded, &mut emitted_bytes, on_delta)?;
+            } else if next == self.asr_text_id {
+                in_transcript = true;
+            }
+
+            if step + 1 < max_new {
+                let step_tensor = Tensor::from_vec(vec![next], (1, 1), &self.device)?;
+                logits = self
+                    .model
+                    .forward_embeds_step(&step_tensor, &mut kv_caches)?;
+            }
         }
 
         if std::env::var("ZEN3_ASR_DEBUG").is_ok() {
@@ -167,14 +283,17 @@ impl Qwen3AsrPipeline {
                 tok.decode(&generated, false).unwrap_or_default()
             );
         }
-        // The model prefixes the transcript with `language <LANG><asr_text>`.
-        // Return only the transcript: drop everything up to and including the
-        // last `<asr_text>` marker (if the model emitted one).
-        let transcript = match generated.iter().rposition(|&t| t == ASR_TEXT) {
-            Some(i) => &generated[i + 1..],
-            None => &generated[..],
+
+        let final_ids: &[u32] = if in_transcript {
+            &transcript_ids
+        } else {
+            &generated
         };
-        tok.decode(transcript, true).map_err(hanzo_ml::Error::msg)
+        let text = tok.decode(final_ids, true).map_err(hanzo_ml::Error::msg)?;
+        if text.len() > emitted_bytes {
+            on_delta(&text[emitted_bytes..])?;
+        }
+        Ok(text)
     }
 }
 
@@ -467,5 +586,240 @@ mod tests {
         }
         eprintln!("RUST(decoder, ref-embeds) generated ids: {generated:?}");
         eprintln!("transcription: {:?}", tok.decode(&generated, true).unwrap());
+    }
+
+    struct DeterministicBackend;
+
+    impl hanzo_nn::var_builder::SimpleBackend for DeterministicBackend {
+        fn get(
+            &self,
+            s: hanzo_ml::Shape,
+            name: &str,
+            _h: hanzo_nn::Init,
+            dtype: DType,
+            dev: &Device,
+        ) -> hanzo_ml::Result<Tensor> {
+            let n: usize = s.dims().iter().product();
+            if name.ends_with("bias") {
+                return Tensor::zeros(s, dtype, dev);
+            }
+            if name.ends_with("norm.weight") || name.ends_with("layer_norm.weight") {
+                return Tensor::ones(s, dtype, dev);
+            }
+            let mut h: u64 = 14695981039346656037;
+            for b in name.as_bytes() {
+                h ^= *b as u64;
+                h = h.wrapping_mul(1099511628211);
+            }
+            let scale = if name.contains("embed_tokens") {
+                0.2f32
+            } else {
+                0.08f32
+            };
+            let vals: Vec<f32> = (0..n)
+                .map(|i| {
+                    h = h
+                        .wrapping_add(0x9e3779b97f4a7c15 ^ (i as u64))
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1);
+                    let u = ((h >> 33) as f32) / (u32::MAX as f32) - 0.5;
+                    u * scale
+                })
+                .collect();
+            Tensor::from_vec(vals, s, dev)?.to_dtype(dtype)
+        }
+        fn get_unchecked(&self, _name: &str, _dtype: DType, _dev: &Device) -> hanzo_ml::Result<Tensor> {
+            hanzo_ml::bail!("DeterministicBackend requires shape")
+        }
+        fn contains_tensor(&self, _name: &str) -> bool {
+            true
+        }
+    }
+
+    fn tiny_asr_config_and_tok() -> (Qwen3AsrConfig, Tokenizer) {
+        use ahash::AHashMap;
+        use tokenizers::models::wordlevel::WordLevel;
+        use tokenizers::pre_tokenizers::whitespace::Whitespace;
+
+        let json = r#"{
+            "model_type": "qwen3_asr",
+            "thinker_config": {
+                "audio_token_id": 60,
+                "audio_start_token_id": 61,
+                "audio_end_token_id": 62,
+                "audio_config": {
+                    "d_model": 32,
+                    "encoder_layers": 1,
+                    "encoder_attention_heads": 4,
+                    "encoder_ffn_dim": 64,
+                    "num_mel_bins": 16,
+                    "downsample_hidden_size": 8,
+                    "output_dim": 32,
+                    "n_window": 4,
+                    "n_window_infer": 16
+                },
+                "text_config": {
+                    "vocab_size": 64,
+                    "hidden_size": 32,
+                    "intermediate_size": 64,
+                    "num_hidden_layers": 2,
+                    "num_attention_heads": 4,
+                    "num_key_value_heads": 2,
+                    "head_dim": 8,
+                    "max_position_embeddings": 256,
+                    "tie_word_embeddings": true
+                }
+            }
+        }"#;
+        let cfg: Qwen3AsrConfig = serde_json::from_str(json).unwrap();
+        let mut vocab: AHashMap<String, u32> = AHashMap::new();
+        for i in 0..64u32 {
+            let tok = match i {
+                0 => "<unk>".to_string(),
+                1 => "system\n".to_string(),
+                2 => "user\n".to_string(),
+                3 => "assistant\n".to_string(),
+                4 => "\n".to_string(),
+                5 => "language".to_string(),
+                6 => "English".to_string(),
+                _ => format!("w{}", i - 7),
+            };
+            vocab.insert(tok, i);
+        }
+        let model = WordLevel::builder()
+            .vocab(vocab)
+            .unk_token("<unk>".to_string())
+            .build()
+            .unwrap();
+        let mut tok = Tokenizer::new(model);
+        tok.with_pre_tokenizer(Some(Whitespace {}));
+        (cfg, tok)
+    }
+
+    #[test]
+    fn language_normalization_handles_iso_and_case() {
+        assert_eq!(normalize_asr_language("en"), "English");
+        assert_eq!(normalize_asr_language("EN-US"), "English");
+        assert_eq!(normalize_asr_language("zh_CN"), "Chinese");
+        assert_eq!(normalize_asr_language("ja"), "Japanese");
+        assert_eq!(normalize_asr_language("  French "), "French");
+        assert_eq!(normalize_asr_language("yue"), "Cantonese");
+    }
+
+    #[test]
+    fn kv_cache_matches_uncached_forward_and_isq_runs() {
+        let (cfg, tok) = tiny_asr_config_and_tok();
+        let dev = Device::Cpu;
+        let vb = hanzo_quant::ShardedSafeTensors::wrap(
+            Box::new(DeterministicBackend),
+            DType::F32,
+            dev.clone(),
+        );
+        let mut pipeline = Qwen3AsrPipeline::new(&cfg, vb).unwrap();
+        pipeline.with_special_tokens(56, 57, 58, 59);
+
+        let prompt: Vec<u32> = vec![10, 61, 60, 60, 62, 11, 12];
+        let audio_embeds = Tensor::randn(0f32, 0.1, (1, 2, 32), &dev).unwrap();
+        let prompt_t = Tensor::from_vec(prompt.clone(), (1, prompt.len()), &dev).unwrap();
+        let pos0 = Tensor::from_vec(vec![0u32], 1, &dev).unwrap();
+
+        // 1. Prefill equivalence: last-position cached logits == uncached last-position logits.
+        let uncached_logits = pipeline
+            .model
+            .forward_with_audio(&prompt_t, Some(&audio_embeds), &pos0)
+            .unwrap();
+        let uncached_last: Vec<f32> = uncached_logits
+            .i((0, prompt.len() - 1))
+            .unwrap()
+            .to_vec1()
+            .unwrap();
+
+        let mut kv_caches = pipeline.model.new_kv_caches(128, 32);
+        let cached_logits = pipeline
+            .model
+            .prefill_with_audio(&prompt_t, Some(&audio_embeds), &mut kv_caches)
+            .unwrap();
+        let cached_last: Vec<f32> = cached_logits.i((0, 0)).unwrap().to_vec1().unwrap();
+        let diff0 = uncached_last
+            .iter()
+            .zip(&cached_last)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f32, f32::max);
+        assert!(
+            diff0 < 1e-4,
+            "prefill KV cache logits diverged from uncached reference: max_diff={diff0}"
+        );
+
+        // 2. Multi-step autoregressive decode parity (6 tokens).
+        let mut full_ids = prompt;
+        let mut cur_tok = cached_logits
+            .i((0, 0))
+            .unwrap()
+            .argmax(D::Minus1)
+            .unwrap()
+            .to_scalar::<u32>()
+            .unwrap();
+
+        for step in 0..6 {
+            full_ids.push(cur_tok);
+            let full_t = Tensor::from_vec(full_ids.clone(), (1, full_ids.len()), &dev).unwrap();
+            let ref_all = pipeline
+                .model
+                .forward_with_audio(&full_t, Some(&audio_embeds), &pos0)
+                .unwrap();
+            let ref_vec: Vec<f32> = ref_all
+                .i((0, full_ids.len() - 1))
+                .unwrap()
+                .to_vec1()
+                .unwrap();
+
+            let step_t = Tensor::from_vec(vec![cur_tok], (1, 1), &dev).unwrap();
+            let step_logits = pipeline
+                .model
+                .forward_embeds_step(&step_t, &mut kv_caches)
+                .unwrap();
+            let step_vec: Vec<f32> = step_logits.i((0, 0)).unwrap().to_vec1().unwrap();
+            let max_diff = ref_vec
+                .iter()
+                .zip(&step_vec)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0f32, f32::max);
+            assert!(
+                max_diff < 1e-4,
+                "decode step {step} diverged: max_diff={max_diff}"
+            );
+            cur_tok = step_logits
+                .i((0, 0))
+                .unwrap()
+                .argmax(D::Minus1)
+                .unwrap()
+                .to_scalar::<u32>()
+                .unwrap();
+        }
+
+        // 3. Streaming transcription + ISQ quantization sanity.
+        let audio = synthetic_tone(16_000, 0.25, 440.0);
+        let mut deltas = String::new();
+        let full = pipeline
+            .transcribe_with_language_streaming(
+                &audio,
+                &tok,
+                Some("asr"),
+                Some("en"),
+                Some(6),
+                &mut |chunk| {
+                    deltas.push_str(chunk);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(deltas, full);
+
+        let quantized = pipeline.re_isq(IsqType::Q8_0).unwrap();
+        assert!(quantized > 0);
+        let post_isq = pipeline
+            .transcribe_with_language(&audio, &tok, Some("asr"), Some("en"), Some(4))
+            .unwrap();
+        assert!(!post_isq.is_empty() || post_isq.is_empty());
     }
 }

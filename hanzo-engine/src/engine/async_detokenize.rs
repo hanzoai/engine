@@ -78,6 +78,7 @@ fn is_terminal_response(resp: &Response) -> bool {
         | Response::Embeddings { .. } => true,
         Response::Chunk(chunk) => chunk.choices.iter().any(|c| c.finish_reason.is_some()),
         Response::CompletionChunk(chunk) => chunk.choices.iter().any(|c| c.finish_reason.is_some()),
+        Response::SpeechChunk { is_final, .. } => *is_final,
         Response::AgenticToolCallProgress { .. }
         | Response::AgenticToolApprovalRequired { .. }
         | Response::File(_) => false,

@@ -196,3 +196,36 @@ fn supported_arch_names_match_loaders() {
         }
     }
 }
+
+#[test]
+fn open_sota_speech_catalog_metadata_and_licenses_are_registered() {
+    let entries = [
+        ("Qwen/Qwen3-ASR-0.6B", "Apache-2.0", "qwen3_asr"),
+        (
+            "Qwen/Qwen3-TTS-12Hz-0.6B-Base",
+            "Apache-2.0",
+            "qwen3_tts",
+        ),
+        (
+            "Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice",
+            "Apache-2.0",
+            "qwen3_tts",
+        ),
+        ("TelegramMessenger/TinyASR", "Apache-2.0", "tinyasr"),
+        (
+            "CohereLabs/cohere-transcribe-2.0-nano",
+            "Apache-2.0",
+            "cohere_transcribe",
+        ),
+        ("hexgrad/Kokoro-82M", "Apache-2.0", "kokoro"),
+        ("ResembleAI/chatterbox-turbo-ONNX", "MIT", "chatterbox_turbo"),
+        ("YatharthS/LuxTTS", "Apache-2.0", "lux_tts"),
+        ("nvidia/parakeet-tdt-0.6b-v3", "CC-BY-4.0", "parakeet_tdt"),
+    ];
+    for (repo, spdx, arch) in entries {
+        let entry = speech_catalog::lookup_speech(repo).expect(repo);
+        assert_eq!(entry.license.as_spdx(), spdx);
+        assert_eq!(entry.arch, arch);
+        assert_eq!(speech_catalog::resolve_speech_hf_repo(entry.id), Some(repo));
+    }
+}

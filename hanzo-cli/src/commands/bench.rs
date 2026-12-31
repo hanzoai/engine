@@ -18,8 +18,8 @@ fn model_id(model_type: &ModelType) -> String {
         | ModelType::Text { model, .. }
         | ModelType::Multimodal { model, .. }
         | ModelType::Diffusion { model, .. }
-        | ModelType::Speech { model, .. }
         | ModelType::Embedding { model, .. } => model.model_id.clone(),
+        ModelType::Speech { model, .. } => model.model_id.clone(),
         ModelType::Animation { model_id, .. } => model_id.clone(),
     }
 }

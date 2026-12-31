@@ -111,6 +111,7 @@ impl Engine {
             | RequestMessage::MultimodalChat { .. }
             | RequestMessage::ImageGeneration { .. }
             | RequestMessage::SpeechGeneration { .. }
+            | RequestMessage::SpeechGenerationWithOptions { .. }
             | RequestMessage::AudioTranscription { .. }
             | RequestMessage::Animation { .. }
             | RequestMessage::Embedding { .. }
@@ -147,7 +148,11 @@ impl Engine {
                 | RequestMessage::CompletionTokens(_),
             ) => (),
             (ModelCategory::Diffusion, RequestMessage::ImageGeneration { .. }) => (),
-            (ModelCategory::Speech, RequestMessage::SpeechGeneration { .. }) => (),
+            (
+                ModelCategory::Speech,
+                RequestMessage::SpeechGeneration { .. }
+                | RequestMessage::SpeechGenerationWithOptions { .. },
+            ) => (),
             (ModelCategory::Audio, RequestMessage::AudioTranscription { .. }) => (),
             (ModelCategory::Animation, RequestMessage::Animation { .. }) => (),
             (
@@ -312,6 +317,12 @@ impl Engine {
             RequestMessage::AudioTranscription { ref language, .. } => language.clone(),
             _ => None,
         };
+        let speech_options = match request.messages {
+            RequestMessage::SpeechGenerationWithOptions { ref options, .. } => {
+                Some(options.clone())
+            }
+            _ => None,
+        };
         let videos = match request.messages {
             RequestMessage::MultimodalChat { ref videos, .. } => Some(videos.clone()),
             _ => None,
@@ -347,6 +358,7 @@ impl Engine {
         let seq_step_type = match &request.messages {
             RequestMessage::ImageGeneration { .. }
             | RequestMessage::SpeechGeneration { .. }
+            | RequestMessage::SpeechGenerationWithOptions { .. }
             | RequestMessage::AudioTranscription { .. }
             | RequestMessage::Animation { .. }
             | RequestMessage::Embedding { .. }
@@ -445,7 +457,10 @@ impl Engine {
                 (handle_seq_error!(prompt, request.response), text)
             }
             RequestMessage::ImageGeneration { prompt, .. }
-            | RequestMessage::SpeechGeneration { prompt } => (vec![u32::MAX], prompt),
+            | RequestMessage::SpeechGeneration { prompt }
+            | RequestMessage::SpeechGenerationWithOptions { prompt, .. } => {
+                (vec![u32::MAX], prompt)
+            }
             RequestMessage::Animation { .. } | RequestMessage::AudioTranscription { .. } => {
                 (vec![u32::MAX], String::new())
             }
@@ -883,6 +898,9 @@ impl Engine {
             }
             if asr_language.is_some() {
                 seq.set_asr_language(asr_language.clone());
+            }
+            if speech_options.is_some() {
+                seq.set_speech_options(speech_options.clone());
             }
 
             // Only "track" a new sequence if it is a traditional one

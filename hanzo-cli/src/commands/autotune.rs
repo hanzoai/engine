@@ -583,8 +583,19 @@ fn extract_model_probe_fields(mt: &ModelType) -> (String, bool, Option<String>) 
                 .clone()
                 .or_else(|| quantization.quant.clone()),
         ),
+        ModelType::Speech {
+            model,
+            device,
+            quantization,
+        } => (
+            model.model_id.clone(),
+            device.cpu,
+            quantization
+                .in_situ_quant
+                .clone()
+                .or_else(|| quantization.quant.clone()),
+        ),
         ModelType::Diffusion { model, device, .. }
-        | ModelType::Speech { model, device, .. }
         | ModelType::Embedding { model, device, .. } => (model.model_id.clone(), device.cpu, None),
         ModelType::Animation {
             model_id, device, ..

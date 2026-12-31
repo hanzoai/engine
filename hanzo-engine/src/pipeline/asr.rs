@@ -16,7 +16,9 @@ use super::{
 use crate::device_map::{self, DeviceMapper};
 use crate::prefix_cacher::PrefixCacheManagerV2;
 use crate::sequence::Sequence;
-use crate::speech_models::{AsrLoaderType, Qwen3AsrConfig, Qwen3AsrPipeline};
+use crate::speech_models::{
+    utils::ImmediateIsqGuard, AsrLoaderType, Qwen3AsrConfig, Qwen3AsrPipeline,
+};
 use crate::utils::progress::ProgressScopeGuard;
 use crate::utils::tokens::get_token;
 use crate::utils::varbuilder_utils::{from_mmaped_safetensors, DeviceForLoadTensor};
@@ -28,6 +30,7 @@ use anyhow::Result;
 use hanzo_audio::AudioInput;
 use hanzo_ml::{Device, Tensor};
 use hanzo_quant::IsqType;
+use regex::Regex;
 use hf_hub::{api::sync::ApiBuilder, Repo, RepoType};
 use indexmap::IndexMap;
 use rand_isaac::Isaac64Rng;
@@ -247,6 +250,16 @@ impl Loader for AsrLoader {
             anyhow::bail!("no `.safetensors` weights found for `{}`", self.model_id);
         }
         let config = api_get_file!(api, "config.json", model_id, &revision);
+        for tok_file in [
+            "tokenizer.json",
+            "vocab.json",
+            "merges.txt",
+            "tokenizer_config.json",
+        ] {
+            if files.iter().any(|f| f == tok_file) {
+                let _ = api_get_file!(api, tok_file, model_id, &revision);
+            }
+        }
         // The tokenizer files (tokenizer.json or vocab.json+merges.txt) sit next to config.json.
         let tokenizer_dir = config.parent().unwrap().to_path_buf();
 
@@ -287,9 +300,6 @@ impl Loader for AsrLoader {
         if matches!(mapper, DeviceMapSetting::Map(_)) {
             anyhow::bail!("Device mapping is not supported for ASR models.")
         }
-        if in_situ_quant.is_some() {
-            anyhow::bail!("ISQ is not supported for ASR models.")
-        }
         if paged_attn_config.is_some() {
             tracing::warn!("PagedAttention is not supported for ASR models, disabling it.");
         }
@@ -300,6 +310,10 @@ impl Loader for AsrLoader {
         let dtype = mapper.get_min_dtype(dtype)?;
 
         let cfg: Qwen3AsrConfig = serde_json::from_str(&std::fs::read_to_string(&paths.config)?)?;
+        let _isq_guard = ImmediateIsqGuard::new(
+            in_situ_quant,
+            vec![Regex::new(r"^thinker\.model\.layers\.")?],
+        );
         let vb = from_mmaped_safetensors(
             paths.weights.clone(),
             Vec::new(),
@@ -319,16 +333,16 @@ impl Loader for AsrLoader {
             pipeline,
             tokenizer,
             metadata: Arc::new(GeneralMetadata {
-                max_seq_len: 1024,
+                max_seq_len: cfg.text_config.max_position_embeddings.max(2048),
                 llg_factory: None,
                 is_xlora: false,
                 no_prefix_cache: false,
-                num_hidden_layers: 1, // Only used for caching, which ASR does not do.
+                num_hidden_layers: cfg.text_config.num_hidden_layers,
                 eos_tok: vec![],
                 kind: ModelKind::Normal,
-                no_kv_cache: true,
+                no_kv_cache: false,
                 activation_dtype: dtype,
-                sliding_window: None,
+                sliding_window: cfg.text_config.sliding_window,
                 cache_config: None,
                 cache_engine: None,
                 model_metadata: None,
@@ -364,8 +378,9 @@ impl PreProcessingMixin for AsrPipeline {
 }
 
 impl IsqPipelineMixin for AsrPipeline {
-    fn re_isq_model(&mut self, _dtype: IsqType) -> Result<()> {
-        anyhow::bail!("ASR models do not support ISQ.")
+    fn re_isq_model(&mut self, dtype: IsqType) -> Result<()> {
+        self.pipeline.re_isq(dtype)?;
+        Ok(())
     }
 }
 

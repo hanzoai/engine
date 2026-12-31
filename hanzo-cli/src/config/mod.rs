@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use crate::args::{
     AdapterOptions, CacheOptions, DeviceOptions, FormatOptions, GlobalOptions, ModelSourceOptions,
     ModelType, MultimodalOptions, PagedAttentionOptions, QuantizationOptions, RuntimeOptions,
-    SandboxOptions, ServerOptions,
+    SandboxOptions, ServerOptions, SpeechSourceOptions,
 };
 use hanzo_engine::{ModelDType, NormalLoaderType, TokenSource};
 
@@ -96,7 +96,9 @@ pub struct ModelEntry {
     #[serde(default)]
     pub tokenizer: Option<PathBuf>,
     #[serde(default)]
-    pub arch: Option<NormalLoaderType>,
+    pub arch: Option<String>,
+    #[serde(default)]
+    pub dac_model_id: Option<String>,
     #[serde(default)]
     pub dtype: ModelDType,
     #[serde(default)]
@@ -230,18 +232,38 @@ impl DeviceOptionsToml {
 }
 
 impl ModelEntry {
-    pub fn to_model_type(&self, cpu: bool) -> ModelType {
-        let model = ModelSourceOptions {
-            model_id: self.model_id.clone(),
-            tokenizer: self.tokenizer.clone(),
-            arch: self.arch.clone(),
-            dtype: self.dtype,
-        };
-
+    pub fn to_model_type(&self, cpu: bool) -> Result<ModelType> {
         let device = self.device.to_device_options(cpu);
         let cache = CacheOptions::default();
 
-        match self.kind {
+        if matches!(self.kind, ModelKind::Speech) {
+            let model = SpeechSourceOptions {
+                model_id: self.model_id.clone(),
+                tokenizer: self.tokenizer.clone(),
+                arch: self.arch.clone(),
+                dac_model_id: self.dac_model_id.clone(),
+                dtype: self.dtype,
+            };
+            return Ok(ModelType::Speech {
+                model,
+                quantization: self.quantization.clone(),
+                device,
+            });
+        }
+
+        let parsed_arch = self
+            .arch
+            .as_deref()
+            .map(|a| a.parse::<NormalLoaderType>().map_err(anyhow::Error::msg))
+            .transpose()?;
+        let model = ModelSourceOptions {
+            model_id: self.model_id.clone(),
+            tokenizer: self.tokenizer.clone(),
+            arch: parsed_arch,
+            dtype: self.dtype,
+        };
+
+        Ok(match self.kind {
             ModelKind::Auto => ModelType::Auto {
                 model,
                 format: self.format.clone(),
@@ -269,7 +291,7 @@ impl ModelEntry {
                 multimodal: self.multimodal.clone(),
             },
             ModelKind::Diffusion => ModelType::Diffusion { model, device },
-            ModelKind::Speech => ModelType::Speech { model, device },
+            ModelKind::Speech => unreachable!(),
             ModelKind::Embedding => ModelType::Embedding {
                 model,
                 format: self.format.clone(),
@@ -277,7 +299,7 @@ impl ModelEntry {
                 device,
                 cache,
             },
-        }
+        })
     }
 }
 
@@ -352,6 +374,31 @@ format = { format = "gguf", quantized_file = "Zen7-Mini-35B-A3B-PQ2_0.gguf;Zen7-
         );
         assert!(cfg.models[1].adapter.xlora_order.is_none());
         assert!(!cfg.kai.is_enabled());
+    }
+
+    #[test]
+    fn speech_toml_entry_supports_qwen3_tts_arch() {
+        let toml_text = r#"
+command = "serve"
+
+[[models]]
+kind = "speech"
+alias = "qwen3-tts"
+model_id = "Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice"
+arch = "qwen3_tts"
+"#;
+        let parsed: CliConfig = toml::from_str(toml_text).expect("TOML must parse");
+        validate_config(&parsed).expect("speech config must validate");
+        let CliConfig::Serve(cfg) = parsed else {
+            panic!("expected serve config");
+        };
+        let mt = cfg.models[0].to_model_type(true).unwrap();
+        match mt {
+            ModelType::Speech { model, .. } => {
+                assert_eq!(model.arch.as_deref(), Some("qwen3_tts"));
+            }
+            _ => panic!("expected ModelType::Speech"),
+        }
     }
 
     #[test]

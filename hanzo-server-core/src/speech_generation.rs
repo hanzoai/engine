@@ -4,14 +4,15 @@ use std::{error::Error, sync::Arc};
 
 use anyhow::Result;
 use axum::{
-    body::Bytes,
+    body::{Body, Bytes},
     extract::{Json, State},
     http::{self, HeaderMap, HeaderValue, StatusCode},
     response::IntoResponse,
 };
+use futures::stream;
 use hanzo_engine::{
-    speech_utils::{self, Sample},
-    Constraint, Hanzo, NormalRequest, Request, RequestMessage, Response, SamplingParams,
+    speech_utils, Constraint, Hanzo, NormalRequest, Request, RequestMessage, Response,
+    SamplingParams, SpeechSynthesisOptions,
 };
 use tokio::sync::mpsc::{Receiver, Sender};
 
@@ -57,22 +58,41 @@ pub fn parse_request(
     oairequest: SpeechGenerationRequest,
     state: Arc<Hanzo>,
     tx: Sender<Response>,
-) -> Result<(Request, AudioResponseFormat)> {
+) -> Result<(Request, AudioResponseFormat, bool)> {
     let repr = serde_json::to_string(&oairequest).expect("Serialization of request failed.");
     Hanzo::maybe_log_request(state.clone(), repr);
 
     // Validate that the requested model matches the loaded model
     validate_model_name(&oairequest.model, state.clone())?;
 
+    let is_streaming = oairequest.stream.unwrap_or(false);
+    let has_options = oairequest.voice.is_some()
+        || oairequest.language.is_some()
+        || oairequest.instructions.is_some()
+        || oairequest.speaker_embedding.is_some();
+    let messages = if has_options {
+        RequestMessage::SpeechGenerationWithOptions {
+            prompt: oairequest.input,
+            options: SpeechSynthesisOptions {
+                voice: oairequest.voice,
+                language: oairequest.language,
+                instructions: oairequest.instructions,
+                speaker_embedding: oairequest.speaker_embedding,
+            },
+        }
+    } else {
+        RequestMessage::SpeechGeneration {
+            prompt: oairequest.input,
+        }
+    };
+
     let request = Request::Normal(Box::new(NormalRequest {
         id: state.next_request_id(),
-        messages: RequestMessage::SpeechGeneration {
-            prompt: oairequest.input,
-        },
+        messages,
         sampling_params: SamplingParams::deterministic(),
         response: tx,
         return_logprobs: false,
-        is_streaming: false,
+        is_streaming,
         suffix: None,
         constraint: Constraint::None,
         tool_choice: None,
@@ -105,7 +125,7 @@ pub fn parse_request(
         inference_policy: None,
     }));
 
-    Ok((request, oairequest.response_format))
+    Ok((request, oairequest.response_format, is_streaming))
 }
 
 /// Speech generation endpoint handler.
@@ -122,10 +142,11 @@ pub async fn speech_generation(
 ) -> SpeechGenerationResponder {
     let (tx, mut rx) = create_response_channel(None);
 
-    let (request, response_format) = match parse_request(oairequest, state.clone(), tx) {
-        Ok(x) => x,
-        Err(e) => return handle_error(state, e.into()),
-    };
+    let (request, response_format, is_streaming) =
+        match parse_request(oairequest, state.clone(), tx) {
+            Ok(x) => x,
+            Err(e) => return handle_error(state, e.into()),
+        };
 
     // Validate response format here
     if !matches!(
@@ -141,7 +162,117 @@ pub async fn speech_generation(
         return handle_error(state, e.into());
     }
 
-    process_non_streaming_response(&mut rx, state, response_format).await
+    if is_streaming {
+        process_streaming_response(rx, state, response_format).await
+    } else {
+        process_non_streaming_response(&mut rx, state, response_format).await
+    }
+}
+
+fn encode_chunk_bytes(
+    response_format: AudioResponseFormat,
+    pcm: &[f32],
+    rate: usize,
+    channels: usize,
+    include_header: bool,
+) -> Bytes {
+    let mut buf = Vec::with_capacity(
+        if include_header { 44 } else { 0 } + pcm.len() * std::mem::size_of::<i16>(),
+    );
+    if include_header && matches!(response_format, AudioResponseFormat::Wav) {
+        let _ = speech_utils::write_streaming_wav_header(&mut buf, rate as u32, channels as u16);
+    }
+    buf.extend_from_slice(&speech_utils::encode_s16le_pcm(pcm));
+    Bytes::from(buf)
+}
+
+async fn process_streaming_response(
+    mut rx: Receiver<Response>,
+    state: SharedState,
+    response_format: AudioResponseFormat,
+) -> SpeechGenerationResponder {
+    let first = match rx.recv().await {
+        Some(r) => r,
+        None => {
+            return handle_error(
+                state,
+                anyhow::anyhow!("Speech stream closed before emitting audio").into(),
+            )
+        }
+    };
+
+    let (first_pcm, rate, channels, first_final) = match first {
+        Response::SpeechChunk {
+            pcm,
+            rate,
+            channels,
+            is_final,
+        } => (pcm, rate, channels, is_final),
+        Response::Speech {
+            pcm,
+            rate,
+            channels,
+        } => (pcm, rate, channels, true),
+        Response::InternalError(e) => {
+            Hanzo::maybe_log_error(state, &*e);
+            return SpeechGenerationResponder::InternalError(e);
+        }
+        Response::ValidationError(e) => return SpeechGenerationResponder::ValidationError(e),
+        Response::ModelError(m, _) | Response::CompletionModelError(m, _) => {
+            let e = anyhow::Error::msg(m);
+            Hanzo::maybe_log_error(state, &*e);
+            return SpeechGenerationResponder::InternalError(e.into());
+        }
+        _ => {
+            return handle_error(
+                state,
+                anyhow::anyhow!("Unexpected response while streaming speech").into(),
+            )
+        }
+    };
+
+    let content_type = response_format.audio_content_type(rate, channels, "s16le");
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        http::header::CONTENT_TYPE,
+        HeaderValue::from_str(&content_type).unwrap(),
+    );
+    headers.insert(
+        http::header::CACHE_CONTROL,
+        HeaderValue::from_static("no-cache"),
+    );
+
+    let first_bytes = encode_chunk_bytes(response_format, &first_pcm, rate, channels, true);
+    let body_stream = stream::unfold(
+        (rx, Some(first_bytes), first_final),
+        move |(mut rx, pending, done)| async move {
+            if let Some(chunk) = pending {
+                return Some((Ok::<Bytes, std::io::Error>(chunk), (rx, None, done)));
+            }
+            if done {
+                return None;
+            }
+            while let Some(resp) = rx.recv().await {
+                if let Response::SpeechChunk {
+                    pcm,
+                    rate,
+                    channels,
+                    is_final,
+                } = resp
+                {
+                    let bytes =
+                        encode_chunk_bytes(response_format, &pcm, rate, channels, false);
+                    if !bytes.is_empty() || is_final {
+                        return Some((Ok(bytes), (rx, None, is_final)));
+                    }
+                }
+            }
+            None
+        },
+    );
+
+    let body = Body::from_stream(body_stream);
+    SpeechGenerationResponder::RawResponse((StatusCode::OK, headers, body).into_response())
 }
 
 /// Helper function to handle speech generation errors and logging them.
@@ -208,14 +339,7 @@ pub fn match_responses(
             );
 
             let encoded = match response_format {
-                AudioResponseFormat::Pcm => {
-                    let samples: &[f32] = &pcm;
-                    let mut buf = Vec::with_capacity(samples.len() * std::mem::size_of::<i64>());
-                    for &sample in samples {
-                        buf.extend_from_slice(&sample.to_i16().to_le_bytes());
-                    }
-                    buf
-                }
+                AudioResponseFormat::Pcm => speech_utils::encode_s16le_pcm(&pcm),
                 AudioResponseFormat::Wav => {
                     // Write WAV data into an in-memory buffer
                     let mut buf = Vec::new();
@@ -230,6 +354,7 @@ pub fn match_responses(
 
             SpeechGenerationResponder::RawResponse((StatusCode::OK, headers, bytes).into_response())
         }
+        Response::SpeechChunk { .. } => unreachable!(),
         Response::Frames { .. } => unreachable!(),
         Response::Transcription { .. } => unreachable!(),
         Response::Raw { .. } => unreachable!(),
@@ -237,5 +362,41 @@ pub fn match_responses(
         Response::AgenticToolCallProgress { .. } => unreachable!(),
         Response::AgenticToolApprovalRequired { .. } => unreachable!(),
         Response::File(_) => unreachable!(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn speech_generation_request_parses_options_and_stream() {
+        let json = r#"{
+            "model": "Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice",
+            "input": "Hello world",
+            "response_format": "pcm",
+            "voice": "vivian",
+            "language": "en",
+            "instructions": "warm and clear",
+            "stream": true
+        }"#;
+        let req: SpeechGenerationRequest = serde_json::from_str(json).unwrap();
+        assert_eq!(req.voice.as_deref(), Some("vivian"));
+        assert_eq!(req.language.as_deref(), Some("en"));
+        assert_eq!(req.instructions.as_deref(), Some("warm and clear"));
+        assert_eq!(req.stream, Some(true));
+        assert!(matches!(req.response_format, AudioResponseFormat::Pcm));
+    }
+
+    #[test]
+    fn streaming_chunk_encoding_writes_exact_pcm_and_wav_header() {
+        let pcm = vec![0.0f32, 0.5, -0.5, 1.0];
+        let raw_bytes = encode_chunk_bytes(AudioResponseFormat::Pcm, &pcm, 24_000, 1, false);
+        assert_eq!(raw_bytes.len(), pcm.len() * std::mem::size_of::<i16>());
+
+        let wav_first = encode_chunk_bytes(AudioResponseFormat::Wav, &pcm, 24_000, 1, true);
+        assert_eq!(wav_first.len(), 44 + pcm.len() * 2);
+        assert_eq!(&wav_first[0..4], b"RIFF");
+        assert_eq!(&wav_first[8..12], b"WAVE");
     }
 }

@@ -1111,9 +1111,10 @@ fn extract_model_forward_args(model_type: &ModelType) -> (String, String, Vec<St
             }
             model.model_id.clone()
         }
-        ModelType::Diffusion { model, .. }
-        | ModelType::Speech { model, .. }
-        | ModelType::Embedding { model, .. } => model.model_id.clone(),
+        ModelType::Diffusion { model, .. } | ModelType::Embedding { model, .. } => {
+            model.model_id.clone()
+        }
+        ModelType::Speech { model, .. } => model.model_id.clone(),
         ModelType::Animation { model_id, .. } => model_id.clone(),
     };
     (model_id, kind, forwarded)

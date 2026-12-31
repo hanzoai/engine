@@ -383,6 +383,7 @@ async fn process_embedding_response(
             | Response::CompletionModelError(_, _)
             | Response::ImageGeneration(_)
             | Response::Speech { .. }
+            | Response::SpeechChunk { .. }
             | Response::Frames { .. }
             | Response::Transcription { .. }
             | Response::Raw { .. }

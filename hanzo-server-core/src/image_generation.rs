@@ -178,7 +178,7 @@ pub fn match_responses(state: SharedState, response: Response) -> ImageGeneratio
         Response::Chunk(_) => unreachable!(),
         Response::Done(_) => unreachable!(),
         Response::ModelError(_, _) => unreachable!(),
-        Response::Speech { .. } => unreachable!(),
+        Response::Speech { .. } | Response::SpeechChunk { .. } => unreachable!(),
         Response::Frames { .. } => unreachable!(),
         Response::Transcription { .. } => unreachable!(),
         Response::Raw { .. } => unreachable!(),

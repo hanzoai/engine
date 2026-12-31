@@ -1,11 +1,13 @@
 #![allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
 
+use std::sync::Arc;
+
 use hanzo_ml::{DType, Device, Module, Result, Tensor};
-use hanzo_nn::{Conv2d, Conv2dConfig, LayerNorm, Linear};
-use hanzo_quant::ShardedVarBuilder;
+use hanzo_nn::{Conv2d, Conv2dConfig, LayerNorm};
+use hanzo_quant::{linear, linear_no_bias, QuantMethod, ShardedVarBuilder};
 
 use crate::attention::{AttentionMask, Sdpa, SdpaParams};
-use crate::layers::{conv2d, layer_norm, linear, linear_no_bias, Activation};
+use crate::layers::{conv2d, layer_norm, Activation};
 
 use super::config::AudioEncoderConfig;
 
@@ -42,10 +44,10 @@ fn sinusoidal_embedding(
 }
 
 struct EncoderAttention {
-    q_proj: Linear,
-    k_proj: Linear,
-    v_proj: Linear,
-    out_proj: Linear,
+    q_proj: Arc<dyn QuantMethod>,
+    k_proj: Arc<dyn QuantMethod>,
+    v_proj: Arc<dyn QuantMethod>,
+    out_proj: Arc<dyn QuantMethod>,
     num_heads: usize,
     head_dim: usize,
     sdpa_params: SdpaParams,
@@ -56,10 +58,10 @@ impl EncoderAttention {
         let dim = cfg.d_model;
         let head_dim = cfg.head_dim();
         // AuT self-attention projections all carry bias.
-        let q_proj = linear(dim, dim, vb.pp("q_proj"))?;
-        let k_proj = linear(dim, dim, vb.pp("k_proj"))?;
-        let v_proj = linear(dim, dim, vb.pp("v_proj"))?;
-        let out_proj = linear(dim, dim, vb.pp("out_proj"))?;
+        let q_proj = linear(dim, dim, &None, vb.pp("q_proj"))?;
+        let k_proj = linear(dim, dim, &None, vb.pp("k_proj"))?;
+        let v_proj = linear(dim, dim, &None, vb.pp("v_proj"))?;
+        let out_proj = linear(dim, dim, &None, vb.pp("out_proj"))?;
         Ok(Self {
             q_proj,
             k_proj,
@@ -75,6 +77,15 @@ impl EncoderAttention {
                 sinks: None,
             },
         })
+    }
+
+    fn isq_layers(&mut self) -> Vec<&mut Arc<dyn QuantMethod>> {
+        vec![
+            &mut self.q_proj,
+            &mut self.k_proj,
+            &mut self.v_proj,
+            &mut self.out_proj,
+        ]
     }
 
     /// Bidirectional self-attention over `xs` `[B, T, d]`. Attention is global
@@ -109,15 +120,15 @@ impl EncoderAttention {
 }
 
 struct EncoderMlp {
-    fc1: Linear,
-    fc2: Linear,
+    fc1: Arc<dyn QuantMethod>,
+    fc2: Arc<dyn QuantMethod>,
     act: Activation,
 }
 
 impl EncoderMlp {
     fn new(cfg: &AudioEncoderConfig, vb: ShardedVarBuilder) -> Result<Self> {
-        let fc1 = linear(cfg.d_model, cfg.ffn_dim, vb.pp("fc1"))?;
-        let fc2 = linear(cfg.ffn_dim, cfg.d_model, vb.pp("fc2"))?;
+        let fc1 = linear(cfg.d_model, cfg.ffn_dim, &None, vb.pp("fc1"))?;
+        let fc2 = linear(cfg.ffn_dim, cfg.d_model, &None, vb.pp("fc2"))?;
         Ok(Self {
             fc1,
             fc2,
@@ -128,6 +139,10 @@ impl EncoderMlp {
     fn forward(&self, xs: &Tensor) -> Result<Tensor> {
         let xs = self.fc1.forward(xs)?.apply(&self.act)?;
         self.fc2.forward(&xs)
+    }
+
+    fn isq_layers(&mut self) -> Vec<&mut Arc<dyn QuantMethod>> {
+        vec![&mut self.fc1, &mut self.fc2]
     }
 }
 
@@ -162,6 +177,12 @@ impl EncoderLayer {
         let mlp_out = self.mlp.forward(&normed)?;
         residual + mlp_out
     }
+
+    fn isq_layers(&mut self) -> Vec<&mut Arc<dyn QuantMethod>> {
+        let mut out = self.self_attn.isq_layers();
+        out.extend(self.mlp.isq_layers());
+        out
+    }
 }
 
 /// Qwen3-ASR AuT audio encoder: chunked Conv2d stem (8x downsample) +
@@ -171,11 +192,11 @@ pub struct Qwen3AsrAudioEncoder {
     conv1: Conv2d,
     conv2: Conv2d,
     conv3: Conv2d,
-    conv_out: Linear,
+    conv_out: Arc<dyn QuantMethod>,
     layers: Vec<EncoderLayer>,
     ln_post: LayerNorm,
-    proj1: Linear,
-    proj2: Linear,
+    proj1: Arc<dyn QuantMethod>,
+    proj2: Arc<dyn QuantMethod>,
     pos_embed: Tensor,
     dtype: DType,
     /// Raw mel frames per conv chunk (`n_window * 2`).
@@ -222,11 +243,16 @@ impl Qwen3AsrAudioEncoder {
         }
 
         // Flattened conv-stem features -> d_model. `conv_out` ships no bias.
-        let conv_out = linear_no_bias(cfg.conv_feature_dim(), cfg.d_model, vb.pp("conv_out"))?;
+        let conv_out = linear_no_bias(
+            cfg.conv_feature_dim(),
+            cfg.d_model,
+            &None,
+            vb.pp("conv_out"),
+        )?;
 
         let ln_post = layer_norm(cfg.d_model, 1e-5, vb.pp("ln_post"))?;
-        let proj1 = linear(cfg.d_model, cfg.d_model, vb.pp("proj1"))?;
-        let proj2 = linear(cfg.d_model, cfg.output_dim, vb.pp("proj2"))?;
+        let proj1 = linear(cfg.d_model, cfg.d_model, &None, vb.pp("proj1"))?;
+        let proj2 = linear(cfg.d_model, cfg.output_dim, &None, vb.pp("proj2"))?;
 
         let pos_embed =
             sinusoidal_embedding(cfg.max_audio_positions(), cfg.d_model, &device, dtype)?;
@@ -340,5 +366,13 @@ impl Qwen3AsrAudioEncoder {
         let hidden = self.ln_post.forward(&hidden)?;
         let hidden = self.proj1.forward(&hidden)?.gelu_erf()?;
         self.proj2.forward(&hidden)
+    }
+
+    pub fn isq_layers(&mut self) -> Vec<&mut Arc<dyn QuantMethod>> {
+        let mut out = vec![&mut self.conv_out, &mut self.proj1, &mut self.proj2];
+        for layer in &mut self.layers {
+            out.extend(layer.isq_layers());
+        }
+        out
     }
 }

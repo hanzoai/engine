@@ -26,6 +26,31 @@ pub struct ModelSourceOptions {
     pub dtype: ModelDType,
 }
 
+/// Speech or ASR model source options
+#[derive(Args, Clone, Deserialize)]
+pub struct SpeechSourceOptions {
+    /// HuggingFace model ID or local path to model directory
+    #[arg(short = 'm', long)]
+    pub model_id: String,
+
+    /// Path to local tokenizer.json file
+    #[arg(short = 't', long)]
+    pub tokenizer: Option<PathBuf>,
+
+    /// Speech or ASR architecture (e.g. `qwen3_tts`, `dia`, `ace_step`, `qwen3_asr`; auto-detected if omitted)
+    #[arg(short = 'a', long)]
+    pub arch: Option<String>,
+
+    /// Optional DAC model ID (used by architectures like Dia whose DAC weights live in another repo)
+    #[arg(long)]
+    pub dac_model_id: Option<String>,
+
+    /// Model data type
+    #[arg(long, default_value = "auto", value_parser = parse_dtype)]
+    #[serde(default)]
+    pub dtype: ModelDType,
+}
+
 /// Format options for model loading
 #[derive(Args, Clone, Default, Deserialize)]
 pub struct FormatOptions {

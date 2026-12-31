@@ -31,13 +31,16 @@ mod encoder;
 mod pipeline;
 
 use hanzo_ml::{Result, Tensor};
-use hanzo_quant::ShardedVarBuilder;
+use hanzo_quant::{IsqType, ShardedVarBuilder};
 
 pub use audio::Qwen3AsrAudioProcessor;
 pub use config::{AudioEncoderConfig, Qwen3AsrConfig, TextDecoderConfig};
 use decoder::Qwen3AsrTextDecoder;
 use encoder::Qwen3AsrAudioEncoder;
-pub use pipeline::Qwen3AsrPipeline;
+pub use pipeline::{normalize_asr_language, Qwen3AsrPipeline};
+
+use crate::pipeline::KvCache;
+use crate::speech_models::utils::apply_isq_to_layers;
 
 const AUDIO_TOWER_PREFIX: &str = "thinker.audio_tower";
 const TEXT_MODEL_PREFIX: &str = "thinker.model";
@@ -116,5 +119,40 @@ impl Qwen3AsrModel {
     ) -> Result<Tensor> {
         let input_embeds = self.embed_and_merge(input_ids, audio_embeds)?;
         self.decoder.forward_embeds(&input_embeds, positions)
+    }
+
+    pub fn new_kv_caches(&self, max_seq_len: usize, initial_capacity: usize) -> Vec<KvCache> {
+        self.decoder.new_kv_caches(max_seq_len, initial_capacity)
+    }
+
+    /// Prefill prompt + spliced audio features into per-layer `KvCache`s and emit last-token logits.
+    pub fn prefill_with_audio(
+        &self,
+        input_ids: &Tensor,
+        audio_embeds: Option<&Tensor>,
+        caches: &mut [KvCache],
+    ) -> Result<Tensor> {
+        let input_embeds = self.embed_and_merge(input_ids, audio_embeds)?;
+        self.decoder
+            .forward_embeds_with_cache(&input_embeds, 0, caches, true)
+    }
+
+    /// Incremental 1-token (or chunk) forward reusing per-layer `KvCache`s.
+    pub fn forward_embeds_step(
+        &self,
+        input_ids: &Tensor,
+        caches: &mut [KvCache],
+    ) -> Result<Tensor> {
+        let seqlen_offset = caches.first().map_or(0, KvCache::current_seq_len);
+        let input_embeds = self.decoder.embed_tokens(input_ids)?;
+        self.decoder
+            .forward_embeds_with_cache(&input_embeds, seqlen_offset, caches, true)
+    }
+
+    pub fn re_isq(&mut self, isq: IsqType) -> Result<usize> {
+        let device = self.decoder.device().clone();
+        let mut layers = self.encoder.isq_layers();
+        layers.extend(self.decoder.isq_layers());
+        apply_isq_to_layers(layers, isq, &device)
     }
 }

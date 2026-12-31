@@ -1151,18 +1151,35 @@ impl AudioResponseFormat {
 #[derive(Debug, Clone, Deserialize, Serialize, ToSchema)]
 pub struct SpeechGenerationRequest {
     /// The TTS model to use for audio generation.
-    #[schema(example = "nari-labs/Dia-1.6B")]
+    #[schema(example = "Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice")]
     #[serde(default = "default_model")]
     pub model: String,
     /// The text content to convert to speech.
     #[schema(
-        example = "[S1] Dia is an open weights text to dialogue model. [S2] You get full control over scripts and voices. [S1] Wow. Amazing. (laughs) [S2] Try it now on Git hub or Hugging Face."
+        example = "[S1] Dia is an open weights text to dialogue model. [S2] You get full control over scripts and voices."
     )]
     pub input: String,
-    // `voice` and `instructions` are ignored.
-    /// The desired audio format for the generated speech.
-    #[schema(example = "mp3")]
+    /// The desired audio format for the generated speech (`wav` or `pcm`).
+    #[schema(example = "wav")]
     pub response_format: AudioResponseFormat,
+    /// Speaker/voice preset name (e.g. `vivian`, `ryan` on Qwen3-TTS CustomVoice, or numeric speaker id).
+    #[serde(default)]
+    pub voice: Option<String>,
+    /// Optional style/emotion/prosody instruction prompt.
+    #[serde(default)]
+    pub instructions: Option<String>,
+    /// Optional output language hint (e.g. `English`, `Chinese`, `en`).
+    #[serde(default)]
+    pub language: Option<String>,
+    /// Optional raw speaker embedding vector for voice cloning checkpoints.
+    #[serde(default)]
+    pub speaker_embedding: Option<Vec<f32>>,
+    /// Stream incremental PCM/WAV audio chunks as they are synthesized.
+    #[serde(default)]
+    pub stream: Option<bool>,
+    /// Optional speaking rate hint (reserved for adapters that expose speed control).
+    #[serde(default)]
+    pub speed: Option<f32>,
 }
 
 /// Text/tag/lyric prompt -> generated music (e.g. ACE-Step). Clip length and sampler

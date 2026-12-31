@@ -16,6 +16,7 @@
 //!   - Unverified and held checkpoints (including `zen-scribe`, `zen-vl-*`, `zen-omni*`,
 //!     `zen-foley`, `zen-voyager`, `zen-nano-0.6b`, `zen5-max`) are excluded.
 
+pub mod speech_catalog;
 mod table;
 #[cfg(test)]
 mod tests;
