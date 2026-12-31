@@ -283,9 +283,7 @@ impl LoopConfig {
             pr.validate()?;
         }
         if let Some(ref sc) = self.slots {
-            if sc.enabled {
-                sc.validate_with_max_passes(MAX_LOOP_PASSES)?;
-            }
+            sc.validate_with_max_passes(MAX_LOOP_PASSES)?;
         }
         Ok(())
     }
@@ -2612,6 +2610,14 @@ pub(crate) mod tests {
         assert!(legacy_cfg.slots.is_none());
         assert!(legacy_cfg.check(&shape).is_ok());
 
+        // Unknown fields inside `slots` block must be rejected fail-closed (deny_unknown_fields)
+        let mut unknown_slot_field_json = legacy_json.clone();
+        unknown_slot_field_json["slots"] = serde_json::json!({
+            "enabled": false,
+            "unknown_key": 42
+        });
+        assert!(serde_json::from_value::<LoopConfig>(unknown_slot_field_json).is_err());
+
         // Valid JSON with partial `slots` block populates defaults cleanly
         let mut with_slots_json = legacy_json;
         with_slots_json["slots"] = serde_json::json!({
@@ -2630,10 +2636,34 @@ pub(crate) mod tests {
         assert_eq!(parsed_slots.top_k, 128);
         assert!((parsed_slots.temperature - 0.8).abs() < 1e-6);
 
-        // Disabled slots config preserves legacy behavior
+        // Valid disabled slots config preserves legacy behavior
         let mut disabled_cfg = legacy_cfg.clone();
         disabled_cfg.slots = Some(SlotConfig::default());
         assert!(disabled_cfg.check(&shape).is_ok());
+
+        // Invalid slots config MUST fail closed even when enabled == false
+        for bad_disabled in [
+            SlotConfig {
+                enabled: false,
+                num_slots: 0,
+                ..Default::default()
+            },
+            SlotConfig {
+                enabled: false,
+                temperature: -1.0,
+                ..Default::default()
+            },
+            SlotConfig {
+                enabled: false,
+                phase1_passes: 5,
+                phase2_passes: 5,
+                ..Default::default()
+            },
+        ] {
+            let mut bad_cfg = legacy_cfg.clone();
+            bad_cfg.slots = Some(bad_disabled);
+            assert!(bad_cfg.check(&shape).is_err());
+        }
 
         // Fail-closed checks when enabled == true
         for bad_slots in [
