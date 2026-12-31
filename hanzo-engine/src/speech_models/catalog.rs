@@ -7,6 +7,7 @@ pub enum SpeechTask {
     Asr,
     Tts,
     Music,
+    FullDuplex,
 }
 
 /// Permissive SPDX open-source / open-weights license identifier.
@@ -70,7 +71,15 @@ pub struct SpeechCatalogEntry {
     pub quant_profile: SpeechQuantProfile,
 }
 
+impl SpeechCatalogEntry {
+    /// True when this model supports native bidirectional full-duplex audio I/O.
+    pub const fn is_full_duplex(&self) -> bool {
+        matches!(self.task, SpeechTask::FullDuplex)
+    }
+}
+
 const QWEN3_ISQ_SUPPORTED: &[IsqType] = &[IsqType::Q8_0, IsqType::Q6K, IsqType::Q4K];
+const OMNI_DUPLEX_ISQ_SUPPORTED: &[IsqType] = &[IsqType::Q8_0, IsqType::Q6K, IsqType::Q4K];
 const TINY_INT8_PROFILE: &[IsqType] = &[IsqType::Q8_0];
 const CHATTERBOX_ISQ_SUPPORTED: &[IsqType] = &[IsqType::Q8_0, IsqType::Q4K];
 
@@ -231,6 +240,45 @@ pub const SOTA_SPEECH_CATALOG: &[SpeechCatalogEntry] = &[
             recommended_isq: Some(IsqType::Q8_0),
             supported_isq: TINY_INT8_PROFILE,
             approx_footprint_mb: 640,
+        },
+    },
+    SpeechCatalogEntry {
+        id: "minicpm-o-5.5",
+        aliases: &["minicpmo5", "minicpm-o-5_5", "openbmb/minicpm-o-5_5"],
+        hf_repo: "openbmb/MiniCPM-o-5_5",
+        task: SpeechTask::FullDuplex,
+        arch: "minicpmo5",
+        backend: SpeechBackendKind::NativeCandleSafetensors,
+        license: SpeechLicense::Apache2,
+        sample_rate_hz: 24_000,
+        streaming_capable: true,
+        quant_profile: SpeechQuantProfile {
+            preferred_dtype: "bf16",
+            recommended_isq: Some(IsqType::Q4K),
+            supported_isq: OMNI_DUPLEX_ISQ_SUPPORTED,
+            approx_footprint_mb: 18_500,
+        },
+    },
+    SpeechCatalogEntry {
+        id: "qwen3-omni-30b-a3b-instruct",
+        aliases: &[
+            "qwen3-omni",
+            "qwen3_omni",
+            "qwen3_omni_moe",
+            "zen-omni-30b-instruct",
+        ],
+        hf_repo: "Qwen/Qwen3-Omni-30B-A3B-Instruct",
+        task: SpeechTask::FullDuplex,
+        arch: "qwen3_omni_moe",
+        backend: SpeechBackendKind::NativeCandleSafetensors,
+        license: SpeechLicense::Apache2,
+        sample_rate_hz: 24_000,
+        streaming_capable: true,
+        quant_profile: SpeechQuantProfile {
+            preferred_dtype: "bf16",
+            recommended_isq: Some(IsqType::Q4K),
+            supported_isq: OMNI_DUPLEX_ISQ_SUPPORTED,
+            approx_footprint_mb: 19_200,
         },
     },
 ];

@@ -395,6 +395,20 @@ impl SpeechBackend for CatalogSpeechAdapter {
             "tinyasr" => serde_json::from_str::<TinyAsrStreamConfig>(config_json)
                 .map(|_| ())
                 .map_err(|e| e.to_string()),
+            "minicpmo5" => {
+                serde_json::from_str::<crate::vision_models::minicpmo5::MiniCpmO5Config>(
+                    config_json,
+                )
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+            }
+            "qwen3_omni_moe" => {
+                serde_json::from_str::<crate::vision_models::qwen3_omni::Qwen3OmniConfig>(
+                    config_json,
+                )
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+            }
             _ => serde_json::from_str::<serde_json::Value>(config_json)
                 .map(|_| ())
                 .map_err(|e| e.to_string()),
@@ -419,6 +433,8 @@ mod tests {
             ("ResembleAI/chatterbox-turbo-ONNX", "MIT"),
             ("YatharthS/LuxTTS", "Apache-2.0"),
             ("nvidia/parakeet-tdt-0.6b-v3", "CC-BY-4.0"),
+            ("openbmb/MiniCPM-o-5_5", "Apache-2.0"),
+            ("Qwen/Qwen3-Omni-30B-A3B-Instruct", "Apache-2.0"),
         ];
         assert_eq!(SOTA_SPEECH_CATALOG.len(), expected.len());
         for (repo, spdx) in expected {
