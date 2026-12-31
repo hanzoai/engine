@@ -2461,7 +2461,7 @@ impl FinalHiddenExporter {
         };
         match pool {
             FinalHiddenPool::Mean => base,
-            FinalHiddenPool::Last => vec![seq_len.saturating_sub(1)],
+            FinalHiddenPool::Last => vec![*base.last().unwrap()],
             FinalHiddenPool::Tokens(k) => {
                 if base.len() <= k {
                     base
@@ -2564,6 +2564,11 @@ impl FinalHiddenExporter {
         let hidden_dim = self
             .hidden_dim
             .ok_or_else(|| anyhow::anyhow!("FAIL-CLOSED: missing hidden_dim"))?;
+
+        // Validate privacy BEFORE creating or writing any file on disk.
+        let labels_text = self.label_lines.join("\n") + "\n";
+        validate_privacy_text(&labels_text)?;
+
         fs::create_dir_all(&self.out_dir)?;
 
         let stacked = if self.row_chunks.len() == 1 {
@@ -2573,16 +2578,20 @@ impl FinalHiddenExporter {
         };
         let mut map: HashMap<String, Tensor> = HashMap::with_capacity(1);
         map.insert("hidden_states".to_string(), stacked.contiguous()?);
+
+        // Stage BOTH `.tmp` files first with RAII cleanup on any error before renaming either.
         let st_path = self.out_dir.join("hidden_states.safetensors");
         let st_tmp = self.out_dir.join("hidden_states.safetensors.tmp");
-        hanzo_ml::safetensors::save(&map, &st_tmp)?;
-        fs::rename(&st_tmp, &st_path)?;
-
-        let labels_text = self.label_lines.join("\n") + "\n";
-        validate_privacy_text(&labels_text)?;
         let labels_path = self.out_dir.join("labels.jsonl");
         let labels_tmp = self.out_dir.join("labels.jsonl.tmp");
+        let mut tmp_guard = TempFileGuard::new();
+        tmp_guard.track(st_tmp.clone());
+        tmp_guard.track(labels_tmp.clone());
+
+        hanzo_ml::safetensors::save(&map, &st_tmp)?;
         fs::write(&labels_tmp, &labels_text)?;
+
+        fs::rename(&st_tmp, &st_path)?;
         fs::rename(&labels_tmp, &labels_path)?;
 
         Ok((self.total_rows, hidden_dim, self.langs.len()))
@@ -16415,12 +16424,26 @@ mod tests {
             cfg.text().vocab_size,
         )?;
 
-        // 1. Fail-closed CLI & pool parsing checks
+        // 1. Fail-closed CLI & pool parsing checks + Last == Tokens(1) alignment
         assert_eq!(FinalHiddenPool::parse("mean")?, FinalHiddenPool::Mean);
         assert_eq!(FinalHiddenPool::parse("last")?, FinalHiddenPool::Last);
         assert_eq!(FinalHiddenPool::parse("tokens:4")?, FinalHiddenPool::Tokens(4));
         assert!(FinalHiddenPool::parse("tokens:0").is_err());
         assert!(FinalHiddenPool::parse("unknown").is_err());
+        // Prompt+completion rows (target_positions ending at seq_len - 2) align Last with Tokens(1).
+        assert_eq!(
+            FinalHiddenExporter::select_positions(10, &[6, 7, 8], FinalHiddenPool::Last),
+            FinalHiddenExporter::select_positions(10, &[6, 7, 8], FinalHiddenPool::Tokens(1)),
+        );
+        assert_eq!(
+            FinalHiddenExporter::select_positions(10, &[6, 7, 8], FinalHiddenPool::Last),
+            vec![8],
+        );
+        // Prompt-only rows (empty target_positions) still pool at final prompt token seq_len - 1.
+        assert_eq!(
+            FinalHiddenExporter::select_positions(10, &[], FinalHiddenPool::Last),
+            vec![9],
+        );
 
         let prompts_path = ckpt_dir.path().join("multilingual_prompts.jsonl");
         let prompts_jsonl = concat!(
