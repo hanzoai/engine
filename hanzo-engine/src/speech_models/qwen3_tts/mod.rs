@@ -17,8 +17,10 @@ mod talker;
 #[cfg(test)]
 mod tests;
 
-pub use config::{CodecConfig, Qwen3TtsConfig};
-pub use model::{ChunkedCodecStreamer, CodecDecoder, Qwen3TtsModel};
+pub use config::{
+    CodePredictorConfig, CodecConfig, CodecDecoderConfig, Qwen3TtsConfig, TalkerConfig,
+};
+pub use model::{ChunkedCodecStreamer, CodePredictor, CodecDecoder, Qwen3TtsModel, Talker};
 
 use crate::pipeline::KvCache;
 

@@ -17,9 +17,14 @@ use crate::prefix_cacher::PrefixCacheManagerV2;
 use crate::request::SpeechSynthesisOptions;
 use crate::sequence::Sequence;
 use crate::speech_models::{
-    qwen3_tts::Qwen3TtsGenerateOptions, utils::ImmediateIsqGuard, DiaConfig, DiaPipeline,
-    Qwen3TtsCodecConfig, Qwen3TtsConfig, Qwen3TtsPipeline, SpeechGenerationOutput,
-    SpeechLoaderType, ACE_STEP_SAMPLE_RATE,
+    llada3_live::{
+        resolve_component_subdirs, Llada3LiveModel, Llada3LivePaths, Llada3LiveTalkerConfig,
+        Llada3LiveThinkerRootConfig,
+    },
+    qwen3_tts::Qwen3TtsGenerateOptions,
+    utils::ImmediateIsqGuard,
+    DiaConfig, DiaPipeline, Qwen3TtsCodecConfig, Qwen3TtsConfig, Qwen3TtsPipeline,
+    SpeechGenerationOutput, SpeechLoaderType, ACE_STEP_SAMPLE_RATE,
 };
 use crate::utils::progress::ProgressScopeGuard;
 use crate::utils::varbuilder_utils::DeviceForLoadTensor;
@@ -51,6 +56,8 @@ pub struct SpeechModelPaths {
     codec_config: Option<PathBuf>,
     /// For qwen3_tts: the BPE tokenizer files (tokenizer.json or vocab.json+merges.txt dir).
     tokenizer_dir: Option<PathBuf>,
+    /// For llada3_live: resolved `thinker/` and `talker/` config + safetensors layout.
+    llada3_live: Option<Llada3LivePaths>,
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -62,6 +69,10 @@ enum SpeechModel {
     },
     AceStep {
         pipeline: AceStepPipeline,
+        tokenizer: Tokenizer,
+    },
+    Llada3Live {
+        model: Llada3LiveModel,
         tokenizer: Tokenizer,
     },
 }
@@ -269,11 +280,56 @@ impl Loader for SpeechLoader {
             let mut weights = Vec::new();
             let mut codec_config = None;
             let mut tokenizer_dir = None;
+            let mut llada3_live = None;
 
             // Dia/Qwen3Tts usually ship `model.safetensors`, or sharded root `*.safetensors`;
-            // ACE-Step ships four component checkpoints in sub-folders.
+            // ACE-Step and LLaDA3.0-Live ship component checkpoints in sub-folders.
             let mut repo_files: Option<Vec<String>> = None;
-            let config = if matches!(self.arch, SpeechLoaderType::AceStep) {
+            let config = if matches!(self.arch, SpeechLoaderType::Llada3Live) {
+                let api = ApiBuilder::new()
+                    .with_progress(!silent)
+                    .with_token(get_token(&token_source)?)
+                    .build()?;
+                let rev = revision.clone().unwrap_or_else(|| "main".to_string());
+                let api = api.repo(Repo::with_revision(
+                    self.model_id.to_string(),
+                    RepoType::Model,
+                    rev.clone(),
+                ));
+                let model_id = std::path::Path::new(&self.model_id);
+                let listed = api_dir_list!(api, &model_id, false, &rev).collect::<Vec<_>>();
+                let manifest = api_get_file!(api, "config.json", &model_id, &rev);
+                let (t_dir, k_dir) = resolve_component_subdirs(
+                    &std::fs::read_to_string(&manifest).unwrap_or_default(),
+                );
+                let collect = |prefix: &str| -> anyhow::Result<Vec<PathBuf>> {
+                    let p = format!("{prefix}/");
+                    let mut shards: Vec<&str> = listed
+                        .iter()
+                        .map(String::as_str)
+                        .filter(|f| f.starts_with(&p) && f.ends_with(".safetensors"))
+                        .collect();
+                    shards.sort_unstable();
+                    let mut out = Vec::with_capacity(shards.len());
+                    for s in shards {
+                        out.push(api_get_file!(api, s, &model_id, &rev));
+                    }
+                    Ok(out)
+                };
+                let thinker_cfg = api_get_file!(api, &format!("{t_dir}/config.json"), &model_id, &rev);
+                let talker_cfg = api_get_file!(api, &format!("{k_dir}/config.json"), &model_id, &rev);
+                let tok = api_get_file!(api, &format!("{k_dir}/tokenizer.json"), &model_id, &rev);
+                tokenizer_dir = Some(tok.parent().unwrap().to_path_buf());
+                let talker_w = collect(&k_dir)?;
+                llada3_live = Some(Llada3LivePaths {
+                    thinker_config: thinker_cfg,
+                    thinker_weights: collect(&t_dir)?,
+                    talker_config: talker_cfg,
+                    codec_weights: talker_w.clone(),
+                    talker_weights: talker_w,
+                });
+                manifest
+            } else if matches!(self.arch, SpeechLoaderType::AceStep) {
                 let api = ApiBuilder::new()
                     .with_progress(!silent)
                     .with_token(get_token(&token_source)?)
@@ -347,7 +403,7 @@ impl Loader for SpeechLoader {
             };
 
             match self.arch {
-                SpeechLoaderType::AceStep => {}
+                SpeechLoaderType::AceStep | SpeechLoaderType::Llada3Live => {}
                 SpeechLoaderType::Dia => {
                     // DAC model lives in a separate repo.
                     let api = ApiBuilder::new()
@@ -424,6 +480,7 @@ impl Loader for SpeechLoader {
                 config,
                 codec_config,
                 tokenizer_dir,
+                llada3_live,
             }))
         };
         self.load_model_from_path(
@@ -590,6 +647,34 @@ impl Loader for SpeechLoader {
                     tokenizer,
                 }
             }
+            SpeechLoaderType::Llada3Live => {
+                let lp = paths
+                    .llada3_live
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("llada3_live requires resolved component paths"))?;
+                let thinker_cfg: Llada3LiveThinkerRootConfig =
+                    serde_json::from_str(&std::fs::read_to_string(&lp.thinker_config)?)?;
+                let talker_cfg: Llada3LiveTalkerConfig =
+                    serde_json::from_str(&std::fs::read_to_string(&lp.talker_config)?)?;
+                let thinker_vb = load_component(lp.thinker_weights.clone(), dtype, |_| true)?;
+                let talker_vb = load_component(lp.talker_weights.clone(), dtype, |_| true)?;
+                let codec_vb =
+                    load_component(lp.codec_weights.clone(), hanzo_ml::DType::F32, |_| true)?;
+                let tokenizer = load_qwen3_tts_tokenizer(
+                    paths
+                        .tokenizer_dir
+                        .as_ref()
+                        .ok_or_else(|| anyhow::anyhow!("llada3_live requires a tokenizer"))?,
+                )?;
+                let model = Llada3LiveModel::new(
+                    &thinker_cfg,
+                    &talker_cfg,
+                    thinker_vb,
+                    talker_vb,
+                    codec_vb,
+                )?;
+                SpeechModel::Llada3Live { model, tokenizer }
+            }
         };
 
         Ok(Arc::new(Mutex::new(SpeechPipeline {
@@ -650,8 +735,12 @@ impl IsqPipelineMixin for SpeechPipeline {
                 pipeline.re_isq(dtype)?;
                 Ok(())
             }
+            SpeechModel::Llada3Live { model, .. } => {
+                model.re_isq(dtype)?;
+                Ok(())
+            }
             SpeechModel::Dia(_) | SpeechModel::AceStep { .. } => {
-                anyhow::bail!("ISQ is currently supported only for Qwen3-TTS speech models.")
+                anyhow::bail!("ISQ is currently supported only for Qwen3-TTS and LLaDA3.0-Live speech models.")
             }
         }
     }
@@ -679,6 +768,7 @@ impl MetadataMixin for SpeechPipeline {
             SpeechModel::Dia(m) => m.device().clone(),
             SpeechModel::Qwen3Tts { pipeline, .. } => pipeline.device().clone(),
             SpeechModel::AceStep { pipeline, .. } => pipeline.device().clone(),
+            SpeechModel::Llada3Live { model, .. } => model.device().clone(),
         }
     }
     fn get_metadata(&self) -> Arc<GeneralMetadata> {
@@ -838,6 +928,26 @@ impl Pipeline for SpeechPipeline {
                         rate: ACE_STEP_SAMPLE_RATE,
                         channels: chans,
                     };
+                    if let Some(ref tx) = item.stream_responder {
+                        emit_speech_chunk(
+                            tx,
+                            Response::SpeechChunk {
+                                pcm: out.pcm.clone(),
+                                rate: out.rate,
+                                channels: out.channels,
+                                is_final: true,
+                            },
+                        );
+                    }
+                    out
+                }
+                SpeechModel::Llada3Live { model, tokenizer } => {
+                    let opts = item.options.unwrap_or_default();
+                    let enc = tokenizer
+                        .encode_fast(prompt.as_str(), false)
+                        .map_err(hanzo_ml::Error::msg)?;
+                    let out =
+                        model.synthesize_text_ids(enc.get_ids(), &cfg, opts.voice.as_deref())?;
                     if let Some(ref tx) = item.stream_responder {
                         emit_speech_chunk(
                             tx,

@@ -2,6 +2,7 @@ pub mod backend;
 mod bs1770;
 pub mod catalog;
 mod dia;
+pub mod llada3_live;
 pub mod qwen3_asr;
 pub mod qwen3_tts;
 pub mod utils;
@@ -19,6 +20,11 @@ pub use catalog::{
     SpeechLicense, SpeechQuantProfile, SpeechTask, SOTA_SPEECH_CATALOG,
 };
 pub use dia::{DiaConfig, DiaPipeline};
+pub use llada3_live::{
+    DuplexControlToken, DuplexPhase, Llada3DuplexSession, Llada3LiveManifestConfig,
+    Llada3LiveModel, Llada3LiveTalkerConfig, Llada3LiveThinkerRootConfig, Llada3StepInput,
+    Llada3StepOutput,
+};
 pub use qwen3_asr::{Qwen3AsrConfig, Qwen3AsrModel, Qwen3AsrPipeline};
 pub use qwen3_tts::{CodecConfig as Qwen3TtsCodecConfig, Qwen3TtsConfig, Qwen3TtsPipeline};
 use serde::{Deserialize, Serialize};
@@ -90,6 +96,9 @@ pub enum SpeechLoaderType {
     /// ACE-Step: text/tag prompt -> song (UMT5 encoder + DiT flow-match + DCAE + vocoder).
     #[serde(rename = "ace_step")]
     AceStep,
+    /// `inclusionAI/LLaDA3.0-Live`: 400 ms TDM full-duplex speech-to-speech (Thinker + Talker + Code2Wav).
+    #[serde(rename = "llada3_live")]
+    Llada3Live,
 }
 
 impl std::fmt::Display for SpeechLoaderType {
@@ -98,6 +107,7 @@ impl std::fmt::Display for SpeechLoaderType {
             Self::Dia => f.write_str("dia"),
             Self::Qwen3Tts => f.write_str("qwen3_tts"),
             Self::AceStep => f.write_str("ace_step"),
+            Self::Llada3Live => f.write_str("llada3_live"),
         }
     }
 }
@@ -110,8 +120,11 @@ impl FromStr for SpeechLoaderType {
             "qwen3_tts" | "qwen3-tts" | "zen3_tts" | "zen3-tts" => Ok(Self::Qwen3Tts),
             "ace_step" | "ace-step" | "acestep" | "zen-musician" | "zen_musician"
             | "zen3-musician" => Ok(Self::AceStep),
+            "llada3_live" | "llada3-live" | "llada3.0-live" | "llada-live" => {
+                Ok(Self::Llada3Live)
+            }
             a => Err(format!(
-                "Unknown architecture `{a}`. Possible architectures: `dia`, `qwen3_tts`, `ace_step`."
+                "Unknown architecture `{a}`. Possible architectures: `dia`, `qwen3_tts`, `ace_step`, `llada3_live`."
             )),
         }
     }
@@ -127,6 +140,24 @@ impl SpeechLoaderType {
                 return Some(Self::AceStep);
             }
             let mt = v.get("model_type").and_then(|m| m.as_str());
+            let llada3_live_signal = v
+                .get("model_name")
+                .and_then(|m| m.as_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("LLaDA3.0-Live"))
+                || matches!(
+                    mt,
+                    Some("llada3_live" | "llada3_live_thinker" | "llada3_live_talker")
+                )
+                || v.get("architectures")
+                    .and_then(|a| a.as_array())
+                    .is_some_and(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_str())
+                            .any(|n| n.contains("LLaDA3Live"))
+                    });
+            if llada3_live_signal {
+                return Some(Self::Llada3Live);
+            }
             let qwen3_tts_signal = matches!(
                 mt,
                 Some("qwen3_tts" | "qwen3-tts" | "zen3_tts" | "zen3-tts")
@@ -159,6 +190,13 @@ impl SpeechLoaderType {
 /// was omitted and `config.json` has not yet been downloaded.
 pub fn infer_speech_loader_from_model_id(model_id: &str) -> Option<SpeechLoaderType> {
     let lower = model_id.to_ascii_lowercase();
+    if lower.contains("llada3.0-live")
+        || lower.contains("llada3-live")
+        || lower.contains("llada3_live")
+        || lower.contains("llada-live")
+    {
+        return Some(SpeechLoaderType::Llada3Live);
+    }
     if lower.contains("qwen3-tts")
         || lower.contains("qwen3_tts")
         || lower.contains("zen3-tts")
@@ -221,6 +259,14 @@ pub enum SpeechGenerationConfig {
         steps: usize,
         guidance_scale: f64,
     },
+    /// `inclusionAI/LLaDA3.0-Live` 400 ms TDM full-duplex speech-to-speech parameters.
+    Llada3Live {
+        max_tokens: Option<usize>,
+        temperature: f32,
+        top_p: f32,
+        top_k: Option<usize>,
+        chunk_ms: u32,
+    },
 }
 
 /// Samples of stereo audio produced by one ACE-Step latent frame (DCAE f8 over a
@@ -250,6 +296,13 @@ impl SpeechGenerationConfig {
                 frames: 10 * ACE_STEP_SAMPLE_RATE / ACE_STEP_SAMPLES_PER_FRAME,
                 steps: 27,
                 guidance_scale: 15.0,
+            },
+            SpeechLoaderType::Llada3Live => Self::Llada3Live {
+                max_tokens: Some(2048),
+                temperature: 0.7,
+                top_p: 0.9,
+                top_k: Some(30),
+                chunk_ms: 400,
             },
         }
     }
