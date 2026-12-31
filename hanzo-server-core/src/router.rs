@@ -30,6 +30,7 @@ use crate::{
     },
     image_generation::image_generation,
     music_generation::music_generation,
+    ple_adapters::{get_server_ple_bank, ple_bank_status, PleBankExtension, PleBankRuntime},
     responses::{cancel_response, create_response, delete_response, get_response},
     route::{classify_handler, route_handler},
     route_registry::{
@@ -48,7 +49,8 @@ use crate::{
         LEARNING_STATUS_ROUTE, LEARNING_SWEEP_ROUTE, LIPSYNC_ROUTE, LSA_CONFIG_ROUTE,
         MEMORY_BANKS_MOUNT_ROUTE, MEMORY_BANKS_ROLLBACK_ROUTE, MEMORY_BANKS_ROUTE,
         MEMORY_BANKS_UNMOUNT_ROUTE, METRICS_ROUTE, MODELS_ROUTE, MODEL_STATUS_ROUTE,
-        MUSIC_GENERATION_ROUTE, NEURAL_EDIT_ROUTE, RELOAD_MODEL_ROUTE, RESPONSES_ROUTE,
+        MUSIC_GENERATION_ROUTE, NEURAL_EDIT_ROUTE, PLE_BANK_STATUS_ROUTE, RELOAD_MODEL_ROUTE,
+        RESPONSES_ROUTE,
         RESPONSE_ROUTE, RE_ISQ_ROUTE, ROOT_ROUTE, ROUTE_ROUTE, ROUTING_ROUTE, SESSION_ROUTE,
         SPEECH_GENERATION_ROUTE, SYSTEM_DOCTOR_ROUTE, SYSTEM_INFO_ROUTE, THREED_CONTENT_ROUTE,
         THREED_GENERATION_ROUTE, THREED_JOB_ROUTE, TRAINING_CLIENTS_ROUTE, TRAINING_CLIENT_ROUTE,
@@ -137,6 +139,8 @@ pub struct RouterBuilder {
     kai: KaiExtension,
     /// Disaggregated prefill/decode policy and optional runtime for `/v1/internal/disagg/*`
     disagg: DisaggExtension,
+    /// Optional shared zero-copy `.plebank` runtime mounted once across all models.
+    ple_bank: PleBankExtension,
 }
 
 impl Default for RouterBuilder {
@@ -155,6 +159,7 @@ impl Default for RouterBuilder {
             worlds: WorldRegistry::new(),
             kai: KaiExtension::default(),
             disagg: DisaggExtension::default(),
+            ple_bank: PleBankExtension::default(),
         }
     }
 }
@@ -294,6 +299,22 @@ impl RouterBuilder {
         self
     }
 
+    /// Attaches a shared zero-copy `.plebank` runtime to `/v1/ple-bank/status` and optional
+    /// chat context injection.
+    pub fn with_ple_bank(mut self, runtime: std::sync::Arc<PleBankRuntime>) -> Self {
+        self.ple_bank = PleBankExtension(Some(runtime));
+        self
+    }
+
+    /// Optionally attaches a shared zero-copy `.plebank` runtime.
+    pub fn with_ple_bank_optional(
+        mut self,
+        runtime: Option<std::sync::Arc<PleBankRuntime>>,
+    ) -> Self {
+        self.ple_bank = PleBankExtension(runtime);
+        self
+    }
+
     /// Builds the configured axum router.
     ///
     /// ### Examples
@@ -311,6 +332,12 @@ impl RouterBuilder {
             .hanzo
             .ok_or_else(|| anyhow::anyhow!("`hanzo` instance must be set. Use `with_hanzo`."))?;
 
+        let ple_bank = if self.ple_bank.0.is_some() {
+            self.ple_bank
+        } else {
+            PleBankExtension(get_server_ple_bank(&hanzo))
+        };
+
         #[allow(unused_mut)]
         let mut router = init_router(
             hanzo,
@@ -321,6 +348,7 @@ impl RouterBuilder {
             self.worlds,
             self.kai,
             self.disagg,
+            ple_bank,
         )?;
 
         #[cfg(feature = "swagger-ui")]
@@ -350,6 +378,7 @@ fn init_router(
     worlds: WorldRegistry,
     kai: KaiExtension,
     disagg: DisaggExtension,
+    ple_bank: PleBankExtension,
 ) -> Result<Router> {
     let allow_origin = if let Some(origins) = allowed_origins {
         let parsed_origins: Result<Vec<_>, _> = origins.into_iter().map(|o| o.parse()).collect();
@@ -426,6 +455,7 @@ fn init_router(
             MEMORY_BANKS_ROLLBACK_ROUTE.path,
             post(crate::memory_banks::rollback_memory_banks),
         )
+        .route(PLE_BANK_STATUS_ROUTE.path, get(ple_bank_status))
         .route(
             LEARNING_IDENTITY_ROUTE.path,
             get(crate::learning::learning_identity),
@@ -582,6 +612,7 @@ fn init_router(
         .layer(Extension(worlds))
         .layer(Extension(kai))
         .layer(Extension(disagg))
+        .layer(Extension(ple_bank))
         .with_state(state);
 
     Ok(crate::zap_server::with_binary_ws(router))

@@ -113,6 +113,10 @@ pub(crate) async fn start_server(
     // Extract quantization settings
     let isq = extract_isq_setting(&model_type);
 
+    let draft_selected = runtime.draft_model_selected(draft_max_seq_len, draft_max_batch_size)?;
+    let effective_draft_gamma = runtime.effective_draft_gamma()?;
+    let ple_bank_cfg = runtime.ple_bank_config()?;
+
     // Build the Hanzo instance
     let mut builder = ServerBuilder::new()
         .with_model(model_selected)
@@ -152,10 +156,7 @@ pub(crate) async fn start_server(
         .with_paged_attn_block_size_optional(paged_attn_block_size)
         .with_prefill_chunk_size_optional(runtime.prefill_chunk_size)
         .with_mtp_config_optional(runtime.mtp_config())
-        .with_draft_model_optional(
-            runtime.draft_model_selected(draft_max_seq_len, draft_max_batch_size),
-            runtime.gamma(),
-        )
+        .with_draft_model_optional(draft_selected, effective_draft_gamma)
         .with_prompt_lookup_optional(runtime.prompt_lookup_ngram, runtime.gamma())
         .with_sa_bypass_threshold_optional(runtime.sa_bypass_threshold)
         .with_dflash_optional(runtime.dflash.clone(), runtime.dflash_block_size)
@@ -164,7 +165,8 @@ pub(crate) async fn start_server(
         .with_no_lsa(runtime.no_lsa)
         .with_qsa_sliding_window_optional(runtime.qsa_sliding_window_config())
         .with_zen8_ttt_optional(runtime.zen8_ttt_config())
-        .with_paged_attn_cache_type(paged_cache_type);
+        .with_paged_attn_cache_type(paged_cache_type)
+        .with_ple_bank_optional(ple_bank_cfg);
 
     let sandbox_profile = default_sandbox_profile(&runtime);
 

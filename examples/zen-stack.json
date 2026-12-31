@@ -1,0 +1,53 @@
+{
+  "ple_bank": {
+    "path": "/data/ple/zen-shared.plebank",
+    "inject_context": true,
+    "top_k": 4,
+    "min_score": 0.25
+  },
+  "default_model_id": "zen7-35b-a3b",
+  "models": [
+    {
+      "model_id": "zen6-nano-0.8b",
+      "alias": "zen6-nano-0.8b",
+      "model": {
+        "Plain": {
+          "model_id": "/data/models/zen6-nano-0.8b"
+        }
+      }
+    },
+    {
+      "model_id": "zen8-nano-4b",
+      "alias": "zen8-nano-4b",
+      "model": {
+        "Plain": {
+          "model_id": "/data/models/zen8-nano-4b"
+        }
+      }
+    },
+    {
+      "model_id": "zen7-35b-a3b",
+      "alias": "zen7-35b-a3b",
+      "model": {
+        "Gguf": {
+          "tok_model_id": "/data/models/zen7-35b-a3b",
+          "quantized_model_id": "/data/models/zen7-35b-a3b",
+          "quantized_filename": "Zen7-35B-A3B-Q4_K_M.gguf"
+        }
+      },
+      "draft_model_id": "zen6-nano-0.8b",
+      "draft_gamma": 5
+    },
+    {
+      "model_id": "zen8",
+      "alias": "zen8",
+      "model": {
+        "Plain": {
+          "model_id": "/data/models/zen8"
+        }
+      },
+      "draft_model_id": "zen6-nano-0.8b",
+      "draft_gamma": 5
+    }
+  ]
+}

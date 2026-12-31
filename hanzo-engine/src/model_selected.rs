@@ -23,6 +23,18 @@ fn default_max_batch_size() -> usize {
     AutoDeviceMapParams::DEFAULT_MAX_BATCH_SIZE
 }
 
+fn default_max_num_images() -> usize {
+    AutoDeviceMapParams::DEFAULT_MAX_NUM_IMAGES
+}
+
+fn default_max_image_length() -> usize {
+    AutoDeviceMapParams::DEFAULT_MAX_IMAGE_LENGTH
+}
+
+fn default_diffusion_arch() -> DiffusionLoaderType {
+    DiffusionLoaderType::Flux
+}
+
 fn parse_arch(x: &str) -> Result<NormalLoaderType, String> {
     x.parse()
 }
@@ -319,11 +331,13 @@ pub enum ModelSelected {
     },
 
     /// Select a GGUF model.
+    #[serde(alias = "Gguf")]
     GGUF {
         /// `tok_model_id` is the local or remote model ID where you can find a `tokenizer_config.json` file.
         /// If the `chat_template` is specified, then it will be treated as a path and used over remote files,
         /// removing all remote accesses.
         #[arg(short, long)]
+        #[serde(default)]
         tok_model_id: Option<String>,
 
         /// Quantized model ID to find the `quantized_filename`.
@@ -338,23 +352,28 @@ pub enum ModelSelected {
 
         /// Model data type. Defaults to `auto`.
         #[arg(short, long, default_value_t = ModelDType::Auto, value_parser = parse_model_dtype)]
+        #[serde(default = "default_model_dtype")]
         dtype: ModelDType,
 
         /// Path to a topology YAML file.
         #[arg(long)]
+        #[serde(default)]
         topology: Option<String>,
 
         /// Extend the context by this YaRN factor over the file's `context_length`, declared as
         /// the `rope.scaling.*` metadata a YaRN conversion carries.
         #[arg(long)]
+        #[serde(default)]
         rope_yarn_factor: Option<f32>,
 
         /// Maximum prompt sequence length to expect for this model. This affects automatic device mapping but is not a hard limit.
         #[arg(long, default_value_t = AutoDeviceMapParams::DEFAULT_MAX_SEQ_LEN)]
+        #[serde(default = "default_max_seq_len")]
         max_seq_len: usize,
 
         /// Maximum prompt batch size to expect for this model. This affects automatic device mapping but is not a hard limit.
         #[arg(long, default_value_t = AutoDeviceMapParams::DEFAULT_MAX_BATCH_SIZE)]
+        #[serde(default = "default_max_batch_size")]
         max_batch_size: usize,
     },
 
@@ -598,72 +617,89 @@ pub enum ModelSelected {
 
         /// Path to local tokenizer.json file. If this is specified it is used over any remote file.
         #[arg(short, long)]
+        #[serde(default)]
         tokenizer_json: Option<String>,
 
         /// The architecture of the model.
         #[arg(short, long, value_parser = parse_multimodal_arch)]
+        #[serde(default)]
         arch: Option<MultimodalLoaderType>,
 
         /// Model data type. Defaults to `auto`.
         #[arg(short, long, default_value_t = ModelDType::Auto, value_parser = parse_model_dtype)]
+        #[serde(default = "default_model_dtype")]
         dtype: ModelDType,
 
         /// Path to a topology YAML file.
         #[arg(long)]
+        #[serde(default)]
         topology: Option<String>,
 
         /// UQFF path to write to.
         #[arg(short, long)]
+        #[serde(default)]
         write_uqff: Option<PathBuf>,
 
         /// UQFF path to load from. If provided, this takes precedence over applying ISQ. Specify multiple files using a semicolon delimiter (;).
         #[arg(short, long)]
+        #[serde(default)]
         from_uqff: Option<String>,
 
         /// Automatically resize and pad images to this maximum edge length. Aspect ratio is preserved.
         /// This is only supported on the Qwen2-VL and Idefics models. Others handle this internally.
         #[arg(short = 'e', long)]
+        #[serde(default)]
         max_edge: Option<u32>,
 
         /// Generate and utilize an imatrix to enhance GGUF quantizations.
         #[arg(short, long)]
+        #[serde(default)]
         calibration_file: Option<PathBuf>,
 
         /// .cimatrix file to enhance GGUF quantizations with. This must be a .cimatrix file.
         #[arg(short, long)]
+        #[serde(default)]
         imatrix: Option<PathBuf>,
 
         /// Maximum prompt sequence length to expect for this model. This affects automatic device mapping but is not a hard limit.
         #[arg(long, default_value_t = AutoDeviceMapParams::DEFAULT_MAX_SEQ_LEN)]
+        #[serde(default = "default_max_seq_len")]
         max_seq_len: usize,
 
         /// Maximum prompt batch size to expect for this model. This affects automatic device mapping but is not a hard limit.
         #[arg(long, default_value_t = AutoDeviceMapParams::DEFAULT_MAX_BATCH_SIZE)]
+        #[serde(default = "default_max_batch_size")]
         max_batch_size: usize,
 
         /// Maximum prompt number of images to expect for this model. This affects automatic device mapping but is not a hard limit.
         #[arg(long, default_value_t = AutoDeviceMapParams::DEFAULT_MAX_NUM_IMAGES)]
+        #[serde(default = "default_max_num_images")]
         max_num_images: usize,
 
         /// Maximum expected image size will have this edge length on both edges.
         /// This affects automatic device mapping but is not a hard limit.
         #[arg(long, default_value_t = AutoDeviceMapParams::DEFAULT_MAX_IMAGE_LENGTH)]
+        #[serde(default = "default_max_image_length")]
         max_image_length: usize,
 
         /// Cache path for Hugging Face models downloaded locally
         #[arg(long)]
+        #[serde(default)]
         hf_cache_path: Option<PathBuf>,
 
         /// Path to local Matryoshka Transformer configuration CSV file
         #[arg(long)]
+        #[serde(default)]
         matformer_config_path: Option<PathBuf>,
 
         /// Name of the Matryoshka Transformer slice to use
         #[arg(long)]
+        #[serde(default)]
         matformer_slice_name: Option<String>,
 
         /// ISQ organization: `default` or `moqe` (Mixture of Quantized Experts: <https://arxiv.org/abs/2310.02410>).
         #[arg(long)]
+        #[serde(default)]
         organization: Option<IsqOrganization>,
     },
 
@@ -676,10 +712,12 @@ pub enum ModelSelected {
 
         /// The architecture of the model.
         #[arg(short, long, value_parser = parse_diffusion_arch)]
+        #[serde(default = "default_diffusion_arch")]
         arch: DiffusionLoaderType,
 
         /// Model data type. Defaults to `auto`.
         #[arg(short, long, default_value_t = ModelDType::Auto, value_parser = parse_model_dtype)]
+        #[serde(default = "default_model_dtype")]
         dtype: ModelDType,
     },
 

@@ -3967,6 +3967,7 @@ dependencies = [
  "intel-mkl-src",
  "itertools 0.14.0",
  "libloading 0.8.9",
+ "memmap2",
  "ml-dsa",
  "reqwest 0.13.4",
  "ring",

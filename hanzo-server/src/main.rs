@@ -5,7 +5,6 @@ use hanzo_engine::{
     TokenSource,
 };
 use rust_mcp_sdk::schema::LATEST_PROTOCOL_VERSION;
-use std::collections::HashMap;
 use std::path::PathBuf;
 use tokio::join;
 use tracing::{error, info, warn};
@@ -15,8 +14,7 @@ use hanzo_server_core::{
     defaults::Defaults,
     router::RouterBuilder,
     server::{
-        configure_paged_attn_from_flags, defaults, get_search_embedding_model, ModelConfig,
-        ServerBuilder,
+        configure_paged_attn_from_flags, defaults, get_search_embedding_model, ServerBuilder,
     },
 };
 
@@ -363,28 +361,11 @@ fn validate_mcp_config(config: &McpClientConfig) -> Result<()> {
     Ok(())
 }
 
-/// Configuration for a single model in a multi-model setup (parsing format)
-#[derive(Clone, serde::Deserialize)]
-struct ModelConfigParsed {
-    /// Model selector
-    #[serde(flatten)]
-    model: ModelSelected,
-    /// Optional alias used as the API model ID
-    alias: Option<String>,
-    /// Model-specific chat template
-    chat_template: Option<String>,
-    /// Model-specific JINJA template
-    jinja_explicit: Option<String>,
-    /// Model-specific device layers
-    num_device_layers: Option<Vec<String>>,
-    /// Model-specific in-situ quantization
-    in_situ_quant: Option<String>,
-    /// Hugging Face revision to load (a commit pins the weights); `main` when unset
-    revision: Option<String>,
-}
-
-/// Load multi-model configuration from file
-fn load_multi_model_config(config_path: &str) -> Result<Vec<ModelConfig>> {
+/// Load multi-model configuration from file (supports legacy array, legacy map, and new object
+/// schema with top-level `ple_bank` + `models`).
+fn load_multi_model_config(
+    config_path: &str,
+) -> Result<hanzo_server_core::server::MultiModelConfig> {
     let config_content = std::fs::read_to_string(config_path).map_err(|e| {
         anyhow::anyhow!(
             "Failed to read multi-model config file {}: {}",
@@ -393,33 +374,17 @@ fn load_multi_model_config(config_path: &str) -> Result<Vec<ModelConfig>> {
         )
     })?;
 
-    let configs_parsed: HashMap<String, ModelConfigParsed> = serde_json::from_str(&config_content)
-        .map_err(|e| anyhow::anyhow!("Failed to parse multi-model config: {}", e))?;
-
-    if configs_parsed.is_empty() {
-        anyhow::bail!("Multi-model configuration file is empty");
-    }
-
-    let mut configs = Vec::new();
-    for (model_id, parsed_config) in configs_parsed {
-        let config = ModelConfig {
-            model_id,
-            alias: parsed_config.alias,
-            model: parsed_config.model,
-            chat_template: parsed_config.chat_template,
-            jinja_explicit: parsed_config.jinja_explicit,
-            num_device_layers: parsed_config.num_device_layers,
-            in_situ_quant: parsed_config.in_situ_quant,
-            revision: parsed_config.revision,
-        };
-        configs.push(config);
-    }
-
+    let multi = hanzo_server_core::server::parse_multi_model_config_json(&config_content)?;
     info!(
-        "Loaded multi-model configuration with {} models",
-        configs.len()
+        "Loaded multi-model configuration with {} models{}",
+        multi.models.len(),
+        if multi.ple_bank.is_some() {
+            " + shared PLE bank"
+        } else {
+            ""
+        }
     );
-    Ok(configs)
+    Ok(multi)
 }
 
 #[tokio::main]
@@ -470,7 +435,7 @@ async fn main() -> Result<()> {
                 anyhow::bail!("--served-model-name names one model; a multi-model config names each with its model_id");
             }
             // Multi-model mode
-            let model_configs = load_multi_model_config(&config)?;
+            let multi_config = load_multi_model_config(&config)?;
 
             let mut builder = ServerBuilder::new()
                 .with_max_seqs(args.max_seqs)
@@ -484,15 +449,16 @@ async fn main() -> Result<()> {
                 .with_seed_optional(args.seed)
                 .with_log_optional(args.log)
                 .with_mcp_config_optional(mcp_config)
-                .with_paged_attn_cache_type(args.cache_type.unwrap_or_default());
+                .with_paged_attn_cache_type(args.cache_type.unwrap_or_default())
+                .with_ple_bank_optional(multi_config.ple_bank);
 
             // Add models to builder
-            for config in model_configs {
+            for config in multi_config.models {
                 builder = builder.add_model_config(config);
             }
 
             // Set default model if specified
-            if let Some(default_id) = default_model_id {
+            if let Some(default_id) = default_model_id.or(multi_config.default_model_id) {
                 builder = builder.with_default_model_id(default_id);
             }
 

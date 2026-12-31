@@ -68,6 +68,9 @@ pub async fn run_bench(
     let (cpu, device_layers) = extract_device_settings(&model_type);
     let isq = extract_isq_setting(&model_type);
 
+    let draft_selected = runtime.draft_model_selected(draft_max_seq_len, draft_max_batch_size)?;
+    let effective_draft_gamma = runtime.effective_draft_gamma()?;
+
     let hanzo = ServerBuilder::new()
         .with_model(model_selected)
         .with_max_seqs(spec.concurrency.iter().copied().max().unwrap_or(1))
@@ -77,10 +80,7 @@ pub async fn run_bench(
         .with_prefix_cache_n(0)
         .with_disable_eos_stop(true)
         .with_mtp_config_optional(runtime.mtp_config())
-        .with_draft_model_optional(
-            runtime.draft_model_selected(draft_max_seq_len, draft_max_batch_size),
-            runtime.gamma(),
-        )
+        .with_draft_model_optional(draft_selected, effective_draft_gamma)
         .with_prompt_lookup_optional(runtime.prompt_lookup_ngram, runtime.gamma())
         .with_sa_bypass_threshold_optional(runtime.sa_bypass_threshold)
         .with_dflash_optional(runtime.dflash.clone(), runtime.dflash_block_size)

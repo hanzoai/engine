@@ -14,6 +14,12 @@ use hanzo_engine::{
 use hanzo_ml::Device;
 use tracing::{debug, info, warn};
 
+pub use crate::multi_model_config::{
+    cache_config_for_model, collect_shared_drafter_ids, is_local_safetensors_dir,
+    parse_multi_model_config_json, select_draft_model_from_path, validate_draft_gamma,
+    validate_multi_model_config, validate_multi_model_configs, MultiModelConfig,
+};
+use crate::multi_model_config::order_models_for_load;
 use crate::types::{LoadedPipeline, SharedState};
 use std::collections::{HashMap, HashSet};
 
@@ -49,24 +55,41 @@ fn enforce_license() -> Result<()> {
 }
 
 /// Configuration for a single model in a multi-model setup
-#[derive(Clone, serde::Deserialize)]
+#[derive(Clone, Debug, serde::Deserialize)]
 pub struct ModelConfig {
     /// Configuration key for this model (human-friendly label)
     pub model_id: String,
     /// Optional alias used as the API model ID
+    #[serde(default)]
     pub alias: Option<String>,
     /// Model selector
     pub model: ModelSelected,
     /// Model-specific chat template
+    #[serde(default)]
     pub chat_template: Option<String>,
     /// Model-specific JINJA template
+    #[serde(default)]
     pub jinja_explicit: Option<String>,
     /// Model-specific device layers
+    #[serde(default)]
     pub num_device_layers: Option<Vec<String>>,
     /// Model-specific in-situ quantization
+    #[serde(default)]
     pub in_situ_quant: Option<String>,
     /// Hugging Face revision (commit, branch or tag) to load; `main` when unset.
+    #[serde(default)]
     pub revision: Option<String>,
+    /// Optional `model_id` or `alias` of another model in the same multi-model config whose
+    /// already-loaded pipeline is reused as this model's speculative drafter (0 duplicate VRAM).
+    #[serde(default)]
+    pub draft_model_id: Option<String>,
+    /// Optional standalone draft model path or repo ID (auto-detects local safetensors
+    /// directories as `Plain` or `.gguf` files as `GGUF`).
+    #[serde(default)]
+    pub draft_model_path: Option<String>,
+    /// Optional speculative draft tokens proposed per target verification step (`1..=16`).
+    #[serde(default)]
+    pub draft_gamma: Option<usize>,
 }
 
 impl ModelConfig {
@@ -80,6 +103,9 @@ impl ModelConfig {
             num_device_layers: None,
             in_situ_quant: None,
             revision: None,
+            draft_model_id: None,
+            draft_model_path: None,
+            draft_gamma: None,
         }
     }
 
@@ -110,6 +136,42 @@ impl ModelConfig {
 
     pub fn with_revision(mut self, revision: String) -> Self {
         self.revision = Some(revision);
+        self
+    }
+
+    pub fn with_draft_model_id(mut self, draft_model_id: String) -> Self {
+        self.draft_model_id = Some(draft_model_id);
+        self
+    }
+
+    pub fn with_draft_model_id_optional(mut self, draft_model_id: Option<String>) -> Self {
+        if let Some(id) = draft_model_id {
+            self = self.with_draft_model_id(id);
+        }
+        self
+    }
+
+    pub fn with_draft_model_path(mut self, draft_model_path: String) -> Self {
+        self.draft_model_path = Some(draft_model_path);
+        self
+    }
+
+    pub fn with_draft_model_path_optional(mut self, draft_model_path: Option<String>) -> Self {
+        if let Some(path) = draft_model_path {
+            self = self.with_draft_model_path(path);
+        }
+        self
+    }
+
+    pub fn with_draft_gamma(mut self, draft_gamma: usize) -> Self {
+        self.draft_gamma = Some(draft_gamma);
+        self
+    }
+
+    pub fn with_draft_gamma_optional(mut self, draft_gamma: Option<usize>) -> Self {
+        if let Some(gamma) = draft_gamma {
+            self = self.with_draft_gamma(gamma);
+        }
         self
     }
 }
@@ -337,6 +399,12 @@ pub struct ServerBuilder {
 
     /// Python code execution configuration
     code_exec_config: Option<hanzo_engine::CodeExecutionConfig>,
+
+    /// Optional shared `.plebank` configuration mounted ONCE across all models (`0 B` GPU VRAM).
+    ple_bank: Option<crate::ple_adapters::PleBankConfig>,
+
+    /// Optional pre-opened shared `Arc<PleBankRuntime>` (takes precedence over `ple_bank`).
+    shared_ple_bank: Option<Arc<crate::ple_adapters::PleBankRuntime>>,
 }
 
 impl Default for ServerBuilder {
@@ -386,6 +454,8 @@ impl Default for ServerBuilder {
             gamma: defaults::GAMMA,
             disable_eos_stop: false,
             code_exec_config: None,
+            ple_bank: None,
+            shared_ple_bank: None,
         }
     }
 }
@@ -908,6 +978,54 @@ impl ServerBuilder {
         self
     }
 
+    /// Mount a shared `.plebank` file ONCE across all loaded models (`0 B` GPU VRAM).
+    pub fn with_ple_bank(mut self, config: crate::ple_adapters::PleBankConfig) -> Self {
+        self.ple_bank = Some(config);
+        self
+    }
+
+    /// Optionally mount a shared `.plebank` file ONCE across all loaded models.
+    pub fn with_ple_bank_optional(
+        mut self,
+        config: Option<crate::ple_adapters::PleBankConfig>,
+    ) -> Self {
+        if let Some(cfg) = config {
+            self = self.with_ple_bank(cfg);
+        }
+        self
+    }
+
+    /// Attach an already-opened shared `Arc<PleBankRuntime>` across all loaded models.
+    pub fn with_shared_ple_bank(
+        mut self,
+        runtime: Arc<crate::ple_adapters::PleBankRuntime>,
+    ) -> Self {
+        self.shared_ple_bank = Some(runtime);
+        self
+    }
+
+    /// Optionally attach an already-opened shared `Arc<PleBankRuntime>`.
+    pub fn with_shared_ple_bank_optional(
+        mut self,
+        runtime: Option<Arc<crate::ple_adapters::PleBankRuntime>>,
+    ) -> Self {
+        if let Some(rt) = runtime {
+            self = self.with_shared_ple_bank(rt);
+        }
+        self
+    }
+
+    fn open_shared_ple_bank(&self) -> Result<Option<Arc<crate::ple_adapters::PleBankRuntime>>> {
+        if let Some(ref rt) = self.shared_ple_bank {
+            return Ok(Some(Arc::clone(rt)));
+        }
+        if let Some(ref cfg) = self.ple_bank {
+            let rt = crate::ple_adapters::PleBankRuntime::open(cfg.clone())?;
+            return Ok(Some(rt));
+        }
+        Ok(None)
+    }
+
     /// Builds the configured hanzo instance.
     ///
     /// ### Examples
@@ -937,6 +1055,7 @@ impl ServerBuilder {
 
     /// Build a single-model instance (legacy mode)
     async fn build_single_model(mut self) -> Result<SharedState> {
+        let shared_ple_bank = self.open_shared_ple_bank()?;
         let model = self.model.context("Model was None")?;
 
         let tgt_non_granular_index = get_tgt_non_granular_index(&model);
@@ -1192,19 +1311,30 @@ impl ServerBuilder {
 
         let hanzo = builder.build().await;
 
+        if let Some(ple) = shared_ple_bank {
+            let model_ids = hanzo.list_models().unwrap_or_default();
+            crate::ple_adapters::bind_server_ple_bank(&hanzo, Arc::clone(&ple), &model_ids);
+            info!(
+                "Mounted shared PLE bank `{}` ({} bytes, 0 B GPU VRAM) across {} model(s): [{}]",
+                ple.path().display(),
+                ple.byte_len(),
+                model_ids.len(),
+                model_ids.join(", ")
+            );
+        }
+
         Ok(hanzo)
     }
 
     /// Build a multi-model instance
     pub async fn build_multi_model(mut self) -> Result<SharedState> {
-        if self.models.is_empty() {
-            anyhow::bail!("No models configured for multi-model mode");
-        }
+        validate_multi_model_configs(&self.models)?;
+        let shared_ple_bank = self.open_shared_ple_bank()?;
 
-        // Order unadapted base models before SwitchLinear adapter entries referencing the same
-        // base weights, so `zen7-coder` / `zen7-cyber` always attach onto the shared `zen7`
-        // backbone with 0 duplicate base weights, PLE, or KV cache.
-        self.models = order_models_bases_first(self.models);
+        // Order unadapted base models before SwitchLinear adapters AND drafter models before
+        // target models that reference them via `draft_model_id`, so both adapters and shared
+        // drafters reuse already-loaded pipelines with 0 duplicate VRAM.
+        self.models = order_models_for_load(self.models)?;
         let adapter_layers_by_base = collect_switch_linear_adapter_layers(&self.models);
 
         // Use the first model as the base configuration
@@ -1321,6 +1451,8 @@ impl ServerBuilder {
         let multi_model_hint =
             model_id_hint(&model).unwrap_or_else(|| first_model.model_id.clone());
         let effective_dflash = if self.draft_model.is_some()
+            || first_model.draft_model_id.is_some()
+            || first_model.draft_model_path.is_some()
             || self.mtp_config.is_some()
             || effective_qsa_sliding.is_some()
         {
@@ -1378,10 +1510,17 @@ impl ServerBuilder {
             !paged_attn,
         )?;
 
+        let shared_drafter_ids = collect_shared_drafter_ids(&self.models);
+        let first_cache_config =
+            cache_config_for_model(first_model, &shared_drafter_ids, cache_config);
+
         let mut loaded_model_ids = Vec::new();
         let mut registered_ids = HashSet::new();
+        let mut loaded_pipelines: HashMap<String, LoadedPipeline> = HashMap::new();
+        let mut standalone_draft_cache: HashMap<String, LoadedPipeline> = HashMap::new();
 
-        let draft_mapper = self.draft_model.as_ref().map(|_| mapper.clone());
+        let draft_mapper = (self.draft_model.is_some() || first_model.draft_model_path.is_some())
+            .then(|| mapper.clone());
         let pipeline: LoadedPipeline = loader.load_model_from_hf(
             first_model.revision.clone(),
             self.token_source.clone(),
@@ -1390,9 +1529,41 @@ impl ServerBuilder {
             false,
             mapper,
             isq,
-            cache_config,
+            first_cache_config,
         )?;
-        if let Some((path, block_size)) = effective_dflash.clone() {
+        if let Some(ref draft_path) = first_model.draft_model_path {
+            let trimmed_path = draft_path.trim();
+            let gamma = validate_draft_gamma(first_model.draft_gamma.unwrap_or(self.gamma))?;
+            let (draft_max_seq_len, draft_max_batch_size) = first_model.model.max_dims();
+            let draft_selected = select_draft_model_from_path(
+                trimmed_path,
+                None,
+                draft_max_seq_len,
+                draft_max_batch_size,
+            );
+            let draft_loader = LoaderBuilder::new(draft_selected).build()?;
+            let draft_pipeline = draft_loader.load_model_from_hf(
+                None,
+                self.token_source.clone(),
+                &dtype,
+                &device,
+                false,
+                draft_mapper.expect("draft mapper cloned when draft_model_path present"),
+                isq,
+                None,
+            )?;
+            standalone_draft_cache.insert(trimmed_path.to_string(), draft_pipeline.clone());
+            pipeline.lock().await.attach_speculative(
+                hanzo_engine::SpeculativeConfig::DraftModel {
+                    draft: draft_pipeline,
+                    gamma,
+                },
+            )?;
+            info!(
+                "Model `{}` attached standalone drafter `{}` (gamma={gamma})",
+                first_model.model_id, trimmed_path
+            );
+        } else if let Some((path, block_size)) = effective_dflash.clone() {
             pipeline
                 .lock()
                 .await
@@ -1441,6 +1612,12 @@ impl ServerBuilder {
             .clone()
             .unwrap_or_else(|| first_pipeline_name.clone());
 
+        loaded_pipelines.insert(first_model.model_id.clone(), pipeline.clone());
+        loaded_pipelines.insert(first_primary_id.clone(), pipeline.clone());
+        if let Some(ref alias) = first_model.alias {
+            loaded_pipelines.insert(alias.clone(), pipeline.clone());
+        }
+
         if !registered_ids.insert(first_primary_id.clone()) {
             anyhow::bail!(
                 "Model ID conflict: '{}' is already registered (config key: {}).",
@@ -1462,14 +1639,15 @@ impl ServerBuilder {
         }
         loaded_model_ids.push(first_primary_id.clone());
 
-        let scheduler_config = init_scheduler_config(&cache_config, &pipeline, self.max_seqs).await;
+        let first_scheduler_config =
+            init_scheduler_config(&first_cache_config, &pipeline, self.max_seqs).await;
         let search_embedding_model =
             get_search_embedding_model(self.enable_search, self.search_embedding_model);
 
         // Create the first Hanzo instance with the first model
         let mut builder = Builder::new(
             pipeline,
-            scheduler_config.clone(),
+            first_scheduler_config,
             !self.interactive_mode,
             search_embedding_model,
         )
@@ -1632,6 +1810,12 @@ impl ServerBuilder {
                 .map(|isq| parse_isq_value(isq, Some(&device)).map_err(|e| anyhow::anyhow!("{e}")))
                 .transpose()?;
 
+            let model_cache_config =
+                cache_config_for_model(model_config, &shared_drafter_ids, cache_config);
+            let draft_mapper_for_model = model_config
+                .draft_model_path
+                .as_ref()
+                .map(|_| mapper.clone());
             let pipeline: LoadedPipeline = loader.load_model_from_hf(
                 model_config.revision.clone(),
                 self.token_source.clone(),
@@ -1640,8 +1824,77 @@ impl ServerBuilder {
                 false,
                 mapper,
                 isq,
-                cache_config,
+                model_cache_config,
             )?;
+
+            if let Some(ref draft_id) = model_config.draft_model_id {
+                let trimmed_id = draft_id.trim();
+                let draft_pipeline = loaded_pipelines
+                    .get(trimmed_id)
+                    .cloned()
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "model '{}' references draft_model_id '{}' which is not loaded",
+                            model_config.model_id,
+                            draft_id
+                        )
+                    })?;
+                let gamma =
+                    validate_draft_gamma(model_config.draft_gamma.unwrap_or(self.gamma))?;
+                pipeline.lock().await.attach_speculative(
+                    hanzo_engine::SpeculativeConfig::DraftModel {
+                        draft: draft_pipeline,
+                        gamma,
+                    },
+                )?;
+                info!(
+                    "Model `{}` attached shared drafter `{}` (gamma={gamma}; 0 duplicate VRAM)",
+                    model_config.model_id, trimmed_id
+                );
+            } else if let Some(ref draft_path) = model_config.draft_model_path {
+                let trimmed_path = draft_path.trim();
+                let gamma =
+                    validate_draft_gamma(model_config.draft_gamma.unwrap_or(self.gamma))?;
+                let draft_pipeline = if let Some(existing) = standalone_draft_cache.get(trimmed_path)
+                {
+                    existing.clone()
+                } else {
+                    let (draft_max_seq_len, draft_max_batch_size) = model_config.model.max_dims();
+                    let draft_selected = select_draft_model_from_path(
+                        trimmed_path,
+                        None,
+                        draft_max_seq_len,
+                        draft_max_batch_size,
+                    );
+                    let draft_loader = LoaderBuilder::new(draft_selected).build()?;
+                    let loaded = draft_loader.load_model_from_hf(
+                        None,
+                        self.token_source.clone(),
+                        &dtype,
+                        &device,
+                        false,
+                        draft_mapper_for_model
+                            .expect("draft mapper cloned when draft_model_path present"),
+                        isq,
+                        None,
+                    )?;
+                    standalone_draft_cache.insert(trimmed_path.to_string(), loaded.clone());
+                    loaded
+                };
+                pipeline.lock().await.attach_speculative(
+                    hanzo_engine::SpeculativeConfig::DraftModel {
+                        draft: draft_pipeline,
+                        gamma,
+                    },
+                )?;
+                info!(
+                    "Model `{}` attached drafter `{}` (gamma={gamma})",
+                    model_config.model_id, trimmed_path
+                );
+            }
+
+            let model_scheduler_config =
+                init_scheduler_config(&model_cache_config, &pipeline, self.max_seqs).await;
 
             // Use the pipeline's name() as the canonical ID, but allow an alias.
             let pipeline_name = pipeline.lock().await.name();
@@ -1649,6 +1902,12 @@ impl ServerBuilder {
                 .alias
                 .clone()
                 .unwrap_or_else(|| pipeline_name.clone());
+
+            loaded_pipelines.insert(model_config.model_id.clone(), pipeline.clone());
+            loaded_pipelines.insert(primary_id.clone(), pipeline.clone());
+            if let Some(ref alias) = model_config.alias {
+                loaded_pipelines.insert(alias.clone(), pipeline.clone());
+            }
 
             if !registered_ids.insert(primary_id.clone()) {
                 anyhow::bail!(
@@ -1682,7 +1941,7 @@ impl ServerBuilder {
                 .add_model(
                     primary_id.clone(),
                     pipeline,
-                    scheduler_config.clone(),
+                    model_scheduler_config,
                     add_model_config,
                 )
                 .await
@@ -1720,6 +1979,18 @@ impl ServerBuilder {
             hanzo
                 .set_default_model_id(default_model_id)
                 .map_err(|e| anyhow::anyhow!("Failed to set default model: {}", e))?;
+        }
+
+        // Mount the single shared Arc<PleBankRuntime> across ALL loaded models (zero duplicate mmap).
+        if let Some(ple) = shared_ple_bank {
+            crate::ple_adapters::bind_server_ple_bank(&hanzo, Arc::clone(&ple), &loaded_model_ids);
+            info!(
+                "Mounted shared PLE bank `{}` ({} bytes, 0 B GPU VRAM) across {} model(s): [{}]",
+                ple.path().display(),
+                ple.byte_len(),
+                loaded_model_ids.len(),
+                loaded_model_ids.join(", ")
+            );
         }
 
         // Log all models loaded
@@ -2170,7 +2441,7 @@ pub fn get_search_embedding_model(
 /// Canonical identity of a base checkpoint shared by SwitchLinear MoE LoRA adapters in
 /// multi-model serving (`zen7` + `zen7-coder` + `zen7-cyber`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum BaseModelKey {
+pub(crate) enum BaseModelKey {
     Gguf {
         quantized_model_id: String,
         quantized_filename: String,
@@ -2232,7 +2503,7 @@ fn model_id_hint(model: &ModelSelected) -> Option<String> {
     }
 }
 
-fn base_model_key(model: &ModelSelected) -> Option<BaseModelKey> {
+pub(crate) fn base_model_key(model: &ModelSelected) -> Option<BaseModelKey> {
     match model {
         ModelSelected::GGUF {
             quantized_model_id,
@@ -2274,7 +2545,7 @@ fn base_model_key(model: &ModelSelected) -> Option<BaseModelKey> {
     }
 }
 
-fn switch_linear_adapter_path(model: &ModelSelected) -> Option<&str> {
+pub(crate) fn switch_linear_adapter_path(model: &ModelSelected) -> Option<&str> {
     match model {
         ModelSelected::LoraGGUF {
             adapters_model_id,
@@ -2299,7 +2570,7 @@ fn switch_linear_adapter_path(model: &ModelSelected) -> Option<&str> {
 
 /// Ensures unadapted base models load before any SwitchLinear adapter entry targeting the exact
 /// same [`BaseModelKey`], while preserving the relative order of base models.
-fn order_models_bases_first(models: Vec<ModelConfig>) -> Vec<ModelConfig> {
+pub(crate) fn order_models_bases_first(models: Vec<ModelConfig>) -> Vec<ModelConfig> {
     let base_keys: HashSet<BaseModelKey> = models
         .iter()
         .filter(|m| switch_linear_adapter_path(&m.model).is_none())
@@ -2489,5 +2760,213 @@ mod switch_linear_multi_model_tests {
 
         // When OFF, behavior delegates unchanged to standard hardware resolution.
         assert!(!resolve_qsa_sliding_paged_attn(&cpu, None, false, None));
+    }
+
+    #[test]
+    fn parse_multi_model_json_supports_legacy_array_and_new_object_with_ple_bank() {
+        // 1. Legacy JSON array (exact shipped examples/multi-model-advanced-config.json).
+        let legacy_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../examples/multi-model-advanced-config.json");
+        let legacy_raw = std::fs::read_to_string(&legacy_path).expect("read legacy example JSON");
+        let legacy = parse_multi_model_config_json(&legacy_raw)
+            .expect("legacy array JSON must remain 100% backwards-compatible");
+        assert!(legacy.ple_bank.is_none());
+        assert_eq!(legacy.models.len(), 8);
+        assert_eq!(legacy.models[0].model_id, "llama3-3b-instruct");
+
+        // 2. New top-level JSON object with shared ple_bank + shared draft_model_id
+        //    (exact shipped examples/zen-stack.json).
+        let stack_path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/zen-stack.json");
+        let stack_raw = std::fs::read_to_string(&stack_path).expect("read zen-stack.json");
+        let stack = parse_multi_model_config_json(&stack_raw)
+            .expect("zen-stack.json must parse and validate cleanly");
+        let ple = stack.ple_bank.expect("ple_bank must be present");
+        assert_eq!(ple.top_k, 4);
+        assert!(ple.inject_context);
+        assert_eq!(stack.models.len(), 4);
+        assert_eq!(stack.models[0].model_id, "zen6-nano-0.8b");
+        assert_eq!(stack.models[1].model_id, "zen8-nano-4b");
+        assert_eq!(stack.models[2].model_id, "zen7-35b-a3b");
+        assert_eq!(
+            stack.models[2].draft_model_id.as_deref(),
+            Some("zen6-nano-0.8b")
+        );
+        assert_eq!(stack.models[2].draft_gamma, Some(5));
+        assert_eq!(stack.models[3].model_id, "zen8");
+        assert_eq!(
+            stack.models[3].draft_model_id.as_deref(),
+            Some("zen6-nano-0.8b")
+        );
+        assert_eq!(stack.models[3].draft_gamma, Some(5));
+    }
+
+    #[test]
+    fn draft_model_id_validation_rejects_unknown_self_and_cycles_fail_closed() {
+        let plain_entry = |id: &str, draft_id: Option<&str>, gamma: Option<usize>| {
+            let mut m = ModelConfig::new(
+                id.to_string(),
+                ModelSelected::Plain {
+                    model_id: format!("/models/{id}"),
+                    tokenizer_json: None,
+                    arch: None,
+                    dtype: ModelDType::Auto,
+                    topology: None,
+                    organization: None,
+                    write_uqff: None,
+                    from_uqff: None,
+                    imatrix: None,
+                    calibration_file: None,
+                    max_seq_len: 4096,
+                    max_batch_size: 16,
+                    hf_cache_path: None,
+                    matformer_config_path: None,
+                    matformer_slice_name: None,
+                },
+            );
+            m.draft_model_id = draft_id.map(str::to_string);
+            m.draft_gamma = gamma;
+            m
+        };
+
+        // Unknown draft_model_id rejected.
+        let err = validate_multi_model_configs(&[plain_entry("zen7", Some("missing-nano"), None)])
+            .expect_err("unknown draft_model_id must fail");
+        assert!(err.to_string().contains("unknown draft_model_id"), "{err}");
+
+        // Self-draft rejected.
+        let err = validate_multi_model_configs(&[plain_entry("zen7", Some("zen7"), None)])
+            .expect_err("self-draft must fail");
+        assert!(err.to_string().contains("cannot reference itself"), "{err}");
+
+        // Two-node cycle rejected.
+        let err = validate_multi_model_configs(&[
+            plain_entry("a", Some("b"), None),
+            plain_entry("b", Some("a"), None),
+        ])
+        .expect_err("2-cycle must fail");
+        assert!(err.to_string().contains("cyclic draft_model_id"), "{err}");
+
+        // Three-node cycle rejected.
+        let err = validate_multi_model_configs(&[
+            plain_entry("a", Some("b"), None),
+            plain_entry("b", Some("c"), None),
+            plain_entry("c", Some("a"), None),
+        ])
+        .expect_err("3-cycle must fail");
+        assert!(err.to_string().contains("cyclic draft_model_id"), "{err}");
+
+        // Conflict: both draft_model_id and draft_model_path rejected.
+        let mut both = plain_entry("zen7", Some("zen6-nano-0.8b"), Some(4));
+        both.draft_model_path = Some("/models/other".to_string());
+        assert!(
+            validate_multi_model_configs(&[plain_entry("zen6-nano-0.8b", None, None), both])
+                .is_err()
+        );
+
+        // Empty/whitespace draft_model_path rejected.
+        let mut blank_path = plain_entry("zen7", None, Some(4));
+        blank_path.draft_model_path = Some("   ".to_string());
+        assert!(validate_multi_model_configs(&[blank_path]).is_err());
+
+        // Adapter-only entry setting draft_model_id or draft_model_path rejected.
+        let dir = "/data/models/zen7-gguf";
+        let files = "Zen7-35B-A3B-Q4_K_M.gguf";
+        let mut adapter_with_draft = gguf_adapter("zen7-coder", dir, files, "/data/adapters/coder");
+        adapter_with_draft.draft_model_id = Some("zen6-nano-0.8b".to_string());
+        let err = validate_multi_model_configs(&[
+            plain_entry("zen6-nano-0.8b", None, None),
+            gguf_base("zen7", dir, files),
+            adapter_with_draft,
+        ])
+        .expect_err("adapter-only entry with draft_model_id must fail closed");
+        assert!(err.to_string().contains("adapter-only entry"), "{err}");
+
+        // Invalid gamma rejected.
+        assert!(validate_multi_model_configs(&[plain_entry("a", None, Some(0))]).is_err());
+        assert!(validate_multi_model_configs(&[plain_entry("a", None, Some(17))]).is_err());
+
+        // Topological ordering moves drafter before targets even when listed after them.
+        let ordered = order_models_for_load(vec![
+            plain_entry("zen7", Some("zen6-nano-0.8b"), Some(5)),
+            plain_entry("zen8", Some("zen6-nano-0.8b"), Some(5)),
+            plain_entry("zen6-nano-0.8b", None, None),
+        ])
+        .expect("acyclic draft graph must order cleanly");
+        let ids: Vec<&str> = ordered.iter().map(|m| m.model_id.as_str()).collect();
+        assert_eq!(ids, vec!["zen6-nano-0.8b", "zen7", "zen8"]);
+    }
+
+    #[test]
+    fn shared_drafter_loads_without_paged_attention_while_targets_keep_paged_attention() {
+        let stack_path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/zen-stack.json");
+        let stack_raw = std::fs::read_to_string(&stack_path).expect("read zen-stack.json");
+        let stack = parse_multi_model_config_json(&stack_raw).expect("zen-stack.json parses");
+
+        let shared_drafters = collect_shared_drafter_ids(&stack.models);
+        assert!(shared_drafters.contains("zen6-nano-0.8b"));
+        assert!(!shared_drafters.contains("zen8-nano-4b"));
+        assert!(!shared_drafters.contains("zen7-35b-a3b"));
+        assert!(!shared_drafters.contains("zen8"));
+
+        let base_pa = Some(
+            PagedAttentionConfig::new(Some(32), MemoryGpuConfig::ContextSize(4096), PagedCacheType::Auto)
+                .expect("build PagedAttentionConfig"),
+        );
+
+        // Shared drafter MUST get None (eager KV/hybrid cache); non-drafter targets keep Some(PA).
+        assert!(cache_config_for_model(&stack.models[0], &shared_drafters, base_pa).is_none());
+        assert!(cache_config_for_model(&stack.models[1], &shared_drafters, base_pa).is_some());
+        assert!(cache_config_for_model(&stack.models[2], &shared_drafters, base_pa).is_some());
+        assert!(cache_config_for_model(&stack.models[3], &shared_drafters, base_pa).is_some());
+    }
+
+    #[test]
+    fn select_draft_model_from_path_detects_plain_safetensors_dir_vs_gguf() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("config.json"), b"{}").unwrap();
+        std::fs::write(dir.path().join("model.safetensors"), b"stub").unwrap();
+
+        // Local safetensors directory without explicit GGUF filename -> Plain.
+        match select_draft_model_from_path(dir.path().to_str().unwrap(), None, 8192, 4) {
+            ModelSelected::Plain {
+                model_id,
+                max_seq_len,
+                max_batch_size,
+                ..
+            } => {
+                assert_eq!(model_id, dir.path().to_str().unwrap());
+                assert_eq!(max_seq_len, 8192);
+                assert_eq!(max_batch_size, 4);
+            }
+            other => panic!("expected ModelSelected::Plain for safetensors dir, got {other:?}"),
+        }
+
+        // Explicit quantized file -> GGUF preserved.
+        match select_draft_model_from_path(
+            dir.path().to_str().unwrap(),
+            Some("nano-q4.gguf"),
+            8192,
+            4,
+        ) {
+            ModelSelected::GGUF {
+                quantized_filename, ..
+            } => assert_eq!(quantized_filename, "nano-q4.gguf"),
+            other => panic!("expected ModelSelected::GGUF when quantized file set, got {other:?}"),
+        }
+
+        // Direct .gguf file path -> GGUF with split dir + filename.
+        match select_draft_model_from_path("/data/models/zen6-nano-0.8b.gguf", None, 4096, 2) {
+            ModelSelected::GGUF {
+                quantized_model_id,
+                quantized_filename,
+                ..
+            } => {
+                assert_eq!(quantized_model_id, "/data/models");
+                assert_eq!(quantized_filename, "zen6-nano-0.8b.gguf");
+            }
+            other => panic!("expected ModelSelected::GGUF for .gguf path, got {other:?}"),
+        }
     }
 }
