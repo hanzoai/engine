@@ -40,6 +40,7 @@ pub fn run_train(cfg: TrainRunConfig) -> Result<()> {
         rank: cfg.lora_rank,
         alpha: cfg.lora_alpha.unwrap_or(2.0 * cfg.lora_rank as f64),
         target_modules: LoraConfig::default_target_modules(),
+        ..LoraConfig::default()
     };
     let sft = SftConfig {
         model: cfg.model,

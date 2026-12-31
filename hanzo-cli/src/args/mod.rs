@@ -300,19 +300,59 @@ pub enum Command {
         json: Option<PathBuf>,
     },
 
-    /// Distill: teacher samples completions for a prompt set, student LoRA-trains on them
+    /// Distill: teacher-to-student sequence SFT or logit-KL (+ optional STE QAT recovery)
     Distill {
         /// Teacher model: a Hugging Face repo id or a local directory.
         #[arg(long)]
         teacher: String,
 
-        /// Student model to fine-tune.
+        /// Student model to fine-tune (equal to --teacher enables zero-extra-VRAM self-teacher QAT).
         #[arg(long)]
         student: String,
 
-        /// Prompt set: JSONL of {"prompt"}.
+        /// Prompt or {prompt, completion} JSONL dataset.
         #[arg(long)]
         prompts: PathBuf,
+
+        /// Distillation mode: `sequence` (sample + SFT) or `logit-kl` (token-level KL + optional STE QAT).
+        #[arg(long, default_value = "sequence", value_name = "MODE")]
+        mode: hanzo_train::DistillMode,
+
+        /// STE QAT mode on student projections: `none`, `ternary` (PTQ1_0), `afq2` (lossless MLX 2-bit ternary), or `int4`.
+        #[arg(long, default_value = "none", value_name = "QAT")]
+        qat: hanzo_train::QatMode,
+
+        /// Quantization group size for STE QAT (0 = mode default: 32 for ternary, 64 for afq2/int4).
+        #[arg(long, default_value_t = 0)]
+        qat_group_size: usize,
+
+        /// Forward KL loss weight in `logit-kl` mode.
+        #[arg(long, default_value_t = 1.0)]
+        kl_beta: f64,
+
+        /// Ground-truth CE loss weight in `logit-kl` mode (0.0 = pure KL QAT recovery).
+        #[arg(long, default_value_t = 0.0)]
+        ce_weight: f64,
+
+        /// Softmax temperature T for T^2 * KL(p_teacher(T) || p_student(T)).
+        #[arg(long, default_value_t = 1.0)]
+        kl_temperature: f64,
+
+        /// Optional relative Frobenius trust-region radius ||s * B @ A||_F <= max_rel_frob * ||W_base||_F.
+        #[arg(long)]
+        max_rel_frob: Option<f64>,
+
+        /// Apply STE fake-quantization ONLY to LoRA-adapted modules (e.g. FFN-only PTQ1_0 with Q8_0 attention/GDN).
+        #[arg(long, default_value_t = false)]
+        qat_adapted_only: bool,
+
+        /// Comma-separated projection leaf names to adapt (default: q_proj,k_proj,v_proj,o_proj,gate_proj,up_proj,down_proj).
+        #[arg(long, value_delimiter = ',')]
+        target_modules: Option<Vec<String>>,
+
+        /// Optional first decoder layer index to adapt (layers below stay frozen & detached).
+        #[arg(long)]
+        min_layer: Option<usize>,
 
         /// Teacher generation length per prompt.
         #[arg(long, default_value_t = 128)]
@@ -346,6 +386,36 @@ pub enum Command {
         #[arg(long, default_value = "./distilled")]
         out: PathBuf,
 
+        /// Make the adapter hold in a 4-bit checkpoint with groups of N weights (64 for MLX, 32 for
+        /// GGUF): half of the steps use states from rounded lower layers and noise of that size on
+        /// the upper ones. Needs --min-layer.
+        #[arg(long, value_name = "N")]
+        round_group: Option<usize>,
+
+        /// Skip the pre-training full-corpus score before step 1 (default: false).
+        #[arg(long, default_value_t = false)]
+        skip_initial_score: bool,
+
+        /// Deterministically score a stratified subset of N train rows (seeded by --seed,
+        /// balanced across categories/indices) while still scoring 100% of --held-out/--held rows
+        /// (0 = score all train rows).
+        #[arg(long, default_value_t = 0, value_name = "N")]
+        score_train_sample: usize,
+
+        /// Active tokens projected through `lm_head` + CE/KL loss per micro-chunk (default: 64;
+        /// caps large-vocab Metal/VRAM logit buffers to O(chunk * vocab) while preserving exact
+        /// losses and gradients).
+        #[arg(
+            long,
+            default_value_t = hanzo_train::DEFAULT_HEAD_CHUNK_TOKENS,
+            value_name = "N"
+        )]
+        head_chunk_tokens: usize,
+
+        /// Optional path to also export dense FP32 weight deltas (`scale * B @ A`) for `hanzo-packager fuse-delta`.
+        #[arg(long)]
+        export_delta: Option<PathBuf>,
+
         /// Sampling + shuffle seed.
         #[arg(long, default_value_t = 0)]
         seed: u64,
@@ -353,6 +423,14 @@ pub enum Command {
         /// After training, greedy-sample the student for this prompt (smoke check).
         #[arg(long)]
         sample_prompt: Option<String>,
+
+        /// Execution device: auto, cpu, cuda[:N], metal[:N], or rocm[:N].
+        #[arg(long, default_value = "auto", value_name = "DEVICE")]
+        device: hanzo_train::TrainDevice,
+
+        /// Working dtype for frozen base weights: auto, f32, bf16, or f16.
+        #[arg(long, default_value = "auto", value_name = "DTYPE")]
+        dtype: hanzo_train::TrainDType,
 
         /// Epoch-aware step planning (0.0 < e <= 20.0): overrides --steps with ceil(train_rows * target_epochs / batch_size).max(1).
         #[arg(long)]
@@ -1999,5 +2077,163 @@ mod zen_tests {
     fn commands_that_do_not_resolve_zen_refuse_it() {
         assert!(refuse_zen("zen:auto", "quantize").is_err());
         assert!(refuse_zen("Qwen/Qwen3-4B", "quantize").is_ok());
+    }
+
+    #[test]
+    fn distill_flags_parse_turbo_chunked_and_safeguard_options() {
+        let Command::Distill {
+            mode,
+            skip_initial_score,
+            score_train_sample,
+            head_chunk_tokens,
+            held_out,
+            score_every,
+            save_best,
+            abort_on_bos_collapse,
+            ..
+        } = Cli::try_parse_from([
+            "hanzo",
+            "distill",
+            "--teacher",
+            "m",
+            "--student",
+            "m",
+            "--prompts",
+            "train.jsonl",
+        ])
+        .unwrap()
+        .command
+        else {
+            unreachable!("parses `distill`")
+        };
+        assert_eq!(mode, hanzo_train::DistillMode::Sequence);
+        assert!(!skip_initial_score);
+        assert_eq!(score_train_sample, 0);
+        assert_eq!(head_chunk_tokens, hanzo_train::DEFAULT_HEAD_CHUNK_TOKENS);
+        assert!(held_out.is_none());
+        assert!(score_every.is_none());
+        assert!(!save_best);
+        assert!(!abort_on_bos_collapse);
+
+        let Command::Distill {
+            mode,
+            round_group,
+            min_layer,
+            skip_initial_score,
+            score_train_sample,
+            head_chunk_tokens,
+            held_out,
+            score_every,
+            target_epochs,
+            min_lr_ratio,
+            warmup_steps,
+            save_best,
+            early_stop_patience,
+            min_train_ce,
+            abort_on_bos_collapse,
+            ..
+        } = Cli::try_parse_from([
+            "hanzo",
+            "distill",
+            "--teacher",
+            "m",
+            "--student",
+            "m",
+            "--prompts",
+            "train.jsonl",
+            "--mode",
+            "logit-kl",
+            "--min-layer",
+            "20",
+            "--round-group",
+            "64",
+            "--held",
+            "held.jsonl",
+            "--score-every",
+            "25",
+            "--skip-initial-score",
+            "--score-train-sample",
+            "128",
+            "--head-chunk-tokens",
+            "16",
+            "--target-epochs",
+            "2.0",
+            "--min-lr-ratio",
+            "0.1",
+            "--warmup-steps",
+            "10",
+            "--save-best",
+            "--early-stop-patience",
+            "3",
+            "--min-train-ce",
+            "0.05",
+            "--abort-on-bos-collapse",
+        ])
+        .unwrap()
+        .command
+        else {
+            unreachable!("parses `distill`")
+        };
+        assert_eq!(mode, hanzo_train::DistillMode::LogitKl);
+        assert_eq!(min_layer, Some(20));
+        assert_eq!(round_group, Some(64));
+        assert!(skip_initial_score);
+        assert_eq!(score_train_sample, 128);
+        assert_eq!(head_chunk_tokens, 16);
+        assert_eq!(held_out, Some(PathBuf::from("held.jsonl")));
+        assert_eq!(score_every, Some(25));
+        assert_eq!(target_epochs, Some(2.0));
+        assert_eq!(min_lr_ratio, Some(0.1));
+        assert_eq!(warmup_steps, Some(10));
+        assert!(save_best);
+        assert_eq!(early_stop_patience, Some(3));
+        assert_eq!(min_train_ce, Some(0.05));
+        assert!(abort_on_bos_collapse);
+
+        // `--head-chunk-tokens 0` parses and resolves safely to the default (64).
+        let Command::Distill {
+            head_chunk_tokens, ..
+        } = Cli::try_parse_from([
+            "hanzo",
+            "distill",
+            "--teacher",
+            "m",
+            "--student",
+            "m",
+            "--prompts",
+            "train.jsonl",
+            "--head-chunk-tokens",
+            "0",
+        ])
+        .unwrap()
+        .command
+        else {
+            unreachable!("parses `distill` with zero head-chunk-tokens")
+        };
+        assert_eq!(head_chunk_tokens, 0);
+        assert_eq!(
+            hanzo_train::resolve_head_chunk_tokens(head_chunk_tokens),
+            64
+        );
+
+        // Negative or non-numeric `--head-chunk-tokens` values are rejected by clap.
+        for bad in ["-1", "abc"] {
+            assert!(
+                Cli::try_parse_from([
+                    "hanzo",
+                    "distill",
+                    "--teacher",
+                    "m",
+                    "--student",
+                    "m",
+                    "--prompts",
+                    "train.jsonl",
+                    "--head-chunk-tokens",
+                    bad,
+                ])
+                .is_err(),
+                "expected `--head-chunk-tokens {bad}` to be rejected"
+            );
+        }
     }
 }

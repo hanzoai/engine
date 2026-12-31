@@ -200,14 +200,20 @@ pub struct HardwareFingerprint {
 
 impl HardwareFingerprint {
     pub fn detect(device: &Device, dtype: DType) -> Self {
-        let device_str = match device {
-            Device::Cpu => "cpu".to_string(),
-            Device::Cuda(_) => "cuda".to_string(),
-            Device::Metal(_) => "metal".to_string(),
-            _ if device.is_vulkan() => "vulkan".to_string(),
-            _ if device.is_rocm() => "rocm".to_string(),
-            _ if device.is_wgpu() => "wgpu".to_string(),
-            _ => "other".to_string(),
+        let device_str = if device.is_cpu() {
+            "cpu".to_string()
+        } else if device.is_cuda() {
+            "cuda".to_string()
+        } else if device.is_metal() {
+            "metal".to_string()
+        } else if device.is_vulkan() {
+            "vulkan".to_string()
+        } else if device.is_rocm() {
+            "rocm".to_string()
+        } else if device.is_wgpu() {
+            "wgpu".to_string()
+        } else {
+            "other".to_string()
         };
         let cpu_threads = std::thread::available_parallelism()
             .map(|n| n.get())
@@ -576,6 +582,7 @@ mod tests {
                 rank: 8,
                 alpha: 16.0,
                 target_modules: vec!["q_proj".into(), "v_proj".into()],
+                ..LoraConfig::default()
             },
             hardware: HardwareFingerprint::detect(&Device::Cpu, DType::F32),
         })
