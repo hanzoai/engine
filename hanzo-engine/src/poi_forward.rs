@@ -17,7 +17,13 @@
 
 #![allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
 use crate::poi::{exact_matmul, Mat};
+use crate::poi_lowbit::{
+    FieldMatrix, LowBitError, LowBitMatrix, LowBitPrepared, PackedFormat,
+};
 use crate::poi_transcript::ProofTranscript;
+use hanzo_ml::quantized::{GgmlDType, QTensor};
+use hanzo_ml::{Device, Tensor};
+use hanzo_quant::F8Q8Linear;
 use std::cell::RefCell;
 
 thread_local! {
@@ -55,6 +61,15 @@ fn commit(a: Mat, b: Mat, c: Mat) {
             t.commit_claimed(a, b, c);
         }
     });
+}
+
+/// Commit one packed low-bit matmul to the active transcript, if any. Called by
+/// [`ProvableLowBitLinear::forward_field`] after the exact `F_p` product was computed.
+fn commit_lowbit(a: LowBitMatrix, b: LowBitMatrix, c: FieldMatrix) -> Result<(), LowBitError> {
+    PROOF_CTX.with(|cell| match cell.borrow_mut().as_mut() {
+        Some(t) => t.commit_lowbit_claimed(a, b, c),
+        None => Ok(()),
+    })
 }
 
 /// Deterministic per-row symmetric int8 quantization of a row-major `[rows × cols]` f32 matrix.
@@ -155,6 +170,107 @@ impl ProvableLinear {
         }
         commit(a, self.w_i8.clone(), c);
         y
+    }
+}
+
+/// A proof-bearing linear layer over the existing packed low-bit formats (`Q4_0`,
+/// `Q8_0`, `F8Q8`). `forward_field` quantizes activations to `Q8_0` with the real
+/// `QTensor` kernel, verifies/commits the packed matmul through `hanzo.poi.lowbit/v1`
+/// and returns the exact `F_p` product (`FieldMatrix`), NOT a rounded f32 shadow.
+///
+/// Run inside [`prove`] and the committed low-bit leaf joins the same
+/// [`ProofTranscript`] root as dense `ProvableLinear` layers; a challenger opens
+/// it with `transcript.open_lowbit(index)` and checks it with
+/// `verify_lowbit_opening(root, beacon, &opening, k)`. Any GPU/f32 output a caller
+/// wants to publish from this field product must be related to it separately
+/// (see `poi_lowbit::LOWBIT_PROFILE_V1` accepted semantics).
+#[derive(Clone, Debug)]
+pub struct ProvableLowBitLinear {
+    in_features: usize,
+    out_features: usize,
+    /// Packed weight rows `[out_features x in_features]` in `format`, the exact
+    /// bytes the existing packed dot kernels read.
+    weight: LowBitMatrix,
+}
+
+impl ProvableLowBitLinear {
+    /// Quantize an f32 weight `[out_features x in_features]` into packed bytes
+    /// using the existing kernel (`QTensor::quantize` for Q4_0/Q8_0;
+    /// `F8Q8Linear::from_weight` for F8Q8). `in_features` must be a multiple of 32.
+    pub fn from_f32(
+        weight: &[f32],
+        out_features: usize,
+        in_features: usize,
+        format: PackedFormat,
+    ) -> Result<Self, String> {
+        if out_features == 0 || in_features == 0 || in_features % 32 != 0 {
+            return Err(format!(
+                "ProvableLowBitLinear shape: out={out_features} in={in_features} (in must be non-zero multiple of 32)"
+            ));
+        }
+        if weight.len() != out_features * in_features {
+            return Err(format!(
+                "ProvableLowBitLinear weight shape: {} != {out_features} x {in_features}",
+                weight.len()
+            ));
+        }
+        let tensor = Tensor::from_slice(weight, (out_features, in_features), &Device::Cpu)
+            .map_err(|e| format!("ProvableLowBitLinear tensor: {e}"))?;
+        let bytes: Vec<u8> = match format {
+            PackedFormat::Q4_0 => {
+                let q = QTensor::quantize(&tensor, GgmlDType::Q4_0)
+                    .map_err(|e| format!("ProvableLowBitLinear Q4_0 quantize: {e}"))?;
+                let raw = q
+                    .data()
+                    .map_err(|e| format!("ProvableLowBitLinear Q4_0 bytes: {e}"))?;
+                raw.to_vec()
+            }
+            PackedFormat::Q8_0 => {
+                let q = QTensor::quantize(&tensor, GgmlDType::Q8_0)
+                    .map_err(|e| format!("ProvableLowBitLinear Q8_0 quantize: {e}"))?;
+                let raw = q
+                    .data()
+                    .map_err(|e| format!("ProvableLowBitLinear Q8_0 bytes: {e}"))?;
+                raw.to_vec()
+            }
+            PackedFormat::F8Q8 => {
+                let lin = F8Q8Linear::from_weight(&tensor, None)
+                    .map_err(|e| format!("ProvableLowBitLinear F8Q8 quantize: {e}"))?;
+                lin.packed_bytes().to_vec()
+            }
+        };
+        let weight = LowBitMatrix::from_packed(format, out_features, in_features, &bytes)
+            .map_err(|e| format!("ProvableLowBitLinear packed weight: {e}"))?;
+        Ok(Self { in_features, out_features, weight })
+    }
+
+    pub fn in_features(&self) -> usize { self.in_features }
+    pub fn out_features(&self) -> usize { self.out_features }
+    pub fn weight(&self) -> &LowBitMatrix { &self.weight }
+
+    /// `x` is row-major `[tokens x in_features]` f32; returns the exact
+    /// `[tokens x out_features]` field product after committing the packed
+    /// low-bit matmul leaf to the active transcript (if any).
+    pub fn forward_field(&self, x: &[f32], tokens: usize) -> Result<FieldMatrix, String> {
+        if tokens == 0 || x.len() != tokens * self.in_features {
+            return Err(format!(
+                "ProvableLowBitLinear forward shape: {} values for {tokens} x {}",
+                x.len(), self.in_features
+            ));
+        }
+        let acts = Tensor::from_slice(x, (tokens, self.in_features), &Device::Cpu)
+            .map_err(|e| format!("ProvableLowBitLinear activation tensor: {e}"))?;
+        let q = QTensor::quantize(&acts, GgmlDType::Q8_0)
+            .map_err(|e| format!("ProvableLowBitLinear Q8_0 activation quantize: {e}"))?;
+        let raw = q
+            .data()
+            .map_err(|e| format!("ProvableLowBitLinear Q8_0 activation bytes: {e}"))?;
+        let a = LowBitMatrix::from_packed(PackedFormat::Q8_0, tokens, self.in_features, &raw[..])
+            .map_err(|e| format!("ProvableLowBitLinear packed activation: {e}"))?;
+        let prep = LowBitPrepared::prepare(&a, &self.weight).map_err(|e| e.to_string())?;
+        let c = prep.exact_product();
+        commit_lowbit(a, self.weight.clone(), c.clone()).map_err(|e| e.to_string())?;
+        Ok(c)
     }
 }
 

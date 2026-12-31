@@ -60,6 +60,8 @@ pub const MEMORY_BANKS_UNMOUNT_ROUTE: RouteInfo =
     RouteInfo::new("/v1/memory/banks/unmount", "POST", RouteKind::Hanzo);
 pub const MEMORY_BANKS_ROLLBACK_ROUTE: RouteInfo =
     RouteInfo::new("/v1/memory/banks/rollback", "POST", RouteKind::Hanzo);
+pub const PLE_BANK_STATUS_ROUTE: RouteInfo =
+    RouteInfo::new("/v1/ple-bank/status", "GET", RouteKind::Hanzo);
 pub const LEARNING_IDENTITY_ROUTE: RouteInfo =
     RouteInfo::new("/v1/learning/identity", "GET", RouteKind::Hanzo);
 pub const LEARNING_COMPILE_ROUTE: RouteInfo =
@@ -201,6 +203,7 @@ pub const DISAGG_DECODE_ROUTE: RouteInfo =
     RouteInfo::new("/v1/internal/disagg/decode", "POST", RouteKind::Hanzo);
 pub const DISAGG_POLICY_ROUTE: RouteInfo =
     RouteInfo::new("/v1/internal/disagg/policy", "GET", RouteKind::Hanzo);
+pub const WS_ROUTE: RouteInfo = RouteInfo::new("/v1/ws", "GET", RouteKind::Hanzo);
 
 /// Every route the router registers, besides the docs.
 pub const API_ROUTES: &[RouteInfo] = &[
@@ -221,6 +224,7 @@ pub const API_ROUTES: &[RouteInfo] = &[
     MEMORY_BANKS_MOUNT_ROUTE,
     MEMORY_BANKS_UNMOUNT_ROUTE,
     MEMORY_BANKS_ROLLBACK_ROUTE,
+    PLE_BANK_STATUS_ROUTE,
     LEARNING_IDENTITY_ROUTE,
     LEARNING_COMPILE_ROUTE,
     NEURAL_EDIT_ROUTE,
@@ -283,6 +287,7 @@ pub const API_ROUTES: &[RouteInfo] = &[
     DISAGG_PREFILL_ROUTE,
     DISAGG_DECODE_ROUTE,
     DISAGG_POLICY_ROUTE,
+    WS_ROUTE,
     ROUTE_ROUTE,
     ROUTING_ROUTE,
 ];

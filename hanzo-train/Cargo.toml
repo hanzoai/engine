@@ -15,6 +15,7 @@ homepage.workspace = true
 [dependencies]
 hanzo-ml.workspace = true
 hanzo-nn.workspace = true
+hanzo-quant.workspace = true
 
 anyhow.workspace = true
 thiserror.workspace = true
@@ -38,7 +39,7 @@ utoipa = { workspace = true, optional = true }
 [dev-dependencies]
 
 [features]
-cuda = ["hanzo-ml/cuda", "hanzo-nn/cuda"]
-metal = ["hanzo-ml/metal", "hanzo-nn/metal"]
-rocm = ["hanzo-ml/rocm", "hanzo-nn/rocm"]
+cuda = ["hanzo-ml/cuda", "hanzo-nn/cuda", "hanzo-quant/cuda"]
+metal = ["hanzo-ml/metal", "hanzo-nn/metal", "hanzo-quant/metal"]
+rocm = ["hanzo-ml/rocm", "hanzo-nn/rocm", "hanzo-quant/rocm"]
 utoipa = ["dep:utoipa"]

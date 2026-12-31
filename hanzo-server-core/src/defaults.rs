@@ -214,6 +214,7 @@ impl Defaults {
             qsa_top_k: self.qsa_top_k,
             router_temp: self.router_temp,
             effort_gate: self.effort_gate,
+            adaptive_depth_config: None,
         }
     }
 

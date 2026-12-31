@@ -4194,9 +4194,7 @@ impl Pipeline for GGUFPipeline {
                             "target pipeline has no tokenizer for speculative decoding",
                         )
                     })?;
-                    let draft_guard = draft.try_lock().map_err(|_| {
-                        hanzo_ml::Error::msg("draft pipeline is not exclusively owned")
-                    })?;
+                    let draft_guard = crate::speculative::lock_draft_pipeline(&draft)?;
                     let draft_tok = draft_guard.tokenizer().ok_or_else(|| {
                         hanzo_ml::Error::msg(
                             "draft pipeline has no tokenizer for speculative decoding",

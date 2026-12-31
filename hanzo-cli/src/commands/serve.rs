@@ -15,6 +15,7 @@ use hanzo_server_core::{
     route_registry::{RouteInfo, RouteKind, API_ROUTES},
     router::RouterBuilder,
     server::ServerBuilder,
+    zap_server::{EngineZapConfig, EngineZapHandle, EngineZapServer},
 };
 
 use crate::args::{
@@ -57,6 +58,7 @@ pub(crate) async fn start_server(
 ) -> Result<EmbeddedServerHandle> {
     crate::ensure_cuda_device_order();
     initialize_logging();
+    let port = claim(&server.host, server.port).await?;
 
     let defaults = server.defaults.clone().validated()?;
     hanzo_engine::set_default_inference_policy(defaults.inference_policy())
@@ -111,6 +113,10 @@ pub(crate) async fn start_server(
     // Extract quantization settings
     let isq = extract_isq_setting(&model_type);
 
+    let draft_selected = runtime.draft_model_selected(draft_max_seq_len, draft_max_batch_size)?;
+    let effective_draft_gamma = runtime.effective_draft_gamma()?;
+    let ple_bank_cfg = runtime.ple_bank_config()?;
+
     // Build the Hanzo instance
     let mut builder = ServerBuilder::new()
         .with_model(model_selected)
@@ -150,10 +156,7 @@ pub(crate) async fn start_server(
         .with_paged_attn_block_size_optional(paged_attn_block_size)
         .with_prefill_chunk_size_optional(runtime.prefill_chunk_size)
         .with_mtp_config_optional(runtime.mtp_config())
-        .with_draft_model_optional(
-            runtime.draft_model_selected(draft_max_seq_len, draft_max_batch_size),
-            runtime.gamma(),
-        )
+        .with_draft_model_optional(draft_selected, effective_draft_gamma)
         .with_prompt_lookup_optional(runtime.prompt_lookup_ngram, runtime.gamma())
         .with_sa_bypass_threshold_optional(runtime.sa_bypass_threshold)
         .with_dflash_optional(runtime.dflash.clone(), runtime.dflash_block_size)
@@ -162,7 +165,8 @@ pub(crate) async fn start_server(
         .with_no_lsa(runtime.no_lsa)
         .with_qsa_sliding_window_optional(runtime.qsa_sliding_window_config())
         .with_zen8_ttt_optional(runtime.zen8_ttt_config())
-        .with_paged_attn_cache_type(paged_cache_type);
+        .with_paged_attn_cache_type(paged_cache_type)
+        .with_ple_bank_optional(ple_bank_cfg);
 
     let sandbox_profile = default_sandbox_profile(&runtime);
 
@@ -260,13 +264,13 @@ pub(crate) async fn start_server(
     }
 
     let hanzo_for_handle = hanzo_for_mdns.clone();
-    let listener =
-        tokio::net::TcpListener::bind(format!("{}:{}", server.host, server.port)).await?;
+    let listener = port.listen(1024)?;
     let bound_port = listener.local_addr()?.port();
 
     info!("Server listening on http://{}:{}", server.host, bound_port);
     log_api_surfaces(&server.host, bound_port);
 
+    let zap_handle = start_engine_zap(&server, app.clone()).await?;
     let advertiser = start_advertiser(&server, bound_port, hanzo_for_mdns, kai_model_ids.clone());
 
     EmbeddedServerHandle::spawn(
@@ -276,7 +280,50 @@ pub(crate) async fn start_server(
         hanzo_for_handle,
         kai_model_ids,
         advertiser,
+        zap_handle,
     )
+}
+
+/// The server's port, taken before the model loads. It refuses connections until `listen`.
+/// A load lasts minutes, and a free port can go to an outgoing connection meanwhile.
+pub(crate) async fn claim(host: &str, port: u16) -> Result<tokio::net::TcpSocket> {
+    let at = tokio::net::lookup_host((host, port))
+        .await?
+        .next()
+        .with_context(|| format!("{host} has no address"))?;
+    let socket = match at.is_ipv4() {
+        true => tokio::net::TcpSocket::new_v4()?,
+        false => tokio::net::TcpSocket::new_v6()?,
+    };
+    #[cfg(unix)]
+    socket.set_reuseaddr(true)?;
+    socket
+        .bind(at)
+        .with_context(|| format!("{at} cannot be served on"))?;
+    Ok(socket)
+}
+
+/// Start the Pure-PQ native binary ZAP listener (`--zap-addr` / `HANZO_ZAP_ADDR`,
+/// defaulting to `0.0.0.0:36901` when Pure-PQ mTLS certs are present).
+/// Fails closed whenever explicitly configured without valid Pure-PQ mTLS certs.
+pub(crate) async fn start_engine_zap(
+    server: &ServerOptions,
+    app: axum::Router,
+) -> Result<Option<EngineZapHandle>> {
+    let zap_cfg = EngineZapConfig::from_cli_and_env(server.zap_addr.as_deref())
+        .map_err(anyhow::Error::msg)?;
+    let Some(cfg) = zap_cfg else {
+        return Ok(None);
+    };
+    let explicit = cfg.explicit;
+    match EngineZapServer::serve(cfg, app).await {
+        Ok(handle) => Ok(Some(handle)),
+        Err(e) if explicit => Err(anyhow::Error::msg(e)),
+        Err(e) => {
+            tracing::warn!("Auto-enabled Pure-PQ ZAP listener skipped: {e}");
+            Ok(None)
+        }
+    }
 }
 
 /// Returns `true` when `host` is a loopback bind address (`127.0.0.1`, `::1`, `localhost`,
@@ -399,6 +446,7 @@ pub(crate) fn log_api_surfaces(host: &str, port: u16) {
 
     info!("OpenAI-compatible API: {root}/v1");
     info!("Anthropic-compatible API: {root}");
+    info!("Native Binary WebSocket API: ws://{client_host}:{port}/v1/ws");
     info!("Swagger UI docs: {root}/docs");
 
     log_routes(API_ROUTES, RouteKind::OpenAi);
@@ -1242,6 +1290,16 @@ mod tests {
 
     use super::*;
     use crate::args::{SandboxNetworkMode, SandboxProfileArg};
+
+    #[tokio::test]
+    async fn a_claimed_port_is_kept_and_refuses_until_it_listens() {
+        let port = claim("127.0.0.1", 0).await.unwrap();
+        let at = port.local_addr().unwrap();
+        assert!(tokio::net::TcpStream::connect(at).await.is_err());
+        let _listener = port.listen(8).unwrap();
+        assert!(tokio::net::TcpStream::connect(at).await.is_ok());
+        assert!(claim("127.0.0.1", at.port()).await.is_err());
+    }
 
     fn options(mode: SandboxMode) -> SandboxOptions {
         SandboxOptions {

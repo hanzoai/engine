@@ -209,6 +209,7 @@ pub async fn run_quantize(model_type: QuantizeModelType, global: GlobalOptions) 
         // Build the Hanzo instance - this triggers model loading and UQFF generation
         let _hanzo = ServerBuilder::new()
             .with_model(model_selected)
+            .converting()
             .with_max_seqs(1)
             .with_no_kv_cache(defaults::NO_KV_CACHE)
             .with_token_source(global.token_source.clone())
