@@ -1,22 +1,34 @@
+pub mod accelerator_profile;
 pub(crate) mod cix;
 #[cfg(feature = "cix-npu")]
 pub(crate) mod cix_cache;
 pub mod executor;
 #[cfg(feature = "xdna-npu")]
 pub(crate) mod hybrid_encoder;
+pub mod kai_npu;
 pub mod manifest;
 pub mod model;
 #[cfg(feature = "openvino-npu")]
 pub(crate) mod openvino;
 pub mod response;
+pub mod speech_npu;
 #[cfg(test)]
 pub(crate) mod test_utils;
 pub mod utils;
 #[cfg(feature = "xdna-npu")]
 pub(crate) mod xdna;
 
+pub use accelerator_profile::{
+    plan_host_placement, probe_host_topology, AcceleratorDevice, HostAcceleratorTopology,
+    HostHardwareCaps, PlacementPlan, WorkloadKind, ACCELERATOR_OVERRIDE_ENV, NVIDIA_GPU_ARCH_ENV,
+};
 pub use cix::CixZhouyiExecutor;
 pub use executor::{BucketSpec, GraphBundle, GraphExecutor, ProbeStatus};
+pub use kai_npu::{
+    NoulSafetyResult, NoulSafetyVerdict, NpuKaiBucket, NpuKaiConfig, NpuKaiDecision,
+    NpuKaiEncoder, NpuKaiLayerWeights, NpuKaiMetrics, NpuKaiWeights, JIN_ABSTAIN_TOKEN,
+    KAI_20HZ_BUDGET_MS,
+};
 pub use manifest::{Manifest, ManifestBucket};
 pub use model::{
     build_model_from_dir, create_executor, executor_probe, FastTokenizer, NpuEmbeddingModel,
@@ -25,6 +37,15 @@ pub use model::{
 #[cfg(feature = "openvino-npu")]
 pub use openvino::OpenVinoExecutor;
 pub use response::NpuEmbeddingResponse;
+#[cfg(feature = "openvino-npu")]
+pub use speech_npu::OpenVinoSpeechHook;
+#[cfg(feature = "xdna-npu")]
+pub use speech_npu::XdnaNpuMatmul;
+pub use speech_npu::{
+    round_to_bf16_f32, to_bf16, AudioEncoderLayerWeights, Bf16SimulatedXdnaMatmul, CpuF32Matmul,
+    NpuAudioEncoder, NpuAudioEncoderConfig, NpuAudioEncoderWeights, NpuMatmulBackend,
+    NpuSpeechMetrics, NpuVadBucket, NpuVadConfig, VAD_FRAME_SAMPLES,
+};
 #[cfg(test)]
 pub use test_utils::{MockExecutor, MockShared, MockTokenizer};
 #[cfg(feature = "xdna-npu")]
