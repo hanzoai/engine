@@ -305,7 +305,7 @@ mod tests {
 
         // Each 32-element group must have at most 3 distinct values {-d, 0, +d}.
         let vals = w_ste.flatten_all().unwrap().to_vec1::<f32>().unwrap();
-        for grp in vals.chunks_exact(32) {
+        for grp in vals.as_chunks::<32>().0 {
             let max_abs = grp.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
             for &v in grp {
                 let err = (v.abs() - max_abs).abs().min(v.abs());

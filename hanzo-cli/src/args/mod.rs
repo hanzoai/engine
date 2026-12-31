@@ -404,6 +404,16 @@ pub enum Command {
         #[arg(long, default_value_t = 0, value_name = "N")]
         score_train_sample: usize,
 
+        /// Active tokens projected through `lm_head` + CE/KL loss per micro-chunk (default: 64;
+        /// caps large-vocab Metal/VRAM logit buffers to O(chunk * vocab) while preserving exact
+        /// losses and gradients).
+        #[arg(
+            long,
+            default_value_t = hanzo_train::DEFAULT_HEAD_CHUNK_TOKENS,
+            value_name = "N"
+        )]
+        head_chunk_tokens: usize,
+
         /// Optional path to also export dense FP32 weight deltas (`scale * B @ A`) for `hanzo-packager fuse-delta`.
         #[arg(long)]
         export_delta: Option<PathBuf>,
@@ -2081,6 +2091,7 @@ mod zen_tests {
         let Command::Distill {
             skip_initial_score,
             score_train_sample,
+            head_chunk_tokens,
             ..
         } = Cli::try_parse_from([
             "hanzo",
@@ -2099,10 +2110,12 @@ mod zen_tests {
         };
         assert!(!skip_initial_score);
         assert_eq!(score_train_sample, 0);
+        assert_eq!(head_chunk_tokens, hanzo_train::DEFAULT_HEAD_CHUNK_TOKENS);
 
         let Command::Distill {
             skip_initial_score,
             score_train_sample,
+            head_chunk_tokens,
             ..
         } = Cli::try_parse_from([
             "hanzo",
@@ -2116,6 +2129,8 @@ mod zen_tests {
             "--skip-initial-score",
             "--score-train-sample",
             "128",
+            "--head-chunk-tokens",
+            "16",
         ])
         .unwrap()
         .command
@@ -2124,5 +2139,6 @@ mod zen_tests {
         };
         assert!(skip_initial_score);
         assert_eq!(score_train_sample, 128);
+        assert_eq!(head_chunk_tokens, 16);
     }
 }

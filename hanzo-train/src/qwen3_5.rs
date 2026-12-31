@@ -1055,6 +1055,21 @@ impl Qwen35LoraModel {
         self.norm.forward_diff(&xs)
     }
 
+    /// Post-norm hidden states `(b, l, hidden)`.
+    pub fn forward_hidden(&self, input_ids: &Tensor, base_only: bool) -> Result<Tensor> {
+        let hs = self.hidden(input_ids, base_only)?;
+        if base_only {
+            Ok(hs.detach())
+        } else {
+            Ok(hs)
+        }
+    }
+
+    /// Project hidden states `(..., hidden)` through frozen `lm_head`.
+    pub fn project_logits(&self, hidden: &Tensor) -> Result<Tensor> {
+        self.lm_head.forward(hidden)
+    }
+
     pub fn forward(&self, input_ids: &Tensor) -> Result<Tensor> {
         let hs = self.hidden(input_ids, false)?;
         self.lm_head.forward(&hs)
@@ -1266,6 +1281,7 @@ pub(crate) mod tests {
             score_every: 0,
             skip_initial_score: false,
             score_train_sample: 0,
+            head_chunk_tokens: crate::DEFAULT_HEAD_CHUNK_TOKENS,
             export_delta: Some(dir.path().join("out/delta_f32.safetensors")),
             seed: 13,
             sample_prompt: None,
@@ -1523,6 +1539,7 @@ pub(crate) mod tests {
             score_every: 0,
             skip_initial_score: false,
             score_train_sample: 0,
+            head_chunk_tokens: crate::DEFAULT_HEAD_CHUNK_TOKENS,
             export_delta: Some(delta_path.clone()),
             seed: 7,
             sample_prompt: None,

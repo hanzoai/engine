@@ -155,17 +155,19 @@ fn scores(
     client: &TrainingClient,
     upper: &UpperLayers,
     group: Option<usize>,
+    head_chunk_tokens: usize,
     sets: [&[&SuffixRow]; 2],
 ) -> anyhow::Result<[Vec<SuffixScore>; 2]> {
     let mut out = [Vec::new(), Vec::new()];
     for (scores, rows) in out.iter_mut().zip(sets) {
-        scores.push(client.score_suffix_refs(upper, true, rows)?);
+        scores.push(client.score_suffix_refs_chunked(upper, true, rows, head_chunk_tokens)?);
     }
     if let Some(g) = group {
         let served = upper.rounded(g)?;
         for (scores, rows) in out.iter_mut().zip(sets) {
-            scores.push(client.score_suffix_refs(&served, false, rows)?);
+            scores.push(client.score_suffix_refs_chunked(&served, false, rows, head_chunk_tokens)?);
         }
+        drop(served);
     }
     client.device().synchronize()?;
     Ok(out)
@@ -224,7 +226,7 @@ pub(super) fn run(
         );
         [Vec::new(), Vec::new()]
     } else {
-        let initial = scores(&client, &upper, cfg.round_group, sets)?;
+        let initial = scores(&client, &upper, cfg.round_group, cfg.head_chunk_tokens, sets)?;
         tracing::info!(
             rows = rows.len(),
             train_scored_rows = %train_scored_rows,
@@ -256,7 +258,7 @@ pub(super) fn run(
         }
         let group = cfg.round_group.filter(|_| rng.random_bool(0.5));
         if let Some(g) = group {
-            if drawn % DRAW == 0 {
+            if drawn.is_multiple_of(DRAW) {
                 // The old copy goes first, so that two are never alive.
                 drop(noisy.take());
                 client.device().synchronize()?;
@@ -265,13 +267,14 @@ pub(super) fn run(
             drawn += 1;
         }
         let layers = noisy.as_ref().filter(|_| group.is_some()).unwrap_or(&upper);
-        let out = client.forward_backward_suffix(
+        let out = client.forward_backward_suffix_chunked(
             layers,
             group.is_none(),
             &batch,
             cfg.ce_weight,
             cfg.kl_beta,
             cfg.kl_temperature,
+            cfg.head_chunk_tokens,
         )?;
         let adam = AdamParams {
             lr: rate(step, cfg.steps, cfg.lr),
@@ -307,7 +310,7 @@ pub(super) fn run(
         if cfg.score_every > 0 && step % cfg.score_every == 0 && step < cfg.steps {
             noisy = None;
             drawn = 0;
-            let now = scores(&client, &upper, cfg.round_group, sets)?;
+            let now = scores(&client, &upper, cfg.round_group, cfg.head_chunk_tokens, sets)?;
             tracing::info!(
                 step,
                 train_scored_rows = %train_scored_rows,
@@ -324,7 +327,7 @@ pub(super) fn run(
     drop(noisy);
     client.device().synchronize()?;
     let elapsed_secs = started.elapsed().as_secs_f64();
-    let after = scores(&client, &upper, cfg.round_group, sets)?;
+    let after = scores(&client, &upper, cfg.round_group, cfg.head_chunk_tokens, sets)?;
     tracing::info!(
         train_scored_rows = %train_scored_rows,
         held_rows = held_answer_count,

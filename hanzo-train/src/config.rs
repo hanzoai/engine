@@ -164,7 +164,7 @@ impl ModelConfig {
         }
         if let Some(interval) = self.full_attention_interval {
             if interval > 0 {
-                return (idx + 1) % interval != 0;
+                return !(idx + 1).is_multiple_of(interval);
             }
         }
         false

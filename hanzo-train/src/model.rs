@@ -248,11 +248,43 @@ impl UpperLayers {
         }
     }
 
-    /// The untrained model's side of one row, from position `start` on.
+    /// Hands `each(row, offset, logits)` chunks of at most `chunk_tokens` logits of every row
+    /// from its `start` on, avoiding full `[seq_len, vocab]` allocations on large vocabularies.
+    pub fn logits_chunked(
+        &self,
+        states: &[&Tensor],
+        starts: &[usize],
+        base_only: bool,
+        chunk_tokens: usize,
+        each: &mut dyn FnMut(usize, usize, &Tensor) -> Result<()>,
+    ) -> Result<()> {
+        match &self.0 {
+            Upper::Standard(s) => {
+                s.logits_chunked(states, starts, base_only, chunk_tokens, each)
+            }
+            Upper::Qwen35(s) => s.logits_chunked(states, starts, base_only, chunk_tokens, each),
+        }
+    }
+
+    /// The untrained model's side of one row, from position `start` on (stored on CPU).
+    #[cfg(test)]
     pub(crate) fn held(&self, state: &Tensor, start: usize) -> Result<Held> {
         match &self.0 {
             Upper::Standard(s) => s.held(state, start),
             Upper::Qwen35(s) => s.held(state, start),
+        }
+    }
+
+    /// The untrained model's side of a batch of rows, stored on CPU so Metal's pool pins zero
+    /// buffers across rows.
+    pub(crate) fn held_batch_cpu(
+        &self,
+        states: &[&Tensor],
+        starts: &[usize],
+    ) -> Result<Vec<Held>> {
+        match &self.0 {
+            Upper::Standard(s) => s.held_batch_cpu(states, starts),
+            Upper::Qwen35(s) => s.held_batch_cpu(states, starts),
         }
     }
 
@@ -267,6 +299,22 @@ impl UpperLayers {
         match &self.0 {
             Upper::Standard(s) => s.learn(vars, states, starts, loss),
             Upper::Qwen35(s) => s.learn(vars, states, starts, loss),
+        }
+    }
+
+    /// Gradients of `vars` with `lm_head` + loss micro-chunked into at most `chunk_tokens`
+    /// tokens per chunk (`loss(row, offset, len, logits)`).
+    pub fn learn_chunked(
+        &self,
+        vars: &[Var],
+        states: &[&Tensor],
+        starts: &[usize],
+        chunk_tokens: usize,
+        loss: &mut dyn FnMut(usize, usize, usize, &Tensor) -> Result<Tensor>,
+    ) -> Result<GradStore> {
+        match &self.0 {
+            Upper::Standard(s) => s.learn_chunked(vars, states, starts, chunk_tokens, loss),
+            Upper::Qwen35(s) => s.learn_chunked(vars, states, starts, chunk_tokens, loss),
         }
     }
 
@@ -385,12 +433,37 @@ impl LoraModel {
         }
     }
 
+    /// Like [`Self::states`], streaming batches through the frozen prefix and returning exact
+    /// contiguous CPU tensors (in model dtype) so GPU memory stays bounded to a single batch.
+    pub fn states_cpu(&self, token_slices: &[&[u32]], group: Option<usize>) -> Result<Vec<Tensor>> {
+        match self {
+            Self::Standard(m) => m.stack()?.states_cpu(token_slices, group),
+            Self::Qwen35(m) => m.stack()?.states_cpu(token_slices, group),
+        }
+    }
+
     /// The trained layers and the head. They follow the adapters while those are trained.
     pub fn upper(&self) -> Result<UpperLayers> {
         Ok(UpperLayers(match self {
             Self::Standard(m) => Upper::Standard(m.stack()?.suffix()),
             Self::Qwen35(m) => Upper::Qwen35(m.stack()?.suffix()),
         }))
+    }
+
+    /// Post-norm hidden states `(b, l, hidden)`. When `base_only`, LoRA and QAT are bypassed.
+    pub fn forward_hidden(&self, input_ids: &Tensor, base_only: bool) -> Result<Tensor> {
+        match self {
+            Self::Standard(m) => m.forward_hidden(input_ids, base_only),
+            Self::Qwen35(m) => m.forward_hidden(input_ids, base_only),
+        }
+    }
+
+    /// Project hidden states `(..., hidden)` through frozen `lm_head` -> `(..., vocab)`.
+    pub fn project_logits(&self, hidden: &Tensor) -> Result<Tensor> {
+        match self {
+            Self::Standard(m) => m.project_logits(hidden),
+            Self::Qwen35(m) => m.project_logits(hidden),
+        }
     }
 
     pub fn forward(&self, input_ids: &Tensor) -> Result<Tensor> {
@@ -640,6 +713,21 @@ impl StandardLoraModel {
             )?;
         }
         self.norm.forward_diff(&xs)
+    }
+
+    /// Post-norm hidden states `(b, l, hidden)`.
+    pub fn forward_hidden(&self, input_ids: &Tensor, base_only: bool) -> Result<Tensor> {
+        let hs = self.hidden(input_ids, base_only)?;
+        if base_only {
+            Ok(hs.detach())
+        } else {
+            Ok(hs)
+        }
+    }
+
+    /// Project hidden states `(..., hidden)` through frozen `lm_head`.
+    pub fn project_logits(&self, hidden: &Tensor) -> Result<Tensor> {
+        self.lm_head.forward(hidden)
     }
 
     /// Logits over the vocabulary for every position: `(b, l) -> (b, l, vocab)`.

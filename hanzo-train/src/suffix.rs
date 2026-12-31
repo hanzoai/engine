@@ -7,14 +7,46 @@
 //! and part of the training runs through a copy of the upper layers whose weights carry fresh noise
 //! of the size of that rounding. The trained weights stay those of the master.
 
-use hanzo_ml::{backprop::GradStore, DType, Device, Module, Result, Tensor, Var};
+use hanzo_ml::{backprop::GradStore, DType, Device, DeviceLocation, Module, Result, Tensor, Var};
 use hanzo_nn::{Embedding, Linear, RmsNorm};
 use hanzo_quant::affine4;
 
 use crate::lora::LoraLinear;
 
-/// Tokens that run through the frozen layers in one batch.
+/// Tokens that run through the frozen layers in one batch on CUDA / ROCm / CPU.
 const TOGETHER: usize = 8192;
+/// Bounded token budget per batch on Apple Metal unified memory so attention `(B, H, L, L)` and
+/// GDN `(B*H*blocks, 64, 64)` buffers stay compact.
+const METAL_TOGETHER: usize = 2048;
+/// Periodic layer sync interval on Metal inside multi-layer forward loops.
+const METAL_LAYER_SYNC_EVERY: usize = 4;
+/// Default number of active tokens projected through `lm_head` + CE/KL loss per micro-chunk.
+/// Fixed 64-token chunks cap `64 × 248,320 × 4B` at ~64 MiB and let Metal's power-of-2 buffer
+/// pool reuse one single allocation across all rows instead of caching hundreds of sequence sizes.
+pub const DEFAULT_HEAD_CHUNK_TOKENS: usize = 64;
+
+/// Resolve a requested `--head-chunk-tokens` value (`0` falls back to [`DEFAULT_HEAD_CHUNK_TOKENS`]).
+pub fn resolve_head_chunk_tokens(requested: usize) -> usize {
+    if requested == 0 {
+        DEFAULT_HEAD_CHUNK_TOKENS
+    } else {
+        requested
+    }
+}
+
+#[inline]
+fn is_metal_device(device: &Device) -> bool {
+    matches!(device.location(), DeviceLocation::Metal { .. })
+}
+
+/// Token budget per frozen/scoring batch for `device`.
+pub(crate) fn token_budget(device: &Device) -> usize {
+    if is_metal_device(device) {
+        METAL_TOGETHER
+    } else {
+        TOGETHER
+    }
+}
 
 /// A decoder layer that can be copied with other weights.
 pub(crate) trait Block: Clone {
@@ -92,8 +124,9 @@ pub(crate) struct Suffix<B> {
     sin: Tensor,
 }
 
-/// What the untrained layers pass to the output layer for one row, with that layer. The logits
-/// themselves take a hundred times the room, so they are made again when they are needed.
+/// What the untrained layers pass to the output layer for one row, with that layer. Stored on CPU
+/// in model dtype so cached rows hold zero GPU/Metal buffers; chunks are streamed to the compute
+/// device on demand.
 #[derive(Clone)]
 pub(crate) struct Held {
     last: Tensor,
@@ -102,10 +135,28 @@ pub(crate) struct Held {
 }
 
 impl Held {
-    /// The untrained model's logits `(positions, vocabulary)`.
-    pub fn logits(&self) -> Result<Tensor> {
-        let logits = self.head.forward(&self.norm.forward_diff(&self.last)?)?;
+    /// Device holding the cached teacher pre-head state (`Device::Cpu`).
+    #[cfg(test)]
+    pub(crate) fn state_device(&self) -> &Device {
+        self.last.device()
+    }
+
+    /// The untrained model's logits `(len, vocabulary)` for positions `[offset..offset + len)`.
+    pub fn logits_range(&self, offset: usize, len: usize, device: &Device) -> Result<Tensor> {
+        let chunk = self
+            .last
+            .narrow(1, offset, len)?
+            .force_contiguous()?
+            .to_device(device)?;
+        let logits = self.head.forward(&self.norm.forward_diff(&chunk)?)?;
         Ok(logits.squeeze(0)?.detach())
+    }
+
+    /// The untrained model's logits `(positions, vocabulary)`.
+    #[cfg(test)]
+    pub fn logits(&self) -> Result<Tensor> {
+        let total = self.last.dim(1)?;
+        self.logits_range(0, total, self.head.weight().device())
     }
 }
 
@@ -114,7 +165,8 @@ impl<B: Block> Stack<'_, B> {
     /// are rounded to 4 bits in groups of that size, one layer at a time.
     pub fn states(&self, inputs: &[Tensor], group: Option<usize>) -> Result<Vec<Tensor>> {
         let lengths: Vec<usize> = inputs.iter().map(Tensor::elem_count).collect();
-        let batches = batches(&lengths);
+        let batches = batches_with_budget(&lengths, token_budget(self.device));
+        let metal = is_metal_device(self.device);
         let mut states = Vec::with_capacity(batches.len());
         for batch in &batches {
             let longest = batch
@@ -130,13 +182,20 @@ impl<B: Block> Stack<'_, B> {
                 Some(g) => affine4::round(&xs, g)?,
                 None => xs,
             });
+            if metal {
+                self.device.synchronize()?;
+            }
         }
         for layer in &self.layers[..self.first] {
             let rounded = group.map(|g| layer.rounded(g)).transpose()?;
             for xs in &mut states {
                 let layer = rounded.as_ref().unwrap_or(layer);
                 *xs = step(layer, xs, self.cos, self.sin, true)?.detach();
+                if metal {
+                    self.device.synchronize()?;
+                }
             }
+            drop(rounded);
             self.device.synchronize()?;
         }
         // The states stay: they must not take the large buffers of the layers.
@@ -145,6 +204,70 @@ impl<B: Block> Stack<'_, B> {
         for (batch, xs) in batches.iter().zip(&states) {
             for (row, &i) in batch.iter().enumerate() {
                 let kept = xs.narrow(0, row, 1)?.narrow(1, 0, inputs[i].elem_count())?;
+                out[i] = Some(kept.force_contiguous()?);
+            }
+        }
+        Ok(out.into_iter().flatten().collect())
+    }
+
+    /// Streams each batch through the frozen lower layers one at a time, storing intermediate
+    /// batch states and final per-row `(1, n, hidden)` tensors on `Device::Cpu` in model dtype.
+    ///
+    /// Peak GPU memory is bounded to one batch (`<= 2048` tokens on Metal) plus one frozen layer,
+    /// and zero GPU/Metal pool buffers remain pinned after return.
+    pub fn states_cpu(&self, token_slices: &[&[u32]], group: Option<usize>) -> Result<Vec<Tensor>> {
+        if token_slices.is_empty() {
+            return Ok(Vec::new());
+        }
+        let lengths: Vec<usize> = token_slices.iter().map(|s| s.len()).collect();
+        let batches = batches_with_budget(&lengths, token_budget(self.device));
+        let metal = is_metal_device(self.device);
+
+        let mut states_cpu = Vec::with_capacity(batches.len());
+        for batch in &batches {
+            let longest = batch.iter().map(|&i| lengths[i]).max().unwrap_or(0);
+            let mut flat = vec![0u32; batch.len() * longest];
+            for (row, &idx) in batch.iter().enumerate() {
+                let toks = token_slices[idx];
+                flat[row * longest..row * longest + toks.len()].copy_from_slice(toks);
+            }
+            let xs_cpu = {
+                let input = Tensor::from_vec(flat, (batch.len(), longest), self.device)?;
+                let xs = self.embed.forward(&input)?;
+                let xs = match group {
+                    Some(g) => affine4::round(&xs, g)?,
+                    None => xs,
+                };
+                xs.force_contiguous()?.to_device(&Device::Cpu)?
+            };
+            if metal {
+                self.device.synchronize()?;
+            }
+            states_cpu.push(xs_cpu);
+        }
+
+        for layer in &self.layers[..self.first] {
+            let rounded = group.map(|g| layer.rounded(g)).transpose()?;
+            let active_layer = rounded.as_ref().unwrap_or(layer);
+            for xs_cpu in &mut states_cpu {
+                let next_cpu = {
+                    let xs_dev = xs_cpu.to_device(self.device)?;
+                    let out_dev = step(active_layer, &xs_dev, self.cos, self.sin, true)?.detach();
+                    out_dev.force_contiguous()?.to_device(&Device::Cpu)?
+                };
+                *xs_cpu = next_cpu;
+                if metal {
+                    self.device.synchronize()?;
+                }
+            }
+            drop(rounded);
+            self.device.synchronize()?;
+        }
+
+        let mut out = vec![None; token_slices.len()];
+        for (batch, xs_cpu) in batches.iter().zip(states_cpu) {
+            for (row, &i) in batch.iter().enumerate() {
+                let kept = xs_cpu.narrow(0, row, 1)?.narrow(1, 0, lengths[i])?;
                 out[i] = Some(kept.force_contiguous()?);
             }
         }
@@ -162,19 +285,27 @@ impl<B: Block> Stack<'_, B> {
     }
 }
 
-/// Rows of like length share a batch of at most [`TOGETHER`] tokens. They are filled up on the right:
+/// Rows of like length share a batch of at most `budget` tokens. They are filled up on the right:
 /// a causal layer passes nothing from there to earlier positions.
-pub(crate) fn batches(lengths: &[usize]) -> Vec<Vec<usize>> {
+pub(crate) fn batches_with_budget(lengths: &[usize], budget: usize) -> Vec<Vec<usize>> {
+    let cap = budget.max(1);
     let mut order: Vec<usize> = (0..lengths.len()).collect();
     order.sort_by_key(|&i| lengths[i]);
     let mut batches: Vec<Vec<usize>> = Vec::new();
     for i in order {
         match batches.last_mut() {
-            Some(b) if (b.len() + 1) * lengths[i] <= TOGETHER => b.push(i),
+            Some(b) if (b.len() + 1) * lengths[i] <= cap => b.push(i),
             _ => batches.push(vec![i]),
         }
     }
     batches
+}
+
+/// Rows of like length share a batch of at most [`TOGETHER`] tokens.
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn batches(lengths: &[usize]) -> Vec<Vec<usize>> {
+    batches_with_budget(lengths, TOGETHER)
 }
 
 /// Splits a batch so that no row is filled up to more than twice its length: one row with a long tool
@@ -205,7 +336,7 @@ fn together(states: &[&Tensor]) -> Result<Tensor> {
 }
 
 impl<B: Block> Suffix<B> {
-    /// Logits `(positions, vocabulary)` of one row of the last state, from position `start` on.
+    /// Logits `(positions, vocabulary)` of one row of the last state, from `start` to `end`.
     fn head(&self, last: &Tensor, row: usize, start: usize, end: usize) -> Result<Tensor> {
         let kept = last.narrow(0, row, 1)?.narrow(1, start, end - start)?;
         self.head
@@ -229,24 +360,99 @@ impl<B: Block> Suffix<B> {
         Ok(())
     }
 
+    /// Hands chunks of at most `chunk_tokens` logits `(len, vocabulary)` of each row, starting
+    /// at `starts[row]`, to `each(row, offset, logits)`. Keeps no autograd graph and flushes Metal
+    /// buffers after each chunk so peak `lm_head` VRAM is O(`chunk_tokens * vocab`).
+    pub fn logits_chunked(
+        &self,
+        states: &[&Tensor],
+        starts: &[usize],
+        base_only: bool,
+        chunk_tokens: usize,
+        each: &mut dyn FnMut(usize, usize, &Tensor) -> Result<()>,
+    ) -> Result<()> {
+        let dev = self.norm.weight().device();
+        let metal = is_metal_device(dev);
+        let xs = self.last(states, base_only)?;
+        if metal {
+            dev.synchronize()?;
+        }
+        let chunk = resolve_head_chunk_tokens(chunk_tokens);
+        for (row, (state, &start)) in states.iter().zip(starts).enumerate() {
+            let end = state.dim(1)?;
+            let total = end.saturating_sub(start);
+            let mut offset = 0usize;
+            while offset < total {
+                let len = (total - offset).min(chunk);
+                {
+                    let logits = self
+                        .head(&xs, row, start + offset, start + offset + len)?
+                        .detach();
+                    each(row, offset, &logits)?;
+                }
+                if metal {
+                    dev.synchronize()?;
+                }
+                offset += len;
+            }
+        }
+        drop(xs);
+        if metal {
+            dev.synchronize()?;
+        }
+        Ok(())
+    }
+
     /// What the last layer gives for a batch of states. Keeps no graph.
     fn last(&self, states: &[&Tensor], base_only: bool) -> Result<Tensor> {
+        let dev = self.norm.weight().device();
+        let metal = is_metal_device(dev);
         let mut xs = together(states)?;
-        for layer in &self.layers {
+        for (idx, layer) in self.layers.iter().enumerate() {
             xs = step(layer, &xs, &self.cos, &self.sin, base_only)?.detach();
+            if metal && (idx + 1).is_multiple_of(METAL_LAYER_SYNC_EVERY) {
+                dev.synchronize()?;
+            }
         }
         Ok(xs)
     }
 
-    /// The untrained model's side of one row, from position `start` on.
+    /// The untrained model's side of a batch of rows, copied once to CPU in model dtype so Metal's
+    /// buffer pool never pins large intermediate buffers across hundreds of `Aim::Hold` rows.
+    pub fn held_batch_cpu(&self, states: &[&Tensor], starts: &[usize]) -> Result<Vec<Held>> {
+        if states.is_empty() {
+            return Ok(Vec::new());
+        }
+        let dev = self.norm.weight().device();
+        let metal = is_metal_device(dev);
+        let last_cpu = {
+            let last = self.last(states, true)?;
+            last.force_contiguous()?.to_device(&Device::Cpu)?
+        };
+        if metal {
+            dev.synchronize()?;
+        }
+        let mut out = Vec::with_capacity(states.len());
+        for (row, (state, &start)) in states.iter().zip(starts).enumerate() {
+            let end = state.dim(1)?;
+            let slice = last_cpu
+                .narrow(0, row, 1)?
+                .narrow(1, start, end.saturating_sub(start))?
+                .force_contiguous()?;
+            out.push(Held {
+                last: slice,
+                norm: self.norm.clone(),
+                head: self.head.clone(),
+            });
+        }
+        Ok(out)
+    }
+
+    /// The untrained model's side of one row, from position `start` on (stored on CPU).
+    #[cfg(test)]
     pub fn held(&self, state: &Tensor, start: usize) -> Result<Held> {
-        let last = self.last(&[state], true)?;
-        let last = last.narrow(1, start, state.dim(1)? - start)?;
-        Ok(Held {
-            last: last.force_contiguous()?,
-            norm: self.norm.clone(),
-            head: self.head.clone(),
-        })
+        let mut batch = self.held_batch_cpu(&[state], &[start])?;
+        Ok(batch.pop().expect("single-row held batch"))
     }
 
     /// Gradients of `vars` for the sum of the rows' losses. `loss` gets a row and its logits from
@@ -259,37 +465,194 @@ impl<B: Block> Suffix<B> {
         starts: &[usize],
         loss: &mut dyn FnMut(usize, &Tensor) -> Result<Tensor>,
     ) -> Result<GradStore> {
+        self.learn_chunked(vars, states, starts, usize::MAX, &mut |row, _, _, logits| {
+            loss(row, logits)
+        })
+    }
+
+    /// Like [`Self::learn`], micro-chunking `norm` + `lm_head` + loss into at most `chunk_tokens`
+    /// tokens per chunk (`loss(row, offset, len, logits)`).
+    ///
+    /// Mathematically identical to unchunked [`Self::learn`] because `norm`, `lm_head`, and token
+    /// loss sums are strictly position-independent. On Metal, saved per-layer inputs, chunk
+    /// cotangents, and per-layer LoRA gradients are staged on CPU between sweeps so
+    /// `MetalDevice::find_available_buffer` never pins large intermediate buffers.
+    pub fn learn_chunked(
+        &self,
+        vars: &[Var],
+        states: &[&Tensor],
+        starts: &[usize],
+        chunk_tokens: usize,
+        loss: &mut dyn FnMut(usize, usize, usize, &Tensor) -> Result<Tensor>,
+    ) -> Result<GradStore> {
+        let dev = self.norm.weight().device();
+        let metal = is_metal_device(dev);
         let mut xs = together(states)?;
+        let (b_sz, max_len, hidden) = xs.dims3()?;
+        let xs_dtype = xs.dtype();
+
         let mut entered = Vec::with_capacity(self.layers.len());
         for layer in &self.layers {
-            let next = step(layer, &xs, &self.cos, &self.sin, false)?.detach();
-            entered.push(std::mem::replace(&mut xs, next));
-        }
-        let last = Var::from_tensor(&xs)?;
-        let mut pull = xs.zeros_like()?;
-        for (row, (state, &start)) in states.iter().zip(starts).enumerate() {
-            let logits = self.head(&last, row, start, state.dim(1)?)?;
-            let mut grads = loss(row, &logits)?.backward()?;
-            if let Some(g) = grads.remove(&last) {
-                pull = (pull + g)?.detach();
+            let saved = if metal {
+                xs.force_contiguous()?.to_device(&Device::Cpu)?
+            } else {
+                xs.clone()
+            };
+            let next = {
+                let out = step(layer, &xs, &self.cos, &self.sin, false)?.detach();
+                if metal {
+                    out.force_contiguous()?.to_device(&Device::Cpu)?
+                } else {
+                    out
+                }
+            };
+            entered.push(saved);
+            if metal {
+                drop(xs);
+                dev.synchronize()?;
+                xs = next.to_device(dev)?;
+            } else {
+                xs = next;
             }
         }
-        let mut all = GradStore::default();
-        for (layer, xs) in self.layers.iter().zip(entered).rev() {
-            let xs = Var::from_tensor(&xs)?;
-            let out = step(layer, &xs, &self.cos, &self.sin, false)?;
-            // Its gradient with respect to `out` is `pull`: the chain rule through this layer.
-            let through = (out.to_dtype(DType::F32)? * pull.to_dtype(DType::F32)?)?.sum_all()?;
-            let mut grads = through.backward()?;
-            pull = match grads.remove(&xs) {
-                Some(g) => g.detach(),
-                None => xs.zeros_like()?,
-            };
-            // The store also holds a gradient for every frozen weight and constant of the layer.
-            for var in vars {
-                if let Some(g) = grads.remove(var) {
-                    all.insert(var, g.detach());
+
+        // Chunked head forward + backward -> exact cotangent `pull = dL/d(xs)` of shape (B, max_len, hidden).
+        let chunk = resolve_head_chunk_tokens(chunk_tokens);
+        let pull_dev = if metal { &Device::Cpu } else { dev };
+        let mut row_pulls: Vec<Tensor> = Vec::with_capacity(b_sz);
+        for (row, (state, &start)) in states.iter().zip(starts).enumerate() {
+            let end = state.dim(1)?;
+            let total = end.saturating_sub(start);
+            if total == 0 {
+                row_pulls.push(Tensor::zeros((1, max_len, hidden), xs_dtype, pull_dev)?);
+                continue;
+            }
+            let mut chunk_grads: Vec<Tensor> = Vec::with_capacity(total.div_ceil(chunk));
+            let mut offset = 0usize;
+            while offset < total {
+                let len = (total - offset).min(chunk);
+                let g_chunk = {
+                    let x_chunk = xs
+                        .narrow(0, row, 1)?
+                        .narrow(1, start + offset, len)?
+                        .contiguous()?;
+                    let x_var = Var::from_tensor(&x_chunk)?;
+                    let logits = self
+                        .head
+                        .forward(&self.norm.forward_diff(x_var.as_tensor())?)?
+                        .squeeze(0)?;
+                    let mut grads = loss(row, offset, len, &logits)?.backward()?;
+                    let g = match grads.remove(x_var.as_tensor()) {
+                        Some(g) => g.detach(),
+                        None => Tensor::zeros((1, len, hidden), xs_dtype, dev)?,
+                    };
+                    if metal {
+                        g.force_contiguous()?.to_device(&Device::Cpu)?
+                    } else {
+                        g
+                    }
+                };
+                if metal {
+                    dev.synchronize()?;
                 }
+                chunk_grads.push(g_chunk);
+                offset += len;
+            }
+            let active_pull = if chunk_grads.len() == 1 {
+                chunk_grads.pop().expect("single chunk")
+            } else {
+                Tensor::cat(&chunk_grads, 1)?
+            };
+            let mut parts: Vec<Tensor> = Vec::with_capacity(3);
+            if start > 0 {
+                parts.push(Tensor::zeros((1, start, hidden), xs_dtype, pull_dev)?);
+            }
+            parts.push(active_pull);
+            if end < max_len {
+                parts.push(Tensor::zeros((1, max_len - end, hidden), xs_dtype, pull_dev)?);
+            }
+            let row_pull = if parts.len() == 1 {
+                parts.pop().expect("single part")
+            } else {
+                Tensor::cat(&parts, 1)?
+            };
+            row_pulls.push(row_pull);
+        }
+        drop(xs);
+        if metal {
+            dev.synchronize()?;
+        }
+        let mut pull = {
+            let stacked = if row_pulls.len() == 1 {
+                row_pulls.pop().expect("single row")
+            } else {
+                Tensor::cat(&row_pulls, 0)?
+            };
+            if metal {
+                stacked.force_contiguous()?
+            } else {
+                stacked
+            }
+        };
+
+        let mut all = GradStore::default();
+        let mut staged_cpu: Vec<(&Var, Tensor)> = Vec::new();
+        for (layer, xs_saved) in self.layers.iter().zip(entered).rev() {
+            let (next_pull, layer_grads) = {
+                let xs_dev = if metal {
+                    xs_saved.to_device(dev)?
+                } else {
+                    xs_saved
+                };
+                let pull_on_dev = if metal {
+                    pull.to_device(dev)?
+                } else {
+                    pull.clone()
+                };
+                let xs_var = Var::from_tensor(&xs_dev)?;
+                let out = step(layer, &xs_var, &self.cos, &self.sin, false)?;
+                // Its gradient with respect to `out` is `pull`: the chain rule through this layer.
+                let through =
+                    (out.to_dtype(DType::F32)? * pull_on_dev.to_dtype(DType::F32)?)?.sum_all()?;
+                let mut grads = through.backward()?;
+                let next_p = match grads.remove(&xs_var) {
+                    Some(g) => g.detach(),
+                    None => xs_var.zeros_like()?,
+                };
+                let next_p = if metal {
+                    next_p.force_contiguous()?.to_device(&Device::Cpu)?
+                } else {
+                    next_p
+                };
+                // The store also holds a gradient for every frozen weight and constant of the layer.
+                let mut kept = Vec::new();
+                for var in vars {
+                    if let Some(g) = grads.remove(var) {
+                        let g_out = if metal {
+                            g.detach().force_contiguous()?.to_device(&Device::Cpu)?
+                        } else {
+                            g.detach()
+                        };
+                        kept.push((var, g_out));
+                    }
+                }
+                (next_p, kept)
+            };
+            pull = next_pull;
+            if metal {
+                dev.synchronize()?;
+                staged_cpu.extend(layer_grads);
+            } else {
+                for (var, g) in layer_grads {
+                    all.insert(var, g);
+                }
+            }
+        }
+        drop(pull);
+        if metal {
+            dev.synchronize()?;
+            for (var, g_cpu) in staged_cpu {
+                all.insert(var, g_cpu.to_device(dev)?);
             }
         }
         Ok(all)
@@ -348,10 +711,15 @@ fn causal_mask(l: usize, xs: &Tensor) -> Result<Option<Tensor>> {
     Ok(Some(mask.to_dtype(xs.dtype())?))
 }
 
-/// `||a - b||^2` and `||b||^2`, still on the device.
-pub(crate) fn squared_shift(a: &Tensor, b: &Tensor) -> Result<[Tensor; 2]> {
-    let (a, b) = (a.to_dtype(DType::F32)?, b.to_dtype(DType::F32)?);
-    Ok([(a - &b)?.sqr()?.sum_all()?, b.sqr()?.sum_all()?])
+/// Relative state shift `||a - b||_2 / ||b||_2`, computed on CPU in F32 with zero GPU allocations.
+pub(crate) fn relative_shift_cpu(a: &Tensor, b: &Tensor) -> Result<f64> {
+    let (a, b) = (
+        a.to_device(&Device::Cpu)?.to_dtype(DType::F32)?,
+        b.to_device(&Device::Cpu)?.to_dtype(DType::F32)?,
+    );
+    let diff_sq = (a - &b)?.sqr()?.sum_all()?.to_scalar::<f32>()?;
+    let base_sq = b.sqr()?.sum_all()?.to_scalar::<f32>()?;
+    Ok(f64::from(diff_sq / base_sq.max(f32::MIN_POSITIVE)).sqrt())
 }
 
 #[cfg(test)]
@@ -515,6 +883,7 @@ mod tests {
             score_every: 40,
             skip_initial_score: false,
             score_train_sample: 0,
+            head_chunk_tokens: super::DEFAULT_HEAD_CHUNK_TOKENS,
             export_delta: None,
             seed: 7,
             sample_prompt: None,
@@ -590,6 +959,7 @@ mod tests {
             score_every: 3,
             skip_initial_score: true,
             score_train_sample: 2,
+            head_chunk_tokens: super::DEFAULT_HEAD_CHUNK_TOKENS,
             export_delta: None,
             seed: 11,
             sample_prompt: None,

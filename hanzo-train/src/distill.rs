@@ -16,7 +16,6 @@ use std::{
     time::Instant,
 };
 
-use hanzo_ml::Tensor;
 use rand::{rngs::StdRng, seq::SliceRandom, SeedableRng};
 use serde::{Deserialize, Serialize};
 
@@ -112,6 +111,9 @@ pub struct DistillConfig {
     /// (seeded by `seed`, balanced across categories/indices) while still scoring 100% of `held`.
     /// `0` scores every train row (default for backward compat).
     pub score_train_sample: usize,
+    /// Number of active tokens projected through `lm_head` + CE/KL loss per micro-chunk
+    /// (`0` defaults to [`crate::DEFAULT_HEAD_CHUNK_TOKENS`] = 64).
+    pub head_chunk_tokens: usize,
     /// Optional path to also export dense FP32 weight deltas (`scale * B @ A`) for `hanzo-packager fuse-delta`.
     pub export_delta: Option<PathBuf>,
     pub seed: u64,
@@ -303,23 +305,13 @@ pub fn run_logit_kl_with_clients(
             cursor += 1;
         }
 
-        let mut t_logits = Vec::with_capacity(batch.len());
-        for datum in &batch {
-            let n = datum.model_input.len();
-            let input = Tensor::from_slice(datum.model_input.to_ints(), (1, n), student.device())?;
-            let logits = match teacher {
-                Some(t) => t.forward_logits(&input)?,
-                None => student.forward_base_logits(&input)?,
-            };
-            t_logits.push(logits);
-        }
-
-        let out = student.forward_backward_kl(
+        let out = student.forward_backward_kl_chunked(
             &batch,
-            &t_logits,
+            teacher,
             cfg.ce_weight,
             cfg.kl_beta,
             cfg.kl_temperature,
+            cfg.head_chunk_tokens,
         )?;
         if !student.guarded_optim_step(out.loss, adam)? {
             skipped_steps += 1;
@@ -563,7 +555,7 @@ mod tests {
     use crate::loader::BaseModel;
     use crate::model::Weights;
     use crate::qat::{QatConfig, QatMode};
-    use hanzo_ml::{DType, Device};
+    use hanzo_ml::{DType, Device, Tensor};
     use std::collections::HashMap;
 
     #[test]
@@ -759,6 +751,7 @@ mod tests {
             score_every: 0,
             skip_initial_score: false,
             score_train_sample: 0,
+            head_chunk_tokens: crate::DEFAULT_HEAD_CHUNK_TOKENS,
             export_delta: Some(dir.path().join("out/delta_f32.safetensors")),
             seed: 7,
             sample_prompt: None,

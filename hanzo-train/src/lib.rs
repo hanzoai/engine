@@ -41,4 +41,5 @@ pub use distill::{run_distill, DistillConfig, DistillMode, DistillReport};
 pub use loader::BaseModel;
 pub use qat::{pack_ternary_afq2, project_frob_balls, ste_fake_quantize, QatConfig, QatMode};
 pub use run::{run_sft, run_sft_with_client, SftConfig, SftReport};
+pub use suffix::{resolve_head_chunk_tokens, DEFAULT_HEAD_CHUNK_TOKENS};
 pub use types::{AdamParams, Datum, ForwardBackwardOutput, LoraConfig, ModelInput, SamplingParams};
