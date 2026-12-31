@@ -13,11 +13,14 @@
 
 use std::collections::HashMap;
 
-use hanzo_ml::{DType, Device, Module, Result, Tensor, D};
+use hanzo_ml::{backprop::GradStore, DType, Device, Module, Result, Tensor, Var, D};
 use hanzo_nn::{rotary_emb, Embedding, Init, Linear, RmsNorm, VarMap};
 
 use crate::config::ModelConfig;
 use crate::lora::{LoraDelta, LoraLinear};
+use crate::qat::QatConfig;
+use crate::qwen3_5::{Qwen35Layer, Qwen35LoraModel};
+use crate::suffix::{Block, Held, Stack, Suffix};
 use crate::types::LoraConfig;
 
 /// Frozen base weights keyed by Hugging Face tensor name.
@@ -32,21 +35,29 @@ impl Weights {
         Self { map, dtype, device }
     }
 
-    fn get(&self, name: &str) -> Result<Tensor> {
+    pub(crate) fn device(&self) -> &Device {
+        &self.device
+    }
+
+    pub(crate) fn dtype(&self) -> DType {
+        self.dtype
+    }
+
+    pub(crate) fn get(&self, name: &str) -> Result<Tensor> {
         self.map
             .get(name)
             .ok_or_else(|| hanzo_ml::Error::Msg(format!("missing base tensor `{name}`")))?
             .to_dtype(self.dtype)
     }
 
-    fn get_opt(&self, name: &str) -> Result<Option<Tensor>> {
+    pub(crate) fn get_opt(&self, name: &str) -> Result<Option<Tensor>> {
         match self.map.get(name) {
             Some(t) => Ok(Some(t.to_dtype(self.dtype)?)),
             None => Ok(None),
         }
     }
 
-    fn contains(&self, name: &str) -> bool {
+    pub(crate) fn contains(&self, name: &str) -> bool {
         self.map.contains_key(name)
     }
 }
@@ -80,11 +91,14 @@ impl KvCache {
     }
 }
 
+#[derive(Clone)]
 struct Attention {
     q_proj: LoraLinear,
     k_proj: LoraLinear,
     v_proj: LoraLinear,
     o_proj: LoraLinear,
+    q_norm: Option<RmsNorm>,
+    k_norm: Option<RmsNorm>,
     num_heads: usize,
     num_kv_heads: usize,
     num_kv_groups: usize,
@@ -99,20 +113,33 @@ impl Attention {
         cos: &Tensor,
         sin: &Tensor,
         mask: Option<&Tensor>,
+        base_only: bool,
     ) -> Result<Tensor> {
         let (b, l, _) = xs.dims3()?;
-        let q = self.q_proj.forward(xs)?;
-        let k = self.k_proj.forward(xs)?;
-        let v = self.v_proj.forward(xs)?;
+        let (q, k, v) = if base_only {
+            (
+                self.q_proj.forward_base(xs)?,
+                self.k_proj.forward_base(xs)?,
+                self.v_proj.forward_base(xs)?,
+            )
+        } else {
+            (
+                self.q_proj.forward(xs)?,
+                self.k_proj.forward(xs)?,
+                self.v_proj.forward(xs)?,
+            )
+        };
 
-        let q = q
-            .reshape((b, l, self.num_heads, self.head_dim))?
-            .transpose(1, 2)?
-            .contiguous()?;
-        let k = k
-            .reshape((b, l, self.num_kv_heads, self.head_dim))?
-            .transpose(1, 2)?
-            .contiguous()?;
+        let mut q = q.reshape((b, l, self.num_heads, self.head_dim))?;
+        let mut k = k.reshape((b, l, self.num_kv_heads, self.head_dim))?;
+        if let Some(qn) = &self.q_norm {
+            q = qn.forward_diff(&q)?;
+        }
+        if let Some(kn) = &self.k_norm {
+            k = kn.forward_diff(&k)?;
+        }
+        let q = q.transpose(1, 2)?.contiguous()?;
+        let k = k.transpose(1, 2)?.contiguous()?;
         let v = v
             .reshape((b, l, self.num_kv_heads, self.head_dim))?
             .transpose(1, 2)?
@@ -141,7 +168,11 @@ impl Attention {
         let out = probs.matmul(&v)?; // (b, heads, l, hd)
 
         let out = out.transpose(1, 2)?.reshape((b, l, self.hidden_size))?;
-        self.o_proj.forward(&out)
+        if base_only {
+            self.o_proj.forward_base(&out)
+        } else {
+            self.o_proj.forward(&out)
+        }
     }
 
     /// Detached KV-cached attention for autoregressive sampling (zero autograd tracking).
@@ -158,14 +189,16 @@ impl Attention {
         let k = self.k_proj.forward_detached(xs)?;
         let v = self.v_proj.forward_detached(xs)?;
 
-        let q = q
-            .reshape((b, l, self.num_heads, self.head_dim))?
-            .transpose(1, 2)?
-            .contiguous()?;
-        let k = k
-            .reshape((b, l, self.num_kv_heads, self.head_dim))?
-            .transpose(1, 2)?
-            .contiguous()?;
+        let mut q = q.reshape((b, l, self.num_heads, self.head_dim))?;
+        let mut k = k.reshape((b, l, self.num_kv_heads, self.head_dim))?;
+        if let Some(qn) = &self.q_norm {
+            q = qn.forward_diff(&q)?;
+        }
+        if let Some(kn) = &self.k_norm {
+            k = kn.forward_diff(&k)?;
+        }
+        let q = q.transpose(1, 2)?.contiguous()?;
+        let k = k.transpose(1, 2)?.contiguous()?;
         let v = v
             .reshape((b, l, self.num_kv_heads, self.head_dim))?
             .transpose(1, 2)?
@@ -205,6 +238,7 @@ impl Attention {
     }
 }
 
+#[derive(Clone)]
 struct Mlp {
     gate_proj: LoraLinear,
     up_proj: LoraLinear,
@@ -212,10 +246,16 @@ struct Mlp {
 }
 
 impl Mlp {
-    fn forward(&self, xs: &Tensor) -> Result<Tensor> {
-        let gate = hanzo_nn::ops::silu(&self.gate_proj.forward(xs)?)?;
-        let up = self.up_proj.forward(xs)?;
-        self.down_proj.forward(&(gate * up)?)
+    fn forward(&self, xs: &Tensor, base_only: bool) -> Result<Tensor> {
+        if base_only {
+            let gate = hanzo_nn::ops::silu(&self.gate_proj.forward_base(xs)?)?;
+            let up = self.up_proj.forward_base(xs)?;
+            self.down_proj.forward_base(&(gate * up)?)
+        } else {
+            let gate = hanzo_nn::ops::silu(&self.gate_proj.forward(xs)?)?;
+            let up = self.up_proj.forward(xs)?;
+            self.down_proj.forward(&(gate * up)?)
+        }
     }
 
     fn forward_detached(&self, xs: &Tensor) -> Result<Tensor> {
@@ -225,6 +265,7 @@ impl Mlp {
     }
 }
 
+#[derive(Clone)]
 struct Layer {
     attn: Attention,
     mlp: Mlp,
@@ -239,16 +280,17 @@ impl Layer {
         cos: &Tensor,
         sin: &Tensor,
         mask: Option<&Tensor>,
+        base_only: bool,
     ) -> Result<Tensor> {
         // `forward_diff` is RmsNorm's differentiable path (primitive ops); the plain
         // `forward` dispatches to a fused CustomOp with no backward.
         let residual = xs;
         let hs = self.input_ln.forward_diff(xs)?;
-        let hs = self.attn.forward(&hs, cos, sin, mask)?;
+        let hs = self.attn.forward(&hs, cos, sin, mask, base_only)?;
         let xs = (residual + hs)?;
         let residual = &xs;
         let hs = self.post_ln.forward_diff(&xs)?;
-        let hs = self.mlp.forward(&hs)?;
+        let hs = self.mlp.forward(&hs, base_only)?;
         residual + hs
     }
 
@@ -271,9 +313,153 @@ impl Layer {
     }
 }
 
+impl Block for Layer {
+    fn run(
+        &self,
+        xs: &Tensor,
+        cos: &Tensor,
+        sin: &Tensor,
+        mask: Option<&Tensor>,
+        base_only: bool,
+    ) -> Result<Tensor> {
+        self.forward(xs, cos, sin, mask, base_only)
+    }
+
+    fn projections(&mut self) -> Vec<&mut LoraLinear> {
+        let (a, m) = (&mut self.attn, &mut self.mlp);
+        vec![
+            &mut a.q_proj,
+            &mut a.k_proj,
+            &mut a.v_proj,
+            &mut a.o_proj,
+            &mut m.gate_proj,
+            &mut m.up_proj,
+            &mut m.down_proj,
+        ]
+    }
+}
+
+/// The trained layers of a [`LoraModel`] with its head, on their own.
+#[derive(Clone)]
+pub struct UpperLayers(Upper);
+
+#[derive(Clone)]
+enum Upper {
+    Standard(Suffix<Layer>),
+    Qwen35(Suffix<Qwen35Layer>),
+}
+
+impl UpperLayers {
+    /// Hands `each` the logits of every row from its `start` on. `states` enter the first trained
+    /// layer; rows may differ in length.
+    pub fn logits(
+        &self,
+        states: &[&Tensor],
+        starts: &[usize],
+        base_only: bool,
+        each: &mut dyn FnMut(usize, &Tensor) -> Result<()>,
+    ) -> Result<()> {
+        match &self.0 {
+            Upper::Standard(s) => s.logits(states, starts, base_only, each),
+            Upper::Qwen35(s) => s.logits(states, starts, base_only, each),
+        }
+    }
+
+    /// Hands `each(row, offset, logits)` chunks of at most `chunk_tokens` logits of every row
+    /// from its `start` on, avoiding full `[seq_len, vocab]` allocations on large vocabularies.
+    pub fn logits_chunked(
+        &self,
+        states: &[&Tensor],
+        starts: &[usize],
+        base_only: bool,
+        chunk_tokens: usize,
+        each: &mut dyn FnMut(usize, usize, &Tensor) -> Result<()>,
+    ) -> Result<()> {
+        match &self.0 {
+            Upper::Standard(s) => {
+                s.logits_chunked(states, starts, base_only, chunk_tokens, each)
+            }
+            Upper::Qwen35(s) => s.logits_chunked(states, starts, base_only, chunk_tokens, each),
+        }
+    }
+
+    /// The untrained model's side of one row, from position `start` on (stored on CPU).
+    #[cfg(test)]
+    pub(crate) fn held(&self, state: &Tensor, start: usize) -> Result<Held> {
+        match &self.0 {
+            Upper::Standard(s) => s.held(state, start),
+            Upper::Qwen35(s) => s.held(state, start),
+        }
+    }
+
+    /// The untrained model's side of a batch of rows, stored on CPU so Metal's pool pins zero
+    /// buffers across rows.
+    pub(crate) fn held_batch_cpu(
+        &self,
+        states: &[&Tensor],
+        starts: &[usize],
+    ) -> Result<Vec<Held>> {
+        match &self.0 {
+            Upper::Standard(s) => s.held_batch_cpu(states, starts),
+            Upper::Qwen35(s) => s.held_batch_cpu(states, starts),
+        }
+    }
+
+    /// Gradients of `vars` for the sum of what `loss` makes of every row's logits.
+    pub fn learn(
+        &self,
+        vars: &[Var],
+        states: &[&Tensor],
+        starts: &[usize],
+        loss: &mut dyn FnMut(usize, &Tensor) -> Result<Tensor>,
+    ) -> Result<GradStore> {
+        match &self.0 {
+            Upper::Standard(s) => s.learn(vars, states, starts, loss),
+            Upper::Qwen35(s) => s.learn(vars, states, starts, loss),
+        }
+    }
+
+    /// Gradients of `vars` with `lm_head` + loss micro-chunked into at most `chunk_tokens`
+    /// tokens per chunk (`loss(row, offset, len, logits)`).
+    pub fn learn_chunked(
+        &self,
+        vars: &[Var],
+        states: &[&Tensor],
+        starts: &[usize],
+        chunk_tokens: usize,
+        loss: &mut dyn FnMut(usize, usize, usize, &Tensor) -> Result<Tensor>,
+    ) -> Result<GradStore> {
+        match &self.0 {
+            Upper::Standard(s) => s.learn_chunked(vars, states, starts, chunk_tokens, loss),
+            Upper::Qwen35(s) => s.learn_chunked(vars, states, starts, chunk_tokens, loss),
+        }
+    }
+
+    /// A copy as a 4-bit checkpoint serves it: adapters added, weights rounded.
+    pub fn rounded(&self, group: usize) -> Result<Self> {
+        Ok(Self(match &self.0 {
+            Upper::Standard(s) => Upper::Standard(s.rounded(group)?),
+            Upper::Qwen35(s) => Upper::Qwen35(s.rounded(group)?),
+        }))
+    }
+
+    /// A copy with fresh noise of the size of that rounding under the same adapters.
+    pub fn noisy(&self, group: usize) -> Result<Self> {
+        Ok(Self(match &self.0 {
+            Upper::Standard(s) => Upper::Standard(s.noisy(group)?),
+            Upper::Qwen35(s) => Upper::Qwen35(s.noisy(group)?),
+        }))
+    }
+}
+
 /// A trainable LoRA decoder-LM. Base frozen; only the LoRA factors are [`Var`](hanzo_ml::Var)s
-/// in `varmap`.
-pub struct LoraModel {
+/// in `varmap`. Dispatches transparently between Llama/Qwen2/Qwen3 and hybrid Qwen3.5 (GDN + full).
+pub enum LoraModel {
+    Standard(StandardLoraModel),
+    Qwen35(Qwen35LoraModel),
+}
+
+pub struct StandardLoraModel {
     embed: Embedding,
     layers: Vec<Layer>,
     norm: RmsNorm,
@@ -282,6 +468,7 @@ pub struct LoraModel {
     sin: Tensor,
     device: Device,
     dtype: DType,
+    min_layer: usize,
     /// The LoRA factors, in a stable order, for saving.
     adapters: Vec<LoraDelta>,
 }
@@ -315,6 +502,141 @@ fn rope_tables(cfg: &ModelConfig, dtype: DType, device: &Device) -> Result<(Tens
 
 impl LoraModel {
     /// Build the model: frozen base from `weights`, trainable LoRA factors registered in `varmap`.
+    /// Automatically selects [`Qwen35LoraModel`] for `qwen3_5` configs and [`StandardLoraModel`]
+    /// for Llama / Qwen2 / Qwen3 configs.
+    pub fn new(
+        cfg: &ModelConfig,
+        weights: &Weights,
+        lora: &LoraConfig,
+        varmap: &VarMap,
+    ) -> Result<Self> {
+        if cfg.is_qwen3_5() {
+            Ok(Self::Qwen35(Qwen35LoraModel::new(
+                cfg, weights, lora, varmap,
+            )?))
+        } else {
+            Ok(Self::Standard(StandardLoraModel::new(
+                cfg, weights, lora, varmap,
+            )?))
+        }
+    }
+
+    pub fn device(&self) -> &Device {
+        match self {
+            Self::Standard(m) => m.device(),
+            Self::Qwen35(m) => m.device(),
+        }
+    }
+
+    pub fn dtype(&self) -> DType {
+        match self {
+            Self::Standard(m) => m.dtype(),
+            Self::Qwen35(m) => m.dtype(),
+        }
+    }
+
+    pub fn adapters(&self) -> &[LoraDelta] {
+        match self {
+            Self::Standard(m) => m.adapters(),
+            Self::Qwen35(m) => m.adapters(),
+        }
+    }
+
+    /// True when this model supports per-layer KV-cached autoregressive decoding.
+    pub fn supports_kv_cache(&self) -> bool {
+        matches!(self, Self::Standard(_))
+    }
+
+    /// Allocate an empty per-layer KV cache for detached autoregressive sampling.
+    pub fn new_kv_cache(&self) -> KvCache {
+        match self {
+            Self::Standard(m) => m.new_kv_cache(),
+            Self::Qwen35(_) => KvCache::new(0),
+        }
+    }
+
+    /// What enters the first trained layer; with `group`, from lower layers rounded to 4 bits.
+    pub fn states(&self, inputs: &[Tensor], group: Option<usize>) -> Result<Vec<Tensor>> {
+        match self {
+            Self::Standard(m) => m.stack()?.states(inputs, group),
+            Self::Qwen35(m) => m.stack()?.states(inputs, group),
+        }
+    }
+
+    /// Like [`Self::states`], streaming batches through the frozen prefix and returning exact
+    /// contiguous CPU tensors (in model dtype) so GPU memory stays bounded to a single batch.
+    pub fn states_cpu(&self, token_slices: &[&[u32]], group: Option<usize>) -> Result<Vec<Tensor>> {
+        match self {
+            Self::Standard(m) => m.stack()?.states_cpu(token_slices, group),
+            Self::Qwen35(m) => m.stack()?.states_cpu(token_slices, group),
+        }
+    }
+
+    /// The trained layers and the head. They follow the adapters while those are trained.
+    pub fn upper(&self) -> Result<UpperLayers> {
+        Ok(UpperLayers(match self {
+            Self::Standard(m) => Upper::Standard(m.stack()?.suffix()),
+            Self::Qwen35(m) => Upper::Qwen35(m.stack()?.suffix()),
+        }))
+    }
+
+    /// Post-norm hidden states `(b, l, hidden)`. When `base_only`, LoRA and QAT are bypassed.
+    pub fn forward_hidden(&self, input_ids: &Tensor, base_only: bool) -> Result<Tensor> {
+        match self {
+            Self::Standard(m) => m.forward_hidden(input_ids, base_only),
+            Self::Qwen35(m) => m.forward_hidden(input_ids, base_only),
+        }
+    }
+
+    /// Detached (no-grad) hidden states before `lm_head`: `(b, l) -> (b, l, hidden)`.
+    /// Used for held-out evaluation so no autograd graph is constructed.
+    pub fn forward_hidden_detached(&self, input_ids: &Tensor) -> Result<Tensor> {
+        match self {
+            Self::Standard(m) => m.forward_hidden_detached(input_ids),
+            Self::Qwen35(m) => Ok(m.forward_hidden(input_ids, false)?.detach()),
+        }
+    }
+
+    /// Project hidden states `(..., hidden)` through frozen `lm_head` -> `(..., vocab)`.
+    pub fn project_logits(&self, hidden: &Tensor) -> Result<Tensor> {
+        match self {
+            Self::Standard(m) => m.project_logits(hidden),
+            Self::Qwen35(m) => m.project_logits(hidden),
+        }
+    }
+
+    pub fn forward(&self, input_ids: &Tensor) -> Result<Tensor> {
+        match self {
+            Self::Standard(m) => m.forward(input_ids),
+            Self::Qwen35(m) => m.forward(input_ids),
+        }
+    }
+
+    pub fn forward_base(&self, input_ids: &Tensor) -> Result<Tensor> {
+        match self {
+            Self::Standard(m) => m.forward_base(input_ids),
+            Self::Qwen35(m) => m.forward_base(input_ids),
+        }
+    }
+
+    /// Detached KV-cached forward returning ONLY the final token's logits: `(b, l) -> (b, 1, vocab)`.
+    pub fn forward_last_logits_cached(
+        &self,
+        input_ids: &Tensor,
+        pos: usize,
+        cache: &mut KvCache,
+    ) -> Result<Tensor> {
+        match self {
+            Self::Standard(m) => m.forward_last_logits_cached(input_ids, pos, cache),
+            Self::Qwen35(_) => {
+                hanzo_ml::bail!("KV-cached decode is only supported for standard decoder models")
+            }
+        }
+    }
+}
+
+impl StandardLoraModel {
+    /// Build the model: frozen base from `weights`, trainable LoRA factors registered in `varmap`.
     pub fn new(
         cfg: &ModelConfig,
         weights: &Weights,
@@ -342,6 +664,7 @@ impl LoraModel {
                     weights,
                     varmap,
                     lora,
+                    i,
                     &format!("{p}.self_attn.q_proj"),
                     "q_proj",
                     cfg.hidden_size,
@@ -352,6 +675,7 @@ impl LoraModel {
                     weights,
                     varmap,
                     lora,
+                    i,
                     &format!("{p}.self_attn.k_proj"),
                     "k_proj",
                     cfg.hidden_size,
@@ -362,6 +686,7 @@ impl LoraModel {
                     weights,
                     varmap,
                     lora,
+                    i,
                     &format!("{p}.self_attn.v_proj"),
                     "v_proj",
                     cfg.hidden_size,
@@ -372,12 +697,19 @@ impl LoraModel {
                     weights,
                     varmap,
                     lora,
+                    i,
                     &format!("{p}.self_attn.o_proj"),
                     "o_proj",
                     n_heads * hd,
                     cfg.hidden_size,
                     &mut adapters,
                 )?,
+                q_norm: weights
+                    .get_opt(&format!("{p}.self_attn.q_norm.weight"))?
+                    .map(|w| RmsNorm::new(w, cfg.rms_norm_eps)),
+                k_norm: weights
+                    .get_opt(&format!("{p}.self_attn.k_norm.weight"))?
+                    .map(|w| RmsNorm::new(w, cfg.rms_norm_eps)),
                 num_heads: n_heads,
                 num_kv_heads: n_kv,
                 num_kv_groups: cfg.num_kv_groups(),
@@ -389,6 +721,7 @@ impl LoraModel {
                     weights,
                     varmap,
                     lora,
+                    i,
                     &format!("{p}.mlp.gate_proj"),
                     "gate_proj",
                     cfg.hidden_size,
@@ -399,6 +732,7 @@ impl LoraModel {
                     weights,
                     varmap,
                     lora,
+                    i,
                     &format!("{p}.mlp.up_proj"),
                     "up_proj",
                     cfg.hidden_size,
@@ -409,6 +743,7 @@ impl LoraModel {
                     weights,
                     varmap,
                     lora,
+                    i,
                     &format!("{p}.mlp.down_proj"),
                     "down_proj",
                     cfg.intermediate_size,
@@ -451,6 +786,7 @@ impl LoraModel {
             sin,
             device,
             dtype,
+            min_layer: lora.min_layer.unwrap_or(0),
             adapters,
         })
     }
@@ -465,6 +801,33 @@ impl LoraModel {
 
     pub fn adapters(&self) -> &[LoraDelta] {
         &self.adapters
+    }
+
+    /// The layers split at the first trained one.
+    fn stack(&self) -> Result<Stack<'_, Layer>> {
+        self.whole()?;
+        Ok(Stack {
+            embed: &self.embed,
+            layers: &self.layers,
+            first: self.min_layer,
+            norm: &self.norm,
+            head: &self.lm_head,
+            cos: &self.cos,
+            sin: &self.sin,
+            device: &self.device,
+        })
+    }
+
+    /// Frees the frozen layers; only the parts taken from [`Self::stack`] run afterwards.
+    pub fn drop_frozen_layers(&mut self) {
+        self.layers.clear();
+    }
+
+    fn whole(&self) -> Result<()> {
+        if self.layers.is_empty() {
+            hanzo_ml::bail!("the layers of this model were freed");
+        }
+        Ok(())
     }
 
     /// Allocate an empty per-layer KV cache for detached autoregressive sampling.
@@ -489,22 +852,43 @@ impl LoraModel {
         Ok(Some(mask))
     }
 
-    /// Differentiable hidden states before `lm_head`: `(b, l) -> (b, l, hidden)`.
-    pub fn forward_hidden(&self, input_ids: &Tensor) -> Result<Tensor> {
+    /// Hidden states for `input_ids` `(b, l)` -> `(b, l, hidden)`.
+    fn hidden(&self, input_ids: &Tensor, base_only: bool) -> Result<Tensor> {
+        self.whole()?;
         let (_b, l) = input_ids.dims2()?;
         let cos = self.cos.narrow(0, 0, l)?;
         let sin = self.sin.narrow(0, 0, l)?;
         let mask = self.causal_mask(l, 0)?;
         let mut xs = self.embed.forward(input_ids)?;
-        for layer in &self.layers {
-            xs = layer.forward(&xs, &cos, &sin, mask.as_ref())?;
+        for (idx, layer) in self.layers.iter().enumerate() {
+            if !base_only && self.min_layer > 0 && idx == self.min_layer {
+                xs = xs.detach();
+            }
+            xs = layer.forward(
+                &xs,
+                &cos,
+                &sin,
+                mask.as_ref(),
+                base_only || idx < self.min_layer,
+            )?;
         }
         self.norm.forward_diff(&xs)
+    }
+
+    /// Differentiable hidden states before `lm_head`: `(b, l) -> (b, l, hidden)`.
+    pub fn forward_hidden(&self, input_ids: &Tensor, base_only: bool) -> Result<Tensor> {
+        let hs = self.hidden(input_ids, base_only)?;
+        if base_only {
+            Ok(hs.detach())
+        } else {
+            Ok(hs)
+        }
     }
 
     /// Detached (no-grad) hidden states before `lm_head`: `(b, l) -> (b, l, hidden)`.
     /// Used for held-out evaluation so no autograd graph is constructed.
     pub fn forward_hidden_detached(&self, input_ids: &Tensor) -> Result<Tensor> {
+        self.whole()?;
         let (_b, l) = input_ids.dims2()?;
         let cos = self.cos.narrow(0, 0, l)?;
         let sin = self.sin.narrow(0, 0, l)?;
@@ -524,8 +908,15 @@ impl LoraModel {
 
     /// Logits over the vocabulary for every position: `(b, l) -> (b, l, vocab)`.
     pub fn forward(&self, input_ids: &Tensor) -> Result<Tensor> {
-        let hs = self.forward_hidden(input_ids)?;
-        self.project_logits(&hs)
+        let hs = self.hidden(input_ids, false)?;
+        self.lm_head.forward(&hs)
+    }
+
+    /// Logits from ONLY the untouched frozen base weights (LoRA OFF, QAT OFF), detached.
+    /// Zero extra base-weight VRAM for BF16-teacher QAT recovery and KL-anchored alignment.
+    pub fn forward_base(&self, input_ids: &Tensor) -> Result<Tensor> {
+        let hs = self.hidden(input_ids, true)?;
+        Ok(self.lm_head.forward(&hs)?.detach())
     }
 
     /// Detached KV-cached forward returning ONLY the final token's logits: `(b, l) -> (b, 1, vocab)`.
@@ -540,6 +931,7 @@ impl LoraModel {
         pos: usize,
         cache: &mut KvCache,
     ) -> Result<Tensor> {
+        self.whole()?;
         let (_b, l) = input_ids.dims2()?;
         if l == 0 {
             return Err(hanzo_ml::Error::Msg(
@@ -590,6 +982,7 @@ fn make_linear(
     weights: &Weights,
     varmap: &VarMap,
     lora: &LoraConfig,
+    layer_idx: usize,
     prefix: &str,
     leaf: &str,
     in_dim: usize,
@@ -598,10 +991,26 @@ fn make_linear(
 ) -> Result<LoraLinear> {
     let weight = weights.get(&format!("{prefix}.weight"))?;
     let bias = weights.get_opt(&format!("{prefix}.bias"))?;
+    let base_frob = if lora.qat.max_rel_frob.is_some() {
+        (weight
+            .detach()
+            .to_dtype(DType::F32)?
+            .sqr()?
+            .sum_all()?
+            .to_scalar::<f32>()? as f64)
+            .sqrt()
+    } else {
+        0.0
+    };
     let base = Linear::new(weight, bias);
 
-    if !lora.adapts(leaf) || lora.rank == 0 {
-        return Ok(LoraLinear::frozen(base));
+    if !lora.adapts_layer(layer_idx, leaf) || lora.rank == 0 {
+        let frozen_qat = if lora.qat.adapted_only {
+            QatConfig::default()
+        } else {
+            lora.qat
+        };
+        return Ok(LoraLinear::frozen_qat(base, frozen_qat));
     }
 
     // Keep trainable LoRA factors in F32 so AdamW uses full-precision moments + fused
@@ -628,9 +1037,10 @@ fn make_linear(
         a,
         b,
         scale: lora.scale(),
+        base_frob,
     };
     adapters.push(delta.clone());
-    Ok(LoraLinear::with_delta(base, delta))
+    Ok(LoraLinear::with_delta_qat(base, delta, lora.qat))
 }
 
 #[cfg(test)]
@@ -652,6 +1062,7 @@ mod tests {
             rope_theta: 10000.0,
             max_position_embeddings: 64,
             tie_word_embeddings: true,
+            ..ModelConfig::default()
         }
     }
 
@@ -761,6 +1172,7 @@ mod tests {
             rank: 8,
             alpha: 16.0,
             target_modules: LoraConfig::default_target_modules(),
+            ..LoraConfig::default()
         };
         let varmap = VarMap::new();
         let model = LoraModel::new(&cfg, &weights, &lora, &varmap).unwrap();
@@ -883,6 +1295,7 @@ mod tests {
             rank: 8,
             alpha: 16.0,
             target_modules: LoraConfig::default_target_modules(),
+            ..LoraConfig::default()
         };
         let client =
             create_lora_training_client_from_engine(base, lora.clone(), device, dtype).unwrap();
@@ -966,6 +1379,7 @@ mod tests {
             rank: 4,
             alpha: 8.0,
             target_modules: LoraConfig::default_target_modules(),
+            ..LoraConfig::default()
         };
         let client =
             create_lora_training_client_from_engine(base, lora.clone(), device, dtype).unwrap();
@@ -1060,6 +1474,7 @@ mod tests {
             rank: 4,
             alpha: 8.0,
             target_modules: LoraConfig::default_target_modules(),
+            ..LoraConfig::default()
         };
         let varmap = VarMap::new();
         let model = LoraModel::new(&cfg, &weights, &lora, &varmap).unwrap();
@@ -1185,6 +1600,7 @@ mod tests {
             rank: 4,
             alpha: 8.0,
             target_modules: LoraConfig::default_target_modules(),
+            ..LoraConfig::default()
         };
         let varmap = VarMap::new();
         let model = LoraModel::new(&cfg, &weights, &lora, &varmap).unwrap();
@@ -1264,6 +1680,7 @@ mod tests {
             rank: 4,
             alpha: 8.0,
             target_modules: LoraConfig::default_target_modules(),
+            ..LoraConfig::default()
         };
         let varmap = VarMap::new();
         let model = LoraModel::new(&cfg, &weights, &lora, &varmap).unwrap();
@@ -1309,7 +1726,7 @@ mod tests {
         let dense_grads = dense_loss.backward().unwrap();
 
         // 2. Sparse active-position projection (projects only the 4 supervised positions).
-        let hs = model.forward_hidden(&input).unwrap();
+        let hs = model.forward_hidden(&input, false).unwrap();
         let hs_2d = hs.reshape((16, cfg.hidden_size)).unwrap();
         let idx = Tensor::from_slice(&[12u32, 13, 14, 15], (4,), &device).unwrap();
         let active_hs = hs_2d.index_select(&idx, 0).unwrap();
@@ -1374,12 +1791,14 @@ mod tests {
             rope_theta: 10000.0,
             max_position_embeddings: 256,
             tie_word_embeddings: true,
+            ..ModelConfig::default()
         };
         let weights_a = tiny_weights(&cfg_a, DType::F32, &device);
         let lora = LoraConfig {
             rank: 8,
             alpha: 16.0,
             target_modules: LoraConfig::default_target_modules(),
+            ..LoraConfig::default()
         };
         let vm_a = VarMap::new();
         let model_a = LoraModel::new(&cfg_a, &weights_a, &lora, &vm_a).unwrap();
@@ -1457,6 +1876,7 @@ mod tests {
             rope_theta: 10000.0,
             max_position_embeddings: 256,
             tie_word_embeddings: true,
+            ..ModelConfig::default()
         };
         let weights_b = tiny_weights(&cfg_b, DType::F32, &device);
         let vm_b = VarMap::new();
@@ -1498,7 +1918,7 @@ mod tests {
         let ts0 = Instant::now();
         let mut sparse_loss_val = 0f32;
         for _ in 0..iters {
-            let hs = model_b.forward_hidden(&input).unwrap();
+            let hs = model_b.forward_hidden(&input, false).unwrap();
             let hs_2d = hs.reshape((n, cfg_b.hidden_size)).unwrap();
             let active_hs = hs_2d.index_select(&idx_t, 0).unwrap();
             let logits = model_b.project_logits(&active_hs).unwrap();

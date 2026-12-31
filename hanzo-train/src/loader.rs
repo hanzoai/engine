@@ -42,6 +42,21 @@ struct SpecialTokens {
     eos_token_id: Option<serde_json::Value>,
 }
 
+/// What the tokenizer does with BOS. A config may name a BOS id that no prompt ever carries, and a
+/// model trained behind it is served without it.
+#[derive(Deserialize)]
+struct TokenizerRules {
+    add_bos_token: Option<bool>,
+    bos_token: Option<serde_json::Value>,
+}
+
+impl TokenizerRules {
+    fn writes_bos(&self) -> bool {
+        self.add_bos_token
+            .unwrap_or(self.bos_token.as_ref().is_some_and(|t| !t.is_null()))
+    }
+}
+
 /// Fetch a file from a local directory or a Hugging Face repo, returning its path.
 fn resolve(model: &str, file: &str) -> anyhow::Result<Option<PathBuf>> {
     let local = std::path::Path::new(model);
@@ -110,12 +125,23 @@ fn load_weights(
 pub fn load_base_model(model: &str, dtype: DType, device: &Device) -> anyhow::Result<BaseModel> {
     let config_path = require(model, "config.json")?;
     let config_text = std::fs::read_to_string(&config_path)?;
-    let config: ModelConfig = serde_json::from_str(&config_text)?;
-    let special: SpecialTokens = serde_json::from_str(&config_text)?;
+    let config = ModelConfig::from_json_str(&config_text)?;
+    let root_val: serde_json::Value = serde_json::from_str(&config_text)?;
+    let special_val = root_val.get("text_config").unwrap_or(&root_val);
+    let special: SpecialTokens = serde_json::from_value(special_val.clone())?;
+    let root_special: SpecialTokens = serde_json::from_value(root_val)?;
 
     let tokenizer_path = require(model, "tokenizer.json")?;
     let tokenizer = Tokenizer::from_file(&tokenizer_path).map_err(anyhow::Error::msg)?;
     let tokenizer_config_path = resolve(model, "tokenizer_config.json")?;
+
+    let writes_bos = match &tokenizer_config_path {
+        Some(path) => {
+            let rules: TokenizerRules = serde_json::from_str(&std::fs::read_to_string(path)?)?;
+            rules.writes_bos()
+        }
+        None => true,
+    };
 
     let (weights, mut measured_files) = load_weights(model, dtype, device)?;
     measured_files.push(config_path);
@@ -129,8 +155,36 @@ pub fn load_base_model(model: &str, dtype: DType, device: &Device) -> anyhow::Re
         config,
         tokenizer,
         weights,
-        bos_token_id: special.bos_token_id.as_ref().and_then(first_int),
-        eos_token_id: special.eos_token_id.as_ref().and_then(first_int),
+        bos_token_id: special
+            .bos_token_id
+            .as_ref()
+            .and_then(first_int)
+            .or_else(|| root_special.bos_token_id.as_ref().and_then(first_int))
+            .filter(|_| writes_bos),
+        eos_token_id: special
+            .eos_token_id
+            .as_ref()
+            .and_then(first_int)
+            .or_else(|| root_special.eos_token_id.as_ref().and_then(first_int)),
         base_model_sha256,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TokenizerRules;
+
+    #[test]
+    fn bos_is_written_only_when_the_tokenizer_says_so() {
+        let writes = |s: &str| {
+            serde_json::from_str::<TokenizerRules>(s)
+                .unwrap()
+                .writes_bos()
+        };
+        assert!(!writes(r#"{"add_bos_token": false, "bos_token": "<s>"}"#));
+        assert!(!writes(r#"{"bos_token": null}"#));
+        assert!(!writes("{}"));
+        assert!(writes(r#"{"bos_token": "<s>"}"#));
+        assert!(writes(r#"{"add_bos_token": true, "bos_token": "<s>"}"#));
+    }
 }

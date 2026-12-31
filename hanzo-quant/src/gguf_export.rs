@@ -1,4 +1,4 @@
-//! GGUF export: write a loaded llama-family model to a standard `.gguf` any GGUF reader loads.
+//! GGUF export: write a llama-family or Qwen3.5 dense model to a standard `.gguf`.
 //!
 //! Companion to the engine's GGUF *reader* (`hanzo-engine/src/gguf`). The on-disk
 //! format primitives (`gguf_file::write`, `QTensor::quantize`) live in `hanzo-ml`;
@@ -24,6 +24,8 @@ use hanzo_ml::{
 };
 
 use crate::safetensors::MmapedSafetensors;
+
+mod qwen35;
 
 /// Output tensor type for a GGUF export. 2-D weights are written in this type; 1-D
 /// tensors (norms, biases) always stay F32, as GGUF files keep them.
@@ -64,14 +66,13 @@ impl FromStr for GgufOutputType {
     }
 }
 
-/// Export a llama-family model to `output` as a single `.gguf` file.
+/// Export a llama-family or Qwen3.5 dense model to `output` as a single `.gguf` file.
 ///
 /// `model` is a local directory (containing `config.json`, `tokenizer.json`, and
 /// `*.safetensors`) or a Hugging Face repo id, which is fetched into the HF cache.
 pub fn export_gguf(model: &str, output: &Path, ty: GgufOutputType) -> Result<()> {
     let dir = resolve_model_dir(model)?;
-    let cfg = read_config(&dir)?;
-    let vocab = read_tokenizer(&dir)?;
+    let mut vocab = read_tokenizer(&dir)?;
 
     let st_paths = safetensor_paths(&dir)?;
     if st_paths.is_empty() {
@@ -82,52 +83,64 @@ pub fn export_gguf(model: &str, output: &Path, ty: GgufOutputType) -> Result<()>
     }
     // SAFETY: inherited from memmap; the files outlive the mapping within this call.
     let st = unsafe { MmapedSafetensors::multi(&st_paths)? };
+    let load = |name: &str| st.load(name, &Device::Cpu, Some(DType::F32));
 
-    let dev = Device::Cpu;
-    let mut tensors: Vec<(String, Tensor)> = Vec::new();
+    let qwen35 = qwen35::Config::read(&dir)?;
+    // Each tensor is quantized as it is read, so only one at a time is held as F32.
+    let mut tensors: Vec<(String, QTensor)> = Vec::new();
     for (hf_name, _) in st.tensors() {
-        if let Some(gguf_name) = map_tensor_name(&hf_name) {
-            let t = st.load(&hf_name, &dev, Some(DType::F32))?;
-            tensors.push((gguf_name, t));
+        let mapped = match &qwen35 {
+            Some(cfg) => cfg.tensor(&hf_name, || load(&hf_name), ty)?,
+            None => match map_tensor_name(&hf_name) {
+                Some(name) => {
+                    let t = load(&hf_name)?;
+                    let kind = output_dtype(&t, ty);
+                    Some((name, t, kind))
+                }
+                None => None,
+            },
+        };
+        if let Some((name, t, kind)) = mapped {
+            tensors.push((name, QTensor::quantize(&t, kind)?));
         }
     }
     if tensors.is_empty() {
         return Err(Error::msg(
-            "no llama-family tensors found; expected a llama/mistral-architecture model",
+            "no known tensors found; expected a llama, mistral or Qwen3.5 dense model",
         ));
     }
     tensors.sort_by(|a, b| a.0.cmp(&b.0));
 
-    let metadata = build_metadata(&cfg, &vocab, ty)?;
-    write_gguf(output, &metadata, &tensors, ty)
+    let metadata = match &qwen35 {
+        Some(cfg) => {
+            cfg.pad(&mut vocab);
+            cfg.metadata(&vocab, ty)
+        }
+        None => build_metadata(&read_config(&dir)?, &vocab, ty)?,
+    };
+    write_gguf(output, &metadata, &tensors)
 }
 
-/// Quantize `tensors` to the export type and write the full GGUF file. 1-D tensors
-/// stay F32; 2-D tensors become `ty` (Q8_0 falls back to F16 when a row is not a
-/// multiple of the Q8_0 block size).
 fn write_gguf(
     output: &Path,
     metadata: &[(&str, Value)],
-    tensors: &[(String, Tensor)],
-    ty: GgufOutputType,
+    tensors: &[(String, QTensor)],
 ) -> Result<()> {
-    let mut qtensors: Vec<(String, QTensor)> = Vec::with_capacity(tensors.len());
-    for (name, t) in tensors {
-        let t = t.to_dtype(DType::F32)?;
-        let dt = output_dtype(&t, ty);
-        qtensors.push((name.clone(), QTensor::quantize(&t, dt)?));
-    }
-
-    let meta_ref: Vec<(&str, &Value)> = metadata.iter().map(|(k, v)| (*k, v)).collect();
-    let tensor_ref: Vec<(&str, &QTensor)> = qtensors.iter().map(|(k, t)| (k.as_str(), t)).collect();
-
+    let metadata: Vec<(&str, &Value)> = metadata.iter().map(|(k, v)| (*k, v)).collect();
+    let tensors: Vec<(&str, &QTensor)> = tensors.iter().map(|(k, t)| (k.as_str(), t)).collect();
     if let Some(parent) = output.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)?;
         }
     }
     let mut f = fs::File::create(output)?;
-    gguf_file::write(&mut f, &meta_ref, &tensor_ref)
+    gguf_file::write(&mut f, &metadata, &tensors)
+}
+
+fn json(path: &Path) -> Result<serde_json::Value> {
+    let text = fs::read_to_string(path)
+        .map_err(|e| Error::msg(format!("reading {}: {e}", path.display())))?;
+    serde_json::from_str(&text).map_err(Error::msg)
 }
 
 /// Per-tensor output dtype: 1-D tensors stay F32; 2-D tensors take the export type,
@@ -201,10 +214,7 @@ struct LlamaConfig {
 }
 
 fn read_config(dir: &Path) -> Result<LlamaConfig> {
-    let path = dir.join("config.json");
-    let text = fs::read_to_string(&path)
-        .map_err(|e| Error::msg(format!("reading {}: {e}", path.display())))?;
-    let v: serde_json::Value = serde_json::from_str(&text).map_err(Error::msg)?;
+    let v = json(&dir.join("config.json"))?;
 
     let req_u32 = |key: &str| -> Result<u32> {
         v.get(key)
@@ -292,10 +302,7 @@ struct Vocab {
 }
 
 fn read_tokenizer(dir: &Path) -> Result<Vocab> {
-    let path = dir.join("tokenizer.json");
-    let text = fs::read_to_string(&path)
-        .map_err(|e| Error::msg(format!("reading {}: {e}", path.display())))?;
-    let v: serde_json::Value = serde_json::from_str(&text).map_err(Error::msg)?;
+    let v = json(&dir.join("tokenizer.json"))?;
     let model = v
         .get("model")
         .ok_or_else(|| Error::msg("tokenizer.json missing `model`"))?;
