@@ -26,6 +26,17 @@ pub struct Example {
     /// The answer goes on after this text, so its end is not trained.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub open: bool,
+    /// Optional dataset category label used for stratified evaluation sampling.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+}
+
+/// Tokenized example paired with its training aim and optional category label.
+#[derive(Clone, Debug)]
+pub struct LoadedExample {
+    pub datum: Datum,
+    pub use_kl: bool,
+    pub category: Option<String>,
 }
 
 /// Build a supervised next-token [`Datum`] from tokenized prompt + completion.
@@ -110,7 +121,7 @@ pub fn load_jsonl(
     eos: Option<u32>,
 ) -> anyhow::Result<Vec<Datum>> {
     let rows = load_rows(path, tokenizer, bos, eos)?;
-    Ok(rows.into_iter().map(|(datum, _)| datum).collect())
+    Ok(rows.into_iter().map(|r| r.datum).collect())
 }
 
 /// Like [`load_jsonl`], with each row's `use_kl`, tokenized for `client`.
@@ -118,6 +129,17 @@ pub fn load_examples(
     path: impl AsRef<Path>,
     client: &crate::client::TrainingClient,
 ) -> anyhow::Result<Vec<(Datum, bool)>> {
+    Ok(load_examples_with_meta(path, client)?
+        .into_iter()
+        .map(|r| (r.datum, r.use_kl))
+        .collect())
+}
+
+/// Like [`load_examples`], preserving each row's optional `category` metadata.
+pub fn load_examples_with_meta(
+    path: impl AsRef<Path>,
+    client: &crate::client::TrainingClient,
+) -> anyhow::Result<Vec<LoadedExample>> {
     load_rows(
         path,
         client.tokenizer(),
@@ -131,7 +153,7 @@ fn load_rows(
     tokenizer: &Tokenizer,
     bos: Option<u32>,
     eos: Option<u32>,
-) -> anyhow::Result<Vec<(Datum, bool)>> {
+) -> anyhow::Result<Vec<LoadedExample>> {
     let file = File::open(path.as_ref())?;
     let reader = BufReader::new(file);
     let mut data = Vec::new();
@@ -144,7 +166,11 @@ fn load_rows(
         let ex: Example = serde_json::from_str(trimmed)
             .map_err(|e| anyhow::anyhow!("line {}: {e}", lineno + 1))?;
         if let Some(datum) = tokenize_example(tokenizer, &ex, bos, eos)? {
-            data.push((datum, ex.use_kl));
+            data.push(LoadedExample {
+                datum,
+                use_kl: ex.use_kl,
+                category: ex.category,
+            });
         }
     }
     if data.is_empty() {
@@ -204,6 +230,7 @@ mod tests {
                 completion: completion.into(),
                 use_kl: false,
                 open,
+                category: None,
             };
             let datum = tokenize_example(&tokenizer, &ex, None, Some(2)).unwrap();
             datum.unwrap().target_tokens

@@ -513,6 +513,8 @@ mod tests {
             round_group: Some(32),
             held: Some(data.clone()),
             score_every: 40,
+            skip_initial_score: false,
+            score_train_sample: 0,
             export_delta: None,
             seed: 7,
             sample_prompt: None,
@@ -542,5 +544,82 @@ mod tests {
             ..cfg
         };
         assert!(run_logit_kl_with_clients(client().unwrap(), None, &data, &whole).is_ok());
+    }
+
+    #[test]
+    fn skip_initial_score_and_stratified_train_sample_preserve_full_held_set() {
+        let client =
+            || create_lora_training_client_from_engine(moe_base(), lora(), Device::Cpu, DType::F32);
+        let dir = tempfile::tempdir().unwrap();
+        let train_path = dir.path().join("train.jsonl");
+        let held_path = dir.path().join("held.jsonl");
+        std::fs::write(
+            &train_path,
+            "{\"prompt\": \"a b\", \"completion\": \"c d e\", \"category\": \"cat_a\"}\n\
+             {\"prompt\": \"a c\", \"completion\": \"d e b\", \"category\": \"cat_a\"}\n\
+             {\"prompt\": \"b a\", \"completion\": \"e c d\", \"category\": \"cat_b\"}\n\
+             {\"prompt\": \"b c\", \"completion\": \"a d e\", \"category\": \"cat_b\"}\n\
+             {\"prompt\": \"e c\", \"completion\": \"d a b\", \"use_kl\": true, \"category\": \"kl\"}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &held_path,
+            "{\"prompt\": \"a b\", \"completion\": \"c d e\", \"category\": \"h1\"}\n\
+             {\"prompt\": \"b a\", \"completion\": \"e c d\", \"category\": \"h2\"}\n\
+             {\"prompt\": \"c a\", \"completion\": \"b d e\", \"category\": \"h3\"}\n",
+        )
+        .unwrap();
+
+        let cfg = DistillConfig {
+            teacher: "in-memory".into(),
+            student: "in-memory".into(),
+            prompts: train_path.clone(),
+            mode: DistillMode::LogitKl,
+            max_tokens: 16,
+            temperature: 0.0,
+            kl_beta: 1.0,
+            ce_weight: 1.0,
+            kl_temperature: 1.0,
+            lora: lora(),
+            lr: 2e-2,
+            steps: 6,
+            batch_size: 2,
+            out: dir.path().join("out_fast"),
+            round_group: Some(32),
+            held: Some(held_path),
+            score_every: 3,
+            skip_initial_score: true,
+            score_train_sample: 2,
+            export_delta: None,
+            seed: 11,
+            sample_prompt: None,
+            device: TrainDevice::Cpu,
+            dtype: TrainDType::F32,
+        };
+        let report = run_with_client(client().unwrap(), &train_path, &cfg).unwrap();
+
+        // --skip-initial-score leaves pre-train scores empty while populating post-train scores.
+        assert_eq!(report.train_scores.len(), 2);
+        assert_eq!(report.held_scores.len(), 2);
+        assert!(report.train_scores[0].is_empty());
+        assert!(report.held_scores[0].is_empty());
+        assert_eq!(report.train_scores[1].len(), 2);
+        assert_eq!(report.held_scores[1].len(), 2);
+
+        // --score-train-sample 2 scores exactly 2 of the 4 train answer rows while still scoring
+        // 100% (all 3) of the held-out rows on both exact and rounded lower layers.
+        for s in &report.train_scores[1] {
+            assert_eq!(s.rows, 2, "expected 2 stratified train rows, got {s:?}");
+        }
+        for s in &report.held_scores[1] {
+            assert_eq!(s.rows, 3, "expected 100% (3) held-out rows, got {s:?}");
+        }
+
+        // Atomic step checkpoint exists with zero leftover .tmp files.
+        let step_dir = cfg.out.join("step-3").join("adapter");
+        assert!(step_dir.join("adapter_model.safetensors").exists());
+        assert!(step_dir.join("adapter_config.json").exists());
+        assert!(!step_dir.join("adapter_model.safetensors.tmp").exists());
+        assert!(!step_dir.join("adapter_config.json.tmp").exists());
     }
 }

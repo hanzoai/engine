@@ -13,7 +13,7 @@
 
 use std::path::{Path, PathBuf};
 
-use hanzo_ml::{backprop::GradStore, DType, Device, Tensor, D};
+use hanzo_ml::{backprop::GradStore, DType, Device, DeviceLocation, Tensor, D};
 use hanzo_nn::{AdamW, Optimizer, VarMap};
 use rand::{rngs::StdRng, Rng, SeedableRng};
 use tokenizers::Tokenizer;
@@ -108,6 +108,10 @@ impl TrainingClient {
     }
     pub fn device(&self) -> &Device {
         &self.device
+    }
+    /// True when this training client executes on an Apple Metal device.
+    pub fn is_metal(&self) -> bool {
+        matches!(self.device.location(), DeviceLocation::Metal { .. })
     }
     pub fn dtype(&self) -> DType {
         self.dtype
@@ -319,6 +323,47 @@ impl TrainingClient {
         Ok(crate::qat::project_frob_balls(&pairs, max_rel_frob)?)
     }
 
+    /// Discard any accumulated gradients without touching LoRA weights or optimizer state.
+    pub fn discard_grads(&mut self) {
+        self.grads = None;
+    }
+
+    /// Return `true` iff gradients have been accumulated and every LoRA parameter gradient has a
+    /// finite L2 norm (catching `NaN`, `±Inf`, and F32 overflow with one scalar device read).
+    pub fn grads_are_finite(&self) -> anyhow::Result<bool> {
+        let Some(grads) = self.grads.as_ref() else {
+            return Ok(false);
+        };
+        let mut sum_sq: Option<Tensor> = None;
+        for var in self.varmap.all_vars() {
+            if let Some(g) = grads.get(var.as_tensor()) {
+                let sq = g.to_dtype(DType::F32)?.sqr()?.sum_all()?;
+                sum_sq = Some(match sum_sq {
+                    None => sq,
+                    Some(acc) => (acc + sq)?,
+                });
+            }
+        }
+        match sum_sq {
+            None => Ok(true),
+            Some(total) => Ok(total.to_scalar::<f32>()?.is_finite()),
+        }
+    }
+
+    /// Apply AdamW only when both `loss` and every accumulated LoRA gradient are finite.
+    ///
+    /// When `loss` or any gradient is `NaN`/`Inf`, discards accumulated gradients, synchronizes
+    /// the device, preserves LoRA weights and AdamW moments untouched, and returns `Ok(false)`.
+    pub fn guarded_optim_step(&mut self, loss: f32, params: AdamParams) -> anyhow::Result<bool> {
+        if !loss.is_finite() || !self.grads_are_finite()? {
+            self.discard_grads();
+            self.device.synchronize()?;
+            return Ok(false);
+        }
+        self.optim_step(params)?;
+        Ok(true)
+    }
+
     /// Apply AdamW to the accumulated gradients and clear them. The optimizer (and
     /// its momentum state) persists across calls; hyperparameters are refreshed each step.
     /// If `lora.qat.max_rel_frob` is set, projects every adapted module back onto its
@@ -457,4 +502,173 @@ fn argmax(logits: &[f32]) -> u32 {
             }
         })
         .0 as u32
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+    use crate::config::ModelConfig;
+    use crate::model::Weights;
+
+    fn tiny_client() -> TrainingClient {
+        let dev = Device::Cpu;
+        let dtype = DType::F32;
+        let cfg = ModelConfig {
+            model_type: None,
+            vocab_size: 16,
+            hidden_size: 16,
+            intermediate_size: 32,
+            num_hidden_layers: 1,
+            num_attention_heads: 2,
+            num_key_value_heads: Some(2),
+            head_dim: Some(8),
+            rms_norm_eps: 1e-5,
+            rope_theta: 10000.0,
+            max_position_embeddings: 32,
+            tie_word_embeddings: true,
+            layer_types: Vec::new(),
+            full_attention_interval: None,
+            attn_output_gate: false,
+            partial_rotary_factor: None,
+            rope_parameters: None,
+            linear_conv_kernel_dim: None,
+            linear_key_head_dim: None,
+            linear_num_key_heads: None,
+            linear_num_value_heads: None,
+            linear_value_head_dim: None,
+            num_experts: None,
+            num_experts_per_tok: None,
+            moe_intermediate_size: None,
+            shared_expert_intermediate_size: None,
+            norm_topk_prob: None,
+        };
+        let mut m: HashMap<String, Tensor> = HashMap::new();
+        m.insert(
+            "model.embed_tokens.weight".into(),
+            Tensor::randn(0f32, 0.2f32, (16, 16), &dev).unwrap(),
+        );
+        for (name, out, inp) in [
+            ("model.layers.0.self_attn.q_proj.weight", 16, 16),
+            ("model.layers.0.self_attn.k_proj.weight", 16, 16),
+            ("model.layers.0.self_attn.v_proj.weight", 16, 16),
+            ("model.layers.0.self_attn.o_proj.weight", 16, 16),
+            ("model.layers.0.mlp.gate_proj.weight", 32, 16),
+            ("model.layers.0.mlp.up_proj.weight", 32, 16),
+            ("model.layers.0.mlp.down_proj.weight", 16, 32),
+        ] {
+            m.insert(name.into(), Tensor::randn(0f32, 0.1f32, (out, inp), &dev).unwrap());
+        }
+        for name in [
+            "model.layers.0.input_layernorm.weight",
+            "model.layers.0.post_attention_layernorm.weight",
+            "model.norm.weight",
+        ] {
+            m.insert(name.into(), Tensor::ones((16,), dtype, &dev).unwrap());
+        }
+        let tok_json = r#"{
+            "version": "1.0", "truncation": null, "padding": null, "added_tokens": [],
+            "normalizer": null, "pre_tokenizer": {"type": "Whitespace"}, "post_processor": null,
+            "decoder": null,
+            "model": {"type": "WordLevel", "vocab": {"<unk>":0,"a":1,"b":2,"c":3,"d":4}, "unk_token": "<unk>"}
+        }"#;
+        let base = BaseModel {
+            config: cfg,
+            tokenizer: tok_json.parse().unwrap(),
+            weights: Weights::new(m, dtype, dev.clone()),
+            bos_token_id: None,
+            eos_token_id: None,
+        };
+        let lora = LoraConfig {
+            rank: 4,
+            alpha: 8.0,
+            target_modules: vec!["q_proj".into(), "o_proj".into()],
+            ..LoraConfig::default()
+        };
+        create_lora_training_client_from_engine(base, lora, dev, dtype).unwrap()
+    }
+
+    fn snapshot_lora_weights(client: &TrainingClient) -> Vec<Vec<f32>> {
+        client
+            .varmap
+            .all_vars()
+            .into_iter()
+            .map(|v| {
+                v.as_tensor()
+                    .flatten_all()
+                    .unwrap()
+                    .to_dtype(DType::F32)
+                    .unwrap()
+                    .to_vec1::<f32>()
+                    .unwrap()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn guarded_optim_step_skips_nan_loss_and_nan_grads_preserving_finite_weights() {
+        let mut client = tiny_client();
+        let datum = Datum {
+            model_input: ModelInput::from_ints(vec![1, 2, 3]),
+            target_tokens: vec![2, 3, 4],
+            weights: vec![0.0, 1.0, 1.0],
+        };
+
+        // 1) Finite forward_backward -> guarded_optim_step applies normally.
+        let out = client.forward_backward(std::slice::from_ref(&datum)).unwrap();
+        assert!(out.loss.is_finite());
+        assert!(client.grads_are_finite().unwrap());
+        let applied = client
+            .guarded_optim_step(out.loss, AdamParams { lr: 1e-2, ..AdamParams::default() })
+            .unwrap();
+        assert!(applied);
+        let after_good = snapshot_lora_weights(&client);
+        assert!(after_good.iter().flatten().all(|v| v.is_finite()));
+
+        // 2) Non-finite loss (NaN / Inf) with valid grads -> skipped, grads discarded, weights unchanged.
+        let _ = client.forward_backward(std::slice::from_ref(&datum)).unwrap();
+        let applied_nan_loss = client
+            .guarded_optim_step(f32::NAN, AdamParams { lr: 1e-2, ..AdamParams::default() })
+            .unwrap();
+        assert!(!applied_nan_loss);
+        assert!(client.grads.is_none(), "grads must be cleared on skipped step");
+        assert_eq!(snapshot_lora_weights(&client), after_good);
+
+        let _ = client.forward_backward(std::slice::from_ref(&datum)).unwrap();
+        let applied_inf_loss = client
+            .guarded_optim_step(f32::INFINITY, AdamParams { lr: 1e-2, ..AdamParams::default() })
+            .unwrap();
+        assert!(!applied_inf_loss);
+        assert!(client.grads.is_none());
+        assert_eq!(snapshot_lora_weights(&client), after_good);
+
+        // 3) Finite loss but NaN gradient in GradStore -> caught by grads_are_finite, skipped, weights intact.
+        let var = client.varmap.all_vars().into_iter().next().unwrap();
+        let nan_scalar = Tensor::new(f32::NAN, client.device()).unwrap();
+        let bad_loss = var
+            .as_tensor()
+            .broadcast_mul(&nan_scalar)
+            .unwrap()
+            .sum_all()
+            .unwrap();
+        client.grads = Some(bad_loss.backward().unwrap());
+        assert!(!client.grads_are_finite().unwrap());
+        let applied_nan_grad = client
+            .guarded_optim_step(1.0, AdamParams { lr: 1e-2, ..AdamParams::default() })
+            .unwrap();
+        assert!(!applied_nan_grad);
+        assert!(client.grads.is_none());
+        assert_eq!(snapshot_lora_weights(&client), after_good);
+
+        // 4) Training continues cleanly on the next finite step.
+        let out2 = client.forward_backward(std::slice::from_ref(&datum)).unwrap();
+        let applied2 = client
+            .guarded_optim_step(out2.loss, AdamParams { lr: 1e-2, ..AdamParams::default() })
+            .unwrap();
+        assert!(applied2);
+        let after_recover = snapshot_lora_weights(&client);
+        assert!(after_recover.iter().flatten().all(|v| v.is_finite()));
+        assert_ne!(after_recover, after_good);
+    }
 }

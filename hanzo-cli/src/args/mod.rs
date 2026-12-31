@@ -394,6 +394,16 @@ pub enum Command {
         #[arg(long, default_value_t = 0, value_name = "N")]
         score_every: usize,
 
+        /// Skip the pre-training full-corpus score before step 1 (default: false).
+        #[arg(long, default_value_t = false)]
+        skip_initial_score: bool,
+
+        /// Deterministically score a stratified subset of N train rows (seeded by --seed,
+        /// balanced across categories/indices) while still scoring 100% of --held rows
+        /// (0 = score all train rows).
+        #[arg(long, default_value_t = 0, value_name = "N")]
+        score_train_sample: usize,
+
         /// Optional path to also export dense FP32 weight deltas (`scale * B @ A`) for `hanzo-packager fuse-delta`.
         #[arg(long)]
         export_delta: Option<PathBuf>,
@@ -2064,5 +2074,55 @@ mod zen_tests {
     fn commands_that_do_not_resolve_zen_refuse_it() {
         assert!(refuse_zen("zen:auto", "quantize").is_err());
         assert!(refuse_zen("Qwen/Qwen3-4B", "quantize").is_ok());
+    }
+
+    #[test]
+    fn distill_turbo_scoring_flags_default_and_parse() {
+        let Command::Distill {
+            skip_initial_score,
+            score_train_sample,
+            ..
+        } = Cli::try_parse_from([
+            "hanzo",
+            "distill",
+            "--teacher",
+            "m",
+            "--student",
+            "m",
+            "--prompts",
+            "train.jsonl",
+        ])
+        .unwrap()
+        .command
+        else {
+            unreachable!("parses `distill`")
+        };
+        assert!(!skip_initial_score);
+        assert_eq!(score_train_sample, 0);
+
+        let Command::Distill {
+            skip_initial_score,
+            score_train_sample,
+            ..
+        } = Cli::try_parse_from([
+            "hanzo",
+            "distill",
+            "--teacher",
+            "m",
+            "--student",
+            "m",
+            "--prompts",
+            "train.jsonl",
+            "--skip-initial-score",
+            "--score-train-sample",
+            "128",
+        ])
+        .unwrap()
+        .command
+        else {
+            unreachable!("parses `distill`")
+        };
+        assert!(skip_initial_score);
+        assert_eq!(score_train_sample, 128);
     }
 }

@@ -29,6 +29,8 @@ fn read(values: &[Tensor]) -> anyhow::Result<Vec<f32>> {
 /// One example, ready for the trained layers.
 pub struct SuffixRow {
     pub aim: Aim,
+    /// Optional dataset category label for deterministic stratified scoring.
+    pub category: Option<String>,
     /// State from the exact lower layers.
     exact: Tensor,
     /// State from the lower layers rounded to 4 bits.
@@ -77,8 +79,21 @@ impl TrainingClient {
         data: &[(Datum, Aim)],
         group: Option<usize>,
     ) -> anyhow::Result<Vec<SuffixRow>> {
+        let with_meta: Vec<(Datum, Aim, Option<String>)> = data
+            .iter()
+            .map(|(datum, aim)| (datum.clone(), *aim, None))
+            .collect();
+        self.suffix_rows_with_categories(&with_meta, group)
+    }
+
+    /// Like [`Self::suffix_rows`], retaining each row's optional category label.
+    pub fn suffix_rows_with_categories(
+        &self,
+        data: &[(Datum, Aim, Option<String>)],
+        group: Option<usize>,
+    ) -> anyhow::Result<Vec<SuffixRow>> {
         let mut inputs = Vec::with_capacity(data.len());
-        for (datum, _) in data {
+        for (datum, _, _) in data {
             let n = datum.validate()?;
             inputs.push(Tensor::from_slice(
                 datum.model_input.to_ints(),
@@ -98,7 +113,9 @@ impl TrainingClient {
         };
         let upper = self.model.upper()?;
         let mut rows = Vec::with_capacity(data.len());
-        for (((datum, aim), exact), rounded) in data.iter().zip(exact).zip(rounded.drain(..)) {
+        for (((datum, aim, category), exact), rounded) in
+            data.iter().zip(exact).zip(rounded.drain(..))
+        {
             let start = datum.weights.iter().position(|&w| w > 0.0);
             let start = start.ok_or_else(|| anyhow::anyhow!("example without an answer"))?;
             let held = match aim {
@@ -107,6 +124,7 @@ impl TrainingClient {
             };
             rows.push(SuffixRow {
                 aim: *aim,
+                category: category.clone(),
                 exact,
                 rounded,
                 start,
@@ -212,9 +230,25 @@ impl TrainingClient {
         exact: bool,
         rows: &[SuffixRow],
     ) -> anyhow::Result<SuffixScore> {
+        let refs: Vec<&SuffixRow> = rows.iter().collect();
+        self.score_suffix_refs(upper, exact, &refs)
+    }
+
+    /// Scores borrowed `SuffixRow` references that carry an answer through `upper`, avoiding any
+    /// tensor clones when scoring a stratified subset.
+    pub fn score_suffix_refs(
+        &self,
+        upper: &UpperLayers,
+        exact: bool,
+        rows: &[&SuffixRow],
+    ) -> anyhow::Result<SuffixScore> {
         let mut out = SuffixScore::default();
         let (mut hits, mut ce, mut shift) = (0usize, 0f64, 0f64);
-        let rows: Vec<&SuffixRow> = rows.iter().filter(|r| r.aim == Aim::Answer).collect();
+        let rows: Vec<&SuffixRow> = rows
+            .iter()
+            .copied()
+            .filter(|r| r.aim == Aim::Answer)
+            .collect();
         let lengths: Vec<usize> = rows.iter().map(|r| r.start + r.targets.len()).collect();
         for batch in batches(&lengths) {
             let batch: Vec<&SuffixRow> = batch.into_iter().map(|i| rows[i]).collect();

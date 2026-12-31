@@ -106,6 +106,12 @@ pub struct DistillConfig {
     /// Score all rows every so many steps and keep the adapter of that step in
     /// `out/step-N/adapter` (0 = score before and after only).
     pub score_every: usize,
+    /// Skip the initial pre-training full-corpus score (default `false` for backward compat).
+    pub skip_initial_score: bool,
+    /// When `> 0`, deterministically score a stratified subset of this many train rows
+    /// (seeded by `seed`, balanced across categories/indices) while still scoring 100% of `held`.
+    /// `0` scores every train row (default for backward compat).
+    pub score_train_sample: usize,
     /// Optional path to also export dense FP32 weight deltas (`scale * B @ A`) for `hanzo-packager fuse-delta`.
     pub export_delta: Option<PathBuf>,
     pub seed: u64,
@@ -229,6 +235,7 @@ fn sample_teacher_dataset(
             completion,
             use_kl: false,
             open: false,
+            category: None,
         });
     }
     anyhow::ensure!(
@@ -278,8 +285,10 @@ pub fn run_logit_kl_with_clients(
         ..AdamParams::default()
     };
 
+    const METAL_SYNC_EVERY: usize = 16;
     let mut loss_history = Vec::with_capacity(cfg.steps);
     let mut tokens_processed = 0usize;
+    let mut skipped_steps = 0usize;
 
     student.device().synchronize()?;
     let loop_start = Instant::now();
@@ -312,7 +321,21 @@ pub fn run_logit_kl_with_clients(
             cfg.kl_beta,
             cfg.kl_temperature,
         )?;
-        student.optim_step(adam)?;
+        if !student.guarded_optim_step(out.loss, adam)? {
+            skipped_steps += 1;
+            tracing::warn!(
+                step,
+                loss = out.loss,
+                ce = out.metrics.get("ce").copied().unwrap_or(0.0),
+                kl = out.metrics.get("kl").copied().unwrap_or(0.0),
+                skipped_steps,
+                "non-finite loss or gradient; zeroed grads and skipped optimizer step"
+            );
+            continue;
+        }
+        if student.is_metal() && step % METAL_SYNC_EVERY == 0 {
+            student.device().synchronize()?;
+        }
         loss_history.push(out.loss);
         tokens_processed += out.num_tokens;
         tracing::info!(
@@ -583,12 +606,14 @@ mod tests {
                 completion: "4".into(),
                 use_kl: false,
                 open: false,
+                category: None,
             },
             Example {
                 prompt: "with \"quotes\"\nand newline".into(),
                 completion: " spaced ".into(),
                 use_kl: true,
                 open: false,
+                category: Some("identity".into()),
             },
         ];
         write_examples(&path, &examples).unwrap();
@@ -732,6 +757,8 @@ mod tests {
             round_group: None,
             held: None,
             score_every: 0,
+            skip_initial_score: false,
+            score_train_sample: 0,
             export_delta: Some(dir.path().join("out/delta_f32.safetensors")),
             seed: 7,
             sample_prompt: None,
