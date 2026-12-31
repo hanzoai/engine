@@ -140,6 +140,8 @@ pub const MUSIC_GENERATION_ROUTE: RouteInfo =
     RouteInfo::new("/v1/audio/music", "POST", RouteKind::OpenAi);
 pub const AUDIO_TRANSCRIPTION_ROUTE: RouteInfo =
     RouteInfo::new("/v1/audio/transcriptions", "POST", RouteKind::OpenAi);
+pub const REALTIME_ROUTE: RouteInfo = RouteInfo::new("/v1/realtime", "GET", RouteKind::OpenAi);
+pub const VOICE_ROUTE: RouteInfo = RouteInfo::new("/v1/voice", "GET", RouteKind::Hanzo);
 pub const VIDEO_GENERATION_ROUTE: RouteInfo =
     RouteInfo::new("/v1/videos", "POST", RouteKind::OpenAi);
 pub const VIDEO_JOB_ROUTE: RouteInfo = RouteInfo::new("/v1/videos/{id}", "GET", RouteKind::OpenAi);
@@ -265,6 +267,8 @@ pub const API_ROUTES: &[RouteInfo] = &[
     SPEECH_GENERATION_ROUTE,
     MUSIC_GENERATION_ROUTE,
     AUDIO_TRANSCRIPTION_ROUTE,
+    REALTIME_ROUTE,
+    VOICE_ROUTE,
     ANIMATE_ROUTE,
     LIPSYNC_ROUTE,
     FILES_ROUTE,

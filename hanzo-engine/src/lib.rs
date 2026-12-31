@@ -560,11 +560,14 @@ pub use search::{SearchCallback, SearchFunctionParameters, SearchResult};
 use serde::Serialize;
 pub use speculative::{MtpConfig, SpeculativeConfig};
 pub use speech_models::{
-    infer_asr_loader_from_model_id, infer_speech_loader_from_model_id, lookup_speech_catalog,
-    resolve_speech_dispatch, speech_catalog_for_task, utils as speech_utils, AsrLoaderType,
-    SpeechBackend, SpeechBackendKind, SpeechCatalogEntry, SpeechDispatchRoute,
-    SpeechGenerationConfig, SpeechLicense, SpeechLoaderType, SpeechQuantProfile, SpeechTask,
-    SOTA_SPEECH_CATALOG,
+    detect_native_duplex_family, f32_to_pcm16_le, infer_asr_loader_from_model_id,
+    infer_speech_loader_from_model_id, lookup_speech_catalog, pcm16_le_to_f32,
+    resample_16k_to_24k, resample_24k_to_16k, resample_audio, resample_linear,
+    resolve_cascaded_models, resolve_speech_dispatch, rms_energy, speech_catalog_for_task,
+    utils as speech_utils, AsrLoaderType, CascadedDuplexSession, CascadedModels, DuplexAction,
+    DuplexConfig, DuplexSessionFactory, FullDuplexSession, PcmRingBuffer, SpeechBackend,
+    SpeechBackendKind, SpeechCatalogEntry, SpeechDispatchRoute, SpeechGenerationConfig,
+    SpeechLicense, SpeechLoaderType, SpeechQuantProfile, SpeechTask, SOTA_SPEECH_CATALOG,
 };
 pub use structured_output::{validate_structured_json, STRUCTURED_OUTPUT_INVALID_PREFIX};
 use tokio::runtime::Runtime;

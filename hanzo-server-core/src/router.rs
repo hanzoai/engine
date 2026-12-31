@@ -30,6 +30,7 @@ use crate::{
     },
     image_generation::image_generation,
     music_generation::music_generation,
+    realtime::{realtime_ws, RealtimeDuplexRegistry},
     responses::{cancel_response, create_response, delete_response, get_response},
     route::{classify_handler, route_handler},
     route_registry::{
@@ -48,13 +49,14 @@ use crate::{
         LEARNING_STATUS_ROUTE, LEARNING_SWEEP_ROUTE, LIPSYNC_ROUTE, LSA_CONFIG_ROUTE,
         MEMORY_BANKS_MOUNT_ROUTE, MEMORY_BANKS_ROLLBACK_ROUTE, MEMORY_BANKS_ROUTE,
         MEMORY_BANKS_UNMOUNT_ROUTE, METRICS_ROUTE, MODELS_ROUTE, MODEL_STATUS_ROUTE,
-        MUSIC_GENERATION_ROUTE, NEURAL_EDIT_ROUTE, RELOAD_MODEL_ROUTE, RESPONSES_ROUTE,
-        RESPONSE_ROUTE, RE_ISQ_ROUTE, ROOT_ROUTE, ROUTE_ROUTE, ROUTING_ROUTE, SESSION_ROUTE,
-        SPEECH_GENERATION_ROUTE, SYSTEM_DOCTOR_ROUTE, SYSTEM_INFO_ROUTE, THREED_CONTENT_ROUTE,
-        THREED_GENERATION_ROUTE, THREED_JOB_ROUTE, TRAINING_CLIENTS_ROUTE, TRAINING_CLIENT_ROUTE,
-        TRAINING_FORWARD_BACKWARD_ROUTE, TRAINING_OPTIM_STEP_ROUTE, TRAINING_SAMPLE_ROUTE,
-        TRAINING_SAVE_WEIGHTS_ROUTE, TRYON_GENERATION_ROUTE, TUNE_MODEL_ROUTE, UNLOAD_MODEL_ROUTE,
-        VIDEO_CONTENT_ROUTE, VIDEO_GENERATION_ROUTE, VIDEO_JOB_ROUTE, WORLDS_INFERENCE_ROUTE,
+        MUSIC_GENERATION_ROUTE, NEURAL_EDIT_ROUTE, REALTIME_ROUTE, RELOAD_MODEL_ROUTE,
+        RESPONSES_ROUTE, RESPONSE_ROUTE, RE_ISQ_ROUTE, ROOT_ROUTE, ROUTE_ROUTE, ROUTING_ROUTE,
+        SESSION_ROUTE, SPEECH_GENERATION_ROUTE, SYSTEM_DOCTOR_ROUTE, SYSTEM_INFO_ROUTE,
+        THREED_CONTENT_ROUTE, THREED_GENERATION_ROUTE, THREED_JOB_ROUTE, TRAINING_CLIENTS_ROUTE,
+        TRAINING_CLIENT_ROUTE, TRAINING_FORWARD_BACKWARD_ROUTE, TRAINING_OPTIM_STEP_ROUTE,
+        TRAINING_SAMPLE_ROUTE, TRAINING_SAVE_WEIGHTS_ROUTE, TRYON_GENERATION_ROUTE,
+        TUNE_MODEL_ROUTE, UNLOAD_MODEL_ROUTE, VIDEO_CONTENT_ROUTE, VIDEO_GENERATION_ROUTE,
+        VIDEO_JOB_ROUTE, VOICE_ROUTE, WORLDS_INFERENCE_ROUTE,
     },
     speech_generation::speech_generation,
     threed_generation::{create_3d, get_3d, get_3d_content},
@@ -137,6 +139,8 @@ pub struct RouterBuilder {
     kai: KaiExtension,
     /// Disaggregated prefill/decode policy and optional runtime for `/v1/internal/disagg/*`
     disagg: DisaggExtension,
+    /// Native full-duplex session factories for `/v1/realtime` and `/v1/voice`
+    realtime_duplex: RealtimeDuplexRegistry,
 }
 
 impl Default for RouterBuilder {
@@ -155,6 +159,7 @@ impl Default for RouterBuilder {
             worlds: WorldRegistry::new(),
             kai: KaiExtension::default(),
             disagg: DisaggExtension::default(),
+            realtime_duplex: RealtimeDuplexRegistry::default(),
         }
     }
 }
@@ -294,6 +299,13 @@ impl RouterBuilder {
         self
     }
 
+    /// Registers custom native [`hanzo_engine::FullDuplexSession`] factories for `/v1/realtime`
+    /// and `/v1/voice` (e.g. `Llada3Live`, `MiniCpmO5`, `Qwen3Omni`).
+    pub fn with_realtime_duplex(mut self, registry: RealtimeDuplexRegistry) -> Self {
+        self.realtime_duplex = registry;
+        self
+    }
+
     /// Builds the configured axum router.
     ///
     /// ### Examples
@@ -321,6 +333,7 @@ impl RouterBuilder {
             self.worlds,
             self.kai,
             self.disagg,
+            self.realtime_duplex,
         )?;
 
         #[cfg(feature = "swagger-ui")]
@@ -350,6 +363,7 @@ fn init_router(
     worlds: WorldRegistry,
     kai: KaiExtension,
     disagg: DisaggExtension,
+    realtime_duplex: RealtimeDuplexRegistry,
 ) -> Result<Router> {
     let allow_origin = if let Some(origins) = allowed_origins {
         let parsed_origins: Result<Vec<_>, _> = origins.into_iter().map(|o| o.parse()).collect();
@@ -538,6 +552,8 @@ fn init_router(
         .route(SPEECH_GENERATION_ROUTE.path, post(speech_generation))
         .route(MUSIC_GENERATION_ROUTE.path, post(music_generation))
         .route(AUDIO_TRANSCRIPTION_ROUTE.path, post(audio_transcription))
+        .route(REALTIME_ROUTE.path, get(realtime_ws))
+        .route(VOICE_ROUTE.path, get(realtime_ws))
         .route(ANIMATE_ROUTE.path, post(animate))
         .route(LIPSYNC_ROUTE.path, post(animate))
         .route(AGENT_APPROVAL_ROUTE.path, post(resolve_agent_approval))
@@ -582,6 +598,7 @@ fn init_router(
         .layer(Extension(worlds))
         .layer(Extension(kai))
         .layer(Extension(disagg))
+        .layer(Extension(realtime_duplex))
         .with_state(state);
 
     Ok(router)

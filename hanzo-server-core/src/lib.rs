@@ -261,6 +261,8 @@ pub mod music_generation;
 pub mod observe;
 pub mod openai;
 pub mod openapi_doc;
+pub mod realtime;
+pub mod realtime_protocol;
 pub mod responses;
 pub mod responses_types;
 pub mod route;
