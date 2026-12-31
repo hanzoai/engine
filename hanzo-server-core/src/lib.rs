@@ -269,6 +269,7 @@ pub mod router;
 pub mod semantic_memory;
 pub mod server;
 pub mod shape;
+mod solo;
 pub mod speech_generation;
 pub mod streaming;
 pub mod tenant;

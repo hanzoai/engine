@@ -238,6 +238,9 @@ pub struct ServerBuilder {
     /// Enter interactive mode instead of serving a chat server.
     interactive_mode: bool,
 
+    /// Load the model only to write its weights in another format, and serve nobody.
+    converts: bool,
+
     /// Number of prefix caches to hold on the device. Other caches are evicted to the CPU based on a LRU strategy.
     prefix_cache_n: usize,
 
@@ -354,6 +357,7 @@ impl Default for ServerBuilder {
             jinja_explicit: defaults::JINJA_EXPLICIT,
             token_source: defaults::TOKEN_SOURCE,
             interactive_mode: defaults::INTERACTIVE_MODE,
+            converts: false,
             prefix_cache_n: defaults::PREFIX_CACHE_N,
             num_device_layers: defaults::NUM_DEVICE_LAYERS,
             in_situ_quant: defaults::IN_SITU_QUANT,
@@ -551,6 +555,12 @@ impl ServerBuilder {
     /// Sets the token source for authentication.
     pub fn with_token_source(mut self, token_source: TokenSource) -> Self {
         self.token_source = token_source;
+        self
+    }
+
+    /// The model is loaded only to write its weights in another format.
+    pub fn converting(mut self) -> Self {
+        self.converts = true;
         self
     }
 
@@ -914,6 +924,9 @@ impl ServerBuilder {
     /// ```
     pub async fn build(self) -> Result<SharedState> {
         enforce_license()?;
+        if !self.converts {
+            crate::solo::check().await?;
+        }
         // Determine if we're in single-model or multi-model mode
         if !self.models.is_empty() {
             self.build_multi_model().await

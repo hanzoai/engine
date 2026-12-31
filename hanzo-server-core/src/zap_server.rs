@@ -2081,7 +2081,8 @@ mod tests {
             "OpRequest (0x82) wire bytes must match Go & hanzoai/node byte-for-byte"
         );
 
-        let req_view = decode_op_request(&hex::decode(GOLDEN_OP_REQ_HEX).unwrap()).unwrap();
+        let golden = hex::decode(GOLDEN_OP_REQ_HEX).unwrap();
+        let req_view = decode_op_request(&golden).unwrap();
         assert!(req_view.is_admin);
         assert_eq!(req_view.edge_flags, 0x3);
         assert_eq!(req_view.permissions, 42);
@@ -2111,7 +2112,8 @@ mod tests {
             br#"{"jsonrpc":"2.0","id":1,"result":"0x17871"}"#,
         );
         assert_eq!(hex::encode(&resp_bytes), GOLDEN_OP_RESP_HEX);
-        let resp_view = decode_op_response(&hex::decode(GOLDEN_OP_RESP_HEX).unwrap()).unwrap();
+        let golden = hex::decode(GOLDEN_OP_RESP_HEX).unwrap();
+        let resp_view = decode_op_response(&golden).unwrap();
         assert_eq!(resp_view.status, 200);
         assert_eq!(resp_view.edge_flags, 0);
         assert_eq!(
