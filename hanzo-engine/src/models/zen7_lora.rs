@@ -1,17 +1,15 @@
 //! LoRA over Zen 7's serving projections: a `QuantMethod` wrapper with a frozen quantized base.
 //! Dense: A [r,in], B [out,r]. Switch (routed experts): A [E,r,in], B [E,out,r]. delta = scale * (x A^T) B^T.
 
-use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::ops::RangeInclusive;
 use std::path::Path;
-use std::rc::Rc;
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use hanzo_ml::{CpuStorage, CustomOp1, DType, Device, Layout, Result, Shape, Tensor, Var};
-use hanzo_quant::projection::{self, Hook};
+use hanzo_quant::projection::{self, SharedHook};
 use hanzo_quant::{
     IsqType, QuantMethod, QuantMethodConfig, QuantizeOntoGuard, QuantizedSerde, UnquantLinear,
 };
@@ -649,10 +647,10 @@ pub struct Training {
     routed_alpha: Option<f64>,
     routed_ste: RoutedSteMode,
     routed_ste_group_size: usize,
-    modules: Rc<RefCell<BTreeMap<String, Factors>>>,
-    bases: Rc<RefCell<BTreeMap<String, Tensor>>>,
-    base_norms: Rc<RefCell<BTreeMap<String, f64>>>,
-    routed_base_norms: Rc<RefCell<BTreeMap<String, Vec<f64>>>>,
+    modules: Arc<Mutex<BTreeMap<String, Factors>>>,
+    bases: Arc<Mutex<BTreeMap<String, Tensor>>>,
+    base_norms: Arc<Mutex<BTreeMap<String, f64>>>,
+    routed_base_norms: Arc<Mutex<BTreeMap<String, Vec<f64>>>>,
 }
 
 impl Training {
@@ -673,10 +671,10 @@ impl Training {
             routed_alpha: None,
             routed_ste: RoutedSteMode::None,
             routed_ste_group_size: 0,
-            modules: Rc::default(),
-            bases: Rc::default(),
-            base_norms: Rc::default(),
-            routed_base_norms: Rc::default(),
+            modules: Arc::default(),
+            bases: Arc::default(),
+            base_norms: Arc::default(),
+            routed_base_norms: Arc::default(),
         }
     }
 
@@ -810,7 +808,7 @@ impl Training {
             self.routed_ste,
             self.routed_ste_group_size,
         );
-        let hook: Hook = Rc::new(move |prefix, in_dim, out_dim, base| {
+        let hook: SharedHook = Arc::new(move |prefix, in_dim, out_dim, base| {
             let base = if exact && base.unquant_weight_bias().is_none() {
                 let w = base
                     .dequantize_w()
@@ -818,7 +816,8 @@ impl Training {
                     .expect("a frozen base dequantizes");
                 if let Some((_, rest)) = prefix.split_once("layers.") {
                     bases
-                        .borrow_mut()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
                         .insert(format!("layers.{rest}"), w.clone());
                 }
                 UnquantLinear::new(QuantMethodConfig::Unquantized(hanzo_nn::Linear::new(
@@ -857,7 +856,10 @@ impl Training {
                             if let Ok(sq) = w.sqr().and_then(|t| t.sum_all()).and_then(|s| s.to_scalar::<f32>()) {
                                 let frob = (sq.max(0.0) as f64).sqrt();
                                 if frob.is_finite() && frob > 0.0 {
-                                    base_norms.borrow_mut().insert(key.clone(), frob);
+                                    base_norms
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .insert(key.clone(), frob);
                                 }
                             }
                         }
@@ -891,7 +893,10 @@ impl Training {
                             }
                         }
                         if norms.len() == experts {
-                            routed_base_norms.borrow_mut().insert(key.clone(), norms);
+                            routed_base_norms
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .insert(key.clone(), norms);
                         }
                     }
                     let mod_rank = if switch {
@@ -917,7 +922,10 @@ impl Training {
                     )
                     .expect("LoRA factors allocate")
                     .with_scale_override(scale_override);
-                    let first = modules.borrow_mut().insert(key.clone(), f.clone());
+                    let first = modules
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(key.clone(), f.clone());
                     assert!(
                         first.is_none(),
                         "{key} was built twice under one training scope"
@@ -942,29 +950,39 @@ impl Training {
                 None => LoraQuant::frozen(base),
             }
         });
-        projection::scope(hook, load)
+        projection::scope_shared(hook, load)
     }
 
     /// The dense F32 bases an [`Self::exact`] load built, keyed `layers.{L}.{module}`.
     pub fn bases(&self) -> BTreeMap<String, Tensor> {
-        self.bases.borrow().clone()
+        self.bases.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// Recorded `||W_base||_F` per adapted dense module when [`Self::with_base_norms`] was enabled.
     pub fn base_norms(&self) -> BTreeMap<String, f64> {
-        self.base_norms.borrow().clone()
+        self.base_norms
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Recorded per-expert `||W_base_e||_F` per adapted routed MoE module when
     /// [`Self::with_routed_base_norms`] was enabled.
     pub fn routed_base_norms(&self) -> BTreeMap<String, Vec<f64>> {
-        self.routed_base_norms.borrow().clone()
+        self.routed_base_norms
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn adapter(&self) -> Adapter {
         Adapter {
             spec: self.spec.clone(),
-            modules: self.modules.borrow().clone(),
+            modules: self
+                .modules
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
         }
     }
 }

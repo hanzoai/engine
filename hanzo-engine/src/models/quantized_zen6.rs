@@ -1329,16 +1329,21 @@ impl ModelWeights {
 
         let t_layers = std::time::Instant::now();
         let loaded_count = end_layer - start_layer + 1;
-        // `hanzo_quant::projection::training()` is thread-local, so keep sequential layer
-        // loading during training so every LoRA projection wrapper observes the active context.
-        let allow_parallel = !hanzo_quant::projection::training()
+        // Propagate any active `Send + Sync` training hook (`projection::scope_shared`) into
+        // rayon worker threads so parallel safetensors layer loading works identically during
+        // both inference/teacher-capture AND `zen7-qat` training on CUDA, Metal, and CPU.
+        let shared_hook = hanzo_quant::projection::active_shared_hook();
+        let any_cuda = (start_layer..=end_layer).any(|i| {
+            mapper.device_for(i, false).unwrap_or(&device).is_cuda()
+        });
+        let allow_parallel = (!hanzo_quant::projection::training() || shared_hook.is_some())
             && !matches!(
                 std::env::var("HANZO_PARALLEL_LOAD").as_deref(),
                 Ok("0" | "false" | "FALSE" | "no" | "NO")
             )
             && (start_layer..=end_layer).all(|i| {
                 let d = mapper.device_for(i, false).unwrap_or(&device);
-                d.is_metal() || d.is_cpu()
+                d.is_metal() || d.is_cpu() || d.is_cuda()
             });
         let model_dir = weights.first().and_then(|p| p.parent());
         let discovered_growth = crate::models::growth_sidecar::discover_checkpoint_growth(
@@ -1347,45 +1352,66 @@ impl ModelWeights {
         )
         .map_err(hanzo_ml::Error::msg)?;
         let load_layer = |i: usize| -> Result<Layer> {
-            let lvb = mapper.set_device(i, lm.pp(format!("layers.{i}")), false);
-            let dev = lvb.device().clone();
-            let rotary = if dev.same_device(&device) {
-                rotary.clone()
-            } else {
-                Arc::new(Qwen3VLRotaryEmbedding::new_yarn(
-                    props.rope_freq_base,
-                    props.rot_dim,
-                    &dev,
-                    props.mrope_section.clone(),
-                    yarn,
-                )?)
+            let build_one = || -> Result<Layer> {
+                let lvb = mapper.set_device(i, lm.pp(format!("layers.{i}")), false);
+                let dev = lvb.device().clone();
+                let rotary = if dev.same_device(&device) {
+                    rotary.clone()
+                } else {
+                    Arc::new(Qwen3VLRotaryEmbedding::new_yarn(
+                        props.rope_freq_base,
+                        props.rot_dim,
+                        &dev,
+                        props.mrope_section.clone(),
+                        yarn,
+                    )?)
+                };
+                let layer_growth = discovered_growth
+                    .as_ref()
+                    .and_then(|d| d.layers.get(&i).map(|l| (&l.config, d.initial_enabled)));
+                let allow_fused_nvfp4 =
+                    !adapter_layers.iter().any(|r| r.contains(&i)) && layer_growth.is_none();
+                Layer::new(
+                    i,
+                    &lvb,
+                    prefix,
+                    folded,
+                    cfg,
+                    weights,
+                    rotary,
+                    attention_mechanism,
+                    dtype,
+                    allow_fused_nvfp4,
+                    layer_growth,
+                )
             };
-            let layer_growth = discovered_growth
-                .as_ref()
-                .and_then(|d| d.layers.get(&i).map(|l| (&l.config, d.initial_enabled)));
-            let allow_fused_nvfp4 =
-                !adapter_layers.iter().any(|r| r.contains(&i)) && layer_growth.is_none();
-            Layer::new(
-                i,
-                &lvb,
-                prefix,
-                folded,
-                cfg,
-                weights,
-                rotary,
-                attention_mechanism,
-                dtype,
-                allow_fused_nvfp4,
-                layer_growth,
-            )
+            if let Some(ref hook) = shared_hook {
+                hanzo_quant::projection::scope_shared(Arc::clone(hook), build_one)
+            } else {
+                build_one()
+            }
         };
-        let layers: Vec<Layer> = if allow_parallel && loaded_count > 1 {
+        // Bound concurrent layers in-flight on CUDA to `<= 4` by default so host staging RAM
+        // stays strictly bounded (e.g. well inside 48 GiB on DGX GB10) while saturating NVMe
+        // mmap reads + BF16 conversions.
+        let parallel_threads = std::env::var("HANZO_PARALLEL_LOAD_THREADS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map(|n| n.clamp(1, 16))
+            .unwrap_or_else(|| {
+                let avail = std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(4);
+                let cap = if any_cuda { 4 } else { 8 };
+                avail.clamp(2, cap)
+            });
+        let used_parallel = allow_parallel && loaded_count > 1 && parallel_threads > 1;
+        let layers: Vec<Layer> = if used_parallel {
             use rayon::prelude::*;
-            let threads = std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(4)
-                .clamp(2, 8);
-            match rayon::ThreadPoolBuilder::new().num_threads(threads).build() {
+            match rayon::ThreadPoolBuilder::new()
+                .num_threads(parallel_threads)
+                .build()
+            {
                 Ok(pool) => pool.install(|| {
                     (start_layer..=end_layer)
                         .into_par_iter()
@@ -1408,11 +1434,22 @@ impl ModelWeights {
             }
             layers
         };
-        let layers_ms = t_layers.elapsed().as_secs_f64() * 1000.0;
+        let layers_s = t_layers.elapsed().as_secs_f64();
+        let layers_ms = layers_s * 1000.0;
+        let mode_label = if used_parallel {
+            "parallel"
+        } else {
+            "sequential"
+        };
         tracing::info!(
-            "zen7 safetensors load: layers={start_layer}..={end_layer} ({loaded_count}/{}) has_head={load_head} embed+head={embed_ms:.0}ms layers(parallel={allow_parallel})={layers_ms:.0}ms",
+            "zen7 safetensors load: loaded {loaded_count} layers ({start_layer}..={end_layer} of {}) in {layers_s:.2}s ({mode_label}, threads={parallel_threads}, has_head={load_head}, embed+head={embed_ms:.0}ms, layers_ms={layers_ms:.0}ms)",
             props.block_count,
         );
+        if hanzo_quant::projection::training() || loaded_count >= 4 {
+            eprintln!(
+                "[zen7 load] loaded {loaded_count} layers ({start_layer}..={end_layer}) in {layers_s:.2}s ({mode_label}, threads={parallel_threads})"
+            );
+        }
         if let Some(ref discovered) = discovered_growth {
             for (&layer_idx, dlayer) in &discovered.layers {
                 if layer_idx < start_layer || layer_idx > end_layer {

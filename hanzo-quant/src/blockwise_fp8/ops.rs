@@ -3,10 +3,7 @@ use hanzo_ml::{CpuStorage, CustomOp2, DType, Device, Result, Shape, Storage, Ten
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
 
 #[cfg(feature = "cuda")]
-pub(crate) use super::cuda_ops::{
-    fp8_blockwise_matmul_cuda, fp8_indexed_moe_gemm_cuda, w8a8_matmul, w8a8_matmul_simt,
-    ENV_DISABLE_CUTLASS_FP8,
-};
+pub(crate) use super::cuda_ops::{fp8_blockwise_matmul_cuda, fp8_indexed_moe_gemm_cuda};
 #[cfg(feature = "metal")]
 pub(crate) use super::metal_ops::{
     fp8_blockwise_matmul_metal, fp8_indexed_moe_gemm_metal, fp8_quantize_act_metal,
