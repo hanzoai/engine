@@ -156,7 +156,7 @@ fn mel_to_hertz(m: f32) -> f32 {
 }
 
 /// Slaney-normalized triangular mel filterbank `[n_mels][n_freqs]`.
-fn mel_filterbank(n_mels: usize, n_freqs: usize, sample_rate: u32) -> Vec<Vec<f32>> {
+pub(crate) fn mel_filterbank(n_mels: usize, n_freqs: usize, sample_rate: u32) -> Vec<Vec<f32>> {
     let sr = sample_rate as f32;
     let fft_freqs: Vec<f32> = (0..n_freqs)
         .map(|i| i as f32 * (sr / 2.0) / (n_freqs - 1) as f32)

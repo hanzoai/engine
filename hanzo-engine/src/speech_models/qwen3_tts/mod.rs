@@ -13,12 +13,14 @@ use rand_isaac::Isaac64Rng;
 mod codec;
 mod config;
 mod model;
+mod speaker_encoder;
 mod talker;
 #[cfg(test)]
 mod tests;
 
-pub use config::{CodecConfig, Qwen3TtsConfig};
-pub use model::{ChunkedCodecStreamer, CodecDecoder, Qwen3TtsModel};
+pub use config::{CodecConfig, Qwen3TtsConfig, SpeakerEncoderConfig};
+pub use model::{ChunkedCodecStreamer, CodecDecoder, Qwen3TtsModel, SpeakerEncoder};
+pub use speaker_encoder::{decode_base64_audio, speaker_mel_spectrogram};
 
 use crate::pipeline::KvCache;
 
@@ -35,6 +37,8 @@ pub struct Qwen3TtsGenerateOptions {
     pub language: Option<String>,
     pub instructions: Option<String>,
     pub speaker_embedding: Option<Vec<f32>>,
+    /// Base64-encoded WAV/PCM/audio bytes for zero-shot voice cloning on `Base` checkpoints.
+    pub reference_audio: Option<String>,
     /// Number of 12.5 Hz codec frames per incremental `Code2Wav` PCM emission.
     pub chunk_frames: usize,
 }
@@ -167,13 +171,31 @@ impl Qwen3TtsPipeline {
         })
     }
 
-    fn resolve_speaker_embed(
+    pub fn has_speaker_encoder(&self) -> bool {
+        self.model.speaker_encoder.is_some()
+    }
+
+    /// Extract a speaker embedding vector from base64-encoded reference audio using the
+    /// checkpoint's ECAPA-TDNN `speaker_encoder`.
+    pub fn encode_reference_audio(&self, reference_audio: &str) -> Result<Vec<f32>> {
+        let Some(enc) = &self.model.speaker_encoder else {
+            let model_type = self.cfg.tts_model_type.as_deref().unwrap_or("unknown");
+            hanzo_ml::bail!(
+                "reference_audio voice cloning requires a checkpoint with speaker_encoder weights \
+                 (e.g. Qwen3-TTS-12Hz-0.6B-Base); loaded checkpoint (tts_model_type={model_type}) \
+                 has no speaker_encoder"
+            );
+        };
+        let emb = enc.extract_from_base64_audio(reference_audio)?;
+        emb.squeeze(0)?.to_dtype(DType::F32)?.to_vec1::<f32>()
+    }
+
+    fn resolve_speaker_embed_for_options(
         &self,
-        speaker_id: Option<u32>,
-        speaker_embedding: Option<&[f32]>,
+        opts: &Qwen3TtsGenerateOptions,
     ) -> Result<Option<Tensor>> {
-        if let Some(raw) = speaker_embedding {
-            let h = self.cfg.talker_config.hidden_size;
+        let h = self.cfg.talker_config.hidden_size;
+        if let Some(raw) = opts.speaker_embedding.as_deref() {
             if raw.len() != h {
                 hanzo_ml::bail!(
                     "speaker_embedding length {} != talker hidden_size {}",
@@ -185,7 +207,41 @@ impl Qwen3TtsPipeline {
                 .to_dtype(self.dtype)?;
             return Ok(Some(t));
         }
-        match speaker_id {
+        if let Some(ref_audio) = opts
+            .reference_audio
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Some(enc) = &self.model.speaker_encoder {
+                if enc.enc_dim() != h {
+                    hanzo_ml::bail!(
+                        "speaker_encoder enc_dim {} != talker hidden_size {}",
+                        enc.enc_dim(),
+                        h
+                    );
+                }
+                let emb = enc.extract_from_base64_audio(ref_audio)?;
+                return Ok(Some(emb.unsqueeze(1)?.to_dtype(self.dtype)?));
+            }
+            // Checkpoint lacks speaker_encoder (e.g. CustomVoice): allow explicit voice fallback,
+            // otherwise fail clearly instead of silently ignoring reference_audio.
+            if opts
+                .voice
+                .as_deref()
+                .map(str::trim)
+                .is_none_or(str::is_empty)
+            {
+                let model_type = self.cfg.tts_model_type.as_deref().unwrap_or("unknown");
+                hanzo_ml::bail!(
+                    "reference_audio voice cloning requires a checkpoint with speaker_encoder \
+                     weights (e.g. Qwen3-TTS-12Hz-0.6B-Base); loaded checkpoint \
+                     (tts_model_type={model_type}) has no speaker_encoder. Provide `voice` or \
+                     `speaker_embedding`, or load a Base checkpoint."
+                );
+            }
+        }
+        match self.resolve_speaker_id(opts.voice.as_deref())? {
             Some(id) => Ok(Some(self.codec_embed(&self.ids(&[id])?)?)),
             None => Ok(None),
         }
@@ -462,9 +518,7 @@ impl Qwen3TtsPipeline {
             );
         }
 
-        let spk_id = self.resolve_speaker_id(opts.voice.as_deref())?;
-        let spk_emb =
-            self.resolve_speaker_embed(spk_id, opts.speaker_embedding.as_deref())?;
+        let spk_emb = self.resolve_speaker_embed_for_options(opts)?;
         let lang_id = self.resolve_language_id(opts.language.as_deref());
         let chunk_frames = if opts.chunk_frames > 0 {
             opts.chunk_frames
@@ -546,9 +600,7 @@ impl Qwen3TtsPipeline {
                 text_ids.len()
             );
         }
-        let spk_id = self.resolve_speaker_id(opts.voice.as_deref())?;
-        let spk_emb =
-            self.resolve_speaker_embed(spk_id, opts.speaker_embedding.as_deref())?;
+        let spk_emb = self.resolve_speaker_embed_for_options(opts)?;
         let lang_id = self.resolve_language_id(opts.language.as_deref());
         let grouped = self.generate_codes_with_callback(
             &text_ids,

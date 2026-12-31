@@ -651,3 +651,192 @@ fn custom_voice_speaker_selection_streaming_and_isq_work() {
     let post = pipe.generate("1 2 3 20 21 22 4 5 6 7 8", &gen_cfg).unwrap();
     assert!(!post.pcm.is_empty());
 }
+
+fn synth_wav_base64(freq_hz: f32, secs: f32, sample_rate: u32) -> String {
+    use base64::{engine::general_purpose, Engine as _};
+    let n = (secs * sample_rate as f32) as usize;
+    let pcm: Vec<f32> = (0..n)
+        .map(|i| (i as f32 * freq_hz * 2.0 * std::f32::consts::PI / sample_rate as f32).sin() * 0.4)
+        .collect();
+    let mut wav = Vec::new();
+    crate::speech_models::utils::write_pcm_as_wav(&mut wav, &pcm, sample_rate, 1).unwrap();
+    general_purpose::STANDARD.encode(wav)
+}
+
+/// Zero-mean deterministic weights for speaker encoder unit tests (unlike `DeterministicTtsBackend`,
+/// which shifts by 33 bits and produces strictly negative weights that ReLU-only stacks collapse).
+struct CenteredSpeakerBackend;
+
+impl hanzo_nn::var_builder::SimpleBackend for CenteredSpeakerBackend {
+    fn get(
+        &self,
+        s: hanzo_ml::Shape,
+        name: &str,
+        _h: hanzo_nn::Init,
+        dtype: DType,
+        dev: &Device,
+    ) -> hanzo_ml::Result<Tensor> {
+        let n: usize = s.dims().iter().product();
+        if name.ends_with("bias") || name.ends_with("alpha") || name.ends_with("beta") {
+            return Tensor::zeros(s, dtype, dev);
+        }
+        if name.ends_with("scale")
+            || name.ends_with("gamma")
+            || name.ends_with("norm.weight")
+            || name.ends_with("layer_norm.weight")
+            || name.ends_with("cluster_usage")
+        {
+            return Tensor::ones(s, dtype, dev);
+        }
+        let mut h: u64 = 14695981039346656037;
+        for b in name.as_bytes() {
+            h ^= *b as u64;
+            h = h.wrapping_mul(1099511628211);
+        }
+        let scale = 0.25f32;
+        let vals: Vec<f32> = (0..n)
+            .map(|i| {
+                h = h
+                    .wrapping_add(0x9e3779b97f4a7c15 ^ (i as u64))
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1);
+                let u = ((h >> 32) as u32 as f32) / (u32::MAX as f32) - 0.5;
+                u * scale
+            })
+            .collect();
+        Tensor::from_vec(vals, s, dev)?.to_dtype(dtype)
+    }
+
+    fn get_unchecked(
+        &self,
+        _name: &str,
+        _dtype: DType,
+        _dev: &Device,
+    ) -> hanzo_ml::Result<Tensor> {
+        hanzo_ml::bail!("CenteredSpeakerBackend requires explicit shape")
+    }
+
+    fn contains_tensor(&self, _name: &str) -> bool {
+        true
+    }
+}
+
+#[test]
+fn speaker_encoder_shapes_determinism_and_reference_audio_cloning() {
+    let (mut base_cfg, codec_cfg) = tiny_tts_configs();
+    base_cfg.tts_model_type = Some("base".to_string());
+    base_cfg.talker_config.spk_id.clear();
+    base_cfg.speaker_encoder_config = Some(SpeakerEncoderConfig {
+        mel_dim: 16,
+        enc_dim: 32,
+        enc_channels: vec![16, 16, 16, 16, 48],
+        enc_kernel_sizes: vec![5, 3, 3, 3, 1],
+        enc_dilations: vec![1, 2, 3, 4, 1],
+        enc_attention_channels: 8,
+        enc_res2net_scale: 4,
+        enc_se_channels: 8,
+        sample_rate: 24_000,
+    });
+
+    let dev = Device::Cpu;
+    let vb = ShardedSafeTensors::wrap(Box::new(CenteredSpeakerBackend), DType::F32, dev.clone());
+    let cvb = ShardedSafeTensors::wrap(Box::new(CenteredSpeakerBackend), DType::F32, dev.clone());
+    let base_pipe = Qwen3TtsPipeline::new(&base_cfg, &codec_cfg, vb, cvb).unwrap();
+    assert!(base_pipe.has_speaker_encoder());
+
+    // Raw base64 WAV (44.1 kHz -> resampled to 24 kHz) & data URL decoding
+    let wav_a = synth_wav_base64(220.0, 0.25, 44_100);
+    let wav_a_data_url = format!("data:audio/wav;base64,{wav_a}");
+    let wav_b = synth_wav_base64(4400.0, 0.25, 24_000);
+
+    let decoded_a = decode_base64_audio(&wav_a).unwrap();
+    assert_eq!(decoded_a.sample_rate, 44_100);
+    assert_eq!(decoded_a.channels, 1);
+    assert!(!decoded_a.samples.is_empty());
+    let decoded_url = decode_base64_audio(&wav_a_data_url).unwrap();
+    assert_eq!(decoded_url.samples.len(), decoded_a.samples.len());
+    assert!(decode_base64_audio("not-valid-base64!!!").is_err());
+
+    // Determinism & shape
+    let emb1 = base_pipe.encode_reference_audio(&wav_a).unwrap();
+    let emb2 = base_pipe.encode_reference_audio(&wav_a_data_url).unwrap();
+    let emb_b = base_pipe.encode_reference_audio(&wav_b).unwrap();
+    assert_eq!(emb1.len(), 32);
+    assert!(emb1.iter().all(|v| v.is_finite()));
+    let max_det_diff = emb1
+        .iter()
+        .zip(&emb2)
+        .map(|(x, y)| (x - y).abs())
+        .fold(0f32, f32::max);
+    assert!(max_det_diff < 1e-6, "non-deterministic speaker embedding: {max_det_diff}");
+    let max_ab_diff = emb1
+        .iter()
+        .zip(&emb_b)
+        .map(|(x, y)| (x - y).abs())
+        .fold(0f32, f32::max);
+    assert!(
+        max_ab_diff > 1e-5,
+        "distinct voices collapsed to identical embedding (max_ab_diff={max_ab_diff}, emb1={:?}, emb_b={:?})",
+        &emb1[..4],
+        &emb_b[..4]
+    );
+
+    // End-to-end voice-cloned generation using reference_audio
+    let gen_cfg = SpeechGenerationConfig::Qwen3Tts {
+        max_tokens: Some(4),
+        temperature: 0.0,
+        top_p: 1.0,
+        top_k: None,
+    };
+    let cloned = base_pipe
+        .generate_with_options(
+            "1 2 3 20 21 22 4 5 6 7 8",
+            &gen_cfg,
+            &Qwen3TtsGenerateOptions {
+                reference_audio: Some(wav_a.clone()),
+                language: Some("en".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(!cloned.pcm.is_empty());
+
+    // CustomVoice (no speaker_encoder) must error clearly when reference_audio is passed alone,
+    // and succeed when an explicit voice fallback is also provided.
+    let (cv_cfg, cv_codec_cfg) = tiny_tts_configs();
+    let cv_vb =
+        ShardedSafeTensors::wrap(Box::new(DeterministicTtsBackend), DType::F32, dev.clone());
+    let cv_cvb =
+        ShardedSafeTensors::wrap(Box::new(DeterministicTtsBackend), DType::F32, dev.clone());
+    let cv_pipe = Qwen3TtsPipeline::new(&cv_cfg, &cv_codec_cfg, cv_vb, cv_cvb).unwrap();
+    assert!(!cv_pipe.has_speaker_encoder());
+
+    let err = cv_pipe
+        .generate_with_options(
+            "1 2 3 20 21 22 4 5 6 7 8",
+            &gen_cfg,
+            &Qwen3TtsGenerateOptions {
+                reference_audio: Some(wav_a.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("speaker_encoder"),
+        "expected descriptive speaker_encoder error, got: {err}"
+    );
+
+    let fallback = cv_pipe
+        .generate_with_options(
+            "1 2 3 20 21 22 4 5 6 7 8",
+            &gen_cfg,
+            &Qwen3TtsGenerateOptions {
+                voice: Some("vivian".to_string()),
+                reference_audio: Some(wav_a),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(!fallback.pcm.is_empty());
+}

@@ -69,7 +69,8 @@ pub fn parse_request(
     let has_options = oairequest.voice.is_some()
         || oairequest.language.is_some()
         || oairequest.instructions.is_some()
-        || oairequest.speaker_embedding.is_some();
+        || oairequest.speaker_embedding.is_some()
+        || oairequest.reference_audio.is_some();
     let messages = if has_options {
         RequestMessage::SpeechGenerationWithOptions {
             prompt: oairequest.input,
@@ -78,6 +79,7 @@ pub fn parse_request(
                 language: oairequest.language,
                 instructions: oairequest.instructions,
                 speaker_embedding: oairequest.speaker_embedding,
+                reference_audio: oairequest.reference_audio,
             },
         }
     } else {
@@ -378,12 +380,14 @@ mod tests {
             "voice": "vivian",
             "language": "en",
             "instructions": "warm and clear",
+            "reference_audio": "UklGRiQAAABXQVZF",
             "stream": true
         }"#;
         let req: SpeechGenerationRequest = serde_json::from_str(json).unwrap();
         assert_eq!(req.voice.as_deref(), Some("vivian"));
         assert_eq!(req.language.as_deref(), Some("en"));
         assert_eq!(req.instructions.as_deref(), Some("warm and clear"));
+        assert_eq!(req.reference_audio.as_deref(), Some("UklGRiQAAABXQVZF"));
         assert_eq!(req.stream, Some(true));
         assert!(matches!(req.response_format, AudioResponseFormat::Pcm));
     }

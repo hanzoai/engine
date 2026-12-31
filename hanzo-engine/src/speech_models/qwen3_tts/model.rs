@@ -6,15 +6,18 @@ use hanzo_quant::{IsqType, ShardedVarBuilder};
 use crate::speech_models::utils::apply_isq_to_layers;
 
 pub use super::codec::{ChunkedCodecStreamer, CodecDecoder};
+pub use super::speaker_encoder::SpeakerEncoder;
 pub use super::talker::{CodePredictor, Talker};
 
 use super::config::{CodecConfig, Qwen3TtsConfig};
 
-/// Top-level Qwen3-TTS model: quantized-capable Talker + CodePredictor and F32 CodecDecoder.
+/// Top-level Qwen3-TTS model: quantized-capable Talker + CodePredictor, optional F32
+/// ECAPA-TDNN SpeakerEncoder (present on `Base` voice-cloning checkpoints), and F32 CodecDecoder.
 pub struct Qwen3TtsModel {
     pub talker: Talker,
     pub code_predictor: CodePredictor,
     pub codec: CodecDecoder,
+    pub speaker_encoder: Option<SpeakerEncoder>,
     device: Device,
 }
 
@@ -31,11 +34,18 @@ impl Qwen3TtsModel {
             &cfg.talker_config.code_predictor_config,
             vb.pp("talker").pp("code_predictor"),
         )?;
+        let speaker_encoder = match &cfg.speaker_encoder_config {
+            Some(spk_cfg) if vb.contains_tensor("speaker_encoder.fc.weight") => {
+                Some(SpeakerEncoder::new(spk_cfg, vb.pp("speaker_encoder"))?)
+            }
+            _ => None,
+        };
         let codec = CodecDecoder::new(codec_cfg, codec_vb)?;
         Ok(Self {
             talker,
             code_predictor,
             codec,
+            speaker_encoder,
             device,
         })
     }

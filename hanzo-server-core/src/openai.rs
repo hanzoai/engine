@@ -1174,6 +1174,9 @@ pub struct SpeechGenerationRequest {
     /// Optional raw speaker embedding vector for voice cloning checkpoints.
     #[serde(default)]
     pub speaker_embedding: Option<Vec<f32>>,
+    /// Optional base64-encoded WAV/PCM audio (or `data:audio/...;base64,...`) for zero-shot voice cloning.
+    #[serde(default)]
+    pub reference_audio: Option<String>,
     /// Stream incremental PCM/WAV audio chunks as they are synthesized.
     #[serde(default)]
     pub stream: Option<bool>,

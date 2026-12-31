@@ -45,6 +45,7 @@ pub async fn music_generation(
         instructions: None,
         language: None,
         speaker_embedding: None,
+        reference_audio: None,
         stream: None,
         speed: None,
     };

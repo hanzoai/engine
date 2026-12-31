@@ -770,6 +770,7 @@ impl Pipeline for SpeechPipeline {
                         language: opts.language,
                         instructions: opts.instructions,
                         speaker_embedding: opts.speaker_embedding,
+                        reference_audio: opts.reference_audio,
                         chunk_frames: 8,
                     };
                     if let Some(ref tx) = item.stream_responder {

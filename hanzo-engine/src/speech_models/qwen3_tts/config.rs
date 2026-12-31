@@ -115,9 +115,51 @@ impl TalkerConfig {
     }
 }
 
+fn default_mel_dim() -> usize {
+    128
+}
+
+fn default_enc_channels() -> Vec<usize> {
+    vec![512, 512, 512, 512, 1536]
+}
+
+fn default_enc_kernel_sizes() -> Vec<usize> {
+    vec![5, 3, 3, 3, 1]
+}
+
+fn default_enc_dilations() -> Vec<usize> {
+    vec![1, 2, 3, 4, 1]
+}
+
+fn default_enc_attention_channels() -> usize {
+    128
+}
+
+fn default_enc_res2net_scale() -> usize {
+    8
+}
+
+fn default_enc_se_channels() -> usize {
+    128
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SpeakerEncoderConfig {
+    #[serde(default = "default_mel_dim")]
+    pub mel_dim: usize,
     pub enc_dim: usize,
+    #[serde(default = "default_enc_channels")]
+    pub enc_channels: Vec<usize>,
+    #[serde(default = "default_enc_kernel_sizes")]
+    pub enc_kernel_sizes: Vec<usize>,
+    #[serde(default = "default_enc_dilations")]
+    pub enc_dilations: Vec<usize>,
+    #[serde(default = "default_enc_attention_channels")]
+    pub enc_attention_channels: usize,
+    #[serde(default = "default_enc_res2net_scale")]
+    pub enc_res2net_scale: usize,
+    #[serde(default = "default_enc_se_channels")]
+    pub enc_se_channels: usize,
     pub sample_rate: usize,
 }
 

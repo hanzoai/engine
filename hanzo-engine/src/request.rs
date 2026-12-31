@@ -45,6 +45,7 @@ pub struct SpeechSynthesisOptions {
     pub language: Option<String>,
     pub instructions: Option<String>,
     pub speaker_embedding: Option<Vec<f32>>,
+    pub reference_audio: Option<String>,
 }
 
 pub type MessageContent = Either<String, Vec<IndexMap<String, Value>>>;
