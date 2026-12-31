@@ -1127,6 +1127,16 @@ fn make_linear(
 ) -> Result<LoraLinear> {
     let weight = weights.get(&format!("{prefix}.weight"))?;
     let bias = weights.get_opt(&format!("{prefix}.bias"))?;
+    if !lora.adapts_layer(layer_idx, leaf) || lora.rank == 0 {
+        let base = Linear::new(weight, bias);
+        let frozen_qat = if lora.qat.adapted_only {
+            QatConfig::default()
+        } else {
+            lora.qat
+        };
+        return Ok(LoraLinear::frozen_qat(base, frozen_qat));
+    }
+
     let base_frob = if lora.qat.max_rel_frob.is_some() {
         (weight
             .detach()
@@ -1139,15 +1149,6 @@ fn make_linear(
         0.0
     };
     let base = Linear::new(weight, bias);
-
-    if !lora.adapts_layer(layer_idx, leaf) || lora.rank == 0 {
-        let frozen_qat = if lora.qat.adapted_only {
-            QatConfig::default()
-        } else {
-            lora.qat
-        };
-        return Ok(LoraLinear::frozen_qat(base, frozen_qat));
-    }
 
     // Keep trainable LoRA factors in F32 so AdamW uses full-precision moments + fused
     // `adamw_f32` GPU kernels and works uniformly across CUDA, Metal, ROCm, and CPU.
