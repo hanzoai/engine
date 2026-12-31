@@ -20,7 +20,7 @@ pub use config::{
     parse_speculative_draft_k, resolve_speculative_draft_k, MtpConfig, SpeculativeConfig,
     SPECULATIVE_DRAFT_K_MAX, SPECULATIVE_DRAFT_K_MIN,
 };
-pub use draft::{DraftModelProposer, DraftPipeline};
+pub use draft::{lock_draft_pipeline, DraftModelProposer, DraftPipeline};
 pub use guard::{AdaptiveSpeculativeGuard, GuardedDraft};
 pub use logging::{SpeculativeAttachInfo, SpeculativeAttachKind};
 pub use prompt_lookup::{Extended, Lookup, PromptLookupProposer};

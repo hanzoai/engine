@@ -30,6 +30,7 @@ http-body-util.workspace = true
 image.workspace = true
 indexmap.workspace = true
 itertools.workspace = true
+memmap2 = "0.9"
 base64.workspace = true
 hanzo-engine = { workspace = true, features = [
   "utoipa",

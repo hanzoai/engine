@@ -44,6 +44,9 @@ pub struct ServeConfig {
     /// Optional in-process Kai decisions runtime (`[kai]`).
     #[serde(default)]
     pub kai: hanzo_server_core::decisions::KaiConfig,
+    /// Optional shared `.plebank` mounted ONCE across all models (`[ple_bank]`).
+    #[serde(default)]
+    pub ple_bank: Option<hanzo_server_core::ple_adapters::PleBankConfig>,
 }
 
 #[derive(Deserialize, Default)]
@@ -62,6 +65,9 @@ pub struct RunConfig {
     pub models: Vec<ModelEntry>,
     #[serde(default, alias = "enable_thinking")]
     pub thinking: Option<bool>,
+    /// Optional shared `.plebank` mounted ONCE across all models (`[ple_bank]`).
+    #[serde(default)]
+    pub ple_bank: Option<hanzo_server_core::ple_adapters::PleBankConfig>,
 }
 
 #[derive(Deserialize, Default, Clone)]
@@ -119,6 +125,15 @@ pub struct ModelEntry {
     /// Named slice to load from the MatFormer config.
     #[serde(default)]
     pub matformer_slice_name: Option<String>,
+    /// Optional `model_id` or `alias` of another model in this config to reuse as speculative drafter.
+    #[serde(default)]
+    pub draft_model_id: Option<String>,
+    /// Optional standalone draft model path/ID.
+    #[serde(default)]
+    pub draft_model_path: Option<String>,
+    /// Optional speculative draft tokens proposed per verification step (`1..=16`).
+    #[serde(default)]
+    pub draft_gamma: Option<usize>,
 }
 
 #[derive(Deserialize, Default, Clone)]
@@ -157,10 +172,14 @@ pub fn load_cli_config(path: &Path) -> Result<CliConfig> {
 }
 
 fn validate_config(config: &CliConfig) -> Result<()> {
-    let (models, default_model_id) = match config {
-        CliConfig::Serve(cfg) => (&cfg.models, cfg.default_model_id.as_ref()),
-        CliConfig::Run(cfg) => (&cfg.models, None),
+    let (models, default_model_id, ple_bank) = match config {
+        CliConfig::Serve(cfg) => (&cfg.models, cfg.default_model_id.as_ref(), cfg.ple_bank.as_ref()),
+        CliConfig::Run(cfg) => (&cfg.models, None, cfg.ple_bank.as_ref()),
     };
+
+    if let Some(ple) = ple_bank {
+        ple.validate()?;
+    }
 
     if models.is_empty() {
         anyhow::bail!("Config must define at least one model in [[models]]");
@@ -175,6 +194,72 @@ fn validate_config(config: &CliConfig) -> Result<()> {
                 "default_model_id '{}' does not match any model_id or alias in [[models]]",
                 default_id
             );
+        }
+    }
+
+    let mut id_to_idx = std::collections::HashMap::new();
+    for (idx, model) in models.iter().enumerate() {
+        id_to_idx.insert(model.model_id.as_str(), idx);
+        if let Some(ref alias) = model.alias {
+            id_to_idx.insert(alias.as_str(), idx);
+        }
+    }
+
+    let mut draft_edges: Vec<Option<usize>> = vec![None; models.len()];
+    for (idx, model) in models.iter().enumerate() {
+        if let Some(gamma) = model.draft_gamma {
+            hanzo_server_core::server::validate_draft_gamma(gamma)?;
+        }
+        if model.draft_model_id.is_some() && model.draft_model_path.is_some() {
+            anyhow::bail!(
+                "model '{}' cannot specify both draft_model_id and draft_model_path",
+                model.model_id
+            );
+        }
+        if let Some(ref draft_id) = model.draft_model_id {
+            let trimmed = draft_id.trim();
+            let Some(&target_idx) = id_to_idx.get(trimmed) else {
+                anyhow::bail!(
+                    "model '{}' references unknown draft_model_id '{}'",
+                    model.model_id,
+                    draft_id
+                );
+            };
+            if target_idx == idx {
+                anyhow::bail!(
+                    "model '{}' cannot reference itself as draft_model_id '{}'",
+                    model.model_id,
+                    draft_id
+                );
+            }
+            draft_edges[idx] = Some(target_idx);
+        }
+    }
+
+    let mut visit_state = vec![0u8; models.len()];
+    for start in 0..models.len() {
+        if visit_state[start] != 0 {
+            continue;
+        }
+        let mut cur = start;
+        let mut path = Vec::new();
+        while visit_state[cur] == 0 {
+            visit_state[cur] = 1;
+            path.push(cur);
+            match draft_edges[cur] {
+                Some(next) if visit_state[next] == 1 => {
+                    anyhow::bail!(
+                        "cyclic draft_model_id dependency detected involving '{}' -> '{}'",
+                        models[cur].model_id,
+                        models[next].model_id
+                    );
+                }
+                Some(next) if visit_state[next] == 0 => cur = next,
+                _ => break,
+            }
+        }
+        for node in path {
+            visit_state[node] = 2;
         }
     }
 
@@ -393,5 +478,72 @@ model_id = "/data/models/zen7-gguf"
         );
         assert_eq!(cfg.kai.reach, Some(8192));
         assert_eq!(cfg.kai.zen7_model.as_deref(), Some("zen7"));
+    }
+
+    #[test]
+    fn toml_validation_rejects_bad_draft_model_id_cycles_and_gamma_bounds() {
+        // Unknown draft_model_id fails validation.
+        let unknown = r#"
+command = "serve"
+
+[[models]]
+kind = "text"
+alias = "zen7"
+model_id = "/data/models/zen7"
+draft_model_id = "missing-nano"
+"#;
+        let parsed: CliConfig = toml::from_str(unknown).unwrap();
+        assert!(validate_config(&parsed).is_err());
+
+        // Self-draft cycle fails validation.
+        let self_draft = r#"
+command = "serve"
+
+[[models]]
+kind = "text"
+alias = "zen7"
+model_id = "/data/models/zen7"
+draft_model_id = "zen7"
+"#;
+        let parsed: CliConfig = toml::from_str(self_draft).unwrap();
+        assert!(validate_config(&parsed).is_err());
+
+        // Two-node cycle fails validation.
+        let cycle = r#"
+command = "serve"
+
+[[models]]
+kind = "text"
+alias = "a"
+model_id = "/data/models/a"
+draft_model_id = "b"
+
+[[models]]
+kind = "text"
+alias = "b"
+model_id = "/data/models/b"
+draft_model_id = "a"
+"#;
+        let parsed: CliConfig = toml::from_str(cycle).unwrap();
+        assert!(validate_config(&parsed).is_err());
+
+        // Out-of-range draft_gamma fails validation.
+        let bad_gamma = r#"
+command = "serve"
+
+[[models]]
+kind = "text"
+alias = "zen6-nano"
+model_id = "/data/models/zen6-nano"
+
+[[models]]
+kind = "text"
+alias = "zen7"
+model_id = "/data/models/zen7"
+draft_model_id = "zen6-nano"
+draft_gamma = 17
+"#;
+        let parsed: CliConfig = toml::from_str(bad_gamma).unwrap();
+        assert!(validate_config(&parsed).is_err());
     }
 }

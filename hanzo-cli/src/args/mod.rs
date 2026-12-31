@@ -1020,7 +1020,8 @@ pub struct RuntimeOptions {
     #[serde(default)]
     pub mtp_n_predict: Option<usize>,
 
-    /// Draft model id/path for classic draft+target speculative decoding (works with GGUF).
+    /// Draft model id/path for draft+target speculative decoding (auto-detects local safetensors
+    /// checkpoint directories as Plain, or GGUF with `--draft-quantized-file` / `.gguf`).
     #[arg(long)]
     #[serde(default)]
     pub draft_model: Option<String>,
@@ -1029,6 +1030,12 @@ pub struct RuntimeOptions {
     #[arg(long)]
     #[serde(default)]
     pub draft_quantized_file: Option<String>,
+
+    /// Speculative draft gamma: draft tokens proposed per target verification step for draft-model
+    /// speculative decoding (default 4, valid range 1..=16). Overrides `--gamma` for draft models.
+    #[arg(long = "draft-gamma", value_parser = parse_draft_gamma)]
+    #[serde(default)]
+    pub draft_gamma: Option<usize>,
 
     /// Speculative gamma: draft tokens proposed per target verification step (default 4).
     #[arg(long)]
@@ -1176,6 +1183,26 @@ pub struct RuntimeOptions {
     #[arg(long = "memory-bank", value_name = "PATH")]
     #[serde(default)]
     pub memory_banks: Vec<PathBuf>,
+
+    /// Path to a shared `.plebank` file mounted once via zero-copy mmap across all loaded models (0 B GPU VRAM).
+    #[arg(long = "ple-bank", value_name = "PATH")]
+    #[serde(default)]
+    pub ple_bank: Option<PathBuf>,
+
+    /// Inject retrieved `.plebank` context into chat completions when `--ple-bank` is set.
+    #[arg(long = "ple-inject-context", default_value_t = false)]
+    #[serde(default)]
+    pub ple_inject_context: bool,
+
+    /// Maximum `.plebank` entries retrieved per query (1..=64, default 4).
+    #[arg(long = "ple-top-k")]
+    #[serde(default)]
+    pub ple_top_k: Option<usize>,
+
+    /// Minimum `.plebank` relevance score in 0.0..=1.0 (default 0.25).
+    #[arg(long = "ple-min-score")]
+    #[serde(default)]
+    pub ple_min_score: Option<f32>,
 
     /// Path to an MCP client configuration JSON. Also reads `MCP_CONFIG_PATH` if unset.
     #[arg(long)]
@@ -1325,13 +1352,18 @@ pub struct BenchRuntimeOptions {
     #[arg(long)]
     pub mtp_n_predict: Option<usize>,
 
-    /// Draft model id/path for classic draft+target speculative decoding (works with GGUF).
+    /// Draft model id/path for draft+target speculative decoding (auto-detects local safetensors
+    /// checkpoint directories as Plain, or GGUF with `--draft-quantized-file` / `.gguf`).
     #[arg(long)]
     pub draft_model: Option<String>,
 
     /// Draft GGUF filename (used with --draft-model when the draft is a GGUF model).
     #[arg(long)]
     pub draft_quantized_file: Option<String>,
+
+    /// Speculative draft gamma: draft tokens proposed per target verification step (default 4, valid 1..=16).
+    #[arg(long = "draft-gamma", value_parser = parse_draft_gamma)]
+    pub draft_gamma: Option<usize>,
 
     /// Speculative gamma: draft tokens proposed per target verification step (default 4).
     #[arg(long)]
@@ -1466,7 +1498,7 @@ impl BenchRuntimeOptions {
         &self,
         max_seq_len: usize,
         max_batch_size: usize,
-    ) -> Option<hanzo_engine::ModelSelected> {
+    ) -> anyhow::Result<Option<hanzo_engine::ModelSelected>> {
         build_draft_model_selected(
             self.draft_model.as_deref(),
             self.draft_quantized_file.as_deref(),
@@ -1476,7 +1508,15 @@ impl BenchRuntimeOptions {
     }
 
     pub fn gamma(&self) -> usize {
-        self.gamma.unwrap_or(DEFAULT_GAMMA)
+        self.gamma.unwrap_or(DEFAULT_SPECULATIVE_GAMMA)
+    }
+
+    pub fn effective_draft_gamma(&self) -> anyhow::Result<usize> {
+        let g = self
+            .draft_gamma
+            .or(self.gamma)
+            .unwrap_or(DEFAULT_SPECULATIVE_GAMMA);
+        hanzo_server_core::server::validate_draft_gamma(g)
     }
 
     pub fn lsa_config(&self) -> Option<hanzo_engine::LsaConfig> {
@@ -1561,14 +1601,15 @@ impl RuntimeOptions {
         })
     }
 
-    /// Build the draft model selector for classic draft+target speculative decoding, if a draft was
-    /// requested. GGUF draft (the common case): `--draft-model <dir/id>` + `--draft-quantized-file`.
-    /// `max_seq_len`/`max_batch_size` are inherited from the target so the draft matches its context.
+    /// Build the draft model selector for draft+target speculative decoding, if a draft was
+    /// requested. Auto-detects local safetensors checkpoint directories (`config.json` +
+    /// `*.safetensors`) as `ModelSelected::Plain`, while preserving exact GGUF behavior when
+    /// `--draft-quantized-file` is set or a `.gguf` file is passed.
     pub fn draft_model_selected(
         &self,
         max_seq_len: usize,
         max_batch_size: usize,
-    ) -> Option<hanzo_engine::ModelSelected> {
+    ) -> anyhow::Result<Option<hanzo_engine::ModelSelected>> {
         build_draft_model_selected(
             self.draft_model.as_deref(),
             self.draft_quantized_file.as_deref(),
@@ -1578,7 +1619,35 @@ impl RuntimeOptions {
     }
 
     pub fn gamma(&self) -> usize {
-        self.gamma.unwrap_or(DEFAULT_GAMMA)
+        self.gamma.unwrap_or(DEFAULT_SPECULATIVE_GAMMA)
+    }
+
+    pub fn effective_draft_gamma(&self) -> anyhow::Result<usize> {
+        let g = self
+            .draft_gamma
+            .or(self.gamma)
+            .unwrap_or(DEFAULT_SPECULATIVE_GAMMA);
+        hanzo_server_core::server::validate_draft_gamma(g)
+    }
+
+    /// Build a validated shared [`hanzo_server_core::ple_adapters::PleBankConfig`] from CLI/TOML
+    /// `--ple-bank` options, if configured.
+    pub fn ple_bank_config(
+        &self,
+    ) -> anyhow::Result<Option<hanzo_server_core::ple_adapters::PleBankConfig>> {
+        let Some(ref path) = self.ple_bank else {
+            return Ok(None);
+        };
+        let mut cfg = hanzo_server_core::ple_adapters::PleBankConfig::new(path.clone())
+            .with_inject_context(self.ple_inject_context);
+        if let Some(top_k) = self.ple_top_k {
+            cfg = cfg.with_top_k(top_k);
+        }
+        if let Some(min_score) = self.ple_min_score {
+            cfg = cfg.with_min_score(min_score);
+        }
+        cfg.validate()?;
+        Ok(Some(cfg))
     }
 
     pub fn lsa_config(&self) -> Option<hanzo_engine::LsaConfig> {
@@ -1793,6 +1862,7 @@ impl Default for RuntimeOptions {
             mtp_n_predict: None,
             draft_model: None,
             draft_quantized_file: None,
+            draft_gamma: None,
             gamma: None,
             prompt_lookup_ngram: None,
             sa_bypass_threshold: None,
@@ -1819,6 +1889,10 @@ impl Default for RuntimeOptions {
             zen8_inner_lr: None,
             zen8_max_gate: None,
             memory_banks: Vec::new(),
+            ple_bank: None,
+            ple_inject_context: false,
+            ple_top_k: None,
+            ple_min_score: None,
             mcp_config: None,
             agent: false,
             enable_search: false,
@@ -1849,27 +1923,136 @@ fn default_prefix_cache_n() -> usize {
 }
 
 /// Default speculative gamma: draft tokens proposed per target verification step.
-pub const DEFAULT_GAMMA: usize = 4;
+pub const DEFAULT_SPECULATIVE_GAMMA: usize = 4;
+/// Alias for [`DEFAULT_SPECULATIVE_GAMMA`].
+pub const DEFAULT_GAMMA: usize = DEFAULT_SPECULATIVE_GAMMA;
 
-/// Build the GGUF draft-model selector for classic draft+target speculative decoding, sized to the
-/// target's context window so the draft keeps proposing across the full sequence instead of silently
-/// stopping past a smaller hardcoded cap. Shared by the run/serve and bench runtime option structs.
-fn build_draft_model_selected(
+fn parse_draft_gamma(s: &str) -> Result<usize, String> {
+    let val: usize = s
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid --draft-gamma '{s}': expected integer in 1..=16"))?;
+    hanzo_server_core::server::validate_draft_gamma(val).map_err(|e| e.to_string())
+}
+
+fn looks_like_local_path(raw: &str) -> bool {
+    raw.starts_with('/')
+        || raw.starts_with("./")
+        || raw.starts_with("../")
+        || raw.starts_with("~/")
+        || raw.ends_with(".gguf")
+        || raw.ends_with(".GGUF")
+}
+
+/// Build the draft-model selector for speculative decoding, sized to the target's context window
+/// so the draft keeps proposing across the full sequence.
+///
+/// - Explicit `--draft-quantized-file` -> `ModelSelected::GGUF`.
+/// - Direct `.gguf` file -> `ModelSelected::GGUF` (fails closed when file is missing).
+/// - Local safetensors directory (`config.json` + `*.safetensors`) -> `ModelSelected::Plain`.
+/// - Fails closed on empty values, missing local paths, or local directories with no weights.
+pub(crate) fn build_draft_model_selected(
     draft_model: Option<&str>,
     draft_quantized_file: Option<&str>,
     max_seq_len: usize,
     max_batch_size: usize,
-) -> Option<hanzo_engine::ModelSelected> {
-    Some(hanzo_engine::ModelSelected::GGUF {
-        tok_model_id: None,
-        quantized_model_id: draft_model?.to_string(),
-        quantized_filename: draft_quantized_file.unwrap_or_default().to_string(),
-        dtype: hanzo_engine::ModelDType::Auto,
-        topology: None,
-        rope_yarn_factor: None,
-        max_seq_len,
-        max_batch_size,
-    })
+) -> anyhow::Result<Option<hanzo_engine::ModelSelected>> {
+    let Some(raw) = draft_model else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("--draft-model must be a non-empty model ID or local path");
+    }
+
+    let explicit_file = draft_quantized_file
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let path = std::path::Path::new(trimmed);
+
+    if let Some(qfile) = explicit_file {
+        if looks_like_local_path(trimmed) && !path.exists() {
+            anyhow::bail!("--draft-model path '{}' does not exist", trimmed);
+        }
+        return Ok(Some(
+            hanzo_server_core::server::select_draft_model_from_path(
+                trimmed,
+                Some(qfile),
+                max_seq_len,
+                max_batch_size,
+            ),
+        ));
+    }
+
+    if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+    {
+        if !path.is_file() {
+            anyhow::bail!("--draft-model GGUF file '{}' does not exist", trimmed);
+        }
+        return Ok(Some(
+            hanzo_server_core::server::select_draft_model_from_path(
+                trimmed,
+                None,
+                max_seq_len,
+                max_batch_size,
+            ),
+        ));
+    }
+
+    if path.is_dir() {
+        if hanzo_server_core::server::is_local_safetensors_dir(path) {
+            return Ok(Some(
+                hanzo_server_core::server::select_draft_model_from_path(
+                    trimmed,
+                    None,
+                    max_seq_len,
+                    max_batch_size,
+                ),
+            ));
+        }
+        let has_gguf = std::fs::read_dir(path)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|e| {
+                e.path().is_file()
+                    && e.path()
+                        .extension()
+                        .and_then(|ext| ext.to_str())
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
+            });
+        if !has_gguf {
+            anyhow::bail!(
+                "--draft-model directory '{}' contains neither config.json + *.safetensors nor *.gguf weights",
+                trimmed
+            );
+        }
+        return Ok(Some(
+            hanzo_server_core::server::select_draft_model_from_path(
+                trimmed,
+                None,
+                max_seq_len,
+                max_batch_size,
+            ),
+        ));
+    }
+
+    if looks_like_local_path(trimmed) && !path.exists() {
+        anyhow::bail!("--draft-model path '{}' does not exist", trimmed);
+    }
+
+    Ok(Some(
+        hanzo_server_core::server::select_draft_model_from_path(
+            trimmed,
+            None,
+            max_seq_len,
+            max_batch_size,
+        ),
+    ))
 }
 
 #[cfg(test)]
@@ -1999,5 +2182,224 @@ mod zen_tests {
     fn commands_that_do_not_resolve_zen_refuse_it() {
         assert!(refuse_zen("zen:auto", "quantize").is_err());
         assert!(refuse_zen("Qwen/Qwen3-4B", "quantize").is_ok());
+    }
+
+    #[test]
+    fn draft_selector_detects_plain_safetensors_dir_vs_gguf_and_rejects_invalid_paths() {
+        // 1. Local safetensors checkpoint directory (config.json + *.safetensors) -> Plain.
+        let sf_dir = tempfile::tempdir().unwrap();
+        std::fs::write(sf_dir.path().join("config.json"), b"{}").unwrap();
+        std::fs::write(sf_dir.path().join("model.safetensors"), b"stub").unwrap();
+        let selected = build_draft_model_selected(
+            Some(sf_dir.path().to_str().unwrap()),
+            None,
+            16384,
+            8,
+        )
+        .expect("safetensors dir must resolve")
+        .expect("Some(ModelSelected)");
+        match selected {
+            hanzo_engine::ModelSelected::Plain {
+                model_id,
+                max_seq_len,
+                max_batch_size,
+                ..
+            } => {
+                assert_eq!(model_id, sf_dir.path().to_str().unwrap());
+                assert_eq!(max_seq_len, 16384);
+                assert_eq!(max_batch_size, 8);
+            }
+            other => panic!("expected Plain for safetensors dir, got {other:?}"),
+        }
+
+        // 2. Sharded safetensors dir (config.json + model.safetensors.index.json) -> Plain.
+        let sharded_dir = tempfile::tempdir().unwrap();
+        std::fs::write(sharded_dir.path().join("config.json"), b"{}").unwrap();
+        std::fs::write(sharded_dir.path().join("model.safetensors.index.json"), b"{}").unwrap();
+        assert!(matches!(
+            build_draft_model_selected(
+                Some(sharded_dir.path().to_str().unwrap()),
+                None,
+                4096,
+                2
+            )
+            .unwrap()
+            .unwrap(),
+            hanzo_engine::ModelSelected::Plain { .. }
+        ));
+
+        // 3. Explicit --draft-quantized-file -> GGUF preserved.
+        let gguf_dir = tempfile::tempdir().unwrap();
+        std::fs::write(gguf_dir.path().join("nano.gguf"), b"GGUF").unwrap();
+        match build_draft_model_selected(
+            Some(gguf_dir.path().to_str().unwrap()),
+            Some("nano.gguf"),
+            4096,
+            2,
+        )
+        .unwrap()
+        .unwrap()
+        {
+            hanzo_engine::ModelSelected::GGUF {
+                quantized_filename, ..
+            } => assert_eq!(quantized_filename, "nano.gguf"),
+            other => panic!("expected GGUF with --draft-quantized-file, got {other:?}"),
+        }
+
+        // 4. Direct .gguf file path -> GGUF with split dir + filename.
+        let gguf_file = gguf_dir.path().join("nano.gguf");
+        match build_draft_model_selected(Some(gguf_file.to_str().unwrap()), None, 4096, 2)
+            .unwrap()
+            .unwrap()
+        {
+            hanzo_engine::ModelSelected::GGUF {
+                quantized_model_id,
+                quantized_filename,
+                ..
+            } => {
+                assert_eq!(quantized_model_id, gguf_dir.path().to_str().unwrap());
+                assert_eq!(quantized_filename, "nano.gguf");
+            }
+            other => panic!("expected GGUF for .gguf file, got {other:?}"),
+        }
+
+        // 5. Missing/invalid local paths fail closed.
+        assert!(build_draft_model_selected(Some(""), None, 4096, 2).is_err());
+        assert!(build_draft_model_selected(Some("   "), None, 4096, 2).is_err());
+        assert!(build_draft_model_selected(
+            Some("/nonexistent/path/to/zen6-nano-0.8b"),
+            None,
+            4096,
+            2
+        )
+        .is_err());
+        assert!(build_draft_model_selected(
+            Some("/nonexistent/path/to/nano.gguf"),
+            None,
+            4096,
+            2
+        )
+        .is_err());
+        let empty_dir = tempfile::tempdir().unwrap();
+        assert!(build_draft_model_selected(
+            Some(empty_dir.path().to_str().unwrap()),
+            None,
+            4096,
+            2
+        )
+        .is_err());
+        // Config-only dir without weights must also fail closed.
+        let config_only = tempfile::tempdir().unwrap();
+        std::fs::write(config_only.path().join("config.json"), b"{}").unwrap();
+        assert!(build_draft_model_selected(
+            Some(config_only.path().to_str().unwrap()),
+            None,
+            4096,
+            2
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn draft_gamma_cli_flag_validates_bounds_and_defaults() {
+        // Default when omitted -> DEFAULT_SPECULATIVE_GAMMA (4).
+        let Command::Serve { runtime, .. } =
+            Cli::try_parse_from(["hanzo", "serve", "-m", "zen7"])
+                .unwrap()
+                .command
+        else {
+            unreachable!()
+        };
+        assert_eq!(runtime.draft_gamma, None);
+        assert_eq!(
+            runtime.effective_draft_gamma().unwrap(),
+            DEFAULT_SPECULATIVE_GAMMA
+        );
+
+        // Valid bounds: 1, 5, and 16 accepted.
+        for valid in ["1", "5", "16"] {
+            let Command::Serve { runtime, .. } = Cli::try_parse_from([
+                "hanzo",
+                "serve",
+                "-m",
+                "zen7",
+                "--draft-gamma",
+                valid,
+            ])
+            .unwrap()
+            .command
+            else {
+                unreachable!()
+            };
+            assert_eq!(
+                runtime.effective_draft_gamma().unwrap(),
+                valid.parse::<usize>().unwrap()
+            );
+        }
+
+        // Out-of-bounds: 0 and 17 rejected by clap.
+        assert!(Cli::try_parse_from([
+            "hanzo",
+            "serve",
+            "-m",
+            "zen7",
+            "--draft-gamma",
+            "0",
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "hanzo",
+            "serve",
+            "-m",
+            "zen7",
+            "--draft-gamma",
+            "17",
+        ])
+        .is_err());
+        // Direct struct validation also rejects out-of-bounds gamma (e.g. from TOML).
+        let mut rt = RuntimeOptions::default();
+        rt.draft_gamma = Some(0);
+        assert!(rt.effective_draft_gamma().is_err());
+        rt.draft_gamma = Some(17);
+        assert!(rt.effective_draft_gamma().is_err());
+    }
+
+    #[test]
+    fn ple_bank_cli_flags_parse_and_validate() {
+        let Command::Serve { runtime, .. } = Cli::try_parse_from([
+            "hanzo",
+            "serve",
+            "-m",
+            "zen7",
+            "--ple-bank",
+            "/data/ple/zen-shared.plebank",
+            "--ple-inject-context",
+            "--ple-top-k",
+            "6",
+            "--ple-min-score",
+            "0.3",
+        ])
+        .unwrap()
+        .command
+        else {
+            unreachable!()
+        };
+        let cfg = runtime
+            .ple_bank_config()
+            .expect("valid ple-bank CLI flags")
+            .expect("Some(PleBankConfig)");
+        assert_eq!(cfg.path, PathBuf::from("/data/ple/zen-shared.plebank"));
+        assert!(cfg.inject_context);
+        assert_eq!(cfg.top_k, 6);
+        assert!((cfg.min_score - 0.3).abs() < 1e-6);
+
+        // Invalid PLE bounds fail closed.
+        let mut bad = RuntimeOptions::default();
+        bad.ple_bank = Some(PathBuf::from("/data/ple/zen-shared.plebank"));
+        bad.ple_top_k = Some(0);
+        assert!(bad.ple_bank_config().is_err());
+        bad.ple_top_k = Some(4);
+        bad.ple_min_score = Some(1.5);
+        assert!(bad.ple_bank_config().is_err());
     }
 }
