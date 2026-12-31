@@ -283,9 +283,12 @@ impl NanoLoopSpec {
         let trimmed = self.weights_file.trim();
         if trimmed.is_empty()
             || trimmed != self.weights_file
+            || trimmed == "."
             || trimmed.contains('/')
             || trimmed.contains('\\')
             || trimmed.contains("..")
+            || trimmed.contains(':')
+            || self.weights_file.chars().any(char::is_control)
         {
             hanzo_ml::bail!(
                 "NanoLoopSpec: weights_file `{}` must be a clean relative filename",
@@ -436,10 +439,52 @@ impl FederatedSeedConfig {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NanoSeedConfigWire {
+    #[serde(default)]
+    scale: NanoScale,
+    #[serde(default = "default_true")]
+    preserve_vision: bool,
+    #[serde(default = "default_true")]
+    require_vision: bool,
+    #[serde(default)]
+    loop_spec: Option<NanoLoopSpec>,
+    #[serde(default)]
+    slots: Option<SlotConfig>,
+    #[serde(default)]
+    plasticity: Option<Zen8RuntimeConfig>,
+    #[serde(default)]
+    federated: Option<FederatedSeedConfig>,
+}
+
+impl From<NanoSeedConfigWire> for NanoSeedConfig {
+    fn from(wire: NanoSeedConfigWire) -> Self {
+        let defaults = Self::for_scale(wire.scale);
+        Self {
+            scale: wire.scale,
+            preserve_vision: wire.preserve_vision,
+            require_vision: wire.require_vision,
+            loop_spec: wire.loop_spec.unwrap_or(defaults.loop_spec),
+            slots: wire.slots.unwrap_or(defaults.slots),
+            plasticity: wire.plasticity.unwrap_or(defaults.plasticity),
+            federated: wire.federated.unwrap_or(defaults.federated),
+        }
+    }
+}
+
 /// Complete configuration for seeding a frozen certified 16-bit BF16 `zen6-nano` checkpoint into
 /// a vision-preserving `zen8-nano` round-0 checkpoint on `zoo.network`.
+///
+/// Deserialization is scale-aware: omitting `loop_spec`, `slots`, or `plasticity` fills those
+/// fields from [`NanoSeedConfig::for_scale`] for the declared `scale`, while rejecting unknown
+/// fields fail-closed.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(from = "NanoSeedConfigWire")]
 pub struct NanoSeedConfig {
     /// Certified `zen6-nano` scale (`0.8B`, `2B`, `4B`, `9B`).
     pub scale: NanoScale,
@@ -545,20 +590,33 @@ pub struct SeededNanoConfig {
     pub seed_sha256: String,
 }
 
-/// Validate a 64-character hexadecimal SHA-256 string.
+/// Validate a 64-character hexadecimal SHA-256 string (rejecting leading/trailing whitespace).
 fn validate_sha256_hex(digest: &str, label: &str) -> Result<String> {
-    let trimmed = digest.trim();
-    if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
-        hanzo_ml::bail!("{label}: expected 64 hex characters, got `{digest}`");
+    if digest.trim() != digest
+        || digest.len() != 64
+        || !digest.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        hanzo_ml::bail!("{label}: expected 64 hex characters with no whitespace, got `{digest}`");
     }
-    Ok(trimmed.to_ascii_lowercase())
+    Ok(digest.to_ascii_lowercase())
 }
 
-/// Write a `serde_json::Value` in deterministic canonical key-sorted JSON form.
+/// Write a `serde_json::Value` in deterministic canonical key-sorted JSON form, normalizing
+/// IEEE-754 negative zero (`-0.0`) to `0.0`.
 fn write_canonical_json(value: &Value, out: &mut Vec<u8>) -> Result<()> {
     match value {
-        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {
+        Value::Null | Value::Bool(_) | Value::String(_) => {
             serde_json::to_writer(&mut *out, value)
+                .map_err(|e| hanzo_ml::Error::Msg(format!("canonical json encode: {e}")))?;
+        }
+        Value::Number(n) => {
+            if let Some(f) = n.as_f64() {
+                if f == 0.0 && f.is_sign_negative() {
+                    out.extend_from_slice(b"0.0");
+                    return Ok(());
+                }
+            }
+            serde_json::to_writer(&mut *out, n)
                 .map_err(|e| hanzo_ml::Error::Msg(format!("canonical json encode: {e}")))?;
         }
         Value::Array(items) => {
@@ -656,6 +714,11 @@ pub fn seed_nano_config(
             "seed_nano_config: base_config_json already contains a `zen8` block; start from an unmodified certified zen6-nano config"
         );
     }
+    if base_obj.get("zen7_loop").is_some_and(|v| !v.is_null()) {
+        hanzo_ml::bail!(
+            "seed_nano_config: base_config_json already contains a `zen7_loop` block; start from an unmodified certified zen6-nano config"
+        );
+    }
 
     // Verify vision_config presence and shape before any mutation.
     let base_vision = match base_obj.get("vision_config") {
@@ -709,6 +772,16 @@ pub fn seed_nano_config(
         1,
         Some(cfg.slots.clone()),
     )?;
+    if cfg.plasticity.enabled {
+        if let Some(ref ttt) = cfg.plasticity.ttt_e2e {
+            if ttt.d_model != backbone_hidden {
+                hanzo_ml::bail!(
+                    "seed_nano_config: plasticity.ttt_e2e.d_model ({}) != backbone hidden_size ({backbone_hidden})",
+                    ttt.d_model
+                );
+            }
+        }
+    }
 
     let backbone_sha256 = match &cfg.federated.backbone_sha256 {
         Some(explicit) => validate_sha256_hex(explicit, "FederatedSeedConfig::backbone_sha256")?,
@@ -742,10 +815,6 @@ pub fn seed_nano_config(
     let mut seeded_map = base_obj.clone();
     seeded_map.insert("zen8".to_string(), zen8_block);
     let seeded_json = Value::Object(seeded_map);
-
-    // Belt-and-suspenders verification that no base field was altered.
-    assert_base_fields_untouched(base_config_json, &seeded_json, vision_config_sha256.as_deref())?;
-
     let seed_sha256 = canonical_json_sha256(&seeded_json)?;
     let manifest = FederatedRoundManifest {
         schema_version: ZEN8_NANO_SCHEMA_VERSION,
@@ -766,79 +835,228 @@ pub fn seed_nano_config(
         seed_sha256: seed_sha256.clone(),
     };
 
-    Ok(SeededNanoConfig {
+    let seeded = SeededNanoConfig {
         config_json: seeded_json,
         manifest,
         seed_sha256,
-    })
+    };
+
+    // Belt-and-suspenders full verification of base immutability, injected block, and manifest.
+    verify_seeded_nano_config(base_config_json, &seeded)?;
+
+    Ok(seeded)
 }
 
-/// Independently verify that `seeded` preserves every protected base field of `base_config_json`
-/// byte-for-byte and matches its recorded canonical SHA-256 seed digest.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Zen8InjectedFederated {
+    open_network: String,
+    round: u64,
+    backbone_dtype: String,
+    backbone_sha256: String,
+    frozen_backbone: bool,
+    vision_preserved: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Zen8InjectedBlock {
+    schema_version: u32,
+    scale: NanoScale,
+    base_model_id: String,
+    seeded_model_id: String,
+    preserve_vision: bool,
+    vision_preserved: bool,
+    #[serde(default)]
+    vision_config_sha256: Option<String>,
+    #[serde(rename = "loop")]
+    loop_spec: NanoLoopSpec,
+    slots: SlotConfig,
+    plasticity: Zen8RuntimeConfig,
+    federated: Zen8InjectedFederated,
+}
+
+/// Independently verify that `seeded` is a valid, untampered round seed derived from
+/// `base_config_json`:
+/// - Every top-level key in `base_config_json` is preserved identically and `"zen8"` is the sole
+///   added top-level key.
+/// - `vision_config`, `vision_preserved`, and `vision_config_sha256` match `base_config_json`
+///   byte-for-byte in both vision-present and vision-absent cases.
+/// - `config_json["zen8"]` deserializes cleanly with `deny_unknown_fields` and passes
+///   [`LoopConfig::check`], [`SlotConfig::validate_with_max_passes`],
+///   [`Zen8RuntimeConfig::validate`], `d_model == hidden_size`, `preserve_vision == true`, and
+///   `frozen_backbone == true`.
+/// - Every field in `seeded.manifest` agrees with `config_json["zen8"]`, `base_config_json`, and
+///   the recomputed canonical SHA-256 `seed_sha256`.
 pub fn verify_seeded_nano_config(
     base_config_json: &Value,
     seeded: &SeededNanoConfig,
 ) -> Result<()> {
-    assert_base_fields_untouched(
-        base_config_json,
-        &seeded.config_json,
-        seeded.manifest.vision_config_sha256.as_deref(),
-    )?;
+    let Some(base_obj) = base_config_json.as_object() else {
+        hanzo_ml::bail!("verify_seeded_nano_config: base_config_json must be a JSON object");
+    };
+    let Some(seeded_obj) = seeded.config_json.as_object() else {
+        hanzo_ml::bail!("verify_seeded_nano_config: seeded.config_json must be a JSON object");
+    };
+    if base_obj.contains_key("zen8") {
+        hanzo_ml::bail!(
+            "verify_seeded_nano_config: base_config_json already contains a `zen8` block"
+        );
+    }
+
+    // 1. Every key in base_config_json must be preserved identically and `"zen8"` must be the
+    //    sole added top-level key (no mutated non-protected keys or extra injected keys).
+    for (key, base_val) in base_obj {
+        match seeded_obj.get(key) {
+            Some(seeded_val) if seeded_val == base_val => {}
+            Some(_) => hanzo_ml::bail!(
+                "verify_seeded_nano_config: base field `{key}` was mutated in seeded config"
+            ),
+            None => hanzo_ml::bail!(
+                "verify_seeded_nano_config: base field `{key}` was removed from seeded config"
+            ),
+        }
+    }
+    let Some(zen8_val) = seeded_obj.get("zen8") else {
+        hanzo_ml::bail!("verify_seeded_nano_config: seeded.config_json is missing `zen8` block");
+    };
+    for key in seeded_obj.keys() {
+        if key != "zen8" && !base_obj.contains_key(key) {
+            hanzo_ml::bail!(
+                "verify_seeded_nano_config: unexpected extra top-level key `{key}` in seeded config"
+            );
+        }
+    }
+
+    // 2. Canonical SHA-256 over the full seeded config must match both recorded digests.
     let recomputed = canonical_json_sha256(&seeded.config_json)?;
     if recomputed != seeded.seed_sha256 || recomputed != seeded.manifest.seed_sha256 {
         hanzo_ml::bail!(
-            "verify_seeded_nano_config: canonical seed_sha256 mismatch (recomputed={recomputed}, recorded={})",
-            seeded.seed_sha256
+            "verify_seeded_nano_config: canonical seed_sha256 mismatch (recomputed={recomputed}, recorded={}, manifest={})",
+            seeded.seed_sha256,
+            seeded.manifest.seed_sha256
         );
     }
-    Ok(())
-}
 
-fn assert_base_fields_untouched(
-    base: &Value,
-    seeded: &Value,
-    expected_vision_sha: Option<&str>,
-) -> Result<()> {
-    const PROTECTED_KEYS: &[&str] = &[
-        "architectures",
-        "model_type",
-        "vision_config",
-        "text_config",
-        "quantization_config",
-        "quantization",
-        "modules",
-        "image_token_id",
-        "video_token_id",
-        "vision_start_token_id",
-        "vision_end_token_id",
-        "tie_word_embeddings",
-    ];
+    // 3. Independently parse & validate the injected `zen8` block.
+    let block: Zen8InjectedBlock = serde_json::from_value(zen8_val.clone()).map_err(|e| {
+        hanzo_ml::Error::Msg(format!(
+            "verify_seeded_nano_config: malformed `zen8` block: {e}"
+        ))
+    })?;
+    if block.schema_version != ZEN8_NANO_SCHEMA_VERSION {
+        hanzo_ml::bail!(
+            "verify_seeded_nano_config: unsupported zen8.schema_version ({})",
+            block.schema_version
+        );
+    }
+    if !block.preserve_vision {
+        hanzo_ml::bail!("verify_seeded_nano_config: zen8.preserve_vision must be true");
+    }
+    if !block.federated.frozen_backbone {
+        hanzo_ml::bail!("verify_seeded_nano_config: zen8.federated.frozen_backbone must be true");
+    }
+    if block.federated.open_network.trim().is_empty()
+        || block.federated.open_network.trim() != block.federated.open_network
+    {
+        hanzo_ml::bail!("verify_seeded_nano_config: zen8.federated.open_network is invalid");
+    }
+    if block.federated.backbone_dtype.trim().is_empty()
+        || block.federated.backbone_dtype.trim() != block.federated.backbone_dtype
+    {
+        hanzo_ml::bail!("verify_seeded_nano_config: zen8.federated.backbone_dtype is invalid");
+    }
+    validate_sha256_hex(
+        &block.federated.backbone_sha256,
+        "verify_seeded_nano_config(zen8.federated.backbone_sha256)",
+    )?;
+    if block.base_model_id != block.scale.base_model_id()
+        || block.seeded_model_id != block.scale.zen8_model_id()
+    {
+        hanzo_ml::bail!(
+            "verify_seeded_nano_config: model IDs ({}, {}) do not match scale {:?}",
+            block.base_model_id,
+            block.seeded_model_id,
+            block.scale
+        );
+    }
 
-    let Some(base_obj) = base.as_object() else {
-        hanzo_ml::bail!("assert_base_fields_untouched: base must be a JSON object");
+    // 4. Independently validate vision_config presence & canonical SHA-256 against base_config_json.
+    let expected_vision_sha = match base_obj.get("vision_config") {
+        None | Some(Value::Null) => None,
+        Some(v @ Value::Object(_)) => Some(canonical_json_sha256(v)?),
+        Some(_) => {
+            hanzo_ml::bail!("verify_seeded_nano_config: base `vision_config` must be a JSON object")
+        }
     };
-    let Some(seeded_obj) = seeded.as_object() else {
-        hanzo_ml::bail!("assert_base_fields_untouched: seeded must be a JSON object");
-    };
+    let expected_vision_preserved = expected_vision_sha.is_some();
+    if block.vision_preserved != expected_vision_preserved
+        || block.federated.vision_preserved != expected_vision_preserved
+        || block.vision_config_sha256 != expected_vision_sha
+    {
+        hanzo_ml::bail!(
+            "verify_seeded_nano_config: zen8 vision metadata disagrees with base vision_config"
+        );
+    }
 
-    for &key in PROTECTED_KEYS {
-        if base_obj.get(key) != seeded_obj.get(key) {
-            hanzo_ml::bail!("seed_nano_config invariant violation: base field `{key}` was mutated");
+    // 5. Independently validate loop, slots, and plasticity invariants against the backbone shape.
+    let (backbone_layers, backbone_hidden) = match base_obj.get("text_config") {
+        Some(Value::Object(tmap)) => {
+            let layers = extract_usize_field(tmap, "num_hidden_layers")?
+                .unwrap_or_else(|| block.scale.default_num_layers());
+            let hidden = extract_usize_field(tmap, "hidden_size")?
+                .unwrap_or_else(|| block.scale.default_hidden_size());
+            (layers, hidden)
+        }
+        Some(_) => {
+            hanzo_ml::bail!("verify_seeded_nano_config: base `text_config` must be a JSON object")
+        }
+        None => (
+            block.scale.default_num_layers(),
+            block.scale.default_hidden_size(),
+        ),
+    };
+    block.slots.validate_with_max_passes(MAX_LOOP_PASSES)?;
+    let _checked_loop = block.loop_spec.to_loop_config(
+        backbone_layers,
+        backbone_hidden,
+        1,
+        Some(block.slots.clone()),
+    )?;
+    block.plasticity.validate()?;
+    if block.plasticity.enabled {
+        if let Some(ref ttt) = block.plasticity.ttt_e2e {
+            if ttt.d_model != backbone_hidden {
+                hanzo_ml::bail!(
+                    "verify_seeded_nano_config: zen8.plasticity.ttt_e2e.d_model ({}) != backbone hidden_size ({backbone_hidden})",
+                    ttt.d_model
+                );
+            }
         }
     }
 
-    if let Some(expected_sha) = expected_vision_sha {
-        let Some(vis) = seeded_obj.get("vision_config") else {
-            hanzo_ml::bail!(
-                "seed_nano_config invariant violation: expected vision_config missing after seed"
-            );
-        };
-        let actual_sha = canonical_json_sha256(vis)?;
-        if actual_sha != expected_sha {
-            hanzo_ml::bail!(
-                "seed_nano_config invariant violation: vision_config SHA-256 drifted ({actual_sha} != {expected_sha})"
-            );
-        }
+    // 6. Cross-check every FederatedRoundManifest field against base_config_json + zen8 block.
+    let expected_architectures = extract_architectures(base_obj)?;
+    let m = &seeded.manifest;
+    if m.schema_version != block.schema_version
+        || m.open_network != block.federated.open_network
+        || m.round != block.federated.round
+        || m.scale != block.scale
+        || m.base_model_id != block.base_model_id
+        || m.seeded_model_id != block.seeded_model_id
+        || m.backbone_dtype != block.federated.backbone_dtype
+        || m.frozen_backbone != block.federated.frozen_backbone
+        || m.backbone_sha256 != block.federated.backbone_sha256
+        || m.vision_preserved != expected_vision_preserved
+        || m.vision_config_sha256 != expected_vision_sha
+        || m.architectures != expected_architectures
+        || m.loop_passes != block.loop_spec.num_passes
+        || m.slot_mode != block.slots.mode
+        || m.num_slots != block.slots.num_slots
+    {
+        hanzo_ml::bail!(
+            "verify_seeded_nano_config: FederatedRoundManifest fields disagree with seeded config `zen8` block"
+        );
     }
 
     Ok(())
@@ -1057,11 +1275,17 @@ mod tests {
         unfrozen.federated.frozen_backbone = false;
         assert!(seed_nano_config(&base, &unfrozen).is_err());
 
-        // 6. Double-seeding an already-seeded config fails closed.
+        // 6. Double-seeding an already-seeded config (either `zen8` or non-null `zen7_loop`) fails closed.
         let seeded_once = seed_nano_config(&base, &cfg).unwrap();
         let err = seed_nano_config(&seeded_once.config_json, &cfg)
-            .expect_err("double seeding must fail closed");
+            .expect_err("double seeding with existing zen8 must fail closed");
         assert!(err.to_string().contains("already contains"), "{err}");
+
+        let mut with_zen7_loop = base.clone();
+        with_zen7_loop["zen7_loop"] = serde_json::json!({"weights_file": "zen7_loop_weights.safetensors"});
+        let err = seed_nano_config(&with_zen7_loop, &cfg)
+            .expect_err("seeding config that already has non-null zen7_loop must fail closed");
+        assert!(err.to_string().contains("zen7_loop"), "{err}");
 
         // 7. Scale/layer mismatch (Nano4B span 8..24 on a 16-layer config) fails closed.
         let shallow = serde_json::json!({
@@ -1070,28 +1294,114 @@ mod tests {
         });
         assert!(seed_nano_config(&shallow, &NanoSeedConfig::for_scale(NanoScale::Nano4B)).is_err());
 
-        // 8. Malformed backbone_sha256 fails closed.
+        // 7b. Plasticity d_model mismatch vs backbone text_config.hidden_size fails closed.
+        let mut wrong_d_model = NanoSeedConfig::for_scale(NanoScale::Nano08B);
+        wrong_d_model.plasticity.ttt_e2e.as_mut().unwrap().d_model = 2048;
+        let err = seed_nano_config(&base, &wrong_d_model)
+            .expect_err("mismatched plasticity.ttt_e2e.d_model must fail closed");
+        assert!(err.to_string().contains("d_model"), "{err}");
+
+        // 8. Malformed or whitespace-padded backbone_sha256 fails closed.
         let bad_sha = NanoSeedConfig::for_scale(NanoScale::Nano08B)
             .with_backbone_sha256("not-a-valid-sha256");
         assert!(seed_nano_config(&base, &bad_sha).is_err());
+        let padded_sha = NanoSeedConfig::for_scale(NanoScale::Nano08B)
+            .with_backbone_sha256(format!(" {} ", "a".repeat(64)));
+        assert!(seed_nano_config(&base, &padded_sha).is_err());
 
-        // 9. Path traversal in weights_file fails closed.
-        let mut bad_file = NanoSeedConfig::for_scale(NanoScale::Nano08B);
-        bad_file.loop_spec.weights_file = "../evil.safetensors".to_string();
-        assert!(seed_nano_config(&base, &bad_file).is_err());
+        // 9. Unsafe weights_file (path traversal, `.`, `:`, control chars) fails closed.
+        for bad_name in [
+            "../evil.safetensors",
+            "sub/file.safetensors",
+            ".",
+            "C:weights.safetensors",
+            "bad\0name.safetensors",
+            "bad\nname.safetensors",
+        ] {
+            let mut bad_file = NanoSeedConfig::for_scale(NanoScale::Nano08B);
+            bad_file.loop_spec.weights_file = bad_name.to_string();
+            assert!(
+                seed_nano_config(&base, &bad_file).is_err(),
+                "weights_file `{bad_name:?}` must be rejected"
+            );
+        }
 
         // 10. Unknown serde field rejected by deny_unknown_fields.
         let unknown_json = r#"{"scale": "0.8b", "mystery_field": 123}"#;
         assert!(serde_json::from_str::<NanoSeedConfig>(unknown_json).is_err());
 
-        // 11. Tampering with vision_config after seeding fails verify_seeded_nano_config.
-        let mut tampered = seeded_once.clone();
-        tampered.config_json["vision_config"]["depth"] = serde_json::json!(1);
-        assert!(verify_seeded_nano_config(&base, &tampered).is_err());
+        // 11. Tampering with vision_config, non-protected base keys, extra top-level keys,
+        //     zen8 block, missing zen8, or manifest fields fails verify_seeded_nano_config
+        //     EVEN when seed_sha256 is recomputed.
+        let mut tampered_vision = seeded_once.clone();
+        tampered_vision.config_json["vision_config"]["depth"] = serde_json::json!(1);
+        assert!(verify_seeded_nano_config(&base, &tampered_vision).is_err());
+
+        // Missing vision_config_sha256 when base has vision_config.
+        let mut dropped_vis_sha = seeded_once.clone();
+        dropped_vis_sha.manifest.vision_config_sha256 = None;
+        assert!(verify_seeded_nano_config(&base, &dropped_vis_sha).is_err());
+
+        // Mutated non-protected base key (eos_token_id) even with recomputed sha.
+        let mut base_with_eos = base.clone();
+        base_with_eos["eos_token_id"] = serde_json::json!(248044);
+        let seeded_eos = seed_nano_config(&base_with_eos, &cfg).unwrap();
+        let mut mutated_eos = seeded_eos.clone();
+        mutated_eos.config_json["eos_token_id"] = serde_json::json!(999);
+        let new_sha = canonical_json_sha256(&mutated_eos.config_json).unwrap();
+        mutated_eos.seed_sha256 = new_sha.clone();
+        mutated_eos.manifest.seed_sha256 = new_sha;
+        assert!(verify_seeded_nano_config(&base_with_eos, &mutated_eos).is_err());
+
+        // Extra injected top-level key even with recomputed sha.
+        let mut extra_top = seeded_once.clone();
+        extra_top.config_json["unexpected_top_key"] = serde_json::json!(true);
+        let new_sha = canonical_json_sha256(&extra_top.config_json).unwrap();
+        extra_top.seed_sha256 = new_sha.clone();
+        extra_top.manifest.seed_sha256 = new_sha;
+        assert!(verify_seeded_nano_config(&base, &extra_top).is_err());
+
+        // Missing zen8 block even with recomputed sha.
+        let mut missing_zen8 = seeded_once.clone();
+        missing_zen8.config_json.as_object_mut().unwrap().remove("zen8");
+        let new_sha = canonical_json_sha256(&missing_zen8.config_json).unwrap();
+        missing_zen8.seed_sha256 = new_sha.clone();
+        missing_zen8.manifest.seed_sha256 = new_sha;
+        assert!(verify_seeded_nano_config(&base, &missing_zen8).is_err());
+
+        // Tampered zen8.preserve_vision = false even with recomputed sha.
+        let mut tampered_zen8 = seeded_once.clone();
+        tampered_zen8.config_json["zen8"]["preserve_vision"] = serde_json::json!(false);
+        let new_sha = canonical_json_sha256(&tampered_zen8.config_json).unwrap();
+        tampered_zen8.seed_sha256 = new_sha.clone();
+        tampered_zen8.manifest.seed_sha256 = new_sha;
+        assert!(verify_seeded_nano_config(&base, &tampered_zen8).is_err());
+
+        // Tampered zen8.loop.num_passes = 99 (fails LoopConfig::check) even with recomputed sha.
+        let mut bad_loop = seeded_once.clone();
+        bad_loop.config_json["zen8"]["loop"]["num_passes"] = serde_json::json!(99);
+        bad_loop.manifest.loop_passes = 99;
+        let new_sha = canonical_json_sha256(&bad_loop.config_json).unwrap();
+        bad_loop.seed_sha256 = new_sha.clone();
+        bad_loop.manifest.seed_sha256 = new_sha;
+        assert!(verify_seeded_nano_config(&base, &bad_loop).is_err());
+
+        // Manifest disagrees with zen8 block (round mismatch).
+        let mut bad_manifest = seeded_once.clone();
+        bad_manifest.manifest.round = 42;
+        assert!(verify_seeded_nano_config(&base, &bad_manifest).is_err());
     }
 
     #[test]
-    fn nano_scale_parse_and_serde_aliases() {
+    fn canonical_json_sha256_normalizes_negative_zero() -> Result<()> {
+        let pos = serde_json::json!({"x": 0.0, "nested": [0.0]});
+        let neg = serde_json::json!({"x": -0.0, "nested": [-0.0]});
+        assert_eq!(canonical_json_sha256(&pos)?, canonical_json_sha256(&neg)?);
+        Ok(())
+    }
+
+    #[test]
+    fn nano_scale_parse_and_scale_aware_serde_defaults() {
         for (raw, expected) in [
             ("0.8b", NanoScale::Nano08B),
             ("zen6-nano-0.8b", NanoScale::Nano08B),
@@ -1104,9 +1414,21 @@ mod tests {
         }
         assert!(NanoScale::from_str("70b").is_err());
 
+        // Scale-aware serde deserialization fills 4B loop/slots/plasticity defaults automatically!
         let cfg: NanoSeedConfig = serde_json::from_str(r#"{"scale": "4b"}"#).unwrap();
         assert_eq!(cfg.scale, NanoScale::Nano4B);
         assert!(cfg.preserve_vision);
         assert!(cfg.require_vision);
+        assert_eq!(cfg.loop_spec.core_start, 8);
+        assert_eq!(cfg.loop_spec.core_end, 24);
+        assert_eq!(cfg.loop_spec.num_passes, 3);
+        assert_eq!(cfg.slots.num_slots, 8);
+        assert_eq!(cfg.plasticity.ttt_e2e.as_ref().unwrap().d_model, 2560);
+        assert_eq!(cfg.plasticity.num_recurrent_layers, 24);
+
+        // And seeding a 4B config directly from that deserialized NanoSeedConfig succeeds cleanly.
+        let base_4b = sample_zen6_nano_config(NanoScale::Nano4B);
+        let seeded = seed_nano_config(&base_4b, &cfg).expect("scale-aware 4b seed succeeds");
+        verify_seeded_nano_config(&base_4b, &seeded).unwrap();
     }
 }
