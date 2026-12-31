@@ -843,7 +843,7 @@ impl<B: Block> Suffix<B> {
                         let mut t0 = 0usize;
                         while t0 < m_total {
                             let len = (m_total - t0).min(chunk);
-                            let (s_max, s_argmax, s_sum_exp, matched_vals, matched_pos) = {
+                            let (s_max, s_argmax, s_sum_exp, s_nan_count, matched_vals, matched_pos) = {
                                 let h_sub = active_h_cpu
                                     .narrow(0, t0, len)?
                                     .force_contiguous()?
@@ -855,6 +855,12 @@ impl<B: Block> Suffix<B> {
                                 let logits_f32 = logits.to_dtype(DType::F32)?;
                                 let max_t = logits_f32.max(D::Minus1)?;
                                 let argmax_t = logits_f32.argmax(D::Minus1)?;
+                                // Detect any NaN anywhere in the slice (index 0 or > 0): IEEE-754
+                                // `x != x` is true iff `x.is_nan()` (false for finite and +/-inf).
+                                let nan_count_t = logits_f32
+                                    .ne(&logits_f32)?
+                                    .to_dtype(DType::F32)?
+                                    .sum(D::Minus1)?;
                                 let sum_exp_t = logits_f32
                                     .broadcast_sub(&max_t.unsqueeze(1)?)?
                                     .exp()?
@@ -882,6 +888,7 @@ impl<B: Block> Suffix<B> {
                                     max_t.to_vec1::<f32>()?,
                                     argmax_t.to_vec1::<u32>()?,
                                     sum_exp_t.to_vec1::<f32>()?,
+                                    nan_count_t.to_vec1::<f32>()?,
                                     matched_vals,
                                     matched_pos,
                                 )
@@ -895,6 +902,37 @@ impl<B: Block> Suffix<B> {
                                 let old_max = running_max[idx];
                                 let sm = f64::from(s_max[k]);
                                 let sse = f64::from(s_sum_exp[k]);
+                                let slice_has_nan = s_nan_count[k] > 0.0
+                                    || sm.is_nan()
+                                    || (sm.is_finite() && sse.is_nan());
+
+                                // Sticky NaN propagation: once any slice contains NaN, later
+                                // finite slices must never overwrite it with a bogus finite CE.
+                                if old_max.is_nan()
+                                    || running_sum_exp[idx].is_nan()
+                                    || slice_has_nan
+                                {
+                                    running_max[idx] = f64::NAN;
+                                    running_sum_exp[idx] = f64::NAN;
+                                    continue;
+                                }
+                                // Pure all-(-inf) slice contributes 0 to sum_exp; skip `sse` which
+                                // is NaN from `(-inf) - (-inf)` so finite slices are not poisoned.
+                                if sm == f64::NEG_INFINITY {
+                                    continue;
+                                }
+                                // Any +inf logit matches full-vocab log_softmax (`(+inf)-(+inf)=NaN`).
+                                if sm == f64::INFINITY {
+                                    if old_max < f64::INFINITY {
+                                        running_argmax[idx] = (v0 as u32) + s_argmax[k];
+                                    }
+                                    running_max[idx] = f64::INFINITY;
+                                    running_sum_exp[idx] = f64::NAN;
+                                    continue;
+                                }
+                                if old_max == f64::INFINITY {
+                                    continue;
+                                }
                                 if sm > old_max {
                                     let scale_old = if old_max.is_finite() {
                                         (old_max - sm).exp()
@@ -904,7 +942,7 @@ impl<B: Block> Suffix<B> {
                                     running_sum_exp[idx] = running_sum_exp[idx] * scale_old + sse;
                                     running_max[idx] = sm;
                                     running_argmax[idx] = (v0 as u32) + s_argmax[k];
-                                } else if old_max.is_finite() {
+                                } else {
                                     running_sum_exp[idx] += sse * (sm - old_max).exp();
                                 }
                             }
@@ -926,7 +964,11 @@ impl<B: Block> Suffix<B> {
                     let mut row_hits = 0usize;
                     for k in 0..total {
                         let i = flat_off + k;
-                        let log_z = running_max[i] + running_sum_exp[i].ln();
+                        let log_z = if running_max[i].is_nan() || running_sum_exp[i].is_nan() {
+                            f64::NAN
+                        } else {
+                            running_max[i] + running_sum_exp[i].ln()
+                        };
                         row_ce += log_z - target_logit[i];
                         if running_argmax[i] == flat_targets[i] {
                             row_hits += 1;
@@ -1705,6 +1747,181 @@ mod tests {
         assert!(
             diff < 1e-5,
             "streamed head backward diverged from direct Linear autograd: max_abs_diff={diff}"
+        );
+    }
+
+    #[test]
+    fn online_lse_propagates_nan_and_handles_neg_inf_and_pos_inf_slices() {
+        use hanzo_nn::{Linear, RmsNorm};
+
+        let dev = Device::Cpu;
+        let vocab = 8usize;
+        let hidden = 4usize;
+        let zero_w = Tensor::zeros((vocab, hidden), DType::F32, &dev).unwrap();
+        let norm = RmsNorm::new(Tensor::ones((hidden,), DType::F32, &dev).unwrap(), 1e-6);
+        let state = Tensor::ones((1, 2, hidden), DType::F32, &dev).unwrap();
+        let make_suffix = |bias: [f32; 8]| -> super::Suffix<crate::qwen3_5::Qwen35Layer> {
+            let b = Tensor::from_slice(&bias, (vocab,), &dev).unwrap();
+            super::Suffix {
+                layers: Vec::new(),
+                norm: norm.clone(),
+                head: Linear::new(zero_w.clone(), Some(b)),
+                cos: Tensor::zeros((1, 1), DType::F32, &dev).unwrap(),
+                sin: Tensor::zeros((1, 1), DType::F32, &dev).unwrap(),
+            }
+        };
+
+        // (a) NaN at index 0 of slice 0 + finite slice 1 -> CE must be NaN (never swallowed).
+        let s_nan0 = make_suffix([f32::NAN, 1.0, 2.0, 0.5, 1.5, 2.5, 0.0, -1.0]);
+        let st_nan0 = s_nan0
+            .score_streaming_nll_argmax_with_vocab_chunk(
+                &[&state],
+                &[0],
+                &[&[5u32, 5u32]],
+                super::LayerWeightMode::Exact,
+                4,
+                4,
+            )
+            .unwrap();
+        assert!(
+            st_nan0[0].ce.is_nan(),
+            "NaN at slice 0 index 0 must propagate as NaN, got {}",
+            st_nan0[0].ce
+        );
+
+        // (b) NaN at index > 0 (index 3) of slice 0 + finite slice 1 -> CE must be NaN.
+        let s_nan3 = make_suffix([1.0, 2.0, 0.5, f32::NAN, 1.5, 2.5, 0.0, -1.0]);
+        let st_nan3 = s_nan3
+            .score_streaming_nll_argmax_with_vocab_chunk(
+                &[&state],
+                &[0],
+                &[&[5u32, 5u32]],
+                super::LayerWeightMode::Exact,
+                4,
+                4,
+            )
+            .unwrap();
+        assert!(
+            st_nan3[0].ce.is_nan(),
+            "NaN at slice 0 index > 0 must propagate as NaN, got {}",
+            st_nan3[0].ce
+        );
+
+        // (c1) Finite slice 0 + all-(-inf) slice 1 -> exact finite CE matching full-vocab log_softmax.
+        let finite_then_neginf = [
+            1.0f32,
+            2.5,
+            0.25,
+            -0.5,
+            f32::NEG_INFINITY,
+            f32::NEG_INFINITY,
+            f32::NEG_INFINITY,
+            f32::NEG_INFINITY,
+        ];
+        let s_fn = make_suffix(finite_then_neginf);
+        let st_fn = s_fn
+            .score_streaming_nll_argmax_with_vocab_chunk(
+                &[&state],
+                &[0],
+                &[&[1u32, 0u32]],
+                super::LayerWeightMode::Exact,
+                4,
+                4,
+            )
+            .unwrap();
+        let logits_full = Tensor::from_slice(&finite_then_neginf, (1, vocab), &dev)
+            .unwrap()
+            .repeat((2, 1))
+            .unwrap();
+        let tgts = Tensor::from_slice(&[1u32, 0u32], 2, &dev).unwrap();
+        let ones = Tensor::ones(2, DType::F32, &dev).unwrap();
+        let want_ce = f64::from(
+            crate::loss::masked_nll_sum(&logits_full, &tgts, &ones)
+                .unwrap()
+                .to_scalar::<f32>()
+                .unwrap(),
+        );
+        assert!(st_fn[0].ce.is_finite(), "all-(-inf) slice must not poison CE");
+        assert!(
+            (st_fn[0].ce - want_ce).abs() < 1e-5,
+            "finite + (-inf) CE {} != full-vocab {}",
+            st_fn[0].ce,
+            want_ce
+        );
+        assert_eq!(st_fn[0].hits, 1);
+        assert_eq!(st_fn[0].first_pred, Some(1));
+
+        // (c2) All-(-inf) slice 0 + finite slice 1 -> exact finite CE and argmax in slice 1.
+        let neginf_then_finite = [
+            f32::NEG_INFINITY,
+            f32::NEG_INFINITY,
+            f32::NEG_INFINITY,
+            f32::NEG_INFINITY,
+            1.0f32,
+            2.5,
+            0.25,
+            -0.5,
+        ];
+        let s_nf = make_suffix(neginf_then_finite);
+        let st_nf = s_nf
+            .score_streaming_nll_argmax_with_vocab_chunk(
+                &[&state],
+                &[0],
+                &[&[5u32, 4u32]],
+                super::LayerWeightMode::Exact,
+                4,
+                4,
+            )
+            .unwrap();
+        assert!(st_nf[0].ce.is_finite());
+        assert!((st_nf[0].ce - want_ce).abs() < 1e-5);
+        assert_eq!(st_nf[0].hits, 1);
+        assert_eq!(st_nf[0].first_pred, Some(5));
+
+        // (d) +inf in slice 1 -> NaN CE matching full-vocab log_softmax (`(+inf) - (+inf)`).
+        let s_posinf = make_suffix([1.0, 2.0, 0.5, 0.0, 1.5, f32::INFINITY, 0.0, -1.0]);
+        let st_posinf = s_posinf
+            .score_streaming_nll_argmax_with_vocab_chunk(
+                &[&state],
+                &[0],
+                &[&[5u32, 1u32]],
+                super::LayerWeightMode::Exact,
+                4,
+                4,
+            )
+            .unwrap();
+        assert!(
+            st_posinf[0].ce.is_nan(),
+            "+inf logit must yield NaN CE matching full-vocab log_softmax, got {}",
+            st_posinf[0].ce
+        );
+    }
+
+    #[test]
+    fn noisy_head_slices_use_distinct_per_slice_seeds_even_for_identical_rows() {
+        use hanzo_nn::{Linear, RmsNorm};
+
+        let dev = Device::Cpu;
+        let k = 4usize;
+        let hidden = 64usize;
+        let half = Tensor::randn(0f32, 0.3f32, (k, hidden), &dev).unwrap();
+        let doubled = Tensor::cat(&[&half, &half], 0).unwrap();
+        let suffix: super::Suffix<crate::qwen3_5::Qwen35Layer> = super::Suffix {
+            layers: Vec::new(),
+            norm: RmsNorm::new(Tensor::ones((hidden,), DType::F32, &dev).unwrap(), 1e-6),
+            head: Linear::new(doubled, None),
+            cos: Tensor::zeros((1, 1), DType::F32, &dev).unwrap(),
+            sin: Tensor::zeros((1, 1), DType::F32, &dev).unwrap(),
+        };
+        let mode = super::LayerWeightMode::Noisy {
+            group: 32,
+            seed: 0x1357_2468,
+        };
+        let s0 = suffix.head_slice(0, k, 0, mode).unwrap();
+        let s1 = suffix.head_slice(k, k, 1, mode).unwrap();
+        assert!(
+            far(&s0, &s1) > 1e-4,
+            "identical rows in slice 0 and slice 1 must get distinct per-slice noise"
         );
     }
 }

@@ -188,9 +188,12 @@ fn load_weights(
         shards.sort();
         shards.dedup();
         // Identify shards that contain at least one text tensor so vision-only shards are still
-        // hashed for provenance without ever being mmap-loaded into GPU RAM.
+        // hashed for provenance without ever being mmap-loaded into GPU RAM, while still counting
+        // their skipped tensors and byte size in telemetry.
         let mut text_shards: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut shard_tensor_counts: HashMap<String, usize> = HashMap::new();
         for (tensor_name, shard_name) in &index.weight_map {
+            *shard_tensor_counts.entry(shard_name.clone()).or_default() += 1;
             if !is_unused_non_text_tensor(tensor_name) {
                 text_shards.insert(shard_name.clone());
             }
@@ -203,6 +206,9 @@ fn load_weights(
                 total_loaded += loaded;
                 total_skipped += skipped;
                 total_skipped_bytes += skipped_bytes;
+            } else {
+                total_skipped += shard_tensor_counts.get(&shard).copied().unwrap_or(0);
+                total_skipped_bytes += std::fs::metadata(&path)?.len();
             }
             shard_paths.push(path);
         }

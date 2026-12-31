@@ -338,18 +338,35 @@ impl TrainingClient {
         anyhow::ensure!(answered + held > 0, "batch has no supervised tokens");
         let (answered_n, held_n) = (answered.max(1) as f64, held.max(1) as f64);
         let (mut ce_sum_f64, mut kl_sum_f64) = (0.0f64, 0.0f64);
-        let lengths: Vec<usize> = batch.iter().map(|r| r.start + r.targets.len()).collect();
+        // Skip rows whose loss weight is 0.0 so we never run upper layers or streamed lm_head
+        // forward/backward on zero-weighted rows.
+        let active_batch: Vec<&SuffixRow> = batch
+            .iter()
+            .copied()
+            .filter(|r| match r.aim {
+                Aim::Answer => ce_weight != 0.0,
+                Aim::Hold => kl_weight != 0.0,
+            })
+            .collect();
+        let lengths: Vec<usize> = active_batch
+            .iter()
+            .map(|r| r.start + r.targets.len())
+            .collect();
         let vars = self.varmap.all_vars();
         let device = &self.device;
         let metal = self.is_metal();
+        if active_batch.is_empty() {
+            self.grads
+                .get_or_insert_with(hanzo_ml::backprop::GradStore::default);
+        }
         for group in alike(&lengths) {
             let grads = {
                 let states_dev: Vec<Tensor> = group
                     .iter()
-                    .map(|&i| batch[i].state_on(exact, device))
+                    .map(|&i| active_batch[i].state_on(exact, device))
                     .collect::<hanzo_ml::Result<_>>()?;
                 let state_refs: Vec<&Tensor> = states_dev.iter().collect();
-                let starts: Vec<usize> = group.iter().map(|&i| batch[i].start).collect();
+                let starts: Vec<usize> = group.iter().map(|&i| active_batch[i].start).collect();
                 upper.learn_chunked_with_mode(
                     &vars,
                     &state_refs,
@@ -357,7 +374,7 @@ impl TrainingClient {
                     mode,
                     head_chunk_tokens,
                     &mut |i, offset, len, logits| {
-                        let row = batch[group[i]];
+                        let row = active_batch[group[i]];
                         let ones = Tensor::ones(len, DType::F32, device)?;
                         let (sum, weight) = match &row.held {
                             Some(held) => {
@@ -1274,5 +1291,160 @@ mod tests {
             )
             .unwrap();
         assert!(fb.loss.is_finite());
+    }
+
+    #[test]
+    fn tied_embeddings_lm_head_survives_drop_frozen_layers_and_sample_returns_err() {
+        use std::collections::HashMap;
+
+        use crate::config::ModelConfig;
+        use crate::loader::BaseModel;
+        use crate::model::Weights;
+        use crate::types::{AdamParams, SamplingParams};
+
+        // 1) Tied StandardLoraModel (no separate lm_head.weight; KV-cached sample path).
+        let dev = Device::Cpu;
+        let dtype = DType::F32;
+        let cfg = ModelConfig {
+            vocab_size: 16,
+            hidden_size: 16,
+            intermediate_size: 32,
+            num_hidden_layers: 2,
+            num_attention_heads: 2,
+            num_key_value_heads: Some(2),
+            head_dim: Some(8),
+            rms_norm_eps: 1e-5,
+            rope_theta: 10000.0,
+            max_position_embeddings: 32,
+            tie_word_embeddings: true,
+            ..ModelConfig::default()
+        };
+        let mut m: HashMap<String, Tensor> = HashMap::new();
+        m.insert(
+            "model.embed_tokens.weight".into(),
+            Tensor::randn(0f32, 0.25f32, (16, 16), &dev).unwrap(),
+        );
+        for l in 0..2 {
+            let p = format!("model.layers.{l}");
+            for (name, out, inp) in [
+                ("self_attn.q_proj.weight", 16, 16),
+                ("self_attn.k_proj.weight", 16, 16),
+                ("self_attn.v_proj.weight", 16, 16),
+                ("self_attn.o_proj.weight", 16, 16),
+                ("mlp.gate_proj.weight", 32, 16),
+                ("mlp.up_proj.weight", 32, 16),
+                ("mlp.down_proj.weight", 16, 32),
+            ] {
+                m.insert(
+                    format!("{p}.{name}"),
+                    Tensor::randn(0f32, 0.1f32, (out, inp), &dev).unwrap(),
+                );
+            }
+            m.insert(
+                format!("{p}.input_layernorm.weight"),
+                Tensor::ones((16,), dtype, &dev).unwrap(),
+            );
+            m.insert(
+                format!("{p}.post_attention_layernorm.weight"),
+                Tensor::ones((16,), dtype, &dev).unwrap(),
+            );
+        }
+        m.insert(
+            "model.norm.weight".into(),
+            Tensor::ones((16,), dtype, &dev).unwrap(),
+        );
+        let tok_json = r#"{
+            "version": "1.0", "truncation": null, "padding": null, "added_tokens": [],
+            "normalizer": null, "pre_tokenizer": {"type": "Whitespace"}, "post_processor": null,
+            "decoder": null,
+            "model": {"type": "WordLevel", "vocab": {"<unk>":0,"a":1,"b":2,"c":3,"d":4}, "unk_token": "<unk>"}
+        }"#;
+        let base = BaseModel {
+            config: cfg,
+            tokenizer: tok_json.parse().unwrap(),
+            weights: Weights::new(m, dtype, dev.clone()),
+            bos_token_id: None,
+            eos_token_id: None,
+            base_model_sha256: "b".repeat(64),
+        };
+        let lora = LoraConfig {
+            rank: 4,
+            alpha: 8.0,
+            min_layer: Some(1),
+            ..LoraConfig::default()
+        };
+        let mut std_client =
+            create_lora_training_client_from_engine(base, lora, dev.clone(), dtype).unwrap();
+        let data = vec![(make_datum(2, 4, 51), Aim::Answer)];
+        let rows = std_client.suffix_rows(&data, Some(16)).unwrap();
+        let upper = std_client.upper_layers().unwrap();
+        std_client.drop_frozen_layers().unwrap();
+
+        // sample() must return Err cleanly (no panic) after drop_frozen_layers().
+        assert!(
+            std_client
+                .sample(&ModelInput::from_ints(vec![1, 2, 3]), &SamplingParams::default())
+                .is_err(),
+            "StandardLoraModel::sample must return Err after drop_frozen_layers"
+        );
+        // Tied lm_head inside `upper` must remain alive and score/train cleanly.
+        let refs: Vec<&SuffixRow> = rows.iter().collect();
+        let s = std_client
+            .score_suffix_refs_with_mode(
+                &upper,
+                false,
+                LayerWeightMode::Rounded { group: 16 },
+                &refs,
+                4,
+            )
+            .unwrap();
+        assert_eq!(s.rows, 1);
+        assert!(s.ce.is_finite());
+
+        // Zero-weight batch skips upper/head cleanly and still allows guarded_optim_step.
+        let fb_zero = std_client
+            .forward_backward_suffix_with_mode(
+                &upper,
+                false,
+                LayerWeightMode::Noisy {
+                    group: 16,
+                    seed: 7,
+                },
+                &refs,
+                0.0,
+                0.8,
+                1.0,
+                4,
+            )
+            .unwrap();
+        assert_eq!(fb_zero.loss, 0.0);
+        assert_eq!(fb_zero.metrics["ce"], 0.0);
+        assert!(std_client
+            .guarded_optim_step(fb_zero.loss, AdamParams::default())
+            .unwrap());
+
+        // 2) Qwen35LoraModel (prefix-recompute sample path) also returns Err cleanly on sample().
+        let mut q35_client = initialized_client(Some(1));
+        let q35_rows = q35_client.suffix_rows(&data, Some(32)).unwrap();
+        let q35_upper = q35_client.upper_layers().unwrap();
+        q35_client.drop_frozen_layers().unwrap();
+        assert!(
+            q35_client
+                .sample(&ModelInput::from_ints(vec![1, 2, 3]), &SamplingParams::default())
+                .is_err(),
+            "Qwen35LoraModel::sample must return Err after drop_frozen_layers"
+        );
+        let q35_refs: Vec<&SuffixRow> = q35_rows.iter().collect();
+        let q35_score = q35_client
+            .score_suffix_refs_with_mode(
+                &q35_upper,
+                false,
+                LayerWeightMode::Rounded { group: 32 },
+                &q35_refs,
+                4,
+            )
+            .unwrap();
+        assert_eq!(q35_score.rows, 1);
+        assert!(q35_score.ce.is_finite());
     }
 }
