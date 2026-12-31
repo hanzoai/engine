@@ -65,11 +65,11 @@ pub fn build_datum(prompt: &[u32], completion: &[u32]) -> Option<Datum> {
         .map(|i| if i + 1 >= prompt_len { 1.0 } else { 0.0 })
         .collect();
 
-    Some(Datum {
-        model_input: ModelInput::from_ints(input_tokens),
+    Some(Datum::new(
+        ModelInput::from_ints(input_tokens),
         target_tokens,
         weights,
-    })
+    ))
 }
 
 /// Tokenize an [`Example`] into a supervised [`Datum`].

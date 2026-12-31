@@ -31,6 +31,8 @@ pub mod safeguards;
 pub mod save;
 pub mod suffix;
 pub mod types;
+pub mod ui_grpo;
+pub mod vision_train;
 
 pub use client::{
     create_lora_training_client, create_lora_training_client_from_engine, HeldOutEval,
@@ -56,5 +58,21 @@ pub use safeguards::{
     BEST_ADAPTER_META_FILENAME, DEFAULT_BOS_COLLAPSE_SHARE, DISTILL_SUMMARY_FILENAME,
     MAX_TARGET_EPOCHS, MEMORIZATION_MIN_HELD_OUT_IMPROVEMENT,
 };
+pub use config::{
+    ModelConfig, VisionTrainConfig, DEFAULT_IMAGE_TOKEN_ID, DEFAULT_VIDEO_TOKEN_ID,
+    DEFAULT_VISION_END_TOKEN_ID, DEFAULT_VISION_START_TOKEN_ID,
+};
 pub use suffix::{resolve_head_chunk_tokens, DEFAULT_HEAD_CHUNK_TOKENS};
-pub use types::{AdamParams, Datum, ForwardBackwardOutput, LoraConfig, ModelInput, SamplingParams};
+pub use types::{
+    AdamParams, Datum, ForwardBackwardOutput, LoraConfig, ModelInput, SamplingParams,
+    UiActionTarget,
+};
+pub use ui_grpo::{
+    bbox_iou, group_normalize_advantages, grpo_rlvr_token_loss, grpo_ui_group_loss,
+    parse_ui_action, score_ui_action, score_ui_response, UiAction, UiGrpoConfig,
+    UiGrpoGroupOutput, UiGrpoRollout, UiRewardBreakdown,
+};
+pub use vision_train::{
+    apply_partial_rope_3d, build_mrope_position_ids, compute_interleaved_mrope_cos_sin,
+    interleaved_mrope_planes, load_visual_embeds, scatter_visual_embeds, VisualMergerAdapter,
+};

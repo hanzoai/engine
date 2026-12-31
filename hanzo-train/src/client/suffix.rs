@@ -496,11 +496,7 @@ mod tests {
         for w in weights.iter_mut().skip(prompt_len) {
             *w = 1.0;
         }
-        Datum {
-            model_input: ModelInput::from_ints(ids),
-            target_tokens: targets,
-            weights,
-        }
+        Datum::new(ModelInput::from_ints(ids), targets, weights)
     }
 
     fn initialized_client(min_layer: Option<usize>) -> TrainingClient {
