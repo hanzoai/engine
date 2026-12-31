@@ -2,6 +2,8 @@ pub mod backend;
 mod bs1770;
 pub mod catalog;
 mod dia;
+pub mod duplex;
+mod duplex_bridge;
 pub mod qwen3_asr;
 pub mod qwen3_tts;
 pub mod utils;
@@ -19,6 +21,14 @@ pub use catalog::{
     SpeechLicense, SpeechQuantProfile, SpeechTask, SOTA_SPEECH_CATALOG,
 };
 pub use dia::{DiaConfig, DiaPipeline};
+pub use duplex::{
+    detect_native_duplex_family, f32_to_pcm16_le, pcm16_le_to_f32, resample_16k_to_24k,
+    resample_24k_to_16k, resample_audio, resample_linear, resolve_cascaded_models, rms_energy,
+    stream_chat_reply, synthesize_speech_stream, transcribe_pcm, CascadedDuplexSession,
+    CascadedModels, DuplexAction, DuplexConfig, DuplexSessionFactory, FullDuplexSession,
+    PcmRingBuffer, DEFAULT_CHUNK_MS, DEFAULT_SAMPLE_RATE_IN, DEFAULT_SAMPLE_RATE_OUT,
+    DEFAULT_SILENCE_END_MS, DEFAULT_VAD_ENERGY_THRESHOLD,
+};
 pub use qwen3_asr::{Qwen3AsrConfig, Qwen3AsrModel, Qwen3AsrPipeline};
 pub use qwen3_tts::{CodecConfig as Qwen3TtsCodecConfig, Qwen3TtsConfig, Qwen3TtsPipeline};
 use serde::{Deserialize, Serialize};
