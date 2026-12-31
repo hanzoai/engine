@@ -511,11 +511,15 @@ impl DeviceMappedModelLoader for GgufDeviceMapLoaderInner<'_, '_> {
             }
             GGUFArchitecture::Zen6 => {
                 // The head's hyper-connection mixer is the output norm. The n-gram table stays on
-                // the CPU, served by the mmap, so it takes no device memory.
-                let token_embd = tensor_info_size_in_bytes!(
-                    self.model.tensor_info("token_embd.weight")?,
-                    DType::F32
-                );
+                // the CPU, served by the mmap, so it takes no device memory. When low-VRAM host
+                // embedding offload is active (`<= 8.5 GiB` discrete GPU), `token_embd.weight`
+                // also stays on `Device::Cpu` (0 B GPU VRAM); otherwise count its actual quantized
+                // footprint rather than an unquantized F32 dequantize spike.
+                let token_embd = if crate::models::zen8_vram_budget::host_embed_tokens_enabled() {
+                    0
+                } else {
+                    tensor_info_size_in_bytes!(self.model.tensor_info("token_embd.weight")?)
+                };
                 let output = tensor_info_size_in_bytes!(self.model.tensor_info("output.weight")?);
                 let head: usize = ["norm", "down", "up"]
                     .iter()

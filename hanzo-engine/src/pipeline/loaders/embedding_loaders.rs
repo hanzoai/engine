@@ -36,9 +36,14 @@ use pyo3::pyclass;
 use regex::Regex;
 use serde::{de::Visitor, Deserialize, Deserializer, Serialize};
 
-use super::{AutoDeviceMapParams, DeviceMappedModelLoader};
+use super::{AutoDeviceMapParams, DeviceMappedModelLoader, NomicBertLoader};
 
 pub trait EmbeddingModel: IsqModel + AnyMoeBaseModelMixin {
+    /// Opt in to mixed-length batches only when right padding leaves real token states unchanged.
+    fn batch_pad_token(&self) -> Option<u32> {
+        None
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn forward(&self, input_ids: &Tensor, flash_params: &FlashParams) -> hanzo_ml::Result<Tensor>;
     fn device(&self) -> &Device;
@@ -106,6 +111,9 @@ pub enum EmbeddingLoaderType {
     Bert,
     #[serde(rename = "xlm-roberta")]
     XLMRoberta,
+    /// Nomic-BERT text encoder.
+    #[serde(rename = "nomicbert")]
+    NomicBert,
 }
 
 // https://github.com/huggingface/transformers/blob/cff06aac6fad28019930be03f5d467055bf62177/src/transformers/models/auto/modeling_auto.py#L448
@@ -122,6 +130,7 @@ impl EmbeddingLoaderType {
             "XLMRobertaModel" | "XLMRobertaForMaskedLM" | "RobertaModel" | "RobertaForMaskedLM" => {
                 Ok(Self::XLMRoberta)
             }
+            "NomicBertModel" => Ok(Self::NomicBert),
             other => anyhow::bail!(
                 "Unsupported Hugging Face Transformers model class `{other}`. Please raise an issue."
             ),
@@ -143,8 +152,9 @@ impl FromStr for EmbeddingLoaderType {
             "ijepa" => Ok(Self::Ijepa),
             "bert" => Ok(Self::Bert),
             "xlm-roberta" | "xlmroberta" | "roberta" | "bge-m3" => Ok(Self::XLMRoberta),
+            "nomicbert" => Ok(Self::NomicBert),
             a => Err(format!(
-                "Unknown architecture `{a}`. Possible architectures: `embeddinggemma`, `embeddinggemma2`, `qwen3embedding`, `ijepa`, `bert`, `xlm-roberta`."
+                "Unknown architecture `{a}`. Possible architectures: `embeddinggemma`, `embeddinggemma2`, `qwen3embedding`, `ijepa`, `bert`, `nomicbert`, `xlm-roberta`."
             )),
         }
     }
@@ -159,6 +169,7 @@ impl Display for EmbeddingLoaderType {
             Self::Ijepa => write!(f, "ijepa"),
             Self::Bert => write!(f, "bert"),
             Self::XLMRoberta => write!(f, "xlm-roberta"),
+            Self::NomicBert => write!(f, "nomicbert"),
         }
     }
 }
@@ -316,6 +327,7 @@ impl AutoEmbeddingLoader {
             EmbeddingLoaderType::Qwen3Embedding => Ok(Box::new(Qwen3EmbeddingLoader)),
             EmbeddingLoaderType::Bert => Ok(Box::new(BertLoader)),
             EmbeddingLoaderType::XLMRoberta => Ok(Box::new(XLMRobertaLoader)),
+            EmbeddingLoaderType::NomicBert => Ok(Box::new(NomicBertLoader)),
             // I-JEPA is a vision encoder with a dedicated (tokenizer-free) loader; it is
             // never resolved through the token-model auto-detect path.
             EmbeddingLoaderType::Ijepa => anyhow::bail!(

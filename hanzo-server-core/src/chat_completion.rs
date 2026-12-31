@@ -1240,6 +1240,7 @@ pub async fn chatcompletions(
     State(state): ExtractedState,
     Extension(agentic_defaults): Extension<AgenticDefaults>,
     kai: Option<Extension<crate::decisions::KaiExtension>>,
+    ple_bank: Option<Extension<crate::ple_adapters::PleBankExtension>>,
     Extension(defaults): Extension<Defaults>,
     headers: http::HeaderMap,
     body: Result<Json<ChatCompletionRequest>, JsonRejection>,
@@ -1251,6 +1252,12 @@ pub async fn chatcompletions(
                 .into_response()
         }
     };
+    if let Some(rt) = ple_bank
+        .and_then(|Extension(ext)| ext.0)
+        .or_else(|| crate::ple_adapters::get_server_ple_bank(&state))
+    {
+        crate::ple_adapters::maybe_inject_ple_context(&rt, &mut oairequest);
+    }
     let (tx, mut rx) = create_response_channel(None);
 
     // Resolve before framing and normal project authorization. A real model

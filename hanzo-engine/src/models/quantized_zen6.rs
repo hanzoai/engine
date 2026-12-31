@@ -619,19 +619,38 @@ impl Layer {
 
 /// Token embedding table: dense tensor for safetensors checkpoints or resident quantized
 /// `QTensor` for GGUF checkpoints (eliminates the 1.63-2.03 GiB FP32 dequantize spike at load).
+///
+/// When `target_device` is `Some(dev)` (low-VRAM `<= 8.5 GiB` discrete-GPU mode), the embedding
+/// table stays on `Device::Cpu` (host RAM / SSD-mmap, saving `0.50–0.95 GiB` GPU VRAM), and
+/// `forward` gathers rows on CPU before transferring only the tiny `[B, S, H]` activation slice
+/// to `dev`.
 #[derive(Clone)]
 pub(crate) enum TokenEmbedding {
-    Dense(Embedding),
+    Dense {
+        embedding: Embedding,
+        target_device: Option<Device>,
+    },
     Quant {
         weight: Arc<hanzo_ml::quantized::QTensor>,
         vocab: usize,
         hidden: usize,
+        target_device: Option<Device>,
     },
 }
 
 impl TokenEmbedding {
     pub(crate) fn dense(weight: Tensor, hidden: usize) -> Self {
-        Self::Dense(Embedding::new(weight, hidden))
+        Self::Dense {
+            embedding: Embedding::new(weight, hidden),
+            target_device: None,
+        }
+    }
+
+    pub(crate) fn dense_on_host(weight: Tensor, hidden: usize, target_device: Device) -> Self {
+        Self::Dense {
+            embedding: Embedding::new(weight, hidden),
+            target_device: Some(target_device),
+        }
     }
 
     pub(crate) fn quant(weight: hanzo_ml::quantized::QTensor) -> Result<Self> {
@@ -640,19 +659,33 @@ impl TokenEmbedding {
             weight: Arc::new(weight),
             vocab,
             hidden,
+            target_device: None,
+        })
+    }
+
+    pub(crate) fn quant_on_host(
+        weight: hanzo_ml::quantized::QTensor,
+        target_device: Device,
+    ) -> Result<Self> {
+        let (vocab, hidden) = weight.shape().dims2()?;
+        Ok(Self::Quant {
+            weight: Arc::new(weight),
+            vocab,
+            hidden,
+            target_device: Some(target_device),
         })
     }
 
     pub(crate) fn vocab_size(&self) -> Result<usize> {
         match self {
-            Self::Dense(e) => e.embeddings().dim(0),
+            Self::Dense { embedding, .. } => embedding.embeddings().dim(0),
             Self::Quant { vocab, .. } => Ok(*vocab),
         }
     }
 
     pub(crate) fn hidden_size(&self) -> usize {
         match self {
-            Self::Dense(e) => e.hidden_size(),
+            Self::Dense { embedding, .. } => embedding.hidden_size(),
             Self::Quant { hidden, .. } => *hidden,
         }
     }
@@ -663,22 +696,71 @@ impl TokenEmbedding {
 
     pub(crate) fn dtype(&self) -> DType {
         match self {
-            Self::Dense(e) => e.embeddings().dtype(),
+            Self::Dense { embedding, .. } => embedding.embeddings().dtype(),
             Self::Quant { .. } => DType::F32,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_host_offloaded(&self) -> bool {
+        match self {
+            Self::Dense { target_device, .. } | Self::Quant { target_device, .. } => {
+                target_device.is_some()
+            }
         }
     }
 
     pub(crate) fn forward(&self, ids: &Tensor) -> Result<Tensor> {
         match self {
-            Self::Dense(e) => e.forward(ids),
-            Self::Quant { weight, .. } => weight.embedding(ids),
+            Self::Dense {
+                embedding,
+                target_device: None,
+            } => embedding.forward(ids),
+            Self::Dense {
+                embedding,
+                target_device: Some(dev),
+            } => {
+                let cpu_ids = if ids.device().is_cpu() {
+                    ids.clone()
+                } else {
+                    ids.to_device(&Device::Cpu)?
+                };
+                let emb = embedding.forward(&cpu_ids)?;
+                if emb.device().same_device(dev) {
+                    Ok(emb)
+                } else {
+                    emb.to_device(dev)
+                }
+            }
+            Self::Quant {
+                weight,
+                target_device: None,
+                ..
+            } => weight.embedding(ids),
+            Self::Quant {
+                weight,
+                target_device: Some(dev),
+                ..
+            } => {
+                let cpu_ids = if ids.device().is_cpu() {
+                    ids.clone()
+                } else {
+                    ids.to_device(&Device::Cpu)?
+                };
+                let emb = weight.embedding(&cpu_ids)?;
+                if emb.device().same_device(dev) {
+                    Ok(emb)
+                } else {
+                    emb.to_device(dev)
+                }
+            }
         }
     }
 
     #[cfg(test)]
     pub(crate) fn dequantize_table(&self) -> Result<Tensor> {
         match self {
-            Self::Dense(e) => Ok(e.embeddings().clone()),
+            Self::Dense { embedding, .. } => Ok(embedding.embeddings().clone()),
             Self::Quant { weight, .. } => weight.dequantize(&weight.device()),
         }
     }
@@ -764,6 +846,12 @@ pub struct ModelWeights {
     /// Optional loaded Zen 8 Eviction-to-TTT-MLP overlay (`zen8_overlay.safetensors` or
     /// deterministic orthogonal zero-init fallback when `--zen8-ttt-eviction` is enabled).
     zen8_ttt_overlay: std::sync::Mutex<Option<Arc<crate::kv_cache::Zen8TttOverlay>>>,
+    /// Optional non-blocking cross-layer `L+1` MoE expert lookahead prefetcher (active only when
+    /// GGUF expert streaming + prefetch are enabled; `None` adds zero overhead on hot paths).
+    expert_prefetcher: Option<(
+        Arc<crate::moe::ExpertPrefetcher>,
+        Arc<crate::moe::MmapExpertRegistry>,
+    )>,
 }
 
 /// The loop of a loaded model: its weights, the cache layout of its passes, and the pass counts a
@@ -1172,8 +1260,14 @@ impl ModelWeights {
         let lm = vb.pp(prefix);
 
         let t_load_start = std::time::Instant::now();
+        let host_embed =
+            crate::models::zen8_vram_budget::host_embed_tokens_enabled() && !device.is_cpu();
         let tok_embeddings = if start_layer == 0 {
-            let emb_vb = mapper.set_nm_device(lm.pp("embed_tokens"), false);
+            let emb_vb = if host_embed {
+                lm.pp("embed_tokens").set_device(Device::Cpu)
+            } else {
+                mapper.set_nm_device(lm.pp("embed_tokens"), false)
+            };
             crate::models::zen6_trellis::load_oqh_embed(
                 text.vocab_size,
                 text.hidden_size,
@@ -1486,7 +1580,11 @@ impl ModelWeights {
         }
         let zen8_ttt_overlay = load_zen8_ttt_overlay_if_active(&layers, text.hidden_size, &device)?;
         Ok(Self {
-            tok_embeddings: TokenEmbedding::dense(tok_embeddings, text.hidden_size),
+            tok_embeddings: if host_embed && start_layer == 0 {
+                TokenEmbedding::dense_on_host(tok_embeddings, text.hidden_size, device.clone())
+            } else {
+                TokenEmbedding::dense(tok_embeddings, text.hidden_size)
+            },
             streams,
             start_layer,
             ngram_layer,
@@ -1549,6 +1647,7 @@ impl ModelWeights {
             default_delta_sku: None,
             personalization_gen: std::sync::atomic::AtomicU64::new(0),
             zen8_ttt_overlay: std::sync::Mutex::new(zen8_ttt_overlay),
+            expert_prefetcher: None,
         })
     }
 
@@ -1739,7 +1838,14 @@ impl ModelWeights {
 
         let t_load_start = std::time::Instant::now();
         let tok_embeddings = if start_layer == 0 {
-            TokenEmbedding::quant(ct.tensor("token_embd.weight", device)?)?
+            if crate::models::zen8_vram_budget::host_embed_tokens_enabled() && !device.is_cpu() {
+                TokenEmbedding::quant_on_host(
+                    ct.tensor("token_embd.weight", &Device::Cpu)?,
+                    device.clone(),
+                )?
+            } else {
+                TokenEmbedding::quant(ct.tensor("token_embd.weight", device)?)?
+            }
         } else {
             TokenEmbedding::dense(
                 Tensor::zeros((1, props.embedding_length), dtype, device)?,
@@ -1928,6 +2034,59 @@ impl ModelWeights {
             total_ms,
         );
 
+        let expert_prefetcher = if hanzo_ml::quantized::expert_stream::enabled()
+            && crate::moe::expert_prefetch_enabled()
+        {
+            let mut registry = crate::moe::MmapExpertRegistry::new();
+            for i in start_layer..=end_layer {
+                if let Ok(layer_u16) = u16::try_from(i) {
+                    let prefix = format!("blk.{i}");
+                    for suffix in [
+                        "ffn_gate_exps.weight",
+                        "ffn_up_exps.weight",
+                        "ffn_down_exps.weight",
+                    ] {
+                        let tname = format!("{prefix}.{suffix}");
+                        if let (Ok(info), Some((mmap, start, end))) =
+                            (ct.tensor_info(&tname), ct.tensor_mmap_range(&tname))
+                        {
+                            let dims = info.shape.dims();
+                            if dims.len() == 3 && dims[0] > 0 {
+                                if let Ok(num_experts) = u16::try_from(dims[0]) {
+                                    let stride = (end - start) / dims[0];
+                                    if stride > 0 {
+                                        registry.register_bank(
+                                            layer_u16,
+                                            crate::moe::MmapBankExtent {
+                                                mmap,
+                                                base_offset: start,
+                                                expert_stride_bytes: stride,
+                                                num_experts,
+                                            },
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if registry.is_empty() {
+                None
+            } else {
+                let registry = Arc::new(registry);
+                let backend = Arc::new(crate::moe::MmapWillNeedBackend::new(Arc::clone(&registry)));
+                let prefetcher = Arc::new(crate::moe::ExpertPrefetcher::new(
+                    crate::moe::PrefetchConfig::default(),
+                    backend,
+                    None,
+                ));
+                Some((prefetcher, registry))
+            }
+        } else {
+            None
+        };
+
         let zen8_ttt_overlay =
             load_zen8_ttt_overlay_if_active(&layers, props.embedding_length, device)?;
         Ok(Self {
@@ -1968,6 +2127,7 @@ impl ModelWeights {
             default_delta_sku: None,
             personalization_gen: std::sync::atomic::AtomicU64::new(0),
             zen8_ttt_overlay: std::sync::Mutex::new(zen8_ttt_overlay),
+            expert_prefetcher,
         })
     }
 }
@@ -5918,6 +6078,38 @@ impl ModelWeights {
                     crate::latent_edit::LatentEditStage::PreLayerInput,
                     seqlen_offsets,
                 )?;
+            }
+            if let Some((ref prefetcher, ref registry)) = self.expert_prefetcher {
+                if seq_len <= 4 {
+                    if let Some(next_layer) = self.layers.get(i + 1) {
+                        if let Ok(next_phys) = u16::try_from(next_layer.phys_layer) {
+                            let expert_bytes = registry.expert_bytes(next_phys);
+                            if expert_bytes > 0 {
+                                if let Ok(x_mean) = x.detach().mean(2) {
+                                    if let Ok((_, _, h_dim)) = x_mean.dims3() {
+                                        if let Ok(x_flat) = x_mean.reshape((b_sz * seq_len, h_dim))
+                                        {
+                                            if let Ok(logits) = next_layer.moe.logits(&x_flat) {
+                                                if let Ok(ids) =
+                                                    crate::moe::predict_topk_from_logits_tensor(
+                                                        &logits,
+                                                        next_layer.moe.num_experts_per_tok(),
+                                                    )
+                                                {
+                                                    let _ = prefetcher.prefetch_experts(
+                                                        next_phys,
+                                                        &ids,
+                                                        expert_bytes,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
             if prof {
                 let is_attn = matches!(layer.mix, LayerImpl::FullAttention(_));
@@ -17006,6 +17198,45 @@ pub(crate) mod tests {
         assert_eq!(logits.dims(), &[1, 1, cfg.text().vocab_size]);
         let vals: Vec<f32> = logits.flatten_all()?.to_vec1()?;
         assert!(vals.iter().all(|x| x.is_finite()));
+        Ok(())
+    }
+
+    #[test]
+    fn token_embedding_host_offload_matches_resident_bit_for_bit() -> Result<()> {
+        let dev = Device::Cpu;
+        let vocab = 16usize;
+        let hidden = 32usize;
+        let raw: Vec<f32> = (0..(vocab * hidden))
+            .map(|i| ((i as f32) * 0.125 - 10.0) * 0.05)
+            .collect();
+        let w = Tensor::from_vec(raw, (vocab, hidden), &dev)?;
+        let ids = Tensor::new(&[0u32, 3, 7, 15, 2], &dev)?.unsqueeze(0)?;
+
+        // Dense host-offloaded vs resident parity.
+        let dense_res = TokenEmbedding::dense(w.clone(), hidden);
+        let dense_host = TokenEmbedding::dense_on_host(w.clone(), hidden, dev.clone());
+        assert!(!dense_res.is_host_offloaded());
+        assert!(dense_host.is_host_offloaded());
+        let y_dense_res: Vec<f32> = dense_res.forward(&ids)?.flatten_all()?.to_vec1()?;
+        let y_dense_host: Vec<f32> = dense_host.forward(&ids)?.flatten_all()?.to_vec1()?;
+        assert_eq!(y_dense_res, y_dense_host);
+
+        // Quantized (Q8_0) host-offloaded vs resident parity.
+        let qt_res = hanzo_ml::quantized::QTensor::quantize(
+            &w,
+            hanzo_ml::quantized::GgmlDType::Q8_0,
+        )?;
+        let qt_host = hanzo_ml::quantized::QTensor::quantize(
+            &w,
+            hanzo_ml::quantized::GgmlDType::Q8_0,
+        )?;
+        let quant_res = TokenEmbedding::quant(qt_res)?;
+        let quant_host = TokenEmbedding::quant_on_host(qt_host, dev)?;
+        assert!(!quant_res.is_host_offloaded());
+        assert!(quant_host.is_host_offloaded());
+        let y_q_res: Vec<f32> = quant_res.forward(&ids)?.flatten_all()?.to_vec1()?;
+        let y_q_host: Vec<f32> = quant_host.forward(&ids)?.flatten_all()?.to_vec1()?;
+        assert_eq!(y_q_res, y_q_host);
         Ok(())
     }
 }

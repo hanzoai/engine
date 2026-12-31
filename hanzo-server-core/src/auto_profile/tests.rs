@@ -887,3 +887,103 @@ fn metal_auto_profile_graphs_default_true_and_respects_env_overrides() {
         }
     }));
 }
+
+#[test]
+fn discrete_8gb_and_4gb_gpus_auto_select_zen8_low_vram_tiers_zero_flags() {
+    const GIB_U64: u64 = 1024 * 1024 * 1024;
+
+    // 1. 8 GB consumer discrete GPU (e.g. RTX 4060 / 5060 8GB CUDA, RX 7600 8GB ROCm)
+    let rtx4060 = AutoHardwareProfile::for_discrete_gpu("cuda", Some(89), 8 * GIB_U64);
+    assert_eq!(rtx4060.kv_cache_dtype, "Q4");
+    assert_eq!(rtx4060.recommended_max_seqs, 2);
+    assert!(!rtx4060.dflash_auto_discover);
+    assert_eq!(
+        rtx4060.resolve_kv_cache_type_with_headroom(PagedCacheType::Auto, None, None, 2, None),
+        PagedCacheType::Q4
+    );
+    let low8 = rtx4060
+        .low_vram_gpu
+        .as_ref()
+        .expect("8 GB discrete GPU must attach gpu8g summary");
+    assert_eq!(low8.tier, "gpu8g");
+    assert!(low8.vram_cap_mib <= 7_424, "cap must stay <= 7.25 GiB");
+    assert!(low8.embed_on_host);
+    assert_eq!(low8.ple_vram_bytes, 0);
+    assert!(low8.hot_expert_cache_mib >= 4_096);
+    assert!(low8.recommended_pa_memory_mb <= 320);
+
+    // 2. 4 GB discrete GPU (e.g. RTX 3050 4GB CUDA / RX 6500 XT 4GB)
+    let rtx3050_4g = AutoHardwareProfile::for_discrete_gpu("cuda", Some(86), 4 * GIB_U64);
+    assert_eq!(rtx3050_4g.kv_cache_dtype, "Q4");
+    assert_eq!(rtx3050_4g.recommended_max_seqs, 1);
+    assert!(!rtx3050_4g.dflash_auto_discover);
+    let low4 = rtx3050_4g
+        .low_vram_gpu
+        .as_ref()
+        .expect("4 GB discrete GPU must attach gpu4g summary");
+    assert_eq!(low4.tier, "gpu4g");
+    assert!(low4.vram_cap_mib <= 3_584, "cap must stay <= 3.50 GiB");
+    assert!(low4.embed_on_host);
+    assert_eq!(low4.ple_vram_bytes, 0);
+    assert!(low4.hot_expert_cache_mib >= 1_600);
+    assert!(low4.recommended_pa_memory_mb <= 128);
+
+    // 3. ROCm discrete 8 GB RDNA3 card auto-triggers gpu8g via `for_rocm_device`.
+    let rx7600 = AutoHardwareProfile::for_rocm_device(&hanzo_engine::classify_rocm_device(
+        0,
+        "AMD Radeon RX 7600",
+        "gfx1102",
+        8 * GIB_U64,
+        Some(7 * GIB_U64),
+        Some(32),
+        Some(false),
+        None,
+        Some(32),
+        None,
+    ));
+    let rx_low = rx7600
+        .low_vram_gpu
+        .as_ref()
+        .expect("RX 7600 8GB must auto-select gpu8g");
+    assert_eq!(rx_low.tier, "gpu8g");
+    assert_eq!(rx7600.kv_cache_dtype, "Q4");
+    assert_eq!(rx7600.recommended_max_seqs, 2);
+
+    // 4. 12 GB, 16 GB, 24 GB, 128 GB discrete GPUs keep 100% full-VRAM fast path (ZERO regression).
+    for vram_gb in [12u64, 16, 24, 128] {
+        let fast = AutoHardwareProfile::for_discrete_gpu("cuda", Some(89), vram_gb * GIB_U64);
+        assert!(
+            fast.low_vram_gpu.is_none(),
+            "vram_gb={vram_gb} must NOT trigger low-VRAM offload"
+        );
+        assert_eq!(fast.kv_cache_dtype, "F8E4M3");
+        assert_eq!(fast.recommended_max_seqs, 16);
+    }
+
+    // 5. Explicit VRAM budget override works cleanly even on a 24 GB GPU, and 4.2 / 8.2 GiB
+    //    caps are preserved without silently clamping down to nominal 4.0 / 8.0 GiB card sizes.
+    let mut overridden = AutoHardwareProfile::for_discrete_gpu("cuda", Some(89), 24 * GIB_U64);
+    assert!(overridden.low_vram_gpu.is_none());
+    overridden.apply_explicit_vram_budget(7 * GIB_U64);
+    let ov = overridden
+        .low_vram_gpu
+        .as_ref()
+        .expect("explicit 7 GiB budget must activate gpu8g");
+    assert_eq!(ov.tier, "gpu8g");
+    assert!(ov.vram_cap_mib <= 7 * 1024);
+    assert_eq!(ov.ple_vram_bytes, 0);
+
+    let cap_4_2 = (4.2 * (GIB_U64 as f64)) as u64;
+    let mut ov_4_2 = AutoHardwareProfile::for_discrete_gpu("cuda", Some(89), 24 * GIB_U64);
+    ov_4_2.apply_explicit_vram_budget(cap_4_2);
+    let s_4_2 = ov_4_2.low_vram_gpu.as_ref().expect("4.2 GiB -> gpu4g");
+    assert_eq!(s_4_2.tier, "gpu4g");
+    assert_eq!(s_4_2.vram_cap_mib, cap_4_2 / (1024 * 1024));
+
+    let cap_8_2 = (8.2 * (GIB_U64 as f64)) as u64;
+    let mut ov_8_2 = AutoHardwareProfile::for_discrete_gpu("cuda", Some(89), 24 * GIB_U64);
+    ov_8_2.apply_explicit_vram_budget(cap_8_2);
+    let s_8_2 = ov_8_2.low_vram_gpu.as_ref().expect("8.2 GiB -> gpu8g");
+    assert_eq!(s_8_2.tier, "gpu8g");
+    assert_eq!(s_8_2.vram_cap_mib, cap_8_2 / (1024 * 1024));
+}

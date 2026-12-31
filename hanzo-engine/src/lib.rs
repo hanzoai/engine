@@ -56,11 +56,21 @@ pub use metal::moe::{
     METAL_INDEXED_MOE_ROWS_PER_TG, METAL_INDEXED_MOE_SIMD_WIDTH, METAL_INDEXED_MOE_SOURCE,
 };
 mod model_loader;
-mod moe;
+pub mod moe;
+pub use moe::{
+    active_expert_cache_policy, expert_cache_budget_bytes, expert_prefetch_enabled,
+    predict_topk_from_logits_tensor, predict_topk_from_router_weights,
+    set_expert_cache_budget_bytes, set_expert_cache_policy, set_expert_prefetch_enabled,
+    CallbackPrefetchBackend, CountMinSketch4, ExpertCache, ExpertCacheConfig, ExpertCachePolicy,
+    ExpertCacheStats, ExpertKey, ExpertPrefetcher, InsertOutcome, LayerTransitionPredictor,
+    MmapBankExtent, MmapExpertRegistry, MmapWillNeedBackend, PrefetchBackend, PrefetchConfig,
+    PrefetchStats, ShardedExpertCache,
+};
 mod ops;
 pub mod poi;
 pub mod poi_forward;
 pub mod poi_graph;
+pub mod poi_lowbit;
 pub mod poi_transcript;
 pub mod policy;
 pub use policy::{
@@ -120,6 +130,13 @@ pub use kv_cache::{
     ENV_ENGINE_HYBRID_RESIDENCY_POLICY, ENV_ENGINE_IDLE_FLEX_MS, ENV_ENGINE_KV_PHASE_POLICY,
     ENV_ENGINE_SPARSE_KV_HOT_PAGES, ENV_ENGINE_SPARSE_KV_NVME_DIR, ENV_ENGINE_SPARSE_KV_TIER,
     PROTECTED_DENSE_WRITE_PREFIXES,
+};
+pub use models::zen8_vram_budget::{
+    self, apply_low_vram_preset, host_embed_tokens_enabled, plan_zen8_vram_budget,
+    set_host_embed_tokens, set_vram_budget_bytes, vram_budget_bytes, GpuVramTier,
+    WeightPrecision, Zen8ArchSpec, Zen8VramPlan, GPU4G_MAX_DETECTED_VRAM_BYTES,
+    GPU4G_MIN_DRIVER_HEADROOM_BYTES, GPU4G_VRAM_CAP_BYTES, GPU8G_MAX_DETECTED_VRAM_BYTES,
+    GPU8G_MIN_DRIVER_HEADROOM_BYTES, GPU8G_VRAM_CAP_BYTES, ZEN7_PLE_BRIDGE_BYTES,
 };
 pub use models::compiled_graph::{
     compiled_graph_enabled, detect_hw_profile, dtype_to_quant_format,
@@ -295,7 +312,16 @@ pub fn load_zen7_safetensors_for_compile(
 pub use load_zen6_gguf_for_compile as load_zen7_gguf_for_compile;
 mod paged_attention;
 mod perf_flags;
-pub use perf_flags::{set_vocab_prune_eps, vocab_prune_eps};
+pub use moe::{
+    hybrid_cold_telemetry, reset_hybrid_cold_telemetry, ColdExpertBank, ColdExpertGroup,
+    CpuTensorExpertBank, GgufCpuExpertBank, GgufHotExpertEvaluator, HotExpertAssignment,
+    HotExpertEvaluator, HotExpertSet, HybridColdGgufAttachment, HybridColdTelemetry,
+    HybridDispatchPlan, HybridExpertDispatch, QuantMethodExpertBank, TensorHotExpertEvaluator,
+    TokenAssignment,
+};
+pub use perf_flags::{
+    hybrid_cold_cpu_enabled, set_hybrid_cold_cpu, set_vocab_prune_eps, vocab_prune_eps,
+};
 pub mod vocab_prune;
 pub use vocab_prune::{vocab_prune_stats, VocabPruneStats};
 mod pipeline;
@@ -349,7 +375,13 @@ pub use hanzo_llm_mcp::{
 pub use hanzo_llm_mcp::{
     McpClient, McpClientConfig, McpServerConfig, McpServerSource, McpToolInfo,
 };
-pub use hanzo_quant::{export_gguf, GgufOutputType, IsqBits, IsqType, MULTI_LORA_DELIMITER};
+pub use hanzo_quant::{
+    classify_zen8_tensor, estimate_zen8_budget, estimate_zen8_budget_for_dims, export_gguf,
+    tq1_58, zen8_presets, BlockTq1_58, BlockTq1_58Super, GgufOutputType, IsqBits, IsqType,
+    Tq158Error, Zen8BudgetEstimate, Zen8ModelDims, Zen8QuantPreset, Zen8TensorFormat,
+    Zen8TensorPlacement, Zen8TensorQuantAssignment, Zen8TensorQuantRole, MULTI_LORA_DELIMITER,
+    ZEN8_4GB_VRAM_CEILING_BYTES, ZEN8_8GB_VRAM_CEILING_BYTES,
+};
 pub use hanzo_sandbox::{NetworkMode, SandboxPolicy};
 
 /// Python code execution config.

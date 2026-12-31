@@ -1,7 +1,9 @@
 //! Quantize command argument structs for UQFF and GGUF generation
 
 use clap::{Args, Subcommand, ValueEnum};
-use hanzo_engine::{AutoDeviceMapParams, IsqOrganization, ModelDType, NormalLoaderType};
+use hanzo_engine::{
+    AutoDeviceMapParams, IsqOrganization, ModelDType, NormalLoaderType, Zen8QuantPreset,
+};
 use std::path::PathBuf;
 
 /// Output container format for the quantize command.
@@ -86,6 +88,22 @@ pub enum QuantizeModelType {
         #[command(flatten)]
         output: QuantizeOutputOptions,
     },
+
+    /// Print a deterministic Zen 8 (`zen8-4gb` / `zen8-8gb`) disk + GPU VRAM budget plan without loading weights
+    #[command(name = "zen8-plan")]
+    Zen8Plan {
+        /// Zen 8 consumer-GPU preset (`zen8-4gb` or `zen8-8gb`)
+        #[arg(long, value_parser = parse_zen8_preset)]
+        preset: Zen8QuantPreset,
+
+        /// Routed MoE expert count for budget estimation (`256` standard or `512` expanded)
+        #[arg(long, default_value_t = 256)]
+        experts: u64,
+
+        /// Emit machine-readable JSON instead of human-readable text
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 /// Model source options for quantization
@@ -109,8 +127,18 @@ pub struct QuantizeModelSourceOptions {
 pub struct QuantizeQuantizationOptions {
     /// In-situ quantization level(s). Multiple values can be comma-separated or specified
     /// via repeated --isq flags (e.g., "--isq q4k,q8_0" or "--isq q4k --isq q8_0").
-    #[arg(long = "isq", required = true, value_delimiter = ',')]
+    /// Optional when `--preset` (`zen8-4gb` / `zen8-8gb`) is supplied.
+    #[arg(long = "isq", required_unless_present = "preset", value_delimiter = ',')]
     pub in_situ_quant: Vec<String>,
+
+    /// Zen 8 consumer-GPU quantization policy preset (`zen8-4gb` or `zen8-8gb`):
+    /// `TQ1_58` 5-trits/byte routed experts + `Q4_0`/`Q4_K` dense spine + zero-VRAM `token_embd`/`PLE`.
+    #[arg(long = "preset", value_parser = parse_zen8_preset)]
+    pub preset: Option<Zen8QuantPreset>,
+
+    /// Routed MoE expert count used for `--preset` budget reporting (`256` or `512`).
+    #[arg(long = "preset-experts", default_value_t = 256)]
+    pub preset_experts: u64,
 
     /// ISQ organization strategy: default or moqe
     #[arg(long)]
@@ -215,6 +243,23 @@ pub struct QuantizeDefaultOptions {
     #[arg(long = "isq", value_delimiter = ',')]
     pub in_situ_quant: Vec<String>,
 
+    /// Zen 8 consumer-GPU quantization policy preset (`zen8-4gb` or `zen8-8gb`):
+    /// `TQ1_58` 5-trits/byte routed experts + `Q4_0`/`Q4_K` dense spine + zero-VRAM `token_embd`/`PLE`.
+    #[arg(long = "preset", value_parser = parse_zen8_preset)]
+    pub preset: Option<Zen8QuantPreset>,
+
+    /// Routed MoE expert count used for `--preset` budget reporting (`256` or `512`).
+    #[arg(long = "preset-experts", default_value_t = 256)]
+    pub preset_experts: u64,
+
+    /// Print the deterministic `--preset` disk + GPU VRAM budget plan and exit without loading weights.
+    #[arg(long = "plan-only")]
+    pub plan_only: bool,
+
+    /// Emit JSON when used with `--plan-only`.
+    #[arg(long = "plan-json")]
+    pub plan_json: bool,
+
     /// ISQ organization strategy: default or moqe
     #[arg(long)]
     pub isq_organization: Option<IsqOrganization>,
@@ -285,14 +330,32 @@ pub struct QuantizeDefaultOptions {
 }
 
 impl QuantizeDefaultOptions {
-    /// Convert default options into a QuantizeModelType::Auto variant.
+    /// Convert default options into a QuantizeModelType::Auto (or Zen8Plan) variant.
     /// Returns an error if required fields are missing.
     pub fn into_quantize_model_type(self) -> anyhow::Result<QuantizeModelType> {
+        if self.plan_only {
+            let preset = self.preset.ok_or_else(|| {
+                anyhow::anyhow!("--plan-only requires --preset <zen8-4gb|zen8-8gb>")
+            })?;
+            return Ok(QuantizeModelType::Zen8Plan {
+                preset,
+                experts: self.preset_experts,
+                json: self.plan_json,
+            });
+        }
+
         let model_id = self
             .model_id
             .ok_or_else(|| anyhow::anyhow!("--model-id (-m) is required"))?;
-        if self.in_situ_quant.is_empty() {
-            return Err(anyhow::anyhow!("--isq is required"));
+        let mut in_situ_quant = self.in_situ_quant;
+        if in_situ_quant.is_empty() {
+            if let Some(preset) = self.preset {
+                in_situ_quant.push(default_isq_for_preset(preset).to_string());
+            } else {
+                return Err(anyhow::anyhow!(
+                    "--isq (or --preset <zen8-4gb|zen8-8gb>) is required"
+                ));
+            }
         }
         let output_path = self
             .output_path
@@ -305,7 +368,9 @@ impl QuantizeDefaultOptions {
                 dtype: self.dtype,
             },
             quantization: QuantizeQuantizationOptions {
-                in_situ_quant: self.in_situ_quant,
+                in_situ_quant,
+                preset: self.preset,
+                preset_experts: self.preset_experts,
                 isq_organization: self.isq_organization,
                 imatrix: self.imatrix,
                 calibration_file: self.calibration_file,
@@ -334,6 +399,14 @@ impl QuantizeDefaultOptions {
     }
 }
 
+/// Default dense-spine ISQ tag paired with a Zen 8 preset when `--isq` is not explicitly given.
+pub fn default_isq_for_preset(preset: Zen8QuantPreset) -> &'static str {
+    match preset {
+        Zen8QuantPreset::Zen8_4Gb => "q4_0",
+        Zen8QuantPreset::Zen8_8Gb => "q4k",
+    }
+}
+
 /// Get the effective QuantizeModelType, using default options if no subcommand was provided.
 /// Returns an error if no subcommand is provided and required fields are missing.
 pub fn resolve_quantize_model_type(
@@ -344,11 +417,13 @@ pub fn resolve_quantize_model_type(
         Some(mt) => mt,
         None => default_options.into_quantize_model_type()?,
     };
-    let (QuantizeModelType::Auto { model, .. }
+    if let QuantizeModelType::Auto { model, .. }
     | QuantizeModelType::Text { model, .. }
     | QuantizeModelType::Multimodal { model, .. }
-    | QuantizeModelType::Embedding { model, .. }) = &model_type;
-    super::refuse_zen(&model.model_id, "quantize")?;
+    | QuantizeModelType::Embedding { model, .. } = &model_type
+    {
+        super::refuse_zen(&model.model_id, "quantize")?;
+    }
     Ok(model_type)
 }
 
@@ -358,4 +433,92 @@ fn parse_arch(s: &str) -> Result<NormalLoaderType, String> {
 
 fn parse_dtype(s: &str) -> Result<ModelDType, String> {
     s.parse()
+}
+
+fn parse_zen8_preset(s: &str) -> Result<Zen8QuantPreset, String> {
+    s.parse()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn empty_defaults() -> QuantizeDefaultOptions {
+        QuantizeDefaultOptions {
+            model_id: None,
+            tokenizer: None,
+            dtype: ModelDType::Auto,
+            in_situ_quant: Vec::new(),
+            preset: None,
+            preset_experts: 256,
+            plan_only: false,
+            plan_json: false,
+            isq_organization: None,
+            imatrix: None,
+            calibration_file: None,
+            cpu: false,
+            device_layers: None,
+            topology: None,
+            hf_cache: None,
+            max_seq_len: AutoDeviceMapParams::DEFAULT_MAX_SEQ_LEN,
+            max_batch_size: AutoDeviceMapParams::DEFAULT_MAX_BATCH_SIZE,
+            format: OutputFormat::Uqff,
+            output_path: None,
+            no_readme: false,
+            uqff_base_model: None,
+            uqff_repo_id: None,
+            max_edge: None,
+            max_num_images: None,
+            max_image_length: None,
+        }
+    }
+
+    #[test]
+    fn plan_only_preset_resolves_without_model_or_output() {
+        let mut opts = empty_defaults();
+        opts.preset = Some(Zen8QuantPreset::Zen8_4Gb);
+        opts.preset_experts = 512;
+        opts.plan_only = true;
+        opts.plan_json = true;
+
+        let resolved = resolve_quantize_model_type(None, opts).unwrap();
+        assert!(matches!(
+            resolved,
+            QuantizeModelType::Zen8Plan {
+                preset: Zen8QuantPreset::Zen8_4Gb,
+                experts: 512,
+                json: true
+            }
+        ));
+    }
+
+    #[test]
+    fn preset_auto_populates_dense_spine_isq_when_omitted() {
+        let mut opts = empty_defaults();
+        opts.model_id = Some("/tmp/zen8-bf16".to_string());
+        opts.output_path = Some(PathBuf::from("/tmp/out"));
+        opts.preset = Some(Zen8QuantPreset::Zen8_4Gb);
+
+        let resolved = resolve_quantize_model_type(None, opts).unwrap();
+        match resolved {
+            QuantizeModelType::Auto { quantization, .. } => {
+                assert_eq!(quantization.in_situ_quant, vec!["q4_0".to_string()]);
+                assert_eq!(quantization.preset, Some(Zen8QuantPreset::Zen8_4Gb));
+            }
+            _ => panic!("expected Auto variant"),
+        }
+
+        let mut opts8 = empty_defaults();
+        opts8.model_id = Some("/tmp/zen8-bf16".to_string());
+        opts8.output_path = Some(PathBuf::from("/tmp/out"));
+        opts8.preset = Some(Zen8QuantPreset::Zen8_8Gb);
+        let resolved8 = resolve_quantize_model_type(None, opts8).unwrap();
+        match resolved8 {
+            QuantizeModelType::Auto { quantization, .. } => {
+                assert_eq!(quantization.in_situ_quant, vec!["q4k".to_string()]);
+                assert_eq!(quantization.preset, Some(Zen8QuantPreset::Zen8_8Gb));
+            }
+            _ => panic!("expected Auto variant"),
+        }
+    }
 }

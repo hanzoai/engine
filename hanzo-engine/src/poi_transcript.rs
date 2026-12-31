@@ -24,6 +24,9 @@
 
 #![allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
 use crate::poi::{self, Mat};
+use crate::poi_lowbit::{
+    lowbit_matmul_leaf, FieldMatrix, LowBitError, LowBitMatrix, LowBitPrepared,
+};
 
 /// Domain tag for a matmul leaf — keeps these commitments disjoint from any other keccak leaf.
 pub const DOMAIN_MATMUL_LEAF: &[u8] = b"hanzo/poi/matmul-leaf/v1";
@@ -121,11 +124,32 @@ pub struct Opening {
     pub proof: Vec<[u8; 32]>,
 }
 
+/// What a prover reveals to answer a challenge on a packed low-bit matmul:
+/// the committed packed operands, the claimed exact field output and inclusion proof.
+#[derive(Clone, Debug)]
+pub struct LowBitOpening {
+    pub index: usize,
+    pub a: LowBitMatrix,
+    pub b: LowBitMatrix,
+    pub c: FieldMatrix,
+    pub proof: Vec<[u8; 32]>,
+}
+
+/// One committed matmul in a [`ProofTranscript`]. Dense integer matmuls keep
+/// their existing `Opening`/`verify_opening` path; packed low-bit matmuls use
+/// [`LowBitOpening`]/[`verify_lowbit_opening`]. Both share one Merkle root and
+/// beacon-indexed challenge space, so a real forward pass can mix exact-integer
+/// and packed low-bit layers.
+enum TranscriptOp {
+    Dense(Mat, Mat, Mat),
+    LowBit { a: LowBitMatrix, b: LowBitMatrix, c: FieldMatrix },
+}
+
 /// An append-only commitment to the proof-bearing matmuls of one forward pass.
 #[derive(Default)]
 pub struct ProofTranscript {
     leaves: Vec<[u8; 32]>,
-    ops: Vec<(Mat, Mat, Mat)>,
+    ops: Vec<TranscriptOp>,
 }
 
 impl ProofTranscript {
@@ -138,17 +162,49 @@ impl ProofTranscript {
     pub fn matmul(&mut self, a: Mat, b: Mat) -> Mat {
         let c = poi::exact_matmul(&a, &b);
         self.leaves.push(matmul_leaf(&a, &b, &c));
-        self.ops.push((a, b, c.clone()));
+        self.ops.push(TranscriptOp::Dense(a, b, c.clone()));
         c
     }
 
     /// Commit a matmul whose `C` is supplied by the caller (e.g. a fast-path output the prover
     /// CLAIMS). The transcript binds whatever `C` it is given; an incorrect one is caught by the
-    /// challenger. This is the seam through which a fabricated output enters — and is provably
-    /// rejected — so we exercise it directly in the tests.
+    /// challenger. This is the seam through which a fabricated output enters and is provably
+    /// rejected, so we exercise it directly in the tests.
     pub fn commit_claimed(&mut self, a: Mat, b: Mat, c: Mat) {
         self.leaves.push(matmul_leaf(&a, &b, &c));
-        self.ops.push((a, b, c));
+        self.ops.push(TranscriptOp::Dense(a, b, c));
+    }
+
+    /// Run an eligible packed low-bit matmul on the exact `F_p` reference prover,
+    /// commit its `(A, B, C)` leaf to this transcript and return the exact field product.
+    /// Eligible formats/pairs/dims are checked by [`LowBitPrepared::prepare`].
+    pub fn lowbit_matmul(
+        &mut self,
+        a: LowBitMatrix,
+        b: LowBitMatrix,
+    ) -> Result<FieldMatrix, LowBitError> {
+        let prep = LowBitPrepared::prepare(&a, &b)?;
+        let c = prep.exact_product();
+        let leaf = lowbit_matmul_leaf(&a, &b, &c)?;
+        self.leaves.push(leaf);
+        self.ops.push(TranscriptOp::LowBit { a, b, c: c.clone() });
+        Ok(c)
+    }
+
+    /// Commit a packed low-bit matmul whose field output `c` is claimed by a
+    /// prover (for example a GPU kernel's field output). Eligibility and shape
+    /// are validated; a wrong `c` is caught when the challenger opens the leaf.
+    pub fn commit_lowbit_claimed(
+        &mut self,
+        a: LowBitMatrix,
+        b: LowBitMatrix,
+        c: FieldMatrix,
+    ) -> Result<(), LowBitError> {
+        let _ = LowBitPrepared::prepare(&a, &b)?;
+        let leaf = lowbit_matmul_leaf(&a, &b, &c)?;
+        self.leaves.push(leaf);
+        self.ops.push(TranscriptOp::LowBit { a, b, c });
+        Ok(())
     }
 
     pub fn len(&self) -> usize {
@@ -159,20 +215,46 @@ impl ProofTranscript {
         self.leaves.is_empty()
     }
 
+    /// True when the op at `index` is a packed low-bit matmul; false for a dense
+    /// integer matmul (or out-of-range, which also fails closed).
+    pub fn is_lowbit(&self, index: usize) -> bool {
+        matches!(self.ops.get(index), Some(TranscriptOp::LowBit { .. }))
+    }
+
     /// The `transcriptRoot` the prover posts on-chain.
     pub fn root(&self) -> [u8; 32] {
         merkle_root(&self.leaves)
     }
 
-    /// Open the matmul at `index` — reveal its operands and inclusion proof.
+    /// Open the dense matmul at `index`: reveal its operands and inclusion proof.
+    /// Panics if `index` is a low-bit op; use [`Self::open_lowbit`] for those.
     pub fn open(&self, index: usize) -> Opening {
-        let (a, b, c) = &self.ops[index];
-        Opening {
-            index,
-            a: a.clone(),
-            b: b.clone(),
-            c: c.clone(),
-            proof: merkle_proof(&self.leaves, index),
+        match &self.ops[index] {
+            TranscriptOp::Dense(a, b, c) => Opening {
+                index,
+                a: a.clone(),
+                b: b.clone(),
+                c: c.clone(),
+                proof: merkle_proof(&self.leaves, index),
+            },
+            TranscriptOp::LowBit { .. } => {
+                panic!("op {index} is a packed low-bit matmul; use open_lowbit")
+            }
+        }
+    }
+
+    /// Open the packed low-bit matmul at `index`; returns `None` when the index
+    /// is out of range or names a dense integer op.
+    pub fn open_lowbit(&self, index: usize) -> Option<LowBitOpening> {
+        match self.ops.get(index)? {
+            TranscriptOp::LowBit { a, b, c } => Some(LowBitOpening {
+                index,
+                a: a.clone(),
+                b: b.clone(),
+                c: c.clone(),
+                proof: merkle_proof(&self.leaves, index),
+            }),
+            TranscriptOp::Dense(..) => None,
         }
     }
 }
@@ -208,10 +290,40 @@ pub fn verify_opening(root: &[u8; 32], beacon: &[u8], op: &Opening, k: usize) ->
     if !merkle_verify(leaf, *root, op.index, &op.proof) {
         return false;
     }
-    // (2) correctness: Freivalds C == A·B with prover-unpredictable, beacon-bound challenges.
+    // (2) correctness: Freivalds C == A*B with prover-unpredictable, beacon-bound challenges.
     let seed = opening_seed(beacon, root, op.index);
     let challenges = poi::derive_challenges_keccak(&seed, op.b.cols, k);
     poi::freivalds_verify_multi(&op.a, &op.b, &op.c, &challenges)
+}
+
+/// THE LOW-BIT CHALLENGER. Given the committed transcript root, a beacon and
+/// the prover's packed low-bit opening, accept iff (1) the revealed packed
+/// operands + claimed field output hash to the committed leaf at `op.index` and
+/// (2) the exact `F_p` Freivalds check passes with the beacon-bound per-opening
+/// seed. A fabricated output fails (2); a swapped-in output/operand fails (1);
+/// malformed or ineligible packed data fails closed.
+pub fn verify_lowbit_opening(
+    root: &[u8; 32],
+    beacon: &[u8],
+    op: &LowBitOpening,
+    k: usize,
+) -> bool {
+    let leaf = match lowbit_matmul_leaf(&op.a, &op.b, &op.c) {
+        Ok(leaf) => leaf,
+        Err(_) => return false,
+    };
+    if !merkle_verify(leaf, *root, op.index, &op.proof) {
+        return false;
+    }
+    let seed = opening_seed(beacon, root, op.index);
+    let prep = match LowBitPrepared::prepare(&op.a, &op.b) {
+        Ok(prep) => prep,
+        Err(_) => return false,
+    };
+    match prep.verify(&op.c, &seed, k) {
+        Ok(ok) => ok,
+        Err(_) => false,
+    }
 }
 
 #[cfg(test)]

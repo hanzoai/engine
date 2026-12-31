@@ -72,7 +72,19 @@ pub trait BucketingManager<Backer: FcfsBacker>: Send + Sync {
 // Bucket by that metric for images because if we are not a prompt, then this doesn't apply
 type BucketKey = (usize, bool, usize);
 
-struct FixedBucketingManager;
+const EMBEDDING_BUCKET_WIDTH: usize = 16;
+const MAX_PADDED_LENGTH: usize = 64;
+
+#[derive(Clone, Copy)]
+struct PaddedBatches {
+    limit: usize,
+    pad_token: u32,
+}
+
+#[derive(Default)]
+struct FixedBucketingManager {
+    padding: Option<PaddedBatches>,
+}
 
 impl<Backer: FcfsBacker> BucketingManager<Backer> for FixedBucketingManager {
     /// Move the sequences into buckets, and run the ones with the shortest lengths.
@@ -88,7 +100,16 @@ impl<Backer: FcfsBacker> BucketingManager<Backer> for FixedBucketingManager {
         let mut seq_buckets: HashMap<BucketKey, Vec<Sequence>> = HashMap::new();
         let mut seq_priorities: HashMap<BucketKey, f64> = HashMap::new();
         for seq in running {
-            let len = seq.len();
+            let mut len = seq.len();
+            if let Some(PaddedBatches { pad_token, .. }) = self.padding {
+                // An all-PAD prompt has no visible key, so it would attend the appended padding.
+                if len <= MAX_PADDED_LENGTH
+                    && seq.is_prompt()
+                    && seq.get_toks().iter().any(|&t| t != pad_token)
+                {
+                    len = len.next_multiple_of(EMBEDDING_BUCKET_WIDTH);
+                }
+            }
             match seq_buckets.get_mut(&(
                 len,
                 seq.images().is_some() && seq.is_prompt(),
@@ -128,7 +149,7 @@ impl<Backer: FcfsBacker> BucketingManager<Backer> for FixedBucketingManager {
                 }
             }
         }
-        let running = if seq_buckets.len() <= 1 {
+        let mut running = if seq_buckets.len() <= 1 {
             // Full steam ahead or have everything
             seq_buckets
                 .into_values()
@@ -166,6 +187,15 @@ impl<Backer: FcfsBacker> BucketingManager<Backer> for FixedBucketingManager {
             // Know min_seqs.len < running.len() <= max
             highest_priority_seqs
         };
+        // `running` holds a single length bucket here, so trimming it cannot mix
+        // lengths; the rest wait for the next pass.
+        if let Some(PaddedBatches { limit, .. }) = self.padding {
+            if running.len() > limit {
+                for seq in running.drain(limit..) {
+                    waiting.add(seq);
+                }
+            }
+        }
         BucketedSeqs { running, waiting }
     }
 }
@@ -180,7 +210,7 @@ pub struct DefaultScheduler<Backer: FcfsBacker> {
 impl<Backer: FcfsBacker> DefaultScheduler<Backer> {
     pub fn new(method: DefaultSchedulerMethod) -> Self {
         let bucketing_manager: Box<dyn BucketingManager<_>> = match method {
-            DefaultSchedulerMethod::Fixed(_) => Box::new(FixedBucketingManager),
+            DefaultSchedulerMethod::Fixed(_) => Box::new(FixedBucketingManager::default()),
         };
         Self {
             running: Vec::new(),
@@ -317,6 +347,16 @@ impl<Backer: FcfsBacker> DefaultScheduler<Backer> {
 }
 
 impl Scheduler for DefaultScheduler<VecDeque<Sequence>> {
+    fn enable_embedding_padding(&mut self, pad_token: u32) {
+        let DefaultSchedulerMethod::Fixed(limit) = self.method;
+        self.bucketing_manager = Box::new(FixedBucketingManager {
+            padding: Some(PaddedBatches {
+                limit: limit.get(),
+                pad_token,
+            }),
+        });
+    }
+
     fn schedule(&mut self, logger: &IntervalLogger) -> SchedulerOutput<'_> {
         SchedulerOutput::DefaultScheduler {
             output: self.schedule(logger),
@@ -414,6 +454,44 @@ mod tests {
             false,
             vec![],
         )
+    }
+
+    #[test]
+    fn padded_embedding_batches_are_opt_in_and_bounded() {
+        let logger = IntervalLogger::new(std::time::Duration::from_secs(60), None);
+        for (padding, expected) in [(false, 1), (true, 2)] {
+            let mut sched = DefaultScheduler::<VecDeque<Sequence>>::new(
+                DefaultSchedulerMethod::Fixed(NonZeroUsize::new(2).unwrap()),
+            );
+            if padding {
+                sched.enable_embedding_padding(0);
+            }
+            for (i, len) in [3, 9, 15, 373].into_iter().enumerate() {
+                sched.add_seq(make_seq(i, len));
+            }
+            let batch = sched.schedule(&logger);
+            assert_eq!(batch.prompt.len(), expected);
+            assert!(batch
+                .prompt
+                .iter()
+                .all(|s| s.len() <= EMBEDDING_BUCKET_WIDTH));
+            assert_eq!(sched.waiting_len(), 4 - expected);
+        }
+    }
+
+    #[test]
+    fn all_pad_prompts_keep_exact_length_buckets() {
+        let logger = IntervalLogger::new(std::time::Duration::from_secs(60), None);
+        let mut sched = DefaultScheduler::<VecDeque<Sequence>>::new(DefaultSchedulerMethod::Fixed(
+            NonZeroUsize::new(4).unwrap(),
+        ));
+        sched.enable_embedding_padding(0);
+        // `make_seq` yields tokens `0..len`, so length one is all PAD.
+        sched.add_seq(make_seq(0, 1));
+        sched.add_seq(make_seq(1, 2));
+        let batch = sched.schedule(&logger);
+        assert_eq!(batch.prompt.len(), 1);
+        assert_eq!(sched.waiting_len(), 1);
     }
 
     #[test]

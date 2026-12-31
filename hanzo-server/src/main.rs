@@ -5,7 +5,6 @@ use hanzo_engine::{
     TokenSource,
 };
 use rust_mcp_sdk::schema::LATEST_PROTOCOL_VERSION;
-use std::collections::HashMap;
 use std::path::PathBuf;
 use tokio::join;
 use tracing::{error, info, warn};
@@ -15,8 +14,7 @@ use hanzo_server_core::{
     defaults::Defaults,
     router::RouterBuilder,
     server::{
-        configure_paged_attn_from_flags, defaults, get_search_embedding_model, ModelConfig,
-        ServerBuilder,
+        configure_paged_attn_from_flags, defaults, get_search_embedding_model, ServerBuilder,
     },
 };
 
@@ -152,9 +150,17 @@ struct Args {
     #[arg(long = "mem-budget", value_parser = parse_mem_budget)]
     mem_budget: Option<u64>,
 
-    /// Stream routed MoE expert banks from disk through a bounded LRU cache (auto-enabled by `--mem-budget`).
+    /// Stream routed MoE expert banks from disk through a bounded cache (auto-enabled by `--mem-budget`).
     #[arg(long = "stream-experts", default_value_t = false)]
     stream_experts: bool,
+
+    /// Eviction/admission policy for streamed MoE expert caches (`w-tinylfu` [default] or `lru`).
+    #[arg(long = "expert-cache-policy", default_value = "w-tinylfu")]
+    expert_cache_policy: hanzo_engine::ExpertCachePolicy,
+
+    /// Disable cross-layer `L+1` predictive router lookahead prefetching when streaming experts.
+    #[arg(long = "no-expert-prefetch", default_value_t = false)]
+    no_expert_prefetch: bool,
 
     /// Bypass OS file page cache (`F_NOCACHE` / `MADV_DONTNEED`) for deterministic low-RAM runs & benchmarks.
     #[arg(long = "no-page-cache", default_value_t = false)]
@@ -163,6 +169,11 @@ struct Args {
     /// Dynamically shrink/grow SSD expert LRU cache under live OS RAM pressure (consumer APUs).
     #[arg(long = "adaptive-memory", default_value_t = false)]
     adaptive_memory: bool,
+
+    /// Execute cold (non-VRAM-resident) MoE experts directly on CPU/mmap with DFlash batched
+    /// cross-token deduplication, transferring only `[m, hidden]` outputs over PCIe.
+    #[arg(long = "hybrid-cold-cpu", default_value_t = false)]
+    hybrid_cold_cpu: bool,
 
     /// Cauchy-Schwarz bucketed vocabulary head tolerance (`0` = lossless exact greedy/top-k;
     /// `0 < eps <= 0.5` = certified TV-bounded softmax `TV(p_approx, p_exact) <= eps`).
@@ -187,8 +198,9 @@ struct Args {
     #[arg(long)]
     mcp_port: Option<u16>,
 
-    /// Optional native ZAP bind address (e.g. `127.0.0.1:9999`), dispatching directly in-process.
-    /// Env fallback: `HANZO_ZAP_ADDR`.
+    /// Optional Pure-PQ native binary ZAP bind address (e.g. `0.0.0.0:36901`, or `off` to disable).
+    /// Defaults to `0.0.0.0:36901` when Pure-PQ mTLS certs exist (`HANZO_PQ_TLS_DIR` / `ZAP_TLS_DIR` /
+    /// `/etc/hanzo/pq-zap-tls`). Env fallback: `HANZO_ZAP_ADDR`.
     #[arg(long)]
     zap_addr: Option<String>,
 
@@ -349,28 +361,11 @@ fn validate_mcp_config(config: &McpClientConfig) -> Result<()> {
     Ok(())
 }
 
-/// Configuration for a single model in a multi-model setup (parsing format)
-#[derive(Clone, serde::Deserialize)]
-struct ModelConfigParsed {
-    /// Model selector
-    #[serde(flatten)]
-    model: ModelSelected,
-    /// Optional alias used as the API model ID
-    alias: Option<String>,
-    /// Model-specific chat template
-    chat_template: Option<String>,
-    /// Model-specific JINJA template
-    jinja_explicit: Option<String>,
-    /// Model-specific device layers
-    num_device_layers: Option<Vec<String>>,
-    /// Model-specific in-situ quantization
-    in_situ_quant: Option<String>,
-    /// Hugging Face revision to load (a commit pins the weights); `main` when unset
-    revision: Option<String>,
-}
-
-/// Load multi-model configuration from file
-fn load_multi_model_config(config_path: &str) -> Result<Vec<ModelConfig>> {
+/// Load multi-model configuration from file (supports legacy array, legacy map, and new object
+/// schema with top-level `ple_bank` + `models`).
+fn load_multi_model_config(
+    config_path: &str,
+) -> Result<hanzo_server_core::server::MultiModelConfig> {
     let config_content = std::fs::read_to_string(config_path).map_err(|e| {
         anyhow::anyhow!(
             "Failed to read multi-model config file {}: {}",
@@ -379,33 +374,17 @@ fn load_multi_model_config(config_path: &str) -> Result<Vec<ModelConfig>> {
         )
     })?;
 
-    let configs_parsed: HashMap<String, ModelConfigParsed> = serde_json::from_str(&config_content)
-        .map_err(|e| anyhow::anyhow!("Failed to parse multi-model config: {}", e))?;
-
-    if configs_parsed.is_empty() {
-        anyhow::bail!("Multi-model configuration file is empty");
-    }
-
-    let mut configs = Vec::new();
-    for (model_id, parsed_config) in configs_parsed {
-        let config = ModelConfig {
-            model_id,
-            alias: parsed_config.alias,
-            model: parsed_config.model,
-            chat_template: parsed_config.chat_template,
-            jinja_explicit: parsed_config.jinja_explicit,
-            num_device_layers: parsed_config.num_device_layers,
-            in_situ_quant: parsed_config.in_situ_quant,
-            revision: parsed_config.revision,
-        };
-        configs.push(config);
-    }
-
+    let multi = hanzo_server_core::server::parse_multi_model_config_json(&config_content)?;
     info!(
-        "Loaded multi-model configuration with {} models",
-        configs.len()
+        "Loaded multi-model configuration with {} models{}",
+        multi.models.len(),
+        if multi.ple_bank.is_some() {
+            " + shared PLE bank"
+        } else {
+            ""
+        }
     );
-    Ok(configs)
+    Ok(multi)
 }
 
 #[tokio::main]
@@ -427,8 +406,14 @@ async fn main() -> Result<()> {
     if let Some(bytes) = args.mem_budget {
         hanzo_ml::quantized::expert_stream::set_budget_bytes(Some(bytes));
         hanzo_ml::quantized::expert_stream::set_enabled(true);
+        hanzo_engine::set_expert_cache_budget_bytes(Some(bytes));
     } else if args.stream_experts {
         hanzo_ml::quantized::expert_stream::set_enabled(true);
+    }
+    hanzo_engine::set_expert_cache_policy(args.expert_cache_policy);
+    hanzo_engine::set_expert_prefetch_enabled(!args.no_expert_prefetch);
+    if args.hybrid_cold_cpu {
+        hanzo_engine::set_hybrid_cold_cpu(true);
     }
     hanzo_engine::set_vocab_prune_eps(args.vocab_prune_eps);
 
@@ -450,7 +435,7 @@ async fn main() -> Result<()> {
                 anyhow::bail!("--served-model-name names one model; a multi-model config names each with its model_id");
             }
             // Multi-model mode
-            let model_configs = load_multi_model_config(&config)?;
+            let multi_config = load_multi_model_config(&config)?;
 
             let mut builder = ServerBuilder::new()
                 .with_max_seqs(args.max_seqs)
@@ -464,15 +449,16 @@ async fn main() -> Result<()> {
                 .with_seed_optional(args.seed)
                 .with_log_optional(args.log)
                 .with_mcp_config_optional(mcp_config)
-                .with_paged_attn_cache_type(args.cache_type.unwrap_or_default());
+                .with_paged_attn_cache_type(args.cache_type.unwrap_or_default())
+                .with_ple_bank_optional(multi_config.ple_bank);
 
             // Add models to builder
-            for config in model_configs {
+            for config in multi_config.models {
                 builder = builder.add_model_config(config);
             }
 
             // Set default model if specified
-            if let Some(default_id) = default_model_id {
+            if let Some(default_id) = default_model_id.or(multi_config.default_model_id) {
                 builder = builder.with_default_model_id(default_id);
             }
 
@@ -601,24 +587,26 @@ async fn main() -> Result<()> {
             .build()
             .await?;
 
-        let zap_bind = args
-            .zap_addr
-            .clone()
-            .or_else(|| std::env::var("HANZO_ZAP_ADDR").ok())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        if let Some(zap_addr) = zap_bind {
-            let zap_app = app.clone();
-            tokio::spawn(async move {
-                if let Err(e) = zap_server::start_zap_server(&zap_addr, zap_app).await {
-                    error!("Engine ZAP server error: {e}");
+        let zap_cfg = zap_server::EngineZapConfig::from_cli_and_env(args.zap_addr.as_deref())
+            .map_err(anyhow::Error::msg)?;
+        let zap_handle = if let Some(cfg) = zap_cfg {
+            let explicit = cfg.explicit;
+            match zap_server::EngineZapServer::serve(cfg, app.clone()).await {
+                Ok(h) => Some(h),
+                Err(e) if explicit => return Err(anyhow::Error::msg(e)),
+                Err(e) => {
+                    warn!("Auto-enabled Pure-PQ ZAP listener skipped: {e}");
+                    None
                 }
-            });
-        }
+            }
+        } else {
+            None
+        };
 
         info!("OpenAI-compatible server listening on http://{ip}:{port}.");
 
         tokio::spawn(async move {
+            let _zap_guard = zap_handle;
             if let Err(e) = axum::serve(listener, app).await {
                 eprintln!("OpenAI server error: {e}");
             }
@@ -653,11 +641,23 @@ fn parse_low_mem(
 
 fn parse_mem_budget(raw: &str) -> std::result::Result<u64, String> {
     let s = raw.trim().to_ascii_uppercase();
-    let (num_str, mult): (&str, f64) = if let Some(v) = s.strip_suffix("GIB").or_else(|| s.strip_suffix("GB")).or_else(|| s.strip_suffix('G')) {
+    let (num_str, mult): (&str, f64) = if let Some(v) = s
+        .strip_suffix("GIB")
+        .or_else(|| s.strip_suffix("GB"))
+        .or_else(|| s.strip_suffix('G'))
+    {
         (v, 1024.0 * 1024.0 * 1024.0)
-    } else if let Some(v) = s.strip_suffix("MIB").or_else(|| s.strip_suffix("MB")).or_else(|| s.strip_suffix('M')) {
+    } else if let Some(v) = s
+        .strip_suffix("MIB")
+        .or_else(|| s.strip_suffix("MB"))
+        .or_else(|| s.strip_suffix('M'))
+    {
         (v, 1024.0 * 1024.0)
-    } else if let Some(v) = s.strip_suffix("KIB").or_else(|| s.strip_suffix("KB")).or_else(|| s.strip_suffix('K')) {
+    } else if let Some(v) = s
+        .strip_suffix("KIB")
+        .or_else(|| s.strip_suffix("KB"))
+        .or_else(|| s.strip_suffix('K'))
+    {
         (v, 1024.0)
     } else if let Some(v) = s.strip_suffix('B') {
         (v, 1.0)

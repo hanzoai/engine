@@ -811,13 +811,57 @@ fn parse_linux_proc_stat_comm_and_ppid(stat: &str) -> Option<(&str, u32)> {
     Some((comm, ppid))
 }
 
-#[cfg(any(target_os = "linux", test))]
 fn is_hanzod_comm(comm: &str) -> bool {
     matches!(
         comm,
         "hanzod" | "hanzo-daemon" | "hanzo-node" | "luxd" | "zood"
     ) || comm.starts_with("hanzod-")
         || comm.starts_with("hanzod.")
+}
+
+/// Whether hanzod serves its models from this process: hanzod itself, or the engine it started.
+/// It gives that engine its memory ledger or a name; the commands it runs for others get neither.
+pub fn is_hanzods() -> bool {
+    let engine = ["HANZO_MEMORY_ADMISSION_PATH", "HANZO_ENGINE_ID"]
+        .iter()
+        .any(|key| std::env::var_os(key).is_some());
+    is_hanzods_with(std::process::id(), engine, name_and_parent)
+}
+
+/// `who` names a process and its parent.
+fn is_hanzods_with(pid: u32, engine: bool, who: impl Fn(u32) -> Option<(String, u32)>) -> bool {
+    let Some((name, parent)) = who(pid) else {
+        return false;
+    };
+    is_hanzod_comm(&name) || (engine && who(parent).is_some_and(|(name, _)| is_hanzod_comm(&name)))
+}
+
+#[cfg(target_os = "linux")]
+fn name_and_parent(pid: u32) -> Option<(String, u32)> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    parse_linux_proc_stat_comm_and_ppid(&stat).map(|(name, parent)| (name.to_owned(), parent))
+}
+
+#[cfg(target_os = "macos")]
+fn name_and_parent(pid: u32) -> Option<(String, u32)> {
+    // SAFETY: the kernel fills at most `size` bytes of a zeroed plain struct, and its name ends
+    // in a NUL.
+    unsafe {
+        let mut info: libc::proc_bsdinfo = std::mem::zeroed();
+        let size = std::mem::size_of_val(&info) as libc::c_int;
+        let into = std::ptr::addr_of_mut!(info).cast();
+        if libc::proc_pidinfo(pid as _, libc::PROC_PIDTBSDINFO, 0, into, size) != size {
+            return None;
+        }
+        let name = std::ffi::CStr::from_ptr(info.pbi_comm.as_ptr());
+        Some((name.to_string_lossy().into_owned(), info.pbi_ppid))
+    }
+}
+
+/// Elsewhere hanzod is not told apart from other parents.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn name_and_parent(_: u32) -> Option<(String, u32)> {
+    None
 }
 
 fn resolve_admission_job_hint_from(
@@ -2258,6 +2302,48 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir.join("memory-admission.json")
+    }
+
+    #[test]
+    fn hanzod_serves_from_itself_and_the_engine_it_started() {
+        // 1 init, 2 hanzod, 3 what hanzod started, 4 what that started, 5 a login shell, 6 what
+        // was typed there.
+        let who = |pid: u32| {
+            [
+                (1, "systemd", 0),
+                (2, "hanzod", 1),
+                (3, "hanzo-engine", 2),
+                (4, "hanzo-engine", 3),
+                (5, "zsh", 1),
+                (6, "hanzo-engine", 5),
+            ]
+            .iter()
+            .find(|(p, ..)| *p == pid)
+            .map(|(_, name, parent)| (name.to_string(), *parent))
+        };
+        for (pid, engine, expected) in [
+            (2, false, true),
+            (3, true, true),
+            // A command hanzod runs for somebody.
+            (3, false, false),
+            (4, true, false),
+            (6, true, false),
+            (7, true, false),
+        ] {
+            assert_eq!(
+                is_hanzods_with(pid, engine, who),
+                expected,
+                "{pid} engine={engine}"
+            );
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_process_has_a_name_and_a_parent() {
+        let (name, parent) = name_and_parent(std::process::id()).unwrap();
+        assert!(!name.is_empty());
+        assert_eq!(parent, std::os::unix::process::parent_id());
     }
 
     #[test]

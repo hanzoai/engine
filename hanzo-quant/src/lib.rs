@@ -17,6 +17,7 @@ use pertensor_fp8::pertensor_fp8_linear_b;
 #[cfg(feature = "metal")]
 pub mod metal_kernels;
 
+pub mod affine4;
 mod afq;
 mod bitsandbytes;
 pub mod blockwise_fp8;
@@ -54,11 +55,13 @@ pub mod rocm_dispatch;
 pub mod rotary;
 pub mod safetensors;
 mod scalar_fp8;
+pub mod tq1_58;
 pub mod trellis;
 mod unquantized;
 mod utils;
 mod vector_fp8;
 pub mod vulkan;
+pub mod zen8_presets;
 
 pub use gguf_export::{export_gguf, GgufOutputType};
 use gptq::gptq_linear;
@@ -143,11 +146,28 @@ pub use rocm_dispatch::{
     select_rocm_plan, select_rocm_plan_current, RocmArch, RocmCompiledKernels, RocmGpuCaps,
     RocmKernelPlan, RocmQuantOp,
 };
+pub use tq1_58::{
+    blocks_from_bytes as tq1_58_blocks_from_bytes, blocks_to_bytes as tq1_58_blocks_to_bytes,
+    dequantize_row_tq1_58, dequantize_row_tq1_58_super, matvec_tq1_58_f32, matvec_tq1_58_f32_par,
+    matvec_tq1_58_super_f32, matvec_tq1_58_super_f32_par, pack_1_trit, pack_2_trits, pack_5_trits,
+    quantize_row_tq1_58, quantize_row_tq1_58_super,
+    super_blocks_from_bytes as tq1_58_super_blocks_from_bytes,
+    super_blocks_to_bytes as tq1_58_super_blocks_to_bytes, unpack_1_trit, unpack_2_trits,
+    unpack_5_trits, vec_dot_tq1_58_f32, vec_dot_tq1_58_super_f32, BlockTq1_58, BlockTq1_58Super,
+    Tq158Error, BLOCK_TQ1_58_BYTES, BLOCK_TQ1_58_SUPER_BYTES, MAX_PACKED_TRIT5, QK_TQ1_58,
+    QK_TQ1_58_SUPER, TQ1_58_BPW, TQ1_58_SUPER_BPW, TRIT5_F32_LUT, TRIT5_I8_LUT,
+};
 pub use trellis::{
     OqhModuleRecipe, OqhResolvedModule, TrellisBits, TrellisConfig, TrellisLayer,
     TrellisQuantizedTensor,
 };
 pub use unquantized::UnquantLinear;
+pub use zen8_presets::{
+    classify_zen8_tensor, estimate_zen8_budget, estimate_zen8_budget_for_dims,
+    TensorPlacement as Zen8TensorPlacement, TensorQuantAssignment as Zen8TensorQuantAssignment,
+    TensorQuantRole as Zen8TensorQuantRole, Zen8BudgetEstimate, Zen8ModelDims, Zen8QuantPreset,
+    Zen8TensorFormat, ZEN8_4GB_VRAM_CEILING_BYTES, ZEN8_8GB_VRAM_CEILING_BYTES,
+};
 pub use utils::flash_attn_sinks_metal;
 pub use utils::flash_attn_sinks_varlen_metal;
 #[cfg(feature = "cuda")]

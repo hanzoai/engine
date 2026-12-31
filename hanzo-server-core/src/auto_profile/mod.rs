@@ -175,6 +175,42 @@ pub struct SpeculativeEncodingStatus {
     pub chunked_wy_gdn: bool,
 }
 
+/// Low-VRAM discrete-GPU serving budget (`<= 8.5 GiB` -> `gpu8g` `<= 7.25 GiB` cap;
+/// `<= 4.5 GiB` -> `gpu4g` `<= 3.50 GiB` cap) auto-attached to [`AutoHardwareProfile`].
+///
+/// Guarantees Layer-2 PLE + `.plebank` = `0 B` GPU VRAM (100% NVMe SSD `mmap`), host-offloaded
+/// `token_embd.weight`, Q4 KV cache, bounded concurrency, and a capped GPU hot-expert LRU cache
+/// with zero user flags required.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LowVramGpuSummary {
+    pub tier: String,
+    pub detected_vram_mib: u64,
+    pub vram_cap_mib: u64,
+    pub embed_on_host: bool,
+    pub ple_vram_bytes: u64,
+    pub hot_expert_cache_mib: u64,
+    pub recommended_pa_context_len: usize,
+    pub recommended_pa_memory_mb: usize,
+    pub recommended_max_seqs: usize,
+}
+
+impl LowVramGpuSummary {
+    pub fn from_plan(plan: &hanzo_engine::Zen8VramPlan) -> Self {
+        const MIB: u64 = 1024 * 1024;
+        Self {
+            tier: plan.tier.slug().to_string(),
+            detected_vram_mib: plan.discrete_vram_bytes / MIB,
+            vram_cap_mib: plan.vram_cap_bytes / MIB,
+            embed_on_host: plan.embed_on_host,
+            ple_vram_bytes: plan.ple_vram_bytes,
+            hot_expert_cache_mib: plan.hot_expert_cache_vram_bytes / MIB,
+            recommended_pa_context_len: plan.pa_context_len,
+            recommended_pa_memory_mb: plan.pa_memory_mb,
+            recommended_max_seqs: plan.max_seqs,
+        }
+    }
+}
+
 /// Resolved zero-env-var hardware optimization profile for the active device/platform.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AutoHardwareProfile {
@@ -196,6 +232,8 @@ pub struct AutoHardwareProfile {
     pub rocm: Option<RocmHardwareSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wgpu: Option<WgpuHardwareSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub low_vram_gpu: Option<LowVramGpuSummary>,
 }
 
 /// Default long-context LSA activation threshold (tokens) when auto-enabled.
@@ -350,39 +388,130 @@ impl AutoHardwareProfile {
 
     /// Detect the optimal hardware profile for a concrete runtime [`Device`].
     pub fn detect_for_device(device: &Device) -> Self {
-        if device.is_rocm() {
+        let mut profile = if device.is_rocm() {
             if let Some(info) = hanzo_engine::rocm_device_info(device) {
-                return Self::for_rocm_device(&info);
+                Self::for_rocm_device(&info)
+            } else {
+                Self::for_backend("rocm", None, cfg!(target_os = "ios"))
             }
-        }
-        if device.is_vulkan() {
+        } else if device.is_vulkan() {
             if let Some(info) = hanzo_engine::vulkan_device_info(device) {
-                return Self::for_vulkan_device(&info);
+                Self::for_vulkan_device(&info)
+            } else {
+                Self::for_backend("vulkan", None, cfg!(target_os = "ios"))
             }
+        } else {
+            #[cfg(feature = "wgpu")]
+            if let Device::Wgpu(dev) = device {
+                let info = dev.adapter_info();
+                let mem = hanzo_engine::MemoryUsage.query(device).ok();
+                let total_mem_bytes = mem.map(|m| m.total()).unwrap_or(0);
+                let is_unified = mem
+                    .map(|m| m.is_unified())
+                    .unwrap_or_else(|| dev.is_integrated());
+                let mut p = classify_wgpu_profile(
+                    &info.name,
+                    &info.backend,
+                    total_mem_bytes,
+                    is_unified,
+                    dev.supports_shader_f16(),
+                );
+                if let Some(cap) = hanzo_engine::vram_budget_bytes() {
+                    p.apply_explicit_vram_budget(cap);
+                }
+                return p;
+            }
+            let backend = Self::backend_name(device);
+            let sm_cap = hanzo_engine::cuda_device_compute_cap(device).or_else(|| {
+                std::env::var("CUDA_COMPUTE_CAP")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<u32>().ok())
+            });
+            let mut p = Self::for_backend(backend, sm_cap, cfg!(target_os = "ios"));
+            if !device.is_cpu() && !device.is_metal() {
+                if let Ok(mem) = hanzo_engine::MemoryUsage.query(device) {
+                    if !mem.is_unified() && mem.total() > 0 {
+                        p.apply_discrete_vram_tier(mem.total() as u64, false);
+                    }
+                }
+            }
+            p
+        };
+        if let Some(cap) = hanzo_engine::vram_budget_bytes() {
+            profile.apply_explicit_vram_budget(cap);
         }
-        #[cfg(feature = "wgpu")]
-        if let Device::Wgpu(dev) = device {
-            let info = dev.adapter_info();
-            let mem = hanzo_engine::MemoryUsage.query(device).ok();
-            let total_mem_bytes = mem.map(|m| m.total()).unwrap_or(0);
-            let is_unified = mem
-                .map(|m| m.is_unified())
-                .unwrap_or_else(|| dev.is_integrated());
-            return classify_wgpu_profile(
-                &info.name,
-                &info.backend,
-                total_mem_bytes,
-                is_unified,
-                dev.supports_shader_f16(),
-            );
+        profile
+    }
+
+    /// Apply automatic low-VRAM discrete-GPU Zen 8 budget planning (`<= 4.5 GiB` -> `gpu4g`
+    /// `<= 3.50 GiB` cap; `4.5 < VRAM <= 8.5 GiB` -> `gpu8g` `<= 7.25 GiB` cap; `> 8.5 GiB` ->
+    /// `FullVram` with zero changes). Never triggers on unified memory or CPU.
+    pub fn apply_discrete_vram_tier(&mut self, total_vram_bytes: u64, is_unified: bool) {
+        if is_unified || total_vram_bytes == 0 {
+            return;
         }
-        let backend = Self::backend_name(device);
-        let sm_cap = hanzo_engine::cuda_device_compute_cap(device).or_else(|| {
-            std::env::var("CUDA_COMPUTE_CAP")
-                .ok()
-                .and_then(|v| v.trim().parse::<u32>().ok())
-        });
-        Self::for_backend(backend, sm_cap, cfg!(target_os = "ios"))
+        let tier = hanzo_engine::GpuVramTier::from_discrete_vram_bytes(total_vram_bytes);
+        if !tier.is_low_vram() {
+            return;
+        }
+        let spec = match tier {
+            hanzo_engine::GpuVramTier::Gpu4g => {
+                hanzo_engine::Zen8ArchSpec::zen8_compact_4gb(256, 16 * hanzo_engine::zen8_vram_budget::GIB)
+            }
+            hanzo_engine::GpuVramTier::Gpu8g | hanzo_engine::GpuVramTier::FullVram => {
+                hanzo_engine::Zen8ArchSpec::zen8_256_ptq1(16 * hanzo_engine::zen8_vram_budget::GIB)
+            }
+        };
+        let plan = hanzo_engine::plan_zen8_vram_budget(&spec, total_vram_bytes, None);
+        self.apply_low_vram_plan(&plan);
+    }
+
+    /// Apply an explicit VRAM budget cap (from `--vram-budget-gb`, `--zen8-8gb`, `--zen8-4gb`,
+    /// or `--low-mem 8gb|4gb`).
+    pub fn apply_explicit_vram_budget(&mut self, vram_cap_bytes: u64) {
+        if vram_cap_bytes == 0 {
+            return;
+        }
+        let tier = hanzo_engine::GpuVramTier::from_vram_budget_bytes(vram_cap_bytes);
+        if !tier.is_low_vram() {
+            return;
+        }
+        let spec = match tier {
+            hanzo_engine::GpuVramTier::Gpu4g => {
+                hanzo_engine::Zen8ArchSpec::zen8_compact_4gb(256, 16 * hanzo_engine::zen8_vram_budget::GIB)
+            }
+            hanzo_engine::GpuVramTier::Gpu8g | hanzo_engine::GpuVramTier::FullVram => {
+                hanzo_engine::Zen8ArchSpec::zen8_256_ptq1(16 * hanzo_engine::zen8_vram_budget::GIB)
+            }
+        };
+        let plan = hanzo_engine::plan_zen8_vram_budget(
+            &spec,
+            tier.nominal_card_vram_bytes().max(vram_cap_bytes),
+            Some(vram_cap_bytes),
+        );
+        self.apply_low_vram_plan(&plan);
+    }
+
+    fn apply_low_vram_plan(&mut self, plan: &hanzo_engine::Zen8VramPlan) {
+        if !plan.tier.is_low_vram() {
+            return;
+        }
+        self.kv_cache_dtype = "Q4".to_string();
+        self.recommended_max_seqs = self.recommended_max_seqs.min(plan.max_seqs).max(1);
+        self.dflash_auto_discover = false;
+        self.low_vram_gpu = Some(LowVramGpuSummary::from_plan(plan));
+    }
+
+    /// Convenience deterministic constructor for discrete CUDA/ROCm/Vulkan/wgpu GPUs with known
+    /// physical VRAM bytes (unit-tested for 4 GB, 8 GB, 12 GB, 16 GB, 24 GB, and 128 GB cards).
+    pub fn for_discrete_gpu(
+        backend: &str,
+        cuda_sm_cap: Option<u32>,
+        total_vram_bytes: u64,
+    ) -> Self {
+        let mut profile = Self::for_backend(backend, cuda_sm_cap, false);
+        profile.apply_discrete_vram_tier(total_vram_bytes, false);
+        profile
     }
 
     /// Build a tuned `wgpu` (DX12 / Xbox Series X|S Dev Mode / Vulkan / Metal / WebGPU) hardware
@@ -400,7 +529,7 @@ impl AutoHardwareProfile {
         );
         let sparse_kv_tier = SparseKvTierProfile::from_config(&sparse_cfg);
 
-        Self {
+        let mut profile = Self {
             profile_name: info.recommended_profile_name(),
             backend: "wgpu".to_string(),
             kv_cache_dtype: info.recommended_kv_cache_dtype().to_string(),
@@ -416,7 +545,10 @@ impl AutoHardwareProfile {
             vulkan: None,
             rocm: None,
             wgpu: Some(WgpuHardwareSummary::from_device_info(info)),
-        }
+            low_vram_gpu: None,
+        };
+        profile.apply_discrete_vram_tier(info.total_mem_bytes as u64, info.is_unified_memory());
+        profile
     }
 
     /// Build a tuned Vulkan hardware profile from probed adapter identity and `VK_KHR_cooperative_matrix`
@@ -429,7 +561,7 @@ impl AutoHardwareProfile {
         let sparse_cfg = SparseKvTierConfig::for_backend("vulkan", None, false);
         let sparse_kv_tier = SparseKvTierProfile::from_config(&sparse_cfg);
 
-        Self {
+        let mut profile = Self {
             profile_name: info.recommended_profile_name().to_string(),
             backend: "vulkan".to_string(),
             kv_cache_dtype: "Auto".to_string(),
@@ -445,7 +577,10 @@ impl AutoHardwareProfile {
             vulkan: Some(VulkanHardwareSummary::from_device_info(info)),
             rocm: None,
             wgpu: None,
-        }
+            low_vram_gpu: None,
+        };
+        profile.apply_discrete_vram_tier(info.device_local_bytes, info.is_unified_memory());
+        profile
     }
 
     /// Build a tuned AMD ROCm / Instinct hardware profile from probed device identity and
@@ -459,7 +594,7 @@ impl AutoHardwareProfile {
         let sparse_cfg = SparseKvTierConfig::for_backend("rocm", None, false);
         let sparse_kv_tier = SparseKvTierProfile::from_config(&sparse_cfg);
 
-        Self {
+        let mut profile = Self {
             profile_name: info.recommended_profile_name().to_string(),
             backend: "rocm".to_string(),
             kv_cache_dtype: info.recommended_kv_cache_dtype().to_string(),
@@ -475,7 +610,10 @@ impl AutoHardwareProfile {
             vulkan: None,
             rocm: Some(RocmHardwareSummary::from_device_info(info)),
             wgpu: None,
-        }
+            low_vram_gpu: None,
+        };
+        profile.apply_discrete_vram_tier(info.vram_bytes, info.is_unified_memory());
+        profile
     }
 
     /// Detect the optimal hardware profile from compiled backend features and host platform.
@@ -533,6 +671,7 @@ impl AutoHardwareProfile {
                     vulkan: None,
                     rocm: None,
                     wgpu: None,
+                    low_vram_gpu: None,
                 }
             }
             "metal" if is_ios => Self {
@@ -551,6 +690,7 @@ impl AutoHardwareProfile {
                 vulkan: None,
                 rocm: None,
                 wgpu: None,
+                low_vram_gpu: None,
             },
             "metal" => Self {
                 profile_name: "apple-silicon-metal".to_string(),
@@ -568,6 +708,7 @@ impl AutoHardwareProfile {
                 vulkan: None,
                 rocm: None,
                 wgpu: None,
+                low_vram_gpu: None,
             },
             "rocm" => Self {
                 profile_name: "amd-strix-halo-rocm".to_string(),
@@ -585,6 +726,7 @@ impl AutoHardwareProfile {
                 vulkan: None,
                 rocm: None,
                 wgpu: None,
+                low_vram_gpu: None,
             },
             "vulkan" => Self {
                 // Without a probed Vulkan adapter (e.g. fallback or compile-time host check),
@@ -605,6 +747,7 @@ impl AutoHardwareProfile {
                 vulkan: None,
                 rocm: None,
                 wgpu: None,
+                low_vram_gpu: None,
             },
             "wgpu" => Self {
                 // Generic wgpu fallback without a probed adapter: bounded concurrency, eager
@@ -624,6 +767,7 @@ impl AutoHardwareProfile {
                 vulkan: None,
                 rocm: None,
                 wgpu: None,
+                low_vram_gpu: None,
             },
             _ => Self {
                 profile_name: "cpu-portable".to_string(),
@@ -641,6 +785,7 @@ impl AutoHardwareProfile {
                 vulkan: None,
                 rocm: None,
                 wgpu: None,
+                low_vram_gpu: None,
             },
         }
     }
@@ -771,12 +916,16 @@ impl AutoHardwareProfile {
         if available_headroom_bytes.is_some_and(|h| h < TIGHT_UNIFIED_HEADROOM_BYTES) {
             return PagedCacheType::Q4;
         }
+        if self.low_vram_gpu.is_some() {
+            return PagedCacheType::Q4;
+        }
         PagedCacheType::Auto
     }
 
     /// Install the zero-config [`SparseKvTierConfig`] resolved for this hardware profile into
     /// the engine-wide active config slot (unless explicitly opted out via
-    /// `ENGINE_SPARSE_KV_TIER=0`).
+    /// `ENGINE_SPARSE_KV_TIER=0`), and auto-activate `< 8 GiB` / `< 4 GiB` Zen 8 host-embedding
+    /// + bounded hot-expert LRU caching when a low-VRAM discrete GPU is detected.
     pub fn apply_runtime_defaults(&self, device: &Device) {
         let cfg = if let Some(wgpu) = &self.wgpu {
             SparseKvTierConfig::for_wgpu_tier(
@@ -793,6 +942,29 @@ impl AutoHardwareProfile {
             SparseKvTierConfig::for_backend(&self.backend, sm_cap, cfg!(target_os = "ios"))
         };
         SparseKvTierConfig::set_global(cfg);
+        if let Some(low) = &self.low_vram_gpu {
+            hanzo_engine::set_host_embed_tokens(low.embed_on_host);
+            let cap_bytes = low.vram_cap_mib.saturating_mul(1024 * 1024);
+            if hanzo_engine::vram_budget_bytes().is_none() && cap_bytes > 0 {
+                hanzo_engine::set_vram_budget_bytes(Some(cap_bytes));
+            }
+            if !hanzo_ml::quantized::expert_stream::enabled() {
+                hanzo_ml::quantized::expert_stream::set_enabled(true);
+            }
+            if hanzo_ml::quantized::expert_stream::budget_bytes().is_none() {
+                let cache_bytes = low
+                    .hot_expert_cache_mib
+                    .min(low.vram_cap_mib)
+                    .saturating_mul(1024 * 1024);
+                if cache_bytes > 0 {
+                    hanzo_ml::quantized::expert_stream::set_budget_bytes(Some(cache_bytes));
+                } else if cap_bytes > 0 {
+                    hanzo_ml::quantized::expert_stream::set_budget_bytes(Some(1));
+                }
+                hanzo_ml::quantized::expert_stream::set_adaptive_memory(true);
+                hanzo_ml::quantized::expert_stream::set_no_page_cache(true);
+            }
+        }
         ACTIVE_PROFILES
             .write()
             .unwrap_or_else(|e| e.into_inner())

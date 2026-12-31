@@ -19,9 +19,11 @@ use crate::pipeline::sampling::sample_and_add_toks;
 use crate::pipeline::EmbeddingLoaderType;
 use crate::pipeline::EmbeddingModel;
 use crate::pipeline::EmbeddingModelLoader;
+use crate::pipeline::IsqModel;
 use crate::pipeline::{AutoEmbeddingLoader, EmbeddingModulePaths};
 use crate::pipeline::{
-    BertLoader, EmbeddingGemma2Loader, EmbeddingGemmaLoader, Qwen3EmbeddingLoader, XLMRobertaLoader,
+    BertLoader, EmbeddingGemma2Loader, EmbeddingGemmaLoader, NomicBertLoader, Qwen3EmbeddingLoader,
+    XLMRobertaLoader,
 };
 use crate::pipeline::{ChatTemplate, EmbeddingModelPaths, IsqOrganization, Processor};
 use crate::prefix_cacher::PrefixCacheManagerV2;
@@ -194,6 +196,7 @@ impl EmbeddingLoaderBuilder {
             Some(EmbeddingLoaderType::Qwen3Embedding) => Box::new(Qwen3EmbeddingLoader),
             Some(EmbeddingLoaderType::Bert) => Box::new(BertLoader),
             Some(EmbeddingLoaderType::XLMRoberta) => Box::new(XLMRobertaLoader),
+            Some(EmbeddingLoaderType::NomicBert) => Box::new(NomicBertLoader),
             Some(EmbeddingLoaderType::Ijepa) => unreachable!("I-JEPA handled above"),
             None => Box::new(AutoEmbeddingLoader),
         };
@@ -662,6 +665,10 @@ impl Loader for EmbeddingLoader {
         let should_serialize = self.config.write_uqff.is_some();
         let should_quantize_pass = loading_isq;
 
+        if should_serialize && self.config.from_uqff.is_none() {
+            ensure_uqff_exportable(&mut *model)?;
+        }
+
         if (should_quantize_pass || should_serialize) && self.config.from_uqff.is_none() {
             if should_quantize_pass {
                 debug!("Applying ISQ to all ranks.");
@@ -699,6 +706,18 @@ impl Loader for EmbeddingLoader {
         }
 
         let has_causal_attention = self.inner.has_causal_attention(&config)?;
+        let mapped = pipeline_mapper.get_unique_devices();
+        let can_pad = (device.is_cpu() && mapped.iter().all(Device::is_cpu))
+            || (device.is_cuda() && !has_causal_attention && mapped.iter().all(Device::is_cuda));
+        let pad_token = if can_pad
+            && matches!(
+                modules_config.get(1),
+                Some(EmbeddingModulePaths::Pooling { .. })
+            ) {
+            model.batch_pad_token()
+        } else {
+            None
+        };
         let max_seq_len = self.inner.model_config(&config)?.max_seq_len();
         Ok(Arc::new(Mutex::new(EmbeddingPipeline {
             model,
@@ -733,6 +752,7 @@ impl Loader for EmbeddingLoader {
             modules,
             processor: Arc::new(EmbeddingProcessor {
                 has_causal_attention,
+                pad_token,
             }),
         })))
     }
@@ -825,6 +845,38 @@ impl MetadataMixin for EmbeddingPipeline {
     }
 }
 
+fn apply_modules(
+    hidden: &Tensor,
+    lengths: Option<&[usize]>,
+    modules: &[Box<dyn Module + Send + Sync>],
+) -> hanzo_ml::Result<Tensor> {
+    let mut modules = modules.iter();
+    let mut xs = if let Some(lengths) = lengths {
+        // Only pipelines starting with pooling opt in. Later modules operate on the full batch.
+        let pool = modules.next().expect("padded batches require pooling");
+        let pooled = lengths
+            .iter()
+            .enumerate()
+            .map(|(i, &len)| pool.forward(&hidden.narrow(0, i, 1)?.narrow(1, 0, len)?))
+            .collect::<hanzo_ml::Result<Vec<_>>>()?;
+        Tensor::cat(&pooled, 0)?
+    } else {
+        hidden.clone()
+    };
+    for module in modules {
+        xs = module.forward(&xs)?;
+    }
+    Ok(xs)
+}
+
+/// A model exposing no weights would serialize to an artifact that cannot be reloaded.
+pub(crate) fn ensure_uqff_exportable<M: IsqModel + ?Sized>(model: &mut M) -> Result<()> {
+    if model.get_layers().0.is_empty() && model.residual_tensors().is_empty() {
+        anyhow::bail!("UQFF export is not supported for this embedding architecture");
+    }
+    Ok(())
+}
+
 #[async_trait::async_trait]
 impl Pipeline for EmbeddingPipeline {
     fn forward_inputs(
@@ -835,12 +887,11 @@ impl Pipeline for EmbeddingPipeline {
         let ModelInputs {
             input_ids,
             flash_meta,
+            lengths,
         } = *inputs.downcast::<ModelInputs>().expect("Downcast failed.");
 
-        let mut xs = self.model.forward(&input_ids, &flash_meta)?;
-        for module in &self.modules {
-            xs = module.forward(&xs)?;
-        }
+        let hidden = self.model.forward(&input_ids, &flash_meta)?;
+        let xs = apply_modules(&hidden, lengths.as_deref(), &self.modules)?;
 
         Ok(ForwardInputsResult::Embeddings { embeddings: xs })
     }
@@ -860,3 +911,29 @@ impl Pipeline for EmbeddingPipeline {
 }
 
 impl AnyMoePipelineMixin for EmbeddingPipeline {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mixed_embedding_lengths_keep_real_zero_tokens_and_pool_only_real_states(
+    ) -> anyhow::Result<()> {
+        let processor = EmbeddingProcessor {
+            has_causal_attention: false,
+            pad_token: Some(1),
+        };
+        let inputs = processor.make_prompt_chunk(0, &[&[0, 2], &[0, 3, 2]], &Device::Cpu, None)?;
+        assert_eq!(inputs.input_ids.to_vec2::<u32>()?, [[0, 2, 1], [0, 3, 2]]);
+        let pool: Pooling = serde_json::from_str(
+            r#"{"embedding_dimension": 1, "pooling_mode": ["cls", "lasttoken", "mean", "max"]}"#,
+        )?;
+        let hidden = Tensor::new(&[[[1f32], [3.], [100.]], [[4.], [5.], [6.]]], &Device::Cpu)?;
+        let pooled = apply_modules(&hidden, inputs.lengths.as_deref(), &[Box::new(pool)])?;
+        assert_eq!(
+            pooled.to_vec2::<f32>()?,
+            [[1., 3., 2., 3.], [4., 6., 5., 6.]]
+        );
+        Ok(())
+    }
+}

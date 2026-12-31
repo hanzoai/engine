@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 use std::sync::OnceLock;
 
 // Perf toggles resolve on two orthogonal axes: the optimization (the "concept": GRAPHS, FUSED_ATTN,
@@ -252,12 +252,91 @@ pub fn vocab_prune_eps() -> Option<f32> {
     }
 }
 
+/// Tri-state override for `--hybrid-cold-cpu`:
+/// `0` = unset (defer to cached `HYBRID_COLD_CPU_ENV` `OnceLock`),
+/// `1` = explicitly disabled, `2` = explicitly enabled.
+const HYBRID_COLD_UNSET: u8 = 0;
+const HYBRID_COLD_OFF: u8 = 1;
+const HYBRID_COLD_ON: u8 = 2;
+static HYBRID_COLD_CPU_STATE: AtomicU8 = AtomicU8::new(HYBRID_COLD_UNSET);
+static HYBRID_COLD_CPU_ENV: OnceLock<bool> = OnceLock::new();
+
+pub(crate) fn resolve_hybrid_cold_cpu_env() -> bool {
+    env_opt("HYBRID_COLD_CPU").unwrap_or(false)
+}
+
+/// Enable or disable hybrid GPU-hot / CPU-cold split MoE execution (`--hybrid-cold-cpu`).
+pub fn set_hybrid_cold_cpu(enabled: bool) {
+    HYBRID_COLD_CPU_STATE.store(
+        if enabled {
+            HYBRID_COLD_ON
+        } else {
+            HYBRID_COLD_OFF
+        },
+        Ordering::Relaxed,
+    );
+}
+
+/// Clear any explicit CLI override for `--hybrid-cold-cpu` (reverting to cached env/default).
+#[cfg(test)]
+pub(crate) fn clear_hybrid_cold_cpu_override() {
+    HYBRID_COLD_CPU_STATE.store(HYBRID_COLD_UNSET, Ordering::Relaxed);
+}
+
+/// Whether hybrid GPU-hot / CPU-cold split MoE execution is active.
+///
+/// Hot-path safe: reads one relaxed atomic + `OnceLock` (never calls `std::env::var` per token).
+#[inline]
+pub fn hybrid_cold_cpu_enabled() -> bool {
+    match HYBRID_COLD_CPU_STATE.load(Ordering::Relaxed) {
+        HYBRID_COLD_ON => true,
+        HYBRID_COLD_OFF => false,
+        _ => *HYBRID_COLD_CPU_ENV.get_or_init(resolve_hybrid_cold_cpu_env),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{resolve, set_vocab_prune_eps, vocab_prune_eps};
+    use super::{
+        clear_hybrid_cold_cpu_override, hybrid_cold_cpu_enabled, resolve,
+        resolve_hybrid_cold_cpu_env, set_hybrid_cold_cpu, set_vocab_prune_eps, vocab_prune_eps,
+    };
     use std::sync::Mutex;
 
     static LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn hybrid_cold_cpu_flag_and_env_precedence() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_e = std::env::var_os("ENGINE_HYBRID_COLD_CPU");
+        let prev_h = std::env::var_os("HANZO_HYBRID_COLD_CPU");
+        clear_hybrid_cold_cpu_override();
+        std::env::remove_var("ENGINE_HYBRID_COLD_CPU");
+        std::env::remove_var("HANZO_HYBRID_COLD_CPU");
+        assert!(!resolve_hybrid_cold_cpu_env());
+        assert!(!hybrid_cold_cpu_enabled());
+
+        std::env::set_var("HANZO_HYBRID_COLD_CPU", "1");
+        assert!(resolve_hybrid_cold_cpu_env());
+        std::env::set_var("ENGINE_HYBRID_COLD_CPU", "0");
+        assert!(!resolve_hybrid_cold_cpu_env());
+
+        // Explicit CLI/runtime overrides take precedence over cached OnceLock env value.
+        set_hybrid_cold_cpu(true);
+        assert!(hybrid_cold_cpu_enabled());
+        set_hybrid_cold_cpu(false);
+        assert!(!hybrid_cold_cpu_enabled());
+
+        clear_hybrid_cold_cpu_override();
+        match prev_e {
+            Some(v) => std::env::set_var("ENGINE_HYBRID_COLD_CPU", v),
+            None => std::env::remove_var("ENGINE_HYBRID_COLD_CPU"),
+        }
+        match prev_h {
+            Some(v) => std::env::set_var("HANZO_HYBRID_COLD_CPU", v),
+            None => std::env::remove_var("HANZO_HYBRID_COLD_CPU"),
+        }
+    }
 
     #[test]
     fn vocab_prune_eps_round_trips_and_clamps_invalid() {
