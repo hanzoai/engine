@@ -278,3 +278,87 @@ fn verify_index_uniqueness_rejects_duplicate_ngram_weight_scale() {
     .unwrap();
     assert_eq!(verify_index_uniqueness(&dir.0).unwrap(), 2);
 }
+
+#[test]
+fn nvfp4_convert_shard_preserves_all_visual_tensors_in_bf16() {
+    use crate::vision_policy::{verify_checkpoint_vision_integrity, VisionTensorPolicy};
+
+    let src = Dir::new("vis-src");
+    let dst = Dir::new("vis-dst");
+
+    let cfg = serde_json::json!({
+        "model_type": "qwen4_moe",
+        "image_token_id": 248056,
+        "video_token_id": 248057,
+        "vision_start_token_id": 248053,
+        "vision_end_token_id": 248054,
+        "tie_word_embeddings": false,
+        "vision_config": {
+            "model_type": "qwen4_moe_vision",
+            "depth": 1,
+            "hidden_size": 64
+        }
+    });
+    std::fs::write(
+        src.0.join("config.json"),
+        serde_json::to_vec_pretty(&cfg).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        dst.0.join("config.json"),
+        serde_json::to_vec_pretty(&cfg).unwrap(),
+    )
+    .unwrap();
+
+    let gate_up = bytes(&weights(E * 2 * I * H, 0.3));
+    let patch = bytes(&weights(64 * 16, 0.9));
+    let pos = bytes(&weights(16 * 64, 1.3));
+    let vit_qkv = bytes(&weights(192 * 64, 1.7));
+    let merger = bytes(&weights(64 * 64, 2.1));
+    let norm = bytes(&weights(64, 2.5));
+
+    let tensors: HashMap<String, TensorView> = HashMap::from([
+        (
+            format!("{L}.mlp.experts.gate_up_proj"),
+            TensorView::new(Dtype::BF16, vec![E, 2 * I, H], &gate_up).unwrap(),
+        ),
+        (
+            "model.visual.patch_embed.proj.weight".into(),
+            TensorView::new(Dtype::BF16, vec![64, 16], &patch).unwrap(),
+        ),
+        (
+            "model.visual.pos_embed.weight".into(),
+            TensorView::new(Dtype::BF16, vec![16, 64], &pos).unwrap(),
+        ),
+        (
+            "model.visual.blocks.0.attn.qkv.weight".into(),
+            TensorView::new(Dtype::BF16, vec![192, 64], &vit_qkv).unwrap(),
+        ),
+        (
+            "model.visual.merger.linear_fc1.weight".into(),
+            TensorView::new(Dtype::BF16, vec![64, 64], &merger).unwrap(),
+        ),
+        (
+            "model.visual.merger.norm.weight".into(),
+            TensorView::new(Dtype::BF16, vec![64], &norm).unwrap(),
+        ),
+    ]);
+    let shard = src.0.join("model-00001-of-00001.safetensors");
+    safetensors::serialize_to_file(tensors, None, &shard).unwrap();
+
+    let out = dst.0.join("model-00001-of-00001.safetensors");
+    convert_shard(&shard, &out, None).unwrap();
+    write_index(&dst.0).unwrap();
+
+    let report = verify_checkpoint_vision_integrity(
+        &dst.0,
+        Some(&src.0),
+        VisionTensorPolicy::KeepUnquantized,
+    )
+    .unwrap();
+    assert_eq!(report.input_visual_tensors, 5);
+    assert_eq!(report.output_visual_tensors, 5);
+    assert_eq!(report.unquantized_visual_tensors, 5);
+    assert_eq!(report.quantized_vit_linear_tensors, 0);
+    assert!(report.has_vision_config);
+}

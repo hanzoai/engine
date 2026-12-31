@@ -4,7 +4,8 @@
 //! tiled (`v0_k0, v0_k1, .., v1_k0, ..`), so every tensor with a value-head axis is reordered.
 //! It stores its norms as the distance from 1, which GGUF readers do not add; only the norm inside
 //! linear attention is stored as it is used.
-//! Vision and multi-token-prediction tensors are left out.
+//! Vision tensors are handled by [`crate::vision_policy::VisionTensorPolicy`] in `gguf_export`;
+//! multi-token-prediction (`mtp.*`) tensors are left out.
 
 use std::path::Path;
 
@@ -466,7 +467,12 @@ mod tests {
             .collect();
         assert_eq!(columns, heads(0));
 
-        assert_eq!(c.tensor_infos.len(), 2 + 2 * 5 + 9 + 6);
+        // 2 (embed + norm) + 2*5 (layer norms+mlp) + 9 (linear attn) + 6 (full attn) + 1 (preserved vision pos_embed).
+        assert_eq!(c.tensor_infos.len(), 2 + 2 * 5 + 9 + 6 + 1);
+        assert_eq!(
+            c.tensor_infos["model.visual.pos_embed.weight"].ggml_dtype,
+            GgmlDType::F16
+        );
         let number = |key: &str| c.metadata[key].to_u32().unwrap();
         assert_eq!(number("tokenizer.ggml.eos_token_id"), 3);
         assert_eq!(number("tokenizer.ggml.padding_token_id"), 1);
@@ -496,5 +502,102 @@ mod tests {
         let err =
             super::super::export_gguf(tmp.path().to_str().unwrap(), &out, GgufOutputType::F16);
         assert!(err.unwrap_err().to_string().contains("MLX copy"));
+    }
+
+    #[test]
+    fn gguf_export_preserves_vision_tensors_and_rejects_blind_vision_config() {
+        use crate::vision_policy::VisionTensorPolicy;
+
+        let tmp = tempfile::tempdir().unwrap();
+        model(tmp.path());
+
+        // Inject vision_config + ViT block linear + sensitive vision tensors.
+        let cfg_path = tmp.path().join("config.json");
+        let mut cfg: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        cfg["image_token_id"] = serde_json::json!(248056);
+        cfg["vision_start_token_id"] = serde_json::json!(248053);
+        cfg["vision_end_token_id"] = serde_json::json!(248054);
+        cfg["vision_config"] = serde_json::json!({
+            "model_type": "qwen4_moe_vision",
+            "depth": 1,
+            "hidden_size": 32
+        });
+        fs::write(&cfg_path, cfg.to_string()).unwrap();
+
+        let st_path = tmp.path().join("model.safetensors");
+        let mut t = hanzo_ml::safetensors::load(&st_path, &Device::Cpu).unwrap();
+        t.insert(
+            "model.visual.blocks.0.attn.qkv.weight".into(),
+            Tensor::rand(-1.0f32, 1.0f32, (64, 32), &Device::Cpu).unwrap(),
+        );
+        t.insert(
+            "model.visual.merger.linear_fc1.weight".into(),
+            Tensor::rand(-1.0f32, 1.0f32, (32, 32), &Device::Cpu).unwrap(),
+        );
+        hanzo_ml::safetensors::save(&t, &st_path).unwrap();
+
+        // Default KeepUnquantized: ALL vision tensors stay F16 even under Q8_0 export.
+        let out_keep = tmp.path().join("keep-q8_0.gguf");
+        super::super::export_gguf(tmp.path().to_str().unwrap(), &out_keep, GgufOutputType::Q8_0)
+            .unwrap();
+        let mut f = fs::File::open(&out_keep).unwrap();
+        let c = Content::read(&mut f).unwrap();
+        assert_eq!(
+            c.tensor_infos["model.visual.pos_embed.weight"].ggml_dtype,
+            GgmlDType::F16
+        );
+        assert_eq!(
+            c.tensor_infos["model.visual.merger.linear_fc1.weight"].ggml_dtype,
+            GgmlDType::F16
+        );
+        assert_eq!(
+            c.tensor_infos["model.visual.blocks.0.attn.qkv.weight"].ggml_dtype,
+            GgmlDType::F16
+        );
+        assert!(c.metadata["vision.config_json"]
+            .to_string()
+            .unwrap()
+            .contains("qwen4_moe_vision"));
+        assert_eq!(c.metadata["vision.image_token_id"].to_u32().unwrap(), 248056);
+
+        // QuantizeVitBlocksOnly: ViT block attn.qkv becomes Q8_0 while pos_embed & merger stay F16.
+        let out_vit = tmp.path().join("vit-q8_0.gguf");
+        super::super::export_gguf_with_vision_policy(
+            tmp.path().to_str().unwrap(),
+            &out_vit,
+            GgufOutputType::Q8_0,
+            VisionTensorPolicy::QuantizeVitBlocksOnly,
+        )
+        .unwrap();
+        let mut f2 = fs::File::open(&out_vit).unwrap();
+        let c2 = Content::read(&mut f2).unwrap();
+        assert_eq!(
+            c2.tensor_infos["model.visual.pos_embed.weight"].ggml_dtype,
+            GgmlDType::F16
+        );
+        assert_eq!(
+            c2.tensor_infos["model.visual.merger.linear_fc1.weight"].ggml_dtype,
+            GgmlDType::F16
+        );
+        assert_eq!(
+            c2.tensor_infos["model.visual.blocks.0.attn.qkv.weight"].ggml_dtype,
+            GgmlDType::Q8_0
+        );
+
+        // Regression: removing all visual tensors while vision_config is set must fail loudly.
+        t.retain(|k, _| !k.starts_with("model.visual."));
+        hanzo_ml::safetensors::save(&t, &st_path).unwrap();
+        let out_blind = tmp.path().join("blind.gguf");
+        let err = super::super::export_gguf(
+            tmp.path().to_str().unwrap(),
+            &out_blind,
+            GgufOutputType::F16,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("0 visual tensors"),
+            "unexpected error: {err}"
+        );
     }
 }

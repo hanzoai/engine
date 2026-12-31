@@ -8,8 +8,9 @@ use anyhow::Result;
 use tracing::{info, warn};
 
 use hanzo_engine::{
-    estimate_zen8_budget, expand_isq_value, export_gguf, initialize_logging, GgufOutputType,
-    IsqType, ModelSelected, Zen8QuantPreset,
+    estimate_zen8_budget, expand_isq_value, export_gguf_with_vision_policy, export_mlx_afq,
+    initialize_logging, AfqBits, AfqGroupSize, GgufOutputType, IsqType, MlxAfqExportConfig,
+    ModelSelected, VisionTensorPolicy, Zen8QuantPreset,
 };
 use hanzo_server_core::server::{defaults, ServerBuilder};
 
@@ -56,6 +57,17 @@ fn get_output_path(model_type: &QuantizeModelType) -> &PathBuf {
         QuantizeModelType::Multimodal { output, .. } => &output.output_path,
         QuantizeModelType::Embedding { output, .. } => &output.output_path,
         QuantizeModelType::Zen8Plan { .. } => unreachable!("Zen8Plan exits before output lookup"),
+    }
+}
+
+/// Extract the vision tensor quantization policy from the QuantizeModelType.
+fn get_vision_policy(model_type: &QuantizeModelType) -> VisionTensorPolicy {
+    match model_type {
+        QuantizeModelType::Auto { quantization, .. }
+        | QuantizeModelType::Text { quantization, .. }
+        | QuantizeModelType::Multimodal { quantization, .. }
+        | QuantizeModelType::Embedding { quantization, .. } => quantization.vision_policy,
+        QuantizeModelType::Zen8Plan { .. } => VisionTensorPolicy::KeepUnquantized,
     }
 }
 
@@ -147,8 +159,10 @@ pub async fn run_quantize(model_type: QuantizeModelType, global: GlobalOptions) 
 
     initialize_logging();
 
-    if get_format(&model_type) == OutputFormat::Gguf {
-        return run_gguf_export(&model_type).await;
+    match get_format(&model_type) {
+        OutputFormat::Gguf => return run_gguf_export(&model_type).await,
+        OutputFormat::Mlx => return run_mlx_export(&model_type).await,
+        OutputFormat::Uqff => {}
     }
 
     let isq_values = get_isq_values(&model_type);
@@ -286,17 +300,78 @@ async fn run_gguf_export(model_type: &QuantizeModelType) -> Result<()> {
         out.join(format!("{stem}-{ty_str}.gguf"))
     };
 
+    let vision_policy = get_vision_policy(model_type);
     info!(
-        "Exporting `{model_id}` to GGUF ({ty_str}) -> `{}`",
+        "Exporting `{model_id}` to GGUF ({ty_str}, vision_policy={vision_policy}) -> `{}`",
         output.display()
     );
     let src = model_id.clone();
     let dst = output.clone();
-    tokio::task::spawn_blocking(move || export_gguf(&src, &dst, ty))
+    tokio::task::spawn_blocking(move || export_gguf_with_vision_policy(&src, &dst, ty, vision_policy))
         .await
         .map_err(|e| anyhow::anyhow!("GGUF export task failed: {e}"))?
         .map_err(|e| anyhow::anyhow!("GGUF export failed: {e}"))?;
     info!("GGUF export complete: `{}`", output.display());
+    Ok(())
+}
+
+/// Parse an MLX AFQ `--isq` tag (`afq2`, `afq3`, `afq4`, `afq6`, `afq8`, `2bit`, `4bit`, `8bit`).
+fn parse_mlx_afq_bits(raw: &str) -> Result<AfqBits> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "afq2" | "2" | "2bit" | "q2" => Ok(AfqBits::Two),
+        "afq3" | "3" | "3bit" | "q3" => Ok(AfqBits::Three),
+        "afq4" | "4" | "4bit" | "q4" => Ok(AfqBits::Four),
+        "afq6" | "6" | "6bit" | "q6" => Ok(AfqBits::Six),
+        "afq8" | "8" | "8bit" | "q8" => Ok(AfqBits::Eight),
+        other => anyhow::bail!(
+            "unsupported MLX AFQ --isq value `{other}` (expected afq2, afq3, afq4, afq6, or afq8)"
+        ),
+    }
+}
+
+/// Export a canonical BF16 checkpoint directory to a vision-preserving MLX AFQ safetensors
+/// checkpoint directory.
+async fn run_mlx_export(model_type: &QuantizeModelType) -> Result<()> {
+    let model_id = get_model_id(model_type).to_string();
+    let isq = get_isq_values(model_type);
+    if isq.len() != 1 {
+        anyhow::bail!(
+            "MLX AFQ export takes exactly one --isq value (`afq2`, `afq4`, `afq8`, etc.), got {isq:?}"
+        );
+    }
+    let bits = parse_mlx_afq_bits(&isq[0])?;
+    let vision_policy = get_vision_policy(model_type);
+    let src = PathBuf::from(&model_id);
+    if !src.is_dir() {
+        anyhow::bail!(
+            "MLX AFQ export requires a local canonical BF16 checkpoint directory, got `{model_id}`"
+        );
+    }
+    let dst = get_output_path(model_type).clone();
+    let cfg = MlxAfqExportConfig {
+        bits,
+        group_size: AfqGroupSize::Med,
+        vision_policy,
+        ..Default::default()
+    };
+    info!(
+        "Exporting `{}` to MLX AFQ ({}-bit, group_size=64, vision_policy={vision_policy}) -> `{}`",
+        src.display(),
+        bits as usize,
+        dst.display()
+    );
+    let report = tokio::task::spawn_blocking(move || export_mlx_afq(&src, &dst, &cfg))
+        .await
+        .map_err(|e| anyhow::anyhow!("MLX AFQ export task failed: {e}"))?
+        .map_err(|e| anyhow::anyhow!("MLX AFQ export failed: {e}"))?;
+    info!(
+        "MLX AFQ export complete: {} shards, {} tensors ({} quantized modules, {} visual tensors preserved, vision_config={})",
+        report.shards_written,
+        report.total_output_tensors,
+        report.quantized_modules,
+        report.vision.output_visual_tensors,
+        report.vision.has_vision_config
+    );
     Ok(())
 }
 
@@ -638,6 +713,7 @@ mod tests {
                 isq_organization: None,
                 imatrix: None,
                 calibration_file: None,
+                vision_policy: VisionTensorPolicy::KeepUnquantized,
             },
             device: QuantizeDeviceOptions {
                 cpu: true,

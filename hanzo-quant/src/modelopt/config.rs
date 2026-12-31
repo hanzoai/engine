@@ -43,7 +43,20 @@ pub fn quant_configs(layer_types: &[String], ple_layer: usize, version: &str) ->
             }
         }
     }
-    ignore.push("model.visual*".into());
+    for vis_pattern in [
+        "model.visual*",
+        "visual*",
+        "model.vision_tower*",
+        "vision_tower*",
+        "model.vision_model*",
+        "vision_model*",
+        "model.multi_modal_projector*",
+        "multi_modal_projector*",
+        "model.mm_projector*",
+        "mm_projector*",
+    ] {
+        ignore.push(vis_pattern.into());
+    }
     ignore.push("mtp*".into());
     ignore.sort();
 

@@ -2,7 +2,8 @@
 
 use clap::{Args, Subcommand, ValueEnum};
 use hanzo_engine::{
-    AutoDeviceMapParams, IsqOrganization, ModelDType, NormalLoaderType, Zen8QuantPreset,
+    AutoDeviceMapParams, IsqOrganization, ModelDType, NormalLoaderType, VisionTensorPolicy,
+    Zen8QuantPreset,
 };
 use std::path::PathBuf;
 
@@ -14,6 +15,8 @@ pub enum OutputFormat {
     Uqff,
     /// GGUF: `--isq f16` or `--isq q8_0`, one standard `.gguf` file the engine loads.
     Gguf,
+    /// MLX AFQ safetensors: `--isq afq2|afq4|afq8` (pure-Rust vision-preserving BF16 -> MLX export).
+    Mlx,
 }
 
 /// Quantize model type selection (base models only, no adapter support)
@@ -151,6 +154,11 @@ pub struct QuantizeQuantizationOptions {
     /// Calibration file for imatrix generation
     #[arg(long, conflicts_with = "imatrix")]
     pub calibration_file: Option<PathBuf>,
+
+    /// Vision tower quantization policy (`keep-unquantized` default, or `quantize-vit-blocks-only`).
+    /// Vision tensors are NEVER silently skipped or dropped.
+    #[arg(long = "vision-policy", default_value = "keep-unquantized", value_parser = parse_vision_policy)]
+    pub vision_policy: VisionTensorPolicy,
 }
 
 /// Device options for quantization
@@ -272,6 +280,11 @@ pub struct QuantizeDefaultOptions {
     #[arg(long, conflicts_with = "imatrix")]
     pub calibration_file: Option<PathBuf>,
 
+    /// Vision tower quantization policy (`keep-unquantized` default, or `quantize-vit-blocks-only`).
+    /// Vision tensors are NEVER silently skipped or dropped.
+    #[arg(long = "vision-policy", default_value = "keep-unquantized", value_parser = parse_vision_policy)]
+    pub vision_policy: VisionTensorPolicy,
+
     /// Force CPU-only execution
     #[arg(long)]
     pub cpu: bool,
@@ -374,6 +387,7 @@ impl QuantizeDefaultOptions {
                 isq_organization: self.isq_organization,
                 imatrix: self.imatrix,
                 calibration_file: self.calibration_file,
+                vision_policy: self.vision_policy,
             },
             device: QuantizeDeviceOptions {
                 cpu: self.cpu,
@@ -439,6 +453,10 @@ fn parse_zen8_preset(s: &str) -> Result<Zen8QuantPreset, String> {
     s.parse()
 }
 
+fn parse_vision_policy(s: &str) -> Result<VisionTensorPolicy, String> {
+    s.parse()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -456,6 +474,7 @@ mod tests {
             isq_organization: None,
             imatrix: None,
             calibration_file: None,
+            vision_policy: VisionTensorPolicy::KeepUnquantized,
             cpu: false,
             device_layers: None,
             topology: None,
@@ -520,5 +539,35 @@ mod tests {
             }
             _ => panic!("expected Auto variant"),
         }
+    }
+
+    #[test]
+    fn mlx_format_and_vision_policy_roundtrip() {
+        let mut opts = empty_defaults();
+        opts.model_id = Some("/tmp/qwen4-bf16".to_string());
+        opts.output_path = Some(PathBuf::from("/tmp/qwen4-mlx-4bit"));
+        opts.in_situ_quant = vec!["afq4".to_string()];
+        opts.format = OutputFormat::Mlx;
+        opts.vision_policy = "quantize-vit-blocks-only".parse().unwrap();
+
+        let resolved = resolve_quantize_model_type(None, opts).unwrap();
+        match resolved {
+            QuantizeModelType::Auto {
+                quantization,
+                output,
+                ..
+            } => {
+                assert_eq!(output.format, OutputFormat::Mlx);
+                assert_eq!(
+                    quantization.vision_policy,
+                    VisionTensorPolicy::QuantizeVitBlocksOnly
+                );
+            }
+            _ => panic!("expected Auto variant"),
+        }
+        assert_eq!(
+            "keep-unquantized".parse::<VisionTensorPolicy>().unwrap(),
+            VisionTensorPolicy::KeepUnquantized
+        );
     }
 }

@@ -24,6 +24,9 @@ use hanzo_ml::{
 };
 
 use crate::safetensors::MmapedSafetensors;
+use crate::vision_policy::{
+    config_has_vision, is_vision_tensor, VisionTensorAction, VisionTensorPolicy,
+};
 
 mod qwen35;
 
@@ -70,9 +73,29 @@ impl FromStr for GgufOutputType {
 ///
 /// `model` is a local directory (containing `config.json`, `tokenizer.json`, and
 /// `*.safetensors`) or a Hugging Face repo id, which is fetched into the HF cache.
+/// Vision tower tensors are preserved unquantized (`F16`/`F32`) by default via
+/// [`VisionTensorPolicy::KeepUnquantized`].
 pub fn export_gguf(model: &str, output: &Path, ty: GgufOutputType) -> Result<()> {
+    export_gguf_with_vision_policy(model, output, ty, VisionTensorPolicy::KeepUnquantized)
+}
+
+/// Export a model to `output` as a single `.gguf` file under an explicit [`VisionTensorPolicy`].
+///
+/// Vision tower tensors (`model.visual.*`, `visual.*`, `vision_tower.*`, `vision_model.*`,
+/// `multi_modal_projector.*`, `mm_projector.*`) are never silently skipped or dropped;
+/// sensitive vision tensors (`patch_embed`, `pos_embed`, `norm`, `merger`/`projector`, `bias`)
+/// stay in `F16`/`F32` precision, and a post-quantization integrity check asserts
+/// `output_visual_tensors == input_visual_tensors` (and rejects `vision_config` with 0 visual
+/// tensors).
+pub fn export_gguf_with_vision_policy(
+    model: &str,
+    output: &Path,
+    ty: GgufOutputType,
+    vision_policy: VisionTensorPolicy,
+) -> Result<()> {
     let dir = resolve_model_dir(model)?;
     let mut vocab = read_tokenizer(&dir)?;
+    let root_cfg = json(&dir.join("config.json"))?;
 
     let st_paths = safetensor_paths(&dir)?;
     if st_paths.is_empty() {
@@ -86,9 +109,24 @@ pub fn export_gguf(model: &str, output: &Path, ty: GgufOutputType) -> Result<()>
     let load = |name: &str| st.load(name, &Device::Cpu, Some(DType::F32));
 
     let qwen35 = qwen35::Config::read(&dir)?;
+    let mut input_visual_tensors: usize = 0;
+    let mut output_visual_tensors: usize = 0;
     // Each tensor is quantized as it is read, so only one at a time is held as F32.
     let mut tensors: Vec<(String, QTensor)> = Vec::new();
     for (hf_name, _) in st.tensors() {
+        if is_vision_tensor(&hf_name) {
+            input_visual_tensors += 1;
+            let t = load(&hf_name)?;
+            let kind = match vision_policy.decide(&hf_name) {
+                VisionTensorAction::KeepUnquantized | VisionTensorAction::NotVision => {
+                    vision_unquantized_dtype(&t)
+                }
+                VisionTensorAction::QuantizeVitBlockLinear => output_dtype(&t, ty),
+            };
+            tensors.push((hf_name, QTensor::quantize(&t, kind)?));
+            output_visual_tensors += 1;
+            continue;
+        }
         let mapped = match &qwen35 {
             Some(cfg) => cfg.tensor(&hf_name, || load(&hf_name), ty)?,
             None => match map_tensor_name(&hf_name) {
@@ -109,16 +147,53 @@ pub fn export_gguf(model: &str, output: &Path, ty: GgufOutputType) -> Result<()>
             "no known tensors found; expected a llama, mistral or Qwen3.5 dense model",
         ));
     }
+    if output_visual_tensors != input_visual_tensors {
+        return Err(Error::msg(format!(
+            "GGUF vision integrity failed: input had {input_visual_tensors} visual tensors, output has {output_visual_tensors}"
+        )));
+    }
+    if config_has_vision(&root_cfg) && output_visual_tensors == 0 {
+        return Err(Error::msg(
+            "GGUF vision integrity failed: config.json defines non-null vision_config but source has 0 visual tensors",
+        ));
+    }
     tensors.sort_by(|a, b| a.0.cmp(&b.0));
 
-    let metadata = match &qwen35 {
+    let mut metadata = match &qwen35 {
         Some(cfg) => {
             cfg.pad(&mut vocab);
             cfg.metadata(&vocab, ty)
         }
         None => build_metadata(&read_config(&dir)?, &vocab, ty)?,
     };
+    append_vision_metadata(&root_cfg, &mut metadata);
     write_gguf(output, &metadata, &tensors)
+}
+
+/// Full-precision GGUF dtype for unquantized vision tensors: 1-D stays F32, >=2-D stays F16.
+fn vision_unquantized_dtype(t: &Tensor) -> GgmlDType {
+    if t.rank() < 2 {
+        GgmlDType::F32
+    } else {
+        GgmlDType::F16
+    }
+}
+
+/// Preserve `vision_config` and multimodal token IDs in GGUF metadata when present.
+fn append_vision_metadata(root_cfg: &serde_json::Value, metadata: &mut Vec<(&'static str, Value)>) {
+    if let Some(vc) = root_cfg.get("vision_config").filter(|v| v.is_object()) {
+        metadata.push(("vision.config_json", Value::String(vc.to_string())));
+    }
+    for (src_key, gguf_key) in [
+        ("image_token_id", "vision.image_token_id"),
+        ("video_token_id", "vision.video_token_id"),
+        ("vision_start_token_id", "vision.start_token_id"),
+        ("vision_end_token_id", "vision.end_token_id"),
+    ] {
+        if let Some(id) = root_cfg.get(src_key).and_then(serde_json::Value::as_u64) {
+            metadata.push((gguf_key, Value::U32(id as u32)));
+        }
+    }
 }
 
 fn write_gguf(
