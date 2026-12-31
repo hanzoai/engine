@@ -18,6 +18,9 @@ use crate::client::create_lora_training_client;
 use crate::data::Example;
 use crate::device::{select_training_device_and_dtype, TrainDType, TrainDevice};
 use crate::run::{run_sft, SftConfig, SftReport};
+use crate::safeguards::{
+    DistillSummary, TrainingSafeguards, DISTILL_SUMMARY_FILENAME,
+};
 use crate::types::{LoraConfig, ModelInput, SamplingParams};
 
 /// Configuration for a distillation run.
@@ -38,12 +41,16 @@ pub struct DistillConfig {
     pub lr: f64,
     pub steps: usize,
     pub batch_size: usize,
-    /// Output directory: gets `distill.jsonl` (the teacher dataset) and
-    /// `adapter/` (the trained student adapter).
+    /// Output directory: gets `distill.jsonl` (the teacher dataset),
+    /// `adapter/` (the trained student adapter), optional `best_adapter/`, and
+    /// `distill_summary.json` (`0644`).
     pub out: PathBuf,
     pub seed: u64,
     /// After training, greedy-sample the student for this prompt (smoke check).
     pub sample_prompt: Option<String>,
+    /// Opt-in training safeguards (epoch step planning, cosine LR floor,
+    /// held-out early stopping, best-adapter tracking, BOS collapse guard).
+    pub safeguards: TrainingSafeguards,
 }
 
 /// What a finished distillation produced.
@@ -54,6 +61,12 @@ pub struct DistillReport {
     pub examples: usize,
     /// The student fine-tune that ran on it.
     pub sft: SftReport,
+    /// Path to `<out>/distill_summary.json` (`0644`).
+    pub summary_path: PathBuf,
+    /// Compact end-of-run summary (also written to `summary_path`).
+    pub summary: DistillSummary,
+    /// Winning best-adapter directory (`<out>/best_adapter/`), when `--save-best` produced one.
+    pub best_adapter: Option<PathBuf>,
 }
 
 #[derive(Deserialize)]
@@ -95,6 +108,8 @@ pub fn write_examples(path: impl AsRef<Path>, examples: &[Example]) -> anyhow::R
 /// Run distillation to completion. Blocking; call from a thread that may
 /// compute for a while.
 pub fn run_distill(cfg: &DistillConfig) -> anyhow::Result<DistillReport> {
+    // Fail fast on invalid safeguard flags before loading the teacher model.
+    cfg.safeguards.validate()?;
     let prompts = load_prompts(&cfg.prompts)?;
 
     let (device, dtype) = select_training_device_and_dtype(TrainDevice::Auto, TrainDType::Auto)?;
@@ -151,6 +166,15 @@ pub fn run_distill(cfg: &DistillConfig) -> anyhow::Result<DistillReport> {
     write_examples(&dataset, &examples)?;
     tracing::info!(dataset = %dataset.display(), examples = examples.len(), "teacher dataset written");
 
+    let summary_path = cfg.out.join(DISTILL_SUMMARY_FILENAME);
+    let mut safeguards = cfg.safeguards.clone();
+    if safeguards.best_adapter_dir.is_none() {
+        safeguards.best_adapter_dir = Some(cfg.out.join("best_adapter"));
+    }
+    if safeguards.summary_path.is_none() {
+        safeguards.summary_path = Some(summary_path.clone());
+    }
+
     let sft = run_sft(&SftConfig {
         model: cfg.student.clone(),
         data: dataset.clone(),
@@ -163,12 +187,30 @@ pub fn run_distill(cfg: &DistillConfig) -> anyhow::Result<DistillReport> {
         sample_prompt: cfg.sample_prompt.clone(),
         device: TrainDevice::Auto,
         dtype: TrainDType::Auto,
+        safeguards,
     })?;
+
+    let summary = sft.summary.clone().unwrap_or(DistillSummary {
+        steps_completed: sft.steps,
+        early_stopped: false,
+        early_stop_reason: None,
+        best_step: None,
+        best_held_out_ce: None,
+        final_train_ce: sft.loss_history.last().map(|&l| l as f64),
+        final_held_out_ce: None,
+        bos_top_token_share: None,
+        bos_collapse_detected: false,
+        eval_history: Vec::new(),
+    });
+    let best_adapter = sft.best_adapter.clone();
 
     Ok(DistillReport {
         dataset,
         examples: examples.len(),
         sft,
+        summary_path,
+        summary,
+        best_adapter,
     })
 }
 

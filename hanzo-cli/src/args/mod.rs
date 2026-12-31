@@ -342,7 +342,7 @@ pub enum Command {
         #[arg(long, default_value_t = 1)]
         batch_size: usize,
 
-        /// Output directory: gets distill.jsonl and adapter/.
+        /// Output directory: gets distill.jsonl, adapter/, optional best_adapter/, and distill_summary.json.
         #[arg(long, default_value = "./distilled")]
         out: PathBuf,
 
@@ -353,6 +353,42 @@ pub enum Command {
         /// After training, greedy-sample the student for this prompt (smoke check).
         #[arg(long)]
         sample_prompt: Option<String>,
+
+        /// Epoch-aware step planning (0.0 < e <= 20.0): overrides --steps with ceil(train_rows * target_epochs / batch_size).max(1).
+        #[arg(long)]
+        target_epochs: Option<f64>,
+
+        /// Cosine annealing LR floor ratio in [0.0, 1.0] (e.g. 0.1 decays lr -> 0.1 * lr). Flat LR if unset.
+        #[arg(long)]
+        min_lr_ratio: Option<f64>,
+
+        /// Linear LR warmup steps before cosine decay (default 0).
+        #[arg(long)]
+        warmup_steps: Option<usize>,
+
+        /// Optional held-out {"prompt", "completion"} JSONL evaluated every --score-every steps.
+        #[arg(long)]
+        held_out: Option<PathBuf>,
+
+        /// Evaluate --held-out every N optimizer steps.
+        #[arg(long)]
+        score_every: Option<usize>,
+
+        /// Save the lowest held_out_ce adapter snapshot into <out>/best_adapter/ with 0644 best_adapter_meta.json.
+        #[arg(long, default_value_t = false)]
+        save_best: bool,
+
+        /// Stop early if held_out_ce fails to improve for N consecutive --score-every evaluations.
+        #[arg(long)]
+        early_stop_patience: Option<usize>,
+
+        /// Memorization guard: stop early if train_ce < min_train_ce and held_out_ce improved by < 0.005 since the previous check.
+        #[arg(long)]
+        min_train_ce: Option<f64>,
+
+        /// Stop early and preserve best_adapter/ if held-out greedy first tokens collapse onto a repeated non-alphanumeric junk token (>35% share).
+        #[arg(long, default_value_t = false)]
+        abort_on_bos_collapse: bool,
     },
 
     /// Authenticate with HuggingFace Hub

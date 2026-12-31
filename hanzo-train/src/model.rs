@@ -502,6 +502,21 @@ impl LoraModel {
         self.norm.forward_diff(&xs)
     }
 
+    /// Detached (no-grad) hidden states before `lm_head`: `(b, l) -> (b, l, hidden)`.
+    /// Used for held-out evaluation so no autograd graph is constructed.
+    pub fn forward_hidden_detached(&self, input_ids: &Tensor) -> Result<Tensor> {
+        let (_b, l) = input_ids.dims2()?;
+        let cos = self.cos.narrow(0, 0, l)?;
+        let sin = self.sin.narrow(0, 0, l)?;
+        let mask = self.causal_mask(l, 0)?;
+        let mut xs = self.embed.forward(input_ids)?;
+        for layer in &self.layers {
+            let mut ephemeral_kv = None;
+            xs = layer.forward_cached(&xs, &cos, &sin, mask.as_ref(), &mut ephemeral_kv)?;
+        }
+        self.norm.forward_diff(&xs)
+    }
+
     /// Project hidden states `(.., hidden)` through the frozen `lm_head` -> `(.., vocab)`.
     pub fn project_logits(&self, hidden: &Tensor) -> Result<Tensor> {
         self.lm_head.forward(hidden)
@@ -896,6 +911,7 @@ mod tests {
                 sample_prompt: None,
                 device: TrainDevice::Cpu,
                 dtype: TrainDType::Auto,
+                safeguards: Default::default(),
             },
         )
         .unwrap();
@@ -921,6 +937,118 @@ mod tests {
     #[test]
     fn training_client_end_to_end_sft_cpu_f32() {
         assert_client_sft_end_to_end(Device::Cpu, DType::F32, "cpu", "f32");
+    }
+
+    #[test]
+    fn training_client_safeguards_end_to_end_cpu_f32() {
+        use crate::client::create_lora_training_client_from_engine;
+        use crate::device::{TrainDType, TrainDevice};
+        use crate::loader::BaseModel;
+        use crate::run::{run_sft_with_client, SftConfig};
+        use crate::safeguards::{
+            BestAdapterMeta, DistillSummary, TrainingSafeguards, BEST_ADAPTER_META_FILENAME,
+            DISTILL_SUMMARY_FILENAME,
+        };
+
+        let device = Device::Cpu;
+        let dtype = DType::F32;
+        let cfg = tiny_config();
+        let weights = tiny_weights(&cfg, dtype, &device);
+        let base = BaseModel {
+            config: cfg,
+            tokenizer: tiny_tokenizer(),
+            weights,
+            bos_token_id: Some(1),
+            eos_token_id: Some(2),
+            base_model_sha256: "b".repeat(64),
+        };
+        let lora = LoraConfig {
+            rank: 4,
+            alpha: 8.0,
+            target_modules: LoraConfig::default_target_modules(),
+        };
+        let client =
+            create_lora_training_client_from_engine(base, lora.clone(), device, dtype).unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let data_path = dir.path().join("train.jsonl");
+        let held_out_path = dir.path().join("held_out.jsonl");
+        std::fs::write(
+            &data_path,
+            "{\"prompt\": \"a b\", \"completion\": \"c d e\"}\n\
+             {\"prompt\": \"a c\", \"completion\": \"d e f\"}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &held_out_path,
+            "{\"prompt\": \"a b\", \"completion\": \"c d\"}\n\
+             {\"prompt\": \"a c\", \"completion\": \"d e\"}\n",
+        )
+        .unwrap();
+
+        let out_dir = dir.path().join("adapter");
+        let best_dir = dir.path().join("best_adapter");
+        let summary_path = dir.path().join(DISTILL_SUMMARY_FILENAME);
+
+        let report = run_sft_with_client(
+            client,
+            &SftConfig {
+                model: "in-memory".into(),
+                data: data_path,
+                lora,
+                lr: 2e-2,
+                steps: 999, // overridden by target_epochs = 4.0 on 2 rows / batch 1 => 8 steps
+                batch_size: 1,
+                out: out_dir,
+                seed: 7,
+                sample_prompt: None,
+                device: TrainDevice::Cpu,
+                dtype: TrainDType::Auto,
+                safeguards: TrainingSafeguards {
+                    target_epochs: Some(4.0),
+                    min_lr_ratio: Some(0.1),
+                    warmup_steps: Some(2),
+                    held_out: Some(held_out_path),
+                    score_every: Some(4),
+                    save_best: true,
+                    early_stop_patience: Some(5),
+                    min_train_ce: None,
+                    abort_on_bos_collapse: false,
+                    best_adapter_dir: Some(best_dir.clone()),
+                    summary_path: Some(summary_path.clone()),
+                },
+            },
+        )
+        .unwrap();
+
+        assert_eq!(report.steps, 8);
+        assert_eq!(report.best_adapter.as_deref(), Some(best_dir.as_path()));
+        assert!(best_dir.join("adapter_model.safetensors").exists());
+        let meta_path = best_dir.join(BEST_ADAPTER_META_FILENAME);
+        assert!(meta_path.exists());
+        assert!(summary_path.exists());
+
+        let meta: BestAdapterMeta =
+            serde_json::from_str(&std::fs::read_to_string(&meta_path).unwrap()).unwrap();
+        let summary: DistillSummary =
+            serde_json::from_str(&std::fs::read_to_string(&summary_path).unwrap()).unwrap();
+        assert_eq!(summary.steps_completed, 8);
+        assert!(!summary.early_stopped);
+        assert_eq!(summary.eval_history.len(), 2);
+        assert_eq!(summary.best_step, Some(meta.step));
+        assert!(summary.best_held_out_ce.unwrap().is_finite());
+        assert!(summary.final_held_out_ce.unwrap().is_finite());
+        assert!(summary.bos_top_token_share.is_some());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let meta_mode = std::fs::metadata(&meta_path).unwrap().permissions().mode() & 0o777;
+            let summary_mode =
+                std::fs::metadata(&summary_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(meta_mode, 0o644);
+            assert_eq!(summary_mode, 0o644);
+        }
     }
 
     #[test]

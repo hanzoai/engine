@@ -5,7 +5,7 @@
 use std::path::PathBuf;
 
 use anyhow::Result;
-use hanzo_train::{run_distill, DistillConfig, LoraConfig};
+use hanzo_train::{run_distill, DistillConfig, LoraConfig, TrainingSafeguards};
 
 /// Arguments for `hanzo distill`, as parsed by the CLI.
 pub struct DistillRunConfig {
@@ -22,6 +22,15 @@ pub struct DistillRunConfig {
     pub out: PathBuf,
     pub seed: u64,
     pub sample_prompt: Option<String>,
+    pub target_epochs: Option<f64>,
+    pub min_lr_ratio: Option<f64>,
+    pub warmup_steps: Option<usize>,
+    pub held_out: Option<PathBuf>,
+    pub score_every: Option<usize>,
+    pub save_best: bool,
+    pub early_stop_patience: Option<usize>,
+    pub min_train_ce: Option<f64>,
+    pub abort_on_bos_collapse: bool,
 }
 
 pub fn run_distill_cmd(cfg: DistillRunConfig) -> Result<()> {
@@ -29,6 +38,18 @@ pub fn run_distill_cmd(cfg: DistillRunConfig) -> Result<()> {
         rank: cfg.lora_rank,
         alpha: cfg.lora_alpha.unwrap_or(2.0 * cfg.lora_rank as f64),
         target_modules: LoraConfig::default_target_modules(),
+    };
+    let safeguards = TrainingSafeguards {
+        target_epochs: cfg.target_epochs,
+        min_lr_ratio: cfg.min_lr_ratio,
+        warmup_steps: cfg.warmup_steps,
+        held_out: cfg.held_out,
+        score_every: cfg.score_every,
+        save_best: cfg.save_best,
+        early_stop_patience: cfg.early_stop_patience,
+        min_train_ce: cfg.min_train_ce,
+        abort_on_bos_collapse: cfg.abort_on_bos_collapse,
+        ..TrainingSafeguards::default()
     };
     let report = run_distill(&DistillConfig {
         teacher: cfg.teacher,
@@ -43,6 +64,7 @@ pub fn run_distill_cmd(cfg: DistillRunConfig) -> Result<()> {
         out: cfg.out,
         seed: cfg.seed,
         sample_prompt: cfg.sample_prompt,
+        safeguards,
     })?;
 
     println!(
@@ -51,10 +73,29 @@ pub fn run_distill_cmd(cfg: DistillRunConfig) -> Result<()> {
         report.examples
     );
     println!("adapter: {}", report.sft.adapter.display());
+    if let Some(ref best) = report.best_adapter {
+        println!(
+            "best_adapter: {} (step={:?}, held_out_ce={:?})",
+            best.display(),
+            report.summary.best_step,
+            report.summary.best_held_out_ce
+        );
+    }
+    println!("summary: {}", report.summary_path.display());
     println!(
         "trainable params: {}  steps: {}  final loss: {:.4}",
         report.sft.trainable_params, report.sft.steps, report.sft.final_loss
     );
+    if report.summary.early_stopped {
+        println!(
+            "early_stopped: true  reason: {}",
+            report
+                .summary
+                .early_stop_reason
+                .as_deref()
+                .unwrap_or("unknown")
+        );
+    }
     if let Some(sample) = report.sft.sample {
         println!("sample: {sample}");
     }

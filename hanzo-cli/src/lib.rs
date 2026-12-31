@@ -295,6 +295,15 @@ pub async fn run_main() -> Result<()> {
             out,
             seed,
             sample_prompt,
+            target_epochs,
+            min_lr_ratio,
+            warmup_steps,
+            held_out,
+            score_every,
+            save_best,
+            early_stop_patience,
+            min_train_ce,
+            abort_on_bos_collapse,
         } => {
             args::refuse_zen(&teacher, "distill")?;
             args::refuse_zen(&student, "distill")?;
@@ -312,6 +321,15 @@ pub async fn run_main() -> Result<()> {
                 out,
                 seed,
                 sample_prompt,
+                target_epochs,
+                min_lr_ratio,
+                warmup_steps,
+                held_out,
+                score_every,
+                save_best,
+                early_stop_patience,
+                min_train_ce,
+                abort_on_bos_collapse,
             })?;
         }
 

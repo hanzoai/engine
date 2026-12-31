@@ -53,6 +53,7 @@ pub fn run_train(cfg: TrainRunConfig) -> Result<()> {
         sample_prompt: cfg.sample_prompt,
         device: requested_device,
         dtype: cfg.dtype,
+        safeguards: Default::default(),
     };
 
     // Llama-family models train against the engine's own loaded (dequantized) weights; every

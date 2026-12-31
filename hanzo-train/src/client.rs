@@ -22,10 +22,33 @@ use tokenizers::Tokenizer;
 use crate::loader::{load_base_model, BaseModel};
 use crate::model::LoraModel;
 use crate::provenance::{HardwareFingerprint, TrainingProvenanceReceipt};
+use crate::safeguards::{
+    detect_bos_collapse_with_targets, BosCollapseReport, DEFAULT_BOS_COLLAPSE_SHARE,
+};
 use crate::save::SaveProvenanceContext;
 use crate::types::{
     AdamParams, Datum, ForwardBackwardOutput, LoraConfig, ModelInput, SamplingParams,
 };
+
+/// Held-out evaluation metrics computed from a single detached forward pass per
+/// row — reuses the already-computed logits for CE, top-1 accuracy, exact match,
+/// and first-token BOS collapse detection (zero extra forward passes).
+#[derive(Clone, Debug, PartialEq)]
+pub struct HeldOutEval {
+    /// Mean next-token cross-entropy over all supervised held-out tokens.
+    pub held_out_ce: f64,
+    /// Token-level greedy top-1 accuracy over all supervised held-out tokens.
+    pub held_out_top1: f64,
+    /// Row-level greedy exact-match fraction across evaluated held-out rows.
+    pub held_out_exact: f64,
+    /// Number of held-out rows with at least one supervised token.
+    pub rows_evaluated: usize,
+    /// Total supervised held-out tokens evaluated.
+    pub tokens_evaluated: usize,
+    /// First-token collapse / BOS anomaly analysis from the first supervised
+    /// position of each evaluated held-out row.
+    pub bos_report: BosCollapseReport,
+}
 
 pub struct TrainingClient {
     model: LoraModel,
@@ -298,6 +321,120 @@ impl TrainingClient {
         self.optimizer.as_mut().unwrap().step(&grads)?;
         self.steps += 1;
         Ok(())
+    }
+
+    /// Evaluate a held-out dataset without building an autograd graph.
+    ///
+    /// Computes mean masked CE, greedy token top-1 accuracy, row exact-match
+    /// rate, and first-token BOS collapse diagnostics from the single forward
+    /// pass logits (zero extra forward passes).
+    pub fn eval_held_out(&self, data: &[Datum]) -> anyhow::Result<HeldOutEval> {
+        anyhow::ensure!(
+            !data.is_empty(),
+            "eval_held_out called with an empty held-out dataset"
+        );
+
+        let mut total_nll = 0.0f64;
+        let mut total_weight = 0.0f64;
+        let mut total_top1_correct = 0usize;
+        let mut total_tokens = 0usize;
+        let mut exact_rows = 0usize;
+        let mut rows_evaluated = 0usize;
+        let mut first_preds: Vec<(u32, String)> = Vec::with_capacity(data.len());
+        let mut first_targets: Vec<u32> = Vec::with_capacity(data.len());
+
+        for datum in data {
+            datum.validate()?;
+            let n = datum.model_input.len();
+            let active_count = datum.weights.iter().filter(|&&w| w != 0.0).count();
+            if active_count == 0 {
+                continue;
+            }
+
+            let mut active_idx = Vec::with_capacity(active_count);
+            let mut active_targets = Vec::with_capacity(active_count);
+            let mut active_weights = Vec::with_capacity(active_count);
+            for (i, (&t, &w)) in datum
+                .target_tokens
+                .iter()
+                .zip(datum.weights.iter())
+                .enumerate()
+            {
+                if w != 0.0 {
+                    active_idx.push(i as u32);
+                    active_targets.push(t);
+                    active_weights.push(w);
+                }
+            }
+
+            let input = Tensor::from_slice(datum.model_input.to_ints(), (1, n), &self.device)?;
+            let hs = self.model.forward_hidden_detached(&input)?;
+            let hidden = hs.dim(D::Minus1)?;
+            let hs_2d = hs.reshape((n, hidden))?;
+
+            let logits = if active_count == n {
+                self.model.project_logits(&hs_2d)?
+            } else {
+                let idx = Tensor::from_vec(active_idx, (active_count,), &self.device)?;
+                let active_hs = hs_2d.index_select(&idx, 0)?;
+                self.model.project_logits(&active_hs)?
+            }
+            .to_dtype(DType::F32)?;
+
+            let targets_t =
+                Tensor::from_slice(active_targets.as_slice(), (active_count,), &self.device)?;
+            let weights_t =
+                Tensor::from_slice(active_weights.as_slice(), (active_count,), &self.device)?;
+            let nll_sum = crate::loss::masked_nll_sum(&logits, &targets_t, &weights_t)?
+                .to_scalar::<f32>()? as f64;
+            total_nll += nll_sum;
+            total_weight += datum.trained_tokens() as f64;
+
+            // Reuse the exact same logits tensor for greedy top-1, exact match,
+            // and first-token BOS collapse detection (zero extra forward passes).
+            let preds = logits.argmax(D::Minus1)?.to_vec1::<u32>()?;
+            let mut row_exact = true;
+            for (&pred, &tgt) in preds.iter().zip(active_targets.iter()) {
+                if pred == tgt {
+                    total_top1_correct += 1;
+                } else {
+                    row_exact = false;
+                }
+            }
+            total_tokens += active_count;
+            if row_exact {
+                exact_rows += 1;
+            }
+            rows_evaluated += 1;
+
+            let first_pred = preds[0];
+            let decoded = self
+                .tokenizer
+                .decode(&[first_pred], false)
+                .unwrap_or_default();
+            first_preds.push((first_pred, decoded));
+            first_targets.push(active_targets[0]);
+        }
+
+        anyhow::ensure!(
+            rows_evaluated > 0 && total_weight > 0.0 && total_tokens > 0,
+            "held-out dataset has no supervised tokens (all loss weights are zero)"
+        );
+
+        let bos_report = detect_bos_collapse_with_targets(
+            &first_preds,
+            Some(&first_targets),
+            DEFAULT_BOS_COLLAPSE_SHARE,
+        );
+
+        Ok(HeldOutEval {
+            held_out_ce: total_nll / total_weight,
+            held_out_top1: total_top1_correct as f64 / total_tokens as f64,
+            held_out_exact: exact_rows as f64 / rows_evaluated as f64,
+            rows_evaluated,
+            tokens_evaluated: total_tokens,
+            bos_report,
+        })
     }
 
     /// Decode up to `params.max_tokens` new tokens from the current weights using

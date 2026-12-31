@@ -22,11 +22,13 @@ pub mod merge;
 pub mod model;
 pub mod provenance;
 pub mod run;
+pub mod safeguards;
 pub mod save;
 pub mod types;
 
 pub use client::{
-    create_lora_training_client, create_lora_training_client_from_engine, TrainingClient,
+    create_lora_training_client, create_lora_training_client_from_engine, HeldOutEval,
+    TrainingClient,
 };
 pub use device::{
     format_device, format_dtype, resolve_training_dtype, select_training_device,
@@ -39,4 +41,11 @@ pub use provenance::{
     PROVENANCE_RECEIPT_FILENAME, PROVENANCE_RECEIPT_SCHEMA,
 };
 pub use run::{run_sft, run_sft_with_client, SftConfig, SftReport};
+pub use safeguards::{
+    cosine_lr, detect_bos_collapse, detect_bos_collapse_with_targets, plan_training_steps,
+    scheduled_lr, write_json_0644, BestAdapterMeta, BosCollapseReport, DistillSummary,
+    EvalDecision, EvalSnapshot, EvalTracker, StepPlan, TrainingSafeguards,
+    BEST_ADAPTER_META_FILENAME, DEFAULT_BOS_COLLAPSE_SHARE, DISTILL_SUMMARY_FILENAME,
+    MAX_TARGET_EPOCHS, MEMORIZATION_MIN_HELD_OUT_IMPROVEMENT,
+};
 pub use types::{AdamParams, Datum, ForwardBackwardOutput, LoraConfig, ModelInput, SamplingParams};
