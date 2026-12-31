@@ -43,7 +43,7 @@ use layers::{
 /// Trainable pure-Rust LoRA + STE QAT + 3D M-RoPE multimodal decoder for Qwen3.5
 /// (`zen6-nano-*`, `zen5`, `zen6`).
 pub struct Qwen35LoraModel {
-    embed: Embedding,
+    embed: Option<Embedding>,
     layers: Vec<Qwen35Layer>,
     norm: RmsNorm,
     lm_head: Linear,
@@ -95,6 +95,16 @@ fn make_linear_q35(
 ) -> Result<LoraLinear> {
     let weight = weights.get(&format!("{prefix}.weight"))?;
     let bias = weights.get_opt(&format!("{prefix}.bias"))?;
+    if !lora.adapts_layer(layer_idx, leaf) || lora.rank == 0 {
+        let base = Linear::new(weight, bias);
+        let frozen_qat = if lora.qat.adapted_only {
+            QatConfig::default()
+        } else {
+            lora.qat
+        };
+        return Ok(LoraLinear::frozen_qat(base, frozen_qat));
+    }
+
     let base_frob = if lora.qat.max_rel_frob.is_some() {
         (weight
             .detach()
@@ -107,15 +117,6 @@ fn make_linear_q35(
         0.0
     };
     let base = Linear::new(weight, bias);
-
-    if !lora.adapts_layer(layer_idx, leaf) || lora.rank == 0 {
-        let frozen_qat = if lora.qat.adapted_only {
-            QatConfig::default()
-        } else {
-            lora.qat
-        };
-        return Ok(LoraLinear::frozen_qat(base, frozen_qat));
-    }
 
     let a = varmap.get(
         (lora.rank, in_dim),
@@ -504,7 +505,7 @@ impl Qwen35LoraModel {
         let lm_head = Linear::new(lm_head_w, None);
 
         Ok(Self {
-            embed,
+            embed: Some(embed),
             layers,
             norm,
             lm_head,
@@ -539,9 +540,9 @@ impl Qwen35LoraModel {
 
     /// The layers split at the first trained one.
     pub(crate) fn stack(&self) -> Result<Stack<'_, Qwen35Layer>> {
-        self.whole()?;
+        let embed = self.whole_embed()?;
         Ok(Stack {
-            embed: &self.embed,
+            embed,
             layers: &self.layers,
             first: self.min_layer,
             norm: &self.norm,
@@ -552,16 +553,20 @@ impl Qwen35LoraModel {
         })
     }
 
-    /// Frees the frozen layers; only the parts taken from [`Self::stack`] run afterwards.
+    /// Frees the frozen layers and input embedding table; only the parts taken from [`Self::stack`]
+    /// run afterwards. On untied checkpoints this also reclaims the full `embed_tokens` table.
     pub fn drop_frozen_layers(&mut self) {
         self.layers.clear();
+        self.embed = None;
     }
 
-    fn whole(&self) -> Result<()> {
+    fn whole_embed(&self) -> Result<&Embedding> {
         if self.layers.is_empty() {
             hanzo_ml::bail!("the layers of this model were freed");
         }
-        Ok(())
+        self.embed
+            .as_ref()
+            .ok_or_else(|| hanzo_ml::Error::Msg("the layers of this model were freed".into()))
     }
 
     fn causal_mask(&self, l: usize) -> Result<Option<Tensor>> {
@@ -598,12 +603,12 @@ impl Qwen35LoraModel {
     }
 
     fn hidden(&self, input_ids: &Tensor, base_only: bool) -> Result<Tensor> {
-        self.whole()?;
+        let embed = self.whole_embed()?;
         let (_b, l) = input_ids.dims2()?;
         let cos = self.cos.narrow(0, 0, l)?;
         let sin = self.sin.narrow(0, 0, l)?;
         let mask = self.causal_mask(l)?;
-        let xs = self.embed.forward(input_ids)?;
+        let xs = embed.forward(input_ids)?;
         self.run_layers(xs, &cos, &sin, mask.as_ref(), base_only)
     }
 
@@ -620,9 +625,9 @@ impl Qwen35LoraModel {
         video_grids: &[Vec<[usize; 3]>],
         base_only: bool,
     ) -> Result<Tensor> {
-        self.whole()?;
+        let embed = self.whole_embed()?;
         let (_b, l) = input_ids.dims2()?;
-        let mut xs = self.embed.forward(input_ids)?;
+        let mut xs = embed.forward(input_ids)?;
 
         let image_tok = self
             .vision_config

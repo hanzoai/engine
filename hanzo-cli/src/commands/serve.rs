@@ -13,6 +13,7 @@ use hanzo_engine::{
 use hanzo_server_core::{
     approvals::ApprovalBroker,
     decisions::KaiRuntime,
+    pq_tls::{build_http_acceptor, EnginePqTlsConfig, TlsAcceptor},
     route_registry::{RouteInfo, RouteKind, API_ROUTES},
     router::RouterBuilder,
     server::ServerBuilder,
@@ -60,6 +61,8 @@ pub(crate) async fn start_server(
 ) -> Result<EmbeddedServerHandle> {
     crate::ensure_cuda_device_order();
     initialize_logging();
+    let tls_acceptor = build_engine_pq_tls(&server)?;
+    let is_tls = tls_acceptor.is_some();
     let port = claim(&server.host, server.port).await?;
 
     let defaults = server.defaults.clone().validated()?;
@@ -262,15 +265,26 @@ pub(crate) async fn start_server(
         )
         .await?;
         app = app.nest("/ui", ui_router);
-        info!("UI available at http://{}:{}/ui", server.host, server.port);
+        let ui_scheme = if is_tls { "https" } else { "http" };
+        info!(
+            "UI available at {ui_scheme}://{}:{}/ui",
+            server.host, server.port
+        );
     }
 
     let hanzo_for_handle = hanzo_for_mdns.clone();
     let listener = port.listen(1024)?;
     let bound_port = listener.local_addr()?.port();
 
-    info!("Server listening on http://{}:{}", server.host, bound_port);
-    log_api_surfaces(&server.host, bound_port);
+    if is_tls {
+        info!(
+            "Server listening on https://{}:{} (Pure-PQ ML-KEM-1024 + ML-DSA mTLS 1.3)",
+            server.host, bound_port
+        );
+    } else {
+        info!("Server listening on http://{}:{}", server.host, bound_port);
+    }
+    log_api_surfaces(&server.host, bound_port, is_tls);
 
     let zap_handle = start_engine_zap(&server, app.clone()).await?;
     let advertiser = start_advertiser(&server, bound_port, hanzo_for_mdns, kai_model_ids.clone());
@@ -279,6 +293,7 @@ pub(crate) async fn start_server(
         server.host,
         listener,
         app,
+        tls_acceptor,
         hanzo_for_handle,
         kai_model_ids,
         advertiser,
@@ -303,6 +318,19 @@ pub(crate) async fn claim(host: &str, port: u16) -> Result<tokio::net::TcpSocket
         .bind(at)
         .with_context(|| format!("{at} cannot be served on"))?;
     Ok(socket)
+}
+
+/// Resolve and validate Pure-PQ mTLS 1.3 configuration for the engine HTTP listener.
+/// Fails closed whenever Pure-PQ TLS is enabled (explicitly or via mounted certs on a
+/// non-loopback interface) with missing, incomplete, or classical credentials.
+pub(crate) fn build_engine_pq_tls(server: &ServerOptions) -> Result<Option<TlsAcceptor>> {
+    let pq_cfg = EnginePqTlsConfig::from_cli_and_env(&server.host, &server.to_pq_tls_options())
+        .map_err(anyhow::Error::msg)?;
+    let Some(cfg) = pq_cfg else {
+        return Ok(None);
+    };
+    let acceptor = build_http_acceptor(&cfg.tls).map_err(anyhow::Error::msg)?;
+    Ok(Some(acceptor))
 }
 
 /// Start the Pure-PQ native binary ZAP listener (`--zap-addr` / `HANZO_ZAP_ADDR`,
@@ -331,13 +359,7 @@ pub(crate) async fn start_engine_zap(
 /// Returns `true` when `host` is a loopback bind address (`127.0.0.1`, `::1`, `localhost`,
 /// or any loopback IP) so local test servers are never auto-discovered by production routers.
 pub(crate) fn is_loopback_host(host: &str) -> bool {
-    let trimmed = host.trim().trim_start_matches('[').trim_end_matches(']');
-    if trimmed.eq_ignore_ascii_case("localhost") {
-        return true;
-    }
-    trimmed
-        .parse::<std::net::IpAddr>()
-        .is_ok_and(|ip| ip.is_loopback())
+    hanzo_server_core::pq_tls::is_loopback_host(host)
 }
 
 /// Advertise the ready engine over mDNS (unless `--no-advertise` or bound to a loopback
@@ -438,17 +460,19 @@ fn enforce_license_or_abort() {
     debug!("license enforcement disabled (dev build)");
 }
 
-pub(crate) fn log_api_surfaces(host: &str, port: u16) {
+pub(crate) fn log_api_surfaces(host: &str, port: u16, is_tls: bool) {
     let client_host = match host {
         "0.0.0.0" => "localhost",
         "::" => "[::1]",
         host => host,
     };
-    let root = format!("http://{client_host}:{port}");
+    let http_scheme = if is_tls { "https" } else { "http" };
+    let ws_scheme = if is_tls { "wss" } else { "ws" };
+    let root = format!("{http_scheme}://{client_host}:{port}");
 
     info!("OpenAI-compatible API: {root}/v1");
     info!("Anthropic-compatible API: {root}");
-    info!("Native Binary WebSocket API: ws://{client_host}:{port}/v1/ws");
+    info!("Native Binary WebSocket API: {ws_scheme}://{client_host}:{port}/v1/ws");
     info!("Swagger UI docs: {root}/docs");
 
     log_routes(API_ROUTES, RouteKind::OpenAi);

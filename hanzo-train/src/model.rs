@@ -20,7 +20,7 @@ use crate::config::ModelConfig;
 use crate::lora::{LoraDelta, LoraLinear};
 use crate::qat::QatConfig;
 use crate::qwen3_5::{Qwen35Layer, Qwen35LoraModel};
-use crate::suffix::{Block, Held, Stack, Suffix};
+use crate::suffix::{Block, Held, LayerWeightMode, Stack, StreamingRowStats, Suffix};
 use crate::types::LoraConfig;
 
 /// Frozen base weights keyed by Hugging Face tensor name.
@@ -375,11 +375,84 @@ impl UpperLayers {
         chunk_tokens: usize,
         each: &mut dyn FnMut(usize, usize, &Tensor) -> Result<()>,
     ) -> Result<()> {
+        self.logits_chunked_with_mode(
+            states,
+            starts,
+            base_only,
+            LayerWeightMode::Exact,
+            chunk_tokens,
+            each,
+        )
+    }
+
+    /// Like [`Self::logits_chunked`], streaming per-layer and vocab-sliced `lm_head` weight
+    /// perturbations under `mode` without duplicating the suffix stack.
+    pub fn logits_chunked_with_mode(
+        &self,
+        states: &[&Tensor],
+        starts: &[usize],
+        base_only: bool,
+        mode: LayerWeightMode,
+        chunk_tokens: usize,
+        each: &mut dyn FnMut(usize, usize, &Tensor) -> Result<()>,
+    ) -> Result<()> {
         match &self.0 {
             Upper::Standard(s) => {
-                s.logits_chunked(states, starts, base_only, chunk_tokens, each)
+                s.logits_chunked_with_mode(states, starts, base_only, mode, chunk_tokens, each)
             }
-            Upper::Qwen35(s) => s.logits_chunked(states, starts, base_only, chunk_tokens, each),
+            Upper::Qwen35(s) => {
+                s.logits_chunked_with_mode(states, starts, base_only, mode, chunk_tokens, each)
+            }
+        }
+    }
+
+    /// Layer-outer + online vocab-sliced NLL/argmax scoring under `mode`, keeping peak extra GPU
+    /// weight memory bounded to one layer (during the layer sweep) and one `lm_head` vocab slice.
+    pub(crate) fn score_streaming_nll_argmax(
+        &self,
+        states_cpu: &[&Tensor],
+        starts: &[usize],
+        targets: &[&[u32]],
+        mode: LayerWeightMode,
+        head_chunk_tokens: usize,
+    ) -> Result<Vec<StreamingRowStats>> {
+        match &self.0 {
+            Upper::Standard(s) => {
+                s.score_streaming_nll_argmax(states_cpu, starts, targets, mode, head_chunk_tokens)
+            }
+            Upper::Qwen35(s) => {
+                s.score_streaming_nll_argmax(states_cpu, starts, targets, mode, head_chunk_tokens)
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn score_streaming_nll_argmax_with_vocab_chunk(
+        &self,
+        states_cpu: &[&Tensor],
+        starts: &[usize],
+        targets: &[&[u32]],
+        mode: LayerWeightMode,
+        head_chunk_tokens: usize,
+        vocab_chunk: usize,
+    ) -> Result<Vec<StreamingRowStats>> {
+        match &self.0 {
+            Upper::Standard(s) => s.score_streaming_nll_argmax_with_vocab_chunk(
+                states_cpu,
+                starts,
+                targets,
+                mode,
+                head_chunk_tokens,
+                vocab_chunk,
+            ),
+            Upper::Qwen35(s) => s.score_streaming_nll_argmax_with_vocab_chunk(
+                states_cpu,
+                starts,
+                targets,
+                mode,
+                head_chunk_tokens,
+                vocab_chunk,
+            ),
         }
     }
 
@@ -429,9 +502,68 @@ impl UpperLayers {
         chunk_tokens: usize,
         loss: &mut dyn FnMut(usize, usize, usize, &Tensor) -> Result<Tensor>,
     ) -> Result<GradStore> {
+        self.learn_chunked_with_mode(
+            vars,
+            states,
+            starts,
+            LayerWeightMode::Exact,
+            chunk_tokens,
+            loss,
+        )
+    }
+
+    /// Like [`Self::learn_chunked`], streaming per-layer and vocab-sliced `lm_head` weight
+    /// perturbations under `mode` (`O(1 layer)` peak extra weight memory).
+    pub fn learn_chunked_with_mode(
+        &self,
+        vars: &[Var],
+        states: &[&Tensor],
+        starts: &[usize],
+        mode: LayerWeightMode,
+        chunk_tokens: usize,
+        loss: &mut dyn FnMut(usize, usize, usize, &Tensor) -> Result<Tensor>,
+    ) -> Result<GradStore> {
         match &self.0 {
-            Upper::Standard(s) => s.learn_chunked(vars, states, starts, chunk_tokens, loss),
-            Upper::Qwen35(s) => s.learn_chunked(vars, states, starts, chunk_tokens, loss),
+            Upper::Standard(s) => {
+                s.learn_chunked_with_mode(vars, states, starts, mode, chunk_tokens, loss)
+            }
+            Upper::Qwen35(s) => {
+                s.learn_chunked_with_mode(vars, states, starts, mode, chunk_tokens, loss)
+            }
+        }
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn learn_chunked_with_mode_and_vocab_chunk(
+        &self,
+        vars: &[Var],
+        states: &[&Tensor],
+        starts: &[usize],
+        mode: LayerWeightMode,
+        chunk_tokens: usize,
+        vocab_chunk: usize,
+        loss: &mut dyn FnMut(usize, usize, usize, &Tensor) -> Result<Tensor>,
+    ) -> Result<GradStore> {
+        match &self.0 {
+            Upper::Standard(s) => s.learn_chunked_with_mode_and_vocab_chunk(
+                vars,
+                states,
+                starts,
+                mode,
+                chunk_tokens,
+                vocab_chunk,
+                loss,
+            ),
+            Upper::Qwen35(s) => s.learn_chunked_with_mode_and_vocab_chunk(
+                vars,
+                states,
+                starts,
+                mode,
+                chunk_tokens,
+                vocab_chunk,
+                loss,
+            ),
         }
     }
 
@@ -460,7 +592,7 @@ pub enum LoraModel {
 }
 
 pub struct StandardLoraModel {
-    embed: Embedding,
+    embed: Option<Embedding>,
     layers: Vec<Layer>,
     norm: RmsNorm,
     lm_head: Linear,
@@ -778,7 +910,7 @@ impl StandardLoraModel {
         let lm_head = Linear::new(lm_head_w, None);
 
         Ok(Self {
-            embed,
+            embed: Some(embed),
             layers,
             norm,
             lm_head,
@@ -805,9 +937,9 @@ impl StandardLoraModel {
 
     /// The layers split at the first trained one.
     fn stack(&self) -> Result<Stack<'_, Layer>> {
-        self.whole()?;
+        let embed = self.whole_embed()?;
         Ok(Stack {
-            embed: &self.embed,
+            embed,
             layers: &self.layers,
             first: self.min_layer,
             norm: &self.norm,
@@ -818,16 +950,20 @@ impl StandardLoraModel {
         })
     }
 
-    /// Frees the frozen layers; only the parts taken from [`Self::stack`] run afterwards.
+    /// Frees the frozen layers and input embedding table; only the parts taken from [`Self::stack`]
+    /// run afterwards. On untied checkpoints this also reclaims the full `embed_tokens` table.
     pub fn drop_frozen_layers(&mut self) {
         self.layers.clear();
+        self.embed = None;
     }
 
-    fn whole(&self) -> Result<()> {
+    fn whole_embed(&self) -> Result<&Embedding> {
         if self.layers.is_empty() {
             hanzo_ml::bail!("the layers of this model were freed");
         }
-        Ok(())
+        self.embed
+            .as_ref()
+            .ok_or_else(|| hanzo_ml::Error::Msg("the layers of this model were freed".into()))
     }
 
     /// Allocate an empty per-layer KV cache for detached autoregressive sampling.
@@ -854,12 +990,12 @@ impl StandardLoraModel {
 
     /// Hidden states for `input_ids` `(b, l)` -> `(b, l, hidden)`.
     fn hidden(&self, input_ids: &Tensor, base_only: bool) -> Result<Tensor> {
-        self.whole()?;
+        let embed = self.whole_embed()?;
         let (_b, l) = input_ids.dims2()?;
         let cos = self.cos.narrow(0, 0, l)?;
         let sin = self.sin.narrow(0, 0, l)?;
         let mask = self.causal_mask(l, 0)?;
-        let mut xs = self.embed.forward(input_ids)?;
+        let mut xs = embed.forward(input_ids)?;
         for (idx, layer) in self.layers.iter().enumerate() {
             if !base_only && self.min_layer > 0 && idx == self.min_layer {
                 xs = xs.detach();
@@ -888,12 +1024,12 @@ impl StandardLoraModel {
     /// Detached (no-grad) hidden states before `lm_head`: `(b, l) -> (b, l, hidden)`.
     /// Used for held-out evaluation so no autograd graph is constructed.
     pub fn forward_hidden_detached(&self, input_ids: &Tensor) -> Result<Tensor> {
-        self.whole()?;
+        let embed = self.whole_embed()?;
         let (_b, l) = input_ids.dims2()?;
         let cos = self.cos.narrow(0, 0, l)?;
         let sin = self.sin.narrow(0, 0, l)?;
         let mask = self.causal_mask(l, 0)?;
-        let mut xs = self.embed.forward(input_ids)?;
+        let mut xs = embed.forward(input_ids)?;
         for layer in &self.layers {
             let mut ephemeral_kv = None;
             xs = layer.forward_cached(&xs, &cos, &sin, mask.as_ref(), &mut ephemeral_kv)?;
@@ -931,7 +1067,7 @@ impl StandardLoraModel {
         pos: usize,
         cache: &mut KvCache,
     ) -> Result<Tensor> {
-        self.whole()?;
+        let embed = self.whole_embed()?;
         let (_b, l) = input_ids.dims2()?;
         if l == 0 {
             return Err(hanzo_ml::Error::Msg(
@@ -967,7 +1103,7 @@ impl StandardLoraModel {
         let cos = self.cos.narrow(0, pos, l)?;
         let sin = self.sin.narrow(0, pos, l)?;
         let mask = self.causal_mask(l, pos)?;
-        let mut xs = self.embed.forward(input_ids)?;
+        let mut xs = embed.forward(input_ids)?;
         for (layer, kv_slot) in self.layers.iter().zip(cache.layers.iter_mut()) {
             xs = layer.forward_cached(&xs, &cos, &sin, mask.as_ref(), kv_slot)?;
         }
@@ -991,6 +1127,16 @@ fn make_linear(
 ) -> Result<LoraLinear> {
     let weight = weights.get(&format!("{prefix}.weight"))?;
     let bias = weights.get_opt(&format!("{prefix}.bias"))?;
+    if !lora.adapts_layer(layer_idx, leaf) || lora.rank == 0 {
+        let base = Linear::new(weight, bias);
+        let frozen_qat = if lora.qat.adapted_only {
+            QatConfig::default()
+        } else {
+            lora.qat
+        };
+        return Ok(LoraLinear::frozen_qat(base, frozen_qat));
+    }
+
     let base_frob = if lora.qat.max_rel_frob.is_some() {
         (weight
             .detach()
@@ -1003,15 +1149,6 @@ fn make_linear(
         0.0
     };
     let base = Linear::new(weight, bias);
-
-    if !lora.adapts_layer(layer_idx, leaf) || lora.rank == 0 {
-        let frozen_qat = if lora.qat.adapted_only {
-            QatConfig::default()
-        } else {
-            lora.qat
-        };
-        return Ok(LoraLinear::frozen_qat(base, frozen_qat));
-    }
 
     // Keep trainable LoRA factors in F32 so AdamW uses full-precision moments + fused
     // `adamw_f32` GPU kernels and works uniformly across CUDA, Metal, ROCm, and CPU.

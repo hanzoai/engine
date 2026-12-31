@@ -122,14 +122,26 @@ fn from_base(
     );
     let varmap = VarMap::new();
     let model = LoraModel::new(&base.config, &base.weights, &lora, &varmap)?;
+    let BaseModel {
+        tokenizer,
+        eos_token_id,
+        bos_token_id,
+        base_model_sha256,
+        weights,
+        ..
+    } = base;
+    // Drop the raw weight map before returning and flush any temporary buffers created during
+    // model construction (e.g. centered RMSNorm shifts or dtype casts) out of Metal's pool.
+    drop(weights);
+    crate::device::release_device_cache(&device)?;
     Ok(TrainingClient {
         model,
         varmap,
         lora,
-        tokenizer: base.tokenizer,
-        eos_token_id: base.eos_token_id,
-        bos_token_id: base.bos_token_id,
-        base_model_sha256: base.base_model_sha256,
+        tokenizer,
+        eos_token_id,
+        bos_token_id,
+        base_model_sha256,
         dataset_sha256: None,
         batch_hasher: Sha256::new(),
         batches_seen: 0,

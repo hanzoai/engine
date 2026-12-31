@@ -263,6 +263,7 @@ pub mod observe;
 pub mod openai;
 pub mod openapi_doc;
 pub mod ple_adapters;
+pub mod pq_tls;
 pub mod realtime;
 pub mod realtime_protocol;
 pub mod responses;

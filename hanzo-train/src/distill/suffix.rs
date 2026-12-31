@@ -10,12 +10,14 @@ use rand::{rngs::StdRng, seq::SliceRandom, Rng, SeedableRng};
 use super::{finish, validate_distill_config, DistillConfig, DistillReport, Trained};
 use crate::client::{Aim, SuffixRow, SuffixScore, TrainingClient};
 use crate::data::load_examples_with_meta;
+use crate::device::release_device_cache;
 use crate::model::UpperLayers;
 use crate::provenance::sha256_file_streaming;
 use crate::safeguards::{
     plan_training_steps, scheduled_lr, swap_dir_atomic, write_json_0644, BestAdapterMeta,
     EvalDecision, EvalSnapshot, EvalTracker, BEST_ADAPTER_META_FILENAME,
 };
+use crate::suffix::LayerWeightMode;
 use crate::types::AdamParams;
 
 /// Share of the steps that raise the learning rate to its full value.
@@ -156,7 +158,8 @@ fn select_stratified_train_indices(rows: &[SuffixRow], sample: usize, seed: u64)
     select_stratified_indices(&meta, sample, seed)
 }
 
-/// Scores of both sets as the BF16 master gives them and, with `group`, as its 4-bit copy will.
+/// Scores of both sets as the BF16 master gives them and, with `group`, as its 4-bit copy will
+/// (streamed one layer and one `lm_head` vocab slice at a time with zero full-suffix duplication).
 fn scores(
     client: &TrainingClient,
     upper: &UpperLayers,
@@ -164,18 +167,49 @@ fn scores(
     head_chunk_tokens: usize,
     sets: [&[&SuffixRow]; 2],
 ) -> anyhow::Result<[Vec<SuffixScore>; 2]> {
+    let started = Instant::now();
+    let set_names = ["train", "held_out"];
     let mut out = [Vec::new(), Vec::new()];
-    for (scores, rows) in out.iter_mut().zip(sets) {
-        scores.push(client.score_suffix_refs_chunked(upper, true, rows, head_chunk_tokens)?);
+    for ((scores, rows), name) in out.iter_mut().zip(sets).zip(set_names) {
+        if !rows.is_empty() {
+            tracing::info!(
+                split = name,
+                rows = rows.len(),
+                mode = "exact",
+                "scoring suffix split"
+            );
+        }
+        scores.push(client.score_suffix_refs_with_mode(
+            upper,
+            true,
+            LayerWeightMode::Exact,
+            rows,
+            head_chunk_tokens,
+        )?);
     }
     if let Some(g) = group {
-        let served = upper.rounded(g)?;
-        for (scores, rows) in out.iter_mut().zip(sets) {
-            scores.push(client.score_suffix_refs_chunked(&served, false, rows, head_chunk_tokens)?);
+        let mode = LayerWeightMode::Rounded { group: g };
+        for ((scores, rows), name) in out.iter_mut().zip(sets).zip(set_names) {
+            if !rows.is_empty() {
+                tracing::info!(
+                    split = name,
+                    rows = rows.len(),
+                    mode = "rounded",
+                    round_group = g,
+                    secs = started.elapsed().as_secs_f64(),
+                    "scoring suffix split"
+                );
+            }
+            scores.push(client.score_suffix_refs_with_mode(
+                upper,
+                false,
+                mode,
+                rows,
+                head_chunk_tokens,
+            )?);
         }
-        drop(served);
     }
-    client.device().synchronize()?;
+    release_device_cache(client.device())?;
     Ok(out)
 }
 
@@ -257,14 +291,27 @@ pub(super) fn run(
         client.suffix_rows_with_categories(&data, cfg.round_group)
     };
     let started = Instant::now();
+    tracing::info!(dataset = %dataset.display(), "loading training dataset for suffix distill");
     let rows = load(dataset)?;
     let held_path = cfg
         .held
         .as_deref()
         .or(cfg.safeguards.held_out.as_deref());
-    let held = held_path.map(load).transpose()?.unwrap_or_default();
+    let held = match held_path {
+        Some(path) => {
+            tracing::info!(held = %path.display(), "loading held-out dataset for suffix distill");
+            load(path)?
+        }
+        None => Vec::new(),
+    };
     let upper = client.upper_layers()?;
     client.drop_frozen_layers()?;
+    tracing::info!(
+        train_rows = rows.len(),
+        held_rows = held.len(),
+        secs = started.elapsed().as_secs_f64(),
+        "dropped frozen lower layers and input embeddings"
+    );
 
     let step_plan = plan_training_steps(
         rows.len(),
@@ -323,7 +370,7 @@ pub(super) fn run(
 
     let mut rng = StdRng::seed_from_u64(cfg.seed);
     let mut order: Vec<usize> = Vec::new();
-    let mut noisy: Option<UpperLayers> = None;
+    let mut noise_seed: u64 = 0;
     let mut drawn = 0usize;
     let mut history = Vec::with_capacity(planned_steps);
     let mut window_answer_ce: Vec<f64> = Vec::new();
@@ -351,19 +398,23 @@ pub(super) fn run(
         }
         let has_answer_row = batch.iter().any(|r| r.aim == Aim::Answer);
         let group = cfg.round_group.filter(|_| rng.random_bool(0.5));
-        if let Some(g) = group {
-            if drawn.is_multiple_of(DRAW) {
-                // The old copy goes first, so that two are never alive.
-                drop(noisy.take());
-                client.device().synchronize()?;
-                noisy = Some(upper.noisy(g)?);
+        let mode = match group {
+            Some(g) => {
+                if drawn.is_multiple_of(DRAW) {
+                    noise_seed = rng.random::<u64>();
+                }
+                drawn += 1;
+                LayerWeightMode::Noisy {
+                    group: g,
+                    seed: noise_seed,
+                }
             }
-            drawn += 1;
-        }
-        let layers = noisy.as_ref().filter(|_| group.is_some()).unwrap_or(&upper);
-        let out = client.forward_backward_suffix_chunked(
-            layers,
+            None => LayerWeightMode::Exact,
+        };
+        let out = client.forward_backward_suffix_with_mode(
+            &upper,
             group.is_none(),
+            mode,
             &batch,
             cfg.ce_weight,
             cfg.kl_beta,
@@ -399,7 +450,7 @@ pub(super) fn run(
         } else {
             steps_completed = step;
             if client.is_metal() && step % METAL_SYNC_EVERY == 0 {
-                client.device().synchronize()?;
+                release_device_cache(client.device())?;
             }
             history.push(out.loss);
             window_loss.push(f64::from(out.loss));
@@ -419,10 +470,9 @@ pub(super) fn run(
             );
         }
         if explicit_score_every > 0 && step % explicit_score_every == 0 && step < planned_steps {
-            noisy = None;
             drawn = 0;
             if client.is_metal() {
-                client.device().synchronize()?;
+                release_device_cache(client.device())?;
             }
             let now = scores(&client, &upper, cfg.round_group, cfg.head_chunk_tokens, sets)?;
             tracing::info!(
@@ -466,8 +516,7 @@ pub(super) fn run(
             }
         }
     }
-    drop(noisy);
-    client.device().synchronize()?;
+    release_device_cache(client.device())?;
     let elapsed_secs = started.elapsed().as_secs_f64();
     let after = scores(&client, &upper, cfg.round_group, cfg.head_chunk_tokens, sets)?;
     tracing::info!(

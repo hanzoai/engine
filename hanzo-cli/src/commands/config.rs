@@ -15,9 +15,9 @@ use crate::commands::run::interactive_mode;
 #[cfg(feature = "code-execution")]
 use crate::commands::serve::build_code_exec_config;
 use crate::commands::serve::{
-    apply_agent_mode, claim, convert_to_model_selected, default_sandbox_profile,
-    extract_sandbox_settings, load_mcp_config, log_agent_runtime, log_api_surfaces,
-    start_advertiser, start_engine_zap, validate_agent_options,
+    apply_agent_mode, build_engine_pq_tls, claim, convert_to_model_selected,
+    default_sandbox_profile, extract_sandbox_settings, load_mcp_config, log_agent_runtime,
+    log_api_surfaces, start_advertiser, start_engine_zap, validate_agent_options,
 };
 use crate::config::{load_cli_config, CliConfig};
 use crate::embed::EmbeddedServerHandle;
@@ -63,6 +63,8 @@ pub fn parse_multi_model_json_config(raw: &str) -> Result<MultiModelConfig> {
 async fn start_serve_multi_model_json(multi: MultiModelConfig) -> Result<EmbeddedServerHandle> {
     let server = crate::args::ServerOptions::default();
     let runtime = RuntimeOptions::default();
+    let tls_acceptor = build_engine_pq_tls(&server)?;
+    let is_tls = tls_acceptor.is_some();
     let port = claim(&server.host, server.port).await?;
 
     let mut builder = ServerBuilder::new()
@@ -97,14 +99,25 @@ async fn start_serve_multi_model_json(multi: MultiModelConfig) -> Result<Embedde
         )
         .await?;
         app = app.nest("/ui", ui_router);
-        info!("UI available at http://{}:{}/ui", server.host, server.port);
+        let ui_scheme = if is_tls { "https" } else { "http" };
+        info!(
+            "UI available at {ui_scheme}://{}:{}/ui",
+            server.host, server.port
+        );
     }
 
     let listener = port.listen(1024)?;
     let bound_port = listener.local_addr()?.port();
 
-    info!("Server listening on http://{}:{}", server.host, bound_port);
-    log_api_surfaces(&server.host, bound_port);
+    if is_tls {
+        info!(
+            "Server listening on https://{}:{} (Pure-PQ ML-KEM-1024 + ML-DSA mTLS 1.3)",
+            server.host, bound_port
+        );
+    } else {
+        info!("Server listening on http://{}:{}", server.host, bound_port);
+    }
+    log_api_surfaces(&server.host, bound_port, is_tls);
 
     let zap_handle = start_engine_zap(&server, app.clone()).await?;
     let advertiser = start_advertiser(&server, bound_port, hanzo_for_mdns, Vec::new());
@@ -113,6 +126,7 @@ async fn start_serve_multi_model_json(multi: MultiModelConfig) -> Result<Embedde
         server.host,
         listener,
         app,
+        tls_acceptor,
         hanzo_for_handle,
         Vec::new(),
         advertiser,
@@ -136,6 +150,8 @@ pub(crate) async fn start_serve_config(
         ple_bank,
     } = cfg;
 
+    let tls_acceptor = build_engine_pq_tls(&server)?;
+    let is_tls = tls_acceptor.is_some();
     let port = claim(&server.host, server.port).await?;
     let global = global.to_global_options()?;
     let defaults = server.defaults.clone().validated()?;
@@ -305,14 +321,25 @@ pub(crate) async fn start_serve_config(
         )
         .await?;
         app = app.nest("/ui", ui_router);
-        info!("UI available at http://{}:{}/ui", server.host, server.port);
+        let ui_scheme = if is_tls { "https" } else { "http" };
+        info!(
+            "UI available at {ui_scheme}://{}:{}/ui",
+            server.host, server.port
+        );
     }
 
     let listener = port.listen(1024)?;
     let bound_port = listener.local_addr()?.port();
 
-    info!("Server listening on http://{}:{}", server.host, bound_port);
-    log_api_surfaces(&server.host, bound_port);
+    if is_tls {
+        info!(
+            "Server listening on https://{}:{} (Pure-PQ ML-KEM-1024 + ML-DSA mTLS 1.3)",
+            server.host, bound_port
+        );
+    } else {
+        info!("Server listening on http://{}:{}", server.host, bound_port);
+    }
+    log_api_surfaces(&server.host, bound_port, is_tls);
 
     let zap_handle = start_engine_zap(&server, app.clone()).await?;
     let advertiser = start_advertiser(&server, bound_port, hanzo_for_mdns, kai_model_ids.clone());
@@ -321,6 +348,7 @@ pub(crate) async fn start_serve_config(
         server.host,
         listener,
         app,
+        tls_acceptor,
         hanzo_for_handle,
         kai_model_ids,
         advertiser,
@@ -961,7 +989,10 @@ draft_gamma = 5
             panic!("expected serve config");
         };
         assert!(cfg.ple_bank.is_some());
-        assert_eq!(cfg.models[1].draft_model_id.as_deref(), Some("zen6-nano-0.8b"));
+        assert_eq!(
+            cfg.models[1].draft_model_id.as_deref(),
+            Some("zen6-nano-0.8b")
+        );
         assert_eq!(cfg.models[1].draft_gamma, Some(5));
     }
 }

@@ -3,6 +3,7 @@
 use clap::Args;
 use hanzo_server_core::decisions::KaiConfig;
 use hanzo_server_core::defaults::Defaults;
+use hanzo_server_core::pq_tls::PqTlsCliOptions;
 use serde::Deserialize;
 use std::path::PathBuf;
 
@@ -35,6 +36,32 @@ pub struct ServerOptions {
     #[arg(long)]
     #[serde(default)]
     pub zap_addr: Option<String>,
+
+    /// Require Pure-PQ ML-KEM-1024 + ML-DSA-65/87 mTLS 1.3 on the HTTP inference listener.
+    /// Automatically enabled on non-loopback binds when `/etc/hanzo/pq-zap-tls/{tls.crt,tls.key,ca.crt}`
+    /// is present; loopback binds (`127.0.0.1`) stay plain HTTP unless explicitly enabled.
+    /// Env fallback: `HANZO_ENGINE_PQ_TLS`.
+    #[arg(long)]
+    #[serde(default)]
+    pub pq_tls: bool,
+
+    /// Server certificate PEM path for Pure-PQ mTLS 1.3 (`tls.crt`).
+    /// Env fallback: `HANZO_ZAP_TLS_CERT`.
+    #[arg(long)]
+    #[serde(default)]
+    pub tls_cert: Option<PathBuf>,
+
+    /// Server private key PEM path for Pure-PQ mTLS 1.3 (`tls.key`).
+    /// Env fallback: `HANZO_ZAP_TLS_KEY`.
+    #[arg(long)]
+    #[serde(default)]
+    pub tls_key: Option<PathBuf>,
+
+    /// Client CA bundle PEM path for Pure-PQ mTLS 1.3 (`ca.crt`).
+    /// Env fallback: `HANZO_ZAP_TLS_CA`.
+    #[arg(long)]
+    #[serde(default)]
+    pub tls_ca: Option<PathBuf>,
 
     /// Default maximum tool-call rounds for the agentic loop.
     /// Per-request values from the HTTP API override this. Safety cap: 256 if unset.
@@ -98,6 +125,16 @@ pub struct ServerOptions {
 }
 
 impl ServerOptions {
+    /// Build a [`PqTlsCliOptions`] bundle from CLI / TOML TLS overrides.
+    pub fn to_pq_tls_options(&self) -> PqTlsCliOptions {
+        PqTlsCliOptions {
+            pq_tls: self.pq_tls,
+            tls_cert: self.tls_cert.clone(),
+            tls_key: self.tls_key.clone(),
+            tls_ca: self.tls_ca.clone(),
+        }
+    }
+
     /// Build a [`KaiConfig`] from CLI flags merged with environment variable fallbacks.
     pub fn to_kai_config(&self) -> KaiConfig {
         KaiConfig {
@@ -122,6 +159,10 @@ impl Default for ServerOptions {
             no_ui: false,
             no_advertise: false,
             zap_addr: None,
+            pq_tls: false,
+            tls_cert: None,
+            tls_key: None,
+            tls_ca: None,
             max_tool_rounds: None,
             tool_dispatch_url: None,
             defaults: Defaults::default(),

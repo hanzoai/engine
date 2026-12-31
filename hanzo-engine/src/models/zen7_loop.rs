@@ -235,7 +235,7 @@ fn manifest(
 }
 
 impl LoopConfig {
-    fn check(&self, shape: &Shape) -> Result<()> {
+    pub(crate) fn check(&self, shape: &Shape) -> Result<()> {
         if self.num_passes < 2 || self.num_passes > MAX_LOOP_PASSES {
             hanzo_ml::bail!(
                 "zen7_loop.num_passes {} is outside 2..={MAX_LOOP_PASSES}",

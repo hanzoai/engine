@@ -175,7 +175,11 @@ pub fn load_cli_config(path: &Path) -> Result<CliConfig> {
 
 fn validate_config(config: &CliConfig) -> Result<()> {
     let (models, default_model_id, ple_bank) = match config {
-        CliConfig::Serve(cfg) => (&cfg.models, cfg.default_model_id.as_ref(), cfg.ple_bank.as_ref()),
+        CliConfig::Serve(cfg) => (
+            &cfg.models,
+            cfg.default_model_id.as_ref(),
+            cfg.ple_bank.as_ref(),
+        ),
         CliConfig::Run(cfg) => (&cfg.models, None, cfg.ple_bank.as_ref()),
     };
 
@@ -540,6 +544,44 @@ model_id = "/data/models/zen7-gguf"
         );
         assert_eq!(cfg.kai.reach, Some(8192));
         assert_eq!(cfg.kai.zen7_model.as_deref(), Some("zen7"));
+    }
+
+    #[test]
+    fn serve_toml_parses_pq_tls_server_options() {
+        let toml_text = r#"
+command = "serve"
+
+[server]
+host = "0.0.0.0"
+port = 36900
+pq_tls = true
+tls_cert = "/etc/hanzo/pq-zap-tls/tls.crt"
+tls_key = "/etc/hanzo/pq-zap-tls/tls.key"
+tls_ca = "/etc/hanzo/pq-zap-tls/ca.crt"
+
+[[models]]
+kind = "text"
+alias = "zen7"
+model_id = "/data/models/zen7-gguf"
+"#;
+        let parsed: CliConfig = toml::from_str(toml_text).expect("TOML with PQ TLS must parse");
+        validate_config(&parsed).expect("config with PQ TLS must validate");
+        let CliConfig::Serve(cfg) = parsed else {
+            panic!("expected serve config");
+        };
+        assert!(cfg.server.pq_tls);
+        assert_eq!(
+            cfg.server.tls_cert.as_deref(),
+            Some(Path::new("/etc/hanzo/pq-zap-tls/tls.crt"))
+        );
+        assert_eq!(
+            cfg.server.tls_key.as_deref(),
+            Some(Path::new("/etc/hanzo/pq-zap-tls/tls.key"))
+        );
+        assert_eq!(
+            cfg.server.tls_ca.as_deref(),
+            Some(Path::new("/etc/hanzo/pq-zap-tls/ca.crt"))
+        );
     }
 
     #[test]

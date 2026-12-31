@@ -39,8 +39,8 @@ pub use client::{
     TrainingClient,
 };
 pub use device::{
-    format_device, format_dtype, resolve_training_dtype, select_training_device,
-    select_training_device_and_dtype, TrainDType, TrainDevice,
+    format_device, format_dtype, release_device_cache, resolve_training_dtype,
+    select_training_device, select_training_device_and_dtype, TrainDType, TrainDevice,
 };
 pub use distill::{run_distill, DistillConfig, DistillMode, DistillReport};
 pub use loader::BaseModel;
@@ -62,7 +62,7 @@ pub use config::{
     ModelConfig, VisionTrainConfig, DEFAULT_IMAGE_TOKEN_ID, DEFAULT_VIDEO_TOKEN_ID,
     DEFAULT_VISION_END_TOKEN_ID, DEFAULT_VISION_START_TOKEN_ID,
 };
-pub use suffix::{resolve_head_chunk_tokens, DEFAULT_HEAD_CHUNK_TOKENS};
+pub use suffix::{resolve_head_chunk_tokens, LayerWeightMode, DEFAULT_HEAD_CHUNK_TOKENS};
 pub use types::{
     AdamParams, Datum, ForwardBackwardOutput, LoraConfig, ModelInput, SamplingParams,
     UiActionTarget,

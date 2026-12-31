@@ -211,12 +211,17 @@ pub use models::{
     zen7_tier2, zen7_train, zen_family,
 };
 pub use zen8::{
-    active_zen8_runtime_config, set_zen8_runtime_config_override, DeltaProductConfig,
+    active_zen8_runtime_config, canonical_json_sha256, seed_nano_config,
+    set_zen8_runtime_config_override, verify_seeded_nano_config, DeltaProductConfig,
     DeltaProductSnapshot, DeltaProductState, DeltaProductStepReport, DeltaProductWrite,
-    KaiEntropyGateDecision, TttE2eAdaptReport, TttE2eConfig, TttE2eFastWeights, TttE2eGradients,
-    TttE2eSnapshot, Zen8GdnForwardHook, Zen8GdnHookSnapshot, Zen8GdnLayerReport, Zen8RuntimeConfig,
-    Zen8SessionRuntime, Zen8SessionSnapshot, ENV_HANZO_ZEN8_DELTAPRODUCT_RANK,
-    ENV_HANZO_ZEN8_ENABLED, ENV_HANZO_ZEN8_KAI_ENTROPY_THRESHOLD, ENV_HANZO_ZEN8_TTT_E2E_STEPS,
+    FederatedRoundManifest, FederatedSeedConfig, KaiEntropyGateDecision, NanoLoopSpec, NanoScale,
+    NanoSeedConfig, SeededNanoConfig, Slot, SlotConfig, SlotLayout, SlotMode, TttE2eAdaptReport,
+    TttE2eConfig, TttE2eFastWeights, TttE2eGradients, TttE2eSnapshot, Zen8GdnForwardHook,
+    Zen8GdnHookSnapshot, Zen8GdnLayerReport, Zen8RuntimeConfig, Zen8SessionRuntime,
+    Zen8SessionSnapshot, CERTIFIED_BACKBONE_DTYPE, DEFAULT_LOOP_WEIGHTS_FILE,
+    ENV_HANZO_ZEN8_DELTAPRODUCT_RANK, ENV_HANZO_ZEN8_ENABLED,
+    ENV_HANZO_ZEN8_KAI_ENTROPY_THRESHOLD, ENV_HANZO_ZEN8_TTT_E2E_STEPS, VISION_ARCHITECTURES,
+    ZEN8_NANO_SCHEMA_VERSION, ZOO_OPEN_NETWORK,
 };
 
 /// Load a Zen 7 GGUF model (optionally split across main + PLE GGUF files) with an

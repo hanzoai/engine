@@ -11,7 +11,7 @@
       "model_id": "zen6-nano-0.8b",
       "alias": "zen6-nano-0.8b",
       "model": {
-        "Plain": {
+        "Auto": {
           "model_id": "/data/models/zen6-nano-0.8b"
         }
       }
@@ -20,7 +20,7 @@
       "model_id": "zen8-nano-4b",
       "alias": "zen8-nano-4b",
       "model": {
-        "Plain": {
+        "Auto": {
           "model_id": "/data/models/zen8-nano-4b"
         }
       }
@@ -42,7 +42,7 @@
       "model_id": "zen8",
       "alias": "zen8",
       "model": {
-        "Plain": {
+        "Auto": {
           "model_id": "/data/models/zen8"
         }
       },

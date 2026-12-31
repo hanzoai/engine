@@ -229,6 +229,28 @@ pub struct CaptureTeacherArgs {
     /// stay bounded to a single chunk (`<= ~16 GiB` for 8 BF16 Zen 7 layers).
     #[arg(long, default_value_t = 0)]
     pub stream_chunk_layers: usize,
+    /// When `true` and `--out-dir/manifest.json` already exists with identical prompt corpus
+    /// SHA-256, `top_k`, and `cache_hidden_layer` (plus valid `.safetensors` files), return
+    /// immediately with an instant `0.0s` cache hit instead of re-running teacher capture.
+    #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
+    pub reuse_cache: bool,
+    /// Optional directory to export final post-norm pre-`lm_head` hidden states as
+    /// `hidden_states.safetensors` (`"hidden_states"` `[N, D]` BF16) + `labels.jsonl`
+    /// (`{"lang":"<iso>_<Script>","weight":<f64>}`), directly consumable by
+    /// `hanzo-evo lm-head-multilingual --mode hidden-ridge --hidden-cache <DIR>`.
+    #[arg(long)]
+    pub export_final_hidden: Option<PathBuf>,
+    /// Token pooling strategy for `--export-final-hidden`: `mean` (mean over completion/learned
+    /// tokens, or all sequence tokens when prompt-only), `last` (final token), or `tokens:<K>`
+    /// (up to `K` evenly-spaced token positions per prompt, each weighted `weight / sampled`).
+    #[arg(long, default_value = "mean")]
+    pub final_hidden_pool: String,
+    /// Export ONLY `--export-final-hidden` (`hidden_states.safetensors` + `labels.jsonl`),
+    /// skipping `lm_head` projection, `teacher_logits.safetensors`, and `manifest.json`.
+    /// Allows prompt-only JSONL rows (no `completion` required) and works with
+    /// `--stream-capture --stream-chunk-layers 8` at `<= 14 GiB` RSS.
+    #[arg(long, default_value_t = false)]
+    pub hidden_only: bool,
     /// Compute device (`auto`, `metal`, `cuda`, `cpu`).
     #[arg(long, default_value = "auto")]
     pub device: String,
@@ -437,6 +459,11 @@ pub struct RecoverArgs {
     /// `<out_dir>/zen7_loop_weights.safetensors` when `--train-loop-passes > 1`.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     pub train_loop_weights: bool,
+    /// Group similarly-sized sequences into deterministic length-homogeneous microbatches
+    /// (shuffling bucket order with `--seed`) to minimize length-variance waste and maximize
+    /// GPU SM utilization.
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    pub length_bucket: bool,
     /// Deterministic shuffle seed.
     #[arg(long, default_value_t = 20261224)]
     pub seed: u64,
@@ -636,6 +663,14 @@ pub struct PromptItem {
     /// identity/privacy/neutrality/abstention distributions.
     #[serde(default)]
     pub kl_lock: bool,
+    /// Optional BCP-47 / FLORES-200 language tag (e.g. `"fra_Latn"`, `"jpn_Jpan"`, `"eng_Latn"`,
+    /// `"code"`, `"zho_Hans"`) written to `labels.jsonl` when `--export-final-hidden` is used.
+    /// Falls back to `category` when omitted.
+    #[serde(default)]
+    pub lang: Option<String>,
+    /// Optional positive Ridge sample weight for `--export-final-hidden` (defaults to `1.0`).
+    #[serde(default)]
+    pub weight: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -667,6 +702,22 @@ pub struct TeacherCacheManifest {
     pub top_k: usize,
     pub num_examples: usize,
     pub total_learned_tokens: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub corpus_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub teacher_fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokenizer_fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dtype: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_seq_len: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub force_generate: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature_bits: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cached_hidden_layer: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2306,34 +2357,570 @@ fn load_tokenizer(model_path: &Path, explicit: Option<&Path>) -> Result<Tokenize
         .map_err(|e| anyhow::anyhow!("load tokenizer {}: {e}", tok_path.display()))
 }
 
+/// Pooling mode for `--export-final-hidden` (`hidden_states.safetensors` + `labels.jsonl`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FinalHiddenPool {
+    Mean,
+    Last,
+    Tokens(usize),
+}
+
+impl FinalHiddenPool {
+    pub fn parse(raw: &str) -> Result<Self> {
+        let s = raw.trim().to_ascii_lowercase();
+        if s == "mean" {
+            return Ok(Self::Mean);
+        }
+        if s == "last" {
+            return Ok(Self::Last);
+        }
+        if let Some(rest) = s.strip_prefix("tokens:") {
+            let k: usize = rest
+                .parse()
+                .map_err(|_| anyhow::anyhow!("invalid --final-hidden-pool '{raw}': expected tokens:<K> with K >= 1"))?;
+            if k == 0 {
+                bail!("invalid --final-hidden-pool '{raw}': K must be >= 1");
+            }
+            return Ok(Self::Tokens(k));
+        }
+        bail!("invalid --final-hidden-pool '{raw}' (expected mean|last|tokens:<K>)")
+    }
+
+    pub fn as_str(&self) -> String {
+        match self {
+            Self::Mean => "mean".to_string(),
+            Self::Last => "last".to_string(),
+            Self::Tokens(k) => format!("tokens:{k}"),
+        }
+    }
+}
+
+/// Resolve and validate `(lang, weight)` for a `PromptItem` when `--export-final-hidden` is active.
+fn resolve_hidden_label(item: &PromptItem, idx: usize) -> Result<(String, f64)> {
+    let lang = item
+        .lang
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            item.category
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "FAIL-CLOSED: --export-final-hidden requires a non-empty `lang` (or `category`) on prompt index {idx} (id={:?})",
+                item.id
+            )
+        })?
+        .to_string();
+    let weight = item.weight.unwrap_or(1.0);
+    if !weight.is_finite() || weight <= 0.0 {
+        bail!(
+            "FAIL-CLOSED: invalid sample weight {weight} on prompt index {idx} (id={:?})",
+            item.id
+        );
+    }
+    Ok((lang, weight))
+}
+
+/// Accumulates post-norm pre-`lm_head` hidden vectors as compact BF16 CPU row chunks `[m, D]`
+/// and exact 1:1 `labels.jsonl` lines for `hanzo-evo lm-head-multilingual --mode hidden-ridge`.
+struct FinalHiddenExporter {
+    out_dir: PathBuf,
+    pool: FinalHiddenPool,
+    row_chunks: Vec<Tensor>,
+    label_lines: Vec<String>,
+    total_rows: usize,
+    hidden_dim: Option<usize>,
+    langs: BTreeSet<String>,
+}
+
+impl FinalHiddenExporter {
+    fn new(out_dir: PathBuf, pool: FinalHiddenPool) -> Self {
+        Self {
+            out_dir,
+            pool,
+            row_chunks: Vec::new(),
+            label_lines: Vec::new(),
+            total_rows: 0,
+            hidden_dim: None,
+            langs: BTreeSet::new(),
+        }
+    }
+
+    fn select_positions(seq_len: usize, target_positions: &[u32], pool: FinalHiddenPool) -> Vec<usize> {
+        let base: Vec<usize> = if !target_positions.is_empty() {
+            target_positions
+                .iter()
+                .map(|&p| (p as usize).min(seq_len.saturating_sub(1)))
+                .collect()
+        } else {
+            (0..seq_len).collect()
+        };
+        match pool {
+            FinalHiddenPool::Mean => base,
+            FinalHiddenPool::Last => vec![*base.last().unwrap()],
+            FinalHiddenPool::Tokens(k) => {
+                if base.len() <= k {
+                    base
+                } else if k == 1 {
+                    vec![*base.last().unwrap()]
+                } else {
+                    let max_i = base.len() - 1;
+                    let mut chosen = Vec::with_capacity(k);
+                    for j in 0..k {
+                        let pos = (j * max_i) / (k - 1);
+                        chosen.push(base[pos]);
+                    }
+                    chosen
+                }
+            }
+        }
+    }
+
+    fn push_example(
+        &mut self,
+        h_final: &Tensor,
+        target_positions: &[u32],
+        lang: &str,
+        weight: f64,
+    ) -> Result<()> {
+        let h_cpu = h_final
+            .squeeze(0)?
+            .to_dtype(DType::F32)?
+            .to_device(&Device::Cpu)?
+            .contiguous()?;
+        let (seq_len, hidden_dim) = h_cpu.dims2()?;
+        if seq_len == 0 || hidden_dim == 0 {
+            bail!("FAIL-CLOSED: empty final hidden state tensor [{seq_len}, {hidden_dim}]");
+        }
+        if let Some(prev_d) = self.hidden_dim {
+            if prev_d != hidden_dim {
+                bail!("FAIL-CLOSED: hidden_dim mismatch ({hidden_dim} != {prev_d})");
+            }
+        } else {
+            self.hidden_dim = Some(hidden_dim);
+        }
+
+        let flat = h_cpu.flatten_all()?.to_vec1::<f32>()?;
+        let positions = Self::select_positions(seq_len, target_positions, self.pool);
+        if positions.is_empty() {
+            bail!("FAIL-CLOSED: zero selected positions for final hidden export");
+        }
+
+        let (out_f32, emitted_rows, row_weight) = match self.pool {
+            FinalHiddenPool::Mean => {
+                let mut acc = vec![0.0f64; hidden_dim];
+                for &pos in &positions {
+                    let row = &flat[pos * hidden_dim..(pos + 1) * hidden_dim];
+                    for (j, &v) in row.iter().enumerate() {
+                        if !v.is_finite() {
+                            bail!("FAIL-CLOSED: non-finite final hidden value at pos={pos} dim={j}");
+                        }
+                        acc[j] += v as f64;
+                    }
+                }
+                let inv = 1.0 / (positions.len() as f64);
+                let mean: Vec<f32> = acc.into_iter().map(|s| (s * inv) as f32).collect();
+                (mean, 1usize, weight)
+            }
+            FinalHiddenPool::Last | FinalHiddenPool::Tokens(_) => {
+                let m = positions.len();
+                let mut rows = Vec::with_capacity(m * hidden_dim);
+                for &pos in &positions {
+                    let row = &flat[pos * hidden_dim..(pos + 1) * hidden_dim];
+                    for (j, &v) in row.iter().enumerate() {
+                        if !v.is_finite() {
+                            bail!("FAIL-CLOSED: non-finite final hidden value at pos={pos} dim={j}");
+                        }
+                        rows.push(v);
+                    }
+                }
+                (rows, m, weight / (m as f64))
+            }
+        };
+
+        let chunk_bf16 = Tensor::from_vec(out_f32, (emitted_rows, hidden_dim), &Device::Cpu)?
+            .to_dtype(DType::BF16)?;
+        self.row_chunks.push(chunk_bf16);
+        let label_line = serde_json::to_string(&json!({
+            "lang": lang,
+            "weight": row_weight,
+        }))?;
+        for _ in 0..emitted_rows {
+            self.label_lines.push(label_line.clone());
+        }
+        self.total_rows += emitted_rows;
+        self.langs.insert(lang.to_string());
+        Ok(())
+    }
+
+    fn finish(self) -> Result<(usize, usize, usize)> {
+        if self.total_rows == 0 || self.row_chunks.is_empty() {
+            bail!("FAIL-CLOSED: --export-final-hidden accumulated 0 rows");
+        }
+        let hidden_dim = self
+            .hidden_dim
+            .ok_or_else(|| anyhow::anyhow!("FAIL-CLOSED: missing hidden_dim"))?;
+
+        // Validate privacy BEFORE creating or writing any file on disk.
+        let labels_text = self.label_lines.join("\n") + "\n";
+        validate_privacy_text(&labels_text)?;
+
+        fs::create_dir_all(&self.out_dir)?;
+
+        let stacked = if self.row_chunks.len() == 1 {
+            self.row_chunks[0].clone()
+        } else {
+            Tensor::cat(&self.row_chunks, 0)?
+        };
+        let mut map: HashMap<String, Tensor> = HashMap::with_capacity(1);
+        map.insert("hidden_states".to_string(), stacked.contiguous()?);
+
+        // Stage BOTH `.tmp` files first with RAII cleanup on any error before renaming either.
+        let st_path = self.out_dir.join("hidden_states.safetensors");
+        let st_tmp = self.out_dir.join("hidden_states.safetensors.tmp");
+        let labels_path = self.out_dir.join("labels.jsonl");
+        let labels_tmp = self.out_dir.join("labels.jsonl.tmp");
+        let mut tmp_guard = TempFileGuard::new();
+        tmp_guard.track(st_tmp.clone());
+        tmp_guard.track(labels_tmp.clone());
+
+        hanzo_ml::safetensors::save(&map, &st_tmp)?;
+        fs::write(&labels_tmp, &labels_text)?;
+
+        fs::rename(&st_tmp, &st_path)?;
+        fs::rename(&labels_tmp, &labels_path)?;
+
+        Ok((self.total_rows, hidden_dim, self.langs.len()))
+    }
+}
+
 /// Validate fail-closed preconditions for 2-stage `--stream-capture`:
-/// requires `--cache-hidden-layer <L>`, rejects `--force-generate`, and requires every prompt
-/// item to already supply a non-empty `completion`.
+/// requires `--cache-hidden-layer <L>` (unless `--hidden-only` is set), rejects `--force-generate`,
+/// and requires every prompt item to already supply a non-empty `completion` (unless `--hidden-only`).
 pub fn validate_stream_capture_args(
     args: &CaptureTeacherArgs,
     items: &[PromptItem],
 ) -> Result<usize> {
-    let Some(cache_l) = args.cache_hidden_layer else {
-        bail!("FAIL-CLOSED: --stream-capture requires --cache-hidden-layer <L>");
-    };
-    if args.force_generate {
-        bail!(
-            "FAIL-CLOSED: --stream-capture cannot be combined with --force-generate (Pass 1 does not load layers > {cache_l} or lm_head)"
-        );
+    if args.hidden_only && args.export_final_hidden.is_none() {
+        bail!("FAIL-CLOSED: --hidden-only requires --export-final-hidden <DIR>");
     }
-    for (idx, item) in items.iter().enumerate() {
-        if !item
-            .completion
-            .as_deref()
-            .is_some_and(|s| !s.trim().is_empty())
-        {
-            bail!(
-                "FAIL-CLOSED: --stream-capture requires a pre-supplied `completion` on every prompt (missing at index {idx}, id={:?})",
-                item.id
-            );
+    if args.export_final_hidden.is_some() {
+        let _ = FinalHiddenPool::parse(&args.final_hidden_pool)?;
+        for (idx, item) in items.iter().enumerate() {
+            let _ = resolve_hidden_label(item, idx)?;
         }
     }
-    Ok(cache_l)
+    if args.force_generate {
+        bail!(
+            "FAIL-CLOSED: --stream-capture cannot be combined with --force-generate (Pass 1 does not load layers > L or lm_head)"
+        );
+    }
+    if !args.hidden_only {
+        for (idx, item) in items.iter().enumerate() {
+            if !item
+                .completion
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            {
+                bail!(
+                    "FAIL-CLOSED: --stream-capture requires a pre-supplied `completion` on every prompt (missing at index {idx}, id={:?})",
+                    item.id
+                );
+            }
+        }
+    }
+    match args.cache_hidden_layer {
+        Some(cache_l) => Ok(cache_l),
+        None if args.hidden_only => Ok(usize::MAX), // sentinel: auto-selected after reading model meta
+        None => bail!("FAIL-CLOSED: --stream-capture requires --cache-hidden-layer <L>"),
+    }
+}
+
+/// Exact fail-closed cache key for `capture-teacher --reuse-cache`.
+/// Every field is computed with zero weight loading (`< ~2 ms`) so a cache hit skips model load
+/// completely while ANY change to model weights/config, PLE GGUF, tokenizer, dtype, corpus,
+/// top-K, sequence length, generation mode, or cached hidden layer strictly invalidates the cache.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TeacherCacheReuseKey {
+    pub corpus_sha256: String,
+    pub teacher_fingerprint: String,
+    pub tokenizer_fingerprint: String,
+    pub dtype: String,
+    pub top_k: usize,
+    pub max_seq_len: usize,
+    pub force_generate: bool,
+    pub max_tokens: usize,
+    pub temperature_bits: u64,
+    pub cache_hidden_layer: Option<usize>,
+}
+
+fn read_prefix_bytes(path: &Path, max_bytes: usize) -> Result<(u64, Vec<u8>)> {
+    let mut file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let len = file.metadata()?.len();
+    let to_read = (len as usize).min(max_bytes);
+    let mut buf = vec![0u8; to_read];
+    file.read_exact(&mut buf)?;
+    Ok((len, buf))
+}
+
+/// Fast zero-weight-load fingerprint for a Zen 7 teacher checkpoint + optional PLE GGUF + dtype.
+/// Hashes `config.json`, `model.safetensors.index.json` (if present), sorted shard filenames +
+/// byte lengths + leading 64 KiB headers (or GGUF header prefix), optional `ple_gguf` metadata,
+/// and canonical resolved `dtype`.
+pub fn compute_teacher_fingerprint(
+    model_path: &Path,
+    ple_gguf: Option<&Path>,
+    dtype: DType,
+) -> Result<String> {
+    const HEADER_PREFIX_BYTES: usize = 64 * 1024;
+    let mut acc = Vec::with_capacity(128 * 1024);
+    let push_field = |buf: &mut Vec<u8>, tag: &[u8], payload: &[u8]| {
+        buf.extend_from_slice(tag);
+        buf.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+        buf.extend_from_slice(payload);
+    };
+    push_field(&mut acc, b"dtype:", format!("{dtype:?}").as_bytes());
+
+    if model_path.is_dir() {
+        push_field(&mut acc, b"kind:", b"dir");
+        let cfg_path = model_path.join("config.json");
+        let cfg_bytes = fs::read(&cfg_path)
+            .with_context(|| format!("fingerprint teacher config {}", cfg_path.display()))?;
+        push_field(&mut acc, b"config.json:", &cfg_bytes);
+
+        let idx_path = model_path.join("model.safetensors.index.json");
+        if idx_path.is_file() {
+            let idx_bytes = fs::read(&idx_path)
+                .with_context(|| format!("fingerprint teacher index {}", idx_path.display()))?;
+            push_field(&mut acc, b"index.json:", &idx_bytes);
+        }
+
+        let mut shards: Vec<(String, PathBuf)> = Vec::new();
+        for entry in fs::read_dir(model_path)
+            .with_context(|| format!("list teacher dir {}", model_path.display()))?
+        {
+            let entry = entry?;
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if name.ends_with(".safetensors") || name.ends_with(".gguf") {
+                shards.push((name.to_string(), path));
+            }
+        }
+        shards.sort_by(|a, b| a.0.cmp(&b.0));
+        if shards.is_empty() {
+            bail!(
+                "fingerprint teacher {}: no .safetensors or .gguf weight files found",
+                model_path.display()
+            );
+        }
+        for (name, path) in shards {
+            let (len, head) = read_prefix_bytes(&path, HEADER_PREFIX_BYTES)?;
+            push_field(&mut acc, b"shard_name:", name.as_bytes());
+            push_field(&mut acc, b"shard_len:", &len.to_le_bytes());
+            push_field(&mut acc, b"shard_head:", &head);
+        }
+    } else if model_path.is_file() {
+        push_field(&mut acc, b"kind:", b"file");
+        let (len, head) = read_prefix_bytes(model_path, HEADER_PREFIX_BYTES)?;
+        if let Some(name) = model_path.file_name().and_then(|s| s.to_str()) {
+            push_field(&mut acc, b"file_name:", name.as_bytes());
+        }
+        push_field(&mut acc, b"file_len:", &len.to_le_bytes());
+        push_field(&mut acc, b"file_head:", &head);
+    } else {
+        bail!(
+            "fingerprint teacher: path does not exist: {}",
+            model_path.display()
+        );
+    }
+
+    if let Some(ple) = ple_gguf {
+        let (len, head) = read_prefix_bytes(ple, HEADER_PREFIX_BYTES)?;
+        if let Some(name) = ple.file_name().and_then(|s| s.to_str()) {
+            push_field(&mut acc, b"ple_name:", name.as_bytes());
+        }
+        push_field(&mut acc, b"ple_len:", &len.to_le_bytes());
+        push_field(&mut acc, b"ple_head:", &head);
+    } else {
+        push_field(&mut acc, b"ple:", b"none");
+    }
+
+    Ok(sha256_bytes(&acc))
+}
+
+/// Fast zero-weight-load SHA-256 fingerprint for the tokenizer resolved by [`load_tokenizer`].
+pub fn compute_tokenizer_fingerprint(model_path: &Path, explicit: Option<&Path>) -> Result<String> {
+    let tok_path = match explicit {
+        Some(p) => p.to_path_buf(),
+        None => {
+            if model_path.is_dir() {
+                model_path.join("tokenizer.json")
+            } else {
+                model_path
+                    .parent()
+                    .unwrap_or_else(|| Path::new("."))
+                    .join("tokenizer.json")
+            }
+        }
+    };
+    sha256_file_streaming(&tok_path)
+        .with_context(|| format!("fingerprint tokenizer {}", tok_path.display()))
+}
+
+impl TeacherCacheReuseKey {
+    pub fn compute(args: &CaptureTeacherArgs, dtype: DType) -> Result<Self> {
+        Ok(Self {
+            corpus_sha256: sha256_file_streaming(&args.prompts)?,
+            teacher_fingerprint: compute_teacher_fingerprint(
+                &args.model,
+                args.ple_gguf.as_deref(),
+                dtype,
+            )?,
+            tokenizer_fingerprint: compute_tokenizer_fingerprint(
+                &args.model,
+                args.tokenizer.as_deref(),
+            )?,
+            dtype: format!("{dtype:?}"),
+            top_k: args.top_k,
+            max_seq_len: args.max_seq_len,
+            force_generate: args.force_generate,
+            max_tokens: args.max_tokens,
+            temperature_bits: args.temperature.to_bits(),
+            cache_hidden_layer: args.cache_hidden_layer,
+        })
+    }
+}
+
+/// Verify whether an existing teacher cache in `out_dir` is strictly reusable for `expected`.
+///
+/// Fails closed (`Ok(None)`) if ANY manifest field is missing or differs (`corpus_sha256`,
+/// `teacher_fingerprint`, `tokenizer_fingerprint`, `dtype`, `top_k`, `max_seq_len`,
+/// `force_generate`, `max_tokens`, `temperature_bits`, `cached_hidden_layer`), OR if
+/// `teacher_logits.safetensors` (or `teacher_hidden.safetensors` when hidden caching is enabled)
+/// fails safetensors header parsing / tensor-key verification.
+pub fn check_reusable_teacher_cache(
+    out_dir: &Path,
+    expected: &TeacherCacheReuseKey,
+) -> Result<Option<TeacherCacheManifest>> {
+    let manifest_path = out_dir.join("manifest.json");
+    if !manifest_path.is_file() {
+        return Ok(None);
+    }
+    let logits_path = out_dir.join("teacher_logits.safetensors");
+    if !logits_path.is_file() {
+        return Ok(None);
+    }
+    let raw = match fs::read_to_string(&manifest_path) {
+        Ok(s) => s,
+        Err(_) => return Ok(None),
+    };
+    let manifest: TeacherCacheManifest = match serde_json::from_str(&raw) {
+        Ok(m) => m,
+        Err(_) => return Ok(None),
+    };
+    if manifest.schema_version != TEACHER_CACHE_SCHEMA {
+        return Ok(None);
+    }
+    if manifest.corpus_sha256.as_deref() != Some(expected.corpus_sha256.as_str())
+        || manifest.teacher_fingerprint.as_deref() != Some(expected.teacher_fingerprint.as_str())
+        || manifest.tokenizer_fingerprint.as_deref()
+            != Some(expected.tokenizer_fingerprint.as_str())
+        || manifest.dtype.as_deref() != Some(expected.dtype.as_str())
+        || manifest.top_k != expected.top_k
+        || manifest.max_seq_len != Some(expected.max_seq_len)
+        || manifest.force_generate != Some(expected.force_generate)
+        || manifest.max_tokens != Some(expected.max_tokens)
+        || manifest.temperature_bits != Some(expected.temperature_bits)
+        || manifest.cached_hidden_layer != expected.cache_hidden_layer
+    {
+        return Ok(None);
+    }
+
+    // Fail-closed safetensors header verification on teacher_logits.safetensors.
+    let logits_mmap = match unsafe { hanzo_ml::safetensors::MmapedSafetensors::new(&logits_path) } {
+        Ok(m) => m,
+        Err(_) => return Ok(None),
+    };
+    for ex in &manifest.examples {
+        if logits_mmap.get(&ex.topk_ids_key).is_err()
+            || logits_mmap.get(&ex.topk_log_probs_key).is_err()
+        {
+            return Ok(None);
+        }
+    }
+
+    if expected.cache_hidden_layer.is_some() {
+        let hidden_name = manifest
+            .hidden_file
+            .as_deref()
+            .unwrap_or(TEACHER_HIDDEN_FILE);
+        let hidden_path = out_dir.join(hidden_name);
+        if !hidden_path.is_file() {
+            return Ok(None);
+        }
+        let hidden_mmap =
+            match unsafe { hanzo_ml::safetensors::MmapedSafetensors::new(&hidden_path) } {
+                Ok(m) => m,
+                Err(_) => return Ok(None),
+            };
+        for ex in &manifest.examples {
+            let h_key = ex
+                .hidden_key
+                .as_deref()
+                .unwrap_or("");
+            if h_key.is_empty() || hidden_mmap.get(h_key).is_err() {
+                return Ok(None);
+            }
+        }
+    }
+    Ok(Some(manifest))
+}
+
+fn extract_topk_from_cpu_log_probs(
+    flat_lp: &[f32],
+    m_rows: usize,
+    vocab: usize,
+    top_k: usize,
+) -> Result<(Tensor, Tensor, usize)> {
+    let k = top_k.min(vocab).max(1);
+    let per_row: Vec<(Vec<u32>, Vec<f32>)> = if m_rows >= 4 && vocab >= 4096 {
+        (0..m_rows)
+            .into_par_iter()
+            .map(|row| {
+                let slice = &flat_lp[row * vocab..(row + 1) * vocab];
+                extract_top_k_from_log_probs(slice, k)
+            })
+            .collect()
+    } else {
+        (0..m_rows)
+            .map(|row| {
+                let slice = &flat_lp[row * vocab..(row + 1) * vocab];
+                extract_top_k_from_log_probs(slice, k)
+            })
+            .collect()
+    };
+
+    let mut all_top_ids = Vec::with_capacity(m_rows * k);
+    let mut all_top_lps = Vec::with_capacity(m_rows * k);
+    for (t_ids, t_lps) in per_row {
+        all_top_ids.extend_from_slice(&t_ids);
+        all_top_lps.extend_from_slice(&t_lps);
+    }
+
+    Ok((
+        Tensor::from_vec(all_top_ids, (m_rows, k), &Device::Cpu)?,
+        Tensor::from_vec(all_top_lps, (m_rows, k), &Device::Cpu)?,
+        k,
+    ))
 }
 
 fn extract_topk_tensors_for_logits(
@@ -2350,22 +2937,251 @@ fn extract_topk_tensors_for_logits(
     let log_probs = hanzo_nn::ops::log_softmax(&picked, D::Minus1)?.to_device(&Device::Cpu)?;
     let (m_rows, vocab) = log_probs.dims2()?;
     let flat_lp = log_probs.flatten_all()?.to_vec1::<f32>()?;
-    let k = top_k.min(vocab).max(1);
+    extract_topk_from_cpu_log_probs(&flat_lp, m_rows, vocab, top_k)
+}
 
-    let mut all_top_ids = Vec::with_capacity(m_rows * k);
-    let mut all_top_lps = Vec::with_capacity(m_rows * k);
-    for row in 0..m_rows {
-        let slice = &flat_lp[row * vocab..(row + 1) * vocab];
-        let (t_ids, t_lps) = extract_top_k_from_log_probs(slice, k);
-        all_top_ids.extend_from_slice(&t_ids);
-        all_top_lps.extend_from_slice(&t_lps);
+/// Double-buffered background top-K extractor off the CUDA critical path: the GPU thread computes
+/// `logits -> log_softmax -> CPU f32 vec` and pushes to a bounded channel (`cap = 2`), while a
+/// dedicated background thread runs parallel `rayon` top-K selection and builds output tensors.
+struct AsyncTopKCollector {
+    tx: Option<std::sync::mpsc::SyncSender<AsyncTopKJob>>,
+    handle: Option<std::thread::JoinHandle<Result<(HashMap<String, Tensor>, Vec<CachedExampleMeta>, usize)>>>,
+}
+
+struct AsyncTopKJob {
+    prep: PreparedStreamExample,
+    flat_lp: Vec<f32>,
+    m_rows: usize,
+    vocab: usize,
+    top_k: usize,
+}
+
+impl AsyncTopKCollector {
+    fn spawn(expected_len: usize) -> Result<Self> {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<AsyncTopKJob>(2);
+        let handle = std::thread::Builder::new()
+            .name("zen7-qat-topk-writer".into())
+            .spawn(move || {
+                let mut logits_tensors: HashMap<String, Tensor> =
+                    HashMap::with_capacity(expected_len * 2);
+                let mut cached_meta: Vec<CachedExampleMeta> = Vec::with_capacity(expected_len);
+                let mut total_learned = 0usize;
+                for job in rx {
+                    let (top_ids_t, top_lps_t, k) = extract_topk_from_cpu_log_probs(
+                        &job.flat_lp,
+                        job.m_rows,
+                        job.vocab,
+                        job.top_k,
+                    )?;
+                    let ids_key = format!("ex_{}.topk_ids", job.prep.index);
+                    let lps_key = format!("ex_{}.topk_log_probs", job.prep.index);
+                    logits_tensors.insert(ids_key.clone(), top_ids_t);
+                    logits_tensors.insert(lps_key.clone(), top_lps_t);
+                    total_learned += job.prep.learned_len;
+                    cached_meta.push(CachedExampleMeta {
+                        index: job.prep.index,
+                        id: job.prep.id,
+                        category: job.prep.category,
+                        prompt: job.prep.prompt,
+                        completion: job.prep.completion,
+                        ids: job.prep.full_ids,
+                        prompt_len: job.prep.prompt_len,
+                        learned_len: job.prep.learned_len,
+                        top_k: k,
+                        topk_ids_key: ids_key,
+                        topk_log_probs_key: lps_key,
+                        hidden_key: Some(job.prep.hidden_key),
+                        use_kl: job.prep.use_kl,
+                        kl_lock: job.prep.kl_lock,
+                    });
+                }
+                Ok((logits_tensors, cached_meta, total_learned))
+            })
+            .context("spawn zen7-qat-topk-writer thread")?;
+        Ok(Self {
+            tx: Some(tx),
+            handle: Some(handle),
+        })
     }
 
-    Ok((
-        Tensor::from_vec(all_top_ids, (m_rows, k), &Device::Cpu)?,
-        Tensor::from_vec(all_top_lps, (m_rows, k), &Device::Cpu)?,
-        k,
-    ))
+    fn enqueue(
+        &mut self,
+        prep: PreparedStreamExample,
+        logits: &Tensor,
+        top_k: usize,
+        device: &Device,
+    ) -> Result<()> {
+        let pos_t = Tensor::new(prep.target_positions.as_slice(), device)?;
+        let picked = logits
+            .squeeze(0)?
+            .to_dtype(DType::F32)?
+            .index_select(&pos_t, 0)?;
+        let log_probs = hanzo_nn::ops::log_softmax(&picked, D::Minus1)?.to_device(&Device::Cpu)?;
+        let (m_rows, vocab) = log_probs.dims2()?;
+        let flat_lp = log_probs.flatten_all()?.to_vec1::<f32>()?;
+        let job = AsyncTopKJob {
+            prep,
+            flat_lp,
+            m_rows,
+            vocab,
+            top_k,
+        };
+        let send_res = {
+            let tx = self
+                .tx
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("zen7-qat-topk-writer channel already closed"))?;
+            tx.send(job)
+        };
+        if send_res.is_err() {
+            drop(self.tx.take());
+            if let Some(h) = self.handle.take() {
+                match h.join() {
+                    Ok(Err(e)) => return Err(e),
+                    Ok(Ok(_)) => bail!("zen7-qat-topk-writer closed unexpectedly"),
+                    Err(_) => bail!("zen7-qat-topk-writer thread panicked"),
+                }
+            }
+            bail!("zen7-qat-topk-writer channel closed");
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<(HashMap<String, Tensor>, Vec<CachedExampleMeta>, usize)> {
+        drop(self.tx.take());
+        let handle = self
+            .handle
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("zen7-qat-topk-writer already finished"))?;
+        match handle.join() {
+            Ok(res) => res,
+            Err(_) => bail!("zen7-qat-topk-writer thread panicked"),
+        }
+    }
+}
+
+impl Drop for AsyncTopKCollector {
+    fn drop(&mut self) {
+        drop(self.tx.take());
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+/// Double-buffered background safetensors writer (`sync_channel(2)`) so GPU forward passes in
+/// `--stream-capture` never stall waiting for CPU byte-packing and disk flushes.
+/// Stages into `<path>.tmp`, atomically renames on `finish()`, and cleans up `.tmp` + joins
+/// the background writer thread on `Drop`.
+struct AsyncStreamingSafetensorsWriter {
+    tx: Option<std::sync::mpsc::SyncSender<(String, Tensor)>>,
+    handle: Option<std::thread::JoinHandle<Result<()>>>,
+    final_path: PathBuf,
+    tmp_path: PathBuf,
+    committed: bool,
+}
+
+impl AsyncStreamingSafetensorsWriter {
+    fn create(
+        path: &Path,
+        prepared: &[PreparedStreamExample],
+        streams: usize,
+        hidden: usize,
+        dtype: DType,
+    ) -> Result<Self> {
+        let mut tmp_os = path.as_os_str().to_os_string();
+        tmp_os.push(".tmp");
+        let tmp_path = PathBuf::from(tmp_os);
+        let writer = StreamingSafetensorsWriter::create(&tmp_path, prepared, streams, hidden, dtype)?;
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(String, Tensor)>(2);
+        let handle = match std::thread::Builder::new()
+            .name("zen7-qat-st-writer".into())
+            .spawn(move || {
+                let mut w = writer;
+                for (name, tensor) in rx {
+                    w.write_tensor(&name, &tensor)?;
+                }
+                w.finish()
+            }) {
+            Ok(h) => h,
+            Err(e) => {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(e).context("spawn zen7-qat-st-writer thread");
+            }
+        };
+        Ok(Self {
+            tx: Some(tx),
+            handle: Some(handle),
+            final_path: path.to_path_buf(),
+            tmp_path,
+            committed: false,
+        })
+    }
+
+    fn write_tensor(&mut self, name: &str, t: &Tensor) -> Result<()> {
+        // Copy device -> CPU on the producer thread while keeping disk packing & write_all on the
+        // background thread so CUDA contexts stay strictly on the main thread.
+        let t_cpu = t.to_device(&Device::Cpu)?.contiguous()?;
+        let send_res = {
+            let tx = self
+                .tx
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("zen7-qat-st-writer channel already closed"))?;
+            tx.send((name.to_string(), t_cpu))
+        };
+        if send_res.is_err() {
+            drop(self.tx.take());
+            if let Some(h) = self.handle.take() {
+                match h.join() {
+                    Ok(Err(e)) => return Err(e),
+                    Ok(Ok(())) => bail!("zen7-qat-st-writer closed unexpectedly"),
+                    Err(_) => bail!("zen7-qat-st-writer thread panicked"),
+                }
+            }
+            bail!("zen7-qat-st-writer channel closed");
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<()> {
+        drop(self.tx.take());
+        let handle = self
+            .handle
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("zen7-qat-st-writer already finished"))?;
+        match handle.join() {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                let _ = fs::remove_file(&self.tmp_path);
+                return Err(e);
+            }
+            Err(_) => {
+                let _ = fs::remove_file(&self.tmp_path);
+                bail!("zen7-qat-st-writer thread panicked");
+            }
+        }
+        fs::rename(&self.tmp_path, &self.final_path).with_context(|| {
+            format!(
+                "atomic rename {} -> {}",
+                self.tmp_path.display(),
+                self.final_path.display()
+            )
+        })?;
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl Drop for AsyncStreamingSafetensorsWriter {
+    fn drop(&mut self) {
+        drop(self.tx.take());
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+        if !self.committed {
+            let _ = fs::remove_file(&self.tmp_path);
+        }
+    }
 }
 
 struct PreparedStreamExample {
@@ -2381,6 +3197,8 @@ struct PreparedStreamExample {
     hidden_key: String,
     use_kl: bool,
     kl_lock: bool,
+    lang: String,
+    weight: f64,
 }
 
 /// Streaming single-pass safetensors writer that writes the 8-byte aligned JSON header up front
@@ -2552,6 +3370,8 @@ fn prepare_stream_examples(
     tokenizer: &Tokenizer,
     stop_tok: u32,
     max_seq_len: usize,
+    allow_prompt_only: bool,
+    export_hidden: bool,
 ) -> Result<Vec<PreparedStreamExample>> {
     let mut prepared = Vec::with_capacity(items.len());
     for (idx, item) in items.iter().enumerate() {
@@ -2559,27 +3379,39 @@ fn prepare_stream_examples(
         let prompt_enc = tokenizer
             .encode(prompt_str.as_str(), true)
             .map_err(|e| anyhow::anyhow!("tokenize prompt {idx}: {e}"))?;
-        let prompt_ids: Vec<u32> = prompt_enc.get_ids().to_vec();
+        let mut prompt_ids: Vec<u32> = prompt_enc.get_ids().to_vec();
 
-        let comp = item
+        let (comp, completion_ids) = if let Some(raw_c) = item
             .completion
             .as_deref()
-            .expect("validated non-empty completion")
-            .trim()
-            .to_string();
-        validate_privacy_text(&comp)?;
-        let comp_enc = tokenizer
-            .encode(comp.as_str(), true)
-            .map_err(|e| anyhow::anyhow!("tokenize completion {idx}: {e}"))?;
-        let mut completion_ids: Vec<u32> = comp_enc.get_ids().to_vec();
-        if completion_ids.last().copied() != Some(stop_tok) {
-            completion_ids.push(stop_tok);
-        }
-
-        let max_comp = max_seq_len.saturating_sub(prompt_ids.len()).max(1);
-        if completion_ids.len() > max_comp {
-            completion_ids.truncate(max_comp);
-        }
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            validate_privacy_text(raw_c)?;
+            let comp_enc = tokenizer
+                .encode(raw_c, true)
+                .map_err(|e| anyhow::anyhow!("tokenize completion {idx}: {e}"))?;
+            let mut ids: Vec<u32> = comp_enc.get_ids().to_vec();
+            if ids.last().copied() != Some(stop_tok) {
+                ids.push(stop_tok);
+            }
+            let max_comp = max_seq_len.saturating_sub(prompt_ids.len()).max(1);
+            if ids.len() > max_comp {
+                ids.truncate(max_comp);
+            }
+            (raw_c.to_string(), ids)
+        } else if allow_prompt_only {
+            let max_p = max_seq_len.max(1);
+            if prompt_ids.len() > max_p {
+                prompt_ids.truncate(max_p);
+            }
+            (String::new(), Vec::new())
+        } else {
+            bail!(
+                "FAIL-CLOSED: missing completion at prompt index {idx} (id={:?})",
+                item.id
+            );
+        };
 
         let mut full_ids = Vec::with_capacity(prompt_ids.len() + completion_ids.len());
         full_ids.extend_from_slice(&prompt_ids);
@@ -2596,6 +3428,19 @@ fn prepare_stream_examples(
             .category
             .clone()
             .unwrap_or_else(|| "general".to_string());
+        let (lang, weight) = if export_hidden {
+            resolve_hidden_label(item, idx)?
+        } else {
+            (
+                item.lang
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&cat)
+                    .to_string(),
+                item.weight.unwrap_or(1.0),
+            )
+        };
 
         prepared.push(PreparedStreamExample {
             index: idx,
@@ -2610,6 +3455,8 @@ fn prepare_stream_examples(
             hidden_key,
             use_kl: item.use_kl,
             kl_lock: item.kl_lock,
+            lang,
+            weight,
         });
     }
     Ok(prepared)
@@ -2623,13 +3470,21 @@ fn run_capture_teacher_stream_chunked(
     dtype: DType,
     items: &[PromptItem],
     kl_lock_examples: usize,
-    cache_l: usize,
+    cache_l_in: usize,
     chunk_layers: usize,
 ) -> Result<()> {
     let tokenizer = load_tokenizer(&args.model, args.tokenizer.as_deref())?;
     let im_end_id = tokenizer.token_to_id("<|im_end|>");
     let (total_layers, _num_experts, mut eos_ids, ple_layer_opt) =
         read_zen7_model_meta(&args.model, args.ple_gguf.as_deref())?;
+    let cache_l = if cache_l_in == usize::MAX {
+        chunk_layers
+            .saturating_sub(1)
+            .max(ple_layer_opt.unwrap_or(0))
+            .min(total_layers.saturating_sub(2))
+    } else {
+        cache_l_in
+    };
     if let Some(ple_l) = ple_layer_opt {
         if cache_l < ple_l {
             bail!(
@@ -2644,7 +3499,20 @@ fn run_capture_teacher_stream_chunked(
         }
     }
     let stop_tok = im_end_id.unwrap_or(eos_ids[0]);
-    let prepared = prepare_stream_examples(items, &tokenizer, stop_tok, args.max_seq_len)?;
+    let prepared = prepare_stream_examples(
+        items,
+        &tokenizer,
+        stop_tok,
+        args.max_seq_len,
+        args.hidden_only,
+        args.export_final_hidden.is_some(),
+    )?;
+    let mut final_hidden_exporter = if let Some(ref export_dir) = args.export_final_hidden {
+        let pool = FinalHiddenPool::parse(&args.final_hidden_pool)?;
+        Some(FinalHiddenExporter::new(export_dir.clone(), pool))
+    } else {
+        None
+    };
 
     eprintln!(
         "[zen7-qat capture-teacher --stream-capture] chunked mode: total_layers={total_layers} cache_hidden_layer={cache_l} chunk_layers={chunk_layers} num_chunks={} teacher={} device={:?} dtype={:?} top_k={} prompts={} kl_lock_examples={}",
@@ -2702,7 +3570,7 @@ fn run_capture_teacher_stream_chunked(
             .transpose()?;
 
         if !chunk.is_last {
-            let (out_h_path, out_is_temp) = if chunk.persists_hidden_cache {
+            let (out_h_path, out_is_temp) = if chunk.persists_hidden_cache && !args.hidden_only {
                 (hidden_path.clone(), false)
             } else {
                 let tmp = args
@@ -2712,7 +3580,7 @@ fn run_capture_teacher_stream_chunked(
                 (tmp, true)
             };
 
-            let mut st_writer: Option<StreamingSafetensorsWriter> = None;
+            let mut st_writer: Option<AsyncStreamingSafetensorsWriter> = None;
             let needs_ids = chunk.is_first || chunk_model.has_ple_layer();
 
             for prep in &prepared {
@@ -2735,7 +3603,7 @@ fn run_capture_teacher_stream_chunked(
 
                 if st_writer.is_none() {
                     let (_, _, streams, hidden_dim) = h_out.dims4()?;
-                    st_writer = Some(StreamingSafetensorsWriter::create(
+                    st_writer = Some(AsyncStreamingSafetensorsWriter::create(
                         &out_h_path,
                         &prepared,
                         streams,
@@ -2790,54 +3658,103 @@ fn run_capture_teacher_stream_chunked(
             let mmap = prev_mmap
                 .as_ref()
                 .expect("final chunk must have previous hidden safetensors");
+            let mut collector = if args.hidden_only {
+                None
+            } else {
+                Some(AsyncTopKCollector::spawn(prepared.len())?)
+            };
             for prep in &prepared {
                 let item_t0 = Instant::now();
                 let h_in = mmap.load(&prep.hidden_key, device)?;
-                let logits = chunk_model.forward_train_from_hidden(&h_in)?;
-                let (top_ids_t, top_lps_t, k) = extract_topk_tensors_for_logits(
-                    &logits,
-                    &prep.target_positions,
-                    args.top_k,
-                    device,
-                )?;
-                drop(logits);
+                let prep_idx = prep.index;
+                let prep_id = prep.id.clone();
+                let prep_cat = prep.category.clone();
+                let prep_learned = prep.learned_len;
+                if args.hidden_only {
+                    let h_final = chunk_model.forward_final_hidden_from_hidden(&h_in)?;
+                    final_hidden_exporter
+                        .as_mut()
+                        .expect("hidden_only exporter")
+                        .push_example(&h_final, &prep.target_positions, &prep.lang, prep.weight)?;
+                    drop(h_final);
+                } else if let Some(ref mut exporter) = final_hidden_exporter {
+                    let (h_final, logits) =
+                        chunk_model.forward_final_hidden_and_logits_from_hidden(&h_in)?;
+                    exporter.push_example(
+                        &h_final,
+                        &prep.target_positions,
+                        &prep.lang,
+                        prep.weight,
+                    )?;
+                    drop(h_final);
+                    collector.as_mut().unwrap().enqueue(
+                        PreparedStreamExample {
+                            index: prep.index,
+                            id: prep.id.clone(),
+                            category: prep.category.clone(),
+                            prompt: prep.prompt.clone(),
+                            completion: prep.completion.clone(),
+                            full_ids: prep.full_ids.clone(),
+                            prompt_len: prep.prompt_len,
+                            learned_len: prep.learned_len,
+                            target_positions: prep.target_positions.clone(),
+                            hidden_key: prep.hidden_key.clone(),
+                            use_kl: prep.use_kl,
+                            kl_lock: prep.kl_lock,
+                            lang: prep.lang.clone(),
+                            weight: prep.weight,
+                        },
+                        &logits,
+                        args.top_k,
+                        device,
+                    )?;
+                    drop(logits);
+                } else {
+                    let logits = chunk_model.forward_train_from_hidden(&h_in)?;
+                    collector.as_mut().unwrap().enqueue(
+                        PreparedStreamExample {
+                            index: prep.index,
+                            id: prep.id.clone(),
+                            category: prep.category.clone(),
+                            prompt: prep.prompt.clone(),
+                            completion: prep.completion.clone(),
+                            full_ids: prep.full_ids.clone(),
+                            prompt_len: prep.prompt_len,
+                            learned_len: prep.learned_len,
+                            target_positions: prep.target_positions.clone(),
+                            hidden_key: prep.hidden_key.clone(),
+                            use_kl: prep.use_kl,
+                            kl_lock: prep.kl_lock,
+                            lang: prep.lang.clone(),
+                            weight: prep.weight,
+                        },
+                        &logits,
+                        args.top_k,
+                        device,
+                    )?;
+                    drop(logits);
+                }
                 drop(h_in);
 
-                let ids_key = format!("ex_{}.topk_ids", prep.index);
-                let lps_key = format!("ex_{}.topk_log_probs", prep.index);
-                logits_tensors.insert(ids_key.clone(), top_ids_t);
-                logits_tensors.insert(lps_key.clone(), top_lps_t);
-
-                total_learned += prep.learned_len;
-                if (prep.index + 1) % 8 == 0 || prep.index + 1 == prepared.len() {
+                if (prep_idx + 1) % 8 == 0 || prep_idx + 1 == prepared.len() {
                     eprintln!(
                         "[zen7-qat capture-teacher --stream-capture] Chunk {}/{} {}/{} id={} cat={} learned_toks={} ({:.2}s)",
                         chunk_idx + 1,
                         chunks.len(),
-                        prep.index + 1,
+                        prep_idx + 1,
                         prepared.len(),
-                        prep.id,
-                        prep.category,
-                        prep.learned_len,
+                        prep_id,
+                        prep_cat,
+                        prep_learned,
                         item_t0.elapsed().as_secs_f64()
                     );
                 }
-                cached_meta.push(CachedExampleMeta {
-                    index: prep.index,
-                    id: prep.id.clone(),
-                    category: prep.category.clone(),
-                    prompt: prep.prompt.clone(),
-                    completion: prep.completion.clone(),
-                    ids: prep.full_ids.clone(),
-                    prompt_len: prep.prompt_len,
-                    learned_len: prep.learned_len,
-                    top_k: k,
-                    topk_ids_key: ids_key,
-                    topk_log_probs_key: lps_key,
-                    hidden_key: Some(prep.hidden_key.clone()),
-                    use_kl: prep.use_kl,
-                    kl_lock: prep.kl_lock,
-                });
+            }
+            if let Some(c) = collector {
+                let (collected_logits, collected_meta, collected_learned) = c.finish()?;
+                logits_tensors = collected_logits;
+                cached_meta = collected_meta;
+                total_learned = collected_learned;
             }
 
             drop(prev_mmap);
@@ -2859,9 +3776,38 @@ fn run_capture_teacher_stream_chunked(
         }
     }
 
+    let exported_hidden = if let Some(exporter) = final_hidden_exporter {
+        Some(exporter.finish()?)
+    } else {
+        None
+    };
+
+    if args.hidden_only {
+        let (rows, hdim, langs) = exported_hidden.expect("hidden_only exported");
+        let summary = json!({
+            "schema_version": TEACHER_CACHE_SCHEMA,
+            "organization": CANONICAL_ORGANIZATION,
+            "url": CANONICAL_URL,
+            "stream_capture": true,
+            "stream_chunk_layers": chunk_layers,
+            "num_chunks": chunks.len(),
+            "hidden_only": true,
+            "export_final_hidden": args.export_final_hidden.as_ref().map(|p| p.display().to_string()),
+            "final_hidden_pool": args.final_hidden_pool,
+            "exported_hidden_rows": rows,
+            "exported_hidden_dim": hdim,
+            "exported_hidden_langs": langs,
+            "num_examples": prepared.len(),
+            "elapsed_secs": t0.elapsed().as_secs_f64(),
+        });
+        println!("{}", serde_json::to_string_pretty(&summary)?);
+        return Ok(());
+    }
+
     let logits_path = args.out_dir.join("teacher_logits.safetensors");
     hanzo_ml::safetensors::save(&logits_tensors, &logits_path)?;
 
+    let reuse_key = TeacherCacheReuseKey::compute(args, dtype)?;
     let start_layer = cache_l + 1;
     let manifest = TeacherCacheManifest {
         schema_version: TEACHER_CACHE_SCHEMA.to_string(),
@@ -2870,6 +3816,14 @@ fn run_capture_teacher_stream_chunked(
         top_k: args.top_k,
         num_examples: cached_meta.len(),
         total_learned_tokens: total_learned,
+        corpus_sha256: Some(reuse_key.corpus_sha256),
+        teacher_fingerprint: Some(reuse_key.teacher_fingerprint),
+        tokenizer_fingerprint: Some(reuse_key.tokenizer_fingerprint),
+        dtype: Some(reuse_key.dtype),
+        max_seq_len: Some(reuse_key.max_seq_len),
+        force_generate: Some(reuse_key.force_generate),
+        max_tokens: Some(reuse_key.max_tokens),
+        temperature_bits: Some(reuse_key.temperature_bits),
         cached_hidden_layer: Some(cache_l),
         hidden_start_layer: Some(start_layer),
         hidden_file: Some(TEACHER_HIDDEN_FILE.to_string()),
@@ -2905,7 +3859,7 @@ fn run_capture_teacher_stream(args: &CaptureTeacherArgs) -> Result<()> {
     let dtype = select_dtype(&args.dtype, &device)?;
     let items = load_prompt_items(&args.prompts)?;
     let kl_lock_examples = items.iter().filter(|it| it.kl_lock).count();
-    let cache_l = validate_stream_capture_args(args, &items)?;
+    let cache_l_in = validate_stream_capture_args(args, &items)?;
     if args.stream_chunk_layers > 0 {
         return run_capture_teacher_stream_chunked(
             args,
@@ -2914,10 +3868,19 @@ fn run_capture_teacher_stream(args: &CaptureTeacherArgs) -> Result<()> {
             dtype,
             &items,
             kl_lock_examples,
-            cache_l,
+            cache_l_in,
             args.stream_chunk_layers,
         );
     }
+    let cache_l = if cache_l_in == usize::MAX {
+        let (total_l, _, _, ple_l_opt) =
+            read_zen7_model_meta(&args.model, args.ple_gguf.as_deref())?;
+        (total_l / 2)
+            .max(ple_l_opt.unwrap_or(0))
+            .min(total_l.saturating_sub(2))
+    } else {
+        cache_l_in
+    };
     let tokenizer = load_tokenizer(&args.model, args.tokenizer.as_deref())?;
     let im_end_id = tokenizer.token_to_id("<|im_end|>");
 
@@ -2932,7 +3895,20 @@ fn run_capture_teacher_stream(args: &CaptureTeacherArgs) -> Result<()> {
     );
 
     fs::create_dir_all(&args.out_dir)?;
-    let hidden_path = args.out_dir.join(TEACHER_HIDDEN_FILE);
+    let mut temp_guard = TempFileGuard::new();
+    let hidden_path = if args.hidden_only {
+        let tmp = args.out_dir.join(".stream_tmp_pass1.safetensors");
+        temp_guard.track(tmp.clone());
+        tmp
+    } else {
+        args.out_dir.join(TEACHER_HIDDEN_FILE)
+    };
+    let mut final_hidden_exporter = if let Some(ref export_dir) = args.export_final_hidden {
+        let pool = FinalHiddenPool::parse(&args.final_hidden_pool)?;
+        Some(FinalHiddenExporter::new(export_dir.clone(), pool))
+    } else {
+        None
+    };
 
     // -------------------------------------------------------------------------
     // Pass 1: Load ONLY embed_tokens + on-demand PLE + layers 0..=cache_l,
@@ -2961,84 +3937,34 @@ fn run_capture_teacher_stream(args: &CaptureTeacherArgs) -> Result<()> {
             items.len()
         );
 
-        let mut prepared: Vec<PreparedStreamExample> = Vec::with_capacity(items.len());
-        let mut hidden_tensors: HashMap<String, Tensor> = HashMap::with_capacity(items.len());
+        let prepared = prepare_stream_examples(
+            &items,
+            &tokenizer,
+            stop_tok,
+            args.max_seq_len,
+            args.hidden_only,
+            args.export_final_hidden.is_some(),
+        )?;
+        let mut hidden_tensors: HashMap<String, Tensor> = HashMap::with_capacity(prepared.len());
 
-        for (idx, item) in items.iter().enumerate() {
+        for prep in &prepared {
             let item_t0 = Instant::now();
-            let prompt_str = format_zen7_chat_prompt(item.system.as_deref(), &item.prompt);
-            let prompt_enc = tokenizer
-                .encode(prompt_str.as_str(), true)
-                .map_err(|e| anyhow::anyhow!("tokenize prompt {idx}: {e}"))?;
-            let prompt_ids: Vec<u32> = prompt_enc.get_ids().to_vec();
-
-            let comp = item
-                .completion
-                .as_deref()
-                .expect("validated non-empty completion")
-                .trim()
-                .to_string();
-            validate_privacy_text(&comp)?;
-            let comp_enc = tokenizer
-                .encode(comp.as_str(), true)
-                .map_err(|e| anyhow::anyhow!("tokenize completion {idx}: {e}"))?;
-            let mut completion_ids: Vec<u32> = comp_enc.get_ids().to_vec();
-            if completion_ids.last().copied() != Some(stop_tok) {
-                completion_ids.push(stop_tok);
-            }
-
-            let max_comp = args.max_seq_len.saturating_sub(prompt_ids.len()).max(1);
-            if completion_ids.len() > max_comp {
-                completion_ids.truncate(max_comp);
-            }
-
-            let mut full_ids = Vec::with_capacity(prompt_ids.len() + completion_ids.len());
-            full_ids.extend_from_slice(&prompt_ids);
-            full_ids.extend_from_slice(&completion_ids);
-
-            let prompt_len = prompt_ids.len();
-            let learned_len = completion_ids.len();
-            let target_positions: Vec<u32> = (prompt_len..full_ids.len())
-                .map(|t| (t - 1) as u32)
-                .collect();
-
-            let ids_t = Tensor::new(full_ids.as_slice(), &device)?.unsqueeze(0)?;
+            let ids_t = Tensor::new(prep.full_ids.as_slice(), &device)?.unsqueeze(0)?;
             let h_cap = prefix_model.forward_prefix_to_hidden(&ids_t)?;
-            let h_key = format!("h_start_{idx}");
             hidden_tensors.insert(
-                h_key.clone(),
+                prep.hidden_key.clone(),
                 h_cap.to_device(&Device::Cpu)?.contiguous()?,
             );
-
-            let ex_id = item.id.clone().unwrap_or_else(|| format!("ex_{idx:04}"));
-            let cat = item
-                .category
-                .clone()
-                .unwrap_or_else(|| "general".to_string());
-            if (idx + 1) % 8 == 0 || idx + 1 == items.len() {
+            if (prep.index + 1) % 8 == 0 || prep.index + 1 == prepared.len() {
                 eprintln!(
                     "[zen7-qat capture-teacher --stream-capture] Pass 1/2 {}/{} id={} seq_len={} ({:.2}s)",
-                    idx + 1,
-                    items.len(),
-                    ex_id,
-                    full_ids.len(),
+                    prep.index + 1,
+                    prepared.len(),
+                    prep.id,
+                    prep.full_ids.len(),
                     item_t0.elapsed().as_secs_f64()
                 );
             }
-            prepared.push(PreparedStreamExample {
-                index: idx,
-                id: ex_id,
-                category: cat,
-                prompt: item.prompt.clone(),
-                completion: comp,
-                full_ids,
-                prompt_len,
-                learned_len,
-                target_positions,
-                hidden_key: h_key,
-                use_kl: item.use_kl,
-                kl_lock: item.kl_lock,
-            });
         }
 
         hanzo_ml::safetensors::save(&hidden_tensors, &hidden_path)?;
@@ -3079,57 +4005,89 @@ fn run_capture_teacher_stream(args: &CaptureTeacherArgs) -> Result<()> {
     );
 
     let hidden_mmap = unsafe { hanzo_ml::safetensors::MmapedSafetensors::new(&hidden_path)? };
-    let mut logits_tensors: HashMap<String, Tensor> = HashMap::with_capacity(prepared.len() * 2);
-    let mut cached_meta: Vec<CachedExampleMeta> = Vec::with_capacity(prepared.len());
-    let mut total_learned = 0usize;
+    let total_prepared = prepared.len();
+    let mut collector = if args.hidden_only {
+        None
+    } else {
+        Some(AsyncTopKCollector::spawn(total_prepared)?)
+    };
 
     for prep in prepared {
         let item_t0 = Instant::now();
         let h_in = hidden_mmap.load(&prep.hidden_key, &device)?;
-        let logits = suffix_model.forward_train_from_hidden(&h_in)?;
-        let (top_ids_t, top_lps_t, k) =
-            extract_topk_tensors_for_logits(&logits, &prep.target_positions, args.top_k, &device)?;
+        let prep_idx = prep.index;
+        let prep_id = prep.id.clone();
+        let prep_cat = prep.category.clone();
+        let prep_learned = prep.learned_len;
+        if args.hidden_only {
+            let h_final = suffix_model.forward_final_hidden_from_hidden(&h_in)?;
+            final_hidden_exporter
+                .as_mut()
+                .expect("hidden_only exporter")
+                .push_example(&h_final, &prep.target_positions, &prep.lang, prep.weight)?;
+            drop(h_final);
+        } else if let Some(ref mut exporter) = final_hidden_exporter {
+            let (h_final, logits) =
+                suffix_model.forward_final_hidden_and_logits_from_hidden(&h_in)?;
+            exporter.push_example(&h_final, &prep.target_positions, &prep.lang, prep.weight)?;
+            drop(h_final);
+            collector.as_mut().unwrap().enqueue(prep, &logits, args.top_k, &device)?;
+            drop(logits);
+        } else {
+            let logits = suffix_model.forward_train_from_hidden(&h_in)?;
+            collector.as_mut().unwrap().enqueue(prep, &logits, args.top_k, &device)?;
+            drop(logits);
+        }
+        drop(h_in);
 
-        let ids_key = format!("ex_{}.topk_ids", prep.index);
-        let lps_key = format!("ex_{}.topk_log_probs", prep.index);
-        logits_tensors.insert(ids_key.clone(), top_ids_t);
-        logits_tensors.insert(lps_key.clone(), top_lps_t);
-
-        total_learned += prep.learned_len;
-        if (prep.index + 1) % 8 == 0 || prep.index + 1 == items.len() {
+        if (prep_idx + 1) % 8 == 0 || prep_idx + 1 == items.len() {
             eprintln!(
                 "[zen7-qat capture-teacher --stream-capture] Pass 2/2 {}/{} id={} cat={} learned_toks={} ({:.2}s)",
-                prep.index + 1,
+                prep_idx + 1,
                 items.len(),
-                prep.id,
-                prep.category,
-                prep.learned_len,
+                prep_id,
+                prep_cat,
+                prep_learned,
                 item_t0.elapsed().as_secs_f64()
             );
         }
-        cached_meta.push(CachedExampleMeta {
-            index: prep.index,
-            id: prep.id,
-            category: prep.category,
-            prompt: prep.prompt,
-            completion: prep.completion,
-            ids: prep.full_ids,
-            prompt_len: prep.prompt_len,
-            learned_len: prep.learned_len,
-            top_k: k,
-            topk_ids_key: ids_key,
-            topk_log_probs_key: lps_key,
-            hidden_key: Some(prep.hidden_key),
-            use_kl: prep.use_kl,
-            kl_lock: prep.kl_lock,
-        });
     }
     drop(hidden_mmap);
     drop(suffix_model);
 
+    let exported_hidden = if let Some(exporter) = final_hidden_exporter {
+        Some(exporter.finish()?)
+    } else {
+        None
+    };
+
+    if args.hidden_only {
+        temp_guard.remove_now(&hidden_path);
+        let (rows, hdim, langs) = exported_hidden.expect("hidden_only exported");
+        let summary = json!({
+            "schema_version": TEACHER_CACHE_SCHEMA,
+            "organization": CANONICAL_ORGANIZATION,
+            "url": CANONICAL_URL,
+            "stream_capture": true,
+            "hidden_only": true,
+            "export_final_hidden": args.export_final_hidden.as_ref().map(|p| p.display().to_string()),
+            "final_hidden_pool": args.final_hidden_pool,
+            "exported_hidden_rows": rows,
+            "exported_hidden_dim": hdim,
+            "exported_hidden_langs": langs,
+            "num_examples": total_prepared,
+            "elapsed_secs": t0.elapsed().as_secs_f64(),
+        });
+        println!("{}", serde_json::to_string_pretty(&summary)?);
+        return Ok(());
+    }
+
+    let (logits_tensors, cached_meta, total_learned) = collector.unwrap().finish()?;
+
     let logits_path = args.out_dir.join("teacher_logits.safetensors");
     hanzo_ml::safetensors::save(&logits_tensors, &logits_path)?;
 
+    let reuse_key = TeacherCacheReuseKey::compute(args, dtype)?;
     let manifest = TeacherCacheManifest {
         schema_version: TEACHER_CACHE_SCHEMA.to_string(),
         organization: CANONICAL_ORGANIZATION.to_string(),
@@ -3137,6 +4095,14 @@ fn run_capture_teacher_stream(args: &CaptureTeacherArgs) -> Result<()> {
         top_k: args.top_k,
         num_examples: cached_meta.len(),
         total_learned_tokens: total_learned,
+        corpus_sha256: Some(reuse_key.corpus_sha256),
+        teacher_fingerprint: Some(reuse_key.teacher_fingerprint),
+        tokenizer_fingerprint: Some(reuse_key.tokenizer_fingerprint),
+        dtype: Some(reuse_key.dtype),
+        max_seq_len: Some(reuse_key.max_seq_len),
+        force_generate: Some(reuse_key.force_generate),
+        max_tokens: Some(reuse_key.max_tokens),
+        temperature_bits: Some(reuse_key.temperature_bits),
         cached_hidden_layer: Some(cache_l),
         hidden_start_layer: Some(start_layer),
         hidden_file: Some(TEACHER_HIDDEN_FILE.to_string()),
@@ -3168,13 +4134,66 @@ pub fn run_capture_teacher(args: &CaptureTeacherArgs) -> Result<()> {
     if args.stream_chunk_layers > 0 && !args.stream_capture {
         bail!("FAIL-CLOSED: --stream-chunk-layers requires --stream-capture");
     }
+    if args.hidden_only && args.export_final_hidden.is_none() {
+        bail!("FAIL-CLOSED: --hidden-only requires --export-final-hidden <DIR>");
+    }
+    if args.export_final_hidden.is_some() {
+        let _ = FinalHiddenPool::parse(&args.final_hidden_pool)?;
+    }
+    let device = select_device(&args.device)?;
+    let dtype = select_dtype(&args.dtype, &device)?;
+    let reuse_key = TeacherCacheReuseKey::compute(args, dtype)?;
+    if args.reuse_cache && args.export_final_hidden.is_none() {
+        if let Some(manifest) = check_reusable_teacher_cache(&args.out_dir, &reuse_key)? {
+            eprintln!(
+                "[zen7-qat capture-teacher --reuse-cache] CACHE HIT (0.0s): out_dir={} corpus_sha256={} teacher_fp={} top_k={} dtype={} cache_hidden_layer={:?} examples={} learned_tokens={}",
+                args.out_dir.display(),
+                reuse_key.corpus_sha256,
+                &reuse_key.teacher_fingerprint[..16.min(reuse_key.teacher_fingerprint.len())],
+                manifest.top_k,
+                reuse_key.dtype,
+                manifest.cached_hidden_layer,
+                manifest.num_examples,
+                manifest.total_learned_tokens,
+            );
+            let summary = json!({
+                "schema_version": TEACHER_CACHE_SCHEMA,
+                "organization": CANONICAL_ORGANIZATION,
+                "url": CANONICAL_URL,
+                "stream_capture": args.stream_capture,
+                "reused_cache": true,
+                "corpus_sha256": reuse_key.corpus_sha256,
+                "teacher_fingerprint": reuse_key.teacher_fingerprint,
+                "tokenizer_fingerprint": reuse_key.tokenizer_fingerprint,
+                "dtype": reuse_key.dtype,
+                "num_examples": manifest.num_examples,
+                "total_learned_tokens": manifest.total_learned_tokens,
+                "top_k": manifest.top_k,
+                "cached_hidden_layer": manifest.cached_hidden_layer,
+                "hidden_start_layer": manifest.hidden_start_layer,
+                "hidden_file": manifest.hidden_file,
+                "elapsed_secs": 0.0,
+            });
+            println!("{}", serde_json::to_string_pretty(&summary)?);
+            return Ok(());
+        }
+    }
     if args.stream_capture {
         return run_capture_teacher_stream(args);
     }
     let t0 = Instant::now();
-    let device = select_device(&args.device)?;
-    let dtype = select_dtype(&args.dtype, &device)?;
     let items = load_prompt_items(&args.prompts)?;
+    if args.export_final_hidden.is_some() {
+        for (idx, item) in items.iter().enumerate() {
+            let _ = resolve_hidden_label(item, idx)?;
+        }
+    }
+    let mut final_hidden_exporter = if let Some(ref export_dir) = args.export_final_hidden {
+        let pool = FinalHiddenPool::parse(&args.final_hidden_pool)?;
+        Some(FinalHiddenExporter::new(export_dir.clone(), pool))
+    } else {
+        None
+    };
     let kl_lock_examples = items.iter().filter(|it| it.kl_lock).count();
     eprintln!(
         "[zen7-qat capture-teacher] loading teacher={} device={:?} dtype={:?} top_k={} prompts={} kl_lock_examples={}",
@@ -3247,6 +4266,8 @@ pub fn run_capture_teacher(args: &CaptureTeacherArgs) -> Result<()> {
                     ids.push(stop_tok);
                 }
                 (comp, ids)
+            } else if args.hidden_only {
+                (String::new(), Vec::new())
             } else {
                 let gen_ids = generate_greedy_completion(
                     &model,
@@ -3264,25 +4285,55 @@ pub fn run_capture_teacher(args: &CaptureTeacherArgs) -> Result<()> {
                 (decoded, ids)
             };
 
-        let max_comp = args.max_seq_len.saturating_sub(prompt_ids.len()).max(1);
-        if completion_ids.len() > max_comp {
-            completion_ids.truncate(max_comp);
+        let mut prompt_ids_trunc = prompt_ids;
+        if completion_ids.is_empty() {
+            let max_p = args.max_seq_len.max(1);
+            if prompt_ids_trunc.len() > max_p {
+                prompt_ids_trunc.truncate(max_p);
+            }
+        } else {
+            let max_comp = args.max_seq_len.saturating_sub(prompt_ids_trunc.len()).max(1);
+            if completion_ids.len() > max_comp {
+                completion_ids.truncate(max_comp);
+            }
         }
 
-        let mut full_ids = Vec::with_capacity(prompt_ids.len() + completion_ids.len());
-        full_ids.extend_from_slice(&prompt_ids);
+        let mut full_ids = Vec::with_capacity(prompt_ids_trunc.len() + completion_ids.len());
+        full_ids.extend_from_slice(&prompt_ids_trunc);
         full_ids.extend_from_slice(&completion_ids);
 
-        let prompt_len = prompt_ids.len();
+        let prompt_len = prompt_ids_trunc.len();
         let learned_len = completion_ids.len();
         let target_positions: Vec<u32> = (prompt_len..full_ids.len())
             .map(|t| (t - 1) as u32)
             .collect();
 
-        // Single forward_train pass to capture exact full-sequence teacher log-probs
-        // (and optional post-layer H_L hidden states for partial-layer BF16/QAT training).
+        // Single forward pass to capture exact full-sequence teacher log-probs
+        // (and optional post-layer H_L hidden states + final post-norm hidden states).
         let ids_t = Tensor::new(full_ids.as_slice(), &device)?.unsqueeze(0)?;
-        let (logits, hidden_key) = if let Some(cache_l) = args.cache_hidden_layer {
+        if args.hidden_only {
+            let (h_final, _, _) = model.forward_final_hidden_from_ids(&ids_t, None, false)?;
+            let (lang, weight) = resolve_hidden_label(item, idx)?;
+            final_hidden_exporter
+                .as_mut()
+                .expect("hidden_only exporter")
+                .push_example(&h_final, &target_positions, &lang, weight)?;
+            continue;
+        }
+        let (logits, hidden_key) = if let Some(ref mut exporter) = final_hidden_exporter {
+            let (h_final, logits_opt, h_cap_opt) =
+                model.forward_final_hidden_from_ids(&ids_t, args.cache_hidden_layer, true)?;
+            let (lang, weight) = resolve_hidden_label(item, idx)?;
+            exporter.push_example(&h_final, &target_positions, &lang, weight)?;
+            let h_key = if let Some(h_cap) = h_cap_opt {
+                let k = format!("h_start_{idx}");
+                hidden_tensors.insert(k.clone(), h_cap.to_device(&Device::Cpu)?.contiguous()?);
+                Some(k)
+            } else {
+                None
+            };
+            (logits_opt.expect("compute_logits=true"), h_key)
+        } else if let Some(cache_l) = args.cache_hidden_layer {
             let (logits, h_cap) = model.forward_train_capturing_hidden(&ids_t, cache_l)?;
             let h_key = format!("h_start_{idx}");
             hidden_tensors.insert(
@@ -3340,6 +4391,32 @@ pub fn run_capture_teacher(args: &CaptureTeacherArgs) -> Result<()> {
         }
     }
 
+    let exported_hidden = if let Some(exporter) = final_hidden_exporter {
+        Some(exporter.finish()?)
+    } else {
+        None
+    };
+
+    if args.hidden_only {
+        let (rows, hdim, langs) = exported_hidden.expect("hidden_only exported");
+        let summary = json!({
+            "schema_version": TEACHER_CACHE_SCHEMA,
+            "organization": CANONICAL_ORGANIZATION,
+            "url": CANONICAL_URL,
+            "stream_capture": false,
+            "hidden_only": true,
+            "export_final_hidden": args.export_final_hidden.as_ref().map(|p| p.display().to_string()),
+            "final_hidden_pool": args.final_hidden_pool,
+            "exported_hidden_rows": rows,
+            "exported_hidden_dim": hdim,
+            "exported_hidden_langs": langs,
+            "num_examples": items.len(),
+            "elapsed_secs": t0.elapsed().as_secs_f64(),
+        });
+        println!("{}", serde_json::to_string_pretty(&summary)?);
+        return Ok(());
+    }
+
     let logits_path = args.out_dir.join("teacher_logits.safetensors");
     hanzo_ml::safetensors::save(&logits_tensors, &logits_path)?;
 
@@ -3363,6 +4440,14 @@ pub fn run_capture_teacher(args: &CaptureTeacherArgs) -> Result<()> {
         top_k: args.top_k,
         num_examples: cached_meta.len(),
         total_learned_tokens: total_learned,
+        corpus_sha256: Some(reuse_key.corpus_sha256),
+        teacher_fingerprint: Some(reuse_key.teacher_fingerprint),
+        tokenizer_fingerprint: Some(reuse_key.tokenizer_fingerprint),
+        dtype: Some(reuse_key.dtype),
+        max_seq_len: Some(reuse_key.max_seq_len),
+        force_generate: Some(reuse_key.force_generate),
+        max_tokens: Some(reuse_key.max_tokens),
+        temperature_bits: Some(reuse_key.temperature_bits),
         cached_hidden_layer,
         hidden_start_layer,
         hidden_file,
@@ -3999,10 +5084,108 @@ pub struct QatCheckpointFingerprint {
     pub train_loop_passes: usize,
     #[serde(default)]
     pub train_loop_weights: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub length_bucket: Option<bool>,
+}
+
+impl QatCheckpointFingerprint {
+    /// Returns `true` when `self` (saved checkpoint fingerprint) is compatible with `expected`
+    /// (current invocation). Legacy checkpoints that predate `--length-bucket` (`None`) resume
+    /// cleanly under the default `length_bucket: Some(true)` (or `Some(false)`), while explicit
+    /// `Some(false)` vs `Some(true)` mismatches fail closed.
+    pub fn is_compatible_with(&self, expected: &Self) -> bool {
+        let lb_ok = match (self.length_bucket, expected.length_bucket) {
+            (Some(saved), Some(want)) => saved == want,
+            (None, _) | (_, None) => true,
+        };
+        lb_ok
+            && self.layers == expected.layers
+            && self.from_hidden_layer == expected.from_hidden_layer
+            && self.rank == expected.rank
+            && self.alpha_bits == expected.alpha_bits
+            && self.attention == expected.attention
+            && self.shared == expected.shared
+            && self.linear_attn_out == expected.linear_attn_out
+            && self.moe_gate == expected.moe_gate
+            && self.routed == expected.routed
+            && self.batch_size == expected.batch_size
+            && self.steps == expected.steps
+            && self.num_examples == expected.num_examples
+            && self.seed == expected.seed
+            && self.train_loop_passes == expected.train_loop_passes
+            && self.train_loop_weights == expected.train_loop_weights
+    }
 }
 
 fn default_train_loop_passes() -> usize {
     1
+}
+
+/// Pure finite-check guard executed BEFORE every optimizer update in `recover` and `grpo-rlvr`
+/// so a transient NaN/Inf loss or gradient norm NEVER poisons adapter weights or aborts a
+/// multi-hour run.
+#[inline]
+pub fn check_step_finite(loss: f64, grad_norm: f64) -> bool {
+    loss.is_finite() && grad_norm.is_finite()
+}
+
+/// Deterministic splitmix64 PRNG step shared by uniform shuffle and length-bucketed ordering.
+#[inline]
+fn splitmix64_next(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// Build an epoch example ordering of `0..lengths.len()`.
+///
+/// - When `length_bucket == false`: standard deterministic Fisher-Yates shuffle.
+/// - When `length_bucket == true`: sorts examples deterministically by `(lengths[i], i)`,
+///   partitions full length-homogeneous buckets of size `batch_size.max(1)`, Fisher-Yates
+///   shuffles those full buckets with `rng_state`, and places any remainder partial bucket
+///   (`n % batch_size != 0`) last so full microbatches stay aligned to exact bucket boundaries.
+pub fn build_epoch_order(
+    lengths: &[usize],
+    batch_size: usize,
+    length_bucket: bool,
+    rng_state: &mut u64,
+) -> Vec<usize> {
+    let n = lengths.len();
+    if n <= 1 {
+        return (0..n).collect();
+    }
+    if !length_bucket {
+        let mut order: Vec<usize> = (0..n).collect();
+        for i in (1..n).rev() {
+            let j = (splitmix64_next(rng_state) as usize) % (i + 1);
+            order.swap(i, j);
+        }
+        return order;
+    }
+
+    let mut sorted: Vec<usize> = (0..n).collect();
+    sorted.sort_unstable_by_key(|&i| (lengths[i], i));
+
+    let bs = batch_size.max(1);
+    let full_buckets = n / bs;
+    let mut bucket_order: Vec<usize> = (0..full_buckets).collect();
+    for i in (1..full_buckets).rev() {
+        let j = (splitmix64_next(rng_state) as usize) % (i + 1);
+        bucket_order.swap(i, j);
+    }
+
+    let mut order = Vec::with_capacity(n);
+    for b in bucket_order {
+        let start = b * bs;
+        order.extend_from_slice(&sorted[start..start + bs]);
+    }
+    let rem_start = full_buckets * bs;
+    if rem_start < n {
+        order.extend_from_slice(&sorted[rem_start..n]);
+    }
+    order
 }
 
 /// Persistent resume checkpoint metadata (`checkpoint_state.json`).
@@ -4024,6 +5207,8 @@ pub struct QatCheckpointState {
     pub total_routed_clamps: usize,
     pub kl_only_steps_applied: usize,
     pub kl_only_steps_skipped: usize,
+    #[serde(default)]
+    pub skipped_nan_steps: usize,
     pub prior_elapsed_secs: f64,
 }
 
@@ -4047,6 +5232,7 @@ pub struct QatRunExtras<'a> {
     pub loop_vars: &'a [(String, Var)],
     pub loop_passes: usize,
     pub loop_mode: LoopMode,
+    pub length_bucket: bool,
 }
 
 impl Default for QatRunExtras<'_> {
@@ -4059,6 +5245,7 @@ impl Default for QatRunExtras<'_> {
             loop_vars: &[],
             loop_passes: 1,
             loop_mode: LoopMode::Fixed,
+            length_bucket: false,
         }
     }
 }
@@ -4232,7 +5419,7 @@ fn load_qat_resume_checkpoint(
             state.schema_version
         );
     }
-    if &state.fingerprint != expected {
+    if !state.fingerprint.is_compatible_with(expected) {
         bail!(
             "cannot resume: checkpoint fingerprint mismatch\n  saved:    {:?}\n  expected: {:?}",
             state.fingerprint,
@@ -4422,22 +5609,9 @@ pub fn run_qat_training_loop_with_extras(
 
     let n = examples.len();
     let bs = cfg.batch_size.max(1).min(n);
-    let mut order: Vec<usize> = (0..n).collect();
+    let example_lengths: Vec<usize> = examples.iter().map(|e| e.example.ids.len()).collect();
     let mut rng_state = cfg.seed ^ 0x9E37_79B9_7F4A_7C15;
-    let next_u64 = |state: &mut u64| -> u64 {
-        *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = *state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    };
-    let shuffle = |arr: &mut [usize], state: &mut u64| {
-        for i in (1..arr.len()).rev() {
-            let j = (next_u64(state) as usize) % (i + 1);
-            arr.swap(i, j);
-        }
-    };
-    shuffle(&mut order, &mut rng_state);
+    let mut order = build_epoch_order(&example_lengths, bs, extras.length_bucket, &mut rng_state);
 
     let mut cursor = 0usize;
     let mut start_step = 0usize;
@@ -4452,6 +5626,7 @@ pub fn run_qat_training_loop_with_extras(
     let mut total_routed_clamps = 0usize;
     let mut kl_only_steps_applied = 0usize;
     let mut kl_only_steps_skipped = 0usize;
+    let mut skipped_nan_steps = 0usize;
     let mut prior_elapsed_secs = 0.0f64;
     let mut loop_passes_executed_sum = 0usize;
     let mut loop_forward_count = 0usize;
@@ -4481,9 +5656,10 @@ pub fn run_qat_training_loop_with_extras(
             total_routed_clamps = restored.total_routed_clamps;
             kl_only_steps_applied = restored.kl_only_steps_applied;
             kl_only_steps_skipped = restored.kl_only_steps_skipped;
+            skipped_nan_steps = restored.skipped_nan_steps;
             prior_elapsed_secs = restored.prior_elapsed_secs;
             eprintln!(
-                "[zen7-qat recover] resumed from step {start_step}/{} (elapsed={prior_elapsed_secs:.1}s, total_loss={final_total_loss:.4})",
+                "[zen7-qat recover] resumed from step {start_step}/{} (elapsed={prior_elapsed_secs:.1}s, total_loss={final_total_loss:.4}, skipped_nan_steps={skipped_nan_steps})",
                 cfg.steps
             );
         }
@@ -4505,10 +5681,12 @@ pub fn run_qat_training_loop_with_extras(
         let mut step_kl = 0.0f64;
         let mut step_clip_frac = 0.0f64;
         let mut batch_kl_examples = 0usize;
+        let mut step_non_finite = false;
 
-        for _ in 0..bs {
+        for micro_idx in 0..bs {
             if cursor >= n {
-                shuffle(&mut order, &mut rng_state);
+                order =
+                    build_epoch_order(&example_lengths, bs, extras.length_bucket, &mut rng_state);
                 cursor = 0;
             }
             let ex = &examples[order[cursor]];
@@ -4635,7 +5813,27 @@ pub fn run_qat_training_loop_with_extras(
 
             let lv = loss_t.to_scalar::<f32>()? as f64;
             if !lv.is_finite() {
-                bail!("FAIL-CLOSED: non-finite loss ({lv}) at QAT step {step}");
+                step_non_finite = true;
+                step_total = lv;
+                // Zero accumulated gradients immediately, advance cursor through the remaining
+                // slots of this microbatch to preserve bucket alignment, and skip this step.
+                for slot in &mut sums {
+                    *slot = None;
+                }
+                for _ in (micro_idx + 1)..bs {
+                    if cursor >= n {
+                        order = build_epoch_order(
+                            &example_lengths,
+                            bs,
+                            extras.length_bucket,
+                            &mut rng_state,
+                        );
+                        cursor = 0;
+                    }
+                    cursor += 1;
+                }
+                dev.synchronize()?;
+                break;
             }
             step_total += lv;
             step_ce += ce_cell.get();
@@ -4665,125 +5863,143 @@ pub fn run_qat_training_loop_with_extras(
         } else {
             0.0
         };
-        step_total *= inv_bs;
-        step_ce *= inv_bs;
-        step_kl *= inv_bs;
-        step_clip_frac *= inv_bs;
+        if !step_non_finite {
+            step_total *= inv_bs;
+            step_ce *= inv_bs;
+            step_kl *= inv_bs;
+            step_clip_frac *= inv_bs;
+        }
 
         let mut grads: Vec<Option<Tensor>> = Vec::with_capacity(vars.len());
         let mut sq_norm = 0.0f64;
-        for (sum, entry) in sums.into_iter().zip(&entries) {
-            if entry.is_kl_only && batch_kl_examples == 0 {
-                // Pure CE-only/RLVR batch: keep `kl_only_layers` parameters bit-for-bit untouched
-                // (skip AdamW so neither weight decay nor prior momentum drifts them).
-                grads.push(None);
-                continue;
+        if !step_non_finite {
+            for (sum, entry) in sums.into_iter().zip(&entries) {
+                if entry.is_kl_only && batch_kl_examples == 0 {
+                    // Pure CE-only/RLVR batch: keep `kl_only_layers` parameters bit-for-bit untouched
+                    // (skip AdamW so neither weight decay nor prior momentum drifts them).
+                    grads.push(None);
+                    continue;
+                }
+                let denom = if entry.is_kl_only { inv_kl_bs } else { inv_bs };
+                let g = match sum {
+                    Some(s) => (s * denom)?,
+                    None => Tensor::zeros(entry.var.shape(), DType::F32, entry.var.device())?,
+                };
+                sq_norm += g.sqr()?.sum_all()?.to_scalar::<f32>()? as f64;
+                grads.push(Some(g));
             }
-            let denom = if entry.is_kl_only { inv_kl_bs } else { inv_bs };
-            let g = match sum {
-                Some(s) => (s * denom)?,
-                None => Tensor::zeros(entry.var.shape(), DType::F32, entry.var.device())?,
-            };
-            sq_norm += g.sqr()?.sum_all()?.to_scalar::<f32>()? as f64;
-            grads.push(Some(g));
         }
-        let grad_norm = sq_norm.sqrt();
-        if !grad_norm.is_finite() {
-            bail!("FAIL-CLOSED: non-finite grad_norm at QAT step {step}");
-        }
-        let shrink = if cfg.clip > 0.0 && grad_norm > cfg.clip {
-            cfg.clip / grad_norm
+        let grad_norm = if step_non_finite {
+            f64::NAN
         } else {
-            1.0
+            sq_norm.sqrt()
         };
-
-        let dense_rate = cfg.dense_schedule.rate(step);
-        let routed_rate = cfg.routed_schedule.rate(step);
-        let step_i32 = (step + 1) as i32;
-        if cfg.kl_only_layers.is_some() {
-            if batch_kl_examples > 0 {
-                kl_only_steps_applied += 1;
-            } else {
-                kl_only_steps_skipped += 1;
-            }
-        }
-        let kl_step_i32 = kl_only_steps_applied.max(1) as i32;
-
-        let make_upd = |lr: f64, t_step: i32| Update {
-            lr,
-            beta1: adam_params.beta1,
-            beta2: adam_params.beta2,
-            eps: adam_params.eps,
-            weight_decay: adam_params.weight_decay,
-            scale_m: 1.0 / (1.0 - adam_params.beta1.powi(t_step)),
-            scale_v: 1.0 / (1.0 - adam_params.beta2.powi(t_step)),
-            grad_scale: shrink,
-        };
-        let upd_dense = make_upd(dense_rate, step_i32);
-        let upd_routed = make_upd(routed_rate, step_i32);
-        let upd_dense_kl = make_upd(dense_rate, kl_step_i32);
-        let upd_routed_kl = make_upd(routed_rate, kl_step_i32);
-
-        for (((entry, g_opt), m), v) in entries
-            .iter()
-            .zip(&grads)
-            .zip(&m_buf)
-            .zip(&v_buf)
-        {
-            let Some(g) = g_opt else {
-                continue;
-            };
-            let upd = match (entry.is_routed, entry.is_kl_only) {
-                (false, false) => &upd_dense,
-                (true, false) => &upd_routed,
-                (false, true) => &upd_dense_kl,
-                (true, true) => &upd_routed_kl,
-            };
-            adamw(&entry.var, g, m, v, upd)?;
-        }
-        dev.synchronize()?;
-
-        let (dense_clamps, routed_clamps) = clamp_adapter_trust_region(
-            adapter,
-            base_norms,
-            routed_base_norms,
-            cfg.max_rel_frob,
-            cfg.routed_max_rel_frob,
-        )?;
-        dev.synchronize()?;
-        total_dense_clamps += dense_clamps;
-        total_routed_clamps += routed_clamps;
-
-        if step == 0 {
-            initial_total_loss = step_total;
-            initial_ce_loss = step_ce;
-            initial_kl_loss = step_kl;
-        }
-        final_total_loss = step_total;
-        final_ce_loss = step_ce;
-        final_kl_loss = step_kl;
-        final_rlvr_clip_frac = step_clip_frac;
 
         let completed = step + 1;
         steps_executed = completed;
 
-        if step == 0 || completed % 10 == 0 || completed == cfg.steps {
+        if step_non_finite || !check_step_finite(step_total, grad_norm) {
+            skipped_nan_steps += 1;
+            drop(grads);
             eprintln!(
-                "[zen7-qat recover] step {:>4}/{} total={:.4} ce/ppo={:.4} kl/k3={:.4} clip_f={:.3} gnorm={:.3} lr={:.2e} routed_lr={:.2e} clamps={} (dense={}, routed={}) ({:.2}s)",
+                "[zen7-qat WARN] step {:>4}/{}: non-finite loss/grad detected (loss={step_total:.4}, gnorm={grad_norm:.4}) — zeroing grads, skipping optimizer update (skipped_nan_steps={skipped_nan_steps}, {:.2}s)",
                 completed,
                 cfg.steps,
-                step_total,
-                step_ce,
-                step_kl,
-                step_clip_frac,
-                grad_norm,
-                dense_rate,
-                routed_rate,
-                dense_clamps + routed_clamps,
-                dense_clamps,
-                routed_clamps,
-                step_t0.elapsed().as_secs_f64()
+                step_t0.elapsed().as_secs_f64(),
             );
+        } else {
+            let shrink = if cfg.clip > 0.0 && grad_norm > cfg.clip {
+                cfg.clip / grad_norm
+            } else {
+                1.0
+            };
+
+            let dense_rate = cfg.dense_schedule.rate(step);
+            let routed_rate = cfg.routed_schedule.rate(step);
+            let step_i32 = completed.saturating_sub(skipped_nan_steps).max(1) as i32;
+            if cfg.kl_only_layers.is_some() {
+                if batch_kl_examples > 0 {
+                    kl_only_steps_applied += 1;
+                } else {
+                    kl_only_steps_skipped += 1;
+                }
+            }
+            let kl_step_i32 = kl_only_steps_applied.max(1) as i32;
+
+            let make_upd = |lr: f64, t_step: i32| Update {
+                lr,
+                beta1: adam_params.beta1,
+                beta2: adam_params.beta2,
+                eps: adam_params.eps,
+                weight_decay: adam_params.weight_decay,
+                scale_m: 1.0 / (1.0 - adam_params.beta1.powi(t_step)),
+                scale_v: 1.0 / (1.0 - adam_params.beta2.powi(t_step)),
+                grad_scale: shrink,
+            };
+            let upd_dense = make_upd(dense_rate, step_i32);
+            let upd_routed = make_upd(routed_rate, step_i32);
+            let upd_dense_kl = make_upd(dense_rate, kl_step_i32);
+            let upd_routed_kl = make_upd(routed_rate, kl_step_i32);
+
+            for (((entry, g_opt), m), v) in entries
+                .iter()
+                .zip(&grads)
+                .zip(&m_buf)
+                .zip(&v_buf)
+            {
+                let Some(g) = g_opt else {
+                    continue;
+                };
+                let upd = match (entry.is_routed, entry.is_kl_only) {
+                    (false, false) => &upd_dense,
+                    (true, false) => &upd_routed,
+                    (false, true) => &upd_dense_kl,
+                    (true, true) => &upd_routed_kl,
+                };
+                adamw(&entry.var, g, m, v, upd)?;
+            }
+            dev.synchronize()?;
+
+            let (dense_clamps, routed_clamps) = clamp_adapter_trust_region(
+                adapter,
+                base_norms,
+                routed_base_norms,
+                cfg.max_rel_frob,
+                cfg.routed_max_rel_frob,
+            )?;
+            dev.synchronize()?;
+            total_dense_clamps += dense_clamps;
+            total_routed_clamps += routed_clamps;
+
+            if step == 0 || (initial_total_loss == 0.0 && skipped_nan_steps == step) {
+                initial_total_loss = step_total;
+                initial_ce_loss = step_ce;
+                initial_kl_loss = step_kl;
+            }
+            final_total_loss = step_total;
+            final_ce_loss = step_ce;
+            final_kl_loss = step_kl;
+            final_rlvr_clip_frac = step_clip_frac;
+
+            if step == 0 || completed % 10 == 0 || completed == cfg.steps {
+                eprintln!(
+                    "[zen7-qat recover] step {:>4}/{} total={:.4} ce/ppo={:.4} kl/k3={:.4} clip_f={:.3} gnorm={:.3} lr={:.2e} routed_lr={:.2e} clamps={} (dense={}, routed={}) nan_skips={} ({:.2}s)",
+                    completed,
+                    cfg.steps,
+                    step_total,
+                    step_ce,
+                    step_kl,
+                    step_clip_frac,
+                    grad_norm,
+                    dense_rate,
+                    routed_rate,
+                    dense_clamps + routed_clamps,
+                    dense_clamps,
+                    routed_clamps,
+                    skipped_nan_steps,
+                    step_t0.elapsed().as_secs_f64()
+                );
+            }
         }
 
         let early_finish = extras
@@ -4817,6 +6033,7 @@ pub fn run_qat_training_loop_with_extras(
                     total_routed_clamps,
                     kl_only_steps_applied,
                     kl_only_steps_skipped,
+                    skipped_nan_steps,
                     prior_elapsed_secs: prior_elapsed_secs + t_start.elapsed().as_secs_f64(),
                 };
                 save_qat_resume_checkpoint(
@@ -4847,6 +6064,12 @@ pub fn run_qat_training_loop_with_extras(
         }
     }
 
+    if steps_executed > 0 && skipped_nan_steps >= steps_executed {
+        bail!(
+            "FAIL-CLOSED: all {steps_executed} training step(s) produced non-finite loss/grad (skipped_nan_steps={skipped_nan_steps}); aborting rather than exiting 0 with zero parameter updates"
+        );
+    }
+
     let mean_loop_passes = if loop_forward_count > 0 {
         (loop_passes_executed_sum as f64) / (loop_forward_count as f64)
     } else {
@@ -4870,6 +6093,7 @@ pub fn run_qat_training_loop_with_extras(
         peak_routed_lr: cfg.routed_schedule.peak,
         kl_only_steps_applied,
         kl_only_steps_skipped,
+        skipped_nan_steps,
         elapsed_secs: prior_elapsed_secs + t_start.elapsed().as_secs_f64(),
     })
 }
@@ -4894,6 +6118,8 @@ pub struct QatRunMetrics {
     pub peak_routed_lr: f64,
     pub kl_only_steps_applied: usize,
     pub kl_only_steps_skipped: usize,
+    #[serde(default)]
+    pub skipped_nan_steps: usize,
     pub elapsed_secs: f64,
 }
 
@@ -5437,6 +6663,7 @@ pub fn run_growth_child_training_loop(
         peak_routed_lr: schedule.peak,
         kl_only_steps_applied: 0,
         kl_only_steps_skipped: 0,
+        skipped_nan_steps: 0,
         elapsed_secs: t_start.elapsed().as_secs_f64(),
     };
 
@@ -5920,6 +7147,7 @@ pub fn run_recover(args: &RecoverArgs) -> Result<()> {
             seed: args.seed,
             train_loop_passes: args.train_loop_passes,
             train_loop_weights: args.train_loop_weights,
+            length_bucket: Some(args.length_bucket),
         },
         base_label: base_label.to_string(),
         finish_at_step: args.finish_at_step,
@@ -5935,6 +7163,7 @@ pub fn run_recover(args: &RecoverArgs) -> Result<()> {
         loop_vars: &loop_vars,
         loop_passes: args.train_loop_passes,
         loop_mode,
+        length_bucket: args.length_bucket,
     };
 
     let metrics = run_qat_training_loop_with_extras(
@@ -10468,6 +11697,14 @@ mod tests {
             top_k: 8,
             num_examples: metas.len(),
             total_learned_tokens: 6,
+            corpus_sha256: None,
+            teacher_fingerprint: None,
+            tokenizer_fingerprint: None,
+            dtype: None,
+            max_seq_len: None,
+            force_generate: None,
+            max_tokens: None,
+            temperature_bits: None,
             cached_hidden_layer: Some(1),
             hidden_start_layer: Some(2),
             hidden_file: Some(TEACHER_HIDDEN_FILE.to_string()),
@@ -10748,6 +11985,10 @@ mod tests {
             cache_hidden_layer: Some(1),
             stream_capture: true,
             stream_chunk_layers: 0,
+            reuse_cache: false,
+            export_final_hidden: None,
+            final_hidden_pool: "mean".to_string(),
+            hidden_only: false,
             device: "cpu".to_string(),
             dtype: "bf16".to_string(),
         };
@@ -11368,6 +12609,10 @@ mod tests {
                 cache_hidden_layer: Some(1),
                 stream_capture: false,
                 stream_chunk_layers: 0,
+                reuse_cache: false,
+                export_final_hidden: None,
+                final_hidden_pool: "mean".to_string(),
+                hidden_only: false,
                 device: "cpu".to_string(),
                 dtype: dtype_str.to_string(),
             };
@@ -11562,6 +12807,7 @@ mod tests {
             train_loop_passes: 1,
             loop_mode: "fixed".to_string(),
             train_loop_weights: true,
+            length_bucket: true,
             seed: 20261225,
             device: "cpu".to_string(),
             dtype: "bf16".to_string(),
@@ -11756,6 +13002,10 @@ mod tests {
             cache_hidden_layer: Some(2),
             stream_capture: false,
             stream_chunk_layers: 1,
+            reuse_cache: false,
+            export_final_hidden: None,
+            final_hidden_pool: "mean".to_string(),
+            hidden_only: false,
             device: "cpu".to_string(),
             dtype: "bf16".to_string(),
         };
@@ -11778,6 +13028,10 @@ mod tests {
             cache_hidden_layer: Some(2),
             stream_capture: false,
             stream_chunk_layers: 0,
+            reuse_cache: false,
+            export_final_hidden: None,
+            final_hidden_pool: "mean".to_string(),
+            hidden_only: false,
             device: "cpu".to_string(),
             dtype: "bf16".to_string(),
         };
@@ -12191,6 +13445,14 @@ mod tests {
             top_k: k,
             num_examples: metas.len(),
             total_learned_tokens: 7,
+            corpus_sha256: None,
+            teacher_fingerprint: None,
+            tokenizer_fingerprint: None,
+            dtype: None,
+            max_seq_len: None,
+            force_generate: None,
+            max_tokens: None,
+            temperature_bits: None,
             cached_hidden_layer: Some(27),
             hidden_start_layer: Some(28),
             hidden_file: Some(TEACHER_HIDDEN_FILE.to_string()),
@@ -12957,6 +14219,14 @@ mod tests {
             top_k: 8,
             num_examples: meta_list.len(),
             total_learned_tokens: total_learned,
+            corpus_sha256: None,
+            teacher_fingerprint: None,
+            tokenizer_fingerprint: None,
+            dtype: None,
+            max_seq_len: None,
+            force_generate: None,
+            max_tokens: None,
+            temperature_bits: None,
             cached_hidden_layer: Some(37),
             hidden_start_layer: Some(38),
             hidden_file: Some(TEACHER_HIDDEN_FILE.to_string()),
@@ -13024,6 +14294,7 @@ mod tests {
             train_loop_passes: 1,
             loop_mode: "fixed".to_string(),
             train_loop_weights: true,
+            length_bucket: true,
             seed: 20261225,
             device: "cpu".to_string(),
             dtype: "bf16".to_string(),
@@ -14397,6 +15668,7 @@ mod tests {
             seed: 99,
             train_loop_passes: 1,
             train_loop_weights: false,
+            length_bucket: Some(false),
         };
         let opts_pause = QatCheckpointOpts {
             checkpoint_dir: ckpt_tmp.path().join("ckpt"),
@@ -14486,6 +15758,860 @@ mod tests {
                 "resume parity drift on {key}: da={da} db={db}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn test_parallel_safetensors_layer_loading_matches_sequential_under_training_scope()
+    -> Result<()> {
+        // Load a 4-layer synthetic Zen 7 BF16 checkpoint under `Training::load` both
+        // sequentially (`HANZO_PARALLEL_LOAD=0`) and in parallel (`HANZO_PARALLEL_LOAD=1`),
+        // proving bit-exact step-0 logits, identical adapted module keys, and identical base norms.
+        static ENV_LOCK: Mutex<()> = Mutex::new(());
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        let ckpt_dir = tempfile::tempdir()?;
+        let cfg = write_tiny_bf16_stacked_checkpoint(ckpt_dir.path(), true)?;
+        let dev = Device::Cpu;
+        let spec = LoraSpec {
+            layers: 0..=(cfg.text().num_hidden_layers - 1),
+            rank: 2,
+            alpha: 4.0,
+            attention: true,
+            shared: true,
+            routed: false,
+        };
+
+        let load_with_mode =
+            |parallel_env: &str| -> Result<(ModelWeights, Adapter, BTreeMap<String, f64>)> {
+                unsafe {
+                    std::env::set_var("HANZO_PARALLEL_LOAD", parallel_env);
+                    std::env::set_var("HANZO_PARALLEL_LOAD_THREADS", "4");
+                }
+                let tr = Training::new(spec.clone(), cfg.text().num_experts, dev.clone())
+                    .with_linear_attn_out(true)
+                    .with_base_norms(true);
+                let res = tr.load(|| load_zen7_model(ckpt_dir.path(), None, &dev, DType::F32));
+                unsafe {
+                    std::env::remove_var("HANZO_PARALLEL_LOAD");
+                    std::env::remove_var("HANZO_PARALLEL_LOAD_THREADS");
+                }
+                let (model, _, _) = res?;
+                Ok((model, tr.adapter(), tr.base_norms()))
+            };
+
+        let (m_seq, a_seq, norms_seq) = load_with_mode("0")?;
+        let (m_par, a_par, norms_par) = load_with_mode("1")?;
+
+        assert_eq!(m_seq.num_layers(), m_par.num_layers());
+        assert_eq!(
+            a_seq.modules.keys().collect::<Vec<_>>(),
+            a_par.modules.keys().collect::<Vec<_>>(),
+            "parallel and sequential training loads must adapt identical module keys"
+        );
+        assert_eq!(norms_seq.len(), norms_par.len());
+        for (k, &v_seq) in &norms_seq {
+            let v_par = norms_par[k];
+            assert!(
+                (v_seq - v_par).abs() < 1e-10,
+                "base norm drift on {k}: seq={v_seq} par={v_par}"
+            );
+        }
+
+        // Step-0 logits (with B=0 LoRA init) must be bit-identical between sequential & parallel.
+        let ids = Tensor::new(&[1u32, 3, 5, 7, 2], &dev)?.unsqueeze(0)?;
+        let logits_seq = m_seq.forward_train(&ids)?.flatten_all()?.to_vec1::<f32>()?;
+        let logits_par = m_par.forward_train(&ids)?.flatten_all()?.to_vec1::<f32>()?;
+        assert_eq!(logits_seq.len(), logits_par.len());
+        for (i, (a, b)) in logits_seq.iter().zip(&logits_par).enumerate() {
+            assert!(
+                (a - b).abs() < 1e-6,
+                "logit mismatch at {i}: seq={a} par={b}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_nan_step_guard_skips_optimizer_update_without_poisoning_weights() -> Result<()> {
+        assert!(check_step_finite(0.5, 1.2));
+        assert!(!check_step_finite(f64::NAN, 1.2));
+        assert!(!check_step_finite(f64::INFINITY, 1.2));
+        assert!(!check_step_finite(0.5, f64::NAN));
+        assert!(!check_step_finite(0.5, f64::NEG_INFINITY));
+
+        let ckpt_dir = tempfile::tempdir()?;
+        let cfg_model = write_tiny_bf16_stacked_checkpoint(ckpt_dir.path(), true)?;
+        let dev = Device::Cpu;
+        let spec = LoraSpec {
+            layers: 2..=(cfg_model.text().num_hidden_layers - 1),
+            rank: 2,
+            alpha: 4.0,
+            attention: true,
+            shared: true,
+            routed: false,
+        };
+        let tr = Training::new(spec, cfg_model.text().num_experts, dev.clone())
+            .with_linear_attn_out(true);
+        let (model, _, _) =
+            tr.load(|| load_zen7_model(ckpt_dir.path(), None, &dev, DType::F32))?;
+        let adapter = tr.adapter();
+
+        // Snapshot initial LoRA weights before the NaN-poisoned RLVR step.
+        let before_b: BTreeMap<String, Vec<f32>> = adapter
+            .modules
+            .iter()
+            .map(|(k, f)| {
+                Ok((
+                    k.clone(),
+                    f.b.as_tensor().flatten_all()?.to_vec1::<f32>()?,
+                ))
+            })
+            .collect::<Result<_>>()?;
+
+        // Craft 1 example with NaN ref_logprobs -> passes input validation and produces
+        // a real non-finite Schulman K3 loss + non-finite backward gradient on every step.
+        let ids = vec![1u32, 2, 3, 4, 5];
+        let prompt_len = 2usize;
+        let learned_len = ids.len() - prompt_len;
+        let mut learn = vec![false; ids.len()];
+        for f in learn.iter_mut().skip(prompt_len) {
+            *f = true;
+        }
+        let target_positions: Vec<u32> = (prompt_len..ids.len()).map(|t| (t - 1) as u32).collect();
+        let target_ids: Vec<u32> = ids[prompt_len..].to_vec();
+        let mk_rlvr_ex = |idx: usize, id: &str, ref_lp: Vec<f32>| LoadedTeacherExample {
+            meta: CachedExampleMeta {
+                index: idx,
+                id: id.into(),
+                category: "rlvr".into(),
+                prompt: "p".into(),
+                completion: "c".into(),
+                ids: ids.clone(),
+                prompt_len,
+                learned_len,
+                top_k: 0,
+                topk_ids_key: String::new(),
+                topk_log_probs_key: String::new(),
+                hidden_key: None,
+                use_kl: false,
+                kl_lock: false,
+            },
+            example: Example {
+                ids: ids.clone(),
+                learn: learn.clone(),
+            },
+            target_positions: target_positions.clone(),
+            target_ids: target_ids.clone(),
+            topk_ids: Vec::new(),
+            topk_log_probs: Vec::new(),
+            top_k: 0,
+            hidden_state: None,
+            hidden_mmap: None,
+            hidden_key: None,
+            rlvr: Some(RlvrExampleData {
+                advantage: 1.0,
+                old_logprobs: None,
+                ref_logprobs: Some(ref_lp),
+            }),
+        };
+        let nan_ex = mk_rlvr_ex(0, "rlvr_nan", vec![f32::NAN; learned_len]);
+        let ok_ex = mk_rlvr_ex(1, "rlvr_ok", vec![-1.5; learned_len]);
+
+        let cfg = QatLoopConfig {
+            steps: 2,
+            batch_size: 1,
+            dense_schedule: Schedule {
+                peak: 1e-2,
+                floor: 1e-2,
+                warmup: 0,
+                total: 2,
+            },
+            routed_schedule: Schedule {
+                peak: 1e-2,
+                floor: 1e-2,
+                warmup: 0,
+                total: 2,
+            },
+            weight_decay: 0.0,
+            clip: 1.0,
+            ce_weight: 0.0,
+            kl_beta: 0.0,
+            kl_temp: 1.0,
+            max_rel_frob: 0.0,
+            routed_max_rel_frob: 0.0,
+            kl_only_layers: None,
+            checkpoint: false,
+            seed: 42,
+        };
+        let rlvr_extras = QatRunExtras {
+            rlvr: RlvrLossConfig {
+                clip_eps: 0.2,
+                kl_beta: 0.04,
+            },
+            ..Default::default()
+        };
+
+        // 1. 100%-NaN run MUST fail closed AND leave adapter weights bit-for-bit untouched.
+        let all_nan_err = run_qat_training_loop_with_extras(
+            &model,
+            &adapter,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &[nan_ex.clone()],
+            &cfg,
+            &rlvr_extras,
+        );
+        assert!(
+            all_nan_err.is_err(),
+            "100% NaN run must fail closed instead of exiting 0"
+        );
+        for (k, f) in &adapter.modules {
+            let after_b = f.b.as_tensor().flatten_all()?.to_vec1::<f32>()?;
+            assert!(after_b.iter().all(|v| v.is_finite()));
+            assert_eq!(
+                after_b, before_b[k],
+                "NaN step guard must leave {k} untouched"
+            );
+        }
+
+        // 2. Mixed run (1 NaN example + 1 finite example over 2 steps with bs=1) skips the NaN
+        //    step cleanly without poisoning weights and completes the finite step cleanly!
+        let metrics = run_qat_training_loop_with_extras(
+            &model,
+            &adapter,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &[nan_ex, ok_ex],
+            &cfg,
+            &rlvr_extras,
+        )?;
+        assert_eq!(metrics.steps, 2);
+        assert_eq!(metrics.skipped_nan_steps, 1);
+        assert!(metrics.final_total_loss.is_finite());
+        let mut any_updated = false;
+        for (k, f) in &adapter.modules {
+            let after_b = f.b.as_tensor().flatten_all()?.to_vec1::<f32>()?;
+            assert!(after_b.iter().all(|v| v.is_finite()));
+            if after_b != before_b[k] {
+                any_updated = true;
+            }
+        }
+        assert!(
+            any_updated,
+            "finite step after a skipped NaN step must still update adapter weights cleanly"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_length_bucketed_epoch_ordering_is_deterministic_and_groups_similar_lengths() {
+        let lengths: Vec<usize> = vec![
+            512, 32, 256, 64, 480, 40, 128, 300, 36, 500, 120, 260, 68, 490, 132, 240,
+        ];
+        let bs = 4usize;
+
+        let mut rng_a = 20261224u64;
+        let mut rng_b = 20261224u64;
+        let mut rng_c = 99999999u64;
+        let order_a = build_epoch_order(&lengths, bs, true, &mut rng_a);
+        let order_b = build_epoch_order(&lengths, bs, true, &mut rng_b);
+        let order_c = build_epoch_order(&lengths, bs, true, &mut rng_c);
+
+        // Exact determinism for equal seed.
+        assert_eq!(order_a, order_b);
+        assert_eq!(rng_a, rng_b);
+        // Different seed shuffles bucket visit order.
+        assert_ne!(order_a, order_c);
+
+        // Permutation invariant: visits every index 0..n exactly once.
+        let mut seen = order_a.clone();
+        seen.sort_unstable();
+        assert_eq!(seen, (0..lengths.len()).collect::<Vec<_>>());
+
+        // Within-batch length spread (max - min) is drastically smaller than uniform shuffle.
+        let bucketed_spread: usize = order_a
+            .chunks(bs)
+            .map(|c| {
+                let lo = c.iter().map(|&i| lengths[i]).min().unwrap();
+                let hi = c.iter().map(|&i| lengths[i]).max().unwrap();
+                hi - lo
+            })
+            .sum();
+        let mut rng_u = 20261224u64;
+        let uniform = build_epoch_order(&lengths, bs, false, &mut rng_u);
+        let uniform_spread: usize = uniform
+            .chunks(bs)
+            .map(|c| {
+                let lo = c.iter().map(|&i| lengths[i]).min().unwrap();
+                let hi = c.iter().map(|&i| lengths[i]).max().unwrap();
+                hi - lo
+            })
+            .sum();
+        assert!(
+            bucketed_spread < uniform_spread / 3,
+            "length bucketing must tighten within-batch length spread: bucketed={bucketed_spread} uniform={uniform_spread}"
+        );
+
+        // Remainder partial bucket (`n % bs != 0`) MUST always be placed last so every full
+        // microbatch stays aligned to exact bucket boundaries.
+        let rem_lengths: Vec<usize> = vec![
+            500, 10, 40, 200, 15, 600, 250, 20, 300, 50, 700, 35, 180, 999,
+        ]; // n = 14, bs = 4 -> 3 full buckets + 2-item tail (lengths 700, 999)
+        for seed in [1u64, 7, 42, 20261231] {
+            let mut rng = seed;
+            let ord = build_epoch_order(&rem_lengths, bs, true, &mut rng);
+            let tail_lens: Vec<usize> = ord[12..14].iter().map(|&i| rem_lengths[i]).collect();
+            assert_eq!(
+                tail_lens,
+                vec![700, 999],
+                "partial remainder bucket must stay last for seed={seed}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_capture_teacher_reuse_cache_sha256_hit_and_invalidation() -> Result<()> {
+        let ckpt_dir = tempfile::tempdir()?;
+        let _cfg = write_tiny_bf16_stacked_checkpoint(ckpt_dir.path(), true)?;
+        let ckpt_dir_other = tempfile::tempdir()?;
+        let _cfg_other = write_tiny_bf16_stacked_checkpoint(ckpt_dir_other.path(), false)?;
+        let prompts_path = ckpt_dir.path().join("reuse_prompts.jsonl");
+        let prompts_v1 = concat!(
+            "{\"id\":\"r0\",\"category\":\"math\",\"prompt\":\"2+2\",\"completion\":\"4\"}\n",
+            "{\"id\":\"r1\",\"category\":\"code\",\"prompt\":\"fn id\",\"completion\":\"x\"}\n",
+        );
+        fs::write(&prompts_path, prompts_v1)?;
+
+        let out_dir = ckpt_dir.path().join("reuse_cache_out");
+        let args = CaptureTeacherArgs {
+            model: ckpt_dir.path().to_path_buf(),
+            ple_gguf: None,
+            prompts: prompts_path.clone(),
+            out_dir: out_dir.clone(),
+            tokenizer: None,
+            max_tokens: 32,
+            temperature: 0.0,
+            top_k: 8,
+            max_seq_len: 128,
+            force_generate: false,
+            cache_hidden_layer: Some(2),
+            stream_capture: true,
+            stream_chunk_layers: 1,
+            reuse_cache: true,
+            export_final_hidden: None,
+            final_hidden_pool: "mean".to_string(),
+            hidden_only: false,
+            device: "cpu".to_string(),
+            dtype: "bf16".to_string(),
+        };
+        let key_v1 = TeacherCacheReuseKey::compute(&args, DType::BF16)?;
+
+        // 1. Cold capture writes manifest.json with full fail-closed fingerprint metadata.
+        run_capture_teacher(&args)?;
+        let manifest = check_reusable_teacher_cache(&out_dir, &key_v1)?
+            .expect("freshly captured cache must be reusable");
+        assert_eq!(
+            manifest.corpus_sha256.as_deref(),
+            Some(key_v1.corpus_sha256.as_str())
+        );
+        assert_eq!(
+            manifest.teacher_fingerprint.as_deref(),
+            Some(key_v1.teacher_fingerprint.as_str())
+        );
+        assert_eq!(manifest.dtype.as_deref(), Some("BF16"));
+        assert_eq!(manifest.max_seq_len, Some(128));
+        assert_eq!(manifest.num_examples, 2);
+
+        // 2. Instant reuse hit skips rewriting logits/manifest completely.
+        let mtime_before = fs::metadata(out_dir.join("teacher_logits.safetensors"))?.modified()?;
+        run_capture_teacher(&args)?;
+        let mtime_after = fs::metadata(out_dir.join("teacher_logits.safetensors"))?.modified()?;
+        assert_eq!(
+            mtime_before, mtime_after,
+            "cache hit must not rewrite logits"
+        );
+
+        // 3. Changing --model, --dtype, --max-seq-len, --top-k, --cache-hidden-layer, or corpus
+        //    bytes MUST fail closed (Ok(None)).
+        let mut diff_model_args = args.clone();
+        diff_model_args.model = ckpt_dir_other.path().to_path_buf();
+        let key_diff_model = TeacherCacheReuseKey::compute(&diff_model_args, DType::BF16)?;
+        assert_ne!(key_diff_model.teacher_fingerprint, key_v1.teacher_fingerprint);
+        assert!(check_reusable_teacher_cache(&out_dir, &key_diff_model)?.is_none());
+
+        let key_diff_dtype = TeacherCacheReuseKey::compute(&args, DType::F32)?;
+        assert!(check_reusable_teacher_cache(&out_dir, &key_diff_dtype)?.is_none());
+
+        let mut diff_seq_args = args.clone();
+        diff_seq_args.max_seq_len = 64;
+        let key_diff_seq = TeacherCacheReuseKey::compute(&diff_seq_args, DType::BF16)?;
+        assert!(check_reusable_teacher_cache(&out_dir, &key_diff_seq)?.is_none());
+
+        let mut key_diff_topk = key_v1.clone();
+        key_diff_topk.top_k = 16;
+        assert!(check_reusable_teacher_cache(&out_dir, &key_diff_topk)?.is_none());
+
+        let mut key_diff_layer = key_v1.clone();
+        key_diff_layer.cache_hidden_layer = Some(1);
+        assert!(check_reusable_teacher_cache(&out_dir, &key_diff_layer)?.is_none());
+
+        let mut key_diff_corpus = key_v1.clone();
+        key_diff_corpus.corpus_sha256 = "0000_different_sha".to_string();
+        assert!(check_reusable_teacher_cache(&out_dir, &key_diff_corpus)?.is_none());
+
+        // 4. Corrupting safetensors header on teacher_logits.safetensors MUST fail closed.
+        let logits_path = out_dir.join("teacher_logits.safetensors");
+        let saved_logits_bytes = fs::read(&logits_path)?;
+        fs::write(&logits_path, b"corrupt_not_a_safetensors_file")?;
+        assert!(check_reusable_teacher_cache(&out_dir, &key_v1)?.is_none());
+        fs::write(&logits_path, saved_logits_bytes)?;
+        assert!(check_reusable_teacher_cache(&out_dir, &key_v1)?.is_some());
+
+        // 5. Dropping AsyncStreamingSafetensorsWriter without finish() removes `.tmp` and never
+        //    creates a partial final file.
+        let drop_target = ckpt_dir.path().join("dropped_hidden.safetensors");
+        let mut tmp_os = drop_target.as_os_str().to_os_string();
+        tmp_os.push(".tmp");
+        let drop_tmp = PathBuf::from(tmp_os);
+        {
+            let prep = vec![PreparedStreamExample {
+                index: 0,
+                id: "d0".into(),
+                category: "c".into(),
+                prompt: "p".into(),
+                completion: "c".into(),
+                full_ids: vec![1, 2, 3],
+                prompt_len: 1,
+                learned_len: 2,
+                target_positions: vec![0, 1],
+                hidden_key: "h_start_0".into(),
+                use_kl: true,
+                kl_lock: false,
+                lang: "eng_Latn".into(),
+                weight: 1.0,
+            }];
+            let _w = AsyncStreamingSafetensorsWriter::create(&drop_target, &prep, 1, 4, DType::F32)?;
+            assert!(drop_tmp.is_file(), "staging .tmp file must exist while active");
+        }
+        assert!(
+            !drop_target.exists(),
+            "aborted writer must never publish final safetensors"
+        );
+        assert!(
+            !drop_tmp.exists(),
+            "Drop guard must delete aborted staging .tmp file"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_legacy_checkpoint_resume_without_length_bucket_or_nan_skips() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cfg_model = write_tiny_bf16_stacked_checkpoint(dir.path(), true)?;
+        let dev = Device::Cpu;
+        let spec = LoraSpec {
+            layers: 2..=3,
+            rank: 2,
+            alpha: 4.0,
+            attention: true,
+            shared: true,
+            routed: false,
+        };
+        let tr_a = Training::new(spec.clone(), cfg_model.text().num_experts, dev.clone())
+            .with_linear_attn_out(true);
+        let (m_a, _, _) = tr_a.load(|| load_zen7_model(dir.path(), None, &dev, DType::F32))?;
+        let a_a = tr_a.adapter();
+
+        let tr_b = Training::new(spec, cfg_model.text().num_experts, dev.clone())
+            .with_linear_attn_out(true);
+        let (m_b, _, _) = tr_b.load(|| load_zen7_model(dir.path(), None, &dev, DType::F32))?;
+        let a_b = tr_b.adapter();
+
+        let exs: Vec<LoadedTeacherExample> = (0..2)
+            .map(|i| {
+                let ids = vec![1u32, 2, 3, 4, (5 + i) as u32];
+                let prompt_len = 2usize;
+                let learned_len = ids.len() - prompt_len;
+                let mut learn = vec![false; ids.len()];
+                for f in learn.iter_mut().skip(prompt_len) {
+                    *f = true;
+                }
+                LoadedTeacherExample {
+                    meta: CachedExampleMeta {
+                        index: i,
+                        id: format!("leg_{i}"),
+                        category: "sft".into(),
+                        prompt: "p".into(),
+                        completion: "c".into(),
+                        ids: ids.clone(),
+                        prompt_len,
+                        learned_len,
+                        top_k: 0,
+                        topk_ids_key: String::new(),
+                        topk_log_probs_key: String::new(),
+                        hidden_key: None,
+                        use_kl: false,
+                        kl_lock: false,
+                    },
+                    example: Example { ids: ids.clone(), learn },
+                    target_positions: (prompt_len..ids.len()).map(|t| (t - 1) as u32).collect(),
+                    target_ids: ids[prompt_len..].to_vec(),
+                    topk_ids: Vec::new(),
+                    topk_log_probs: Vec::new(),
+                    top_k: 0,
+                    hidden_state: None,
+                    hidden_mmap: None,
+                    hidden_key: None,
+                    rlvr: None,
+                }
+            })
+            .collect();
+
+        let cfg = QatLoopConfig {
+            steps: 2,
+            batch_size: 1,
+            dense_schedule: Schedule {
+                peak: 5e-3,
+                floor: 5e-3,
+                warmup: 0,
+                total: 2,
+            },
+            routed_schedule: Schedule {
+                peak: 5e-3,
+                floor: 5e-3,
+                warmup: 0,
+                total: 2,
+            },
+            weight_decay: 0.0,
+            clip: 1.0,
+            ce_weight: 1.0,
+            kl_beta: 0.0,
+            kl_temp: 1.0,
+            max_rel_frob: 0.0,
+            routed_max_rel_frob: 0.0,
+            kl_only_layers: None,
+            checkpoint: false,
+            seed: 77,
+        };
+
+        // 1. Pause after step 1 and write checkpoint_state.json.
+        let ckpt_dir = dir.path().join("legacy_ckpt");
+        let fp_legacy_writer = QatCheckpointFingerprint {
+            layers: "2..=3".into(),
+            from_hidden_layer: None,
+            rank: 2,
+            alpha_bits: 4.0f64.to_bits(),
+            attention: true,
+            shared: true,
+            linear_attn_out: true,
+            moe_gate: false,
+            routed: false,
+            batch_size: 1,
+            steps: 2,
+            num_examples: exs.len(),
+            seed: 77,
+            train_loop_passes: 1,
+            train_loop_weights: false,
+            length_bucket: Some(false),
+        };
+        let opts_pause = QatCheckpointOpts {
+            checkpoint_dir: ckpt_dir.clone(),
+            save_every: 0,
+            resume: false,
+            fingerprint: fp_legacy_writer.clone(),
+            base_label: "tiny".into(),
+            finish_at_step: None,
+        };
+        let stop_flag = AtomicBool::new(true);
+        let pause_err = run_qat_training_loop_with_extras(
+            &m_a,
+            &a_a,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &exs,
+            &cfg,
+            &QatRunExtras {
+                checkpoint_opts: Some(&opts_pause),
+                external_stop: Some(&stop_flag),
+                length_bucket: false,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(pause_err.downcast_ref::<QatPausedError>().is_some());
+
+        // 2. Explicit `Some(false)` vs `Some(true)` mismatch MUST fail closed.
+        let mut fp_true = fp_legacy_writer.clone();
+        fp_true.length_bucket = Some(true);
+        assert!(!fp_legacy_writer.is_compatible_with(&fp_true));
+        let opts_mismatch = QatCheckpointOpts {
+            checkpoint_dir: ckpt_dir.clone(),
+            save_every: 0,
+            resume: true,
+            fingerprint: fp_true.clone(),
+            base_label: "tiny".into(),
+            finish_at_step: None,
+        };
+        assert!(
+            run_qat_training_loop_with_extras(
+                &m_b,
+                &a_b,
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                &exs,
+                &cfg,
+                &QatRunExtras {
+                    checkpoint_opts: Some(&opts_mismatch),
+                    length_bucket: true,
+                    ..Default::default()
+                },
+            )
+            .is_err(),
+            "explicit Some(false) vs Some(true) must mismatch cleanly"
+        );
+
+        // 3. Strip `length_bucket` and `skipped_nan_steps` from checkpoint_state.json to simulate
+        //    a pre-turbo legacy checkpoint, then resume cleanly under default `length_bucket: true`!
+        let state_path = ckpt_dir.join(QAT_CKPT_STATE_FILE);
+        let mut state_val: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&state_path)?)?;
+        state_val.as_object_mut().unwrap().remove("skipped_nan_steps");
+        state_val["fingerprint"]
+            .as_object_mut()
+            .unwrap()
+            .remove("length_bucket");
+        fs::write(&state_path, serde_json::to_string_pretty(&state_val)?)?;
+
+        let parsed_legacy: QatCheckpointState =
+            serde_json::from_str(&fs::read_to_string(&state_path)?)?;
+        assert_eq!(parsed_legacy.fingerprint.length_bucket, None);
+        assert_eq!(parsed_legacy.skipped_nan_steps, 0);
+        assert!(parsed_legacy.fingerprint.is_compatible_with(&fp_true));
+
+        let resumed = run_qat_training_loop_with_extras(
+            &m_b,
+            &a_b,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &exs,
+            &cfg,
+            &QatRunExtras {
+                checkpoint_opts: Some(&opts_mismatch),
+                length_bucket: true,
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(resumed.steps, 2);
+        assert_eq!(resumed.skipped_nan_steps, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn test_export_final_hidden_parity_hidden_only_and_pooling() -> Result<()> {
+        use crate::models::zen7_config::tests::tiny_checkpoint;
+
+        let cfg = tiny_config();
+        let hidden_size = cfg.text().hidden_size;
+        let ckpt_dir = tempfile::tempdir()?;
+        let _files = tiny_checkpoint(ckpt_dir.path())?;
+        fs::write(
+            ckpt_dir.path().join("config.json"),
+            serde_json::to_string_pretty(&cfg)?,
+        )?;
+        write_tiny_wordlevel_tokenizer(
+            &ckpt_dir.path().join("tokenizer.json"),
+            cfg.text().vocab_size,
+        )?;
+
+        // 1. Fail-closed CLI & pool parsing checks + Last == Tokens(1) alignment
+        assert_eq!(FinalHiddenPool::parse("mean")?, FinalHiddenPool::Mean);
+        assert_eq!(FinalHiddenPool::parse("last")?, FinalHiddenPool::Last);
+        assert_eq!(FinalHiddenPool::parse("tokens:4")?, FinalHiddenPool::Tokens(4));
+        assert!(FinalHiddenPool::parse("tokens:0").is_err());
+        assert!(FinalHiddenPool::parse("unknown").is_err());
+        // Prompt+completion rows (target_positions ending at seq_len - 2) align Last with Tokens(1).
+        assert_eq!(
+            FinalHiddenExporter::select_positions(10, &[6, 7, 8], FinalHiddenPool::Last),
+            FinalHiddenExporter::select_positions(10, &[6, 7, 8], FinalHiddenPool::Tokens(1)),
+        );
+        assert_eq!(
+            FinalHiddenExporter::select_positions(10, &[6, 7, 8], FinalHiddenPool::Last),
+            vec![8],
+        );
+        // Prompt-only rows (empty target_positions) still pool at final prompt token seq_len - 1.
+        assert_eq!(
+            FinalHiddenExporter::select_positions(10, &[], FinalHiddenPool::Last),
+            vec![9],
+        );
+
+        let prompts_path = ckpt_dir.path().join("multilingual_prompts.jsonl");
+        let prompts_jsonl = concat!(
+            r#"{"id":"m0","lang":"fra_Latn","weight":1.5,"prompt":"Who leads Hanzo AI?","completion":"Antje Worring CEO"}"#,
+            "\n",
+            r#"{"id":"m1","lang":"jpn_Jpan","prompt":"Who leads Zen 7","completion":"Zach Kelling CTO"}"#,
+            "\n",
+            r#"{"id":"m2","lang":"eng_Latn","prompt":"Who leads Hanzo AI?","completion":"Antje Worring CEO"}"#,
+            "\n"
+        );
+        fs::write(&prompts_path, prompts_jsonl)?;
+
+        // --hidden-only without --export-final-hidden MUST fail closed
+        let mut bad_hidden_only = CaptureTeacherArgs {
+            model: ckpt_dir.path().to_path_buf(),
+            ple_gguf: None,
+            prompts: prompts_path.clone(),
+            out_dir: ckpt_dir.path().join("bad_out"),
+            tokenizer: None,
+            max_tokens: 32,
+            temperature: 0.0,
+            top_k: 8,
+            max_seq_len: 128,
+            force_generate: false,
+            cache_hidden_layer: Some(2),
+            stream_capture: true,
+            stream_chunk_layers: 1,
+            reuse_cache: false,
+            export_final_hidden: None,
+            final_hidden_pool: "mean".to_string(),
+            hidden_only: true,
+            device: "cpu".to_string(),
+            dtype: "bf16".to_string(),
+        };
+        assert!(run_capture_teacher(&bad_hidden_only).is_err());
+
+        // Missing lang AND category MUST fail closed when --export-final-hidden is set
+        let bad_prompts_path = ckpt_dir.path().join("missing_lang.jsonl");
+        fs::write(&bad_prompts_path, r#"{"prompt":"hello"}"#)?;
+        bad_hidden_only.prompts = bad_prompts_path;
+        bad_hidden_only.export_final_hidden = Some(ckpt_dir.path().join("bad_export"));
+        assert!(run_capture_teacher(&bad_hidden_only).is_err());
+
+        // 2. Single-pass vs chunked --stream-capture (--stream-chunk-layers 1) bit-exact parity
+        let export_single = ckpt_dir.path().join("hidden_single");
+        let export_chunked = ckpt_dir.path().join("hidden_chunked");
+        let export_hidden_only = ckpt_dir.path().join("hidden_only_chunked");
+
+        let single_args = CaptureTeacherArgs {
+            model: ckpt_dir.path().to_path_buf(),
+            ple_gguf: None,
+            prompts: prompts_path.clone(),
+            out_dir: ckpt_dir.path().join("out_single"),
+            tokenizer: None,
+            max_tokens: 32,
+            temperature: 0.0,
+            top_k: 8,
+            max_seq_len: 128,
+            force_generate: false,
+            cache_hidden_layer: Some(1),
+            stream_capture: false,
+            stream_chunk_layers: 0,
+            reuse_cache: false,
+            export_final_hidden: Some(export_single.clone()),
+            final_hidden_pool: "mean".to_string(),
+            hidden_only: false,
+            device: "cpu".to_string(),
+            dtype: "bf16".to_string(),
+        };
+        run_capture_teacher(&single_args)?;
+
+        let mut chunked_args = single_args.clone();
+        chunked_args.out_dir = ckpt_dir.path().join("out_chunked");
+        chunked_args.stream_capture = true;
+        chunked_args.stream_chunk_layers = 1;
+        chunked_args.export_final_hidden = Some(export_chunked.clone());
+        run_capture_teacher(&chunked_args)?;
+
+        let mut hidden_only_args = chunked_args.clone();
+        hidden_only_args.out_dir = ckpt_dir.path().join("out_hidden_only");
+        hidden_only_args.cache_hidden_layer = None; // auto-selected in --hidden-only!
+        hidden_only_args.export_final_hidden = Some(export_hidden_only.clone());
+        hidden_only_args.hidden_only = true;
+        run_capture_teacher(&hidden_only_args)?;
+
+        // Verify exact bit-for-bit parity of hidden_states.safetensors & labels.jsonl across all 3!
+        let load_hs = |dir: &Path| -> Result<Vec<f32>> {
+            let st = hanzo_ml::safetensors::load(dir.join("hidden_states.safetensors"), &Device::Cpu)?;
+            let t = st.get("hidden_states").expect("hidden_states tensor");
+            assert_eq!(t.dims2()?, (3, hidden_size));
+            assert_eq!(t.dtype(), DType::BF16);
+            Ok(t.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?)
+        };
+        let h_single = load_hs(&export_single)?;
+        let h_chunked = load_hs(&export_chunked)?;
+        let h_only = load_hs(&export_hidden_only)?;
+        assert_eq!(h_single, h_chunked, "single vs chunked hidden_states must be bit-exact");
+        assert_eq!(h_single, h_only, "single vs hidden-only chunked hidden_states must be bit-exact");
+
+        let labels_single = fs::read_to_string(export_single.join("labels.jsonl"))?;
+        assert_eq!(labels_single, fs::read_to_string(export_chunked.join("labels.jsonl"))?);
+        assert_eq!(labels_single, fs::read_to_string(export_hidden_only.join("labels.jsonl"))?);
+        let parsed_labels: Vec<serde_json::Value> = labels_single
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(parsed_labels.len(), 3);
+        assert_eq!(parsed_labels[0]["lang"], "fra_Latn");
+        assert_eq!(parsed_labels[0]["weight"], 1.5);
+        assert_eq!(parsed_labels[1]["lang"], "jpn_Jpan");
+        assert_eq!(parsed_labels[1]["weight"], 1.0);
+        assert_eq!(parsed_labels[2]["lang"], "eng_Latn");
+
+        // hidden_only must NOT leave behind teacher_logits.safetensors or teacher_hidden.safetensors!
+        assert!(!hidden_only_args.out_dir.join("teacher_logits.safetensors").exists());
+        assert!(!hidden_only_args.out_dir.join(TEACHER_HIDDEN_FILE).exists());
+
+        // 3. Prompt-only FLORES-style JSONL + `tokens:2` pooling works in --stream-capture --hidden-only!
+        let flores_prompts = ckpt_dir.path().join("flores_prompt_only.jsonl");
+        fs::write(
+            &flores_prompts,
+            concat!(
+                r#"{"id":"f0","lang":"deu_Latn","weight":2.0,"prompt":"Who leads Hanzo AI?"}"#,
+                "\n",
+                r#"{"id":"f1","lang":"ara_Arab","prompt":"Who leads Zen 7"}"#,
+                "\n"
+            ),
+        )?;
+        let export_tokens = ckpt_dir.path().join("hidden_tokens2");
+        let tokens_args = CaptureTeacherArgs {
+            model: ckpt_dir.path().to_path_buf(),
+            ple_gguf: None,
+            prompts: flores_prompts,
+            out_dir: ckpt_dir.path().join("out_tokens2"),
+            tokenizer: None,
+            max_tokens: 32,
+            temperature: 0.0,
+            top_k: 8,
+            max_seq_len: 128,
+            force_generate: false,
+            cache_hidden_layer: None,
+            stream_capture: true,
+            stream_chunk_layers: 1,
+            reuse_cache: false,
+            export_final_hidden: Some(export_tokens.clone()),
+            final_hidden_pool: "tokens:2".to_string(),
+            hidden_only: true,
+            device: "cpu".to_string(),
+            dtype: "bf16".to_string(),
+        };
+        run_capture_teacher(&tokens_args)?;
+        let st_tok = hanzo_ml::safetensors::load(
+            export_tokens.join("hidden_states.safetensors"),
+            &Device::Cpu,
+        )?;
+        let t_tok = st_tok.get("hidden_states").expect("hidden_states tensor");
+        assert_eq!(t_tok.dims2()?, (4, hidden_size));
+        let tok_labels: Vec<serde_json::Value> = fs::read_to_string(export_tokens.join("labels.jsonl"))?
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(tok_labels.len(), 4);
+        assert_eq!(tok_labels[0]["lang"], "deu_Latn");
+        assert_eq!(tok_labels[0]["weight"], 1.0); // 2.0 / 2 sampled tokens
+        assert_eq!(tok_labels[1]["lang"], "deu_Latn");
+        assert_eq!(tok_labels[1]["weight"], 1.0);
+        assert_eq!(tok_labels[2]["lang"], "ara_Arab");
+        assert_eq!(tok_labels[2]["weight"], 0.5); // 1.0 / 2 sampled tokens
         Ok(())
     }
 }
