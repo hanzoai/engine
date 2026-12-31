@@ -37,8 +37,8 @@ pub use client::{
     TrainingClient,
 };
 pub use device::{
-    format_device, format_dtype, resolve_training_dtype, select_training_device,
-    select_training_device_and_dtype, TrainDType, TrainDevice,
+    format_device, format_dtype, release_device_cache, resolve_training_dtype,
+    select_training_device, select_training_device_and_dtype, TrainDType, TrainDevice,
 };
 pub use distill::{run_distill, DistillConfig, DistillMode, DistillReport};
 pub use loader::BaseModel;
@@ -56,5 +56,5 @@ pub use safeguards::{
     BEST_ADAPTER_META_FILENAME, DEFAULT_BOS_COLLAPSE_SHARE, DISTILL_SUMMARY_FILENAME,
     MAX_TARGET_EPOCHS, MEMORIZATION_MIN_HELD_OUT_IMPROVEMENT,
 };
-pub use suffix::{resolve_head_chunk_tokens, DEFAULT_HEAD_CHUNK_TOKENS};
+pub use suffix::{resolve_head_chunk_tokens, LayerWeightMode, DEFAULT_HEAD_CHUNK_TOKENS};
 pub use types::{AdamParams, Datum, ForwardBackwardOutput, LoraConfig, ModelInput, SamplingParams};

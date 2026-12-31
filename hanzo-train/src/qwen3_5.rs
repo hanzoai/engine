@@ -513,7 +513,7 @@ impl Block for Qwen35Layer {
 
 /// Trainable pure-Rust LoRA + STE QAT decoder for Qwen3.5 (`zen6-nano-*`, `zen5`, `zen6`).
 pub struct Qwen35LoraModel {
-    embed: Embedding,
+    embed: Option<Embedding>,
     layers: Vec<Qwen35Layer>,
     norm: RmsNorm,
     lm_head: Linear,
@@ -965,7 +965,7 @@ impl Qwen35LoraModel {
         let lm_head = Linear::new(lm_head_w, None);
 
         Ok(Self {
-            embed,
+            embed: Some(embed),
             layers,
             norm,
             lm_head,
@@ -992,9 +992,9 @@ impl Qwen35LoraModel {
 
     /// The layers split at the first trained one.
     pub(crate) fn stack(&self) -> Result<Stack<'_, Qwen35Layer>> {
-        self.whole()?;
+        let embed = self.whole_embed()?;
         Ok(Stack {
-            embed: &self.embed,
+            embed,
             layers: &self.layers,
             first: self.min_layer,
             norm: &self.norm,
@@ -1005,16 +1005,20 @@ impl Qwen35LoraModel {
         })
     }
 
-    /// Frees the frozen layers; only the parts taken from [`Self::stack`] run afterwards.
+    /// Frees the frozen layers and input embedding table; only the parts taken from [`Self::stack`]
+    /// run afterwards. On untied checkpoints this also reclaims the full `embed_tokens` table.
     pub fn drop_frozen_layers(&mut self) {
         self.layers.clear();
+        self.embed = None;
     }
 
-    fn whole(&self) -> Result<()> {
+    fn whole_embed(&self) -> Result<&Embedding> {
         if self.layers.is_empty() {
             hanzo_ml::bail!("the layers of this model were freed");
         }
-        Ok(())
+        self.embed
+            .as_ref()
+            .ok_or_else(|| hanzo_ml::Error::Msg("the layers of this model were freed".into()))
     }
 
     fn causal_mask(&self, l: usize) -> Result<Option<Tensor>> {
@@ -1034,12 +1038,12 @@ impl Qwen35LoraModel {
     }
 
     fn hidden(&self, input_ids: &Tensor, base_only: bool) -> Result<Tensor> {
-        self.whole()?;
+        let embed = self.whole_embed()?;
         let (_b, l) = input_ids.dims2()?;
         let cos = self.cos.narrow(0, 0, l)?;
         let sin = self.sin.narrow(0, 0, l)?;
         let mask = self.causal_mask(l)?;
-        let mut xs = self.embed.forward(input_ids)?;
+        let mut xs = embed.forward(input_ids)?;
         for (idx, layer) in self.layers.iter().enumerate() {
             if !base_only && self.min_layer > 0 && idx == self.min_layer {
                 xs = xs.detach();

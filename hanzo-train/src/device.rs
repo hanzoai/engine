@@ -248,6 +248,18 @@ pub fn select_training_device_and_dtype(
     Ok((resolved_device, resolved_dtype))
 }
 
+/// Synchronize `device` and flush any idle pooled backend buffers.
+///
+/// On Apple Metal, `Device::synchronize()` calls `MetalDevice::wait_until_completed()`, which
+/// drains in-flight command buffers and sweeps every `Arc::strong_count == 1` buffer out of both
+/// the shared and private pools (and unregisters evicted buffers from `MTLResidencySet`). Calling
+/// `Device::trim()` additionally trims allocator pools on backends that expose an explicit trim.
+pub fn release_device_cache(device: &Device) -> hanzo_ml::Result<()> {
+    device.synchronize()?;
+    device.trim();
+    Ok(())
+}
+
 /// Canonical human/telemetry string for a resolved `hanzo_ml::Device`.
 pub fn format_device(device: &Device) -> String {
     match device.location() {
