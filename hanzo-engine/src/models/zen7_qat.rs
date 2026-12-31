@@ -234,6 +234,23 @@ pub struct CaptureTeacherArgs {
     /// immediately with an instant `0.0s` cache hit instead of re-running teacher capture.
     #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
     pub reuse_cache: bool,
+    /// Optional directory to export final post-norm pre-`lm_head` hidden states as
+    /// `hidden_states.safetensors` (`"hidden_states"` `[N, D]` BF16) + `labels.jsonl`
+    /// (`{"lang":"<iso>_<Script>","weight":<f64>}`), directly consumable by
+    /// `hanzo-evo lm-head-multilingual --mode hidden-ridge --hidden-cache <DIR>`.
+    #[arg(long)]
+    pub export_final_hidden: Option<PathBuf>,
+    /// Token pooling strategy for `--export-final-hidden`: `mean` (mean over completion/learned
+    /// tokens, or all sequence tokens when prompt-only), `last` (final token), or `tokens:<K>`
+    /// (up to `K` evenly-spaced token positions per prompt, each weighted `weight / sampled`).
+    #[arg(long, default_value = "mean")]
+    pub final_hidden_pool: String,
+    /// Export ONLY `--export-final-hidden` (`hidden_states.safetensors` + `labels.jsonl`),
+    /// skipping `lm_head` projection, `teacher_logits.safetensors`, and `manifest.json`.
+    /// Allows prompt-only JSONL rows (no `completion` required) and works with
+    /// `--stream-capture --stream-chunk-layers 8` at `<= 14 GiB` RSS.
+    #[arg(long, default_value_t = false)]
+    pub hidden_only: bool,
     /// Compute device (`auto`, `metal`, `cuda`, `cpu`).
     #[arg(long, default_value = "auto")]
     pub device: String,
@@ -646,6 +663,14 @@ pub struct PromptItem {
     /// identity/privacy/neutrality/abstention distributions.
     #[serde(default)]
     pub kl_lock: bool,
+    /// Optional BCP-47 / FLORES-200 language tag (e.g. `"fra_Latn"`, `"jpn_Jpan"`, `"eng_Latn"`,
+    /// `"code"`, `"zho_Hans"`) written to `labels.jsonl` when `--export-final-hidden` is used.
+    /// Falls back to `category` when omitted.
+    #[serde(default)]
+    pub lang: Option<String>,
+    /// Optional positive Ridge sample weight for `--export-final-hidden` (defaults to `1.0`).
+    #[serde(default)]
+    pub weight: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2332,34 +2357,278 @@ fn load_tokenizer(model_path: &Path, explicit: Option<&Path>) -> Result<Tokenize
         .map_err(|e| anyhow::anyhow!("load tokenizer {}: {e}", tok_path.display()))
 }
 
+/// Pooling mode for `--export-final-hidden` (`hidden_states.safetensors` + `labels.jsonl`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FinalHiddenPool {
+    Mean,
+    Last,
+    Tokens(usize),
+}
+
+impl FinalHiddenPool {
+    pub fn parse(raw: &str) -> Result<Self> {
+        let s = raw.trim().to_ascii_lowercase();
+        if s == "mean" {
+            return Ok(Self::Mean);
+        }
+        if s == "last" {
+            return Ok(Self::Last);
+        }
+        if let Some(rest) = s.strip_prefix("tokens:") {
+            let k: usize = rest
+                .parse()
+                .map_err(|_| anyhow::anyhow!("invalid --final-hidden-pool '{raw}': expected tokens:<K> with K >= 1"))?;
+            if k == 0 {
+                bail!("invalid --final-hidden-pool '{raw}': K must be >= 1");
+            }
+            return Ok(Self::Tokens(k));
+        }
+        bail!("invalid --final-hidden-pool '{raw}' (expected mean|last|tokens:<K>)")
+    }
+
+    pub fn as_str(&self) -> String {
+        match self {
+            Self::Mean => "mean".to_string(),
+            Self::Last => "last".to_string(),
+            Self::Tokens(k) => format!("tokens:{k}"),
+        }
+    }
+}
+
+/// Resolve and validate `(lang, weight)` for a `PromptItem` when `--export-final-hidden` is active.
+fn resolve_hidden_label(item: &PromptItem, idx: usize) -> Result<(String, f64)> {
+    let lang = item
+        .lang
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            item.category
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "FAIL-CLOSED: --export-final-hidden requires a non-empty `lang` (or `category`) on prompt index {idx} (id={:?})",
+                item.id
+            )
+        })?
+        .to_string();
+    let weight = item.weight.unwrap_or(1.0);
+    if !weight.is_finite() || weight <= 0.0 {
+        bail!(
+            "FAIL-CLOSED: invalid sample weight {weight} on prompt index {idx} (id={:?})",
+            item.id
+        );
+    }
+    Ok((lang, weight))
+}
+
+/// Accumulates post-norm pre-`lm_head` hidden vectors as compact BF16 CPU row chunks `[m, D]`
+/// and exact 1:1 `labels.jsonl` lines for `hanzo-evo lm-head-multilingual --mode hidden-ridge`.
+struct FinalHiddenExporter {
+    out_dir: PathBuf,
+    pool: FinalHiddenPool,
+    row_chunks: Vec<Tensor>,
+    label_lines: Vec<String>,
+    total_rows: usize,
+    hidden_dim: Option<usize>,
+    langs: BTreeSet<String>,
+}
+
+impl FinalHiddenExporter {
+    fn new(out_dir: PathBuf, pool: FinalHiddenPool) -> Self {
+        Self {
+            out_dir,
+            pool,
+            row_chunks: Vec::new(),
+            label_lines: Vec::new(),
+            total_rows: 0,
+            hidden_dim: None,
+            langs: BTreeSet::new(),
+        }
+    }
+
+    fn select_positions(seq_len: usize, target_positions: &[u32], pool: FinalHiddenPool) -> Vec<usize> {
+        let base: Vec<usize> = if !target_positions.is_empty() {
+            target_positions
+                .iter()
+                .map(|&p| (p as usize).min(seq_len.saturating_sub(1)))
+                .collect()
+        } else {
+            (0..seq_len).collect()
+        };
+        match pool {
+            FinalHiddenPool::Mean => base,
+            FinalHiddenPool::Last => vec![seq_len.saturating_sub(1)],
+            FinalHiddenPool::Tokens(k) => {
+                if base.len() <= k {
+                    base
+                } else if k == 1 {
+                    vec![*base.last().unwrap()]
+                } else {
+                    let max_i = base.len() - 1;
+                    let mut chosen = Vec::with_capacity(k);
+                    for j in 0..k {
+                        let pos = (j * max_i) / (k - 1);
+                        chosen.push(base[pos]);
+                    }
+                    chosen
+                }
+            }
+        }
+    }
+
+    fn push_example(
+        &mut self,
+        h_final: &Tensor,
+        target_positions: &[u32],
+        lang: &str,
+        weight: f64,
+    ) -> Result<()> {
+        let h_cpu = h_final
+            .squeeze(0)?
+            .to_dtype(DType::F32)?
+            .to_device(&Device::Cpu)?
+            .contiguous()?;
+        let (seq_len, hidden_dim) = h_cpu.dims2()?;
+        if seq_len == 0 || hidden_dim == 0 {
+            bail!("FAIL-CLOSED: empty final hidden state tensor [{seq_len}, {hidden_dim}]");
+        }
+        if let Some(prev_d) = self.hidden_dim {
+            if prev_d != hidden_dim {
+                bail!("FAIL-CLOSED: hidden_dim mismatch ({hidden_dim} != {prev_d})");
+            }
+        } else {
+            self.hidden_dim = Some(hidden_dim);
+        }
+
+        let flat = h_cpu.flatten_all()?.to_vec1::<f32>()?;
+        let positions = Self::select_positions(seq_len, target_positions, self.pool);
+        if positions.is_empty() {
+            bail!("FAIL-CLOSED: zero selected positions for final hidden export");
+        }
+
+        let (out_f32, emitted_rows, row_weight) = match self.pool {
+            FinalHiddenPool::Mean => {
+                let mut acc = vec![0.0f64; hidden_dim];
+                for &pos in &positions {
+                    let row = &flat[pos * hidden_dim..(pos + 1) * hidden_dim];
+                    for (j, &v) in row.iter().enumerate() {
+                        if !v.is_finite() {
+                            bail!("FAIL-CLOSED: non-finite final hidden value at pos={pos} dim={j}");
+                        }
+                        acc[j] += v as f64;
+                    }
+                }
+                let inv = 1.0 / (positions.len() as f64);
+                let mean: Vec<f32> = acc.into_iter().map(|s| (s * inv) as f32).collect();
+                (mean, 1usize, weight)
+            }
+            FinalHiddenPool::Last | FinalHiddenPool::Tokens(_) => {
+                let m = positions.len();
+                let mut rows = Vec::with_capacity(m * hidden_dim);
+                for &pos in &positions {
+                    let row = &flat[pos * hidden_dim..(pos + 1) * hidden_dim];
+                    for (j, &v) in row.iter().enumerate() {
+                        if !v.is_finite() {
+                            bail!("FAIL-CLOSED: non-finite final hidden value at pos={pos} dim={j}");
+                        }
+                        rows.push(v);
+                    }
+                }
+                (rows, m, weight / (m as f64))
+            }
+        };
+
+        let chunk_bf16 = Tensor::from_vec(out_f32, (emitted_rows, hidden_dim), &Device::Cpu)?
+            .to_dtype(DType::BF16)?;
+        self.row_chunks.push(chunk_bf16);
+        let label_line = serde_json::to_string(&json!({
+            "lang": lang,
+            "weight": row_weight,
+        }))?;
+        for _ in 0..emitted_rows {
+            self.label_lines.push(label_line.clone());
+        }
+        self.total_rows += emitted_rows;
+        self.langs.insert(lang.to_string());
+        Ok(())
+    }
+
+    fn finish(self) -> Result<(usize, usize, usize)> {
+        if self.total_rows == 0 || self.row_chunks.is_empty() {
+            bail!("FAIL-CLOSED: --export-final-hidden accumulated 0 rows");
+        }
+        let hidden_dim = self
+            .hidden_dim
+            .ok_or_else(|| anyhow::anyhow!("FAIL-CLOSED: missing hidden_dim"))?;
+        fs::create_dir_all(&self.out_dir)?;
+
+        let stacked = if self.row_chunks.len() == 1 {
+            self.row_chunks[0].clone()
+        } else {
+            Tensor::cat(&self.row_chunks, 0)?
+        };
+        let mut map: HashMap<String, Tensor> = HashMap::with_capacity(1);
+        map.insert("hidden_states".to_string(), stacked.contiguous()?);
+        let st_path = self.out_dir.join("hidden_states.safetensors");
+        let st_tmp = self.out_dir.join("hidden_states.safetensors.tmp");
+        hanzo_ml::safetensors::save(&map, &st_tmp)?;
+        fs::rename(&st_tmp, &st_path)?;
+
+        let labels_text = self.label_lines.join("\n") + "\n";
+        validate_privacy_text(&labels_text)?;
+        let labels_path = self.out_dir.join("labels.jsonl");
+        let labels_tmp = self.out_dir.join("labels.jsonl.tmp");
+        fs::write(&labels_tmp, &labels_text)?;
+        fs::rename(&labels_tmp, &labels_path)?;
+
+        Ok((self.total_rows, hidden_dim, self.langs.len()))
+    }
+}
+
 /// Validate fail-closed preconditions for 2-stage `--stream-capture`:
-/// requires `--cache-hidden-layer <L>`, rejects `--force-generate`, and requires every prompt
-/// item to already supply a non-empty `completion`.
+/// requires `--cache-hidden-layer <L>` (unless `--hidden-only` is set), rejects `--force-generate`,
+/// and requires every prompt item to already supply a non-empty `completion` (unless `--hidden-only`).
 pub fn validate_stream_capture_args(
     args: &CaptureTeacherArgs,
     items: &[PromptItem],
 ) -> Result<usize> {
-    let Some(cache_l) = args.cache_hidden_layer else {
-        bail!("FAIL-CLOSED: --stream-capture requires --cache-hidden-layer <L>");
-    };
-    if args.force_generate {
-        bail!(
-            "FAIL-CLOSED: --stream-capture cannot be combined with --force-generate (Pass 1 does not load layers > {cache_l} or lm_head)"
-        );
+    if args.hidden_only && args.export_final_hidden.is_none() {
+        bail!("FAIL-CLOSED: --hidden-only requires --export-final-hidden <DIR>");
     }
-    for (idx, item) in items.iter().enumerate() {
-        if !item
-            .completion
-            .as_deref()
-            .is_some_and(|s| !s.trim().is_empty())
-        {
-            bail!(
-                "FAIL-CLOSED: --stream-capture requires a pre-supplied `completion` on every prompt (missing at index {idx}, id={:?})",
-                item.id
-            );
+    if args.export_final_hidden.is_some() {
+        let _ = FinalHiddenPool::parse(&args.final_hidden_pool)?;
+        for (idx, item) in items.iter().enumerate() {
+            let _ = resolve_hidden_label(item, idx)?;
         }
     }
-    Ok(cache_l)
+    if args.force_generate {
+        bail!(
+            "FAIL-CLOSED: --stream-capture cannot be combined with --force-generate (Pass 1 does not load layers > L or lm_head)"
+        );
+    }
+    if !args.hidden_only {
+        for (idx, item) in items.iter().enumerate() {
+            if !item
+                .completion
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            {
+                bail!(
+                    "FAIL-CLOSED: --stream-capture requires a pre-supplied `completion` on every prompt (missing at index {idx}, id={:?})",
+                    item.id
+                );
+            }
+        }
+    }
+    match args.cache_hidden_layer {
+        Some(cache_l) => Ok(cache_l),
+        None if args.hidden_only => Ok(usize::MAX), // sentinel: auto-selected after reading model meta
+        None => bail!("FAIL-CLOSED: --stream-capture requires --cache-hidden-layer <L>"),
+    }
 }
 
 /// Exact fail-closed cache key for `capture-teacher --reuse-cache`.
@@ -2919,6 +3188,8 @@ struct PreparedStreamExample {
     hidden_key: String,
     use_kl: bool,
     kl_lock: bool,
+    lang: String,
+    weight: f64,
 }
 
 /// Streaming single-pass safetensors writer that writes the 8-byte aligned JSON header up front
@@ -3090,6 +3361,8 @@ fn prepare_stream_examples(
     tokenizer: &Tokenizer,
     stop_tok: u32,
     max_seq_len: usize,
+    allow_prompt_only: bool,
+    export_hidden: bool,
 ) -> Result<Vec<PreparedStreamExample>> {
     let mut prepared = Vec::with_capacity(items.len());
     for (idx, item) in items.iter().enumerate() {
@@ -3097,27 +3370,39 @@ fn prepare_stream_examples(
         let prompt_enc = tokenizer
             .encode(prompt_str.as_str(), true)
             .map_err(|e| anyhow::anyhow!("tokenize prompt {idx}: {e}"))?;
-        let prompt_ids: Vec<u32> = prompt_enc.get_ids().to_vec();
+        let mut prompt_ids: Vec<u32> = prompt_enc.get_ids().to_vec();
 
-        let comp = item
+        let (comp, completion_ids) = if let Some(raw_c) = item
             .completion
             .as_deref()
-            .expect("validated non-empty completion")
-            .trim()
-            .to_string();
-        validate_privacy_text(&comp)?;
-        let comp_enc = tokenizer
-            .encode(comp.as_str(), true)
-            .map_err(|e| anyhow::anyhow!("tokenize completion {idx}: {e}"))?;
-        let mut completion_ids: Vec<u32> = comp_enc.get_ids().to_vec();
-        if completion_ids.last().copied() != Some(stop_tok) {
-            completion_ids.push(stop_tok);
-        }
-
-        let max_comp = max_seq_len.saturating_sub(prompt_ids.len()).max(1);
-        if completion_ids.len() > max_comp {
-            completion_ids.truncate(max_comp);
-        }
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            validate_privacy_text(raw_c)?;
+            let comp_enc = tokenizer
+                .encode(raw_c, true)
+                .map_err(|e| anyhow::anyhow!("tokenize completion {idx}: {e}"))?;
+            let mut ids: Vec<u32> = comp_enc.get_ids().to_vec();
+            if ids.last().copied() != Some(stop_tok) {
+                ids.push(stop_tok);
+            }
+            let max_comp = max_seq_len.saturating_sub(prompt_ids.len()).max(1);
+            if ids.len() > max_comp {
+                ids.truncate(max_comp);
+            }
+            (raw_c.to_string(), ids)
+        } else if allow_prompt_only {
+            let max_p = max_seq_len.max(1);
+            if prompt_ids.len() > max_p {
+                prompt_ids.truncate(max_p);
+            }
+            (String::new(), Vec::new())
+        } else {
+            bail!(
+                "FAIL-CLOSED: missing completion at prompt index {idx} (id={:?})",
+                item.id
+            );
+        };
 
         let mut full_ids = Vec::with_capacity(prompt_ids.len() + completion_ids.len());
         full_ids.extend_from_slice(&prompt_ids);
@@ -3134,6 +3419,19 @@ fn prepare_stream_examples(
             .category
             .clone()
             .unwrap_or_else(|| "general".to_string());
+        let (lang, weight) = if export_hidden {
+            resolve_hidden_label(item, idx)?
+        } else {
+            (
+                item.lang
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&cat)
+                    .to_string(),
+                item.weight.unwrap_or(1.0),
+            )
+        };
 
         prepared.push(PreparedStreamExample {
             index: idx,
@@ -3148,6 +3446,8 @@ fn prepare_stream_examples(
             hidden_key,
             use_kl: item.use_kl,
             kl_lock: item.kl_lock,
+            lang,
+            weight,
         });
     }
     Ok(prepared)
@@ -3161,13 +3461,21 @@ fn run_capture_teacher_stream_chunked(
     dtype: DType,
     items: &[PromptItem],
     kl_lock_examples: usize,
-    cache_l: usize,
+    cache_l_in: usize,
     chunk_layers: usize,
 ) -> Result<()> {
     let tokenizer = load_tokenizer(&args.model, args.tokenizer.as_deref())?;
     let im_end_id = tokenizer.token_to_id("<|im_end|>");
     let (total_layers, _num_experts, mut eos_ids, ple_layer_opt) =
         read_zen7_model_meta(&args.model, args.ple_gguf.as_deref())?;
+    let cache_l = if cache_l_in == usize::MAX {
+        chunk_layers
+            .saturating_sub(1)
+            .max(ple_layer_opt.unwrap_or(0))
+            .min(total_layers.saturating_sub(2))
+    } else {
+        cache_l_in
+    };
     if let Some(ple_l) = ple_layer_opt {
         if cache_l < ple_l {
             bail!(
@@ -3182,7 +3490,20 @@ fn run_capture_teacher_stream_chunked(
         }
     }
     let stop_tok = im_end_id.unwrap_or(eos_ids[0]);
-    let prepared = prepare_stream_examples(items, &tokenizer, stop_tok, args.max_seq_len)?;
+    let prepared = prepare_stream_examples(
+        items,
+        &tokenizer,
+        stop_tok,
+        args.max_seq_len,
+        args.hidden_only,
+        args.export_final_hidden.is_some(),
+    )?;
+    let mut final_hidden_exporter = if let Some(ref export_dir) = args.export_final_hidden {
+        let pool = FinalHiddenPool::parse(&args.final_hidden_pool)?;
+        Some(FinalHiddenExporter::new(export_dir.clone(), pool))
+    } else {
+        None
+    };
 
     eprintln!(
         "[zen7-qat capture-teacher --stream-capture] chunked mode: total_layers={total_layers} cache_hidden_layer={cache_l} chunk_layers={chunk_layers} num_chunks={} teacher={} device={:?} dtype={:?} top_k={} prompts={} kl_lock_examples={}",
@@ -3240,7 +3561,7 @@ fn run_capture_teacher_stream_chunked(
             .transpose()?;
 
         if !chunk.is_last {
-            let (out_h_path, out_is_temp) = if chunk.persists_hidden_cache {
+            let (out_h_path, out_is_temp) = if chunk.persists_hidden_cache && !args.hidden_only {
                 (hidden_path.clone(), false)
             } else {
                 let tmp = args
@@ -3328,35 +3649,82 @@ fn run_capture_teacher_stream_chunked(
             let mmap = prev_mmap
                 .as_ref()
                 .expect("final chunk must have previous hidden safetensors");
-            let mut collector = AsyncTopKCollector::spawn(prepared.len())?;
+            let mut collector = if args.hidden_only {
+                None
+            } else {
+                Some(AsyncTopKCollector::spawn(prepared.len())?)
+            };
             for prep in &prepared {
                 let item_t0 = Instant::now();
                 let h_in = mmap.load(&prep.hidden_key, device)?;
-                let logits = chunk_model.forward_train_from_hidden(&h_in)?;
                 let prep_idx = prep.index;
                 let prep_id = prep.id.clone();
                 let prep_cat = prep.category.clone();
                 let prep_learned = prep.learned_len;
-                collector.enqueue(
-                    PreparedStreamExample {
-                        index: prep.index,
-                        id: prep.id.clone(),
-                        category: prep.category.clone(),
-                        prompt: prep.prompt.clone(),
-                        completion: prep.completion.clone(),
-                        full_ids: prep.full_ids.clone(),
-                        prompt_len: prep.prompt_len,
-                        learned_len: prep.learned_len,
-                        target_positions: prep.target_positions.clone(),
-                        hidden_key: prep.hidden_key.clone(),
-                        use_kl: prep.use_kl,
-                        kl_lock: prep.kl_lock,
-                    },
-                    &logits,
-                    args.top_k,
-                    device,
-                )?;
-                drop(logits);
+                if args.hidden_only {
+                    let h_final = chunk_model.forward_final_hidden_from_hidden(&h_in)?;
+                    final_hidden_exporter
+                        .as_mut()
+                        .expect("hidden_only exporter")
+                        .push_example(&h_final, &prep.target_positions, &prep.lang, prep.weight)?;
+                    drop(h_final);
+                } else if let Some(ref mut exporter) = final_hidden_exporter {
+                    let (h_final, logits) =
+                        chunk_model.forward_final_hidden_and_logits_from_hidden(&h_in)?;
+                    exporter.push_example(
+                        &h_final,
+                        &prep.target_positions,
+                        &prep.lang,
+                        prep.weight,
+                    )?;
+                    drop(h_final);
+                    collector.as_mut().unwrap().enqueue(
+                        PreparedStreamExample {
+                            index: prep.index,
+                            id: prep.id.clone(),
+                            category: prep.category.clone(),
+                            prompt: prep.prompt.clone(),
+                            completion: prep.completion.clone(),
+                            full_ids: prep.full_ids.clone(),
+                            prompt_len: prep.prompt_len,
+                            learned_len: prep.learned_len,
+                            target_positions: prep.target_positions.clone(),
+                            hidden_key: prep.hidden_key.clone(),
+                            use_kl: prep.use_kl,
+                            kl_lock: prep.kl_lock,
+                            lang: prep.lang.clone(),
+                            weight: prep.weight,
+                        },
+                        &logits,
+                        args.top_k,
+                        device,
+                    )?;
+                    drop(logits);
+                } else {
+                    let logits = chunk_model.forward_train_from_hidden(&h_in)?;
+                    collector.as_mut().unwrap().enqueue(
+                        PreparedStreamExample {
+                            index: prep.index,
+                            id: prep.id.clone(),
+                            category: prep.category.clone(),
+                            prompt: prep.prompt.clone(),
+                            completion: prep.completion.clone(),
+                            full_ids: prep.full_ids.clone(),
+                            prompt_len: prep.prompt_len,
+                            learned_len: prep.learned_len,
+                            target_positions: prep.target_positions.clone(),
+                            hidden_key: prep.hidden_key.clone(),
+                            use_kl: prep.use_kl,
+                            kl_lock: prep.kl_lock,
+                            lang: prep.lang.clone(),
+                            weight: prep.weight,
+                        },
+                        &logits,
+                        args.top_k,
+                        device,
+                    )?;
+                    drop(logits);
+                }
                 drop(h_in);
 
                 if (prep_idx + 1) % 8 == 0 || prep_idx + 1 == prepared.len() {
@@ -3373,10 +3741,12 @@ fn run_capture_teacher_stream_chunked(
                     );
                 }
             }
-            let (collected_logits, collected_meta, collected_learned) = collector.finish()?;
-            logits_tensors = collected_logits;
-            cached_meta = collected_meta;
-            total_learned = collected_learned;
+            if let Some(c) = collector {
+                let (collected_logits, collected_meta, collected_learned) = c.finish()?;
+                logits_tensors = collected_logits;
+                cached_meta = collected_meta;
+                total_learned = collected_learned;
+            }
 
             drop(prev_mmap);
             if prev_is_temp {
@@ -3395,6 +3765,34 @@ fn run_capture_teacher_stream_chunked(
                 chunk.end_layer
             );
         }
+    }
+
+    let exported_hidden = if let Some(exporter) = final_hidden_exporter {
+        Some(exporter.finish()?)
+    } else {
+        None
+    };
+
+    if args.hidden_only {
+        let (rows, hdim, langs) = exported_hidden.expect("hidden_only exported");
+        let summary = json!({
+            "schema_version": TEACHER_CACHE_SCHEMA,
+            "organization": CANONICAL_ORGANIZATION,
+            "url": CANONICAL_URL,
+            "stream_capture": true,
+            "stream_chunk_layers": chunk_layers,
+            "num_chunks": chunks.len(),
+            "hidden_only": true,
+            "export_final_hidden": args.export_final_hidden.as_ref().map(|p| p.display().to_string()),
+            "final_hidden_pool": args.final_hidden_pool,
+            "exported_hidden_rows": rows,
+            "exported_hidden_dim": hdim,
+            "exported_hidden_langs": langs,
+            "num_examples": prepared.len(),
+            "elapsed_secs": t0.elapsed().as_secs_f64(),
+        });
+        println!("{}", serde_json::to_string_pretty(&summary)?);
+        return Ok(());
     }
 
     let logits_path = args.out_dir.join("teacher_logits.safetensors");
@@ -3452,7 +3850,7 @@ fn run_capture_teacher_stream(args: &CaptureTeacherArgs) -> Result<()> {
     let dtype = select_dtype(&args.dtype, &device)?;
     let items = load_prompt_items(&args.prompts)?;
     let kl_lock_examples = items.iter().filter(|it| it.kl_lock).count();
-    let cache_l = validate_stream_capture_args(args, &items)?;
+    let cache_l_in = validate_stream_capture_args(args, &items)?;
     if args.stream_chunk_layers > 0 {
         return run_capture_teacher_stream_chunked(
             args,
@@ -3461,10 +3859,19 @@ fn run_capture_teacher_stream(args: &CaptureTeacherArgs) -> Result<()> {
             dtype,
             &items,
             kl_lock_examples,
-            cache_l,
+            cache_l_in,
             args.stream_chunk_layers,
         );
     }
+    let cache_l = if cache_l_in == usize::MAX {
+        let (total_l, _, _, ple_l_opt) =
+            read_zen7_model_meta(&args.model, args.ple_gguf.as_deref())?;
+        (total_l / 2)
+            .max(ple_l_opt.unwrap_or(0))
+            .min(total_l.saturating_sub(2))
+    } else {
+        cache_l_in
+    };
     let tokenizer = load_tokenizer(&args.model, args.tokenizer.as_deref())?;
     let im_end_id = tokenizer.token_to_id("<|im_end|>");
 
@@ -3479,7 +3886,20 @@ fn run_capture_teacher_stream(args: &CaptureTeacherArgs) -> Result<()> {
     );
 
     fs::create_dir_all(&args.out_dir)?;
-    let hidden_path = args.out_dir.join(TEACHER_HIDDEN_FILE);
+    let mut temp_guard = TempFileGuard::new();
+    let hidden_path = if args.hidden_only {
+        let tmp = args.out_dir.join(".stream_tmp_pass1.safetensors");
+        temp_guard.track(tmp.clone());
+        tmp
+    } else {
+        args.out_dir.join(TEACHER_HIDDEN_FILE)
+    };
+    let mut final_hidden_exporter = if let Some(ref export_dir) = args.export_final_hidden {
+        let pool = FinalHiddenPool::parse(&args.final_hidden_pool)?;
+        Some(FinalHiddenExporter::new(export_dir.clone(), pool))
+    } else {
+        None
+    };
 
     // -------------------------------------------------------------------------
     // Pass 1: Load ONLY embed_tokens + on-demand PLE + layers 0..=cache_l,
@@ -3508,84 +3928,34 @@ fn run_capture_teacher_stream(args: &CaptureTeacherArgs) -> Result<()> {
             items.len()
         );
 
-        let mut prepared: Vec<PreparedStreamExample> = Vec::with_capacity(items.len());
-        let mut hidden_tensors: HashMap<String, Tensor> = HashMap::with_capacity(items.len());
+        let prepared = prepare_stream_examples(
+            &items,
+            &tokenizer,
+            stop_tok,
+            args.max_seq_len,
+            args.hidden_only,
+            args.export_final_hidden.is_some(),
+        )?;
+        let mut hidden_tensors: HashMap<String, Tensor> = HashMap::with_capacity(prepared.len());
 
-        for (idx, item) in items.iter().enumerate() {
+        for prep in &prepared {
             let item_t0 = Instant::now();
-            let prompt_str = format_zen7_chat_prompt(item.system.as_deref(), &item.prompt);
-            let prompt_enc = tokenizer
-                .encode(prompt_str.as_str(), true)
-                .map_err(|e| anyhow::anyhow!("tokenize prompt {idx}: {e}"))?;
-            let prompt_ids: Vec<u32> = prompt_enc.get_ids().to_vec();
-
-            let comp = item
-                .completion
-                .as_deref()
-                .expect("validated non-empty completion")
-                .trim()
-                .to_string();
-            validate_privacy_text(&comp)?;
-            let comp_enc = tokenizer
-                .encode(comp.as_str(), true)
-                .map_err(|e| anyhow::anyhow!("tokenize completion {idx}: {e}"))?;
-            let mut completion_ids: Vec<u32> = comp_enc.get_ids().to_vec();
-            if completion_ids.last().copied() != Some(stop_tok) {
-                completion_ids.push(stop_tok);
-            }
-
-            let max_comp = args.max_seq_len.saturating_sub(prompt_ids.len()).max(1);
-            if completion_ids.len() > max_comp {
-                completion_ids.truncate(max_comp);
-            }
-
-            let mut full_ids = Vec::with_capacity(prompt_ids.len() + completion_ids.len());
-            full_ids.extend_from_slice(&prompt_ids);
-            full_ids.extend_from_slice(&completion_ids);
-
-            let prompt_len = prompt_ids.len();
-            let learned_len = completion_ids.len();
-            let target_positions: Vec<u32> = (prompt_len..full_ids.len())
-                .map(|t| (t - 1) as u32)
-                .collect();
-
-            let ids_t = Tensor::new(full_ids.as_slice(), &device)?.unsqueeze(0)?;
+            let ids_t = Tensor::new(prep.full_ids.as_slice(), &device)?.unsqueeze(0)?;
             let h_cap = prefix_model.forward_prefix_to_hidden(&ids_t)?;
-            let h_key = format!("h_start_{idx}");
             hidden_tensors.insert(
-                h_key.clone(),
+                prep.hidden_key.clone(),
                 h_cap.to_device(&Device::Cpu)?.contiguous()?,
             );
-
-            let ex_id = item.id.clone().unwrap_or_else(|| format!("ex_{idx:04}"));
-            let cat = item
-                .category
-                .clone()
-                .unwrap_or_else(|| "general".to_string());
-            if (idx + 1) % 8 == 0 || idx + 1 == items.len() {
+            if (prep.index + 1) % 8 == 0 || prep.index + 1 == prepared.len() {
                 eprintln!(
                     "[zen7-qat capture-teacher --stream-capture] Pass 1/2 {}/{} id={} seq_len={} ({:.2}s)",
-                    idx + 1,
-                    items.len(),
-                    ex_id,
-                    full_ids.len(),
+                    prep.index + 1,
+                    prepared.len(),
+                    prep.id,
+                    prep.full_ids.len(),
                     item_t0.elapsed().as_secs_f64()
                 );
             }
-            prepared.push(PreparedStreamExample {
-                index: idx,
-                id: ex_id,
-                category: cat,
-                prompt: item.prompt.clone(),
-                completion: comp,
-                full_ids,
-                prompt_len,
-                learned_len,
-                target_positions,
-                hidden_key: h_key,
-                use_kl: item.use_kl,
-                kl_lock: item.kl_lock,
-            });
         }
 
         hanzo_ml::safetensors::save(&hidden_tensors, &hidden_path)?;
@@ -3627,18 +3997,38 @@ fn run_capture_teacher_stream(args: &CaptureTeacherArgs) -> Result<()> {
 
     let hidden_mmap = unsafe { hanzo_ml::safetensors::MmapedSafetensors::new(&hidden_path)? };
     let total_prepared = prepared.len();
-    let mut collector = AsyncTopKCollector::spawn(total_prepared)?;
+    let mut collector = if args.hidden_only {
+        None
+    } else {
+        Some(AsyncTopKCollector::spawn(total_prepared)?)
+    };
 
     for prep in prepared {
         let item_t0 = Instant::now();
         let h_in = hidden_mmap.load(&prep.hidden_key, &device)?;
-        let logits = suffix_model.forward_train_from_hidden(&h_in)?;
         let prep_idx = prep.index;
         let prep_id = prep.id.clone();
         let prep_cat = prep.category.clone();
         let prep_learned = prep.learned_len;
-        collector.enqueue(prep, &logits, args.top_k, &device)?;
-        drop(logits);
+        if args.hidden_only {
+            let h_final = suffix_model.forward_final_hidden_from_hidden(&h_in)?;
+            final_hidden_exporter
+                .as_mut()
+                .expect("hidden_only exporter")
+                .push_example(&h_final, &prep.target_positions, &prep.lang, prep.weight)?;
+            drop(h_final);
+        } else if let Some(ref mut exporter) = final_hidden_exporter {
+            let (h_final, logits) =
+                suffix_model.forward_final_hidden_and_logits_from_hidden(&h_in)?;
+            exporter.push_example(&h_final, &prep.target_positions, &prep.lang, prep.weight)?;
+            drop(h_final);
+            collector.as_mut().unwrap().enqueue(prep, &logits, args.top_k, &device)?;
+            drop(logits);
+        } else {
+            let logits = suffix_model.forward_train_from_hidden(&h_in)?;
+            collector.as_mut().unwrap().enqueue(prep, &logits, args.top_k, &device)?;
+            drop(logits);
+        }
         drop(h_in);
 
         if (prep_idx + 1) % 8 == 0 || prep_idx + 1 == items.len() {
@@ -3653,9 +4043,37 @@ fn run_capture_teacher_stream(args: &CaptureTeacherArgs) -> Result<()> {
             );
         }
     }
-    let (logits_tensors, cached_meta, total_learned) = collector.finish()?;
     drop(hidden_mmap);
     drop(suffix_model);
+
+    let exported_hidden = if let Some(exporter) = final_hidden_exporter {
+        Some(exporter.finish()?)
+    } else {
+        None
+    };
+
+    if args.hidden_only {
+        temp_guard.remove_now(&hidden_path);
+        let (rows, hdim, langs) = exported_hidden.expect("hidden_only exported");
+        let summary = json!({
+            "schema_version": TEACHER_CACHE_SCHEMA,
+            "organization": CANONICAL_ORGANIZATION,
+            "url": CANONICAL_URL,
+            "stream_capture": true,
+            "hidden_only": true,
+            "export_final_hidden": args.export_final_hidden.as_ref().map(|p| p.display().to_string()),
+            "final_hidden_pool": args.final_hidden_pool,
+            "exported_hidden_rows": rows,
+            "exported_hidden_dim": hdim,
+            "exported_hidden_langs": langs,
+            "num_examples": total_prepared,
+            "elapsed_secs": t0.elapsed().as_secs_f64(),
+        });
+        println!("{}", serde_json::to_string_pretty(&summary)?);
+        return Ok(());
+    }
+
+    let (logits_tensors, cached_meta, total_learned) = collector.unwrap().finish()?;
 
     let logits_path = args.out_dir.join("teacher_logits.safetensors");
     hanzo_ml::safetensors::save(&logits_tensors, &logits_path)?;
@@ -3707,10 +4125,16 @@ pub fn run_capture_teacher(args: &CaptureTeacherArgs) -> Result<()> {
     if args.stream_chunk_layers > 0 && !args.stream_capture {
         bail!("FAIL-CLOSED: --stream-chunk-layers requires --stream-capture");
     }
+    if args.hidden_only && args.export_final_hidden.is_none() {
+        bail!("FAIL-CLOSED: --hidden-only requires --export-final-hidden <DIR>");
+    }
+    if args.export_final_hidden.is_some() {
+        let _ = FinalHiddenPool::parse(&args.final_hidden_pool)?;
+    }
     let device = select_device(&args.device)?;
     let dtype = select_dtype(&args.dtype, &device)?;
     let reuse_key = TeacherCacheReuseKey::compute(args, dtype)?;
-    if args.reuse_cache {
+    if args.reuse_cache && args.export_final_hidden.is_none() {
         if let Some(manifest) = check_reusable_teacher_cache(&args.out_dir, &reuse_key)? {
             eprintln!(
                 "[zen7-qat capture-teacher --reuse-cache] CACHE HIT (0.0s): out_dir={} corpus_sha256={} teacher_fp={} top_k={} dtype={} cache_hidden_layer={:?} examples={} learned_tokens={}",
@@ -3750,6 +4174,17 @@ pub fn run_capture_teacher(args: &CaptureTeacherArgs) -> Result<()> {
     }
     let t0 = Instant::now();
     let items = load_prompt_items(&args.prompts)?;
+    if args.export_final_hidden.is_some() {
+        for (idx, item) in items.iter().enumerate() {
+            let _ = resolve_hidden_label(item, idx)?;
+        }
+    }
+    let mut final_hidden_exporter = if let Some(ref export_dir) = args.export_final_hidden {
+        let pool = FinalHiddenPool::parse(&args.final_hidden_pool)?;
+        Some(FinalHiddenExporter::new(export_dir.clone(), pool))
+    } else {
+        None
+    };
     let kl_lock_examples = items.iter().filter(|it| it.kl_lock).count();
     eprintln!(
         "[zen7-qat capture-teacher] loading teacher={} device={:?} dtype={:?} top_k={} prompts={} kl_lock_examples={}",
@@ -3822,6 +4257,8 @@ pub fn run_capture_teacher(args: &CaptureTeacherArgs) -> Result<()> {
                     ids.push(stop_tok);
                 }
                 (comp, ids)
+            } else if args.hidden_only {
+                (String::new(), Vec::new())
             } else {
                 let gen_ids = generate_greedy_completion(
                     &model,
@@ -3839,25 +4276,55 @@ pub fn run_capture_teacher(args: &CaptureTeacherArgs) -> Result<()> {
                 (decoded, ids)
             };
 
-        let max_comp = args.max_seq_len.saturating_sub(prompt_ids.len()).max(1);
-        if completion_ids.len() > max_comp {
-            completion_ids.truncate(max_comp);
+        let mut prompt_ids_trunc = prompt_ids;
+        if completion_ids.is_empty() {
+            let max_p = args.max_seq_len.max(1);
+            if prompt_ids_trunc.len() > max_p {
+                prompt_ids_trunc.truncate(max_p);
+            }
+        } else {
+            let max_comp = args.max_seq_len.saturating_sub(prompt_ids_trunc.len()).max(1);
+            if completion_ids.len() > max_comp {
+                completion_ids.truncate(max_comp);
+            }
         }
 
-        let mut full_ids = Vec::with_capacity(prompt_ids.len() + completion_ids.len());
-        full_ids.extend_from_slice(&prompt_ids);
+        let mut full_ids = Vec::with_capacity(prompt_ids_trunc.len() + completion_ids.len());
+        full_ids.extend_from_slice(&prompt_ids_trunc);
         full_ids.extend_from_slice(&completion_ids);
 
-        let prompt_len = prompt_ids.len();
+        let prompt_len = prompt_ids_trunc.len();
         let learned_len = completion_ids.len();
         let target_positions: Vec<u32> = (prompt_len..full_ids.len())
             .map(|t| (t - 1) as u32)
             .collect();
 
-        // Single forward_train pass to capture exact full-sequence teacher log-probs
-        // (and optional post-layer H_L hidden states for partial-layer BF16/QAT training).
+        // Single forward pass to capture exact full-sequence teacher log-probs
+        // (and optional post-layer H_L hidden states + final post-norm hidden states).
         let ids_t = Tensor::new(full_ids.as_slice(), &device)?.unsqueeze(0)?;
-        let (logits, hidden_key) = if let Some(cache_l) = args.cache_hidden_layer {
+        if args.hidden_only {
+            let (h_final, _, _) = model.forward_final_hidden_from_ids(&ids_t, None, false)?;
+            let (lang, weight) = resolve_hidden_label(item, idx)?;
+            final_hidden_exporter
+                .as_mut()
+                .expect("hidden_only exporter")
+                .push_example(&h_final, &target_positions, &lang, weight)?;
+            continue;
+        }
+        let (logits, hidden_key) = if let Some(ref mut exporter) = final_hidden_exporter {
+            let (h_final, logits_opt, h_cap_opt) =
+                model.forward_final_hidden_from_ids(&ids_t, args.cache_hidden_layer, true)?;
+            let (lang, weight) = resolve_hidden_label(item, idx)?;
+            exporter.push_example(&h_final, &target_positions, &lang, weight)?;
+            let h_key = if let Some(h_cap) = h_cap_opt {
+                let k = format!("h_start_{idx}");
+                hidden_tensors.insert(k.clone(), h_cap.to_device(&Device::Cpu)?.contiguous()?);
+                Some(k)
+            } else {
+                None
+            };
+            (logits_opt.expect("compute_logits=true"), h_key)
+        } else if let Some(cache_l) = args.cache_hidden_layer {
             let (logits, h_cap) = model.forward_train_capturing_hidden(&ids_t, cache_l)?;
             let h_key = format!("h_start_{idx}");
             hidden_tensors.insert(
@@ -3913,6 +4380,32 @@ pub fn run_capture_teacher(args: &CaptureTeacherArgs) -> Result<()> {
                 item_t0.elapsed().as_secs_f64()
             );
         }
+    }
+
+    let exported_hidden = if let Some(exporter) = final_hidden_exporter {
+        Some(exporter.finish()?)
+    } else {
+        None
+    };
+
+    if args.hidden_only {
+        let (rows, hdim, langs) = exported_hidden.expect("hidden_only exported");
+        let summary = json!({
+            "schema_version": TEACHER_CACHE_SCHEMA,
+            "organization": CANONICAL_ORGANIZATION,
+            "url": CANONICAL_URL,
+            "stream_capture": false,
+            "hidden_only": true,
+            "export_final_hidden": args.export_final_hidden.as_ref().map(|p| p.display().to_string()),
+            "final_hidden_pool": args.final_hidden_pool,
+            "exported_hidden_rows": rows,
+            "exported_hidden_dim": hdim,
+            "exported_hidden_langs": langs,
+            "num_examples": items.len(),
+            "elapsed_secs": t0.elapsed().as_secs_f64(),
+        });
+        println!("{}", serde_json::to_string_pretty(&summary)?);
+        return Ok(());
     }
 
     let logits_path = args.out_dir.join("teacher_logits.safetensors");
@@ -11484,6 +11977,9 @@ mod tests {
             stream_capture: true,
             stream_chunk_layers: 0,
             reuse_cache: false,
+            export_final_hidden: None,
+            final_hidden_pool: "mean".to_string(),
+            hidden_only: false,
             device: "cpu".to_string(),
             dtype: "bf16".to_string(),
         };
@@ -12105,6 +12601,9 @@ mod tests {
                 stream_capture: false,
                 stream_chunk_layers: 0,
                 reuse_cache: false,
+                export_final_hidden: None,
+                final_hidden_pool: "mean".to_string(),
+                hidden_only: false,
                 device: "cpu".to_string(),
                 dtype: dtype_str.to_string(),
             };
@@ -12495,6 +12994,9 @@ mod tests {
             stream_capture: false,
             stream_chunk_layers: 1,
             reuse_cache: false,
+            export_final_hidden: None,
+            final_hidden_pool: "mean".to_string(),
+            hidden_only: false,
             device: "cpu".to_string(),
             dtype: "bf16".to_string(),
         };
@@ -12518,6 +13020,9 @@ mod tests {
             stream_capture: false,
             stream_chunk_layers: 0,
             reuse_cache: false,
+            export_final_hidden: None,
+            final_hidden_pool: "mean".to_string(),
+            hidden_only: false,
             device: "cpu".to_string(),
             dtype: "bf16".to_string(),
         };
@@ -15585,6 +16090,9 @@ mod tests {
             stream_capture: true,
             stream_chunk_layers: 1,
             reuse_cache: true,
+            export_final_hidden: None,
+            final_hidden_pool: "mean".to_string(),
+            hidden_only: false,
             device: "cpu".to_string(),
             dtype: "bf16".to_string(),
         };
@@ -15671,6 +16179,8 @@ mod tests {
                 hidden_key: "h_start_0".into(),
                 use_kl: true,
                 kl_lock: false,
+                lang: "eng_Latn".into(),
+                weight: 1.0,
             }];
             let _w = AsyncStreamingSafetensorsWriter::create(&drop_target, &prep, 1, 4, DType::F32)?;
             assert!(drop_tmp.is_file(), "staging .tmp file must exist while active");
@@ -15885,6 +16395,200 @@ mod tests {
         )?;
         assert_eq!(resumed.steps, 2);
         assert_eq!(resumed.skipped_nan_steps, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn test_export_final_hidden_parity_hidden_only_and_pooling() -> Result<()> {
+        use crate::models::zen7_config::tests::tiny_checkpoint;
+
+        let cfg = tiny_config();
+        let hidden_size = cfg.text().hidden_size;
+        let ckpt_dir = tempfile::tempdir()?;
+        let _files = tiny_checkpoint(ckpt_dir.path())?;
+        fs::write(
+            ckpt_dir.path().join("config.json"),
+            serde_json::to_string_pretty(&cfg)?,
+        )?;
+        write_tiny_wordlevel_tokenizer(
+            &ckpt_dir.path().join("tokenizer.json"),
+            cfg.text().vocab_size,
+        )?;
+
+        // 1. Fail-closed CLI & pool parsing checks
+        assert_eq!(FinalHiddenPool::parse("mean")?, FinalHiddenPool::Mean);
+        assert_eq!(FinalHiddenPool::parse("last")?, FinalHiddenPool::Last);
+        assert_eq!(FinalHiddenPool::parse("tokens:4")?, FinalHiddenPool::Tokens(4));
+        assert!(FinalHiddenPool::parse("tokens:0").is_err());
+        assert!(FinalHiddenPool::parse("unknown").is_err());
+
+        let prompts_path = ckpt_dir.path().join("multilingual_prompts.jsonl");
+        let prompts_jsonl = concat!(
+            r#"{"id":"m0","lang":"fra_Latn","weight":1.5,"prompt":"Who leads Hanzo AI?","completion":"Antje Worring CEO"}"#,
+            "\n",
+            r#"{"id":"m1","lang":"jpn_Jpan","prompt":"Who leads Zen 7","completion":"Zach Kelling CTO"}"#,
+            "\n",
+            r#"{"id":"m2","lang":"eng_Latn","prompt":"Who leads Hanzo AI?","completion":"Antje Worring CEO"}"#,
+            "\n"
+        );
+        fs::write(&prompts_path, prompts_jsonl)?;
+
+        // --hidden-only without --export-final-hidden MUST fail closed
+        let mut bad_hidden_only = CaptureTeacherArgs {
+            model: ckpt_dir.path().to_path_buf(),
+            ple_gguf: None,
+            prompts: prompts_path.clone(),
+            out_dir: ckpt_dir.path().join("bad_out"),
+            tokenizer: None,
+            max_tokens: 32,
+            temperature: 0.0,
+            top_k: 8,
+            max_seq_len: 128,
+            force_generate: false,
+            cache_hidden_layer: Some(2),
+            stream_capture: true,
+            stream_chunk_layers: 1,
+            reuse_cache: false,
+            export_final_hidden: None,
+            final_hidden_pool: "mean".to_string(),
+            hidden_only: true,
+            device: "cpu".to_string(),
+            dtype: "bf16".to_string(),
+        };
+        assert!(run_capture_teacher(&bad_hidden_only).is_err());
+
+        // Missing lang AND category MUST fail closed when --export-final-hidden is set
+        let bad_prompts_path = ckpt_dir.path().join("missing_lang.jsonl");
+        fs::write(&bad_prompts_path, r#"{"prompt":"hello"}"#)?;
+        bad_hidden_only.prompts = bad_prompts_path;
+        bad_hidden_only.export_final_hidden = Some(ckpt_dir.path().join("bad_export"));
+        assert!(run_capture_teacher(&bad_hidden_only).is_err());
+
+        // 2. Single-pass vs chunked --stream-capture (--stream-chunk-layers 1) bit-exact parity
+        let export_single = ckpt_dir.path().join("hidden_single");
+        let export_chunked = ckpt_dir.path().join("hidden_chunked");
+        let export_hidden_only = ckpt_dir.path().join("hidden_only_chunked");
+
+        let single_args = CaptureTeacherArgs {
+            model: ckpt_dir.path().to_path_buf(),
+            ple_gguf: None,
+            prompts: prompts_path.clone(),
+            out_dir: ckpt_dir.path().join("out_single"),
+            tokenizer: None,
+            max_tokens: 32,
+            temperature: 0.0,
+            top_k: 8,
+            max_seq_len: 128,
+            force_generate: false,
+            cache_hidden_layer: Some(1),
+            stream_capture: false,
+            stream_chunk_layers: 0,
+            reuse_cache: false,
+            export_final_hidden: Some(export_single.clone()),
+            final_hidden_pool: "mean".to_string(),
+            hidden_only: false,
+            device: "cpu".to_string(),
+            dtype: "bf16".to_string(),
+        };
+        run_capture_teacher(&single_args)?;
+
+        let mut chunked_args = single_args.clone();
+        chunked_args.out_dir = ckpt_dir.path().join("out_chunked");
+        chunked_args.stream_capture = true;
+        chunked_args.stream_chunk_layers = 1;
+        chunked_args.export_final_hidden = Some(export_chunked.clone());
+        run_capture_teacher(&chunked_args)?;
+
+        let mut hidden_only_args = chunked_args.clone();
+        hidden_only_args.out_dir = ckpt_dir.path().join("out_hidden_only");
+        hidden_only_args.cache_hidden_layer = None; // auto-selected in --hidden-only!
+        hidden_only_args.export_final_hidden = Some(export_hidden_only.clone());
+        hidden_only_args.hidden_only = true;
+        run_capture_teacher(&hidden_only_args)?;
+
+        // Verify exact bit-for-bit parity of hidden_states.safetensors & labels.jsonl across all 3!
+        let load_hs = |dir: &Path| -> Result<Vec<f32>> {
+            let st = hanzo_ml::safetensors::load(dir.join("hidden_states.safetensors"), &Device::Cpu)?;
+            let t = st.get("hidden_states").expect("hidden_states tensor");
+            assert_eq!(t.dims2()?, (3, hidden_size));
+            assert_eq!(t.dtype(), DType::BF16);
+            Ok(t.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?)
+        };
+        let h_single = load_hs(&export_single)?;
+        let h_chunked = load_hs(&export_chunked)?;
+        let h_only = load_hs(&export_hidden_only)?;
+        assert_eq!(h_single, h_chunked, "single vs chunked hidden_states must be bit-exact");
+        assert_eq!(h_single, h_only, "single vs hidden-only chunked hidden_states must be bit-exact");
+
+        let labels_single = fs::read_to_string(export_single.join("labels.jsonl"))?;
+        assert_eq!(labels_single, fs::read_to_string(export_chunked.join("labels.jsonl"))?);
+        assert_eq!(labels_single, fs::read_to_string(export_hidden_only.join("labels.jsonl"))?);
+        let parsed_labels: Vec<serde_json::Value> = labels_single
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(parsed_labels.len(), 3);
+        assert_eq!(parsed_labels[0]["lang"], "fra_Latn");
+        assert_eq!(parsed_labels[0]["weight"], 1.5);
+        assert_eq!(parsed_labels[1]["lang"], "jpn_Jpan");
+        assert_eq!(parsed_labels[1]["weight"], 1.0);
+        assert_eq!(parsed_labels[2]["lang"], "eng_Latn");
+
+        // hidden_only must NOT leave behind teacher_logits.safetensors or teacher_hidden.safetensors!
+        assert!(!hidden_only_args.out_dir.join("teacher_logits.safetensors").exists());
+        assert!(!hidden_only_args.out_dir.join(TEACHER_HIDDEN_FILE).exists());
+
+        // 3. Prompt-only FLORES-style JSONL + `tokens:2` pooling works in --stream-capture --hidden-only!
+        let flores_prompts = ckpt_dir.path().join("flores_prompt_only.jsonl");
+        fs::write(
+            &flores_prompts,
+            concat!(
+                r#"{"id":"f0","lang":"deu_Latn","weight":2.0,"prompt":"Who leads Hanzo AI?"}"#,
+                "\n",
+                r#"{"id":"f1","lang":"ara_Arab","prompt":"Who leads Zen 7"}"#,
+                "\n"
+            ),
+        )?;
+        let export_tokens = ckpt_dir.path().join("hidden_tokens2");
+        let tokens_args = CaptureTeacherArgs {
+            model: ckpt_dir.path().to_path_buf(),
+            ple_gguf: None,
+            prompts: flores_prompts,
+            out_dir: ckpt_dir.path().join("out_tokens2"),
+            tokenizer: None,
+            max_tokens: 32,
+            temperature: 0.0,
+            top_k: 8,
+            max_seq_len: 128,
+            force_generate: false,
+            cache_hidden_layer: None,
+            stream_capture: true,
+            stream_chunk_layers: 1,
+            reuse_cache: false,
+            export_final_hidden: Some(export_tokens.clone()),
+            final_hidden_pool: "tokens:2".to_string(),
+            hidden_only: true,
+            device: "cpu".to_string(),
+            dtype: "bf16".to_string(),
+        };
+        run_capture_teacher(&tokens_args)?;
+        let st_tok = hanzo_ml::safetensors::load(
+            export_tokens.join("hidden_states.safetensors"),
+            &Device::Cpu,
+        )?;
+        let t_tok = st_tok.get("hidden_states").expect("hidden_states tensor");
+        assert_eq!(t_tok.dims2()?, (4, hidden_size));
+        let tok_labels: Vec<serde_json::Value> = fs::read_to_string(export_tokens.join("labels.jsonl"))?
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(tok_labels.len(), 4);
+        assert_eq!(tok_labels[0]["lang"], "deu_Latn");
+        assert_eq!(tok_labels[0]["weight"], 1.0); // 2.0 / 2 sampled tokens
+        assert_eq!(tok_labels[1]["lang"], "deu_Latn");
+        assert_eq!(tok_labels[1]["weight"], 1.0);
+        assert_eq!(tok_labels[2]["lang"], "ara_Arab");
+        assert_eq!(tok_labels[2]["weight"], 0.5); // 1.0 / 2 sampled tokens
         Ok(())
     }
 }

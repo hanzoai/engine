@@ -4177,10 +4177,10 @@ impl ModelWeights {
         Ok((value.detach(), sink))
     }
 
-    /// Apply the final hyper-connection mixer (`head.norm` + `head.mix`) and `lm_head`
-    /// (`self.output`) strictly token-wise to flushed 4-stream hidden states
-    /// `[1, chunk_len, streams, hidden]`, returning `[1, chunk_len, vocab]`.
-    pub fn forward_head_and_lm(&self, x_hidden: &Tensor) -> Result<Tensor> {
+    /// Apply ONLY the final hyper-connection mixer (`head.norm` + `head.mix`) strictly
+    /// token-wise to flushed 4-stream hidden states `[1, seq_len, streams, hidden]`,
+    /// returning the exact post-norm pre-`lm_head` hidden states `[1, seq_len, hidden]`.
+    pub fn forward_head_only(&self, x_hidden: &Tensor) -> Result<Tensor> {
         let head = self.head.as_ref().ok_or_else(|| {
             hanzo_ml::Error::msg("prefix-only Zen 7 model has no final hyper_connection_mixer")
         })?;
@@ -4189,8 +4189,89 @@ impl ModelWeights {
         } else {
             x_hidden.to_device(&self.device)?
         };
-        let h = head.mix(&head.norm(&x_dev)?)?;
-        self.output.forward(&h.contiguous()?)
+        head.mix(&head.norm(&x_dev)?)?.contiguous()
+    }
+
+    /// Apply the final hyper-connection mixer (`head.norm` + `head.mix`) and `lm_head`
+    /// (`self.output`) strictly token-wise to flushed 4-stream hidden states
+    /// `[1, chunk_len, streams, hidden]`, returning `[1, chunk_len, vocab]`.
+    pub fn forward_head_and_lm(&self, x_hidden: &Tensor) -> Result<Tensor> {
+        let h = self.forward_head_only(x_hidden)?;
+        self.output.forward(&h)
+    }
+
+    /// Run ONLY `self.layers` (`self.start_layer..num_hidden_layers`) + final `head` (`norm` +
+    /// `mix`) from cached 4-stream hidden states `[1, seq, streams, hidden]`, returning exact
+    /// post-norm pre-`lm_head` hidden states `[1, seq, hidden]` without executing `lm_head`.
+    pub fn forward_final_hidden_from_hidden(&self, hidden_states: &Tensor) -> Result<Tensor> {
+        let x_last = self.forward_hidden_to_hidden(hidden_states, None)?;
+        self.forward_head_only(&x_last)
+    }
+
+    /// Single-pass suffix forward from cached 4-stream hidden states `[1, seq, streams, hidden]`
+    /// returning BOTH exact post-norm pre-`lm_head` hidden states `[1, seq, hidden]` AND
+    /// full-vocabulary logits `[1, seq, vocab]` with zero duplicate layer or head compute.
+    pub fn forward_final_hidden_and_logits_from_hidden(
+        &self,
+        hidden_states: &Tensor,
+    ) -> Result<(Tensor, Tensor)> {
+        let h_final = self.forward_final_hidden_from_hidden(hidden_states)?;
+        let logits = self.output.forward(&h_final)?;
+        Ok((h_final, logits))
+    }
+
+    /// Single-pass full-model forward from token IDs `[1, seq]` returning exact post-norm
+    /// pre-`lm_head` hidden states `[1, seq, hidden]` and optional captured post-layer 4-stream
+    /// `H_{capture_layer}` without running `lm_head` unless requested via `compute_logits`.
+    pub fn forward_final_hidden_from_ids(
+        &self,
+        input_ids: &Tensor,
+        capture_layer: Option<usize>,
+        compute_logits: bool,
+    ) -> Result<(Tensor, Option<Tensor>, Option<Tensor>)> {
+        if self.start_layer != 0 {
+            hanzo_ml::bail!(
+                "forward_final_hidden_from_ids requires a full model (start_layer=0, got {})",
+                self.start_layer
+            );
+        }
+        if let Some(cl) = capture_layer {
+            if cl >= self.layers.len() {
+                hanzo_ml::bail!(
+                    "capture_layer={cl} out of range for {} layers",
+                    self.layers.len()
+                );
+            }
+            *self
+                .capture_post_layer_hidden
+                .lock()
+                .expect("capture_post_layer_hidden") = Some((cl, None));
+        }
+        let x_last_res = self.forward_prefix_to_hidden(input_ids);
+        let captured = if capture_layer.is_some() {
+            self.capture_post_layer_hidden
+                .lock()
+                .expect("capture_post_layer_hidden")
+                .take()
+                .and_then(|(_, slot)| slot)
+        } else {
+            None
+        };
+        let x_last = x_last_res?;
+        if let Some(cl) = capture_layer {
+            if captured.is_none() {
+                hanzo_ml::bail!(
+                    "forward_final_hidden_from_ids did not capture post-layer hidden state at layer {cl}"
+                );
+            }
+        }
+        let h_final = self.forward_head_only(&x_last)?;
+        let logits = if compute_logits {
+            Some(self.output.forward(&h_final)?)
+        } else {
+            None
+        };
+        Ok((h_final, logits, captured))
     }
 
     /// Activation-checkpointed forward + backward strictly over `self.layers`
