@@ -37,6 +37,7 @@ use sha2::{Digest, Sha256};
 use crate::models::zen7_gate::{TokenGateConfig, TokenGates};
 use crate::models::zen7_share::{KvShare, Share};
 use crate::recurrence::{rms_match, Mixer, PrefixRegisterConfig, RMS_EPS};
+use crate::zen8::SlotConfig;
 
 const PREFIX: &str = "zen7_loop.";
 const OPEN_CHANNEL: &str = "zen7_loop.open_channel.";
@@ -77,6 +78,10 @@ pub(crate) struct LoopConfig {
     /// Omitted in legacy checkpoints (`None`), preserving bit-exact backward compatibility.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) prefix_register: Option<PrefixRegisterConfig>,
+    /// Optional Zen 8 recurrent slot memory configuration.
+    /// Omitted in legacy checkpoints (`None`), preserving 100% backward compatibility.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) slots: Option<SlotConfig>,
 }
 
 fn rms_match_mode() -> String {
@@ -277,6 +282,11 @@ impl LoopConfig {
         if let Some(ref pr) = self.prefix_register {
             pr.validate()?;
         }
+        if let Some(ref sc) = self.slots {
+            if sc.enabled {
+                sc.validate_with_max_passes(MAX_LOOP_PASSES)?;
+            }
+        }
         Ok(())
     }
 }
@@ -369,6 +379,7 @@ pub(crate) fn default_zen7_35b_config(weights_file: String) -> LoopConfig {
         kv_share: None,
         index_reuse: false,
         prefix_register: None,
+        slots: None,
     }
 }
 
@@ -678,6 +689,12 @@ impl Zen7Loop {
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn prefix_register_config(&self) -> Option<&PrefixRegisterConfig> {
         self.cfg.prefix_register.as_ref()
+    }
+
+    /// Checkpoint-configured [`SlotConfig`], when present in `config.json["zen7_loop"]`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn slot_config(&self) -> Option<&SlotConfig> {
+        self.cfg.slots.as_ref()
     }
 
     /// Resolve the active [`PrefixRegisterConfig`] for this loop checkpoint, preferring explicit
@@ -1781,6 +1798,7 @@ pub(crate) mod tests {
             kv_share: None,
             index_reuse: false,
             prefix_register: None,
+            slots: None,
         }
     }
 
@@ -2575,6 +2593,147 @@ pub(crate) mod tests {
         let loaded_explicit =
             Zen7Loop::load(&weights_path, &explicit_cfg, shape, &Device::Cpu).unwrap();
         assert_eq!(loaded_explicit.resolved_prefix_register(151_936, true).slots, 6);
+    }
+
+    #[test]
+    fn loop_config_slots_backward_compat_and_fail_closed_validation() {
+        let shape = small();
+        let legacy_json = serde_json::json!({
+            "weights_file": "zen7_loop_weights.safetensors",
+            "num_passes": 3,
+            "core_start": 1,
+            "core_end": 4,
+            "mixer_layers": [2],
+            "s_hat_mode": "rms_match",
+            "delta_rms_match": true,
+            "pass_bias_shape": [2, 3, EXPERTS]
+        });
+        let legacy_cfg: LoopConfig = serde_json::from_value(legacy_json.clone()).unwrap();
+        assert!(legacy_cfg.slots.is_none());
+        assert!(legacy_cfg.check(&shape).is_ok());
+
+        // Valid JSON with partial `slots` block populates defaults cleanly
+        let mut with_slots_json = legacy_json;
+        with_slots_json["slots"] = serde_json::json!({
+            "enabled": true,
+            "mode": "suffix",
+            "num_slots": 6,
+            "phase1_passes": 2,
+            "phase2_passes": 2,
+            "temperature": 0.8
+        });
+        let parsed_slots_cfg: LoopConfig = serde_json::from_value(with_slots_json).unwrap();
+        assert!(parsed_slots_cfg.check(&shape).is_ok());
+        let parsed_slots = parsed_slots_cfg.slots.as_ref().unwrap();
+        assert!(parsed_slots.enabled);
+        assert_eq!(parsed_slots.num_slots, 6);
+        assert_eq!(parsed_slots.top_k, 128);
+        assert!((parsed_slots.temperature - 0.8).abs() < 1e-6);
+
+        // Disabled slots config preserves legacy behavior
+        let mut disabled_cfg = legacy_cfg.clone();
+        disabled_cfg.slots = Some(SlotConfig::default());
+        assert!(disabled_cfg.check(&shape).is_ok());
+
+        // Fail-closed checks when enabled == true
+        for bad_slots in [
+            SlotConfig {
+                enabled: true,
+                num_slots: 0,
+                ..Default::default()
+            },
+            SlotConfig {
+                enabled: true,
+                num_slots: 33,
+                ..Default::default()
+            },
+            SlotConfig {
+                enabled: true,
+                phase1_passes: 0,
+                ..Default::default()
+            },
+            SlotConfig {
+                enabled: true,
+                phase2_passes: 0,
+                ..Default::default()
+            },
+            SlotConfig {
+                enabled: true,
+                top_k: 0,
+                ..Default::default()
+            },
+            SlotConfig {
+                enabled: true,
+                temperature: 0.0,
+                ..Default::default()
+            },
+            SlotConfig {
+                enabled: true,
+                temperature: -1.0,
+                ..Default::default()
+            },
+            SlotConfig {
+                enabled: true,
+                temperature: f32::NAN,
+                ..Default::default()
+            },
+            SlotConfig {
+                enabled: true,
+                temperature: f32::INFINITY,
+                ..Default::default()
+            },
+            SlotConfig {
+                enabled: true,
+                rms_eps: 0.0,
+                ..Default::default()
+            },
+            SlotConfig {
+                enabled: true,
+                adaptive_halt_entropy: Some(-0.1),
+                ..Default::default()
+            },
+            SlotConfig {
+                enabled: true,
+                phase1_passes: 5,
+                phase2_passes: 5, // 10 > MAX_LOOP_PASSES (9)
+                ..Default::default()
+            },
+            SlotConfig {
+                enabled: true,
+                phase1_passes: usize::MAX,
+                phase2_passes: 1,
+                ..Default::default()
+            },
+        ] {
+            let mut bad_cfg = legacy_cfg.clone();
+            bad_cfg.slots = Some(bad_slots);
+            assert!(bad_cfg.check(&shape).is_err());
+        }
+
+        // Valid enabled slots config loads and exposes config on Zen7Loop
+        let bytes = file(&legacy_cfg, &shape, false);
+        let dir = tempfile::tempdir().unwrap();
+        let weights_path = dir.path().join("zen7_loop_weights.safetensors");
+        std::fs::write(&weights_path, &bytes).unwrap();
+
+        let loaded_legacy = Zen7Loop::load(&weights_path, &legacy_cfg, shape, &Device::Cpu).unwrap();
+        assert!(loaded_legacy.slot_config().is_none());
+
+        let mut enabled_cfg = legacy_cfg;
+        enabled_cfg.slots = Some(SlotConfig {
+            enabled: true,
+            num_slots: 4,
+            phase1_passes: 2,
+            phase2_passes: 2,
+            ..Default::default()
+        });
+        assert!(enabled_cfg.check(&shape).is_ok());
+        let loaded_slots =
+            Zen7Loop::load(&weights_path, &enabled_cfg, shape, &Device::Cpu).unwrap();
+        let sc = loaded_slots.slot_config().expect("slot config");
+        assert!(sc.enabled);
+        assert_eq!(sc.num_slots, 4);
+        assert_eq!(sc.phase1_passes + sc.phase2_passes, 4);
     }
 
     #[test]

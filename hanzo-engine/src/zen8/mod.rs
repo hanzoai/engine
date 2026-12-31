@@ -7,6 +7,7 @@
 
 pub mod deltaproduct;
 pub mod gdn_hook;
+pub mod slots;
 pub mod ttt_e2e;
 
 use std::sync::{OnceLock, RwLock};
@@ -21,6 +22,10 @@ pub use deltaproduct::{
     DeltaProductWrite,
 };
 pub use gdn_hook::{Zen8GdnForwardHook, Zen8GdnHookSnapshot, Zen8GdnLayerReport};
+pub use slots::{
+    attach_slots, embed_rms, overwrite_slot, permute_slots, project_slot, swap_into_sequence,
+    swap_slots, ReusePlan, Slot, SlotConfig, SlotLayout, SlotMode, MAX_SLOTS,
+};
 pub use ttt_e2e::{
     KaiEntropyGateDecision, TttE2eAdaptReport, TttE2eConfig, TttE2eFastWeights, TttE2eGradients,
     TttE2eSnapshot,
