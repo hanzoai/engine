@@ -12,6 +12,7 @@ use tracing::{error, info, warn};
 use hanzo_server_core::{
     decisions::{KaiConfig, KaiRuntime},
     defaults::Defaults,
+    pq_tls::{build_http_acceptor, serve_with_optional_pq_tls, EnginePqTlsConfig, PqTlsCliOptions},
     router::RouterBuilder,
     server::{
         configure_paged_attn_from_flags, defaults, get_search_embedding_model, ServerBuilder,
@@ -203,6 +204,26 @@ struct Args {
     /// `/etc/hanzo/pq-zap-tls`). Env fallback: `HANZO_ZAP_ADDR`.
     #[arg(long)]
     zap_addr: Option<String>,
+
+    /// Require Pure-PQ ML-KEM-1024 + ML-DSA-65/87 mTLS 1.3 on the HTTP inference listener.
+    /// Env fallback: `HANZO_ENGINE_PQ_TLS`.
+    #[arg(long)]
+    pq_tls: bool,
+
+    /// Server certificate PEM path for Pure-PQ mTLS 1.3 (`tls.crt`).
+    /// Env fallback: `HANZO_ZAP_TLS_CERT`.
+    #[arg(long)]
+    tls_cert: Option<PathBuf>,
+
+    /// Server private key PEM path for Pure-PQ mTLS 1.3 (`tls.key`).
+    /// Env fallback: `HANZO_ZAP_TLS_KEY`.
+    #[arg(long)]
+    tls_key: Option<PathBuf>,
+
+    /// Client CA bundle PEM path for Pure-PQ mTLS 1.3 (`ca.crt`).
+    /// Env fallback: `HANZO_ZAP_TLS_CA`.
+    #[arg(long)]
+    tls_ca: Option<PathBuf>,
 
     /// MCP client configuration file path
     #[arg(long)]
@@ -549,6 +570,18 @@ async fn main() -> Result<()> {
             .unwrap_or_else(|| "0.0.0.0".to_string());
 
         // Create listener early to validate address before model loading
+        let pq_opts = PqTlsCliOptions {
+            pq_tls: args.pq_tls,
+            tls_cert: args.tls_cert,
+            tls_key: args.tls_key,
+            tls_ca: args.tls_ca,
+        };
+        let tls_acceptor =
+            match EnginePqTlsConfig::from_cli_and_env(&ip, &pq_opts).map_err(anyhow::Error::msg)? {
+                Some(cfg) => Some(build_http_acceptor(&cfg.tls).map_err(anyhow::Error::msg)?),
+                None => None,
+            };
+        let is_tls = tls_acceptor.is_some();
         let listener = tokio::net::TcpListener::bind(format!("{ip}:{port}")).await?;
 
         let default_zen7_model = defaults
@@ -603,11 +636,20 @@ async fn main() -> Result<()> {
             None
         };
 
-        info!("OpenAI-compatible server listening on http://{ip}:{port}.");
+        if is_tls {
+            info!(
+                "OpenAI-compatible server listening on https://{ip}:{port} (Pure-PQ ML-KEM-1024 + ML-DSA mTLS 1.3)."
+            );
+        } else {
+            info!("OpenAI-compatible server listening on http://{ip}:{port}.");
+        }
 
         tokio::spawn(async move {
             let _zap_guard = zap_handle;
-            if let Err(e) = axum::serve(listener, app).await {
+            if let Err(e) =
+                serve_with_optional_pq_tls(listener, app, tls_acceptor, std::future::pending())
+                    .await
+            {
                 eprintln!("OpenAI server error: {e}");
             }
         })

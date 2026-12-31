@@ -11,6 +11,7 @@ use std::time::Duration;
 use anyhow::{bail, Result};
 use axum::Router;
 use clap::Parser;
+use hanzo_server_core::pq_tls::{serve_with_optional_pq_tls, TlsAcceptor};
 use hanzo_server_core::types::SharedState;
 use hanzo_server_core::zap_server::EngineZapHandle;
 use tokio::net::TcpListener;
@@ -42,6 +43,7 @@ pub fn version() -> &'static str {
 pub struct EmbeddedServerHandle {
     host: String,
     port: u16,
+    tls_enabled: bool,
     hanzo: SharedState,
     kai_models: Vec<String>,
     zap_handle: Option<EngineZapHandle>,
@@ -50,23 +52,25 @@ pub struct EmbeddedServerHandle {
 }
 
 impl EmbeddedServerHandle {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn spawn(
         host: String,
         listener: TcpListener,
         app: Router,
+        tls_acceptor: Option<TlsAcceptor>,
         hanzo: SharedState,
         kai_models: Vec<String>,
         advertiser: Option<Arc<Advertiser>>,
         zap_handle: Option<EngineZapHandle>,
     ) -> Result<Self> {
         let port = listener.local_addr()?.port();
+        let tls_enabled = tls_acceptor.is_some();
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
         let task = tokio::spawn(async move {
-            let result = axum::serve(listener, app)
-                .with_graceful_shutdown(async move {
-                    let _ = shutdown_rx.await;
-                })
-                .await;
+            let result = serve_with_optional_pq_tls(listener, app, tls_acceptor, async move {
+                let _ = shutdown_rx.await;
+            })
+            .await;
             if let Some(adv) = advertiser {
                 adv.shutdown();
             }
@@ -75,12 +79,18 @@ impl EmbeddedServerHandle {
         Ok(Self {
             host,
             port,
+            tls_enabled,
             hanzo,
             kai_models,
             zap_handle,
             shutdown_tx: Some(shutdown_tx),
             task: Some(task),
         })
+    }
+
+    /// Returns `true` when the HTTP listener is serving Pure-PQ mTLS 1.3.
+    pub fn is_tls(&self) -> bool {
+        self.tls_enabled
     }
 
     /// Actual bound Pure-PQ native binary ZAP address, if enabled.
@@ -447,6 +457,13 @@ mod tests {
             "127.0.0.1",
             "--zap-addr",
             "0.0.0.0:36901",
+            "--pq-tls",
+            "--tls-cert",
+            "/etc/hanzo/pq-zap-tls/tls.crt",
+            "--tls-key",
+            "/etc/hanzo/pq-zap-tls/tls.key",
+            "--tls-ca",
+            "/etc/hanzo/pq-zap-tls/ca.crt",
             "--no-ui",
             "--no-advertise",
             "text",
@@ -458,7 +475,14 @@ mod tests {
         .expect("serve args must parse");
         assert!(matches!(
             parsed.command,
-            Command::Serve { ref server, .. } if server.zap_addr.as_deref() == Some("0.0.0.0:36901")
+            Command::Serve { ref server, .. }
+                if server.zap_addr.as_deref() == Some("0.0.0.0:36901")
+                    && server.pq_tls
+                    && server.tls_cert.as_deref()
+                        == Some(Path::new("/etc/hanzo/pq-zap-tls/tls.crt"))
+                    && server.tls_key.as_deref()
+                        == Some(Path::new("/etc/hanzo/pq-zap-tls/tls.key"))
+                    && server.tls_ca.as_deref() == Some(Path::new("/etc/hanzo/pq-zap-tls/ca.crt"))
         ));
     }
 }
