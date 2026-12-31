@@ -24,6 +24,7 @@ use crate::data::{load_jsonl, Example};
 use crate::device::{
     format_device, format_dtype, select_training_device_and_dtype, TrainDType, TrainDevice,
 };
+use crate::provenance::sha256_file_streaming;
 use crate::run::{run_sft, SftConfig, SftReport};
 use crate::safeguards::{
     ensure_positive_lr, plan_training_steps, scheduled_lr, swap_dir_atomic, write_json_0644,
@@ -300,6 +301,7 @@ pub fn run_logit_kl_with_clients(
 ) -> anyhow::Result<DistillReport> {
     validate_distill_config(cfg)?;
     let trainable_params = student.num_trainable_params();
+    student.set_dataset_sha256(sha256_file_streaming(dataset_path)?);
 
     let dataset = load_jsonl(
         dataset_path,
@@ -321,18 +323,24 @@ pub fn run_logit_kl_with_clients(
         .held_out
         .as_deref()
         .or(cfg.held.as_deref());
-    let score_every = cfg
-        .safeguards
-        .score_every
-        .unwrap_or(cfg.score_every);
     let held_dataset = match held_out_path {
-        Some(path) if score_every > 0 => Some(load_jsonl(
+        Some(path) => Some(load_jsonl(
             path,
             student.tokenizer(),
             student.bos_token_id(),
             student.eos_token_id(),
         )?),
-        _ => None,
+        None => None,
+    };
+    let score_every = if held_dataset.is_some() {
+        let explicit = cfg.safeguards.score_every.unwrap_or(cfg.score_every);
+        if explicit > 0 {
+            explicit
+        } else {
+            planned_steps.max(1)
+        }
+    } else {
+        0
     };
 
     tracing::info!(
@@ -354,6 +362,8 @@ pub fn run_logit_kl_with_clients(
 
     const METAL_SYNC_EVERY: usize = 16;
     let mut loss_history = Vec::with_capacity(planned_steps);
+    let mut window_ce: Vec<f64> = Vec::new();
+    let mut window_loss: Vec<f64> = Vec::new();
     let mut tokens_processed = 0usize;
     let mut skipped_steps = 0usize;
     let mut tracker = EvalTracker::from_safeguards(&cfg.safeguards);
@@ -415,6 +425,12 @@ pub fn run_logit_kl_with_clients(
             student.device().synchronize()?;
         }
         loss_history.push(out.loss);
+        window_loss.push(f64::from(out.loss));
+        if cfg.ce_weight > 0.0 {
+            if let Some(&ce) = out.metrics.get("ce") {
+                window_ce.push(f64::from(ce));
+            }
+        }
         tokens_processed += out.num_tokens;
         tracing::info!(
             step,
@@ -428,10 +444,20 @@ pub fn run_logit_kl_with_clients(
 
         if let Some(ref held_data) = held_dataset {
             if score_every > 0 && (step % score_every == 0 || step == planned_steps) {
-                let eval = student.eval_held_out(held_data)?;
+                let train_ce = if !window_ce.is_empty() {
+                    window_ce.iter().sum::<f64>() / window_ce.len() as f64
+                } else if !window_loss.is_empty() {
+                    window_loss.iter().sum::<f64>() / window_loss.len() as f64
+                } else {
+                    f64::from(out.loss)
+                };
+                window_ce.clear();
+                window_loss.clear();
+
+                let eval = student.eval_held_out_chunked(held_data, cfg.head_chunk_tokens)?;
                 let snap = EvalSnapshot {
                     step,
-                    train_ce: f64::from(out.metrics.get("ce").copied().unwrap_or(out.loss)),
+                    train_ce,
                     held_out_ce: eval.held_out_ce,
                     held_out_top1: eval.held_out_top1,
                     held_out_exact: eval.held_out_exact,
@@ -447,7 +473,7 @@ pub fn run_logit_kl_with_clients(
                     let meta = BestAdapterMeta {
                         step,
                         held_out_ce: eval.held_out_ce,
-                        train_ce: f64::from(out.metrics.get("ce").copied().unwrap_or(out.loss)),
+                        train_ce,
                         held_out_top1: eval.held_out_top1,
                         held_out_exact: eval.held_out_exact,
                     };
@@ -468,7 +494,17 @@ pub fn run_logit_kl_with_clients(
     }
     student.device().synchronize()?;
     let elapsed_secs = loop_start.elapsed().as_secs_f64();
-    let final_train_ce = loss_history.last().map(|&l| f64::from(l));
+    let final_train_ce = if !window_ce.is_empty() {
+        Some(window_ce.iter().sum::<f64>() / window_ce.len() as f64)
+    } else if !window_loss.is_empty() {
+        Some(window_loss.iter().sum::<f64>() / window_loss.len() as f64)
+    } else {
+        tracker
+            .eval_history()
+            .last()
+            .map(|e| e.train_ce)
+            .or_else(|| loss_history.last().map(|&l| f64::from(l)))
+    };
     let summary = tracker.into_summary(steps_completed, final_train_ce);
     finish(
         student,
@@ -1101,5 +1137,336 @@ mod tests {
             .join("adapter")
             .join(crate::PROVENANCE_RECEIPT_FILENAME)
             .exists());
+        // BLOCKER #2: both intermediate step 4 AND final step 8 are recorded in eval_history,
+        // without creating a duplicate step-8/adapter directory.
+        assert_eq!(report.summary.eval_history.len(), 2);
+        assert_eq!(report.summary.eval_history[0].step, 4);
+        assert_eq!(report.summary.eval_history[1].step, 8);
+        assert!(out_dir.join("step-4/adapter/adapter_model.safetensors").exists());
+        assert!(!out_dir.join("step-8").exists());
+
+        // BLOCKER #3: provenance receipt carries the exact dataset file SHA-256 and full loss_curve.
+        let expected_sha = sha256_file_streaming(&train_path).unwrap();
+        let receipt =
+            crate::TrainingProvenanceReceipt::read_from_dir(out_dir.join("adapter")).unwrap();
+        assert_eq!(receipt.dataset_sha256.as_deref(), Some(expected_sha.as_str()));
+        assert_ne!(
+            receipt.dataset_sha256.as_deref(),
+            Some("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+        );
+        assert_eq!(receipt.loss_curve.len(), 8);
+    }
+
+    #[test]
+    fn held_out_with_zero_score_every_still_runs_final_eval_and_saves_best_in_logit_kl_and_suffix()
+    {
+        let dev = Device::Cpu;
+        let dtype = DType::F32;
+        let dir = tempfile::tempdir().unwrap();
+        let train_path = dir.path().join("train.jsonl");
+        let held_path = dir.path().join("held.jsonl");
+        fs::write(
+            &train_path,
+            "{\"prompt\": \"a b\", \"completion\": \"c d e\"}\n\
+             {\"prompt\": \"a c\", \"completion\": \"d e b\"}\n",
+        )
+        .unwrap();
+        fs::write(
+            &held_path,
+            "{\"prompt\": \"a b\", \"completion\": \"c d e\"}\n",
+        )
+        .unwrap();
+        let expected_sha = sha256_file_streaming(&train_path).unwrap();
+
+        // 1. Suffix path with score_every = 0 (unset), --held-out + --save-best.
+        let lora_suffix = LoraConfig {
+            rank: 4,
+            alpha: 8.0,
+            target_modules: vec!["q_proj".into(), "o_proj".into(), "gate_proj".into()],
+            qat: QatConfig::default(),
+            min_layer: Some(1),
+        };
+        let suffix_client = create_lora_training_client_from_engine(
+            crate::qwen3_5::tests::moe_base(),
+            lora_suffix.clone(),
+            dev.clone(),
+            dtype,
+        )
+        .unwrap();
+        let out_suffix = dir.path().join("out_suffix_default_eval");
+        let cfg_suffix = DistillConfig {
+            teacher: "in-memory".into(),
+            student: "in-memory".into(),
+            prompts: train_path.clone(),
+            mode: DistillMode::LogitKl,
+            max_tokens: 16,
+            temperature: 0.0,
+            kl_beta: 0.5,
+            ce_weight: 1.0,
+            kl_temperature: 1.0,
+            lora: lora_suffix,
+            lr: 2e-2,
+            steps: 4,
+            batch_size: 2,
+            out: out_suffix.clone(),
+            round_group: None,
+            held: Some(held_path.clone()),
+            score_every: 0,
+            skip_initial_score: true,
+            score_train_sample: 0,
+            head_chunk_tokens: crate::DEFAULT_HEAD_CHUNK_TOKENS,
+            export_delta: None,
+            seed: 9,
+            sample_prompt: None,
+            device: TrainDevice::Cpu,
+            dtype: TrainDType::F32,
+            safeguards: TrainingSafeguards {
+                held_out: Some(held_path.clone()),
+                score_every: None,
+                save_best: true,
+                ..TrainingSafeguards::default()
+            },
+        };
+        let rep_suffix = run_with_client(suffix_client, &train_path, &cfg_suffix).unwrap();
+        assert_eq!(rep_suffix.summary.eval_history.len(), 1);
+        assert_eq!(rep_suffix.summary.eval_history[0].step, 4);
+        assert_eq!(
+            rep_suffix.best_adapter.as_deref(),
+            Some(out_suffix.join("best_adapter").as_path())
+        );
+        assert!(out_suffix
+            .join("best_adapter")
+            .join(BEST_ADAPTER_META_FILENAME)
+            .exists());
+        let suffix_receipt =
+            crate::TrainingProvenanceReceipt::read_from_dir(out_suffix.join("adapter")).unwrap();
+        assert_eq!(
+            suffix_receipt.dataset_sha256.as_deref(),
+            Some(expected_sha.as_str())
+        );
+        assert_eq!(suffix_receipt.loss_curve.len(), 4);
+
+        // 2. Non-suffix logit-KL path with score_every = 0 (unset), --held-out + --save-best.
+        let lora_full = LoraConfig {
+            rank: 4,
+            alpha: 8.0,
+            target_modules: vec!["q_proj".into(), "o_proj".into(), "gate_proj".into()],
+            qat: QatConfig::default(),
+            min_layer: None,
+        };
+        let full_client = create_lora_training_client_from_engine(
+            crate::qwen3_5::tests::moe_base(),
+            lora_full.clone(),
+            dev,
+            dtype,
+        )
+        .unwrap();
+        let out_full = dir.path().join("out_full_default_eval");
+        let cfg_full = DistillConfig {
+            lora: lora_full,
+            out: out_full.clone(),
+            ..cfg_suffix
+        };
+        let rep_full =
+            run_logit_kl_with_clients(full_client, None, &train_path, &cfg_full).unwrap();
+        assert_eq!(rep_full.summary.eval_history.len(), 1);
+        assert_eq!(rep_full.summary.eval_history[0].step, 4);
+        assert_eq!(
+            rep_full.best_adapter.as_deref(),
+            Some(out_full.join("best_adapter").as_path())
+        );
+        assert!(out_full
+            .join("best_adapter")
+            .join(BEST_ADAPTER_META_FILENAME)
+            .exists());
+        let full_receipt =
+            crate::TrainingProvenanceReceipt::read_from_dir(out_full.join("adapter")).unwrap();
+        assert_eq!(
+            full_receipt.dataset_sha256.as_deref(),
+            Some(expected_sha.as_str())
+        );
+        assert_eq!(full_receipt.loss_curve.len(), 4);
+    }
+
+    #[test]
+    fn suffix_bos_collapse_aborts_and_preserves_healthy_best_adapter() {
+        let dev = Device::Cpu;
+        let dtype = DType::F32;
+
+        // Build a 2-layer standard model whose lm_head strongly biases EOS (token id 2) on every
+        // hidden state, simulating immediate-EOS BOS collapse on held-out answers whose targets
+        // start with non-EOS tokens (3, 4, 5).
+        let cfg = ModelConfig {
+            vocab_size: 16,
+            hidden_size: 16,
+            intermediate_size: 32,
+            num_hidden_layers: 2,
+            num_attention_heads: 2,
+            num_key_value_heads: Some(2),
+            head_dim: Some(8),
+            rms_norm_eps: 1e-5,
+            rope_theta: 10000.0,
+            max_position_embeddings: 32,
+            tie_word_embeddings: false,
+            ..ModelConfig::default()
+        };
+        let mut m: HashMap<String, Tensor> = HashMap::new();
+        m.insert(
+            "model.embed_tokens.weight".into(),
+            Tensor::ones((cfg.vocab_size, cfg.hidden_size), dtype, &dev).unwrap(),
+        );
+        for l in 0..2 {
+            let p = format!("model.layers.{l}");
+            for (name, out, inp) in [
+                ("self_attn.q_proj.weight", 16, 16),
+                ("self_attn.k_proj.weight", 16, 16),
+                ("self_attn.v_proj.weight", 16, 16),
+                ("self_attn.o_proj.weight", 16, 16),
+                ("mlp.gate_proj.weight", 32, 16),
+                ("mlp.up_proj.weight", 32, 16),
+                ("mlp.down_proj.weight", 16, 32),
+            ] {
+                m.insert(
+                    format!("{p}.{name}"),
+                    Tensor::zeros((out, inp), dtype, &dev).unwrap(),
+                );
+            }
+            m.insert(
+                format!("{p}.input_layernorm.weight"),
+                Tensor::ones((16,), dtype, &dev).unwrap(),
+            );
+            m.insert(
+                format!("{p}.post_attention_layernorm.weight"),
+                Tensor::ones((16,), dtype, &dev).unwrap(),
+            );
+        }
+        m.insert(
+            "model.norm.weight".into(),
+            Tensor::ones((16,), dtype, &dev).unwrap(),
+        );
+        // lm_head row 2 (<eos>) is +10.0 across all dims; all other rows are 0.0.
+        // Because all layer projections are 0, residual preserves embed (+1.0), so lm_head
+        // guarantees argmax == 2 (<eos>) on every single held-out prompt!
+        let mut lm_head = vec![0.0f32; cfg.vocab_size * cfg.hidden_size];
+        for j in 0..cfg.hidden_size {
+            lm_head[2 * cfg.hidden_size + j] = 10.0;
+        }
+        m.insert(
+            "lm_head.weight".into(),
+            Tensor::from_vec(lm_head, (cfg.vocab_size, cfg.hidden_size), &dev).unwrap(),
+        );
+
+        let tok_json = r#"{
+            "version": "1.0", "truncation": null, "padding": null, "added_tokens": [],
+            "normalizer": null, "pre_tokenizer": {"type": "Whitespace"}, "post_processor": null,
+            "decoder": null,
+            "model": {"type": "WordLevel", "vocab": {"<unk>":0,"<bos>":1,"<eos>":2,"a":3,"b":4,"c":5,"d":6,"e":7}, "unk_token": "<unk>"}
+        }"#;
+        let base = BaseModel {
+            config: cfg,
+            tokenizer: tok_json.parse().unwrap(),
+            weights: Weights::new(m, dtype, dev.clone()),
+            bos_token_id: Some(1),
+            eos_token_id: Some(2),
+            base_model_sha256: "c".repeat(64),
+        };
+        let lora = LoraConfig {
+            rank: 2,
+            alpha: 4.0,
+            target_modules: vec!["q_proj".into(), "o_proj".into()],
+            qat: QatConfig::default(),
+            min_layer: Some(1),
+        };
+        let client =
+            create_lora_training_client_from_engine(base, lora.clone(), dev, dtype).unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let train_path = dir.path().join("train.jsonl");
+        let held_path = dir.path().join("held.jsonl");
+        fs::write(
+            &train_path,
+            "{\"prompt\": \"a b\", \"completion\": \"c d\"}\n\
+             {\"prompt\": \"b c\", \"completion\": \"d e\"}\n",
+        )
+        .unwrap();
+        fs::write(
+            &held_path,
+            "{\"prompt\": \"a b\", \"completion\": \"c d\"}\n\
+             {\"prompt\": \"b c\", \"completion\": \"d e\"}\n\
+             {\"prompt\": \"c d\", \"completion\": \"e a\"}\n",
+        )
+        .unwrap();
+
+        // Pre-populate a healthy best_adapter/ sentinel to prove collapse never overwrites it.
+        let out_dir = dir.path().join("out_collapse");
+        let best_dir = out_dir.join("best_adapter");
+        fs::create_dir_all(&best_dir).unwrap();
+        let sentinel = best_dir.join("healthy_sentinel.txt");
+        fs::write(&sentinel, "healthy-checkpoint").unwrap();
+
+        let dcfg = DistillConfig {
+            teacher: "in-memory".into(),
+            student: "in-memory".into(),
+            prompts: train_path.clone(),
+            mode: DistillMode::LogitKl,
+            max_tokens: 16,
+            temperature: 0.0,
+            kl_beta: 0.0,
+            ce_weight: 1.0,
+            kl_temperature: 1.0,
+            lora,
+            lr: 1e-6, // tiny lr so lm_head EOS bias stays dominant at step 1
+            steps: 5,
+            batch_size: 1,
+            out: out_dir.clone(),
+            round_group: None,
+            held: Some(held_path.clone()),
+            score_every: 1,
+            skip_initial_score: true,
+            score_train_sample: 0,
+            head_chunk_tokens: crate::DEFAULT_HEAD_CHUNK_TOKENS,
+            export_delta: None,
+            seed: 3,
+            sample_prompt: None,
+            device: TrainDevice::Cpu,
+            dtype: TrainDType::F32,
+            safeguards: TrainingSafeguards {
+                held_out: Some(held_path),
+                score_every: Some(1),
+                save_best: true,
+                abort_on_bos_collapse: true,
+                best_adapter_dir: Some(best_dir.clone()),
+                ..TrainingSafeguards::default()
+            },
+        };
+        let report = run_with_client(client, &train_path, &dcfg).unwrap();
+        assert!(
+            report.summary.early_stopped,
+            "BOS/immediate-EOS collapse must trigger early stopping in suffix mode"
+        );
+        assert!(
+            report.summary.bos_collapse_detected,
+            "summary must record real bos_collapse_detected=true"
+        );
+        assert_eq!(report.sft.steps, 1, "must abort at first collapsed eval step");
+        assert!(
+            report
+                .summary
+                .early_stop_reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("bos_collapse"),
+            "unexpected early_stop_reason: {:?}",
+            report.summary.early_stop_reason
+        );
+        assert!(
+            sentinel.exists()
+                && fs::read_to_string(&sentinel).unwrap() == "healthy-checkpoint",
+            "BOS-collapsed step must NOT overwrite prior healthy best_adapter/"
+        );
+        assert!(
+            report.best_adapter.is_none(),
+            "collapsed run must not report a newly saved best_adapter"
+        );
     }
 }

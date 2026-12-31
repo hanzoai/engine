@@ -150,12 +150,30 @@ impl LoraLinear {
     }
 
     /// Inference-only forward with detached LoRA factors (zero autograd overhead).
+    /// Applies detached STE fake quantization when QAT is enabled for exact parity with [`Self::forward`].
     pub fn forward_detached(&self, x: &Tensor) -> Result<Tensor> {
-        let out = self.base.forward(x)?;
-        match &self.delta {
-            None => Ok(out),
-            Some(delta) => out + delta.forward_detached(x)?,
+        if !self.qat.mode.is_enabled() {
+            let out = self.base.forward(x)?;
+            return match &self.delta {
+                None => Ok(out),
+                Some(delta) => out + delta.forward_detached(x)?,
+            };
         }
+
+        let x_dtype = x.dtype();
+        let base_w = self.base.weight().detach().to_dtype(DType::F32)?;
+        let eff_w = match &self.delta {
+            None => base_w,
+            Some(delta) => (base_w + delta.dense_delta_f32()?.detach())?,
+        };
+        let q_w =
+            ste_fake_quantize(&eff_w, self.qat.mode, self.qat.effective_group_size())?.detach();
+        let q_w = if q_w.dtype() != x_dtype {
+            q_w.to_dtype(x_dtype)?
+        } else {
+            q_w
+        };
+        Linear::new(q_w, self.base.bias().cloned()).forward(x)
     }
 }
 
@@ -234,5 +252,50 @@ mod tests {
         let hi = out.max_all().unwrap().to_scalar::<f32>().unwrap();
         let lo = out.min_all().unwrap().to_scalar::<f32>().unwrap();
         assert_eq!((hi, lo), (0.0, 0.0));
+    }
+
+    #[test]
+    fn forward_detached_matches_forward_under_ste_qat() {
+        use crate::qat::QatMode;
+        use hanzo_ml::{Device, Var};
+        let dev = Device::Cpu;
+        let base_w = Tensor::randn(0f32, 0.5f32, (8, 32), &dev).unwrap();
+        let a = Var::randn(0f32, 0.2f32, (4, 32), &dev)
+            .unwrap()
+            .as_tensor()
+            .clone();
+        let b = Var::randn(0f32, 0.2f32, (8, 4), &dev)
+            .unwrap()
+            .as_tensor()
+            .clone();
+        let delta = LoraDelta {
+            name: "q".into(),
+            a,
+            b,
+            scale: 2.0,
+            base_frob: 0.0,
+        };
+        let qat = QatConfig {
+            mode: QatMode::TernaryPtq1,
+            group_size: 32,
+            max_rel_frob: None,
+            adapted_only: false,
+        };
+        let layer = LoraLinear::with_delta_qat(Linear::new(base_w, None), delta, qat);
+        let x = Tensor::randn(0f32, 1f32, (2, 3, 32), &dev).unwrap();
+        let y_grad = layer.forward(&x).unwrap();
+        let y_det = layer.forward_detached(&x).unwrap();
+        let max_diff = (y_grad - y_det)
+            .unwrap()
+            .abs()
+            .unwrap()
+            .max_all()
+            .unwrap()
+            .to_scalar::<f32>()
+            .unwrap();
+        assert!(
+            max_diff < 1e-6,
+            "forward_detached must match forward under STE QAT, got max_diff={max_diff}"
+        );
     }
 }

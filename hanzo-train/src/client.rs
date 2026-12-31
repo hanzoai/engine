@@ -187,6 +187,41 @@ impl TrainingClient {
             .sum()
     }
 
+    fn record_batch_provenance(&mut self, data: &[Datum], loss_val: f32) {
+        self.loss_curve.push(loss_val);
+        self.batches_seen += 1;
+        for datum in data {
+            self.batch_hasher
+                .update((datum.model_input.len() as u64).to_be_bytes());
+            for &tok in datum.model_input.to_ints() {
+                self.batch_hasher.update(tok.to_be_bytes());
+            }
+            for &tgt in &datum.target_tokens {
+                self.batch_hasher.update(tgt.to_be_bytes());
+            }
+        }
+    }
+
+    /// Classify a predicted first token for BOS / special / immediate-EOS collapse detection.
+    pub(crate) fn classify_first_token(&self, token_id: u32) -> FirstTokenPred {
+        let raw_text = self
+            .tokenizer
+            .decode(&[token_id], false)
+            .unwrap_or_default();
+        let clean_text = self
+            .tokenizer
+            .decode(&[token_id], true)
+            .unwrap_or_default();
+        let is_special_token = Some(token_id) == self.eos_token_id
+            || Some(token_id) == self.bos_token_id
+            || (!raw_text.is_empty() && clean_text.trim().is_empty());
+        FirstTokenPred {
+            token_id,
+            raw_text,
+            is_special_token,
+        }
+    }
+
     /// BOS (if the model has one) + tokenized `text` — the prompt encoding
     /// used by `sample` callers everywhere.
     pub fn encode_prompt(&self, text: &str) -> anyhow::Result<Vec<u32>> {
@@ -297,18 +332,7 @@ impl TrainingClient {
             ..Default::default()
         };
         out.metrics.insert("loss".into(), loss_val);
-        self.loss_curve.push(loss_val);
-        self.batches_seen += 1;
-        for datum in data {
-            self.batch_hasher
-                .update((datum.model_input.len() as u64).to_be_bytes());
-            for &tok in datum.model_input.to_ints() {
-                self.batch_hasher.update(tok.to_be_bytes());
-            }
-            for &tgt in &datum.target_tokens {
-                self.batch_hasher.update(tgt.to_be_bytes());
-            }
-        }
+        self.record_batch_provenance(data, loss_val);
         Ok(out)
     }
 
@@ -404,8 +428,7 @@ impl TrainingClient {
         out.metrics.insert("loss".into(), loss_val);
         out.metrics.insert("ce".into(), total_ce / total_weight);
         out.metrics.insert("kl".into(), total_kl / total_weight);
-        self.loss_curve.push(loss_val);
-        self.batches_seen += 1;
+        self.record_batch_provenance(data, loss_val);
         Ok(out)
     }
 
@@ -590,8 +613,7 @@ impl TrainingClient {
         out.metrics.insert("loss".into(), loss_val);
         out.metrics.insert("ce".into(), mean_ce);
         out.metrics.insert("kl".into(), mean_kl);
-        self.loss_curve.push(loss_val);
-        self.batches_seen += 1;
+        self.record_batch_provenance(data, loss_val);
         Ok(out)
     }
 
@@ -702,13 +724,27 @@ impl TrainingClient {
     /// Evaluate a held-out dataset without building an autograd graph.
     ///
     /// Computes mean masked CE, greedy token top-1 accuracy, row exact-match
-    /// rate, and first-token BOS collapse diagnostics from the single forward
-    /// pass logits (zero extra forward passes).
+    /// rate, and first-token BOS collapse diagnostics from chunked `lm_head`
+    /// projections (zero extra forward passes, bounded large-vocab RAM).
     pub fn eval_held_out(&self, data: &[Datum]) -> anyhow::Result<HeldOutEval> {
+        self.eval_held_out_chunked(data, crate::DEFAULT_HEAD_CHUNK_TOKENS)
+    }
+
+    /// Like [`Self::eval_held_out`], micro-chunking `lm_head` + NLL/argmax into at most
+    /// `head_chunk_tokens` tokens per chunk and synchronizing Metal between datums so peak
+    /// logit memory stays O(`head_chunk_tokens * vocab`) on 248K-vocab models.
+    pub fn eval_held_out_chunked(
+        &self,
+        data: &[Datum],
+        head_chunk_tokens: usize,
+    ) -> anyhow::Result<HeldOutEval> {
         anyhow::ensure!(
             !data.is_empty(),
             "eval_held_out called with an empty held-out dataset"
         );
+
+        let chunk = crate::suffix::resolve_head_chunk_tokens(head_chunk_tokens);
+        let metal = self.is_metal();
 
         let mut total_nll = 0.0f64;
         let mut total_weight = 0.0f64;
@@ -743,64 +779,71 @@ impl TrainingClient {
                 }
             }
 
-            let input = Tensor::from_slice(datum.model_input.to_ints(), (1, n), &self.device)?;
-            let hs = self.model.forward_hidden_detached(&input)?;
-            let hidden = hs.dim(D::Minus1)?;
-            let hs_2d = hs.reshape((n, hidden))?;
-
-            let logits = if active_count == n {
-                self.model.project_logits(&hs_2d)?
-            } else {
-                let idx = Tensor::from_vec(active_idx, (active_count,), &self.device)?;
-                let active_hs = hs_2d.index_select(&idx, 0)?;
-                self.model.project_logits(&active_hs)?
-            }
-            .to_dtype(DType::F32)?;
-
-            let targets_t =
-                Tensor::from_slice(active_targets.as_slice(), (active_count,), &self.device)?;
-            let weights_t =
-                Tensor::from_slice(active_weights.as_slice(), (active_count,), &self.device)?;
-            let nll_sum = crate::loss::masked_nll_sum(&logits, &targets_t, &weights_t)?
-                .to_scalar::<f32>()? as f64;
-            total_nll += nll_sum;
-            total_weight += datum.trained_tokens() as f64;
-
-            // Reuse the exact same logits tensor for greedy top-1, exact match,
-            // and first-token BOS collapse detection (zero extra forward passes).
-            let preds = logits.argmax(D::Minus1)?.to_vec1::<u32>()?;
             let mut row_exact = true;
-            for (&pred, &tgt) in preds.iter().zip(active_targets.iter()) {
-                if pred == tgt {
-                    total_top1_correct += 1;
-                } else {
-                    row_exact = false;
+            let mut row_first_pred: Option<u32> = None;
+            {
+                let input =
+                    Tensor::from_slice(datum.model_input.to_ints(), (1, n), &self.device)?;
+                let hs = self.model.forward_hidden_detached(&input)?;
+                let hidden = hs.dim(D::Minus1)?;
+                let hs_2d = hs.reshape((n, hidden))?;
+
+                let mut offset = 0usize;
+                while offset < active_count {
+                    let len = (active_count - offset).min(chunk);
+                    let idx_slice = &active_idx[offset..offset + len];
+                    let tgt_slice = &active_targets[offset..offset + len];
+                    let w_slice = &active_weights[offset..offset + len];
+                    {
+                        let active_hs = if active_count == n && len == n {
+                            hs_2d.clone()
+                        } else {
+                            let idx = Tensor::from_slice(idx_slice, (len,), &self.device)?;
+                            hs_2d.index_select(&idx, 0)?
+                        };
+                        let logits = self
+                            .model
+                            .project_logits(&active_hs)?
+                            .to_dtype(DType::F32)?;
+                        let targets_t = Tensor::from_slice(tgt_slice, (len,), &self.device)?;
+                        let weights_t = Tensor::from_slice(w_slice, (len,), &self.device)?;
+                        let nll_sum = crate::loss::masked_nll_sum(&logits, &targets_t, &weights_t)?
+                            .to_scalar::<f32>()? as f64;
+                        total_nll += nll_sum;
+
+                        let preds = logits.argmax(D::Minus1)?.to_vec1::<u32>()?;
+                        if offset == 0 {
+                            row_first_pred = preds.first().copied();
+                        }
+                        for (&pred, &tgt) in preds.iter().zip(tgt_slice.iter()) {
+                            if pred == tgt {
+                                total_top1_correct += 1;
+                            } else {
+                                row_exact = false;
+                            }
+                        }
+                    }
+                    if metal {
+                        self.device.synchronize()?;
+                    }
+                    offset += len;
                 }
             }
+            if metal {
+                self.device.synchronize()?;
+            }
+
+            total_weight += datum.trained_tokens() as f64;
             total_tokens += active_count;
             if row_exact {
                 exact_rows += 1;
             }
             rows_evaluated += 1;
 
-            let first_pred = preds[0];
-            let raw_text = self
-                .tokenizer
-                .decode(&[first_pred], false)
-                .unwrap_or_default();
-            let clean_text = self
-                .tokenizer
-                .decode(&[first_pred], true)
-                .unwrap_or_default();
-            let is_special_token = Some(first_pred) == self.eos_token_id
-                || Some(first_pred) == self.bos_token_id
-                || (!raw_text.is_empty() && clean_text.trim().is_empty());
-            first_preds.push(FirstTokenPred {
-                token_id: first_pred,
-                raw_text,
-                is_special_token,
-            });
-            first_targets.push(active_targets[0]);
+            if let Some(first_pred) = row_first_pred {
+                first_preds.push(self.classify_first_token(first_pred));
+                first_targets.push(active_targets[0]);
+            }
         }
 
         anyhow::ensure!(
@@ -1272,5 +1315,30 @@ mod tests {
         let after_recover = snapshot_lora_weights(&client);
         assert!(after_recover.iter().flatten().all(|v| v.is_finite()));
         assert_ne!(after_recover, after_good);
+    }
+
+    #[test]
+    fn eval_held_out_chunked_matches_unchunked_exactly() {
+        let client = tiny_client();
+        let data = vec![
+            Datum {
+                model_input: ModelInput::from_ints(vec![1, 2, 3, 4, 1, 2, 3]),
+                target_tokens: vec![2, 3, 4, 1, 2, 3, 4],
+                weights: vec![0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+            },
+            Datum {
+                model_input: ModelInput::from_ints(vec![3, 1, 4, 2, 3]),
+                target_tokens: vec![1, 4, 2, 3, 1],
+                weights: vec![0.0, 1.0, 1.0, 1.0, 1.0],
+            },
+        ];
+        let full = client.eval_held_out_chunked(&data, 64).unwrap();
+        let chunked = client.eval_held_out_chunked(&data, 2).unwrap();
+        assert!((full.held_out_ce - chunked.held_out_ce).abs() < 1e-6);
+        assert_eq!(full.held_out_top1, chunked.held_out_top1);
+        assert_eq!(full.held_out_exact, chunked.held_out_exact);
+        assert_eq!(full.rows_evaluated, chunked.rows_evaluated);
+        assert_eq!(full.tokens_evaluated, chunked.tokens_evaluated);
+        assert_eq!(full.bos_report, chunked.bos_report);
     }
 }

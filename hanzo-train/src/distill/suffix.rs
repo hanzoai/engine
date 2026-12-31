@@ -11,6 +11,7 @@ use super::{finish, validate_distill_config, DistillConfig, DistillReport, Train
 use crate::client::{Aim, SuffixRow, SuffixScore, TrainingClient};
 use crate::data::load_examples_with_meta;
 use crate::model::UpperLayers;
+use crate::provenance::sha256_file_streaming;
 use crate::safeguards::{
     plan_training_steps, scheduled_lr, swap_dir_atomic, write_json_0644, BestAdapterMeta,
     EvalDecision, EvalSnapshot, EvalTracker, BEST_ADAPTER_META_FILENAME,
@@ -178,6 +179,59 @@ fn scores(
     Ok(out)
 }
 
+/// Record one held-out suffix score in `tracker` and atomically update `best_dir` when
+/// `--save-best` is enabled and this step is a new non-collapsed best.
+#[allow(clippy::too_many_arguments)]
+fn record_held_eval(
+    client: &TrainingClient,
+    cfg: &DistillConfig,
+    tracker: &mut EvalTracker,
+    best_dir: &Path,
+    saved_best: &mut Option<PathBuf>,
+    step: usize,
+    train_ce: f64,
+    held_exact: &SuffixScore,
+) -> anyhow::Result<Option<String>> {
+    let held_exact_rate = if held_exact.rows > 0 {
+        held_exact.exact_rows as f64 / held_exact.rows as f64
+    } else {
+        0.0
+    };
+    let snap = EvalSnapshot {
+        step,
+        train_ce,
+        held_out_ce: held_exact.ce,
+        held_out_top1: held_exact.top1_rate,
+        held_out_exact: held_exact_rate,
+        bos_top_token_share: held_exact.bos_top_token_share,
+        bos_collapse_detected: held_exact.bos_collapse_detected,
+        bos_top_token: held_exact.bos_top_token.clone(),
+    };
+    let decision = tracker.record(snap);
+    if cfg.safeguards.save_best && decision.is_new_best {
+        let staging = best_dir.with_extension("staging");
+        let _ = fs::remove_dir_all(&staging);
+        client.save_weights_with_receipt(&staging, None, None)?;
+        let meta = BestAdapterMeta {
+            step,
+            held_out_ce: held_exact.ce,
+            train_ce,
+            held_out_top1: held_exact.top1_rate,
+            held_out_exact: held_exact_rate,
+        };
+        write_json_0644(staging.join(BEST_ADAPTER_META_FILENAME), &meta)?;
+        swap_dir_atomic(&staging, best_dir, step)?;
+        *saved_best = Some(best_dir.to_path_buf());
+    }
+    Ok(match decision {
+        EvalDecision {
+            stop_reason: Some(reason),
+            ..
+        } => Some(reason),
+        _ => None,
+    })
+}
+
 pub(super) fn run(
     mut client: TrainingClient,
     dataset: &Path,
@@ -188,6 +242,7 @@ pub(super) fn run(
         cfg.sample_prompt.is_none(),
         "no sample: the frozen layers are freed"
     );
+    client.set_dataset_sha256(sha256_file_streaming(dataset)?);
     let load = |path: &Path| -> anyhow::Result<Vec<SuffixRow>> {
         let data: Vec<_> = load_examples_with_meta(path, &client)?
             .into_iter()
@@ -218,10 +273,17 @@ pub(super) fn run(
         cfg.safeguards.target_epochs,
     )?;
     let planned_steps = step_plan.steps;
-    let score_every = if cfg.score_every > 0 {
+    let explicit_score_every = if cfg.score_every > 0 {
         cfg.score_every
     } else {
         cfg.safeguards.score_every.unwrap_or(0)
+    };
+    let eval_score_every = if explicit_score_every > 0 {
+        explicit_score_every
+    } else if held_path.is_some() || cfg.safeguards.uses_held_out_guards() {
+        planned_steps.max(1)
+    } else {
+        0
     };
     let custom_lr_schedule =
         cfg.safeguards.min_lr_ratio.is_some() || cfg.safeguards.warmup_steps.is_some();
@@ -264,6 +326,8 @@ pub(super) fn run(
     let mut noisy: Option<UpperLayers> = None;
     let mut drawn = 0usize;
     let mut history = Vec::with_capacity(planned_steps);
+    let mut window_answer_ce: Vec<f64> = Vec::new();
+    let mut window_loss: Vec<f64> = Vec::new();
     let mut tokens = 0usize;
     let mut skipped_steps = 0usize;
     let mut tracker = EvalTracker::from_safeguards(&cfg.safeguards);
@@ -274,6 +338,7 @@ pub(super) fn run(
         .unwrap_or_else(|| cfg.out.join("best_adapter"));
     let mut saved_best: Option<PathBuf> = None;
     let mut steps_completed = 0usize;
+    let mut early_stopped = false;
     let started = Instant::now();
     for step in 1..=planned_steps {
         let mut batch = Vec::with_capacity(cfg.batch_size);
@@ -284,6 +349,7 @@ pub(super) fn run(
             }
             batch.push(&rows[order.pop().expect("just filled")]);
         }
+        let has_answer_row = batch.iter().any(|r| r.aim == Aim::Answer);
         let group = cfg.round_group.filter(|_| rng.random_bool(0.5));
         if let Some(g) = group {
             if drawn.is_multiple_of(DRAW) {
@@ -336,6 +402,10 @@ pub(super) fn run(
                 client.device().synchronize()?;
             }
             history.push(out.loss);
+            window_loss.push(f64::from(out.loss));
+            if has_answer_row && cfg.ce_weight > 0.0 {
+                window_answer_ce.push(f64::from(out.metrics["ce"]));
+            }
             tokens += out.num_tokens;
             tracing::info!(
                 step,
@@ -348,7 +418,7 @@ pub(super) fn run(
                 "step"
             );
         }
-        if score_every > 0 && step % score_every == 0 && step < planned_steps {
+        if explicit_score_every > 0 && step % explicit_score_every == 0 && step < planned_steps {
             noisy = None;
             drawn = 0;
             if client.is_metal() {
@@ -369,44 +439,27 @@ pub(super) fn run(
 
             if held_answer_count > 0 {
                 if let Some(held_exact) = now[1].first() {
-                    let train_ce = f64::from(out.metrics.get("ce").copied().unwrap_or(out.loss));
-                    let held_exact_rate = if held_exact.rows > 0 {
-                        held_exact.exact_rows as f64 / held_exact.rows as f64
+                    let train_ce = if !window_answer_ce.is_empty() {
+                        window_answer_ce.iter().sum::<f64>() / window_answer_ce.len() as f64
+                    } else if !window_loss.is_empty() {
+                        window_loss.iter().sum::<f64>() / window_loss.len() as f64
                     } else {
-                        0.0
+                        f64::from(out.loss)
                     };
-                    let snap = EvalSnapshot {
+                    window_answer_ce.clear();
+                    window_loss.clear();
+                    if let Some(reason) = record_held_eval(
+                        &client,
+                        cfg,
+                        &mut tracker,
+                        &best_dir,
+                        &mut saved_best,
                         step,
                         train_ce,
-                        held_out_ce: held_exact.ce,
-                        held_out_top1: held_exact.top1_rate,
-                        held_out_exact: held_exact_rate,
-                        bos_top_token_share: 0.0,
-                        bos_collapse_detected: false,
-                        bos_top_token: None,
-                    };
-                    let decision = tracker.record(snap);
-                    if cfg.safeguards.save_best && decision.is_new_best {
-                        let staging = best_dir.with_extension("staging");
-                        let _ = fs::remove_dir_all(&staging);
-                        client.save_weights_with_receipt(&staging, None, None)?;
-                        let meta = BestAdapterMeta {
-                            step,
-                            held_out_ce: held_exact.ce,
-                            train_ce,
-                            held_out_top1: held_exact.top1_rate,
-                            held_out_exact: held_exact_rate,
-                        };
-                        write_json_0644(staging.join(BEST_ADAPTER_META_FILENAME), &meta)?;
-                        swap_dir_atomic(&staging, &best_dir, step)?;
-                        saved_best = Some(best_dir.clone());
-                    }
-                    if let EvalDecision {
-                        stop_reason: Some(reason),
-                        ..
-                    } = decision
-                    {
+                        held_exact,
+                    )? {
                         tracing::warn!(step, reason = %reason, "suffix distill early stopping triggered");
+                        early_stopped = true;
                         break;
                     }
                 }
@@ -425,7 +478,44 @@ pub(super) fn run(
         held_out = ?after[1],
         "scores after training"
     );
-    let final_train_ce = history.last().map(|&l| f64::from(l));
+
+    // Feed the final `after` held-out score into EvalTracker + --save-best without double-scoring
+    // or creating a redundant `step-N/adapter` when training finished planned_steps cleanly.
+    if !early_stopped && steps_completed > 0 && eval_score_every > 0 && held_answer_count > 0 {
+        if let Some(held_exact) = after[1].first() {
+            let train_ce = if !window_answer_ce.is_empty() {
+                window_answer_ce.iter().sum::<f64>() / window_answer_ce.len() as f64
+            } else if !window_loss.is_empty() {
+                window_loss.iter().sum::<f64>() / window_loss.len() as f64
+            } else {
+                history.last().map(|&l| f64::from(l)).unwrap_or(0.0)
+            };
+            window_answer_ce.clear();
+            window_loss.clear();
+            let _ = record_held_eval(
+                &client,
+                cfg,
+                &mut tracker,
+                &best_dir,
+                &mut saved_best,
+                steps_completed,
+                train_ce,
+                held_exact,
+            )?;
+        }
+    }
+
+    let final_train_ce = if !window_answer_ce.is_empty() {
+        Some(window_answer_ce.iter().sum::<f64>() / window_answer_ce.len() as f64)
+    } else if !window_loss.is_empty() {
+        Some(window_loss.iter().sum::<f64>() / window_loss.len() as f64)
+    } else {
+        tracker
+            .eval_history()
+            .last()
+            .map(|e| e.train_ce)
+            .or_else(|| history.last().map(|&l| f64::from(l)))
+    };
     let mut summary = tracker.into_summary(steps_completed, final_train_ce);
     if summary.final_held_out_ce.is_none() {
         if let Some(held_exact) = after[1].first() {

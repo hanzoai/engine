@@ -2,10 +2,12 @@
 
 use hanzo_ml::{DType, Device, Tensor, D};
 use serde::{Deserialize, Serialize};
+use sha2::Digest;
 
 use super::TrainingClient;
 use crate::loss::{masked_kl_div_sum, masked_nll_sum};
 use crate::model::{LoraModel, UpperLayers};
+use crate::safeguards::{detect_bos_collapse_detailed, FirstTokenPred, DEFAULT_BOS_COLLAPSE_SHARE};
 use crate::suffix::{
     alike, batches_with_budget, relative_shift_cpu, token_budget, Held, DEFAULT_HEAD_CHUNK_TOKENS,
 };
@@ -76,7 +78,7 @@ impl SuffixRow {
 }
 
 /// Teacher-forced score of the rows that carry an answer.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct SuffixScore {
     pub rows: usize,
     /// Rows whose every token is the first choice, so greedy decoding gives the answer word for word.
@@ -86,6 +88,15 @@ pub struct SuffixScore {
     pub ce: f64,
     /// Norm of the change of the state that enters the trained layers, relative to the exact state.
     pub state_shift: f64,
+    /// Fraction of answer rows sharing the most common greedy first token.
+    #[serde(default)]
+    pub bos_top_token_share: f64,
+    /// True when greedy first tokens collapsed onto a repeated junk/EOS/special token.
+    #[serde(default)]
+    pub bos_collapse_detected: bool,
+    /// Decoded text of the most common greedy first token (when rows > 0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bos_top_token: Option<String>,
 }
 
 impl TrainingClient {
@@ -314,6 +325,16 @@ impl TrainingClient {
         let ce = (ce_sum_f64 / answered_n) as f32;
         let kl = (kl_sum_f64 / held_n) as f32;
         let loss = ce * ce_weight as f32 + kl * kl_weight as f32;
+        self.loss_curve.push(loss);
+        self.batches_seen += 1;
+        for row in batch {
+            self.batch_hasher.update((row.start as u64).to_be_bytes());
+            self.batch_hasher
+                .update((row.targets.len() as u64).to_be_bytes());
+            for &tgt in &row.targets {
+                self.batch_hasher.update(tgt.to_be_bytes());
+            }
+        }
         Ok(ForwardBackwardOutput {
             loss,
             num_tokens: answered + held,
@@ -364,10 +385,13 @@ impl TrainingClient {
         let lengths: Vec<usize> = rows.iter().map(|r| r.start + r.targets.len()).collect();
         let budget = token_budget(&self.device);
         let metal = self.is_metal();
+        let mut first_preds: Vec<FirstTokenPred> = Vec::with_capacity(rows.len());
+        let mut first_targets: Vec<u32> = Vec::with_capacity(rows.len());
         for batch_indices in batches_with_budget(&lengths, budget) {
             let batch: Vec<&SuffixRow> = batch_indices.into_iter().map(|i| rows[i]).collect();
             let mut row_ce = vec![0.0f64; batch.len()];
             let mut row_hits = vec![0usize; batch.len()];
+            let mut row_first_pred: Vec<Option<u32>> = vec![None; batch.len()];
             {
                 let states_dev: Vec<Tensor> = batch
                     .iter()
@@ -389,8 +413,11 @@ impl TrainingClient {
                         )?;
                         let ones = Tensor::ones(len, DType::F32, &self.device)?;
                         let nll = masked_nll_sum(logits, &targets, &ones)?;
-                        let right = logits
-                            .argmax(D::Minus1)?
+                        let preds = logits.argmax(D::Minus1)?;
+                        if offset == 0 && len > 0 {
+                            row_first_pred[i] = Some(preds.get(0)?.to_scalar::<u32>()?);
+                        }
+                        let right = preds
                             .eq(&targets)?
                             .to_dtype(DType::F32)?
                             .sum_all()?;
@@ -405,7 +432,12 @@ impl TrainingClient {
             if metal {
                 self.device.synchronize()?;
             }
-            for ((row, &r_ce), &r_hits) in batch.iter().zip(&row_ce).zip(&row_hits) {
+            for (((row, &r_ce), &r_hits), first_pred) in batch
+                .iter()
+                .zip(&row_ce)
+                .zip(&row_hits)
+                .zip(row_first_pred)
+            {
                 let n = row.targets.len();
                 ce += r_ce;
                 hits += r_hits;
@@ -413,11 +445,25 @@ impl TrainingClient {
                 out.exact_rows += usize::from(r_hits == n);
                 out.tokens += n;
                 shift += if exact { 0.0 } else { row.shift };
+                if let (Some(fp), Some(&ft)) = (first_pred, row.targets.first()) {
+                    first_preds.push(self.classify_first_token(fp));
+                    first_targets.push(ft);
+                }
             }
         }
         out.top1_rate = hits as f64 / out.tokens.max(1) as f64;
         out.ce = ce / out.tokens.max(1) as f64;
         out.state_shift = shift / out.rows.max(1) as f64;
+        if !first_preds.is_empty() {
+            let bos = detect_bos_collapse_detailed(
+                &first_preds,
+                Some(&first_targets),
+                DEFAULT_BOS_COLLAPSE_SHARE,
+            );
+            out.bos_top_token_share = bos.bos_top_token_share;
+            out.bos_collapse_detected = bos.bos_collapse_detected;
+            out.bos_top_token = bos.top_token_text;
+        }
         Ok(out)
     }
 }
@@ -772,5 +818,30 @@ mod tests {
             .filter(|v| grads.get(v.as_tensor()).is_some())
             .count();
         assert!(non_zero >= 4, "active row must still produce gradients");
+    }
+
+    #[test]
+    fn suffix_forward_backward_updates_batch_hasher_and_loss_curve() {
+        let mut client = initialized_client(Some(1));
+        let data = vec![(make_datum(3, 5, 1), Aim::Answer)];
+        let rows = client.suffix_rows(&data, None).unwrap();
+        let upper = client.upper_layers().unwrap();
+        let refs: Vec<&SuffixRow> = rows.iter().collect();
+
+        assert!(client.effective_dataset_sha256().is_none());
+        assert!(client.loss_curve().is_empty());
+
+        let out = client
+            .forward_backward_suffix_chunked(&upper, true, &refs, 1.0, 0.0, 1.0, 4)
+            .unwrap();
+        assert_eq!(client.loss_curve(), &[out.loss]);
+        let sha = client
+            .effective_dataset_sha256()
+            .expect("batch_hasher must produce dataset digest");
+        assert_eq!(sha.len(), 64);
+        assert_ne!(
+            sha, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "batch_hasher must not hash empty bytes"
+        );
     }
 }
