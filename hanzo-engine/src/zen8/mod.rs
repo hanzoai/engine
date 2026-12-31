@@ -10,6 +10,7 @@ pub mod gdn_hook;
 pub mod nano;
 pub mod slots;
 pub mod ttt_e2e;
+pub use zen8_witness as witness;
 
 use std::sync::{OnceLock, RwLock};
 
@@ -36,6 +37,19 @@ pub use slots::{
 pub use ttt_e2e::{
     KaiEntropyGateDecision, TttE2eAdaptReport, TttE2eConfig, TttE2eFastWeights, TttE2eGradients,
     TttE2eSnapshot,
+};
+pub use zen8_witness::{
+    compute_cayley_dickson_degeneracy, decode_v1, decode_v2, encode_v1, map_v1_entries,
+    map_v2_entries, migrate_plebank_v1_to_v2, octonion_mul, sedenion_mul,
+    BackTranslationProvenance, BitDeltaSlice, Cl41GradeEnergies, DegeneracyGate,
+    DegeneracyGateConfig, DegeneracyReason, DegeneracyVerdict, EpistemicBitDeltaRegistry,
+    EpistemicOverlay, EpistemicPersona, EpistemicRegistrySnapshot, ExecutionTrack,
+    MappedWitnessedPleBank, MigrationProvenance, MlDsa65Envelope, OffShellResidualWitness,
+    PleBankV1Artifact, PleBankV2Artifact, QuantizationFormat, SemanticBankEntry, SemanticPayload,
+    SubstrateVersion, WitnessError, WitnessedPleBankHeader, MAX_WITNESSED_HEADER_BYTES,
+    MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SIGNATURE_BYTES, MLDSA65_WITNESS_DOMAIN,
+    SHARED_MOE_EXPERT_END_LAYER, SHARED_MOE_EXPERT_START_LAYER, WITNESSED_PLEBANK_MAGIC,
+    WITNESSED_PLEBANK_SCHEMA,
 };
 
 /// Master opt-in environment variable activating the Zen 8 runtime (`1` / `true`). Default OFF.

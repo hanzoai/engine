@@ -3431,6 +3431,7 @@ dependencies = [
  "hanzo-train",
  "hanzo-transformers",
  "hanzo-vision",
+ "hanzo-zen8-witness",
  "hashbrown 0.16.1",
  "hex",
  "hf-hub",
@@ -4110,6 +4111,21 @@ dependencies = [
  "hanzo-active-inference",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "hanzo-zen8-witness"
+version = "1.7.121"
+dependencies = [
+ "half",
+ "hex",
+ "memmap2",
+ "ml-dsa",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.18",
 ]
 
 [[package]]

@@ -1,0 +1,30 @@
+[package]
+name = "hanzo-zen8-witness"
+readme = "../README.md"
+authors = ["Hanzo AI"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Pure-Rust Zen 8 witnessed .plebank envelopes, hot-loadable EpistemicBitDelta overlays, pre-eval degeneracy gate, and zen7->zen8 natural-transformation migration."
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+license.workspace = true
+homepage.workspace = true
+
+[lib]
+name = "zen8_witness"
+path = "src/lib.rs"
+
+[dependencies]
+half.workspace = true
+hex.workspace = true
+memmap2.workspace = true
+ml-dsa.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

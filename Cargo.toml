@@ -25,6 +25,7 @@ members = [
     "hanzo-kv-fabric",
     "hanzo-receipt",
     "hanzo-wgpu",
+    "hanzo-zen8-witness",
 ]
 resolver = "2"
 
@@ -240,6 +241,7 @@ hanzo-code-exec = { version = "1.7.41", path = "hanzo-code-exec" }
 hanzo-train = { version = "1.7.51", path = "hanzo-train" }
 hanzo-tokenizer = { version = "1.7.41", path = "hanzo-tokenizer" }
 hanzo-kv-fabric = { version = "1.7.41", path = "hanzo-kv-fabric" }
+hanzo-zen8-witness = { version = "1.7.41", path = "hanzo-zen8-witness" }
 hanzo-zap = { version = "0.2.1" }
 
 # Hanzo native-ML extension crates (federated training, quantization, zen5 inference)
