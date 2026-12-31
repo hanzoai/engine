@@ -73,6 +73,7 @@ pub enum ModelSelected {
     },
 
     /// Select a model for running via auto loader
+    #[serde(alias = "Auto", alias = "auto")]
     Run {
         /// Model ID to load from. May be a HF hub repo or a local path.
         #[arg(short, long)]
@@ -80,70 +81,86 @@ pub enum ModelSelected {
 
         /// Path to local tokenizer.json file. If specified, it is used over any remote file.
         #[arg(short, long)]
+        #[serde(default)]
         tokenizer_json: Option<String>,
 
         /// Model data type. Defaults to `auto`.
         #[arg(short, long, default_value_t = ModelDType::Auto, value_parser = parse_model_dtype)]
+        #[serde(default = "default_model_dtype")]
         dtype: ModelDType,
 
         /// Path to a topology YAML file.
         #[arg(long)]
+        #[serde(default)]
         topology: Option<String>,
 
         /// ISQ organization: `default` or `moqe`.
         #[arg(short, long)]
+        #[serde(default)]
         organization: Option<IsqOrganization>,
 
         /// UQFF path to write to.
         #[arg(short, long)]
+        #[serde(default)]
         write_uqff: Option<PathBuf>,
 
         /// UQFF path to load from. If provided, this takes precedence over applying ISQ. Specify multiple files using a semicolon delimiter (;).
         #[arg(short, long)]
+        #[serde(default)]
         from_uqff: Option<String>,
 
         /// .imatrix file to enhance GGUF quantizations with.
         #[arg(short, long)]
+        #[serde(default)]
         imatrix: Option<PathBuf>,
 
         /// Generate and utilize an imatrix to enhance GGUF quantizations.
         #[arg(short, long)]
+        #[serde(default)]
         calibration_file: Option<PathBuf>,
 
         /// Automatically resize and pad images to this maximum edge length. Aspect ratio is preserved.
         /// Only supported on specific multimodal models.
         #[arg(short = 'e', long)]
+        #[serde(default)]
         max_edge: Option<u32>,
 
         /// Maximum prompt sequence length to expect for this model. This affects automatic device mapping but is not a hard limit.
         #[arg(long, default_value_t = AutoDeviceMapParams::DEFAULT_MAX_SEQ_LEN)]
+        #[serde(default = "default_max_seq_len")]
         max_seq_len: usize,
 
         /// Maximum prompt batch size to expect for this model. This affects automatic device mapping but is not a hard limit.
         #[arg(long, default_value_t = AutoDeviceMapParams::DEFAULT_MAX_BATCH_SIZE)]
+        #[serde(default = "default_max_batch_size")]
         max_batch_size: usize,
 
         /// Maximum prompt number of images to expect for this model. This affects automatic device mapping but is not a hard limit.
         /// Only supported on specific multimodal models.
         #[arg(long)]
+        #[serde(default)]
         max_num_images: Option<usize>,
 
         /// Maximum expected image size will have this edge length on both edges.
         /// This affects automatic device mapping but is not a hard limit.
         /// Only supported on specific multimodal models.
         #[arg(long)]
+        #[serde(default)]
         max_image_length: Option<usize>,
 
         /// Cache path for Hugging Face models downloaded locally.
         #[arg(long)]
+        #[serde(default)]
         hf_cache_path: Option<PathBuf>,
 
         /// Path to local Matryoshka Transformer configuration CSV file
         #[arg(long)]
+        #[serde(default)]
         matformer_config_path: Option<PathBuf>,
 
         /// Name of the Matryoshka Transformer slice to use
         #[arg(long)]
+        #[serde(default)]
         matformer_slice_name: Option<String>,
     },
 

@@ -2969,4 +2969,207 @@ mod switch_linear_multi_model_tests {
             other => panic!("expected ModelSelected::GGUF for .gguf path, got {other:?}"),
         }
     }
+
+    #[test]
+    fn zen_stack_multi_model_preserves_auto_vision_hoists_drafter_and_shares_one_ple_bank() {
+        use crate::ple_adapters::{PleBankConfig, PleBankMountMap, PleBankRuntime};
+
+        // 1. Parse and validate the shipped examples/zen-stack.json.
+        let stack_path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/zen-stack.json");
+        let stack_raw = std::fs::read_to_string(&stack_path).expect("read zen-stack.json");
+        let stack = parse_multi_model_config_json(&stack_raw)
+            .expect("examples/zen-stack.json must parse and pass DAG validation");
+        assert_eq!(stack.models.len(), 4);
+
+        // 2. Verify vision-preserving Auto/Run (or MultimodalPlain) loading on the Nano & Zen8
+        //    entries (never text-only Plain, which would strip the vision tower).
+        for id in ["zen6-nano-0.8b", "zen8-nano-4b", "zen8"] {
+            let entry = stack
+                .models
+                .iter()
+                .find(|m| m.model_id == id)
+                .unwrap_or_else(|| panic!("missing model '{id}' in examples/zen-stack.json"));
+            assert!(
+                matches!(
+                    entry.model,
+                    ModelSelected::Run { .. } | ModelSelected::MultimodalPlain { .. }
+                ),
+                "model '{id}' must use Auto/Run or MultimodalPlain to preserve vision, got {:?}",
+                entry.model
+            );
+        }
+
+        // 3. Reversing declaration order still hoists the shared drafter (zen6-nano-0.8b) before
+        //    its targets (zen7-35b-a3b and zen8).
+        let mut reversed = stack.models.clone();
+        reversed.reverse();
+        let ordered = order_models_for_load(reversed).expect("topological order must succeed");
+        let pos = |id: &str| {
+            ordered
+                .iter()
+                .position(|m| m.model_id == id)
+                .unwrap_or_else(|| panic!("missing '{id}' in ordered models"))
+        };
+        assert!(
+            pos("zen6-nano-0.8b") < pos("zen7-35b-a3b"),
+            "shared drafter must load before zen7 teacher"
+        );
+        assert!(
+            pos("zen6-nano-0.8b") < pos("zen8"),
+            "shared drafter must load before zen8"
+        );
+
+        // 4. Shared drafter gets None PA config while non-drafter models retain PagedAttention.
+        let shared_drafters = collect_shared_drafter_ids(&ordered);
+        assert!(shared_drafters.contains("zen6-nano-0.8b"));
+        let base_pa = Some(
+            PagedAttentionConfig::new(
+                Some(32),
+                MemoryGpuConfig::ContextSize(4096),
+                PagedCacheType::Auto,
+            )
+            .expect("build PagedAttentionConfig"),
+        );
+        for m in &ordered {
+            let resolved = cache_config_for_model(m, &shared_drafters, base_pa);
+            if m.model_id == "zen6-nano-0.8b" {
+                assert!(resolved.is_none(), "shared drafter must run without PA");
+            } else {
+                assert!(resolved.is_some(), "target '{}' must keep PA", m.model_id);
+            }
+        }
+
+        // 5. Mount ONE shared zero-copy Arc<PleBankRuntime> (0 B VRAM) across all 4 models.
+        let ple_file = tempfile::NamedTempFile::new().expect("temp plebank");
+        std::fs::write(
+            ple_file.path(),
+            r#"{"entries":[{"id":"z8-seed","text":"zen8-nano preserves vision on zoo.network","tags":["zen8","nano"]}]}"#,
+        )
+        .expect("write plebank fixture");
+        let ple_spec = stack.ple_bank.expect("ple_bank present in zen-stack.json");
+        let ple_cfg = PleBankConfig::new(ple_file.path())
+            .with_inject_context(ple_spec.inject_context)
+            .with_top_k(ple_spec.top_k)
+            .with_min_score(ple_spec.min_score);
+        let shared_ple = PleBankRuntime::open(ple_cfg).expect("open shared PleBankRuntime");
+        assert_eq!(shared_ple.vram_bytes(), 0);
+
+        let model_ids: Vec<String> = ordered.iter().map(|m| m.model_id.clone()).collect();
+        let mounts = PleBankMountMap::mount_for_models(Arc::clone(&shared_ple), &model_ids);
+        assert_eq!(mounts.models().len(), 4);
+        for id in &model_ids {
+            let bound = mounts
+                .get(id)
+                .unwrap_or_else(|| panic!("model '{id}' missing shared PleBankRuntime"));
+            assert!(
+                Arc::ptr_eq(&shared_ple, &bound),
+                "model '{id}' must share the exact same Arc<PleBankRuntime> (zero duplicate mmap)"
+            );
+            assert_eq!(bound.vram_bytes(), 0);
+        }
+        let status = shared_ple.status(&model_ids);
+        assert!(status.mounted && status.shared);
+        assert_eq!(status.vram_bytes, 0);
+        assert_eq!(status.models.len(), 4);
+    }
+
+    #[test]
+    fn multi_model_quad_vision_nano_plus_zen7_plus_zen8_nano_stack_hoists_drafter_and_shares_ple()
+    {
+        use crate::ple_adapters::{PleBankConfig, PleBankMountMap, PleBankRuntime};
+        use hanzo_engine::{
+            seed_nano_config, verify_seeded_nano_config, NanoScale, NanoSeedConfig,
+            ZOO_OPEN_NETWORK,
+        };
+
+        // Seed a certified BF16 zen6-nano-4b config with vision intact into zen8-nano-4b.
+        let base_nano_4b = serde_json::json!({
+            "architectures": ["Qwen3_5ForConditionalGeneration"],
+            "vision_config": {"depth": 27, "hidden_size": 1152, "patch_size": 16},
+            "text_config": {"num_hidden_layers": 32, "hidden_size": 2560}
+        });
+        let seeded = seed_nano_config(&base_nano_4b, &NanoSeedConfig::for_scale(NanoScale::Nano4B))
+            .expect("seed zen8-nano-4b");
+        verify_seeded_nano_config(&base_nano_4b, &seeded).expect("verify seeded zen8-nano-4b");
+        assert!(seeded.manifest.vision_preserved);
+        assert_eq!(seeded.manifest.open_network, ZOO_OPEN_NETWORK);
+
+        // Declare all 4 models with the shared drafter listed LAST so topological hoisting is proven:
+        // zen8-nano-4b + zen7-35b-a3b (teacher) + zen6-nano-4b + zen6-nano-0.8b (shared drafter).
+        let quad_json = r#"{
+            "ple_bank": {
+                "path": "/data/ple/zen-shared.plebank",
+                "inject_context": true,
+                "top_k": 4,
+                "min_score": 0.25
+            },
+            "default_model_id": "zen7-35b-a3b",
+            "models": [
+                {
+                    "model_id": "zen8-nano-4b",
+                    "model": { "Auto": { "model_id": "/data/models/zen8-nano-4b" } },
+                    "draft_model_id": "zen6-nano-0.8b",
+                    "draft_gamma": 5
+                },
+                {
+                    "model_id": "zen7-35b-a3b",
+                    "model": {
+                        "Gguf": {
+                            "tok_model_id": "/data/models/zen7-35b-a3b",
+                            "quantized_model_id": "/data/models/zen7-35b-a3b",
+                            "quantized_filename": "Zen7-35B-A3B-Q4_K_M.gguf"
+                        }
+                    },
+                    "draft_model_id": "zen6-nano-0.8b",
+                    "draft_gamma": 5
+                },
+                {
+                    "model_id": "zen6-nano-4b",
+                    "model": { "Auto": { "model_id": "/data/models/zen6-nano-4b" } }
+                },
+                {
+                    "model_id": "zen6-nano-0.8b",
+                    "model": { "Auto": { "model_id": "/data/models/zen6-nano-0.8b" } }
+                }
+            ]
+        }"#;
+
+        let parsed = parse_multi_model_config_json(quad_json).expect("quad stack parses cleanly");
+        let ordered = order_models_for_load(parsed.models).expect("quad stack orders cleanly");
+        let ordered_ids: Vec<&str> = ordered.iter().map(|m| m.model_id.as_str()).collect();
+        let drafter_pos = ordered_ids
+            .iter()
+            .position(|&id| id == "zen6-nano-0.8b")
+            .unwrap();
+        let teacher_pos = ordered_ids
+            .iter()
+            .position(|&id| id == "zen7-35b-a3b")
+            .unwrap();
+        let zen8_nano_pos = ordered_ids
+            .iter()
+            .position(|&id| id == "zen8-nano-4b")
+            .unwrap();
+        assert!(drafter_pos < teacher_pos);
+        assert!(drafter_pos < zen8_nano_pos);
+
+        // Verify all three Nano entries use Auto/Run to preserve multimodal vision.
+        for m in &ordered {
+            if m.model_id != "zen7-35b-a3b" {
+                assert!(matches!(m.model, ModelSelected::Run { .. }));
+            }
+        }
+
+        // Mount ONE shared Arc<PleBankRuntime> across all 4 models (0 B VRAM).
+        let ple_file = tempfile::NamedTempFile::new().expect("temp plebank");
+        std::fs::write(ple_file.path(), b"PLE-QUAD-RAW-TABLE").expect("write raw plebank");
+        let shared = PleBankRuntime::open(PleBankConfig::new(ple_file.path())).unwrap();
+        let ids: Vec<String> = ordered.iter().map(|m| m.model_id.clone()).collect();
+        let mounts = PleBankMountMap::mount_for_models(Arc::clone(&shared), &ids);
+        for id in &ids {
+            let m = mounts.get(id).unwrap();
+            assert!(Arc::ptr_eq(&shared, &m));
+            assert_eq!(m.vram_bytes(), 0);
+        }
+    }
 }

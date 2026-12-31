@@ -7,6 +7,7 @@
 
 pub mod deltaproduct;
 pub mod gdn_hook;
+pub mod nano;
 pub mod slots;
 pub mod ttt_e2e;
 
@@ -22,6 +23,12 @@ pub use deltaproduct::{
     DeltaProductWrite,
 };
 pub use gdn_hook::{Zen8GdnForwardHook, Zen8GdnHookSnapshot, Zen8GdnLayerReport};
+pub use nano::{
+    canonical_json_sha256, seed_nano_config, verify_seeded_nano_config, FederatedRoundManifest,
+    FederatedSeedConfig, NanoLoopSpec, NanoScale, NanoSeedConfig, SeededNanoConfig,
+    CERTIFIED_BACKBONE_DTYPE, DEFAULT_LOOP_WEIGHTS_FILE, VISION_ARCHITECTURES,
+    ZEN8_NANO_SCHEMA_VERSION, ZOO_OPEN_NETWORK,
+};
 pub use slots::{
     attach_slots, embed_rms, overwrite_slot, permute_slots, project_slot, swap_into_sequence,
     swap_slots, ReusePlan, Slot, SlotConfig, SlotLayout, SlotMode, MAX_SLOTS,

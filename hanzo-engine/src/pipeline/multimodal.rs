@@ -133,6 +133,8 @@ pub struct MultimodalPipeline {
     imatrix: Option<PathBuf>,
     /// The speculative proposer attached at load.
     drafter: Option<crate::speculative::SpeculativeAttachInfo>,
+    /// Pipeline-level speculative proposer (e.g. classic `DraftModelProposer`).
+    draft_proposer: Option<Box<dyn crate::speculative::SpeculativeProposer + Send + Sync>>,
     forward_telemetry: crate::pipeline::AtomicForwardStepTelemetry,
 }
 
@@ -1092,6 +1094,7 @@ impl Loader for MultimodalLoader {
             mapper: pipeline_mapper,
             imatrix: self.config.imatrix.clone(),
             drafter: None,
+            draft_proposer: None,
             forward_telemetry: crate::pipeline::AtomicForwardStepTelemetry::default(),
         })))
     }
@@ -1266,17 +1269,25 @@ impl MetadataMixin for MultimodalPipeline {
 
 impl crate::speculative::driver::SpeculativePipelineExt for MultimodalPipeline {
     fn has_speculative_proposer(&self) -> bool {
-        self.model.has_speculative_proposer()
+        self.draft_proposer.is_some() || self.model.has_speculative_proposer()
     }
 
     fn speculative_proposal_len(&self) -> Option<usize> {
-        self.model.speculative_proposal_len()
+        match self.draft_proposer.as_ref() {
+            Some(proposer) => Some(proposer.proposal_len()),
+            None => self.model.speculative_proposal_len(),
+        }
     }
 
     fn speculative_target_hiddens(
         &self,
         rows: &[(usize, usize)],
     ) -> hanzo_ml::Result<Option<Tensor>> {
+        if let Some(proposer) = self.draft_proposer.as_ref() {
+            if !proposer.needs_target_hiddens() || rows.is_empty() {
+                return Ok(None);
+            }
+        }
         self.model.speculative_target_hiddens(rows)
     }
 
@@ -1291,6 +1302,9 @@ impl crate::speculative::driver::SpeculativePipelineExt for MultimodalPipeline {
         &mut self,
         ctx: crate::speculative::SpeculativeProposeBatchCtx<'_>,
     ) -> hanzo_ml::Result<Option<crate::speculative::SpeculativeProposalBatch>> {
+        if let Some(proposer) = self.draft_proposer.as_mut() {
+            return Ok(Some(proposer.propose(ctx, None)?));
+        }
         self.model.speculative_propose(ctx)
     }
 
@@ -1327,7 +1341,7 @@ impl MultimodalPipeline {
         if !cuda_decode_graphs_enabled() || !self.model.supports_cuda_decode_graphs() {
             return Ok(None);
         }
-        if self.model.has_speculative_proposer() {
+        if self.draft_proposer.is_some() || self.model.has_speculative_proposer() {
             return Ok(None);
         }
         let Some((kv_cache, metadata)) = paged_attn_meta else {
@@ -1476,6 +1490,47 @@ impl MultimodalPipeline {
     }
 }
 
+/// Resolve either native `vision_models::ModelInputs` or text-only
+/// `text_models_inputs_processor::ModelInputs` (passed by `DraftModelProposer::forward` when a
+/// multimodal model serves as a shared speculative drafter) without panicking.
+fn resolve_multimodal_forward_inputs(
+    inputs: Box<dyn Any>,
+    model: &(dyn MultimodalModel + Send + Sync),
+) -> hanzo_ml::Result<ModelInputs> {
+    match inputs.downcast::<ModelInputs>() {
+        Ok(vision_inputs) => Ok(*vision_inputs),
+        Err(inputs) => match inputs
+            .downcast::<crate::pipeline::text_models_inputs_processor::ModelInputs>()
+        {
+            Ok(text_inputs) => {
+                let crate::pipeline::text_models_inputs_processor::ModelInputs {
+                    input_ids,
+                    seqlen_offsets,
+                    context_lens,
+                    position_ids,
+                    paged_attn_meta,
+                    flash_meta,
+                    ..
+                } = *text_inputs;
+                let model_specific_args = model.default_model_specific_args(&input_ids);
+                Ok(ModelInputs {
+                    input_ids,
+                    seqlen_offsets,
+                    context_lens,
+                    position_ids,
+                    pixel_values: None,
+                    model_specific_args,
+                    paged_attn_meta,
+                    flash_meta,
+                })
+            }
+            Err(_) => hanzo_ml::bail!(
+                "MultimodalPipeline::forward_inputs: unsupported input type (expected vision_models::ModelInputs or text_models_inputs_processor::ModelInputs)"
+            ),
+        },
+    }
+}
+
 #[async_trait::async_trait]
 impl Pipeline for MultimodalPipeline {
     fn forward_inputs(
@@ -1492,7 +1547,7 @@ impl Pipeline for MultimodalPipeline {
             model_specific_args,
             paged_attn_meta,
             flash_meta,
-        } = *inputs.downcast::<ModelInputs>().expect("Downcast failed.");
+        } = resolve_multimodal_forward_inputs(inputs, &*self.model)?;
         let metadata = self.get_metadata();
         let paged_attn_meta = match (&metadata.cache_engine, &paged_attn_meta) {
             (Some(engine), Some(meta)) => Some((engine.get_kv_cache().clone(), meta)),
@@ -1635,6 +1690,30 @@ impl Pipeline for MultimodalPipeline {
                 "MTP speculative decoding currently requires PagedAttention for this pipeline."
             );
         }
+        if let crate::speculative::SpeculativeConfig::DraftModel { draft, gamma } = config {
+            {
+                let target_tok = self.tokenizer().ok_or_else(|| {
+                    hanzo_ml::Error::msg(
+                        "target pipeline has no tokenizer for speculative decoding",
+                    )
+                })?;
+                let draft_guard = crate::speculative::lock_draft_pipeline(&draft)?;
+                let draft_tok = draft_guard.tokenizer().ok_or_else(|| {
+                    hanzo_ml::Error::msg("draft pipeline has no tokenizer for speculative decoding")
+                })?;
+                if target_tok.get_vocab(true) != draft_tok.get_vocab(true) {
+                    hanzo_ml::bail!(
+                        "target and draft tokenizer vocabularies differ; classic speculative decoding requires identical tokenizers."
+                    );
+                }
+            }
+            let proposer = crate::speculative::DraftModelProposer::new(draft, gamma)?;
+            let info = crate::speculative::SpeculativeAttachInfo::draft_model(gamma);
+            crate::speculative::logging::log_attach(&info);
+            self.drafter = Some(info);
+            self.draft_proposer = Some(Box::new(proposer));
+            return Ok(());
+        }
         if let Some(info) = self.model.attach_speculative(config)? {
             self.model.log_speculative_attach(&info);
             self.drafter = Some(info);
@@ -1650,6 +1729,12 @@ impl Pipeline for MultimodalPipeline {
         self.forward_telemetry.take()
     }
 
+    fn retain_speculative_seqs(&mut self, live: &[usize]) {
+        if let Some(proposer) = self.draft_proposer.as_mut() {
+            proposer.retain_seqs(live);
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn try_sample_speculative_causal_gen(
         &mut self,
@@ -1660,7 +1745,8 @@ impl Pipeline for MultimodalPipeline {
         rng: Arc<std::sync::Mutex<Isaac64Rng>>,
         metadata: Option<crate::pipeline::text_models_inputs_processor::PagedAttentionMeta>,
     ) -> hanzo_ml::Result<bool> {
-        if !self.model.has_speculative_proposer() {
+        use crate::speculative::driver::SpeculativePipelineExt;
+        if !self.has_speculative_proposer() {
             crate::speculative::driver::clear_staged_speculative_tokens(seqs);
             return Ok(false);
         }
@@ -1675,6 +1761,27 @@ impl Pipeline for MultimodalPipeline {
                 &metadata,
                 cache_engine,
                 self.cache(),
+            );
+            return crate::speculative::driver::try_sample_speculative_causal_gen(
+                self,
+                seqs,
+                logits,
+                prefix_cacher,
+                disable_eos_stop,
+                rng,
+                &cache,
+            )
+            .await;
+        }
+
+        let normal_cache = self
+            .cache()
+            .normal_arc()
+            .map(|arc| (arc, general_metadata.max_seq_len));
+        if let Some((cache_arc, max_seq_len)) = normal_cache {
+            let cache = crate::speculative::cache::NormalSpeculativeCacheAccess::new(
+                cache_arc,
+                max_seq_len,
             );
             return crate::speculative::driver::try_sample_speculative_causal_gen(
                 self,
@@ -1865,5 +1972,398 @@ impl AnyMoePipelineMixin for MultimodalPipeline {
     }
     fn amoe_supported(&self) -> bool {
         self.model.amoe_supported()
+    }
+}
+
+#[cfg(test)]
+mod speculative_multimodal_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+    use ahash::AHashMap;
+    use hanzo_ml::DType;
+    use hanzo_quant::QuantMethod;
+    use rand::SeedableRng;
+    use tokenizers::models::wordlevel::WordLevel;
+
+    use crate::amoe::AnyMoeBaseModelMixin;
+    use crate::device_map::DummyDeviceMapper;
+    use crate::kv_cache::NormalCache;
+    use crate::paged_attention::{KvCacheLayout, ModelConfigMetadata};
+    use crate::pipeline::isq::IsqModel;
+    use crate::pipeline::measured::Measured;
+    use crate::pipeline::text_models_inputs_processor::FlashParams;
+    use crate::pipeline::{
+        AdapterPaths, InputsProcessor, MessagesAction, Modalities, SupportedModality,
+    };
+    use crate::sequence::test_sequence;
+    use crate::speculative::driver::SpeculativePipelineExt;
+    use crate::speculative::{
+        SpeculativeAttachKind, SpeculativeConfig, SpeculativeKvCache, SpeculativeProposeBatchCtx,
+        SpeculativeTargetMixin,
+    };
+
+    const TEST_VOCAB: usize = 16;
+
+    #[derive(Debug)]
+    struct DefaultArgsMarker(usize);
+
+    struct MockMultimodalModel {
+        cache: EitherCache,
+        config: ModelConfigMetadata,
+        default_args_calls: Arc<AtomicUsize>,
+        forward_calls: Arc<AtomicUsize>,
+    }
+
+    impl MockMultimodalModel {
+        fn new() -> Self {
+            Self {
+                cache: EitherCache::Normal(NormalCache::new(1, 64)),
+                config: ModelConfigMetadata {
+                    max_seq_len: 64,
+                    num_layers: 1,
+                    hidden_size: 8,
+                    num_kv_heads: 1,
+                    num_attn_heads: 1,
+                    sliding_window: None,
+                    k_head_dim: 8,
+                    v_head_dim: 8,
+                    kv_cache_layout: KvCacheLayout::StandardNoFlashInfer,
+                },
+                default_args_calls: Arc::new(AtomicUsize::new(0)),
+                forward_calls: Arc::new(AtomicUsize::new(0)),
+            }
+        }
+    }
+
+    impl IsqModel for MockMultimodalModel {
+        fn get_layers(
+            &mut self,
+        ) -> (
+            Vec<(&mut Arc<dyn QuantMethod>, Option<usize>)>,
+            &dyn DeviceMapper,
+        ) {
+            unreachable!("not used in speculative multimodal unit tests")
+        }
+
+        fn residual_tensors(&self) -> Vec<(String, Tensor)> {
+            Vec::new()
+        }
+    }
+
+    impl AnyMoeBaseModelMixin for MockMultimodalModel {}
+    impl SpeculativeTargetMixin for MockMultimodalModel {}
+
+    impl MultimodalModel for MockMultimodalModel {
+        fn forward(
+            &self,
+            input_ids: &Tensor,
+            pixel_values: Option<Tensor>,
+            model_specific_args: Box<dyn Any>,
+            ctx: &mut ModelForwardContext<'_>,
+        ) -> hanzo_ml::Result<Tensor> {
+            self.forward_calls.fetch_add(1, AtomicOrdering::SeqCst);
+            assert!(
+                pixel_values.is_none(),
+                "text speculative forward must keep pixel_values = None"
+            );
+            let marker = model_specific_args
+                .downcast::<DefaultArgsMarker>()
+                .map_err(|_| hanzo_ml::Error::msg("missing DefaultArgsMarker"))?;
+            let seq_len = input_ids.dim(1)?;
+            assert_eq!(marker.0, seq_len);
+
+            // Advance the mock normal KV cache so DraftModelProposer tracks prefix offsets accurately.
+            if let EitherCache::Normal(ref nc) = self.cache {
+                let mut guard = nc.lock().unwrap();
+                if let Some(layer) = guard.0.first_mut() {
+                    let start = ctx.seqlen_offsets().first().copied().unwrap_or(0);
+                    let target_len = start + seq_len;
+                    if layer.current_seq_len() < target_len {
+                        let delta = target_len - layer.current_seq_len();
+                        let k = Tensor::zeros((1, 1, delta, 8), DType::F32, &Device::Cpu)?;
+                        let v = Tensor::zeros((1, 1, delta, 8), DType::F32, &Device::Cpu)?;
+                        let _ = layer.append(&k, &v)?;
+                    }
+                }
+            }
+
+            let tokens = input_ids.to_vec2::<u32>()?;
+            let last_tok = tokens[0].last().copied().unwrap_or(0) as usize;
+            let next_tok = (last_tok + 1) % TEST_VOCAB;
+            let mut row = vec![-1.0f32; TEST_VOCAB];
+            row[next_tok] = 10.0;
+            Tensor::from_vec(row, (1, 1, TEST_VOCAB), &Device::Cpu)
+        }
+
+        fn device(&self) -> &Device {
+            &Device::Cpu
+        }
+
+        fn cache(&self) -> &EitherCache {
+            &self.cache
+        }
+
+        fn cache_mut(&mut self) -> &mut EitherCache {
+            &mut self.cache
+        }
+
+        fn max_seq_len(&self) -> usize {
+            64
+        }
+
+        fn config(&self) -> &ModelConfigMetadata {
+            &self.config
+        }
+
+        fn default_model_specific_args(&self, input_ids: &Tensor) -> Box<dyn Any> {
+            self.default_args_calls.fetch_add(1, AtomicOrdering::SeqCst);
+            let seq_len = input_ids.dim(1).unwrap_or(0);
+            Box::new(DefaultArgsMarker(seq_len))
+        }
+    }
+
+    struct DummyProcessor;
+    impl Processor for DummyProcessor {
+        fn inputs_processor(&self) -> Arc<dyn InputsProcessor> {
+            Arc::new(crate::pipeline::text_models_inputs_processor::TextInputsProcessor)
+        }
+
+        fn get_special_tokens(&self) -> &[&'static str] {
+            &[]
+        }
+
+        fn template_action(&self) -> MessagesAction {
+            MessagesAction::Keep
+        }
+    }
+
+    struct DummyPrefixer;
+    impl MultimodalPromptPrefixer for DummyPrefixer {}
+
+    fn test_tokenizer(vocab_size: usize) -> Arc<Tokenizer> {
+        let mut vocab = AHashMap::with_capacity(vocab_size);
+        for i in 0..vocab_size {
+            vocab.insert(
+                format!("tok_{i}"),
+                u32::try_from(i).expect("small test vocab fits u32"),
+            );
+        }
+        let wl = WordLevel::builder()
+            .vocab(vocab)
+            .unk_token("tok_0".to_string())
+            .build()
+            .expect("build test WordLevel tokenizer");
+        Arc::new(Tokenizer::new(wl))
+    }
+
+    fn build_mock_multimodal_pipeline(
+        model_id: &str,
+        vocab_size: usize,
+    ) -> (MultimodalPipeline, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+        let dir = tempfile::tempdir().expect("tempdir for measured");
+        let write = |name: &str, data: &[u8]| {
+            let p = dir.path().join(name);
+            std::fs::write(&p, data).expect("write fixture file");
+            p
+        };
+        let paths = LocalModelPaths::new(
+            write("tokenizer.json", b"{}"),
+            write("config.json", b"{}"),
+            write("tokenizer_config.json", b"{}"),
+            vec![write("model.safetensors", b"weights")],
+            AdapterPaths::None,
+            None,
+            None,
+            None,
+            None,
+        );
+        let measured =
+            Measured::of(&paths, &[], None, None, Default::default()).expect("measured");
+        let model = MockMultimodalModel::new();
+        let default_args_calls = model.default_args_calls.clone();
+        let forward_calls = model.forward_calls.clone();
+
+        let pipe = MultimodalPipeline {
+            model: Box::new(model),
+            tokenizer: test_tokenizer(vocab_size),
+            chat_template: Arc::new(ChatTemplate::default()),
+            model_id: model_id.to_string(),
+            metadata: Arc::new(GeneralMetadata {
+                max_seq_len: 64,
+                llg_factory: None,
+                is_xlora: false,
+                num_hidden_layers: 1,
+                eos_tok: vec![],
+                kind: ModelKind::Normal,
+                no_kv_cache: false,
+                no_prefix_cache: true,
+                activation_dtype: DType::F32,
+                sliding_window: None,
+                cache_config: None,
+                cache_engine: None,
+                model_metadata: None,
+                modalities: Modalities {
+                    input: vec![SupportedModality::Text, SupportedModality::Vision],
+                    output: vec![SupportedModality::Text],
+                },
+                qsa_sliding_capable: false,
+            }),
+            measured,
+            processor: Arc::new(DummyProcessor),
+            preprocessor_config: Arc::new(PreProcessorConfig::default()),
+            topology: None,
+            silent: true,
+            prefixer: Arc::new(DummyPrefixer),
+            mapper: Box::new(DummyDeviceMapper {
+                nm_device: Device::Cpu,
+            }),
+            organization: IsqOrganization::Default,
+            #[cfg(feature = "cuda")]
+            cuda_decode_graph: StdMutex::new(MultimodalCudaDecodeGraphState::default()),
+            #[cfg(feature = "rocm")]
+            rocm_decode_graph: StdMutex::new(MultimodalRocmDecodeGraphState::default()),
+            #[cfg(feature = "metal")]
+            metal_decode_graph: StdMutex::new(MultimodalMetalDecodeGraphState::default()),
+            #[cfg(feature = "vulkan")]
+            vulkan_decode_graph: StdMutex::new(MultimodalVulkanDecodeGraphState::default()),
+            template_filename: None,
+            generation_config: None,
+            generation_defaults: None,
+            config: "{}".to_string(),
+            processor_filename: None,
+            preprocessor_filename: None,
+            imatrix: None,
+            drafter: None,
+            draft_proposer: None,
+            forward_telemetry: crate::pipeline::AtomicForwardStepTelemetry::default(),
+        };
+        (pipe, default_args_calls, forward_calls)
+    }
+
+    #[test]
+    fn multimodal_forward_inputs_accepts_text_and_vision_inputs_and_rejects_unknown_without_panic()
+    {
+        let (mut pipe, default_args_calls, forward_calls) =
+            build_mock_multimodal_pipeline("zen6-nano-0.8b", TEST_VOCAB);
+
+        // 1. Text ModelInputs (exact type passed by DraftModelProposer::forward) converts cleanly.
+        let text_ids = Tensor::from_slice(&[1u32, 2, 3], (1, 3), &Device::Cpu).unwrap();
+        let text_inputs = crate::pipeline::text_models_inputs_processor::ModelInputs {
+            input_ids: text_ids,
+            input_ids_full: None,
+            prior: vec![Vec::new()],
+            seqlen_offsets: vec![0],
+            seqlen_offsets_full: None,
+            context_lens: vec![(2, 1)],
+            position_ids: vec![3],
+            paged_attn_meta: None,
+            flash_meta: FlashParams::empty(true),
+            flash_meta_full: None,
+            memory_snapshots: Vec::new(),
+            memory_scopes: Vec::new(),
+            passes: Vec::new(),
+            adapter_skus: Vec::new(),
+            latent_edits: Vec::new(),
+            latent_edit_recorders: Vec::new(),
+        };
+        let res = pipe
+            .forward_inputs(Box::new(text_inputs), false)
+            .expect("text ModelInputs must succeed on MultimodalPipeline");
+        match res {
+            ForwardInputsResult::CausalGeneration { logits } => {
+                assert_eq!(logits.dims(), &[1, 1, TEST_VOCAB]);
+            }
+            other => panic!("expected CausalGeneration logits, got {other:?}"),
+        }
+        assert_eq!(default_args_calls.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(forward_calls.load(AtomicOrdering::SeqCst), 1);
+
+        // 2. Native vision_models::ModelInputs still passes directly without calling default_model_specific_args.
+        let vis_ids = Tensor::from_slice(&[4u32], (1, 1), &Device::Cpu).unwrap();
+        let vision_inputs = ModelInputs {
+            input_ids: vis_ids,
+            seqlen_offsets: vec![3],
+            context_lens: vec![(0, 1)],
+            position_ids: vec![4],
+            pixel_values: None,
+            model_specific_args: Box::new(DefaultArgsMarker(1)),
+            paged_attn_meta: None,
+            flash_meta: FlashParams::empty(true),
+        };
+        assert!(pipe.forward_inputs(Box::new(vision_inputs), false).is_ok());
+        assert_eq!(default_args_calls.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(forward_calls.load(AtomicOrdering::SeqCst), 2);
+
+        // 3. Unknown Box<dyn Any> returns Err without panicking.
+        let err = pipe
+            .forward_inputs(Box::new(42u64), false)
+            .expect_err("unknown input type must return Err instead of panicking");
+        assert!(err.to_string().contains("unsupported input type"), "{err}");
+    }
+
+    #[test]
+    fn multimodal_pipeline_attaches_draft_model_and_proposes_without_panic() {
+        let (draft_pipe, draft_default_args_calls, draft_forward_calls) =
+            build_mock_multimodal_pipeline("zen6-nano-0.8b", TEST_VOCAB);
+        let draft_arc: Arc<Mutex<dyn Pipeline + Send + Sync>> = Arc::new(Mutex::new(draft_pipe));
+
+        let (mut target_pipe, _, _) = build_mock_multimodal_pipeline("zen8-nano-4b", TEST_VOCAB);
+        assert!(!target_pipe.has_speculative_proposer());
+        assert!(target_pipe.drafter().is_none());
+
+        target_pipe
+            .attach_speculative(SpeculativeConfig::DraftModel {
+                draft: Arc::clone(&draft_arc),
+                gamma: 4,
+            })
+            .expect("DraftModel must attach cleanly to MultimodalPipeline");
+
+        assert!(target_pipe.has_speculative_proposer());
+        assert_eq!(target_pipe.speculative_proposal_len(), Some(4));
+        let info = target_pipe.drafter().expect("drafter metadata present");
+        assert!(matches!(
+            info.kind,
+            SpeculativeAttachKind::DraftModel { gamma: 4 }
+        ));
+
+        // Drive an actual speculative proposal step through DraftModelProposer -> MultimodalPipeline drafter.
+        let seq = test_sequence(vec![1u32, 2, 3, 4], None);
+        let sequences = [&seq];
+        let rng = Arc::new(std::sync::Mutex::new(Isaac64Rng::seed_from_u64(42)));
+        let batch = target_pipe
+            .speculative_propose(SpeculativeProposeBatchCtx {
+                sampled_tokens: &[4],
+                sampled_tokens_emitted: true,
+                seq_ids: &[0],
+                base_lens: &[3],
+                sequences: &sequences,
+                cache: SpeculativeKvCache::Normal,
+                target_hiddens: None,
+                target_hidden_layers: None,
+                rng,
+            })
+            .expect("speculative_propose must succeed")
+            .expect("DraftModel proposer must emit proposals");
+        assert_eq!(batch.proposals.len(), 1);
+        assert_eq!(batch.proposals[0].tokens, vec![5, 6, 7, 8]);
+        // 1 prompt prefill + gamma (4) draft forwards through MultimodalPipeline::forward_inputs.
+        assert_eq!(draft_default_args_calls.load(AtomicOrdering::SeqCst), 5);
+        assert_eq!(draft_forward_calls.load(AtomicOrdering::SeqCst), 5);
+
+        // Sequence cleanup forwards cleanly to the attached DraftModelProposer.
+        target_pipe.retain_speculative_seqs(&[]);
+
+        // Mismatched tokenizer vocabulary must fail closed.
+        let (bad_draft, _, _) = build_mock_multimodal_pipeline("wrong-tok", TEST_VOCAB + 4);
+        let bad_arc: Arc<Mutex<dyn Pipeline + Send + Sync>> = Arc::new(Mutex::new(bad_draft));
+        let (mut target_bad, _, _) = build_mock_multimodal_pipeline("zen8-nano-4b", TEST_VOCAB);
+        let err = target_bad
+            .attach_speculative(SpeculativeConfig::DraftModel {
+                draft: bad_arc,
+                gamma: 4,
+            })
+            .expect_err("mismatched tokenizer vocab must fail closed");
+        assert!(err.to_string().contains("vocabularies differ"), "{err}");
     }
 }
