@@ -6,6 +6,7 @@
 //! in isolation.
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
@@ -42,21 +43,73 @@ impl ModelInput {
     }
 }
 
+/// Ground-truth UI action target for verifiable GUI grounding / GRPO-RLVR training.
+/// Coordinates follow the normalized `[0, 1000]` screen space used across Qwen-VL / Zen VLM UI datasets.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct UiActionTarget {
+    /// Expected action verb: `"click"`, `"drag"`, `"type"`, or `"scroll"`.
+    pub action: String,
+    /// Target bounding box `[x1, y1, x2, y2]` in normalized `0..1000` coordinates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bbox: Option<[f32; 4]>,
+    /// Optional drag destination bounding box `[x1, y1, x2, y2]` in normalized `0..1000` coordinates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_bbox: Option<[f32; 4]>,
+    /// Optional expected text payload (for `"type"` actions or scroll direction).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_text: Option<String>,
+}
+
 /// One supervised training example. Mirrors Tinker's `Datum` with the two loss
 /// inputs it needs for supervised fine-tuning folded in:
 /// - `target_tokens[i]` is the next-token label for position `i`
 /// - `weights[i]` is the loss mask (0.0 = ignore, e.g. prompt; 1.0 = train, e.g. completion)
 ///
+/// Optionally carries multimodal vision/video patch grids (`[T, H, W]`), pre-encoded visual
+/// embeddings path, and verifiable GUI action ground truth (`ui_target`), all `#[serde(default)]`
+/// for full backwards compatibility with text-only serialized `Datum` JSON.
+///
 /// Invariant: `model_input.len() == target_tokens.len() == weights.len()`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct Datum {
     pub model_input: ModelInput,
     pub target_tokens: Vec<u32>,
     pub weights: Vec<f32>,
+    /// Optional `[T, H, W]` patch grids for `<|image_pad|>` spans.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub image_grids: Vec<[usize; 3]>,
+    /// Optional `[T, H, W]` patch grids for multi-frame `<|video_pad|>` spans.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub video_grids: Vec<[usize; 3]>,
+    /// Optional path to pre-encoded visual features (`.safetensors` BF16/F32 tensor).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "utoipa", schema(value_type = Option<String>))]
+    pub visual_embeds_path: Option<PathBuf>,
+    /// Optional verifiable UI grounding target for GRPO-RLVR training.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ui_target: Option<UiActionTarget>,
 }
 
 impl Datum {
+    /// Construct a text-only supervised training example.
+    pub fn new(model_input: ModelInput, target_tokens: Vec<u32>, weights: Vec<f32>) -> Self {
+        Self {
+            model_input,
+            target_tokens,
+            weights,
+            ..Self::default()
+        }
+    }
+
+    /// True if this example carries any image/video grids or external visual embeddings.
+    pub fn has_vision(&self) -> bool {
+        !self.image_grids.is_empty()
+            || !self.video_grids.is_empty()
+            || self.visual_embeds_path.is_some()
+    }
+
     /// Validate the length invariant; returns the shared sequence length.
     pub fn validate(&self) -> Result<usize, DatumError> {
         let n = self.model_input.len();
@@ -275,4 +328,37 @@ pub struct ForwardBackwardOutput {
     /// Number of supervised (mask=1) positions the loss averaged over.
     pub num_tokens: usize,
     pub metrics: BTreeMap<String, f32>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn datum_deserializes_legacy_text_json_and_roundtrips_multimodal_ui_fields() {
+        let legacy = r#"{"model_input":{"tokens":[1,2,3]},"target_tokens":[2,3,4],"weights":[0.0,1.0,1.0]}"#;
+        let parsed: Datum = serde_json::from_str(legacy).unwrap();
+        assert!(!parsed.has_vision());
+        assert!(parsed.ui_target.is_none());
+        assert_eq!(parsed.validate().unwrap(), 3);
+
+        let mm = Datum {
+            model_input: ModelInput::from_ints(vec![1, 248_056, 248_056, 5]),
+            target_tokens: vec![248_056, 248_056, 5, 2],
+            weights: vec![0.0, 0.0, 0.0, 1.0],
+            image_grids: vec![[1, 2, 4]],
+            video_grids: vec![],
+            visual_embeds_path: Some(PathBuf::from("/tmp/frame0.safetensors")),
+            ui_target: Some(UiActionTarget {
+                action: "click".into(),
+                bbox: Some([120.0, 240.0, 320.0, 310.0]),
+                end_bbox: None,
+                expected_text: None,
+            }),
+        };
+        let encoded = serde_json::to_string(&mm).unwrap();
+        let decoded: Datum = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, mm);
+        assert!(decoded.has_vision());
+    }
 }
