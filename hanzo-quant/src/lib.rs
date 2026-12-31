@@ -60,10 +60,18 @@ pub mod trellis;
 mod unquantized;
 mod utils;
 mod vector_fp8;
+pub mod vision_policy;
 pub mod vulkan;
 pub mod zen8_presets;
 
-pub use gguf_export::{export_gguf, GgufOutputType};
+pub use afq::export::{export_mlx_afq, MlxAfqExportConfig, MlxAfqExportError, MlxAfqExportReport};
+pub use gguf_export::{export_gguf, export_gguf_with_vision_policy, GgufOutputType};
+pub use vision_policy::{
+    config_has_vision, is_sensitive_vision_tensor, is_vision_tensor, is_vit_block_linear_weight,
+    preserve_multimodal_config, verify_checkpoint_vision_integrity, verify_vision_integrity,
+    VisionIntegrityError, VisionIntegrityReport, VisionTensorAction, VisionTensorPolicy,
+    PRESERVED_MULTIMODAL_CONFIG_KEYS, VISION_TENSOR_PREFIXES,
+};
 use gptq::gptq_linear;
 use lora::merge_lora_weights;
 use regex::Regex;

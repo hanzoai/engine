@@ -24,6 +24,7 @@ use serde::{Deserialize, Serialize};
 
 use super::block::{fp8_scale, global_scale, quantize_fp8, quantize_nvfp4};
 use crate::quantize::NVFP4_BLOCK;
+use crate::vision_policy::{is_unquantized_float_dtype, is_vision_tensor};
 
 const LAYERS: &str = "model.language_model.layers.";
 const NGRAM: &str = ".ple.ple_embedding.ngram_embedding.shard_";
@@ -74,6 +75,11 @@ enum Kind<'a> {
 }
 
 fn kind(name: &str) -> Kind<'_> {
+    // Vision tower and multimodal projector tensors are NEVER quantized or dropped in ModelOpt
+    // NVFP4 conversion — always preserve them verbatim in full source BF16/F16/F32 precision.
+    if is_vision_tensor(name) {
+        return Kind::Copy;
+    }
     let Some(rest) = name.strip_prefix(LAYERS) else {
         return Kind::Copy;
     };
@@ -240,8 +246,11 @@ pub fn convert_shard(
             Kind::Copy => plan.push(out(name.to_string(), t.dtype(), s)),
         }
     }
-    // Verify strict 1-to-1 unique tensor names inside the planned shard before writing.
+    // Verify strict 1-to-1 unique tensor names and 100% vision tensor preservation inside the
+    // planned shard before writing.
     let mut seen_plan: HashSet<&str> = HashSet::with_capacity(plan.len());
+    let in_visual_count = names.iter().filter(|n| is_vision_tensor(n)).count();
+    let mut out_visual_count = 0usize;
     for o in &plan {
         if !seen_plan.insert(o.name.as_str()) {
             return recipe(format!(
@@ -250,6 +259,25 @@ pub fn convert_shard(
                 o.name
             ));
         }
+        if is_vision_tensor(&o.name) {
+            if !is_unquantized_float_dtype(o.dtype) {
+                return recipe(format!(
+                    "{}: vision tensor `{}` must remain unquantized BF16/F16/F32, got {:?}",
+                    dst.display(),
+                    o.name,
+                    o.dtype
+                ));
+            }
+            out_visual_count += 1;
+        }
+    }
+    if out_visual_count != in_visual_count {
+        return recipe(format!(
+            "{}: vision tensor count mismatch in NVFP4 shard (input={}, output={})",
+            dst.display(),
+            in_visual_count,
+            out_visual_count
+        ));
     }
     let (head, _) = header(&plan)?;
 

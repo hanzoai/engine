@@ -144,6 +144,8 @@ pub enum Zen8TensorFormat {
     Q4K,
     /// GGML `Q8_0` (`34 B / 32 w = 8.50 bpw`).
     Q8_0,
+    /// Unquantized 16-bit BFloat16 (vision tower & sensitive multimodal weights).
+    Bf16,
     /// Unquantized 32-bit float (1-D norms, biases, small SSM scalars).
     F32,
     /// External SSD-`mmap` PLE table (`PLE-Q4_0.gguf` / `.plebank`, `0.0 GiB` GPU VRAM).
@@ -160,6 +162,7 @@ impl Zen8TensorFormat {
             Self::Q4_0 => (18, 32),
             Self::Q4K => (144, 256),
             Self::Q8_0 => (34, 32),
+            Self::Bf16 => (2, 1),
             Self::F32 => (4, 1),
             Self::ExternalPleQ4_0 => (18, 32),
         }
@@ -191,6 +194,7 @@ impl Zen8TensorFormat {
             Self::Q4_0 => "Q4_0",
             Self::Q4K => "Q4_K",
             Self::Q8_0 => "Q8_0",
+            Self::Bf16 => "BF16",
             Self::F32 => "F32",
             Self::ExternalPleQ4_0 => "PLE_Q4_0_MMAP",
         }
@@ -209,6 +213,7 @@ pub enum TensorQuantRole {
     TokenEmbedding,
     PerLayerEmbedding,
     NormOrBias,
+    VisionTower,
 }
 
 /// Memory residency placement for a tensor under a Zen 8 preset.
@@ -246,6 +251,15 @@ pub struct TensorQuantAssignment {
 /// safetensors naming (`model.language_model.layers.N.mlp.switch_mlp.*`, `mlp.experts.*`,
 /// `self_attn.*`, `linear_attn.*`, `shared_expert.*`, `embed_tokens`, `lm_head`, `ple.*`).
 pub fn classify_zen8_tensor(name: &str, preset: Zen8QuantPreset) -> TensorQuantAssignment {
+    // 0. Vision tower & multimodal projector tensors -> ALWAYS preserved unquantized in BF16.
+    if crate::vision_policy::is_vision_tensor(name) {
+        return TensorQuantAssignment {
+            role: TensorQuantRole::VisionTower,
+            format: Zen8TensorFormat::Bf16,
+            placement: TensorPlacement::GpuResident,
+        };
+    }
+
     let lower = name.to_ascii_lowercase();
 
     // 1. Per-Layer Embeddings (PLE) & .plebank -> strictly external SSD-mmap (0.0 GiB GPU VRAM).
@@ -749,6 +763,23 @@ mod tests {
                 let a = classify_zen8_tensor(name, preset);
                 assert_eq!(a.role, TensorQuantRole::NormOrBias, "name={name}");
                 assert_eq!(a.format, Zen8TensorFormat::F32, "name={name}");
+                assert_eq!(a.placement, TensorPlacement::GpuResident, "name={name}");
+            }
+
+            // Vision tower & multimodal projector tensors -> preserved unquantized BF16.
+            for name in [
+                "model.visual.patch_embed.proj.weight",
+                "model.visual.pos_embed.weight",
+                "model.visual.blocks.0.attn.qkv.weight",
+                "model.visual.merger.linear_fc1.weight",
+                "vision_tower.blocks.2.mlp.linear_fc1.weight",
+                "vision_model.embeddings.patch_embedding.weight",
+                "multi_modal_projector.linear_1.weight",
+                "mm_projector.0.weight",
+            ] {
+                let a = classify_zen8_tensor(name, preset);
+                assert_eq!(a.role, TensorQuantRole::VisionTower, "name={name}");
+                assert_eq!(a.format, Zen8TensorFormat::Bf16, "name={name}");
                 assert_eq!(a.placement, TensorPlacement::GpuResident, "name={name}");
             }
         }

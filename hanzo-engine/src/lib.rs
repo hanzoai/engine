@@ -376,11 +376,17 @@ pub use hanzo_llm_mcp::{
     McpClient, McpClientConfig, McpServerConfig, McpServerSource, McpToolInfo,
 };
 pub use hanzo_quant::{
-    classify_zen8_tensor, estimate_zen8_budget, estimate_zen8_budget_for_dims, export_gguf,
-    tq1_58, zen8_presets, BlockTq1_58, BlockTq1_58Super, GgufOutputType, IsqBits, IsqType,
-    Tq158Error, Zen8BudgetEstimate, Zen8ModelDims, Zen8QuantPreset, Zen8TensorFormat,
-    Zen8TensorPlacement, Zen8TensorQuantAssignment, Zen8TensorQuantRole, MULTI_LORA_DELIMITER,
-    ZEN8_4GB_VRAM_CEILING_BYTES, ZEN8_8GB_VRAM_CEILING_BYTES,
+    classify_zen8_tensor, config_has_vision, estimate_zen8_budget, estimate_zen8_budget_for_dims,
+    export_gguf, export_gguf_with_vision_policy, export_mlx_afq, is_sensitive_vision_tensor,
+    is_vision_tensor, is_vit_block_linear_weight, preserve_multimodal_config, tq1_58,
+    verify_checkpoint_vision_integrity, verify_vision_integrity, vision_policy, zen8_presets,
+    AfqBits, AfqGroupSize, BlockTq1_58, BlockTq1_58Super, GgufOutputType, IsqBits, IsqType,
+    MlxAfqExportConfig, MlxAfqExportError, MlxAfqExportReport, Tq158Error, VisionIntegrityError,
+    VisionIntegrityReport, VisionTensorAction, VisionTensorPolicy, Zen8BudgetEstimate,
+    Zen8ModelDims, Zen8QuantPreset, Zen8TensorFormat, Zen8TensorPlacement,
+    Zen8TensorQuantAssignment, Zen8TensorQuantRole, MULTI_LORA_DELIMITER,
+    PRESERVED_MULTIMODAL_CONFIG_KEYS, VISION_TENSOR_PREFIXES, ZEN8_4GB_VRAM_CEILING_BYTES,
+    ZEN8_8GB_VRAM_CEILING_BYTES,
 };
 pub use hanzo_sandbox::{NetworkMode, SandboxPolicy};
 

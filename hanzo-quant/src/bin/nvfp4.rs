@@ -7,10 +7,13 @@ use std::path::PathBuf;
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
-use hanzo_quant::modelopt::{
-    config::quant_configs,
-    convert::{convert_shard, table_scale, write_index, write_input_scales, InputScales},
-    parity::{expert_parity, table_parity},
+use hanzo_quant::{
+    modelopt::{
+        config::quant_configs,
+        convert::{convert_shard, table_scale, write_index, write_input_scales, InputScales},
+        parity::{expert_parity, table_parity},
+    },
+    preserve_multimodal_config, verify_checkpoint_vision_integrity, VisionTensorPolicy,
 };
 
 #[derive(Parser)]
@@ -91,8 +94,9 @@ fn main() -> Result<()> {
         } => {
             write_index(&dir)?;
             let n = write_input_scales(&dir, &InputScales::read(&scales)?)?;
-            let mut cfg: serde_json::Value =
+            let source_cfg: serde_json::Value =
                 serde_json::from_slice(&std::fs::read(&config).context("config")?)?;
+            let mut cfg = source_cfg.clone();
             let text = cfg.get("text_config").unwrap_or(&cfg);
             let layer_types: Vec<String> =
                 serde_json::from_value(text["layer_types"].clone()).context("layer_types")?;
@@ -109,12 +113,23 @@ fn main() -> Result<()> {
                 env!("CARGO_PKG_VERSION"),
             );
             cfg["quantization_config"] = q;
+            preserve_multimodal_config(&source_cfg, &mut cfg)
+                .context("preserving multimodal config fields")?;
             std::fs::write(dir.join("config.json"), serde_json::to_vec_pretty(&cfg)?)?;
             std::fs::write(
                 dir.join("hf_quant_config.json"),
                 serde_json::to_vec_pretty(&hf)?,
             )?;
-            println!("{n} input scales written");
+            let vision_report = verify_checkpoint_vision_integrity(
+                &dir,
+                None,
+                VisionTensorPolicy::KeepUnquantized,
+            )
+            .context("NVFP4 post-quantization vision integrity check failed")?;
+            println!(
+                "{n} input scales written (visual_tensors={}, has_vision_config={})",
+                vision_report.output_visual_tensors, vision_report.has_vision_config
+            );
         }
         Cmd::Parity {
             shard,

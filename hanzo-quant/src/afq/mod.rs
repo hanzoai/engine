@@ -14,6 +14,7 @@ use crate::{
 mod cpu_ops;
 #[cfg(feature = "cuda")]
 mod cuda_ops;
+pub mod export;
 #[cfg(feature = "metal")]
 mod metal_hc_ops;
 #[cfg(feature = "metal")]
