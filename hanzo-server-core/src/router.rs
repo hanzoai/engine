@@ -44,7 +44,7 @@ use crate::{
         ANIMATE_ROUTE, ANTHROPIC_COUNT_TOKENS_ROUTE, ANTHROPIC_MESSAGES_ROUTE,
         AUDIO_CATALOG_ROUTE, AUDIO_TRANSCRIPTION_ROUTE, AUDIO_VOICES_ROUTE,
         AUDIO_VOICE_CLONE_ROUTE, AUDIO_VOICE_DELETE_ROUTE, CACHE_ROUTE, CANCEL_RESPONSE_ROUTE,
-        CHAT_COMPLETIONS_ROUTE,
+        CHAT_COMPLETIONS_ROUTE, CHAT_PREFILL_DELETE_ROUTE, CHAT_PREFILL_ROUTE,
         COMPLETIONS_ROUTE, DECISIONS_ROUTE, DISAGG_DECODE_ROUTE, DISAGG_POLICY_ROUTE,
         DISAGG_PREFILL_ROUTE, EMBEDDINGS_ROUTE, FILES_ROUTE, FILE_CONTENT_ROUTE, FILE_ROUTE,
         HEALTH_ROUTE, IMAGE_GENERATION_ROUTE, LATENT_EDIT_CAPABILITIES_ROUTE,
@@ -68,6 +68,11 @@ use crate::{
         VOICE_ROUTE, WORLDS_INFERENCE_ROUTE,
     },
     speech_generation::speech_generation,
+    speculative_prefill::{
+        bind_server_speculative_prefill, chat_prefill, delete_chat_prefill,
+        speculative_prefill_coordinator, PrefillTelemetryLayer, SpeculativePrefillCoordinator,
+        SpeculativePrefillExtension, HEADER_VOICE_SESSION_ID,
+    },
     threed_generation::{create_3d, get_3d, get_3d_content},
     training::{
         create_training_client, delete_training_client, get_training_client, list_training_clients,
@@ -165,6 +170,8 @@ pub struct RouterBuilder {
     delta_vit_sessions: Option<Arc<DeltaViTSessionRegistry>>,
     /// Optional shared consent-gated voice clone registry for `/v1/audio/voices*`.
     voice_clones: Option<Arc<VoiceCloneRegistry>>,
+    /// Optional shared zero-decode speculative KV-prefill coordinator for `/v1/chat/prefill*`.
+    speculative_prefill: Option<Arc<SpeculativePrefillCoordinator>>,
 }
 
 impl Default for RouterBuilder {
@@ -187,6 +194,7 @@ impl Default for RouterBuilder {
             ple_bank: PleBankExtension::default(),
             delta_vit_sessions: None,
             voice_clones: None,
+            speculative_prefill: None,
         }
     }
 }
@@ -368,6 +376,16 @@ impl RouterBuilder {
         self
     }
 
+    /// Attaches a shared [`SpeculativePrefillCoordinator`] for `/v1/chat/prefill`,
+    /// `DELETE /v1/chat/prefill/{session_id}`, and `/v1/chat/completions` KV hit telemetry.
+    pub fn with_speculative_prefill(
+        mut self,
+        coordinator: Arc<SpeculativePrefillCoordinator>,
+    ) -> Self {
+        self.speculative_prefill = Some(coordinator);
+        self
+    }
+
     /// Builds the configured axum router.
     ///
     /// ### Examples
@@ -407,6 +425,15 @@ impl RouterBuilder {
             None => voice_clone_registry(&hanzo),
         };
         let voice_clones = VoiceCloneExtension::new(voice_registry);
+        let prefill_coordinator = match self.speculative_prefill {
+            Some(coord) => {
+                bind_server_speculative_prefill(&hanzo, Arc::clone(&coord));
+                coord
+            }
+            None => speculative_prefill_coordinator(&hanzo),
+        };
+        let speculative_prefill =
+            SpeculativePrefillExtension::with_hanzo(prefill_coordinator, &hanzo);
 
         #[allow(unused_mut)]
         let mut router = init_router(
@@ -422,6 +449,7 @@ impl RouterBuilder {
             ple_bank,
             delta_vit_sessions,
             voice_clones,
+            speculative_prefill,
         )?;
 
         #[cfg(feature = "swagger-ui")]
@@ -455,6 +483,7 @@ fn init_router(
     ple_bank: PleBankExtension,
     delta_vit_sessions: DeltaViTSessionExtension,
     voice_clones: VoiceCloneExtension,
+    speculative_prefill: SpeculativePrefillExtension,
 ) -> Result<Router> {
     let allow_origin = if let Some(origins) = allowed_origins {
         let parsed_origins: Result<Vec<_>, _> = origins.into_iter().map(|o| o.parse()).collect();
@@ -482,6 +511,7 @@ fn init_router(
             HeaderName::from_static("x-capture"),
             HeaderName::from_static("x-request-id"),
             HeaderName::from_static(HEADER_STREAM_ID),
+            HeaderName::from_static(HEADER_VOICE_SESSION_ID),
         ])
         .allow_origin(allow_origin);
 
@@ -490,12 +520,18 @@ fn init_router(
     let router = Router::new()
         .route(
             CHAT_COMPLETIONS_ROUTE.path,
-            post(chatcompletions).layer(middleware::from_fn(delta_vit_stream_middleware)),
+            post(chatcompletions)
+                .layer(middleware::from_fn(delta_vit_stream_middleware))
+                .layer(PrefillTelemetryLayer),
         )
         .route(
             AI_CHAT_COMPLETIONS_ROUTE.path,
-            post(chatcompletions).layer(middleware::from_fn(delta_vit_stream_middleware)),
+            post(chatcompletions)
+                .layer(middleware::from_fn(delta_vit_stream_middleware))
+                .layer(PrefillTelemetryLayer),
         )
+        .route(CHAT_PREFILL_ROUTE.path, post(chat_prefill))
+        .route(CHAT_PREFILL_DELETE_ROUTE.path, delete(delete_chat_prefill))
         .route(
             ANTHROPIC_MESSAGES_ROUTE.path,
             post(crate::anthropic::messages),
@@ -707,6 +743,7 @@ fn init_router(
         .layer(Extension(ple_bank))
         .layer(Extension(delta_vit_sessions))
         .layer(Extension(voice_clones))
+        .layer(Extension(speculative_prefill))
         .with_state(state);
 
     Ok(crate::zap_server::with_binary_ws(router))
