@@ -25,7 +25,10 @@ use crate::{
     openai::{AudioResponseFormat, SpeechGenerationRequest},
     types::SharedState,
     util::{sanitize_error_message, validate_model_name},
-    voice_clones::{resolve_speech_voice_clone, voice_clone_registry, VoiceCloneExtension},
+    voice_clones::{
+        attach_speech_voice_clone_headers, resolve_speech_voice_clone_with_models,
+        voice_clone_registry, VoiceCloneExtension,
+    },
 };
 
 /// Represents different types of speech generation responses.
@@ -154,9 +157,15 @@ pub async fn speech_generation(
     let registry = voice_clones
         .map(|Extension(ext)| Arc::clone(ext.registry()))
         .unwrap_or_else(|| voice_clone_registry(&state));
-    if let Err(msg) = resolve_speech_voice_clone(&mut oairequest, &registry) {
-        return SpeechGenerationResponder::ValidationError(Box::new(JsonError::new(msg)));
-    }
+    let loaded_models = state.list_models().unwrap_or_default();
+    let resolved_clone =
+        match resolve_speech_voice_clone_with_models(&mut oairequest, &registry, &loaded_models) {
+            Ok(resolved) => resolved,
+            Err(msg) => {
+                return SpeechGenerationResponder::ValidationError(Box::new(JsonError::new(msg)));
+            }
+        };
+    let effective_tts_model = oairequest.model.clone();
     let (tx, mut rx) = create_response_channel(None);
 
     let (request, response_format, is_streaming) =
@@ -179,7 +188,7 @@ pub async fn speech_generation(
         return handle_error(state, e.into());
     }
 
-    if is_streaming {
+    let mut responder = if is_streaming {
         if matches!(response_format, AudioResponseFormat::Pcm) {
             match crate::speech_stream::build_pcm_streaming_response(rx).await {
                 Ok(resp) => SpeechGenerationResponder::RawResponse(resp),
@@ -196,7 +205,15 @@ pub async fn speech_generation(
         }
     } else {
         process_non_streaming_response(&mut rx, state, response_format).await
+    };
+    if let SpeechGenerationResponder::RawResponse(ref mut resp) = responder {
+        attach_speech_voice_clone_headers(
+            resp.headers_mut(),
+            &effective_tts_model,
+            resolved_clone.as_ref(),
+        );
     }
+    responder
 }
 
 fn encode_chunk_bytes(

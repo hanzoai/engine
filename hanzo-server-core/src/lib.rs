@@ -266,6 +266,7 @@ pub mod openapi_doc;
 pub mod ple_adapters;
 pub mod pq_tls;
 pub mod realtime;
+pub mod realtime_ext;
 pub mod realtime_protocol;
 pub mod responses;
 pub mod responses_types;

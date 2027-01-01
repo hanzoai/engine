@@ -7,7 +7,7 @@ use std::time::Instant;
 use axum::{body::Body, http::{self, HeaderMap, Request as HttpRequest, StatusCode}, routing::post, Extension, Router};
 use hanzo_engine::{Function, Tool, ToolType};
 use http_body_util::BodyExt;
-use serde_json::{json, Map, Value};
+use serde_json::{json, Map};
 use tokio::sync::Notify;
 use tower::ServiceExt;
 

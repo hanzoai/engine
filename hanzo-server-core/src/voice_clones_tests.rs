@@ -5,7 +5,7 @@ use axum::{
     http::{self, Request as HttpRequest, StatusCode},
     Router,
 };
-use base64::{engine::general_purpose::STANDARD as BASE64_STD, Engine as _};
+use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use http_body_util::BodyExt;
 use tower::ServiceExt;
 
@@ -162,7 +162,8 @@ async fn voice_clones_http_lifecycle_consent_dsp_and_zeroization() {
         "model": "luxtts", "input": "Hello", "response_format": "pcm", "voice": format!("clone:{}", p.id)
     }))
     .unwrap();
-    assert_eq!(resolve_speech_voice_clone(&mut req_lux, &registry).unwrap(), Some(48_000));
+    let res_lux = resolve_speech_voice_clone(&mut req_lux, &registry).unwrap().unwrap();
+    assert_eq!((res_lux.effective_model.as_str(), res_lux.sample_rate_hz, res_lux.upgraded_from), ("luxtts", 48_000, None));
     let lux_wav = BASE64_STD.decode(req_lux.reference_audio.as_ref().unwrap()).unwrap();
     assert_eq!(u32::from_le_bytes(lux_wav[24..28].try_into().unwrap()), 48_000);
     assert!(req_lux.voice.is_none());
@@ -175,7 +176,8 @@ async fn voice_clones_http_lifecycle_consent_dsp_and_zeroization() {
         "model": "qwen3-tts-12hz-0.6b-base", "input": "Hello", "response_format": "wav", "voice": format!("clone:{}", p.id)
     }))
     .unwrap();
-    assert_eq!(resolve_speech_voice_clone(&mut req_qwen, &registry).unwrap(), Some(24_000));
+    let res_qwen = resolve_speech_voice_clone(&mut req_qwen, &registry).unwrap().unwrap();
+    assert_eq!((res_qwen.effective_model.as_str(), res_qwen.sample_rate_hz, res_qwen.upgraded_from), ("qwen3-tts-12hz-0.6b-base", 24_000, None));
     let qwen_wav = BASE64_STD.decode(req_qwen.reference_audio.as_ref().unwrap()).unwrap();
     assert_eq!(u32::from_le_bytes(qwen_wav[24..28].try_into().unwrap()), 24_000);
 
@@ -217,4 +219,121 @@ async fn voice_clones_http_lifecycle_consent_dsp_and_zeroization() {
         "[voice_clones::http_proof] http_ms={:.2} mel12_sep_l2={:.2} unconsented=400 too_short=400 delete1_zeroized=true delete2_zeroized=false",
         http_ms, mel_l2
     );
+}
+
+#[tokio::test]
+async fn voice_clones_kokoro_auto_upgrade_never_routes_clone_to_kokoro() {
+    let registry = Arc::new(VoiceCloneRegistry::new());
+    let wav_b64 = synth_wav_b64(24_000, 3.0, 175.0, 0.1, 0.9);
+    let enrolled = registry
+        .enroll(&CloneVoiceRequest {
+            name: "UserClone".into(),
+            wav_base64: Some(wav_b64.clone()),
+            pcm16_base64: None,
+            sample_rate: None,
+            channels: None,
+            consent_confirmed: true,
+            target_backend: Some("luxtts".into()),
+        })
+        .unwrap();
+    let clone_voice_ref = format!("clone:{}", enrolled.profile.id);
+
+    // Exhaustive non-cloning model classification check.
+    for m in ["", "auto", "kokoro", "kokoro-82m", "hexgrad/Kokoro-82M", "zen-voice-mini", "supertonic", "supertonic3", "tiny_voca", "tinyvoca", "tts-1", "tts-1-hd"] {
+        assert!(is_non_cloning_tts_model(m), "expected non-cloning: `{m}`");
+    }
+    for m in ["luxtts", "YatharthS/LuxTTS", "qwen3-tts", "qwen3-tts-12hz-0.6b-base"] {
+        assert!(is_clone_capable_tts_model(m), "expected clone-capable: `{m}`");
+    }
+
+    // Real HTTP /v1/audio/speech probe verifying auto-upgrade + response headers.
+    let loaded_models = Arc::new(vec!["kokoro-82m".to_string(), "qwen3-tts-12hz-0.6b-base".to_string()]);
+    let app = voice_clones_router(Arc::clone(&registry)).route(
+        crate::route_registry::SPEECH_GENERATION_ROUTE.path,
+        axum::routing::post({
+            let (reg, loaded) = (Arc::clone(&registry), Arc::clone(&loaded_models));
+            move |Json(raw): Json<serde_json::Value>| {
+                let (reg, loaded) = (Arc::clone(&reg), Arc::clone(&loaded));
+                async move {
+                    let mut req = crate::speech_stream::parse_speech_request_value(raw).unwrap();
+                    let use_loaded = req.instructions.as_deref() == Some("prefer_loaded");
+                    let resolved = resolve_speech_voice_clone_with_models(
+                        &mut req,
+                        &reg,
+                        if use_loaded { loaded.as_slice() } else { &[] },
+                    )
+                    .unwrap();
+                    let mut resp = (
+                        StatusCode::OK,
+                        Json(serde_json::json!({
+                            "effective_model": req.model,
+                            "has_reference_audio": req.reference_audio.is_some(),
+                            "voice": req.voice,
+                            "resolved": resolved,
+                        })),
+                    )
+                        .into_response();
+                    attach_speech_voice_clone_headers(resp.headers_mut(), &req.model, resolved.as_ref());
+                    resp
+                }
+            }
+        }),
+    );
+
+    let post_speech = |payload: serde_json::Value| {
+        let app = app.clone();
+        async move {
+            let req = HttpRequest::builder()
+                .method("POST")
+                .uri("/v1/audio/speech")
+                .header(http::header::CONTENT_TYPE, "application/json")
+                .body(Body::from(payload.to_string()))
+                .unwrap();
+            let resp = app.oneshot(req).await.unwrap();
+            let (st, hdrs) = (resp.status(), resp.headers().clone());
+            let body: serde_json::Value = serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+            (st, hdrs, body)
+        }
+    };
+
+    // 1) { model: "kokoro", voice: "clone:<id>" } MUST auto-upgrade to luxtts + emit headers.
+    let (st1, h1, b1) = post_speech(serde_json::json!({
+        "model": "kokoro", "input": "Hear my cloned voice!", "voice": clone_voice_ref, "response_format": "pcm"
+    })).await;
+    assert_eq!(st1, StatusCode::OK);
+    assert_eq!(b1["effective_model"], "luxtts");
+    assert_eq!(b1["has_reference_audio"], true);
+    assert_eq!(h1.get(HEADER_TTS_MODEL).unwrap(), "luxtts");
+    assert_eq!(h1.get(HEADER_VOICE_CLONED).unwrap(), "true");
+    assert_eq!(h1.get(HEADER_VOICE_UPGRADED_FROM).unwrap(), "kokoro");
+
+    // 2) Loaded-model preference: when qwen3-tts is loaded alongside kokoro, upgrade to loaded qwen3-tts!
+    let (st2, h2, b2) = post_speech(serde_json::json!({
+        "model": "zen-voice-mini", "input": "Hello", "voice": clone_voice_ref,
+        "instructions": "prefer_loaded", "response_format": "pcm"
+    })).await;
+    assert_eq!(st2, StatusCode::OK);
+    assert_eq!(b2["effective_model"], "qwen3-tts-12hz-0.6b-base");
+    assert_eq!(h2.get(HEADER_TTS_MODEL).unwrap(), "qwen3-tts-12hz-0.6b-base");
+    assert_eq!(h2.get(HEADER_VOICE_CLONED).unwrap(), "true");
+    assert_eq!(h2.get(HEADER_VOICE_UPGRADED_FROM).unwrap(), "zen-voice-mini");
+
+    // 3) Raw reference_audio on kokoro-82m ALSO auto-upgrades off Kokoro.
+    let (st3, h3, b3) = post_speech(serde_json::json!({
+        "model": "kokoro-82m", "input": "Hello raw ref", "reference_audio": wav_b64, "response_format": "pcm"
+    })).await;
+    assert_eq!(st3, StatusCode::OK);
+    assert!(!is_non_cloning_tts_model(b3["effective_model"].as_str().unwrap()));
+    assert_eq!(h3.get(HEADER_VOICE_CLONED).unwrap(), "true");
+    assert_eq!(h3.get(HEADER_VOICE_UPGRADED_FROM).unwrap(), "kokoro-82m");
+
+    // 4) Normal built-in voice on kokoro stays on kokoro with no upgrade/clone header.
+    let (st4, h4, b4) = post_speech(serde_json::json!({
+        "model": "kokoro", "input": "Standard voice", "voice": "af_heart", "response_format": "pcm"
+    })).await;
+    assert_eq!(st4, StatusCode::OK);
+    assert_eq!(b4["effective_model"], "kokoro");
+    assert_eq!(h4.get(HEADER_TTS_MODEL).unwrap(), "kokoro");
+    assert!(h4.get(HEADER_VOICE_CLONED).is_none());
+    assert!(h4.get(HEADER_VOICE_UPGRADED_FROM).is_none());
 }
