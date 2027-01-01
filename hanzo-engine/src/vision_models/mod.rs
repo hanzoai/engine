@@ -6,6 +6,18 @@ pub(crate) mod clip;
 pub(crate) mod conformer;
 pub mod delta_cache;
 pub mod delta_session;
+
+pub use delta_cache::{
+    gather_dirty_patches, tile_quantized_fnv64, DeltaCacheConfig, DeltaMetrics, DeltaPatchCache,
+    DeltaPlan, DeltaPlanKind, DeltaStepStats,
+};
+pub use delta_session::{
+    DeltaRegistrySummary, DeltaSessionConfig, DeltaStreamTelemetry, DeltaViTSessionRegistry,
+    DeltaViTTower, DEFAULT_DELTA_SESSION_TTL, DEFAULT_MAX_DELTA_SESSIONS,
+    HEADER_DELTA_VIT_DIRTY_RATIO, HEADER_DELTA_VIT_EFFECTIVE_HZ, HEADER_DELTA_VIT_ENCODE_MS,
+    HEADER_DELTA_VIT_FLOP_REDUCTION, HEADER_DELTA_VIT_FRAMES, HEADER_DELTA_VIT_FULL_FRAMES,
+    HEADER_DELTA_VIT_REUSE_HITS, HEADER_DELTA_VIT_SPARSE_HITS, HEADER_DELTA_VIT_STREAM_ID,
+};
 pub(crate) mod idefics2;
 pub(crate) use idefics2::idefics2_input_processor;
 pub(crate) mod image_processor;
@@ -43,7 +55,7 @@ pub(crate) mod zen7_vl;
 
 use crate::pipeline::text_models_inputs_processor::{FlashParams, PagedAttentionInputMetadata};
 
-pub struct ModelInputs {
+pub(crate) struct ModelInputs {
     pub input_ids: Tensor,
     pub seqlen_offsets: Vec<usize>,
     pub context_lens: Vec<(usize, usize)>,

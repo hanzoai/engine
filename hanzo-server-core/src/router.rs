@@ -1,12 +1,16 @@
 //! ## hanzo server router builder.
 
+use std::sync::Arc;
+
 use anyhow::Result;
 use axum::{
     extract::DefaultBodyLimit,
     http::{self, header::HeaderName, Method},
-    routing::{get, post},
+    middleware,
+    routing::{delete, get, post},
     Extension, Router,
 };
+use hanzo_engine::vision_models::delta_session::DeltaViTSessionRegistry;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 #[cfg(feature = "swagger-ui")]
 use utoipa_swagger_ui::SwaggerUi;
@@ -16,6 +20,7 @@ use crate::openapi_doc::get_openapi_doc;
 use crate::{
     animate::animate,
     approvals::{resolve_agent_approval, ApprovalBroker},
+    audio_catalog::get_audio_catalog,
     audio_transcription::audio_transcription,
     chat_completion::chatcompletions,
     completions::completions,
@@ -37,7 +42,7 @@ use crate::{
     route_registry::{
         AGENT_APPROVAL_ROUTE, AI_CHAT_COMPLETIONS_ROUTE, AI_DECISIONS_ROUTE, AI_MODELS_ROUTE,
         ANIMATE_ROUTE, ANTHROPIC_COUNT_TOKENS_ROUTE, ANTHROPIC_MESSAGES_ROUTE,
-        AUDIO_TRANSCRIPTION_ROUTE, CACHE_ROUTE, CANCEL_RESPONSE_ROUTE, CHAT_COMPLETIONS_ROUTE,
+        AUDIO_CATALOG_ROUTE, AUDIO_TRANSCRIPTION_ROUTE, CACHE_ROUTE, CANCEL_RESPONSE_ROUTE, CHAT_COMPLETIONS_ROUTE,
         COMPLETIONS_ROUTE, DECISIONS_ROUTE, DISAGG_DECODE_ROUTE, DISAGG_POLICY_ROUTE,
         DISAGG_PREFILL_ROUTE, EMBEDDINGS_ROUTE, FILES_ROUTE, FILE_CONTENT_ROUTE, FILE_ROUTE,
         HEALTH_ROUTE, IMAGE_GENERATION_ROUTE, LATENT_EDIT_CAPABILITIES_ROUTE,
@@ -57,7 +62,8 @@ use crate::{
         TRAINING_CLIENTS_ROUTE, TRAINING_CLIENT_ROUTE, TRAINING_FORWARD_BACKWARD_ROUTE,
         TRAINING_OPTIM_STEP_ROUTE, TRAINING_SAMPLE_ROUTE, TRAINING_SAVE_WEIGHTS_ROUTE,
         TRYON_GENERATION_ROUTE, TUNE_MODEL_ROUTE, UNLOAD_MODEL_ROUTE, VIDEO_CONTENT_ROUTE,
-        VIDEO_GENERATION_ROUTE, VIDEO_JOB_ROUTE, VOICE_ROUTE, WORLDS_INFERENCE_ROUTE,
+        VIDEO_GENERATION_ROUTE, VIDEO_JOB_ROUTE, VISION_SESSIONS_ROUTE, VISION_SESSION_ROUTE,
+        VOICE_ROUTE, WORLDS_INFERENCE_ROUTE,
     },
     speech_generation::speech_generation,
     threed_generation::{create_3d, get_3d, get_3d_content},
@@ -69,6 +75,11 @@ use crate::{
     tryon_generation::tryon_generation,
     types::SharedState,
     video_generation::{create_video, get_video, get_video_content},
+    vision_sessions::{
+        bind_server_delta_sessions, delete_vision_session, delta_session_registry,
+        delta_vit_stream_middleware, get_vision_sessions, DeltaViTSessionExtension,
+        HEADER_STREAM_ID,
+    },
     worlds::world_inference,
 };
 use hanzo_worlds::WorldRegistry;
@@ -144,6 +155,8 @@ pub struct RouterBuilder {
     realtime_duplex: RealtimeDuplexRegistry,
     /// Optional shared zero-copy `.plebank` runtime mounted once across all models.
     ple_bank: PleBankExtension,
+    /// Optional shared privacy-zeroizing DeltaViT session registry for `/v1/vision/sessions`.
+    delta_vit_sessions: Option<Arc<DeltaViTSessionRegistry>>,
 }
 
 impl Default for RouterBuilder {
@@ -164,6 +177,7 @@ impl Default for RouterBuilder {
             disagg: DisaggExtension::default(),
             realtime_duplex: RealtimeDuplexRegistry::default(),
             ple_bank: PleBankExtension::default(),
+            delta_vit_sessions: None,
         }
     }
 }
@@ -326,6 +340,18 @@ impl RouterBuilder {
         self
     }
 
+    /// Attaches a shared privacy-zeroizing [`DeltaViTSessionRegistry`] for `/v1/vision/sessions`
+    /// and `/v1/chat/completions` `x-hanzo-stream-id` telemetry headers.
+    pub fn with_delta_vit_sessions(mut self, registry: Arc<DeltaViTSessionRegistry>) -> Self {
+        self.delta_vit_sessions = Some(registry);
+        self
+    }
+
+    /// Returns the configured [`DeltaViTSessionRegistry`] if explicitly attached before `build()`.
+    pub fn delta_session_registry(&self) -> Option<Arc<DeltaViTSessionRegistry>> {
+        self.delta_vit_sessions.clone()
+    }
+
     /// Builds the configured axum router.
     ///
     /// ### Examples
@@ -349,6 +375,15 @@ impl RouterBuilder {
             PleBankExtension(get_server_ple_bank(&hanzo))
         };
 
+        let delta_registry = match self.delta_vit_sessions {
+            Some(reg) => {
+                bind_server_delta_sessions(&hanzo, Arc::clone(&reg));
+                reg
+            }
+            None => delta_session_registry(&hanzo),
+        };
+        let delta_vit_sessions = DeltaViTSessionExtension::new(delta_registry);
+
         #[allow(unused_mut)]
         let mut router = init_router(
             hanzo,
@@ -361,6 +396,7 @@ impl RouterBuilder {
             self.disagg,
             self.realtime_duplex,
             ple_bank,
+            delta_vit_sessions,
         )?;
 
         #[cfg(feature = "swagger-ui")]
@@ -392,6 +428,7 @@ fn init_router(
     disagg: DisaggExtension,
     realtime_duplex: RealtimeDuplexRegistry,
     ple_bank: PleBankExtension,
+    delta_vit_sessions: DeltaViTSessionExtension,
 ) -> Result<Router> {
     let allow_origin = if let Some(origins) = allowed_origins {
         let parsed_origins: Result<Vec<_>, _> = origins.into_iter().map(|o| o.parse()).collect();
@@ -418,14 +455,21 @@ fn init_router(
             HeaderName::from_static("x-org-capabilities"),
             HeaderName::from_static("x-capture"),
             HeaderName::from_static("x-request-id"),
+            HeaderName::from_static(HEADER_STREAM_ID),
         ])
         .allow_origin(allow_origin);
 
     // Every route is registered once, through its route-registry constant; API_ROUTES lists them
     // all (a path registered twice panics axum).
     let router = Router::new()
-        .route(CHAT_COMPLETIONS_ROUTE.path, post(chatcompletions))
-        .route(AI_CHAT_COMPLETIONS_ROUTE.path, post(chatcompletions))
+        .route(
+            CHAT_COMPLETIONS_ROUTE.path,
+            post(chatcompletions).layer(middleware::from_fn(delta_vit_stream_middleware)),
+        )
+        .route(
+            AI_CHAT_COMPLETIONS_ROUTE.path,
+            post(chatcompletions).layer(middleware::from_fn(delta_vit_stream_middleware)),
+        )
         .route(
             ANTHROPIC_MESSAGES_ROUTE.path,
             post(crate::anthropic::messages),
@@ -579,8 +623,11 @@ fn init_router(
         .route(FILE_ROUTE.path, get(get_file).delete(delete_file))
         .route(FILE_CONTENT_ROUTE.path, get(get_file_content))
         .route(SPEECH_GENERATION_ROUTE.path, post(speech_generation))
+        .route(AUDIO_CATALOG_ROUTE.path, get(get_audio_catalog))
         .route(MUSIC_GENERATION_ROUTE.path, post(music_generation))
         .route(AUDIO_TRANSCRIPTION_ROUTE.path, post(audio_transcription))
+        .route(VISION_SESSIONS_ROUTE.path, get(get_vision_sessions))
+        .route(VISION_SESSION_ROUTE.path, delete(delete_vision_session))
         .route(REALTIME_ROUTE.path, get(realtime_ws))
         .route(VOICE_ROUTE.path, get(realtime_ws))
         .route(ANIMATE_ROUTE.path, post(animate))
@@ -629,6 +676,7 @@ fn init_router(
         .layer(Extension(disagg))
         .layer(Extension(realtime_duplex))
         .layer(Extension(ple_bank))
+        .layer(Extension(delta_vit_sessions))
         .with_state(state);
 
     Ok(crate::zap_server::with_binary_ws(router))

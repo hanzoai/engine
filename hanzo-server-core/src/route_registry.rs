@@ -138,10 +138,19 @@ pub const FILE_CONTENT_ROUTE: RouteInfo =
     RouteInfo::new("/v1/files/{id}/content", "GET", RouteKind::OpenAi);
 pub const SPEECH_GENERATION_ROUTE: RouteInfo =
     RouteInfo::new("/v1/audio/speech", "POST", RouteKind::OpenAi);
+pub const AUDIO_CATALOG_ROUTE: RouteInfo =
+    RouteInfo::new("/v1/audio/catalog", "GET", RouteKind::Hanzo);
 pub const MUSIC_GENERATION_ROUTE: RouteInfo =
     RouteInfo::new("/v1/audio/music", "POST", RouteKind::OpenAi);
 pub const AUDIO_TRANSCRIPTION_ROUTE: RouteInfo =
     RouteInfo::new("/v1/audio/transcriptions", "POST", RouteKind::OpenAi);
+pub const VISION_SESSIONS_ROUTE: RouteInfo =
+    RouteInfo::new("/v1/vision/sessions", "GET", RouteKind::Hanzo);
+pub const VISION_SESSION_ROUTE: RouteInfo = RouteInfo::new(
+    "/v1/vision/sessions/{stream_id}",
+    "DELETE",
+    RouteKind::Hanzo,
+);
 pub const REALTIME_ROUTE: RouteInfo = RouteInfo::new("/v1/realtime", "GET", RouteKind::OpenAi);
 pub const VOICE_ROUTE: RouteInfo = RouteInfo::new("/v1/voice", "GET", RouteKind::Hanzo);
 pub const VIDEO_GENERATION_ROUTE: RouteInfo =
@@ -269,8 +278,11 @@ pub const API_ROUTES: &[RouteInfo] = &[
     THREED_JOB_ROUTE,
     THREED_CONTENT_ROUTE,
     SPEECH_GENERATION_ROUTE,
+    AUDIO_CATALOG_ROUTE,
     MUSIC_GENERATION_ROUTE,
     AUDIO_TRANSCRIPTION_ROUTE,
+    VISION_SESSIONS_ROUTE,
+    VISION_SESSION_ROUTE,
     REALTIME_ROUTE,
     VOICE_ROUTE,
     ANIMATE_ROUTE,

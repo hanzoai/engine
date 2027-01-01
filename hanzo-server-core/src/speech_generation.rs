@@ -140,8 +140,14 @@ pub fn parse_request(
 )]
 pub async fn speech_generation(
     State(state): State<Arc<Hanzo>>,
-    Json(oairequest): Json<SpeechGenerationRequest>,
+    Json(raw_request): Json<serde_json::Value>,
 ) -> SpeechGenerationResponder {
+    let oairequest = match crate::speech_stream::parse_speech_request_value(raw_request) {
+        Ok(req) => req,
+        Err(msg) => {
+            return SpeechGenerationResponder::ValidationError(Box::new(JsonError::new(msg)));
+        }
+    };
     let (tx, mut rx) = create_response_channel(None);
 
     let (request, response_format, is_streaming) =
@@ -165,7 +171,20 @@ pub async fn speech_generation(
     }
 
     if is_streaming {
-        process_streaming_response(rx, state, response_format).await
+        if matches!(response_format, AudioResponseFormat::Pcm) {
+            match crate::speech_stream::build_pcm_streaming_response(rx).await {
+                Ok(resp) => SpeechGenerationResponder::RawResponse(resp),
+                Err(crate::speech_stream::PcmStreamError::Internal(e)) => {
+                    Hanzo::maybe_log_error(state, &*e);
+                    SpeechGenerationResponder::InternalError(e)
+                }
+                Err(crate::speech_stream::PcmStreamError::Validation(e)) => {
+                    SpeechGenerationResponder::ValidationError(e)
+                }
+            }
+        } else {
+            process_streaming_response(rx, state, response_format).await
+        }
     } else {
         process_non_streaming_response(&mut rx, state, response_format).await
     }
@@ -331,8 +350,13 @@ pub fn match_responses(
             rate,
             channels,
         } => {
-            let pcm_endianness = "s16le";
+            if matches!(response_format, AudioResponseFormat::Pcm) {
+                return SpeechGenerationResponder::RawResponse(
+                    crate::speech_stream::encode_non_streaming_pcm_response(&pcm, rate, channels),
+                );
+            }
 
+            let pcm_endianness = "s16le";
             let content_type = response_format.audio_content_type(rate, channels, pcm_endianness);
             let mut headers = HeaderMap::new();
             headers.insert(
@@ -341,7 +365,6 @@ pub fn match_responses(
             );
 
             let encoded = match response_format {
-                AudioResponseFormat::Pcm => speech_utils::encode_s16le_pcm(&pcm),
                 AudioResponseFormat::Wav => {
                     // Write WAV data into an in-memory buffer
                     let mut buf = Vec::new();

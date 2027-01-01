@@ -91,6 +91,22 @@ pub struct DeltaStreamTelemetry {
     pub effective_hz: f64,
 }
 
+/// Privacy-safe aggregate summary of [`DeltaViTSessionRegistry`] (exposes zero frame/pixel/patch data).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DeltaRegistrySummary {
+    pub active_sessions: usize,
+    pub max_sessions: usize,
+    pub ttl_secs: u64,
+    pub zeroized_sessions: u64,
+    pub total_frames: u64,
+    pub reuse_hits: u64,
+    pub sparse_hits: u64,
+    pub full_frames: u64,
+    pub mean_dirty_ratio: f32,
+    pub mean_flop_reduction: f32,
+    pub mean_effective_hz: f64,
+}
+
 impl DeltaStreamTelemetry {
     pub fn to_http_headers(&self) -> Vec<(&'static str, String)> {
         vec![
@@ -273,6 +289,58 @@ impl DeltaViTSessionRegistry {
         };
         Self::scrub(expired);
         found.map(|e| e.lock().telemetry())
+    }
+
+    /// Privacy-safe aggregate snapshot across active sessions (never exposes frame/pixel/patch data).
+    pub fn aggregate_summary(&self) -> DeltaRegistrySummary {
+        self.aggregate_summary_at(Instant::now())
+    }
+
+    pub fn aggregate_summary_at(&self, now: Instant) -> DeltaRegistrySummary {
+        let (active, expired) = {
+            let mut inner = self.inner.lock();
+            let expired = self.evict_expired_locked(&mut inner, now);
+            let active: Vec<Arc<Mutex<SessionEntry>>> =
+                inner.sessions.values().map(|s| Arc::clone(&s.entry)).collect();
+            (active, expired)
+        };
+        Self::scrub(expired);
+        let (mut total_frames, mut reuse_hits, mut sparse_hits, mut full_frames) = (0u64, 0u64, 0u64, 0u64);
+        let (mut dirty_sum, mut flop_sum, mut encode_ms_sum) = (0.0f64, 0.0f64, 0.0f64);
+        for entry in &active {
+            let g = entry.lock();
+            total_frames += g.frames_total;
+            reuse_hits += g.reuse_hits;
+            sparse_hits += g.sparse_hits;
+            full_frames += g.full_frames;
+            dirty_sum += g.dirty_ratio_sum;
+            flop_sum += g.flop_reduction_sum;
+            encode_ms_sum += g.encode_ms_sum;
+        }
+        let (mean_dirty_ratio, mean_flop_reduction, mean_effective_hz) = if total_frames == 0 {
+            (0.0, 0.0, 0.0)
+        } else {
+            let n = u64_to_f64(total_frames);
+            let mean_ms = encode_ms_sum / n;
+            (
+                f64_to_f32((dirty_sum / n).clamp(0.0, 1.0)),
+                f64_to_f32((flop_sum / n).clamp(0.0, 1.0)),
+                if mean_ms > 0.0 { 1000.0 / mean_ms } else { 0.0 },
+            )
+        };
+        DeltaRegistrySummary {
+            active_sessions: active.len(),
+            max_sessions: self.config.max_sessions,
+            ttl_secs: self.config.ttl.as_secs(),
+            zeroized_sessions: self.zeroized_count(),
+            total_frames,
+            reuse_hits,
+            sparse_hits,
+            full_frames,
+            mean_dirty_ratio,
+            mean_flop_reduction,
+            mean_effective_hz,
+        }
     }
 
     /// Explicitly close a stream, immediately zeroizing its cached pixel patches & fingerprints.
