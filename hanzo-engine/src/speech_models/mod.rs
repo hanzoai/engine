@@ -3,7 +3,7 @@ mod bs1770;
 pub mod catalog;
 mod dia;
 pub mod duplex;
-mod duplex_bridge;
+pub mod duplex_bridge;
 pub mod llada3_live;
 pub mod qwen3_asr;
 pub mod qwen3_tts;
@@ -18,10 +18,15 @@ pub use backend::{
     StreamingPcmChunker, TinyAsrStreamConfig, TinyAsrTzfHeader, VocosConfig,
 };
 pub use catalog::{
-    lookup_speech_catalog, speech_catalog_for_task, SpeechBackendKind, SpeechCatalogEntry,
-    SpeechLicense, SpeechQuantProfile, SpeechTask, SOTA_SPEECH_CATALOG,
+    lookup_speech_catalog, recommend_speech_stack, speech_catalog_for_task,
+    speech_catalog_for_task_strict, strict_permissive_speech_catalog, HardwareProfile,
+    SpeechBackendKind, SpeechCapabilities, SpeechCatalogEntry, SpeechLicense, SpeechQuantProfile,
+    SpeechStackRecommendation, SpeechTask, SOTA_SPEECH_CATALOG,
 };
 pub use dia::{DiaConfig, DiaPipeline};
+pub use duplex_bridge::{
+    plan_duplex_route, route_pcm16_frame_into_session, DuplexRouteMode, DuplexRoutePlan,
+};
 pub use duplex::{
     detect_native_duplex_family, f32_to_pcm16_le, pcm16_le_to_f32, resample_16k_to_24k,
     resample_24k_to_16k, resample_audio, resample_linear, resolve_cascaded_models, rms_energy,

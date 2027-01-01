@@ -11,8 +11,12 @@ use hanzo_audio::AudioInput;
 use indexmap::IndexMap;
 use tokio::sync::mpsc::channel;
 
+use super::catalog::{
+    recommend_speech_stack, HardwareProfile, SpeechStackRecommendation,
+};
 use super::duplex::{
-    resample_audio, DuplexAction, DuplexConfig, DEFAULT_SAMPLE_RATE_IN, DEFAULT_SAMPLE_RATE_OUT,
+    pcm16_le_to_f32, resample_audio, resample_linear, DuplexAction, DuplexConfig,
+    FullDuplexSession, DEFAULT_SAMPLE_RATE_IN, DEFAULT_SAMPLE_RATE_OUT,
 };
 use crate::{
     Hanzo, MessageContent, ModelCategory, NormalRequest, Request, RequestMessage, Response,
@@ -324,6 +328,75 @@ where
     Ok(())
 }
 
+/// Execution mode chosen by [`plan_duplex_route`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DuplexRouteMode {
+    NativeFullDuplex,
+    Cascaded,
+}
+
+/// Resolved full-duplex routing plan pairing a hardware-selected [`SpeechStackRecommendation`]
+/// with audio frame geometry.
+#[derive(Clone, Debug)]
+pub struct DuplexRoutePlan {
+    pub mode: DuplexRouteMode,
+    pub stack: SpeechStackRecommendation,
+    pub sample_rate_in: u32,
+    pub sample_rate_out: u32,
+    pub chunk_ms: u32,
+}
+
+/// Plan the optimal local full-duplex execution route for `profile` + `cfg`.
+///
+/// Selects [`DuplexRouteMode::NativeFullDuplex`] when a strict-licensed (when requested) omni
+/// model fits the host accelerator budget, and [`DuplexRouteMode::Cascaded`] otherwise.
+pub fn plan_duplex_route(
+    profile: &HardwareProfile,
+    cfg: &DuplexConfig,
+    require_strict_permissive: bool,
+) -> DuplexRoutePlan {
+    let stack = recommend_speech_stack(profile, require_strict_permissive);
+    let (mode, sample_rate_out) = if let Some(omni) = stack.full_duplex {
+        (DuplexRouteMode::NativeFullDuplex, omni.sample_rate_hz)
+    } else {
+        (DuplexRouteMode::Cascaded, stack.tts.sample_rate_hz)
+    };
+    let sample_rate_in = stack.asr.sample_rate_hz;
+    DuplexRoutePlan {
+        mode,
+        stack,
+        sample_rate_in,
+        sample_rate_out,
+        chunk_ms: cfg.chunk_ms,
+    }
+}
+
+/// Decode one wire-format PCM16-LE audio frame, downmix to mono, resample to 16 kHz if needed,
+/// and route it into a [`FullDuplexSession`] with VAD & barge-in detection.
+pub fn route_pcm16_frame_into_session(
+    session: &mut dyn FullDuplexSession,
+    pcm16_le: &[u8],
+    input_rate_hz: u32,
+    channels: usize,
+) -> Result<Vec<DuplexAction>> {
+    let decoded = pcm16_le_to_f32(pcm16_le);
+    let mono = if channels > 1 {
+        downmix_mono(&decoded, channels)
+    } else {
+        decoded
+    };
+    let pcm16k = if input_rate_hz == DEFAULT_SAMPLE_RATE_IN {
+        mono
+    } else if mono.len() <= 1_920 {
+        // Real-time streaming frames (<= 40 ms at 48 kHz) use zero-latency linear resampling
+        // to avoid per-frame sinc filter table construction and group-delay drift.
+        resample_linear(&mono, input_rate_hz, DEFAULT_SAMPLE_RATE_IN)
+    } else {
+        resample_audio(&mono, input_rate_hz, DEFAULT_SAMPLE_RATE_IN)?
+    };
+    session.push_audio_16k(&pcm16k)
+}
+
 #[allow(clippy::cast_precision_loss)]
 fn downmix_mono(samples: &[f32], channels: usize) -> Vec<f32> {
     if channels <= 1 {
@@ -430,5 +503,121 @@ pub(crate) fn run_cascaded_turn_blocking(
                 .build()?;
             rt.block_on(fut)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use super::*;
+    use crate::speech_models::duplex::{f32_to_pcm16_le, CascadedDuplexSession};
+
+    fn synth_pcm16_frame(freq_hz: f32, amp: f32, sample_rate: u32, ms: u32, channels: usize) -> Vec<u8> {
+        let frames = ((u64::from(sample_rate) * u64::from(ms)) / 1000) as usize;
+        let mut samples = Vec::with_capacity(frames * channels);
+        for i in 0..frames {
+            let v = if amp > 0.0 {
+                (2.0 * std::f32::consts::PI * freq_hz * (i as f32) / (sample_rate as f32)).sin() * amp
+            } else {
+                0.0
+            };
+            for _ in 0..channels {
+                samples.push(v);
+            }
+        }
+        f32_to_pcm16_le(&samples)
+    }
+
+    #[test]
+    fn downmix_mono_handles_mono_stereo_and_quad() {
+        assert_eq!(downmix_mono(&[0.25, -0.5], 1), vec![0.25, -0.5]);
+        assert_eq!(downmix_mono(&[0.2, 0.6, -0.4, 0.0], 2), vec![0.4, -0.2]);
+        assert_eq!(downmix_mono(&[1.0, 1.0, -1.0, 1.0], 4), vec![0.5]);
+    }
+
+    #[test]
+    fn plan_duplex_route_across_all_five_lab_hosts_enforces_strict_licensing() {
+        let cfg = DuplexConfig::default();
+        let hosts = [
+            (HardwareProfile::apple_silicon_m4_max(), DuplexRouteMode::NativeFullDuplex, 24_000),
+            (HardwareProfile::nvidia_dgx_spark_gb10(), DuplexRouteMode::NativeFullDuplex, 24_000),
+            (HardwareProfile::amd_strix_halo(), DuplexRouteMode::NativeFullDuplex, 24_000),
+            (HardwareProfile::intel_npu(), DuplexRouteMode::Cascaded, 48_000),
+            (HardwareProfile::cpu_only(), DuplexRouteMode::Cascaded, 24_000),
+        ];
+
+        for (profile, expected_mode, expected_out_sr) in hosts {
+            let plan = plan_duplex_route(&profile, &cfg, true);
+            assert_eq!(plan.mode, expected_mode, "route mode mismatch on {}", profile.name);
+            assert_eq!(plan.sample_rate_in, 16_000);
+            assert_eq!(plan.sample_rate_out, expected_out_sr, "out sr mismatch on {}", profile.name);
+            assert!(plan.stack.asr.is_strict_permissive());
+            assert!(plan.stack.tts.is_strict_permissive());
+            if let Some(fd) = plan.stack.full_duplex {
+                assert!(fd.is_strict_permissive());
+            }
+        }
+    }
+
+    #[test]
+    fn duplex_frame_routing_latency_benchmark_us_per_frame() {
+        let cfg = DuplexConfig {
+            vad_energy_threshold: 0.02,
+            silence_end_ms: 200,
+            barge_in_enabled: true,
+            ..DuplexConfig::default()
+        };
+
+        let bench_path = |label: &str, rate_hz: u32, channels: usize| -> (f64, usize, u64) {
+            let frame_ms = 20u32;
+            let sil = synth_pcm16_frame(0.0, 0.0, rate_hz, frame_ms, channels);
+            let spk = synth_pcm16_frame(340.0, 0.30, rate_hz, frame_ms, channels);
+            let mut session = CascadedDuplexSession::new(cfg.clone());
+
+            // 50 cycles x 40 frames (20ms each) = 2,000 frames (40s of live duplex audio):
+            // 10 silence + 15 speech (with assistant speaking on frame 10 to trigger barge-in) + 15 silence (commit)
+            let total_frames = 2_000usize;
+            let mut turns = 0usize;
+
+            // Warm up once
+            let _ = route_pcm16_frame_into_session(&mut session, &sil, rate_hz, channels).unwrap();
+            session.reset();
+
+            let t0 = Instant::now();
+            for idx in 0..total_frames {
+                let phase = idx % 40;
+                if phase == 10 {
+                    session.set_assistant_speaking(true);
+                }
+                let frame = if (10..25).contains(&phase) { &spk } else { &sil };
+                let actions = route_pcm16_frame_into_session(&mut session, frame, rate_hz, channels).unwrap();
+                if actions.contains(&DuplexAction::SpeechStopped) {
+                    turns += 1;
+                }
+            }
+            let elapsed_us = t0.elapsed().as_secs_f64() * 1_000_000.0;
+            let us_per_frame = elapsed_us / (total_frames as f64);
+            let frames_per_sec = 1_000_000.0 / us_per_frame.max(1e-6);
+            let rtf_headroom = (f64::from(frame_ms) * 1_000.0) / us_per_frame.max(1e-6);
+            println!(
+                "{:<34} | {:>9.2} us/frame | {:>10.0} frames/s | {:>7.1}x RT | turns={} barge_ins={}",
+                label, us_per_frame, frames_per_sec, rtf_headroom, turns, session.barge_in_count()
+            );
+            (us_per_frame, turns, session.barge_in_count())
+        };
+
+        println!("\n=== Full-Duplex Bridge Frame-Routing Latency Benchmark (2,000 x 20 ms Frames) ===");
+        let (us_16k, turns_16k, barge_16k) = bench_path("16 kHz mono PCM16 -> VAD/BargeIn", 16_000, 1);
+        let (us_24k, turns_24k, barge_24k) = bench_path("24 kHz mono -> 16 kHz -> VAD", 24_000, 1);
+        let (us_48k, turns_48k, barge_48k) = bench_path("48 kHz stereo -> 16 kHz -> VAD", 48_000, 2);
+
+        assert_eq!((turns_16k, barge_16k), (50, 50));
+        assert_eq!((turns_24k, barge_24k), (50, 50));
+        assert_eq!((turns_48k, barge_48k), (50, 50));
+        // Real-time 20 ms frame budget is 20,000 us; routing must stay orders of magnitude faster.
+        assert!(us_16k < 5_000.0, "16kHz frame routing too slow: {us_16k:.2} us/frame");
+        assert!(us_24k < 10_000.0, "24kHz frame routing too slow: {us_24k:.2} us/frame");
+        assert!(us_48k < 15_000.0, "48kHz stereo frame routing too slow: {us_48k:.2} us/frame");
     }
 }
