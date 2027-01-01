@@ -26,6 +26,13 @@ impl RouteInfo {
 
 pub const CHAT_COMPLETIONS_ROUTE: RouteInfo =
     RouteInfo::new("/v1/chat/completions", "POST", RouteKind::OpenAi);
+pub const CHAT_PREFILL_ROUTE: RouteInfo =
+    RouteInfo::new("/v1/chat/prefill", "POST", RouteKind::Hanzo);
+pub const CHAT_PREFILL_DELETE_ROUTE: RouteInfo = RouteInfo::new(
+    "/v1/chat/prefill/{session_id}",
+    "DELETE",
+    RouteKind::Hanzo,
+);
 pub const AI_CHAT_COMPLETIONS_ROUTE: RouteInfo =
     RouteInfo::new("/v1/ai/chat/completions", "POST", RouteKind::Hanzo);
 pub const ANTHROPIC_MESSAGES_ROUTE: RouteInfo =
@@ -140,6 +147,12 @@ pub const SPEECH_GENERATION_ROUTE: RouteInfo =
     RouteInfo::new("/v1/audio/speech", "POST", RouteKind::OpenAi);
 pub const AUDIO_CATALOG_ROUTE: RouteInfo =
     RouteInfo::new("/v1/audio/catalog", "GET", RouteKind::Hanzo);
+pub const AUDIO_VOICES_ROUTE: RouteInfo =
+    RouteInfo::new("/v1/audio/voices", "GET", RouteKind::Hanzo);
+pub const AUDIO_VOICE_CLONE_ROUTE: RouteInfo =
+    RouteInfo::new("/v1/audio/voices/clone", "POST", RouteKind::Hanzo);
+pub const AUDIO_VOICE_DELETE_ROUTE: RouteInfo =
+    RouteInfo::new("/v1/audio/voices/{id}", "DELETE", RouteKind::Hanzo);
 pub const MUSIC_GENERATION_ROUTE: RouteInfo =
     RouteInfo::new("/v1/audio/music", "POST", RouteKind::OpenAi);
 pub const AUDIO_TRANSCRIPTION_ROUTE: RouteInfo =
@@ -259,6 +272,8 @@ pub const API_ROUTES: &[RouteInfo] = &[
     LATENT_EDIT_HANDLES_ROUTE,
     LATENT_EDIT_HANDLE_ROUTE,
     CHAT_COMPLETIONS_ROUTE,
+    CHAT_PREFILL_ROUTE,
+    CHAT_PREFILL_DELETE_ROUTE,
     AI_CHAT_COMPLETIONS_ROUTE,
     RESPONSES_ROUTE,
     RESPONSE_ROUTE,
@@ -279,6 +294,9 @@ pub const API_ROUTES: &[RouteInfo] = &[
     THREED_CONTENT_ROUTE,
     SPEECH_GENERATION_ROUTE,
     AUDIO_CATALOG_ROUTE,
+    AUDIO_VOICES_ROUTE,
+    AUDIO_VOICE_CLONE_ROUTE,
+    AUDIO_VOICE_DELETE_ROUTE,
     MUSIC_GENERATION_ROUTE,
     AUDIO_TRANSCRIPTION_ROUTE,
     VISION_SESSIONS_ROUTE,
@@ -364,6 +382,8 @@ mod tests {
             "/v1/ai/decisions",
             "/v1/ai/models",
             "/v1/chat/completions",
+            "/v1/chat/prefill",
+            "/v1/chat/prefill/{session_id}",
             "/v1/completions",
             "/v1/decisions",
             "/v1/messages",

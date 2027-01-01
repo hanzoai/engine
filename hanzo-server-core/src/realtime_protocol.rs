@@ -11,6 +11,22 @@ fn default_message_kind() -> String {
     "message".to_string()
 }
 
+fn default_function_kind() -> String {
+    "function".to_string()
+}
+
+/// OpenAI Realtime function tool definition attached via `session.update`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RealtimeToolDef {
+    #[serde(rename = "type", default = "default_function_kind")]
+    pub kind: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parameters: Option<serde_json::Value>,
+}
+
 /// OpenAI Realtime `turn_detection` configuration block.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TurnDetectionConfig {
@@ -38,6 +54,10 @@ pub struct SessionUpdateConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub voice: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tts_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<Vec<RealtimeToolDef>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_audio_format: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_audio_format: Option<String>,
@@ -63,6 +83,14 @@ pub struct SessionObject {
     pub instructions: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub voice: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tts_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_cloned: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_upgraded_from: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<RealtimeToolDef>,
     pub input_audio_format: String,
     pub output_audio_format: String,
     pub sample_rate_in: u32,
@@ -80,6 +108,10 @@ impl SessionObject {
             modalities,
             instructions: cfg.instructions.clone(),
             voice: cfg.voice.clone(),
+            tts_model: None,
+            voice_cloned: None,
+            voice_upgraded_from: None,
+            tools: Vec::new(),
             input_audio_format: "pcm16".to_string(),
             output_audio_format: "pcm16".to_string(),
             sample_rate_in: cfg.sample_rate_in,
@@ -121,10 +153,26 @@ pub struct ConversationItem {
     pub content: Vec<ConversationContentPart>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 impl ConversationItem {
+    pub fn is_function_call_output(&self) -> bool {
+        self.kind.eq_ignore_ascii_case("function_call_output")
+    }
+
     pub fn extract_text(&self) -> Option<String> {
+        if self.is_function_call_output() {
+            if let Some(ref out) = self.output {
+                let cid = self.call_id.as_deref().unwrap_or("call");
+                return Some(format!("[function_call_output call_id={cid}] {out}"));
+            }
+        }
         if let Some(ref t) = self.text {
             let trimmed = t.trim();
             if !trimmed.is_empty() {
@@ -228,6 +276,18 @@ pub enum ClientEvent {
         previous_item_id: Option<String>,
         item: ConversationItem,
     },
+    #[serde(rename = "input_video_frame.append")]
+    InputVideoFrameAppend {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        event_id: Option<String>,
+        frame_id: String,
+        width: u32,
+        height: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dirty_patches: Option<Vec<u32>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        image_base64: Option<String>,
+    },
 }
 
 /// Server -> Client OpenAI Realtime API-compatible JSON events.
@@ -305,6 +365,35 @@ pub enum ServerEvent {
         event_id: String,
         response_id: String,
         tool_or_query: String,
+    },
+    #[serde(rename = "response.function_call_arguments.delta")]
+    ResponseFunctionCallArgumentsDelta {
+        event_id: String,
+        response_id: String,
+        item_id: String,
+        output_index: usize,
+        call_id: String,
+        name: String,
+        delta: String,
+    },
+    #[serde(rename = "response.function_call_arguments.done")]
+    ResponseFunctionCallArgumentsDone {
+        event_id: String,
+        response_id: String,
+        item_id: String,
+        output_index: usize,
+        call_id: String,
+        name: String,
+        arguments: String,
+    },
+    #[serde(rename = "input_video_frame.ack")]
+    InputVideoFrameAck {
+        event_id: String,
+        session_id: String,
+        frame_id: String,
+        mode: String,
+        dirty_ratio: f32,
+        flop_reduction_ratio: f32,
     },
     #[serde(rename = "response.done")]
     ResponseDone {
@@ -414,6 +503,13 @@ mod tests {
                     modalities: Some(vec!["text".to_string(), "audio".to_string()]),
                     instructions: Some("Be brief.".to_string()),
                     voice: Some("vivian".to_string()),
+                    tts_model: None,
+                    tools: Some(vec![RealtimeToolDef {
+                        kind: "function".to_string(),
+                        name: "get_weather".to_string(),
+                        description: Some("Get weather".to_string()),
+                        parameters: Some(serde_json::json!({"type": "object"})),
+                    }]),
                     input_audio_format: Some("pcm16".to_string()),
                     output_audio_format: Some("pcm16".to_string()),
                     sample_rate_in: Some(16_000),
@@ -464,7 +560,32 @@ mod tests {
                         transcript: None,
                     }],
                     text: None,
+                    call_id: None,
+                    output: None,
+                    name: None,
                 },
+            },
+            ClientEvent::ConversationItemCreate {
+                event_id: Some("evt_8".to_string()),
+                previous_item_id: None,
+                item: ConversationItem {
+                    id: Some("item_2".to_string()),
+                    kind: "function_call_output".to_string(),
+                    role: None,
+                    content: vec![],
+                    text: None,
+                    call_id: Some("call_1".to_string()),
+                    output: Some("{\"temp\":65}".to_string()),
+                    name: Some("get_weather".to_string()),
+                },
+            },
+            ClientEvent::InputVideoFrameAppend {
+                event_id: Some("evt_9".to_string()),
+                frame_id: "f_001".to_string(),
+                width: 1280,
+                height: 720,
+                dirty_patches: Some(vec![4, 5, 6]),
+                image_base64: None,
             },
         ];
 
@@ -548,6 +669,32 @@ mod tests {
                 event_id: "e11".to_string(),
                 response_id: "resp_1".to_string(),
                 tool_or_query: "weather(sf)".to_string(),
+            },
+            ServerEvent::ResponseFunctionCallArgumentsDelta {
+                event_id: "e11a".to_string(),
+                response_id: "resp_1".to_string(),
+                item_id: "item_1".to_string(),
+                output_index: 0,
+                call_id: "call_1".to_string(),
+                name: "get_weather".to_string(),
+                delta: "{\"city\":\"SF\"}".to_string(),
+            },
+            ServerEvent::ResponseFunctionCallArgumentsDone {
+                event_id: "e11b".to_string(),
+                response_id: "resp_1".to_string(),
+                item_id: "item_1".to_string(),
+                output_index: 0,
+                call_id: "call_1".to_string(),
+                name: "get_weather".to_string(),
+                arguments: "{\"city\":\"SF\"}".to_string(),
+            },
+            ServerEvent::InputVideoFrameAck {
+                event_id: "e11c".to_string(),
+                session_id: "sess_1".to_string(),
+                frame_id: "f_001".to_string(),
+                mode: "sparse".to_string(),
+                dirty_ratio: 0.05,
+                flop_reduction_ratio: 0.95,
             },
             ServerEvent::ResponseDone {
                 event_id: "e12".to_string(),

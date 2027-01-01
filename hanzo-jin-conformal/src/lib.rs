@@ -26,6 +26,7 @@
 pub mod aligner;
 pub mod cl41;
 pub mod horn;
+pub mod mondrian_aci;
 
 pub use aligner::{
     AlignedModalCode, CrossModalAligner, Modality, ModalityFrame, OffShellModalWitness,
@@ -34,6 +35,11 @@ pub use cl41::{Cl41Multivector, ConformalPoint, ConformalRotor, CL41_DIM};
 pub use horn::{
     HornFillOutcome, ModalEdgeConstraint, ModalFiller, ModalHorn2, ModalObstruction,
     ObstructionKind,
+};
+pub use mondrian_aci::{
+    ConformalGateVerdict, MondrianAciConfig, MondrianAciGate, MondrianClassStats,
+    MondrianGateDecision, StaticSplitConformalGate, UiActionClass, VisualShiftSignal,
+    DEFAULT_GAMMA_FAST, DEFAULT_GAMMA_SLOW, DESTRUCTIVE_REVIEW_GATE_MS,
 };
 
 /// Typed errors across Jin $Cl(4,1)$ conformal geometry, cross-modal alignment, and horn filling.
