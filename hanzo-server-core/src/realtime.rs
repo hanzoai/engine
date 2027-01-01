@@ -25,7 +25,7 @@ use hanzo_engine::{
     detect_native_duplex_family, f32_to_pcm16_le, pcm16_le_to_f32, resample_audio,
     resolve_cascaded_models,
     speech_models::duplex::{
-        stream_chat_reply, synthesize_speech_stream, transcribe_pcm, DEFAULT_SAMPLE_RATE_IN,
+        stream_chat_reply, transcribe_pcm, DEFAULT_SAMPLE_RATE_IN,
     },
     AudioInput, CascadedDuplexSession, DuplexAction, DuplexConfig, DuplexSessionFactory,
     FullDuplexSession,
@@ -37,10 +37,19 @@ use uuid::Uuid;
 
 pub use crate::realtime_protocol::{
     apply_session_update, ClientEvent, ConversationContentPart, ConversationItem,
-    RealtimeErrorDetail, ResponseCreateOptions, ResponseObject, ServerEvent, SessionObject,
-    SessionUpdateConfig, TurnDetectionConfig,
+    RealtimeErrorDetail, RealtimeToolDef, ResponseCreateOptions, ResponseObject, ServerEvent,
+    SessionObject, SessionUpdateConfig, TurnDetectionConfig,
 };
-use crate::types::{ExtractedState, SharedState};
+use crate::{
+    realtime_ext::{
+        dispatch_realtime_tts_stream, encode_realtime_video_frame, parse_delegation_tool_call,
+        RealtimeExtendedState, RealtimeServices,
+    },
+    speculative_prefill::SpeculativePrefillExtension,
+    types::{ExtractedState, SharedState},
+    vision_sessions::DeltaViTSessionExtension,
+    voice_clones::VoiceCloneExtension,
+};
 
 /// Optional query parameters on `GET /v1/realtime?model=...&voice=...`.
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -151,6 +160,8 @@ struct RealtimeConnectionState {
     backend: SessionBackend,
     registry: RealtimeDuplexRegistry,
     engine: Option<SharedState>,
+    services: RealtimeServices,
+    ext: RealtimeExtendedState,
     current_item_id: String,
     pending_text: Option<String>,
     active_response: Option<ActiveResponse>,
@@ -159,11 +170,18 @@ struct RealtimeConnectionState {
 
 impl RealtimeConnectionState {
     fn new(
-        initial_cfg: DuplexConfig,
+        mut initial_cfg: DuplexConfig,
         registry: RealtimeDuplexRegistry,
         engine: Option<SharedState>,
+        services: RealtimeServices,
         out_tx: mpsc::Sender<ServerEvent>,
     ) -> Self {
+        let mut ext = RealtimeExtendedState::default();
+        let loaded = engine
+            .as_ref()
+            .and_then(|e| e.list_models().ok())
+            .unwrap_or_default();
+        let _ = ext.sync_voice_clone(&mut initial_cfg, &services.voice_clones, &loaded);
         let backend = match registry.create_native(&initial_cfg) {
             Some(native) => SessionBackend::Native(native),
             None => SessionBackend::Cascaded(CascadedDuplexSession::new(initial_cfg)),
@@ -174,6 +192,8 @@ impl RealtimeConnectionState {
             backend,
             registry,
             engine,
+            services,
+            ext,
             current_item_id: next_id("item"),
             pending_text: None,
             active_response: None,
@@ -182,11 +202,23 @@ impl RealtimeConnectionState {
     }
 
     fn session_object(&self) -> SessionObject {
-        SessionObject::from_config(
+        let mut obj = SessionObject::from_config(
             self.session_id.clone(),
             self.backend.config(),
             self.modalities.clone(),
-        )
+        );
+        obj.tts_model = self.ext.tts_model.clone();
+        obj.voice_cloned = self.ext.voice_cloned;
+        obj.voice_upgraded_from = self.ext.voice_upgraded_from.clone();
+        obj.tools = self.ext.tools.clone();
+        obj
+    }
+
+    fn history_snapshot(&self) -> Vec<(String, String)> {
+        match &self.backend {
+            SessionBackend::Cascaded(c) => c.conversation_history().to_vec(),
+            SessionBackend::Native(_) => Vec::new(),
+        }
     }
 
     async fn emit(&mut self, event: ServerEvent) {
@@ -273,6 +305,21 @@ impl RealtimeConnectionState {
                 }
                 DuplexAction::SpeechStopped => {
                     saw_speech_stopped = true;
+                    if !self.ext.last_interim_text.is_empty() {
+                        let req = self.ext.build_prefill_request(
+                            &self.session_id,
+                            self.backend.config(),
+                            &self.history_snapshot(),
+                            &self.ext.last_interim_text,
+                            None,
+                        );
+                        self.ext.last_commit_stats = Some(
+                            self.services
+                                .speculative_prefill
+                                .consume_for_commit(&self.session_id, Some(&req)),
+                        );
+                        self.ext.interim_seq = 0;
+                    }
                     self.emit(ServerEvent::InputAudioBufferSpeechStopped {
                         event_id: next_id("evt"),
                         audio_end_ms: self.backend.audio_position_ms(),
@@ -281,6 +328,22 @@ impl RealtimeConnectionState {
                     .await;
                 }
                 DuplexAction::TranscriptDelta { text, is_final } => {
+                    self.ext.last_interim_text = text.clone();
+                    if !is_final && !text.trim().is_empty() {
+                        self.ext.interim_seq += 1;
+                        let req = self.ext.build_prefill_request(
+                            &self.session_id,
+                            self.backend.config(),
+                            &self.history_snapshot(),
+                            &text,
+                            Some(self.ext.interim_seq),
+                        );
+                        let _ = self
+                            .services
+                            .speculative_prefill
+                            .prefill(&self.session_id, &req, self.engine.as_deref())
+                            .await;
+                    }
                     let ev = if is_final {
                         ServerEvent::InputAudioTranscriptionCompleted {
                             event_id: next_id("evt"),
@@ -309,6 +372,31 @@ impl RealtimeConnectionState {
                 }
                 DuplexAction::Delegation { tool_or_query } => {
                     let response_id = self.ensure_response_started().await;
+                    if let Some((name, arguments)) =
+                        parse_delegation_tool_call(&tool_or_query, &self.ext.tools)
+                    {
+                        let (call_id, item_id) = (next_id("call"), next_id("item"));
+                        self.emit(ServerEvent::ResponseFunctionCallArgumentsDelta {
+                            event_id: next_id("evt"),
+                            response_id: response_id.clone(),
+                            item_id: item_id.clone(),
+                            output_index: 0,
+                            call_id: call_id.clone(),
+                            name: name.clone(),
+                            delta: arguments.clone(),
+                        })
+                        .await;
+                        self.emit(ServerEvent::ResponseFunctionCallArgumentsDone {
+                            event_id: next_id("evt"),
+                            response_id: response_id.clone(),
+                            item_id,
+                            output_index: 0,
+                            call_id,
+                            name,
+                            arguments,
+                        })
+                        .await;
+                    }
                     self.emit(ServerEvent::ResponseDelegation {
                         event_id: next_id("evt"),
                         response_id,
@@ -363,17 +451,28 @@ impl RealtimeConnectionState {
     }
 
     async fn handle_audio_bytes(&mut self, raw_pcm16_le: &[u8]) {
-        let samples = pcm16_le_to_f32(raw_pcm16_le);
+        if raw_pcm16_le.len() < 2 {
+            return;
+        }
+        let samples = pcm16_le_to_f32(&raw_pcm16_le[..raw_pcm16_le.len() & !1]);
         let sr_in = self.backend.config().sample_rate_in;
-        let pcm16k = match resample_audio(&samples, sr_in, DEFAULT_SAMPLE_RATE_IN) {
-            Ok(p) => p,
-            Err(e) => {
-                self.emit_error("audio_resample_error", format!("resample failed: {e}"))
-                    .await;
-                return;
+        let resampled;
+        let pcm16k: &[f32] = if sr_in == DEFAULT_SAMPLE_RATE_IN {
+            &samples
+        } else {
+            match resample_audio(&samples, sr_in, DEFAULT_SAMPLE_RATE_IN) {
+                Ok(p) => {
+                    resampled = p;
+                    &resampled
+                }
+                Err(e) => {
+                    self.emit_error("audio_resample_error", format!("resample failed: {e}"))
+                        .await;
+                    return;
+                }
             }
         };
-        match self.backend.push_audio_16k(&pcm16k) {
+        match self.backend.push_audio_16k(pcm16k) {
             Ok(actions) => {
                 if self.handle_actions(actions, true).await {
                     self.start_response(None).await;
@@ -469,6 +568,9 @@ impl RealtimeConnectionState {
         let voice_active = cfg.voice.clone();
         let voice_task = voice_active.clone();
         let want_audio = modalities.iter().any(|m| m.eq_ignore_ascii_case("audio"));
+        let preferred_tts = self.ext.tts_model.clone();
+        let voice_cloned = self.ext.voice_cloned.unwrap_or(false);
+        let reference_audio = self.ext.reference_audio.clone();
 
         let handle = tokio::spawn(async move {
             let status = run_cascaded_response_task(
@@ -480,6 +582,9 @@ impl RealtimeConnectionState {
                 resp_id_task.clone(),
                 item_id,
                 want_audio,
+                preferred_tts,
+                voice_cloned,
+                reference_audio,
                 cancel_task,
                 out_tx.clone(),
             )
@@ -509,7 +614,25 @@ impl RealtimeConnectionState {
             ClientEvent::SessionUpdate { session, .. } => {
                 let prev_model = self.backend.config().model.clone();
                 let mut cfg = self.backend.config().clone();
+                if let Some(ref tts_m) = session.tts_model {
+                    self.ext.tts_model = Some(tts_m.clone());
+                }
+                if let Some(ref tools) = session.tools {
+                    self.ext.tools = tools.clone();
+                }
                 apply_session_update(&mut cfg, &mut self.modalities, session);
+                let loaded = self
+                    .engine
+                    .as_ref()
+                    .and_then(|e| e.list_models().ok())
+                    .unwrap_or_default();
+                if let Err(msg) =
+                    self.ext
+                        .sync_voice_clone(&mut cfg, &self.services.voice_clones, &loaded)
+                {
+                    self.emit_error("unknown_voice_clone", msg).await;
+                    return;
+                }
                 if cfg.model != prev_model {
                     if let Some(native) = self.registry.create_native(&cfg) {
                         self.backend = SessionBackend::Native(native);
@@ -551,6 +674,38 @@ impl RealtimeConnectionState {
                     self.pending_text = Some(text);
                 }
             }
+            ClientEvent::InputVideoFrameAppend {
+                frame_id,
+                width,
+                height,
+                dirty_patches,
+                image_base64,
+                ..
+            } => match encode_realtime_video_frame(
+                &mut self.ext,
+                &self.services.delta_sessions,
+                &self.session_id,
+                width,
+                height,
+                dirty_patches.as_deref(),
+                image_base64.as_deref(),
+            ) {
+                Ok(telemetry) => {
+                    self.emit(ServerEvent::InputVideoFrameAck {
+                        event_id: next_id("evt"),
+                        session_id: self.session_id.clone(),
+                        frame_id,
+                        mode: telemetry.last_mode,
+                        dirty_ratio: telemetry.last_dirty_ratio,
+                        flop_reduction_ratio: telemetry.last_flop_reduction,
+                    })
+                    .await;
+                }
+                Err(e) => {
+                    self.emit_error("invalid_video_frame", format!("video frame failed: {e}"))
+                        .await;
+                }
+            },
             ClientEvent::ResponseCreate { response, .. } => self.start_response(response).await,
             ClientEvent::ResponseCancel { .. } => {
                 self.cancel_active_response().await;
@@ -569,6 +724,9 @@ async fn run_cascaded_response_task(
     response_id: String,
     item_id: String,
     want_audio: bool,
+    preferred_tts: Option<String>,
+    voice_cloned: bool,
+    reference_audio: Option<String>,
     cancel: Arc<AtomicBool>,
     out_tx: mpsc::Sender<ServerEvent>,
 ) -> &'static str {
@@ -664,38 +822,39 @@ async fn run_cascaded_response_task(
     }
 
     if want_audio && !reply_text.is_empty() {
-        if let Some(ref tts_id) = models.tts_model {
-            let (tx_audio, rid, iid) = (out_tx.clone(), response_id.clone(), item_id.clone());
-            if let Err(e) = synthesize_speech_stream(
-                &engine,
-                tts_id,
-                &reply_text,
-                &cfg,
-                &cancel,
-                |pcm24k| {
-                    let _ = tx_audio.try_send(ServerEvent::ResponseAudioDelta {
-                        event_id: next_id("evt"),
-                        response_id: rid.clone(),
-                        item_id: iid.clone(),
-                        output_index: 0,
-                        content_index: 0,
-                        delta: STANDARD.encode(f32_to_pcm16_le(&pcm24k)),
-                    });
-                    Ok(())
-                },
-            )
-            .await
-            {
-                let _ = out_tx
-                    .send(ServerEvent::error(
-                        next_id("evt"),
-                        "server_error",
-                        "tts_failed",
-                        format!("TTS failed: {e}"),
-                    ))
-                    .await;
-                return "failed";
-            }
+        let (tx_audio, rid, iid) = (out_tx.clone(), response_id.clone(), item_id.clone());
+        if let Err(e) = dispatch_realtime_tts_stream(
+            &engine,
+            models.tts_model.as_deref(),
+            preferred_tts.as_deref(),
+            voice_cloned,
+            reference_audio,
+            &reply_text,
+            &cfg,
+            &cancel,
+            |pcm24k| {
+                let _ = tx_audio.try_send(ServerEvent::ResponseAudioDelta {
+                    event_id: next_id("evt"),
+                    response_id: rid.clone(),
+                    item_id: iid.clone(),
+                    output_index: 0,
+                    content_index: 0,
+                    delta: STANDARD.encode(f32_to_pcm16_le(&pcm24k)),
+                });
+                Ok(())
+            },
+        )
+        .await
+        {
+            let _ = out_tx
+                .send(ServerEvent::error(
+                    next_id("evt"),
+                    "server_error",
+                    "tts_failed",
+                    format!("TTS failed: {e}"),
+                ))
+                .await;
+            return "failed";
         }
     }
     if cancel.load(Ordering::SeqCst) {
@@ -705,16 +864,35 @@ async fn run_cascaded_response_task(
     }
 }
 
-/// Drive a bidirectional full-duplex WebSocket connection.
+/// Drive a bidirectional full-duplex WebSocket connection with default auxiliary services.
 pub async fn handle_realtime_socket(
     socket: WebSocket,
     engine: Option<SharedState>,
     registry: RealtimeDuplexRegistry,
     initial_cfg: DuplexConfig,
 ) {
+    handle_realtime_socket_with_services(
+        socket,
+        engine,
+        registry,
+        RealtimeServices::default(),
+        initial_cfg,
+    )
+    .await;
+}
+
+/// Drive a bidirectional full-duplex WebSocket connection wired to shared voice-clone,
+/// DeltaViT vision-session, and speculative KV-prefill services.
+pub async fn handle_realtime_socket_with_services(
+    socket: WebSocket,
+    engine: Option<SharedState>,
+    registry: RealtimeDuplexRegistry,
+    services: RealtimeServices,
+    initial_cfg: DuplexConfig,
+) {
     let (mut ws_tx, mut ws_rx) = socket.split();
     let (out_tx, mut out_rx) = mpsc::channel::<ServerEvent>(256);
-    let mut conn = RealtimeConnectionState::new(initial_cfg, registry, engine, out_tx);
+    let mut conn = RealtimeConnectionState::new(initial_cfg, registry, engine, services, out_tx);
 
     conn.emit(ServerEvent::SessionCreated {
         event_id: next_id("evt"),
@@ -767,6 +945,8 @@ pub async fn handle_realtime_socket(
             handle.abort();
         }
     }
+    conn.ext
+        .zeroize_on_disconnect(&conn.session_id, &conn.services);
 }
 
 /// Axum WebSocket upgrade handler mounted at `/v1/realtime` and `/v1/voice`.
@@ -774,6 +954,9 @@ pub async fn realtime_ws(
     ws: WebSocketUpgrade,
     State(state): ExtractedState,
     Extension(registry): Extension<RealtimeDuplexRegistry>,
+    voice_clones: Option<Extension<VoiceCloneExtension>>,
+    delta_sessions: Option<Extension<DeltaViTSessionExtension>>,
+    speculative_prefill: Option<Extension<SpeculativePrefillExtension>>,
     Query(query): Query<RealtimeQueryParams>,
 ) -> impl IntoResponse {
     let mut cfg = DuplexConfig::default();
@@ -785,7 +968,15 @@ pub async fn realtime_ws(
     if let Some(voice) = query.voice.filter(|v| !v.trim().is_empty()) {
         cfg.voice = Some(voice);
     }
-    ws.on_upgrade(move |socket| handle_realtime_socket(socket, Some(state), registry, cfg))
+    let services = RealtimeServices::from_server(
+        &state,
+        voice_clones.map(|Extension(e)| Arc::clone(e.registry())),
+        delta_sessions.map(|Extension(e)| Arc::clone(e.registry())),
+        speculative_prefill.map(|Extension(e)| Arc::clone(e.coordinator())),
+    );
+    ws.on_upgrade(move |socket| {
+        handle_realtime_socket_with_services(socket, Some(state), registry, services, cfg)
+    })
 }
 
 #[cfg(test)]

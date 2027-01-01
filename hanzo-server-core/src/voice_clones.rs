@@ -18,14 +18,17 @@ use std::time::Instant;
 
 use axum::{
     extract::Path,
-    http::StatusCode,
+    http::{header::HeaderName, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     routing::{delete, get, post},
     Extension, Json, Router,
 };
 use base64::{engine::general_purpose::STANDARD as BASE64_STD, Engine as _};
 use hanzo_engine::{
-    speech_models::pcm_stream::{pcm16_sample_to_f32, soft_clip_sample, DEFAULT_SOFT_CLIP_KNEE},
+    speech_models::{
+        catalog::lookup_speech_catalog,
+        pcm_stream::{pcm16_sample_to_f32, soft_clip_sample, DEFAULT_SOFT_CLIP_KNEE},
+    },
     speech_utils, Hanzo,
 };
 use serde::{Deserialize, Serialize};
@@ -43,8 +46,23 @@ pub const MIN_CLONE_DURATION_SECS: f32 = 2.5;
 pub const MAX_CLONE_DURATION_SECS: f32 = 60.0;
 pub const LUXTTS_SAMPLE_RATE: u32 = 48_000;
 pub const QWEN3_TTS_SAMPLE_RATE: u32 = 24_000;
+pub const HEADER_TTS_MODEL: &str = "x-hanzo-tts-model";
+pub const HEADER_VOICE_CLONED: &str = "x-hanzo-voice-cloned";
+pub const HEADER_VOICE_UPGRADED_FROM: &str = "x-hanzo-voice-upgraded-from";
 const TARGET_RMS_MINUS_18_DBFS: f32 = 0.125_892_54;
 const CLONE_VOICE_PREFIX: &str = "clone:";
+
+/// Resolution outcome when a voice clone (`voice: "clone:<id>"`) or raw `reference_audio`
+/// is requested on `/v1/audio/speech`, `/v1/realtime`, or `/v1/voice`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedVoiceClone {
+    pub effective_model: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upgraded_from: Option<String>,
+    pub sample_rate_hz: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clone_id: Option<String>,
+}
 
 const BUILTIN_APACHE2_VOICES: &[(&str, &str, &str, u32, &str)] = &[
     ("vivian", "Vivian", "qwen3-tts", 24_000, "en"),
@@ -232,28 +250,248 @@ impl VoiceCloneRegistry {
         true
     }
 
+    pub fn preferred_backend(&self, id: &str) -> Option<String> {
+        self.clones.read().ok()?.get(id)?.summary.preferred_backend.clone()
+    }
+
+    pub fn contains(&self, id: &str) -> bool {
+        self.clones.read().ok().is_some_and(|m| m.contains_key(id))
+    }
+
     pub fn resolve_reference_wav_base64(&self, id: &str, model_hint: &str) -> Option<(String, u32)> {
         let guard = self.clones.read().ok()?;
         let entry = guard.get(id)?;
         let low = model_hint.to_ascii_lowercase();
-        let want_48k = low.contains("luxtts") || low.contains("lux-tts") || low.contains("48k")
+        let want_48k = low.contains("luxtts") || low.contains("lux-tts") || low.contains("lux_tts") || low.contains("48k")
             || (low == "default" && entry.summary.preferred_backend.as_deref() == Some("luxtts"));
         let (wav, sr) = if want_48k { (&entry.wav_48k, LUXTTS_SAMPLE_RATE) } else { (&entry.wav_24k, QWEN3_TTS_SAMPLE_RATE) };
         Some((BASE64_STD.encode(wav), sr))
     }
 }
 
-/// Resolve `voice: "clone:<id>"` on `/v1/audio/speech` into studio-cleaned `reference_audio`.
-pub fn resolve_speech_voice_clone(req: &mut SpeechGenerationRequest, registry: &VoiceCloneRegistry) -> Result<Option<u32>, String> {
-    let Some(clone_id) = req.voice.as_deref().map(str::trim).and_then(|v| v.strip_prefix(CLONE_VOICE_PREFIX)).map(str::to_owned) else {
+/// Returns `true` when `model` is empty, `"auto"`, or a non-cloning TTS model (such as
+/// Kokoro-82M / `zen-voice-mini` / Supertonic / TinyVoca / generic `tts-1*`) that cannot
+/// honor zero-shot `reference_audio` voice cloning.
+pub fn is_non_cloning_tts_model(model: &str) -> bool {
+    let raw = model.trim().to_ascii_lowercase();
+    if raw.is_empty() {
+        return true;
+    }
+    let leaf = raw.rsplit(['/', ':']).next().unwrap_or(&raw);
+    if matches!(
+        leaf,
+        "auto"
+            | "kokoro"
+            | "kokoro-82m"
+            | "kokoro_82m"
+            | "zen-voice-mini"
+            | "supertonic"
+            | "supertonic3"
+            | "tiny_voca"
+            | "tinyvoca"
+            | "tts-1"
+            | "tts-1-hd"
+    ) {
+        return true;
+    }
+    raw.contains("kokoro")
+        || raw.contains("zen-voice-mini")
+        || raw.contains("supertonic")
+        || raw.contains("tiny_voca")
+        || raw.contains("tinyvoca")
+}
+
+/// Returns `true` when `model` identifies a permissive Apache-2.0 clone-capable TTS backend
+/// (`luxtts` or `qwen3-tts` / `zen3-tts`).
+pub fn is_clone_capable_tts_model(model: &str) -> bool {
+    let low = model.trim().to_ascii_lowercase();
+    if low.is_empty() || is_non_cloning_tts_model(&low) {
+        return false;
+    }
+    if low.contains("luxtts")
+        || low.contains("lux-tts")
+        || low.contains("lux_tts")
+        || low.contains("qwen3-tts")
+        || low.contains("qwen3_tts")
+        || low.contains("zen3-tts")
+    {
+        return true;
+    }
+    lookup_speech_catalog(&low)
+        .is_some_and(|e| e.capabilities.voice_cloning && e.is_strict_permissive())
+}
+
+/// Pick the best clone-capable Apache-2.0 TTS model, preferring loaded models first, then
+/// `preferred_backend` (`luxtts` or `qwen3-tts`), defaulting to `luxtts`.
+pub fn select_clone_capable_tts_model(
+    preferred_backend: Option<&str>,
+    loaded_models: &[String],
+) -> String {
+    let pref = preferred_backend.map(str::to_ascii_lowercase);
+    let matches_pref = |id: &str| {
+        let low = id.to_ascii_lowercase();
+        match pref.as_deref() {
+            Some("luxtts") => low.contains("luxtts") || low.contains("lux-tts") || low.contains("lux_tts"),
+            Some("qwen3-tts") | Some("qwen3_tts") => low.contains("qwen3-tts") || low.contains("qwen3_tts") || low.contains("zen3-tts"),
+            _ => false,
+        }
+    };
+    if let Some(m) = loaded_models.iter().find(|m| is_clone_capable_tts_model(m) && matches_pref(m)) {
+        return m.clone();
+    }
+    if let Some(m) = loaded_models.iter().find(|m| is_clone_capable_tts_model(m)) {
+        return m.clone();
+    }
+    match pref.as_deref() {
+        Some("qwen3-tts") | Some("qwen3_tts") => "qwen3-tts".into(),
+        _ => "luxtts".into(),
+    }
+}
+
+/// Resolve `voice: "clone:<id>"` or raw `reference_audio` on `/v1/audio/speech`, automatically
+/// upgrading non-cloning models (e.g. `kokoro`, `zen-voice-mini`, `auto`, `""`) to a clone-capable
+/// Apache-2.0 model (`luxtts` or `qwen3-tts`, checking `loaded_models` first).
+pub fn resolve_speech_voice_clone_with_models(
+    req: &mut SpeechGenerationRequest,
+    registry: &VoiceCloneRegistry,
+    loaded_models: &[String],
+) -> Result<Option<ResolvedVoiceClone>, String> {
+    let clone_id = req
+        .voice
+        .as_deref()
+        .map(str::trim)
+        .and_then(|v| v.strip_prefix(CLONE_VOICE_PREFIX))
+        .map(str::to_owned);
+    let has_ref_audio = req
+        .reference_audio
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    if clone_id.is_none() && !has_ref_audio {
+        return Ok(None);
+    }
+    let preferred = if let Some(ref cid) = clone_id {
+        if cid.is_empty() {
+            return Err("Empty voice clone id in `voice: \"clone:...\"`.".into());
+        }
+        if !registry.contains(cid) {
+            return Err(format!("Unknown voice clone id `{cid}`."));
+        }
+        registry.preferred_backend(cid)
+    } else {
+        None
+    };
+
+    let orig_model = req.model.trim().to_owned();
+    let mut upgraded_from = None;
+    if is_non_cloning_tts_model(&orig_model) {
+        let effective = select_clone_capable_tts_model(preferred.as_deref(), loaded_models);
+        upgraded_from = Some(if orig_model.is_empty() { "auto".into() } else { orig_model });
+        req.model = effective;
+    } else if orig_model.eq_ignore_ascii_case("default") {
+        let loaded_clone = loaded_models.iter().any(|m| is_clone_capable_tts_model(m));
+        let loaded_non_clone = loaded_models.iter().find(|m| is_non_cloning_tts_model(m));
+        if loaded_clone || loaded_non_clone.is_some() {
+            let effective = select_clone_capable_tts_model(preferred.as_deref(), loaded_models);
+            if let Some(non_clone) = loaded_non_clone {
+                if !loaded_clone {
+                    upgraded_from = Some(non_clone.clone());
+                }
+            }
+            req.model = effective;
+        }
+    }
+
+    let sample_rate_hz = if let Some(ref cid) = clone_id {
+        let (b64_wav, sr) = registry
+            .resolve_reference_wav_base64(cid, &req.model)
+            .ok_or_else(|| format!("Unknown voice clone id `{cid}`."))?;
+        if !has_ref_audio {
+            req.reference_audio = Some(b64_wav);
+        }
+        req.voice = None;
+        sr
+    } else if req.model.to_ascii_lowercase().contains("lux") {
+        LUXTTS_SAMPLE_RATE
+    } else {
+        QWEN3_TTS_SAMPLE_RATE
+    };
+
+    Ok(Some(ResolvedVoiceClone {
+        effective_model: req.model.clone(),
+        upgraded_from,
+        sample_rate_hz,
+        clone_id,
+    }))
+}
+
+/// Resolve `voice: "clone:<id>"` or raw `reference_audio` without loaded-model hints.
+pub fn resolve_speech_voice_clone(
+    req: &mut SpeechGenerationRequest,
+    registry: &VoiceCloneRegistry,
+) -> Result<Option<ResolvedVoiceClone>, String> {
+    resolve_speech_voice_clone_with_models(req, registry, &[])
+}
+
+/// Resolve `voice: "clone:<id>"` for `/v1/realtime` and `/v1/voice` sessions, upgrading off
+/// non-cloning TTS models (e.g. `kokoro`) onto a clone-capable Apache-2.0 TTS model.
+pub fn resolve_realtime_voice_clone(
+    voice: &str,
+    current_tts_model: Option<&str>,
+    registry: &VoiceCloneRegistry,
+    loaded_models: &[String],
+) -> Result<Option<(ResolvedVoiceClone, String)>, String> {
+    let Some(clone_id) = voice.trim().strip_prefix(CLONE_VOICE_PREFIX) else {
         return Ok(None);
     };
-    if clone_id.is_empty() { return Err("Empty voice clone id in `voice: \"clone:...\"`.".into()); }
-    let (b64_wav, sr) = registry.resolve_reference_wav_base64(&clone_id, &req.model)
+    if clone_id.is_empty() {
+        return Err("Empty voice clone id in `voice: \"clone:...\"`.".into());
+    }
+    if !registry.contains(clone_id) {
+        return Err(format!("Unknown voice clone id `{clone_id}`."));
+    }
+    let preferred = registry.preferred_backend(clone_id);
+    let cur = current_tts_model.unwrap_or("kokoro").trim();
+    let (effective_model, upgraded_from) = if is_non_cloning_tts_model(cur) || cur.eq_ignore_ascii_case("default") {
+        let eff = select_clone_capable_tts_model(preferred.as_deref(), loaded_models);
+        let from = if cur.is_empty() { Some("kokoro".into()) } else { Some(cur.to_owned()) };
+        (eff, from)
+    } else {
+        (cur.to_owned(), None)
+    };
+    let (b64_wav, sr) = registry
+        .resolve_reference_wav_base64(clone_id, &effective_model)
         .ok_or_else(|| format!("Unknown voice clone id `{clone_id}`."))?;
-    if req.reference_audio.as_deref().map(str::trim).is_none_or(str::is_empty) { req.reference_audio = Some(b64_wav); }
-    req.voice = None;
-    Ok(Some(sr))
+    Ok(Some((
+        ResolvedVoiceClone {
+            effective_model,
+            upgraded_from,
+            sample_rate_hz: sr,
+            clone_id: Some(clone_id.to_owned()),
+        },
+        b64_wav,
+    )))
+}
+
+/// Attach `x-hanzo-tts-model`, `x-hanzo-voice-cloned`, and `x-hanzo-voice-upgraded-from`
+/// response headers on `POST /v1/audio/speech`.
+pub fn attach_speech_voice_clone_headers(
+    headers: &mut HeaderMap,
+    tts_model: &str,
+    resolved: Option<&ResolvedVoiceClone>,
+) {
+    let model = resolved.map_or(tts_model, |r| r.effective_model.as_str());
+    if let Ok(val) = HeaderValue::from_str(model) {
+        headers.insert(HeaderName::from_static(HEADER_TTS_MODEL), val);
+    }
+    if let Some(r) = resolved {
+        headers.insert(HeaderName::from_static(HEADER_VOICE_CLONED), HeaderValue::from_static("true"));
+        if let Some(ref from) = r.upgraded_from {
+            if let Ok(val) = HeaderValue::from_str(from) {
+                headers.insert(HeaderName::from_static(HEADER_VOICE_UPGRADED_FROM), val);
+            }
+        }
+    }
 }
 
 #[derive(Clone, Default)]
