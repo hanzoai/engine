@@ -278,6 +278,7 @@ pub mod shape;
 mod solo;
 pub mod speech_generation;
 pub mod speech_stream;
+pub mod speculative_prefill;
 pub mod streaming;
 pub mod tenant;
 pub mod threed_generation;
