@@ -15,8 +15,7 @@ pub mod speech_npu;
 #[cfg(test)]
 pub(crate) mod test_utils;
 pub mod utils;
-#[cfg(feature = "xdna-npu")]
-pub(crate) mod xdna;
+pub mod xdna;
 
 pub use accelerator_profile::{
     plan_host_placement, probe_host_topology, AcceleratorDevice, HostAcceleratorTopology,
@@ -48,8 +47,15 @@ pub use speech_npu::{
 };
 #[cfg(test)]
 pub use test_utils::{MockExecutor, MockShared, MockTokenizer};
+pub use xdna::{
+    discover_xdna_in_sysfs_root, merge_sysfs_and_uapi, parse_xdna_sysfs_dir, probe_xdna_direct,
+    query_xdna_uapi_with, xdna_device, AmdxdnaAieVersion, AmdxdnaDrmGetInfo,
+    AmdxdnaFirmwareVersion, AmdxdnaPowerModeInfo, XdnaDirectDeviceInfo, XdnaPowerMode,
+    XdnaSysfsInfo, XdnaUapiQueryResult, AMDXDNA_INFO_AIE_VERSION, AMDXDNA_INFO_FIRMWARE_VERSION,
+    AMDXDNA_INFO_POWER_MODE, DRM_IOCTL_AMDXDNA_GET_INFO,
+};
 #[cfg(feature = "xdna-npu")]
-pub use xdna::{xdna_check_kernels, xdna_device, XdnaExecutor, XdnaShapeCheck};
+pub use xdna::{xdna_check_kernels, XdnaExecutor, XdnaShapeCheck};
 
 #[cfg(test)]
 mod hardware_tests {

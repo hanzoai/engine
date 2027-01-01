@@ -2,6 +2,7 @@ use super::*;
 use crate::npu::test_utils::{env_test_lock, EnvVarGuard};
 
 /// State of a fake XRT shim without hardware, isolated per test thread.
+#[cfg(feature = "xdna-npu")]
 #[derive(Default)]
 struct Fake {
     /// Never unmapped, so any late write after close is observable instead of UB.
@@ -11,25 +12,30 @@ struct Fake {
     closed: usize,
 }
 
+#[cfg(feature = "xdna-npu")]
 thread_local! {
     static FAKE: Mutex<Fake> = Mutex::default();
 }
 
+#[cfg(feature = "xdna-npu")]
 fn fake<R>(f: impl FnOnce(&mut Fake) -> R) -> R {
     FAKE.with(|fake| f(&mut fake.lock().unwrap()))
 }
 
+#[cfg(feature = "xdna-npu")]
 unsafe fn write_text(to: *mut c_char, len: usize, text: &str) {
     assert!(text.len() < len);
     std::ptr::copy_nonoverlapping(text.as_ptr().cast(), to, text.len());
     *to.add(text.len()) = 0;
 }
 
+#[cfg(feature = "xdna-npu")]
 unsafe extern "C" fn fake_device(name: *mut c_char, len: usize, _: *mut c_char, _: usize) -> c_int {
     write_text(name, len, "RyzenAI-npu5");
     0
 }
 
+#[cfg(feature = "xdna-npu")]
 unsafe extern "C" fn fake_open(
     _: *const c_char,
     out: *mut *mut c_void,
@@ -40,10 +46,12 @@ unsafe extern "C" fn fake_open(
     0
 }
 
+#[cfg(feature = "xdna-npu")]
 unsafe extern "C" fn fake_close(_: *mut c_void) {
     fake(|f| f.closed += 1);
 }
 
+#[cfg(feature = "xdna-npu")]
 unsafe extern "C" fn fake_alloc(
     _: *mut c_void,
     _: c_int,
@@ -61,6 +69,7 @@ unsafe extern "C" fn fake_alloc(
     0
 }
 
+#[cfg(feature = "xdna-npu")]
 unsafe extern "C" fn fake_sync(
     _: *mut c_void,
     _: u32,
@@ -72,6 +81,7 @@ unsafe extern "C" fn fake_sync(
     0
 }
 
+#[cfg(feature = "xdna-npu")]
 unsafe extern "C" fn fake_run(
     _: *mut c_void,
     _: u32,
@@ -93,6 +103,7 @@ unsafe extern "C" fn fake_run(
     c_int::from(fails)
 }
 
+#[cfg(feature = "xdna-npu")]
 #[test]
 fn a_failed_command_closes_the_session() {
     fake(|f| *f = Fake::default());
@@ -232,6 +243,7 @@ fn rejects_shapes_whose_size_overflows() {
     assert!(read(usize::MAX / 2, 1, 1).is_err());
 }
 
+#[cfg(feature = "xdna-npu")]
 #[test]
 fn rejects_wrong_input_length_before_loading() {
     let bucket = BucketSpec {
@@ -271,4 +283,156 @@ fn engine_xdna_target_override_wins_over_legacy() {
     drop(_legacy);
     let _unset_legacy = EnvVarGuard::unset(XDNA_TARGET_ENV_LEGACY);
     assert_eq!(target_override(), None);
+}
+
+#[test]
+fn amdxdna_uapi_ioctl_constants_and_struct_layout() {
+    assert_eq!(DRM_IOCTL_BASE, 0x64);
+    assert_eq!(DRM_COMMAND_BASE, 0x40);
+    assert_eq!(DRM_AMDXDNA_GET_INFO, 7);
+    assert_eq!(DRM_IOCTL_AMDXDNA_GET_INFO, 0xC010_6447);
+    assert_eq!(AMDXDNA_INFO_AIE_VERSION, 2);
+    assert_eq!(AMDXDNA_INFO_FIRMWARE_VERSION, 8);
+    assert_eq!(AMDXDNA_INFO_POWER_MODE, 9);
+    assert_eq!(std::mem::size_of::<AmdxdnaDrmGetInfo>(), 16);
+    assert_eq!(std::mem::align_of::<AmdxdnaDrmGetInfo>(), 8);
+    assert_eq!(std::mem::size_of::<AmdxdnaAieVersion>(), 8);
+    assert_eq!(std::mem::size_of::<AmdxdnaFirmwareVersion>(), 16);
+    assert_eq!(std::mem::size_of::<AmdxdnaPowerModeInfo>(), 8);
+
+    // Exact field offsets match Linux include/uapi/drm/amdxdna_accel.h.
+    let info = AmdxdnaDrmGetInfo { param: 8, buffer_size: 16, buffer: 0xdead_beef };
+    let base = std::ptr::addr_of!(info) as usize;
+    assert_eq!(std::ptr::addr_of!(info.param) as usize - base, 0);
+    assert_eq!(std::ptr::addr_of!(info.buffer_size) as usize - base, 4);
+    assert_eq!(std::ptr::addr_of!(info.buffer) as usize - base, 8);
+}
+
+#[test]
+fn evo_strix_halo_sysfs_and_direct_uapi_probe_without_xrt_or_openvino() {
+    let root = tempfile::tempdir().unwrap();
+    let accel0_dev = root.path().join("accel0").join("device");
+    std::fs::create_dir_all(&accel0_dev).unwrap();
+    std::fs::write(accel0_dev.join("vbnv"), "RyzenAI-npu5\n").unwrap();
+    std::fs::write(accel0_dev.join("fw_version"), "1.1.2.65\n").unwrap();
+    std::fs::write(accel0_dev.join("vendor"), "0x1022\n").unwrap();
+    std::fs::write(accel0_dev.join("device"), "0x17f0\n").unwrap();
+    std::fs::write(
+        accel0_dev.join("uevent"),
+        "DRIVER=amdxdna\nPCI_CLASS=118000\nPCI_ID=1022:17F0\nPCI_SLOT_NAME=0000:c7:00.1\n",
+    )
+    .unwrap();
+    std::fs::write(accel0_dev.join("power_mode"), "default\n").unwrap();
+
+    // Unrelated Intel NPU node in same sysfs root must not confuse XDNA discovery.
+    let intel_dev = root.path().join("accel1").join("device");
+    std::fs::create_dir_all(&intel_dev).unwrap();
+    std::fs::write(intel_dev.join("vendor"), "0x8086\n").unwrap();
+    std::fs::write(intel_dev.join("device"), "0x7d1d\n").unwrap();
+    std::fs::write(intel_dev.join("uevent"), "DRIVER=intel_vpu\nPCI_ID=8086:7D1D\n").unwrap();
+
+    let (node, _, sysfs) = discover_xdna_in_sysfs_root(root.path()).expect("must find accel0");
+    assert_eq!(node, "accel0");
+    assert!(sysfs.is_amd_xdna);
+    assert_eq!(sysfs.vbnv.as_deref(), Some("RyzenAI-npu5"));
+    assert_eq!(sysfs.fw_version_raw.as_deref(), Some("1.1.2.65"));
+    assert_eq!(
+        sysfs.firmware_version,
+        Some(AmdxdnaFirmwareVersion { major: 1, minor: 1, patch: 2, build: 65 })
+    );
+    assert_eq!(sysfs.pci_vendor, Some(AMD_PCI_VENDOR_ID));
+    assert_eq!(sysfs.pci_device, Some(AMD_XDNA2_STRIX_PCI_DEVICE_ID));
+    assert_eq!(sysfs.pci_id_string().as_deref(), Some("1022:17f0"));
+    assert_eq!(sysfs.driver.as_deref(), Some("amdxdna"));
+    assert_eq!(sysfs.pci_slot.as_deref(), Some("0000:c7:00.1"));
+    assert_eq!(sysfs.target.as_deref(), Some("npu2"));
+    assert_eq!(sysfs.power_mode, Some(XdnaPowerMode::Default));
+
+    // Simulate Linux kernel amdxdna answering DRM_IOCTL_AMDXDNA_GET_INFO on /dev/accel/accel0.
+    let mut seen_params = Vec::new();
+    let uapi = query_xdna_uapi_with(|code, req| {
+        assert_eq!(code, DRM_IOCTL_AMDXDNA_GET_INFO);
+        assert_ne!(req.buffer, 0);
+        seen_params.push(req.param);
+        match req.param {
+            AMDXDNA_INFO_AIE_VERSION => {
+                assert_eq!(req.buffer_size, 8);
+                // SAFETY: `req.buffer` points to the caller's live `AmdxdnaAieVersion` on stack.
+                unsafe { *(req.buffer as *mut AmdxdnaAieVersion) = AmdxdnaAieVersion { major: 1, minor: 1 }; }
+                Ok(())
+            }
+            AMDXDNA_INFO_FIRMWARE_VERSION => {
+                assert_eq!(req.buffer_size, 16);
+                // SAFETY: `req.buffer` points to the caller's live `AmdxdnaFirmwareVersion` on stack.
+                unsafe {
+                    *(req.buffer as *mut AmdxdnaFirmwareVersion) =
+                        AmdxdnaFirmwareVersion { major: 1, minor: 1, patch: 2, build: 65 };
+                }
+                Ok(())
+            }
+            AMDXDNA_INFO_POWER_MODE => {
+                assert_eq!(req.buffer_size, 8);
+                // SAFETY: `req.buffer` points to the caller's live `AmdxdnaPowerModeInfo` on stack.
+                unsafe { *(req.buffer as *mut AmdxdnaPowerModeInfo) = AmdxdnaPowerModeInfo { power_mode: 4, pad: [0; 7] }; }
+                Ok(())
+            }
+            other => panic!("unexpected amdxdna GET_INFO param {other}"),
+        }
+    });
+    assert_eq!(
+        seen_params,
+        vec![AMDXDNA_INFO_AIE_VERSION, AMDXDNA_INFO_FIRMWARE_VERSION, AMDXDNA_INFO_POWER_MODE]
+    );
+    assert_eq!(uapi.queries_succeeded, 3);
+    assert_eq!(uapi.aie_version.unwrap().to_string(), "1.1");
+    assert_eq!(uapi.firmware_version.unwrap().to_string(), "1.1.2.65");
+    assert_eq!(uapi.power_mode, Some(XdnaPowerMode::Turbo));
+
+    let merged = merge_sysfs_and_uapi(PathBuf::from(DEFAULT_XDNA_DEV_PATH), true, sysfs, Some(uapi));
+    assert!(merged.device_node_present && merged.uapi_queried && merged.is_xdna2());
+    assert_eq!(merged.device_name, "RyzenAI-npu5");
+    assert_eq!(merged.pci_id_string().as_deref(), Some("1022:17f0"));
+    assert_eq!(merged.power_mode, Some(XdnaPowerMode::Turbo));
+    println!(
+        "[npu::xdna::uapi] dev={} vbnv={} pci={} fw={} aie={} power_mode={} target={} ioctl={:#010x}",
+        merged.dev_path.display(),
+        merged.device_name,
+        merged.pci_id_string().unwrap_or_default(),
+        merged.firmware_version.unwrap(),
+        merged.aie_version.unwrap(),
+        merged.power_mode.unwrap().as_str(),
+        merged.target.as_deref().unwrap_or("unknown"),
+        DRM_IOCTL_AMDXDNA_GET_INFO,
+    );
+}
+
+#[test]
+fn uapi_partial_error_tolerance_and_non_amd_rejection() {
+    // Power-mode ioctl unsupported on older kernel still preserves AIE + FW query results.
+    let partial = query_xdna_uapi_with(|_, req| match req.param {
+        AMDXDNA_INFO_AIE_VERSION => {
+            unsafe { *(req.buffer as *mut AmdxdnaAieVersion) = AmdxdnaAieVersion { major: 1, minor: 0 }; }
+            Ok(())
+        }
+        AMDXDNA_INFO_FIRMWARE_VERSION => {
+            unsafe { *(req.buffer as *mut AmdxdnaFirmwareVersion) = AmdxdnaFirmwareVersion { major: 1, minor: 0, patch: 0, build: 12 }; }
+            Ok(())
+        }
+        _ => Err(std::io::Error::from_raw_os_error(libc::EOPNOTSUPP)),
+    });
+    assert_eq!(partial.queries_succeeded, 2);
+    assert!(partial.aie_version.is_some() && partial.firmware_version.is_some() && partial.power_mode.is_none());
+
+    // Phoenix XDNA1 (1022:1502) -> "npu"; Intel VPU (8086:7d1d) -> not XDNA.
+    assert_eq!(xdna_target_for_pci(0x1022, 0x1502), Some("npu"));
+    assert_eq!(xdna_target_for_pci(0x1022, 0x17f0), Some("npu2"));
+    assert_eq!(xdna_target_for_pci(0x1022, 0x17f1), Some("npu2"));
+    assert_eq!(xdna_target_for_pci(0x8086, 0x7d1d), None);
+
+    let intel_dir = tempfile::tempdir().unwrap();
+    std::fs::write(intel_dir.path().join("vendor"), "0x8086\n").unwrap();
+    std::fs::write(intel_dir.path().join("device"), "0x7d1d\n").unwrap();
+    std::fs::write(intel_dir.path().join("uevent"), "DRIVER=intel_vpu\n").unwrap();
+    let intel = parse_xdna_sysfs_dir(intel_dir.path()).unwrap();
+    assert!(!intel.is_amd_xdna && intel.target.is_none());
 }

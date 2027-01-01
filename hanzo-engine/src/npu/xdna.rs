@@ -1,22 +1,30 @@
 //! AMD XDNA executor: XLM-RoBERTa embeddings with the weight multiplications
-//! on the NPU and everything else on the CPU.
-//!
-//! The NPU kernels are mlir-aie's whole-array matrix multiply, compiled ahead
-//! of time by `scripts/xdna/build_kernels.py` for XDNA1 or XDNA2. Inputs and
-//! weights are rounded to bf16; products accumulate in f32. XRT is reached
-//! through `scripts/xdna/xrt_shim.cpp`, loaded at run time.
+//! on the NPU and everything else on the CPU, plus direct Linux `/dev/accel/accel0`
+//! UAPI (`amdxdna_accel.h`) + sysfs detection requiring neither XRT nor OpenVINO.
+#![cfg_attr(not(feature = "xdna-npu"), allow(dead_code))]
 
+#[path = "xdna_uapi.rs"]
+mod uapi;
+pub use uapi::*;
+
+#[cfg(feature = "xdna-npu")]
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::path::{Path, PathBuf};
+#[cfg(feature = "xdna-npu")]
 use std::sync::{Arc, Mutex};
+#[cfg(feature = "xdna-npu")]
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
+#[cfg(feature = "xdna-npu")]
 use libloading::{Library, Symbol};
+#[cfg(feature = "xdna-npu")]
 use rayon::prelude::*;
 use serde::Deserialize;
 
+#[cfg(feature = "xdna-npu")]
 use crate::npu::executor::{BucketSpec, GraphBundle, GraphExecutor, ProbeStatus};
+#[cfg(feature = "xdna-npu")]
 use crate::npu::hybrid_encoder::{
     multiply, CpuProjector, EncoderConfig, HybridEncoder, Projection, Projector,
 };
@@ -37,14 +45,22 @@ const COMMAND_TIMEOUT_MS: u32 = 5_000;
 const MESSAGE_BYTES: usize = 512;
 
 // Kernel argument positions, which select each buffer's memory bank.
+#[cfg(feature = "xdna-npu")]
 const ARG_INSTRUCTIONS: c_int = 1;
+#[cfg(feature = "xdna-npu")]
 const ARG_A: c_int = 3;
+#[cfg(feature = "xdna-npu")]
 const ARG_B: c_int = 4;
+#[cfg(feature = "xdna-npu")]
 const ARG_C: c_int = 5;
 
+#[cfg(feature = "xdna-npu")]
 type DeviceFn = unsafe extern "C" fn(*mut c_char, usize, *mut c_char, usize) -> c_int;
+#[cfg(feature = "xdna-npu")]
 type OpenFn = unsafe extern "C" fn(*const c_char, *mut *mut c_void, *mut c_char, usize) -> c_int;
+#[cfg(feature = "xdna-npu")]
 type CloseFn = unsafe extern "C" fn(*mut c_void);
+#[cfg(feature = "xdna-npu")]
 type AllocFn = unsafe extern "C" fn(
     *mut c_void,
     c_int,
@@ -54,11 +70,14 @@ type AllocFn = unsafe extern "C" fn(
     *mut c_char,
     usize,
 ) -> c_int;
+#[cfg(feature = "xdna-npu")]
 type SyncFn = unsafe extern "C" fn(*mut c_void, u32, c_int, usize, *mut c_char, usize) -> c_int;
+#[cfg(feature = "xdna-npu")]
 type RunFn =
     unsafe extern "C" fn(*mut c_void, u32, u32, u32, u32, u32, u32, *mut c_char, usize) -> c_int;
 
 /// Call a shim function that reports failure through a message buffer.
+#[cfg(feature = "xdna-npu")]
 fn checked(what: &str, call: impl FnOnce(*mut c_char, usize) -> c_int) -> Result<()> {
     let mut message = [0u8; MESSAGE_BYTES];
     if call(message.as_mut_ptr().cast(), message.len()) == 0 {
@@ -83,6 +102,7 @@ fn target_override() -> Option<String> {
         .filter(|t| !t.trim().is_empty())
 }
 
+#[cfg(feature = "xdna-npu")]
 struct Shim {
     device: DeviceFn,
     open: OpenFn,
@@ -94,6 +114,7 @@ struct Shim {
     _library: Option<Library>,
 }
 
+#[cfg(feature = "xdna-npu")]
 impl Shim {
     fn load() -> Result<Self> {
         let path = shim_lib_path();
@@ -132,8 +153,8 @@ impl Shim {
     }
 }
 
-/// The kernel target of an XRT device name.
-fn target_of(device: &str) -> Option<&'static str> {
+/// The kernel target of an XRT or sysfs `vbnv` device name.
+pub(crate) fn target_of(device: &str) -> Option<&'static str> {
     let name = device.to_ascii_lowercase();
     // XRT's own names end in a generation number; older ones use the codename.
     let number = name.rsplit_once("npu").map_or("", |(_, tail)| tail.trim());
@@ -217,6 +238,7 @@ impl KernelIndex {
 }
 
 /// One device buffer and its host mapping.
+#[cfg(feature = "xdna-npu")]
 struct Buffer {
     index: u32,
     host: *mut c_void,
@@ -228,6 +250,7 @@ struct Buffer {
 /// A failed command may still be running, so it closes the session: that
 /// cancels the command (destroying `hw_context` before buffers) and unmaps
 /// every buffer. The handle is then null and each later call fails closed.
+#[cfg(feature = "xdna-npu")]
 struct Session {
     handle: *mut c_void,
     shim: Shim,
@@ -236,8 +259,10 @@ struct Session {
 // SAFETY: XRT objects may move between threads; `Session` is used by one
 // thread at a time because its methods that touch the device take `&mut self`
 // or run under the executor's lock.
+#[cfg(feature = "xdna-npu")]
 unsafe impl Send for Session {}
 
+#[cfg(feature = "xdna-npu")]
 impl Session {
     fn open(shim: Shim, xclbin: &Path) -> Result<Self> {
         let path = CString::new(
@@ -326,6 +351,7 @@ impl Session {
     }
 }
 
+#[cfg(feature = "xdna-npu")]
 impl Drop for Session {
     fn drop(&mut self) {
         self.close();
@@ -333,13 +359,16 @@ impl Drop for Session {
 }
 
 /// Round to the nearest bf16, ties to even.
+#[allow(clippy::cast_possible_truncation)]
 fn to_bf16(x: f32) -> u16 {
     let bits = x.to_bits();
     (bits.wrapping_add(0x7fff + ((bits >> 16) & 1)) >> 16) as u16
 }
 
+#[cfg(feature = "xdna-npu")]
 const PARALLEL_VALUES: usize = 1 << 15;
 
+#[cfg(feature = "xdna-npu")]
 fn fill_bf16(out: &mut [u16], x: &[f32]) {
     out.par_chunks_mut(PARALLEL_VALUES)
         .zip(x.par_chunks(PARALLEL_VALUES))
@@ -350,6 +379,7 @@ fn fill_bf16(out: &mut [u16], x: &[f32]) {
         });
 }
 
+#[cfg(feature = "xdna-npu")]
 struct Compiled {
     rows: usize,
     inner: usize,
@@ -357,6 +387,7 @@ struct Compiled {
     code: Buffer,
 }
 
+#[cfg(feature = "xdna-npu")]
 struct NpuProjector {
     session: Session,
     /// By ascending rows.
@@ -369,8 +400,10 @@ struct NpuProjector {
 }
 
 // SAFETY: the raw host mappings belong to `session` and move with it.
+#[cfg(feature = "xdna-npu")]
 unsafe impl Send for NpuProjector {}
 
+#[cfg(feature = "xdna-npu")]
 impl NpuProjector {
     fn new(
         shim: Shim,
@@ -474,6 +507,7 @@ impl NpuProjector {
     }
 }
 
+#[cfg(feature = "xdna-npu")]
 impl Projector for NpuProjector {
     fn add_weight(&mut self, _which: Projection, weight: Vec<f32>) -> Result<()> {
         let bytes = weight.len() * 2;
@@ -514,6 +548,7 @@ impl Projector for NpuProjector {
 /// The model directory holds the checkpoint (`config.json` and
 /// `model.safetensors` or `pytorch_model.bin`). Each bucket names the same
 /// `kernels.json`; its batch and sequence length only bound a request.
+#[cfg(feature = "xdna-npu")]
 pub struct XdnaExecutor {
     offload: bool,
     model_dir: PathBuf,
@@ -522,6 +557,7 @@ pub struct XdnaExecutor {
     npu_time: Arc<Mutex<Duration>>,
 }
 
+#[cfg(feature = "xdna-npu")]
 impl XdnaExecutor {
     pub fn new() -> Self {
         Self::with_offload(true)
@@ -543,6 +579,7 @@ impl XdnaExecutor {
     }
 }
 
+#[cfg(feature = "xdna-npu")]
 impl Default for XdnaExecutor {
     fn default() -> Self {
         Self::new()
@@ -563,6 +600,7 @@ fn sequences(ids: &[u32], mask: &[u8], seq: usize) -> Result<Vec<Vec<u32>>> {
         .collect()
 }
 
+#[cfg(feature = "xdna-npu")]
 impl GraphExecutor for XdnaExecutor {
     fn name(&self) -> &'static str {
         if self.offload {
@@ -708,6 +746,7 @@ impl GraphExecutor for XdnaExecutor {
 }
 
 /// One compiled shape compared with the CPU.
+#[cfg(feature = "xdna-npu")]
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct XdnaShapeCheck {
     pub rows: usize,
@@ -723,10 +762,29 @@ pub struct XdnaShapeCheck {
 }
 
 /// The NPU's name and the kernel target it needs, `None` when unrecognized.
+///
+/// Probes `/sys/class/accel` + `/dev/accel/accel0` UAPI directly first (zero XRT or OpenVINO
+/// dependency), falling back to the XRT shim when compiled with `--features xdna-npu`.
 pub fn xdna_device() -> Result<(String, Option<&'static str>)> {
-    let name = Shim::load()?.device_name()?;
-    let target = target_of(&name);
-    Ok((name, target))
+    if let Ok(direct) = probe_xdna_direct() {
+        let target = target_of(&direct.device_name).or_else(|| {
+            direct
+                .pci_vendor
+                .zip(direct.pci_device)
+                .and_then(|(v, d)| xdna_target_for_pci(v, d))
+        });
+        return Ok((direct.device_name, target));
+    }
+    #[cfg(feature = "xdna-npu")]
+    {
+        let name = Shim::load()?.device_name()?;
+        let target = target_of(&name);
+        return Ok((name, target));
+    }
+    #[cfg(not(feature = "xdna-npu"))]
+    Err(anyhow!(
+        "no AMD XDNA NPU detected via {DEFAULT_ACCEL_SYSFS_ROOT} / {DEFAULT_XDNA_DEV_PATH}"
+    ))
 }
 
 /// Multiply random matrices of every compiled shape on the NPU and the CPU,
@@ -734,6 +792,7 @@ pub fn xdna_device() -> Result<(String, Option<&'static str>)> {
 ///
 /// The CPU reference multiplies the same bf16-rounded operands in f32, so the
 /// error is the NPU's own.
+#[cfg(feature = "xdna-npu")]
 pub fn xdna_check_kernels(kernels: &Path, rounds: usize) -> Result<Vec<XdnaShapeCheck>> {
     use rand::{rngs::StdRng, Rng, SeedableRng};
 

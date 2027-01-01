@@ -5,6 +5,7 @@ use hanzo_ml::Tensor;
 pub(crate) mod clip;
 pub(crate) mod conformer;
 pub mod delta_cache;
+pub mod delta_session;
 pub(crate) mod idefics2;
 pub(crate) use idefics2::idefics2_input_processor;
 pub(crate) mod image_processor;

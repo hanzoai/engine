@@ -288,7 +288,41 @@ impl DeltaPatchCache {
     pub fn cached_embeddings(&self) -> Option<&Tensor> { self.cached_embeddings.as_ref() }
     pub fn prev_fingerprints(&self) -> &[u64] { &self.prev_fingerprints }
     pub fn last_step(&self) -> Option<DeltaStepStats> { self.last_step }
-    pub fn reset(&mut self) { *self = Self::new(self.config.clone()); }
+    pub fn retained_patch_floats(&self) -> usize { self.prev_patches_flat.len() }
+    pub fn retained_fingerprints(&self) -> usize { self.prev_fingerprints.len() }
+    pub fn reset(&mut self) {
+        self.zeroize_and_clear();
+    }
+
+    /// Overwrite cached raw pixel patches, quantized fingerprints, and grid coordinates with
+    /// volatile zeros and release cached embeddings (Skydive RAM-only zero-retention privacy).
+    pub fn zeroize_and_clear(&mut self) {
+        for v in &mut self.prev_patches_flat {
+            // SAFETY: `v` is an exclusively borrowed mutable reference to an initialized `f32`.
+            unsafe { std::ptr::write_volatile(v, 0.0f32) };
+        }
+        for fp in &mut self.prev_fingerprints {
+            // SAFETY: `fp` is an exclusively borrowed mutable reference to an initialized `u64`.
+            unsafe { std::ptr::write_volatile(fp, 0u64) };
+        }
+        if let Some(ref mut grid) = self.prev_grid {
+            for cell in grid.iter_mut() {
+                // SAFETY: `cell` is an exclusively borrowed mutable reference to `[u32; 3]`.
+                unsafe { std::ptr::write_volatile(cell, [0u32; 3]) };
+            }
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+        self.prev_patches_flat.clear();
+        self.prev_patches_flat.shrink_to_fit();
+        self.prev_fingerprints.clear();
+        self.prev_fingerprints.shrink_to_fit();
+        self.prev_grid = None;
+        self.prev_patch_dim = 0;
+        self.cached_embeddings = None;
+        self.frame_idx = 0;
+        self.accum = StreamAccum::default();
+        self.last_step = None;
+    }
 
     /// Cumulative stream telemetry across all committed frames since construction or reset.
     pub fn metrics(&self) -> DeltaMetrics {

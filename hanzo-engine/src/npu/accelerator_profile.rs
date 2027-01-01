@@ -282,11 +282,20 @@ fn is_gb10_arch(arch: &str) -> bool {
 fn probe_accel_sysfs(caps: &mut HostHardwareCaps) {
     let Ok(entries) = std::fs::read_dir("/sys/class/accel") else { return };
     for entry in entries.flatten() {
-        let name = std::fs::read_to_string(entry.path().join("device/name"))
+        let dev_dir = entry.path().join("device");
+        if let Ok(info) = crate::npu::xdna::parse_xdna_sysfs_dir(&dev_dir) {
+            if info.is_amd_xdna {
+                caps.has_amd_xdna2_npu = true;
+                caps.xdna_device_name
+                    .get_or_insert_with(|| info.vbnv.unwrap_or_else(|| "amdxdna".into()));
+                continue;
+            }
+        }
+        let name = std::fs::read_to_string(dev_dir.join("name"))
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
-        let uevent = std::fs::read_to_string(entry.path().join("device/uevent")).unwrap_or_default();
+        let uevent = std::fs::read_to_string(dev_dir.join("uevent")).unwrap_or_default();
         let combined = format!("{} {uevent}", name.as_deref().unwrap_or("")).to_ascii_lowercase();
         if ["amdxdna", "xdna", "strix", "krackan", "npu4", "npu5", "npu6"].iter().any(|k| combined.contains(k)) {
             caps.has_amd_xdna2_npu = true;

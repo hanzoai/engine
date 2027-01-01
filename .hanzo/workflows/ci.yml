@@ -1,8 +1,9 @@
 # CI for the Factory runners.
 #
-# A runner executes steps directly on its own image: no job containers, no package
-# manager, no rustup. The image carries Node, Rust stable with rustfmt and clippy,
-# and a C toolchain, so every step uses those as they are.
+# A runner executes steps directly on its own NixOS image: no job containers, no
+# package manager, no rustup. To provision Rust >=1.92 (needed by cubecl-zspace)
+# without dtolnay/rust-toolchain's FHS rustc crashing on missing libz.so.1, each
+# job fetches hanzoai/ci's pinned Nix-safe bin/rust-toolchain (1.100.1).
 #
 # Three jobs, one question each: `text` reads the sources, `check` compiles them
 # and `test` runs them. Every compile-only step is in `check`, so they share one
@@ -24,6 +25,11 @@ on:
       - main
   workflow_dispatch:
 
+env:
+  CI_RUST_PIN: '70160a6990b52342b3e3675d8b3f3286f386c204'
+  CI_RUST_SHA256: '3efcd26cc5ad1d219c5348039ecf89df200790835d8854605b1fd198fd823d00'
+  RUST_VERSION: '1.100.1'
+
 jobs:
   text:
     name: Text
@@ -31,11 +37,17 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt
+      - name: Fetch Nix-safe rust-toolchain
+        run: |
+          set -euo pipefail
+          forge="$(mktemp -d)"
+          git init -q "$forge"
+          git -C "$forge" fetch -q --depth 1 https://git.hanzo.ai/hanzoai/ci.git "$CI_RUST_PIN"
+          git -C "$forge" cat-file blob "$CI_RUST_PIN:bin/rust-toolchain" > "$RUNNER_TEMP/rust-toolchain"
+          echo "$CI_RUST_SHA256  $RUNNER_TEMP/rust-toolchain" | sha256sum -c -
+          rm -rf "$forge"
       - name: Rustfmt
-        run: cargo fmt --all -- --check
+        run: bash "$RUNNER_TEMP/rust-toolchain" "$RUST_VERSION" -- cargo fmt --all -- --check
       - name: Doc links
         if: ${{ !cancelled() }}
         run: |
@@ -55,21 +67,27 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
+      - name: Fetch Nix-safe rust-toolchain
+        run: |
+          set -euo pipefail
+          forge="$(mktemp -d)"
+          git init -q "$forge"
+          git -C "$forge" fetch -q --depth 1 https://git.hanzo.ai/hanzoai/ci.git "$CI_RUST_PIN"
+          git -C "$forge" cat-file blob "$CI_RUST_PIN:bin/rust-toolchain" > "$RUNNER_TEMP/rust-toolchain"
+          echo "$CI_RUST_SHA256  $RUNNER_TEMP/rust-toolchain" | sha256sum -c -
+          rm -rf "$forge"
       - uses: Swatinem/rust-cache@v2
       - name: Check
-        run: cargo check
+        run: bash "$RUNNER_TEMP/rust-toolchain" "$RUST_VERSION" -- cargo check
       - name: Clippy
         if: ${{ !cancelled() }}
-        run: cargo clippy --workspace --tests --examples -- -D warnings
+        run: bash "$RUNNER_TEMP/rust-toolchain" "$RUST_VERSION" -- cargo clippy --workspace --tests --examples -- -D warnings
       - name: Vulkan
         if: ${{ !cancelled() }}
-        run: cargo check -p hanzo-engine --features vulkan
+        run: bash "$RUNNER_TEMP/rust-toolchain" "$RUST_VERSION" -- cargo check -p hanzo-engine --features vulkan
       - name: Docs
         if: ${{ !cancelled() }}
-        run: cargo doc --workspace
+        run: bash "$RUNNER_TEMP/rust-toolchain" "$RUST_VERSION" -- cargo doc --workspace
 
   test:
     name: Test
@@ -77,8 +95,17 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Fetch Nix-safe rust-toolchain
+        run: |
+          set -euo pipefail
+          forge="$(mktemp -d)"
+          git init -q "$forge"
+          git -C "$forge" fetch -q --depth 1 https://git.hanzo.ai/hanzoai/ci.git "$CI_RUST_PIN"
+          git -C "$forge" cat-file blob "$CI_RUST_PIN:bin/rust-toolchain" > "$RUNNER_TEMP/rust-toolchain"
+          echo "$CI_RUST_SHA256  $RUNNER_TEMP/rust-toolchain" | sha256sum -c -
+          rm -rf "$forge"
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test -p hanzo-engine -p hanzo-quant -p hanzo-vision -p hanzo-tokenizer -p hanzo-kv-fabric
+      - name: Test
+        run: bash "$RUNNER_TEMP/rust-toolchain" "$RUST_VERSION" -- cargo test -p hanzo-engine -p hanzo-quant -p hanzo-vision -p hanzo-tokenizer -p hanzo-kv-fabric
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}

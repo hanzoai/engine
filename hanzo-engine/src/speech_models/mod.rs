@@ -5,6 +5,7 @@ mod dia;
 pub mod duplex;
 pub mod duplex_bridge;
 pub mod llada3_live;
+pub mod pcm_stream;
 pub mod qwen3_asr;
 pub mod qwen3_tts;
 pub mod utils;
@@ -39,6 +40,13 @@ pub use llada3_live::{
     DuplexControlToken, DuplexPhase, Llada3DuplexSession, Llada3LiveManifestConfig,
     Llada3LiveModel, Llada3LiveTalkerConfig, Llada3LiveThinkerRootConfig, Llada3StepInput,
     Llada3StepOutput,
+};
+pub use pcm_stream::{
+    decode_pcm16_le, encode_pcm16_le_soft_clipped, f32_to_pcm16_sample, pcm16_sample_to_f32,
+    soft_clip_sample, PcmChunk, PcmStreamConfig, PcmStreamFramer, PcmStreamTelemetry,
+    DEFAULT_FIRST_CHUNK_BYTES, DEFAULT_SOFT_CLIP_KNEE, DEFAULT_STEADY_CHUNK_BYTES,
+    HEADER_PCM_CHANNELS, HEADER_PCM_FIRST_CHUNK_BYTES, HEADER_PCM_FIRST_CHUNK_MS,
+    HEADER_PCM_SAMPLE_RATE, HEADER_PCM_TOTAL_FRAMES, PCM16_BYTES_PER_SAMPLE,
 };
 pub use qwen3_asr::{Qwen3AsrConfig, Qwen3AsrModel, Qwen3AsrPipeline};
 pub use qwen3_tts::{CodecConfig as Qwen3TtsCodecConfig, Qwen3TtsConfig, Qwen3TtsPipeline};
