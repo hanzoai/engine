@@ -27,6 +27,8 @@ pub enum DecodeGraphFallbackReason {
     ContextualMemoryGate,
     ValueProjDelta,
     LsaActive,
+    LsaHostOffload,
+    LsaWindowBoundary,
     PrefillOrCachedTokens,
     Fp8KvWarmup,
     CaptureDenied,
@@ -73,6 +75,8 @@ pub struct Zen7PerfSnapshot {
     pub decode_fallback_contextual_memory_gate: u64,
     pub decode_fallback_value_proj_delta: u64,
     pub decode_fallback_lsa_active: u64,
+    pub decode_fallback_lsa_host_offload: u64,
+    pub decode_fallback_lsa_window_boundary: u64,
     pub decode_fallback_prefill_or_cached: u64,
     pub decode_fallback_fp8_kv_warmup: u64,
     pub decode_fallback_capture_denied: u64,
@@ -177,6 +181,12 @@ impl Zen7PerfSnapshot {
             decode_fallback_lsa_active: self
                 .decode_fallback_lsa_active
                 .saturating_sub(earlier.decode_fallback_lsa_active),
+            decode_fallback_lsa_host_offload: self
+                .decode_fallback_lsa_host_offload
+                .saturating_sub(earlier.decode_fallback_lsa_host_offload),
+            decode_fallback_lsa_window_boundary: self
+                .decode_fallback_lsa_window_boundary
+                .saturating_sub(earlier.decode_fallback_lsa_window_boundary),
             decode_fallback_prefill_or_cached: self
                 .decode_fallback_prefill_or_cached
                 .saturating_sub(earlier.decode_fallback_prefill_or_cached),
@@ -206,6 +216,8 @@ impl Zen7PerfSnapshot {
             + self.decode_fallback_contextual_memory_gate
             + self.decode_fallback_value_proj_delta
             + self.decode_fallback_lsa_active
+            + self.decode_fallback_lsa_host_offload
+            + self.decode_fallback_lsa_window_boundary
             + self.decode_fallback_fp8_kv_warmup
             + self.decode_fallback_capture_denied
             + self.decode_fallback_capture_failed
@@ -222,6 +234,8 @@ impl Zen7PerfSnapshot {
             + self.decode_fallback_contextual_memory_gate
             + self.decode_fallback_value_proj_delta
             + self.decode_fallback_lsa_active
+            + self.decode_fallback_lsa_host_offload
+            + self.decode_fallback_lsa_window_boundary
             + self.decode_fallback_capture_denied
             + self.decode_fallback_capture_failed
             + self.decode_fallback_other
@@ -293,6 +307,8 @@ struct AtomicZen7PerfCounters {
     decode_fallback_contextual_memory_gate: AtomicU64,
     decode_fallback_value_proj_delta: AtomicU64,
     decode_fallback_lsa_active: AtomicU64,
+    decode_fallback_lsa_host_offload: AtomicU64,
+    decode_fallback_lsa_window_boundary: AtomicU64,
     decode_fallback_prefill_or_cached: AtomicU64,
     decode_fallback_fp8_kv_warmup: AtomicU64,
     decode_fallback_capture_denied: AtomicU64,
@@ -334,6 +350,8 @@ impl AtomicZen7PerfCounters {
             decode_fallback_contextual_memory_gate: AtomicU64::new(0),
             decode_fallback_value_proj_delta: AtomicU64::new(0),
             decode_fallback_lsa_active: AtomicU64::new(0),
+            decode_fallback_lsa_host_offload: AtomicU64::new(0),
+            decode_fallback_lsa_window_boundary: AtomicU64::new(0),
             decode_fallback_prefill_or_cached: AtomicU64::new(0),
             decode_fallback_fp8_kv_warmup: AtomicU64::new(0),
             decode_fallback_capture_denied: AtomicU64::new(0),
@@ -388,6 +406,8 @@ pub fn snapshot() -> Zen7PerfSnapshot {
             .load(r),
         decode_fallback_value_proj_delta: COUNTERS.decode_fallback_value_proj_delta.load(r),
         decode_fallback_lsa_active: COUNTERS.decode_fallback_lsa_active.load(r),
+        decode_fallback_lsa_host_offload: COUNTERS.decode_fallback_lsa_host_offload.load(r),
+        decode_fallback_lsa_window_boundary: COUNTERS.decode_fallback_lsa_window_boundary.load(r),
         decode_fallback_prefill_or_cached: COUNTERS.decode_fallback_prefill_or_cached.load(r),
         decode_fallback_fp8_kv_warmup: COUNTERS.decode_fallback_fp8_kv_warmup.load(r),
         decode_fallback_capture_denied: COUNTERS.decode_fallback_capture_denied.load(r),
@@ -430,6 +450,8 @@ pub fn reset() {
     COUNTERS.decode_fallback_contextual_memory_gate.store(0, r);
     COUNTERS.decode_fallback_value_proj_delta.store(0, r);
     COUNTERS.decode_fallback_lsa_active.store(0, r);
+    COUNTERS.decode_fallback_lsa_host_offload.store(0, r);
+    COUNTERS.decode_fallback_lsa_window_boundary.store(0, r);
     COUNTERS.decode_fallback_prefill_or_cached.store(0, r);
     COUNTERS.decode_fallback_fp8_kv_warmup.store(0, r);
     COUNTERS.decode_fallback_capture_denied.store(0, r);
@@ -610,6 +632,10 @@ pub(crate) fn record_decode_graph_fallback(reason: DecodeGraphFallbackReason) {
         }
         DecodeGraphFallbackReason::ValueProjDelta => &COUNTERS.decode_fallback_value_proj_delta,
         DecodeGraphFallbackReason::LsaActive => &COUNTERS.decode_fallback_lsa_active,
+        DecodeGraphFallbackReason::LsaHostOffload => &COUNTERS.decode_fallback_lsa_host_offload,
+        DecodeGraphFallbackReason::LsaWindowBoundary => {
+            &COUNTERS.decode_fallback_lsa_window_boundary
+        }
         DecodeGraphFallbackReason::PrefillOrCachedTokens => {
             &COUNTERS.decode_fallback_prefill_or_cached
         }

@@ -198,3 +198,80 @@ fn try_paged_lsa_bypasses_concurrent_multi_sequence_batches() -> Result<()> {
     assert!(out.is_none());
     Ok(())
 }
+
+#[test]
+fn try_paged_lsa_errors_on_missing_pinned_layer_under_graph_context() -> Result<()> {
+    let dev = Device::Cpu;
+    let q = Tensor::zeros((1, 4, 1, 16), DType::F32, &dev)?;
+    let kc = Tensor::zeros((4, 2, 16, 16), DType::F32, &dev)?;
+    let vc = Tensor::zeros((4, 2, 16, 16), DType::F32, &dev)?;
+    let bt = Tensor::zeros((1, 4), DType::U32, &dev)?;
+    let tail_step = Tensor::zeros((2,), DType::U32, &dev)?;
+    let tail_mask = Tensor::zeros((1, 1, 1, 64), DType::F32, &dev)?;
+    let topk_meta = Tensor::zeros((3,), DType::U32, &dev)?;
+
+    let _guard = crate::attention::enter_lsa_graph_context(crate::attention::LsaGraphContext {
+        config_gen: crate::attention::lsa_config_gen(),
+        tail_start: 0,
+        tail_valid_len: 32,
+        tail_cap: 64,
+        tail_step,
+        tail_mask,
+        topk_meta,
+        tail_scratch: std::sync::Arc::new(std::collections::HashMap::new()),
+        layers: std::sync::Arc::new(std::collections::HashMap::new()),
+    });
+
+    // Non-bypassed layer missing from LsaGraphContext must abort capture instead of
+    // falling through into eager paged_lsa_sdpa.
+    let sdpa_params = SdpaParams {
+        n_kv_groups: 2,
+        softcap: None,
+        softmax_scale: 0.25,
+        sliding_window: None,
+        sinks: None,
+    };
+    let err = try_paged_lsa(
+        &q,
+        &kc,
+        &vc,
+        None,
+        None,
+        &bt,
+        None,
+        32_768,
+        true,
+        &AttentionMask::None,
+        None,
+        &sdpa_params,
+        None,
+    )
+    .expect_err("missing pinned layer must return Err under LsaGraphContext");
+    assert!(
+        err.to_string().contains("missing pinned layer"),
+        "unexpected error: {err}"
+    );
+
+    // Eager-bypassed sliding-window layers still return Ok(None).
+    let sw_params = SdpaParams {
+        sliding_window: Some(128),
+        ..sdpa_params
+    };
+    let out = try_paged_lsa(
+        &q,
+        &kc,
+        &vc,
+        None,
+        None,
+        &bt,
+        None,
+        32_768,
+        true,
+        &AttentionMask::None,
+        None,
+        &sw_params,
+        None,
+    )?;
+    assert!(out.is_none());
+    Ok(())
+}

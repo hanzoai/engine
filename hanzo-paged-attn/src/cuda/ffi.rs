@@ -306,6 +306,25 @@ extern "C" {
         cache_dtype: u32,
     );
 
+    pub fn gather_kv_cache_tail_into(
+        key_cache: *const c_void,
+        value_cache: *const c_void,
+        k_out: *const c_void,
+        v_out: *const c_void,
+        k_scale: *const f32,
+        v_scale: *const f32,
+        block_table: *const c_int,
+        tail_step: *const u32,
+        tail_cap: c_int,
+        block_size: c_int,
+        num_kv_heads: c_int,
+        head_size: c_int,
+        x: c_int,
+        stream: CUstream,
+        out_dtype: u32,
+        cache_dtype: u32,
+    );
+
     pub fn paged_attention_v1_f16(
         out: *const c_void,
         query: *const c_void,

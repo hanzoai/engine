@@ -3,6 +3,7 @@ use std::{collections::HashMap, sync::Arc};
 use hanzo_ml::cuda_backend::cudarc::driver::{sys, CudaStream};
 use hanzo_ml::{DType, Device, DeviceLocation, Tensor, Var};
 
+use crate::attention::{LsaGraphContext, LsaGraphPins, LsaPinnedLayer};
 use crate::models::qsa;
 use crate::pipeline::text_models_inputs_processor::{
     PagedAttentionInputMetadata, QsaDecodeGraphMetadata,
@@ -102,6 +103,9 @@ pub(crate) struct CudaDecodeGraphKey {
     personalization_sig: u64,
     personalization_gen: u64,
     qsa_mode: Option<qsa::DecodeGraphMode>,
+    lsa_config_gen: u64,
+    lsa_layers_sig: u64,
+    q_bucket: usize,
     tensors: Vec<CudaGraphTensorKey>,
 }
 
@@ -280,6 +284,9 @@ impl CudaDecodeGraphKey {
             personalization_sig: 0,
             personalization_gen: 0,
             qsa_mode: None,
+            lsa_config_gen: 0,
+            lsa_layers_sig: 0,
+            q_bucket: 0,
             tensors,
         })
     }
@@ -320,6 +327,27 @@ impl CudaDecodeGraphKey {
 
     pub(crate) fn personalization_gen(&self) -> u64 {
         self.personalization_gen
+    }
+
+    pub(crate) fn with_lsa(mut self, config_gen: u64, layers_sig: u64, q_bucket: usize) -> Self {
+        self.lsa_config_gen = config_gen;
+        self.lsa_layers_sig = layers_sig;
+        self.q_bucket = q_bucket;
+        self
+    }
+
+    pub(crate) fn lsa_config_gen(&self) -> u64 {
+        self.lsa_config_gen
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn lsa_layers_sig(&self) -> u64 {
+        self.lsa_layers_sig
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn q_bucket(&self) -> usize {
+        self.q_bucket
     }
 
     pub(crate) fn with_qsa_mode(
@@ -806,6 +834,243 @@ impl CudaDecodeGraphMetadataBuffers {
             qsa_decode_graph,
         })
     }
+}
+
+/// Per-step snapshot of an eligible steady-state single-token LSA decode graph plan.
+pub(crate) struct LsaDecodeGraphPlan {
+    pub(crate) config_gen: u64,
+    pub(crate) layers_sig: u64,
+    pub(crate) tail_start: usize,
+    pub(crate) tail_valid_len: usize,
+    pub(crate) tail_cap: usize,
+    pub(crate) pins: LsaGraphPins,
+    pub(crate) layers: Arc<HashMap<usize, LsaPinnedLayer>>,
+}
+
+/// Persistent device buffers backing steady-state single-token LSA CUDA decode graphs.
+/// Scratch tail buffers are shared across layers with matching `(h_kv, d_h, d_v)` shapes.
+pub(crate) struct LsaDecodeGraphBuffers {
+    tail_scratch: HashMap<(usize, usize, usize), (CudaGraphVarMap, CudaGraphVarMap)>,
+    tail_mask_var: CudaGraphVarMap,
+    tail_step_var: CudaGraphVarMap,
+    topk_meta_var: CudaGraphVarMap,
+    tail_cap: usize,
+}
+
+fn lsa_tail_mask_host(tail_valid_len: usize, tail_cap: usize) -> Vec<f32> {
+    let mut mask = vec![0.0f32; tail_cap];
+    for slot in &mut mask[tail_valid_len..tail_cap] {
+        *slot = f32::NEG_INFINITY;
+    }
+    mask
+}
+
+impl LsaDecodeGraphBuffers {
+    pub(crate) fn new(
+        layers: &HashMap<usize, LsaPinnedLayer>,
+        tail_start: usize,
+        tail_valid_len: usize,
+        tail_cap: usize,
+    ) -> hanzo_ml::Result<Self> {
+        if tail_cap == 0 || tail_valid_len > tail_cap {
+            hanzo_ml::bail!(
+                "LsaDecodeGraphBuffers: invalid tail window tail_valid_len={tail_valid_len}, tail_cap={tail_cap}"
+            );
+        }
+        let mut tail_scratch: HashMap<(usize, usize, usize), (CudaGraphVarMap, CudaGraphVarMap)> =
+            HashMap::new();
+        let mut devices: HashMap<DeviceLocation, Device> = HashMap::new();
+        let mut valid_m: Option<usize> = None;
+
+        for pinned in layers.values() {
+            let p = &pinned.plan;
+            match valid_m {
+                None => valid_m = Some(p.valid_m),
+                Some(prev) if prev != p.valid_m => {
+                    hanzo_ml::bail!(
+                        "LsaDecodeGraphBuffers: inconsistent valid_m across layers ({prev} vs {})",
+                        p.valid_m
+                    );
+                }
+                Some(_) => {}
+            }
+            let dev = pinned.closed_k_buckets.device();
+            let loc = dev.location();
+            devices.entry(loc).or_insert_with(|| dev.clone());
+            let dtype = pinned.closed_k_buckets.dtype();
+            let entry = tail_scratch
+                .entry((p.h_kv, p.d_h, p.d_v))
+                .or_insert_with(|| (HashMap::new(), HashMap::new()));
+            if let std::collections::hash_map::Entry::Vacant(v) = entry.0.entry(loc) {
+                let k_zero = Tensor::zeros((1, p.h_kv, tail_cap, p.d_h), dtype, dev)?;
+                v.insert(Var::from_tensor(&k_zero)?);
+            } else if entry.0[&loc].dtype() != dtype {
+                hanzo_ml::bail!(
+                    "LsaDecodeGraphBuffers: conflicting K scratch dtype for ({}, {}, {}) on {loc:?}",
+                    p.h_kv,
+                    p.d_h,
+                    p.d_v
+                );
+            }
+            if let std::collections::hash_map::Entry::Vacant(v) = entry.1.entry(loc) {
+                let v_zero = Tensor::zeros((1, p.h_kv, tail_cap, p.d_v), dtype, dev)?;
+                v.insert(Var::from_tensor(&v_zero)?);
+            } else if entry.1[&loc].dtype() != dtype {
+                hanzo_ml::bail!(
+                    "LsaDecodeGraphBuffers: conflicting V scratch dtype for ({}, {}, {}) on {loc:?}",
+                    p.h_kv,
+                    p.d_h,
+                    p.d_v
+                );
+            }
+        }
+        if devices.is_empty() {
+            hanzo_ml::bail!("LsaDecodeGraphBuffers: no pinned LSA layers provided");
+        }
+        if devices.len() > 1 {
+            hanzo_ml::bail!(
+                "LsaDecodeGraphBuffers: multi-device LSA graphs are not supported ({} devices)",
+                devices.len()
+            );
+        }
+
+        let valid_m = valid_m.unwrap_or(0);
+        let mask_host = lsa_tail_mask_host(tail_valid_len, tail_cap);
+        let tail_start_u32 = u32::try_from(tail_start).map_err(hanzo_ml::Error::wrap)?;
+        let tail_valid_u32 = u32::try_from(tail_valid_len).map_err(hanzo_ml::Error::wrap)?;
+        let valid_m_u32 = u32::try_from(valid_m).map_err(hanzo_ml::Error::wrap)?;
+        let step_host = [tail_start_u32, tail_valid_u32];
+        let meta_host = [valid_m_u32, 0u32, 0u32];
+
+        let mut tail_mask_var = HashMap::with_capacity(devices.len());
+        let mut tail_step_var = HashMap::with_capacity(devices.len());
+        let mut topk_meta_var = HashMap::with_capacity(devices.len());
+        for (loc, dev) in &devices {
+            let mask_t = Tensor::from_vec(mask_host.clone(), (tail_cap,), dev)?;
+            let step_t = Tensor::from_vec(step_host.to_vec(), (2,), dev)?;
+            let meta_t = Tensor::from_vec(meta_host.to_vec(), (3,), dev)?;
+            tail_mask_var.insert(*loc, Var::from_tensor(&mask_t)?);
+            tail_step_var.insert(*loc, Var::from_tensor(&step_t)?);
+            topk_meta_var.insert(*loc, Var::from_tensor(&meta_t)?);
+        }
+
+        Ok(Self {
+            tail_scratch,
+            tail_mask_var,
+            tail_step_var,
+            topk_meta_var,
+            tail_cap,
+        })
+    }
+
+    pub(crate) fn copy_lsa_inputs(
+        &self,
+        tail_start: usize,
+        tail_valid_len: usize,
+        tail_cap: usize,
+    ) -> hanzo_ml::Result<()> {
+        if tail_cap != self.tail_cap || tail_valid_len > tail_cap {
+            hanzo_ml::bail!(
+                "LsaDecodeGraphBuffers::copy_lsa_inputs: tail window mismatch (len={tail_valid_len}, cap={tail_cap}, expected cap={})",
+                self.tail_cap
+            );
+        }
+        let mask_host = lsa_tail_mask_host(tail_valid_len, tail_cap);
+        let tail_start_u32 = u32::try_from(tail_start).map_err(hanzo_ml::Error::wrap)?;
+        let tail_valid_u32 = u32::try_from(tail_valid_len).map_err(hanzo_ml::Error::wrap)?;
+        let step_host = [tail_start_u32, tail_valid_u32];
+        for var in self.tail_mask_var.values() {
+            let t = Tensor::from_vec(mask_host.clone(), (tail_cap,), var.device())?;
+            var.set(&t)?;
+        }
+        for var in self.tail_step_var.values() {
+            let t = Tensor::from_vec(step_host.to_vec(), (2,), var.device())?;
+            var.set(&t)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn graph_context(
+        &self,
+        config_gen: u64,
+        tail_start: usize,
+        tail_valid_len: usize,
+        tail_cap: usize,
+        layers: Arc<HashMap<usize, LsaPinnedLayer>>,
+        device: &Device,
+    ) -> hanzo_ml::Result<LsaGraphContext> {
+        let loc = device.location();
+        let tail_step = self
+            .tail_step_var
+            .get(&loc)
+            .ok_or_else(|| {
+                hanzo_ml::Error::msg(format!(
+                    "LsaDecodeGraphBuffers missing tail_step_var for {loc:?}"
+                ))
+            })?
+            .as_detached_tensor();
+        let tail_mask = self
+            .tail_mask_var
+            .get(&loc)
+            .ok_or_else(|| {
+                hanzo_ml::Error::msg(format!(
+                    "LsaDecodeGraphBuffers missing tail_mask_var for {loc:?}"
+                ))
+            })?
+            .as_detached_tensor();
+        let topk_meta = self
+            .topk_meta_var
+            .get(&loc)
+            .ok_or_else(|| {
+                hanzo_ml::Error::msg(format!(
+                    "LsaDecodeGraphBuffers missing topk_meta_var for {loc:?}"
+                ))
+            })?
+            .as_detached_tensor();
+        let mut scratch = HashMap::with_capacity(self.tail_scratch.len());
+        for (&shape_key, (k_map, v_map)) in &self.tail_scratch {
+            let k_var = k_map.get(&loc).ok_or_else(|| {
+                hanzo_ml::Error::msg(format!(
+                    "LsaDecodeGraphBuffers missing K tail scratch for {shape_key:?} on {loc:?}"
+                ))
+            })?;
+            let v_var = v_map.get(&loc).ok_or_else(|| {
+                hanzo_ml::Error::msg(format!(
+                    "LsaDecodeGraphBuffers missing V tail scratch for {shape_key:?} on {loc:?}"
+                ))
+            })?;
+            scratch.insert(
+                shape_key,
+                (k_var.as_detached_tensor(), v_var.as_detached_tensor()),
+            );
+        }
+        Ok(LsaGraphContext {
+            config_gen,
+            tail_start,
+            tail_valid_len,
+            tail_cap,
+            tail_step,
+            tail_mask,
+            topk_meta,
+            tail_scratch: Arc::new(scratch),
+            layers,
+        })
+    }
+}
+
+/// Gate for steady-state single-token LSA CUDA decode graphs.
+/// Default-on; set `ENGINE_LSA_CUDA_GRAPHS=0` (or `HANZO_LSA_CUDA_GRAPHS=0`) to force eager decode.
+pub(crate) fn lsa_cuda_decode_graphs_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        match crate::engine_env_var("ENGINE_LSA_CUDA_GRAPHS", "HANZO_LSA_CUDA_GRAPHS") {
+            Ok(v) => !matches!(
+                v.trim(),
+                "0" | "false" | "FALSE" | "no" | "NO" | "off" | "OFF"
+            ),
+            Err(_) => true,
+        }
+    })
 }
 
 pub(crate) fn cuda_decode_graphs_enabled() -> bool {
@@ -1687,6 +1952,537 @@ mod tests {
         assert_eq!(
             sw_view.to_vec1::<u32>()?,
             vec![32, 0, 0, 512, 0, 0, 2048, 0, 0, 4095, 0, 0, 129, 2049, 8193, 16383]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn lsa_decode_graph_key_isolates_q_bucket_and_session() -> hanzo_ml::Result<()> {
+        use super::CudaDecodeGraphKey;
+        use crate::pipeline::text_models_inputs_processor::PagedAttentionInputMetadata;
+
+        let dev = Device::Cpu;
+        let ids = Tensor::from_vec(vec![1u32], (1, 1), &dev)?;
+        let meta = PagedAttentionInputMetadata::dummy(&dev)?;
+        let base = CudaDecodeGraphKey::new(&ids, &meta, 16)?;
+
+        let k_a = base.clone().with_lsa(10, 100, 1);
+        let k_gen = base.clone().with_lsa(11, 100, 1);
+        let k_sig = base.clone().with_lsa(10, 101, 1);
+        let k_q = base.clone().with_lsa(10, 100, 2);
+
+        assert_ne!(base, k_a);
+        assert_ne!(k_a, k_gen);
+        assert_ne!(k_a, k_sig);
+        assert_ne!(k_a, k_q);
+        assert_ne!(k_gen, k_sig);
+        assert_ne!(k_gen, k_q);
+        assert_ne!(k_sig, k_q);
+        assert_eq!(k_a, base.clone().with_lsa(10, 100, 1));
+        assert_eq!(k_a.lsa_config_gen(), 10);
+        assert_eq!(k_a.lsa_layers_sig(), 100);
+        assert_eq!(k_a.q_bucket(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn lsa_graph_pins_keep_old_bucket_alive_until_drop() -> hanzo_ml::Result<()> {
+        use super::{capture_cuda_graph_with_output, LsaDecodeGraphBuffers};
+        use crate::attention::{
+            attend_lsa_graph, enter_lsa_graph_context, evict_paged_lsa, lsa_config_gen,
+            paged_lsa_sdpa, prepare_paged_lsa_decode, LsaConfig, LsaGraphEligibility,
+            PagedKvGather, SdpaParams,
+        };
+        use hanzo_paged_attn::{gather_kv_cache_tail_into, reshape_and_cache};
+
+        let Some(dev) = crate::models::zen_dsl::test_device::cuda(
+            0,
+            "lsa_graph_pins_keep_old_bucket_alive_until_drop",
+        )?
+        else {
+            return Ok(());
+        };
+        if let Device::Cuda(cuda) = &dev {
+            unsafe { cuda.disable_event_tracking() };
+        }
+
+        let w = 16usize;
+        let block_size = 16usize;
+        let (h_q, h_kv, d_h) = (2usize, 1usize, 16usize);
+        let x = 8usize;
+        let cfg = LsaConfig {
+            window_size: w,
+            sink_size: 4,
+            top_k: 4,
+            top_p: 2,
+            pool_size: 1,
+            bucket_size: 2,
+            bucket_cap: 2,
+            min_seq_len: 0,
+            ..LsaConfig::default()
+        };
+        let num_blocks = 8usize;
+        let mut key_cache =
+            Tensor::zeros((num_blocks, h_kv, d_h / x, block_size, x), DType::F16, &dev)?;
+        let mut value_cache = Tensor::zeros((num_blocks, h_kv, d_h, block_size), DType::F16, &dev)?;
+        let max_len = 4 * w + 4;
+        let bt_all: Vec<usize> = (0..max_len.div_ceil(block_size)).collect();
+        let bt_tensor = Tensor::from_vec(
+            bt_all.iter().map(|&b| b as i32).collect::<Vec<_>>(),
+            (1, bt_all.len()),
+            &dev,
+        )?;
+        let sdpa_params = SdpaParams {
+            n_kv_groups: h_q / h_kv,
+            softcap: None,
+            softmax_scale: 1.0 / (d_h as f32).sqrt(),
+            sliding_window: None,
+            sinks: None,
+        };
+
+        let k_data =
+            Tensor::randn(0.0f32, 0.25, (max_len, h_kv, d_h), &dev)?.to_dtype(DType::F16)?;
+        let v_data =
+            Tensor::randn(0.0f32, 0.25, (max_len, h_kv, d_h), &dev)?.to_dtype(DType::F16)?;
+        let q_data = Tensor::randn(0.0f32, 0.25, (1, h_q, 1, d_h), &dev)?.to_dtype(DType::F16)?;
+        let slots = Tensor::from_vec((0..max_len as i64).collect::<Vec<_>>(), (max_len,), &dev)?;
+        reshape_and_cache(
+            &k_data,
+            &v_data,
+            None,
+            None,
+            &mut key_cache,
+            &mut value_cache,
+            &slots,
+        )?;
+
+        let kv_len = 4 * w + 1;
+        let q_offset = kv_len - 1;
+        let bt_cur = &bt_all[..kv_len.div_ceil(block_size)];
+        let _ = paged_lsa_sdpa(
+            &q_data,
+            &PagedKvGather {
+                key_cache: &key_cache,
+                block_size,
+                block_table: bt_cur,
+                kv_len,
+                q_offset,
+                allow_tail_close: true,
+            },
+            |s, e| {
+                Ok((
+                    k_data.narrow(0, s, e - s)?.unsqueeze(0)?.transpose(1, 2)?,
+                    v_data.narrow(0, s, e - s)?.unsqueeze(0)?.transpose(1, 2)?,
+                ))
+            },
+            &sdpa_params,
+            &cfg,
+        )?;
+
+        let kv_cache = vec![(key_cache.clone(), value_cache.clone())];
+        let (config_gen, tail_start, tail_valid_len, tail_cap, pins, layers) =
+            match prepare_paged_lsa_decode(
+                &kv_cache,
+                Some(bt_cur),
+                block_size,
+                kv_len,
+                q_offset,
+                &cfg,
+                false,
+            ) {
+                LsaGraphEligibility::Eligible {
+                    config_gen,
+                    tail_start,
+                    tail_valid_len,
+                    tail_cap,
+                    pins,
+                    layers,
+                    ..
+                } => (
+                    config_gen,
+                    tail_start,
+                    tail_valid_len,
+                    tail_cap,
+                    pins,
+                    layers,
+                ),
+                other => panic!("expected Eligible, got {other:?}"),
+            };
+
+        let (storage, _) = key_cache.storage_and_layout();
+        let layer_key = &*storage as *const _ as usize;
+        drop(storage);
+
+        let bufs = LsaDecodeGraphBuffers::new(&layers, tail_start, tail_valid_len, tail_cap)?;
+        let ctx = bufs.graph_context(
+            config_gen,
+            tail_start,
+            tail_valid_len,
+            tail_cap,
+            layers,
+            &dev,
+        )?;
+        let _guard = enter_lsa_graph_context(ctx.clone());
+        let (k_tail, v_tail) = ctx.tail_buffers(h_kv, d_h, d_h).expect("tail scratch");
+        gather_kv_cache_tail_into(
+            &key_cache,
+            &value_cache,
+            k_tail,
+            v_tail,
+            None,
+            None,
+            &bt_tensor,
+            &ctx.tail_step,
+            ctx.tail_cap,
+        )?;
+        let warmup = attend_lsa_graph(
+            &q_data,
+            k_tail,
+            v_tail,
+            &ctx.tail_mask,
+            &ctx.topk_meta,
+            &sdpa_params,
+            &cfg,
+            layer_key,
+        )?;
+        dev.synchronize()?;
+        let (graph, out) = capture_cuda_graph_with_output(&dev, &warmup, || {
+            gather_kv_cache_tail_into(
+                &key_cache,
+                &value_cache,
+                k_tail,
+                v_tail,
+                None,
+                None,
+                &bt_tensor,
+                &ctx.tail_step,
+                ctx.tail_cap,
+            )?;
+            attend_lsa_graph(
+                &q_data,
+                k_tail,
+                v_tail,
+                &ctx.tail_mask,
+                &ctx.topk_meta,
+                &sdpa_params,
+                &cfg,
+                layer_key,
+            )
+        })?;
+        drop(_guard);
+        drop(ctx);
+
+        assert!(pins.is_valid(lsa_config_gen()));
+
+        // Evict and drain the session entry; old bucket tensors stay alive via `pins` and graph
+        // handle drops cleanly while `pins.is_valid` turns false.
+        evict_paged_lsa(bt_cur[0]);
+        let _ = prepare_paged_lsa_decode(
+            &kv_cache,
+            Some(bt_cur),
+            block_size,
+            kv_len,
+            q_offset,
+            &cfg,
+            false,
+        );
+        assert!(!pins.is_valid(lsa_config_gen()));
+
+        graph.launch()?;
+        dev.synchronize()?;
+        assert_eq!(out.dims(), warmup.dims());
+        drop(graph);
+        drop(pins);
+        drop(bufs);
+        dev.synchronize()?;
+        Ok(())
+    }
+
+    #[test]
+    fn lsa_decode_graph_replays_across_window_and_matches_eager() -> hanzo_ml::Result<()> {
+        use super::{capture_cuda_graph_with_output, CudaGraphHandle, LsaDecodeGraphBuffers};
+        use crate::attention::LsaConfig;
+        use crate::attention::{
+            attend_lsa_graph, enter_lsa_graph_context, evict_paged_lsa, lsa_config_gen,
+            paged_lsa_sdpa, prepare_paged_lsa_decode, LsaGraphEligibility, LsaGraphPins,
+            PagedKvGather, SdpaParams,
+        };
+        use hanzo_paged_attn::{gather_kv_cache_tail_into, reshape_and_cache};
+
+        let Some(dev) = crate::models::zen_dsl::test_device::cuda(
+            0,
+            "lsa_decode_graph_replays_across_window_and_matches_eager",
+        )?
+        else {
+            return Ok(());
+        };
+        if let Device::Cuda(cuda) = &dev {
+            unsafe { cuda.disable_event_tracking() };
+        }
+
+        let w = 16usize;
+        let block_size = 16usize;
+        let (h_q, h_kv, d_h) = (4usize, 2usize, 16usize);
+        let x = 8usize;
+        let cfg = LsaConfig {
+            window_size: w,
+            sink_size: 4,
+            top_k: 8,
+            top_p: 2,
+            pool_size: 1,
+            bucket_size: 2,
+            bucket_cap: 2,
+            min_seq_len: 0,
+            ..LsaConfig::default()
+        };
+
+        let prefill_len = 2 * w + 1;
+        let decode_steps = 3 * w + 5;
+        let total_len = prefill_len + decode_steps;
+        let max_blocks = total_len.div_ceil(block_size);
+        let mut key_cache =
+            Tensor::zeros((max_blocks, h_kv, d_h / x, block_size, x), DType::F16, &dev)?;
+        let mut value_cache = Tensor::zeros((max_blocks, h_kv, d_h, block_size), DType::F16, &dev)?;
+        let bt_all: Vec<usize> = (0..max_blocks).collect();
+        let bt_tensor = Tensor::from_vec(
+            bt_all.iter().map(|&b| b as i32).collect::<Vec<_>>(),
+            (1, bt_all.len()),
+            &dev,
+        )?;
+        let sdpa_params = SdpaParams {
+            n_kv_groups: h_q / h_kv,
+            softcap: Some(30.0),
+            softmax_scale: 1.0 / (d_h as f32).sqrt(),
+            sliding_window: None,
+            sinks: None,
+        };
+
+        let k_all =
+            Tensor::randn(0.0f32, 0.2, (total_len, h_kv, d_h), &dev)?.to_dtype(DType::F16)?;
+        let v_all =
+            Tensor::randn(0.0f32, 0.2, (total_len, h_kv, d_h), &dev)?.to_dtype(DType::F16)?;
+        let q_all =
+            Tensor::randn(0.0f32, 0.2, (total_len, h_q, d_h), &dev)?.to_dtype(DType::F16)?;
+        let prefill_slots = Tensor::from_vec(
+            (0..prefill_len as i64).collect::<Vec<_>>(),
+            (prefill_len,),
+            &dev,
+        )?;
+        reshape_and_cache(
+            &k_all.narrow(0, 0, prefill_len)?,
+            &v_all.narrow(0, 0, prefill_len)?,
+            None,
+            None,
+            &mut key_cache,
+            &mut value_cache,
+            &prefill_slots,
+        )?;
+
+        let (storage, _) = key_cache.storage_and_layout();
+        let layer_key = &*storage as *const _ as usize;
+        drop(storage);
+        let kv_cache = vec![(key_cache.clone(), value_cache.clone())];
+
+        let q_var = Var::from_tensor(
+            &q_all
+                .narrow(0, 0, 1)?
+                .unsqueeze(0)?
+                .transpose(1, 2)?
+                .contiguous()?,
+        )?;
+        let q_graph = q_var.as_detached_tensor();
+
+        let mut cached: Option<(
+            u64,
+            CudaGraphHandle,
+            LsaDecodeGraphBuffers,
+            LsaGraphPins,
+            Tensor,
+        )> = None;
+        let mut replays = 0usize;
+        let mut captures = 0usize;
+
+        for kv_len in prefill_len..=total_len {
+            let q_offset = kv_len - 1;
+            let k_tok = k_all.narrow(0, q_offset, 1)?;
+            let v_tok = v_all.narrow(0, q_offset, 1)?;
+            let q_tok = q_all
+                .narrow(0, q_offset, 1)?
+                .unsqueeze(0)?
+                .transpose(1, 2)?
+                .contiguous()?;
+            let slot_t = Tensor::from_vec(vec![q_offset as i64], (1,), &dev)?;
+            reshape_and_cache(
+                &k_tok,
+                &v_tok,
+                None,
+                None,
+                &mut key_cache,
+                &mut value_cache,
+                &slot_t,
+            )?;
+
+            let bt_cur = &bt_all[..kv_len.div_ceil(block_size)];
+            let cur_gen = lsa_config_gen();
+            if cached
+                .as_ref()
+                .is_some_and(|(_, _, _, pins, _)| !pins.is_valid(cur_gen))
+            {
+                cached = None;
+            }
+
+            let elig = prepare_paged_lsa_decode(
+                &kv_cache,
+                Some(bt_cur),
+                block_size,
+                kv_len,
+                q_offset,
+                &cfg,
+                false,
+            );
+            let graph_out = match elig {
+                LsaGraphEligibility::Eligible {
+                    config_gen,
+                    layers_sig,
+                    tail_start,
+                    tail_valid_len,
+                    tail_cap,
+                    pins,
+                    layers,
+                } => {
+                    if let Some((sig, ref graph, ref bufs, _, ref out)) = cached {
+                        if sig == layers_sig {
+                            q_var.set(&q_tok)?;
+                            bufs.copy_lsa_inputs(tail_start, tail_valid_len, tail_cap)?;
+                            graph.launch()?;
+                            dev.synchronize()?;
+                            replays += 1;
+                            Some(out.clone())
+                        } else {
+                            cached = None;
+                            None
+                        }
+                    } else {
+                        q_var.set(&q_tok)?;
+                        let bufs = LsaDecodeGraphBuffers::new(
+                            &layers,
+                            tail_start,
+                            tail_valid_len,
+                            tail_cap,
+                        )?;
+                        let ctx = bufs.graph_context(
+                            config_gen,
+                            tail_start,
+                            tail_valid_len,
+                            tail_cap,
+                            layers,
+                            &dev,
+                        )?;
+                        let _guard = enter_lsa_graph_context(ctx.clone());
+                        let (k_tail, v_tail) =
+                            ctx.tail_buffers(h_kv, d_h, d_h).expect("tail scratch");
+                        gather_kv_cache_tail_into(
+                            &key_cache,
+                            &value_cache,
+                            k_tail,
+                            v_tail,
+                            None,
+                            None,
+                            &bt_tensor,
+                            &ctx.tail_step,
+                            ctx.tail_cap,
+                        )?;
+                        let warmup = attend_lsa_graph(
+                            &q_graph,
+                            k_tail,
+                            v_tail,
+                            &ctx.tail_mask,
+                            &ctx.topk_meta,
+                            &sdpa_params,
+                            &cfg,
+                            layer_key,
+                        )?;
+                        dev.synchronize()?;
+                        let (graph, out) = capture_cuda_graph_with_output(&dev, &warmup, || {
+                            gather_kv_cache_tail_into(
+                                &key_cache,
+                                &value_cache,
+                                k_tail,
+                                v_tail,
+                                None,
+                                None,
+                                &bt_tensor,
+                                &ctx.tail_step,
+                                ctx.tail_cap,
+                            )?;
+                            attend_lsa_graph(
+                                &q_graph,
+                                k_tail,
+                                v_tail,
+                                &ctx.tail_mask,
+                                &ctx.topk_meta,
+                                &sdpa_params,
+                                &cfg,
+                                layer_key,
+                            )
+                        })?;
+                        drop(_guard);
+                        drop(ctx);
+                        captures += 1;
+                        cached = Some((layers_sig, graph, bufs, pins, out));
+                        Some(warmup)
+                    }
+                }
+                LsaGraphEligibility::Ineligible(_) | LsaGraphEligibility::Inactive => None,
+            };
+
+            let eager_out = paged_lsa_sdpa(
+                &q_tok,
+                &PagedKvGather {
+                    key_cache: &key_cache,
+                    block_size,
+                    block_table: bt_cur,
+                    kv_len,
+                    q_offset,
+                    allow_tail_close: true,
+                },
+                |s, e| {
+                    Ok((
+                        k_all.narrow(0, s, e - s)?.unsqueeze(0)?.transpose(1, 2)?,
+                        v_all.narrow(0, s, e - s)?.unsqueeze(0)?.transpose(1, 2)?,
+                    ))
+                },
+                &sdpa_params,
+                &cfg,
+            )?;
+
+            if let Some(g_out) = graph_out {
+                let g_v = g_out
+                    .to_dtype(DType::F32)?
+                    .flatten_all()?
+                    .to_vec1::<f32>()?;
+                let e_v = eager_out
+                    .to_dtype(DType::F32)?
+                    .flatten_all()?
+                    .to_vec1::<f32>()?;
+                assert_eq!(g_v.len(), e_v.len());
+                for (idx, (gv, ev)) in g_v.iter().zip(e_v.iter()).enumerate() {
+                    assert!(
+                        (gv - ev).abs() <= 5e-3,
+                        "kv_len={kv_len} idx={idx} mismatch: graph={gv} eager={ev}"
+                    );
+                }
+            }
+        }
+
+        evict_paged_lsa(bt_all[0]);
+        assert!(
+            captures >= 2,
+            "expected multiple window captures, got {captures}"
+        );
+        assert!(
+            replays >= 20,
+            "expected steady-state replays across windows, got {replays}"
         );
         Ok(())
     }

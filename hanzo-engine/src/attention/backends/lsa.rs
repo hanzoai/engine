@@ -14,6 +14,7 @@
 //! - Flat (`top_level == 0`) and Hierarchical Tree (`top_level >= 1`) beam-search bucket routing
 //! - Subquadratic gather-based sparse SDPA (`lsa_sdpa`) + incremental per-layer bucket cache (`LsaSessionCache`).
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -25,6 +26,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::attention::SdpaParams;
+use crate::models::zen7_telemetry::DecodeGraphFallbackReason;
 
 use super::maybe_synchronize;
 
@@ -186,7 +188,12 @@ fn global_gpu_session_pool() -> &'static RwLock<HashMap<usize, Pinned<LsaGpuSess
     GLOBAL_GPU_POOL.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
+/// Monotonic unique ID assigned to every newly created `PagedLsaEntry` so physical `block_0`
+/// reuse across requests can never collide in the decode-graph cache.
+static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
+
 struct PagedLsaEntry {
+    session_id: u64,
     session: LsaGpuSessionCache,
     /// Physical block IDs covering KV tokens `[0 .. session.clustered_blocks * window_size)`.
     block_ids: Vec<usize>,
@@ -250,9 +257,15 @@ fn get_cached_causal_mask(
 }
 
 /// Bumped by `install` and `clear`: every session older than this is stale.
-static GENERATION: AtomicU64 = AtomicU64::new(0);
+/// Starts at `1` so `0` strictly means "no LSA" on graph keys and denied entries.
+static GENERATION: AtomicU64 = AtomicU64::new(1);
 /// The generation the pools were last emptied for.
 static SETTLED: AtomicU64 = AtomicU64::new(0);
+
+/// Current global LSA configuration generation.
+pub(crate) fn lsa_config_gen() -> u64 {
+    GENERATION.load(Ordering::Acquire)
+}
 
 /// Apply deferred paged-LSA rollback/eviction updates on the attention thread.
 pub(crate) fn drain_paged_lsa_ops() {
@@ -264,15 +277,27 @@ pub(crate) fn drain_paged_lsa_ops() {
         for op in ops {
             match op {
                 PendingPagedOp::Evict { block_0 } => {
-                    pool.retain(|&(_, b0), _| b0 != block_0);
+                    pool.retain(|&(_, b0), entry| {
+                        let keep = b0 != block_0;
+                        if !keep {
+                            entry.session.bump_state_gen();
+                        }
+                        keep
+                    });
                 }
                 PendingPagedOp::Rollback { block_0, keep_len } => {
                     if keep_len == 0 {
-                        pool.retain(|&(_, b0), _| b0 != block_0);
+                        pool.retain(|&(_, b0), entry| {
+                            let keep = b0 != block_0;
+                            if !keep {
+                                entry.session.bump_state_gen();
+                            }
+                            keep
+                        });
                     } else {
                         for (&(_, b0), entry) in pool.iter_mut() {
-                            if b0 == block_0 {
-                                let _ = entry.session.truncate(keep_len);
+                            if b0 == block_0 && entry.session.truncate(keep_len).is_err() {
+                                entry.session.reset();
                             }
                         }
                     }
@@ -300,7 +325,13 @@ pub(crate) fn settle() {
             guard.clear();
         }
         if let Ok(mut guard) = global_paged_session_pool().write() {
-            guard.retain(|_, e| e.session.clustered_blocks > 0);
+            guard.retain(|_, e| {
+                let keep = e.session.clustered_blocks > 0;
+                if !keep {
+                    e.session.bump_state_gen();
+                }
+                keep
+            });
         }
         SETTLED.store(generation, Ordering::Release);
     }
@@ -649,16 +680,18 @@ impl LsaConfig {
     pub fn install(self) {
         if let Ok(mut guard) = global_lsa_slot().write() {
             *guard = Some(Arc::new(self));
+            // Bump generation before dropping the slot lock so any reader seeing this
+            // config is guaranteed to observe the new generation and invalidate stale graphs.
+            clear_global_session_pool();
         }
-        clear_global_session_pool();
     }
 
     /// Disable engine-wide LSA routing and return to standard attention.
     pub fn clear() {
         if let Ok(mut guard) = global_lsa_slot().write() {
             *guard = None;
+            clear_global_session_pool();
         }
-        clear_global_session_pool();
     }
 
     /// Read the currently installed engine-wide `LsaConfig`, if any.
@@ -1689,6 +1722,17 @@ pub fn budget_at(
 /// permutation-invariant for attention gather and better DRAM locality for `index_select`).
 /// Falls back to tiled `arg_sort_last_dim` or CPU sort only when no GPU DSL kernel applies.
 fn top_k_indices_last_dim(scores: &Tensor, k: usize) -> Result<Tensor> {
+    top_k_indices_last_dim_with_meta(scores, k, None)
+}
+
+/// Same as [`top_k_indices_last_dim`], but when `meta_var` is `Some` (graph capture),
+/// consumes the caller's persistent `[rows * 3]` `U32` metadata buffer directly instead
+/// of calling `Tensor::from_vec` or syncing to host via `to_vec2`.
+fn top_k_indices_last_dim_with_meta(
+    scores: &Tensor,
+    k: usize,
+    meta_var: Option<&Tensor>,
+) -> Result<Tensor> {
     const MAX_SINGLE_PASS: usize = 4096;
     const SAFE_SORT_TILE: usize = 2048;
 
@@ -1707,15 +1751,31 @@ fn top_k_indices_last_dim(scores: &Tensor, k: usize) -> Result<Tensor> {
     // `valid_m = 2816, take = 512` at 24K context).
     if !dev.is_cpu() {
         let scores_f32 = scores.to_dtype(DType::F32)?.contiguous()?;
-        let mut meta = Vec::with_capacity(rows * 3);
-        for _ in 0..rows {
-            meta.push(cur_cols as u32);
-            meta.push(0u32);
-            meta.push(0u32);
-        }
-        let meta_t = Tensor::from_vec(meta, (rows * 3,), dev)?;
-        if let Some(ids) =
-            hanzo_ml::dflash2_qsa::try_qsa_topk_expand(&scores_f32, &meta_t, k, 1, k)?
+        let owned_meta;
+        let meta_t = match meta_var {
+            Some(m) => {
+                if m.dtype() != DType::U32 || m.elem_count() != rows * 3 {
+                    hanzo_ml::bail!(
+                        "top_k_indices_last_dim_with_meta: expected U32 meta of len {}, got {:?} {:?}",
+                        rows * 3,
+                        m.dtype(),
+                        m.dims()
+                    );
+                }
+                m
+            }
+            None => {
+                let mut meta = Vec::with_capacity(rows * 3);
+                for _ in 0..rows {
+                    meta.push(cur_cols as u32);
+                    meta.push(0u32);
+                    meta.push(0u32);
+                }
+                owned_meta = Tensor::from_vec(meta, (rows * 3,), dev)?;
+                &owned_meta
+            }
+        };
+        if let Some(ids) = hanzo_ml::dflash2_qsa::try_qsa_topk_expand(&scores_f32, meta_t, k, 1, k)?
         {
             return Ok(ids);
         }
@@ -1727,6 +1787,11 @@ fn top_k_indices_last_dim(scores: &Tensor, k: usize) -> Result<Tensor> {
             .contiguous();
     }
     if k > SAFE_SORT_TILE / 2 {
+        if meta_var.is_some() {
+            hanzo_ml::bail!(
+                "top_k_indices_last_dim_with_meta: refusing host fallback during graph capture (cols={cur_cols}, k={k})"
+            );
+        }
         let rows_vec = scores.to_dtype(DType::F32)?.to_vec2::<f32>()?;
         let mut flat = Vec::with_capacity(rows * k);
         for row in &rows_vec {
@@ -1737,6 +1802,11 @@ fn top_k_indices_last_dim(scores: &Tensor, k: usize) -> Result<Tensor> {
             }
         }
         return Tensor::from_vec(flat, (rows, k), dev);
+    }
+    if meta_var.is_some() {
+        hanzo_ml::bail!(
+            "top_k_indices_last_dim_with_meta: refusing tiled/arange fallback during graph capture (cols={cur_cols}, k={k})"
+        );
     }
 
     let mut cur_scores = scores.contiguous()?;
@@ -2140,6 +2210,8 @@ pub struct LsaGpuSessionCache {
     /// `centroids` and `sink_bias` stay GPU-hot; only the QSA/LSA top-`k` winning buckets are
     /// promoted to GPU for SDPA. Cuts long-context LSA bucket VRAM by >95%.
     offload_cold_buckets: bool,
+    /// Per-session mutation counter bumped whenever bucket buffers change or are discarded.
+    state_gen: Arc<AtomicU64>,
 }
 
 impl LsaGpuSessionCache {
@@ -2152,7 +2224,20 @@ impl LsaGpuSessionCache {
             centroids: None,
             sink_bias: None,
             offload_cold_buckets: false,
+            state_gen: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    pub(crate) fn state_gen(&self) -> Arc<AtomicU64> {
+        self.state_gen.clone()
+    }
+
+    pub(crate) fn current_state_gen(&self) -> u64 {
+        self.state_gen.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn bump_state_gen(&self) {
+        self.state_gen.fetch_add(1, Ordering::Release);
     }
 
     /// Enable or disable host-RAM offloading for closed cold KV buckets while keeping centroids
@@ -2173,19 +2258,25 @@ impl LsaGpuSessionCache {
     /// and `sink_bias` GPU-resident. Returns GPU VRAM bytes freed.
     pub fn demote_buckets_to_host(&mut self) -> Result<usize> {
         let mut freed = 0usize;
+        let mut moved = false;
         if let Some(k) = self.closed_k_buckets.as_ref() {
             if !k.device().is_cpu() {
                 freed += k.elem_count() * k.dtype().size_in_bytes();
                 self.closed_k_buckets = Some(k.to_device(&Device::Cpu)?.contiguous()?);
+                moved = true;
             }
         }
         if let Some(v) = self.closed_v_buckets.as_ref() {
             if !v.device().is_cpu() {
                 freed += v.elem_count() * v.dtype().size_in_bytes();
                 self.closed_v_buckets = Some(v.to_device(&Device::Cpu)?.contiguous()?);
+                moved = true;
             }
         }
         self.offload_cold_buckets = true;
+        if moved {
+            self.bump_state_gen();
+        }
         Ok(freed)
     }
 
@@ -2231,6 +2322,7 @@ impl LsaGpuSessionCache {
         self.closed_v_buckets = None;
         self.centroids = None;
         self.sink_bias = None;
+        self.bump_state_gen();
     }
 
     pub fn clustered_blocks(&self) -> usize {
@@ -2252,19 +2344,29 @@ impl LsaGpuSessionCache {
         let buckets_per_block = (w / bucket_size).max(1);
         let keep_m = keep_blocks * buckets_per_block;
 
-        if let Some(t) = self.closed_k_buckets.take() {
-            self.closed_k_buckets = Some(t.narrow(1, 0, keep_m)?.contiguous()?);
-        }
-        if let Some(t) = self.closed_v_buckets.take() {
-            self.closed_v_buckets = Some(t.narrow(1, 0, keep_m)?.contiguous()?);
-        }
-        if let Some(t) = self.centroids.take() {
-            self.centroids = Some(t.narrow(1, 0, keep_m)?.contiguous()?);
-        }
-        if let Some(t) = self.sink_bias.take() {
-            self.sink_bias = Some(t.narrow(0, 0, keep_m)?.contiguous()?);
-        }
+        let next_k = match self.closed_k_buckets.as_ref() {
+            Some(t) => Some(t.narrow(1, 0, keep_m)?.contiguous()?),
+            None => None,
+        };
+        let next_v = match self.closed_v_buckets.as_ref() {
+            Some(t) => Some(t.narrow(1, 0, keep_m)?.contiguous()?),
+            None => None,
+        };
+        let next_c = match self.centroids.as_ref() {
+            Some(t) => Some(t.narrow(1, 0, keep_m)?.contiguous()?),
+            None => None,
+        };
+        let next_b = match self.sink_bias.as_ref() {
+            Some(t) => Some(t.narrow(0, 0, keep_m)?.contiguous()?),
+            None => None,
+        };
+
+        self.closed_k_buckets = next_k;
+        self.closed_v_buckets = next_v;
+        self.centroids = next_c;
+        self.sink_bias = next_b;
         self.clustered_blocks = keep_blocks;
+        self.bump_state_gen();
         Ok(())
     }
 
@@ -2341,6 +2443,7 @@ impl LsaGpuSessionCache {
             *b = 1e6;
         }
         self.sink_bias = Some(Tensor::from_vec(bias_vec, (m_total,), device)?);
+        self.bump_state_gen();
         Ok(())
     }
 
@@ -2702,6 +2805,622 @@ impl LsaGpuSessionCache {
     }
 }
 
+/// Lifetime pins held by a captured CUDA/ROCm decode graph referencing Paged-LSA bucket buffers.
+#[derive(Clone, Debug)]
+pub(crate) struct LsaGraphPins {
+    pub config_gen: u64,
+    pub sessions: Vec<(Arc<AtomicU64>, u64)>,
+    pub tensors: Vec<Tensor>,
+}
+
+impl LsaGraphPins {
+    pub(crate) fn is_valid(&self, current_config_gen: u64) -> bool {
+        if self.config_gen != current_config_gen {
+            return false;
+        }
+        self.sessions
+            .iter()
+            .all(|(gen, captured)| gen.load(Ordering::Acquire) == *captured)
+    }
+}
+
+/// Per-layer steady-state geometry captured into an LSA decode graph.
+#[derive(Clone, Debug)]
+pub(crate) struct LsaLayerGraphPlan {
+    pub layer_key: usize,
+    pub session_id: u64,
+    pub state_gen: Arc<AtomicU64>,
+    pub captured_gen: u64,
+    pub closed_blocks: usize,
+    pub valid_m: usize,
+    pub take: usize,
+    pub h_kv: usize,
+    pub d_h: usize,
+    pub d_v: usize,
+}
+
+/// Pinned immutable snapshot of one layer's closed bucket tensors and effective config
+/// for graph warmup and capture.
+#[derive(Clone, Debug)]
+pub(crate) struct LsaPinnedLayer {
+    pub plan: LsaLayerGraphPlan,
+    pub eff_cfg: LsaConfig,
+    pub closed_k_buckets: Tensor,
+    pub closed_v_buckets: Tensor,
+    pub centroids: Tensor,
+    pub sink_bias: Tensor,
+}
+
+/// Eligibility outcome for capturing or replaying a steady-state single-token LSA decode graph.
+#[derive(Clone, Debug)]
+pub(crate) enum LsaGraphEligibility {
+    Inactive,
+    Eligible {
+        config_gen: u64,
+        layers_sig: u64,
+        tail_start: usize,
+        tail_valid_len: usize,
+        tail_cap: usize,
+        pins: LsaGraphPins,
+        layers: Arc<HashMap<usize, LsaPinnedLayer>>,
+    },
+    Ineligible(DecodeGraphFallbackReason),
+}
+
+/// Thread-local context active during LSA decode-graph warmup and CUDA stream capture.
+#[derive(Clone, Debug)]
+pub(crate) struct LsaGraphContext {
+    pub config_gen: u64,
+    pub tail_start: usize,
+    pub tail_valid_len: usize,
+    pub tail_cap: usize,
+    pub tail_step: Tensor,
+    pub tail_mask: Tensor,
+    pub topk_meta: Tensor,
+    pub tail_scratch: Arc<HashMap<(usize, usize, usize), (Tensor, Tensor)>>,
+    pub layers: Arc<HashMap<usize, LsaPinnedLayer>>,
+}
+
+impl LsaGraphContext {
+    pub(crate) fn layer(&self, layer_key: usize) -> Option<&LsaPinnedLayer> {
+        self.layers.get(&layer_key)
+    }
+
+    pub(crate) fn tail_buffers(
+        &self,
+        h_kv: usize,
+        d_h: usize,
+        d_v: usize,
+    ) -> Option<&(Tensor, Tensor)> {
+        self.tail_scratch.get(&(h_kv, d_h, d_v))
+    }
+}
+
+thread_local! {
+    static LSA_GRAPH_CONTEXT: RefCell<Option<LsaGraphContext>> = const { RefCell::new(None) };
+}
+
+/// RAII guard restoring the previous thread-local [`LsaGraphContext`] on drop.
+pub(crate) struct LsaGraphContextGuard {
+    prev: Option<LsaGraphContext>,
+}
+
+impl Drop for LsaGraphContextGuard {
+    fn drop(&mut self) {
+        LSA_GRAPH_CONTEXT.with(|slot| {
+            *slot.borrow_mut() = self.prev.take();
+        });
+    }
+}
+
+pub(crate) fn enter_lsa_graph_context(ctx: LsaGraphContext) -> LsaGraphContextGuard {
+    let prev = LSA_GRAPH_CONTEXT.with(|slot| slot.borrow_mut().replace(ctx));
+    LsaGraphContextGuard { prev }
+}
+
+pub(crate) fn current_lsa_graph_context() -> Option<LsaGraphContext> {
+    LSA_GRAPH_CONTEXT.with(|slot| slot.borrow().clone())
+}
+
+#[inline]
+fn fnv1a_mix(hash: &mut u64, value: u64) {
+    for b in value.to_le_bytes() {
+        *hash ^= u64::from(b);
+        *hash = hash.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn inspect_paged_lsa_layer(
+    entry: &PagedLsaEntry,
+    layer_key: usize,
+    k_cache: &Tensor,
+    value_cache: &Tensor,
+    row0: &[usize],
+    block_size: usize,
+    kv_len: usize,
+    q_offset: usize,
+    lsa_cfg: &LsaConfig,
+    qsa_topk_available: bool,
+) -> std::result::Result<(LsaPinnedLayer, usize, usize, usize), DecodeGraphFallbackReason> {
+    if !matches!(k_cache.dtype(), DType::F16 | DType::BF16 | DType::F32)
+        || value_cache.dtype() != k_cache.dtype()
+    {
+        return Err(DecodeGraphFallbackReason::Other);
+    }
+    if entry.session.host_offload_enabled() {
+        return Err(DecodeGraphFallbackReason::LsaHostOffload);
+    }
+    let (Some(k_store), Some(v_store), Some(centroids), Some(sink_bias)) = (
+        entry.session.closed_k_buckets.as_ref(),
+        entry.session.closed_v_buckets.as_ref(),
+        entry.session.centroids.as_ref(),
+        entry.session.sink_bias.as_ref(),
+    ) else {
+        let w = lsa_cfg.window_size.max(16);
+        return if kv_len / w > 0 {
+            Err(DecodeGraphFallbackReason::LsaWindowBoundary)
+        } else {
+            Err(DecodeGraphFallbackReason::Other)
+        };
+    };
+    if k_store.dtype() != k_cache.dtype() || v_store.dtype() != k_store.dtype() {
+        return Err(DecodeGraphFallbackReason::Other);
+    }
+    if !k_cache.device().is_cpu()
+        && (k_store.device().is_cpu()
+            || v_store.device().is_cpu()
+            || centroids.device().is_cpu()
+            || sink_bias.device().is_cpu())
+    {
+        return Err(DecodeGraphFallbackReason::LsaHostOffload);
+    }
+
+    let in_flight = q_offset > 0 && entry.session.clustered_blocks > 0;
+    let eff_cfg = if in_flight {
+        &entry.session.config
+    } else {
+        lsa_cfg
+    };
+
+    let w = eff_cfg.window_size.max(16);
+    let bucket_size = eff_cfg.bucket_size.max(1).min(w);
+    let buckets_per_block = (w / bucket_size).max(1);
+    let target_closed = kv_len / w;
+    if target_closed > entry.session.clustered_blocks {
+        return Err(DecodeGraphFallbackReason::LsaWindowBoundary);
+    }
+
+    let cached_kv_blocks = (entry.session.clustered_blocks * w).div_ceil(block_size);
+    let common_kv_blocks = entry
+        .block_ids
+        .iter()
+        .take(cached_kv_blocks)
+        .zip(row0.iter())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let max_valid_tokens = (common_kv_blocks * block_size).min(kv_len);
+    if max_valid_tokens / w < entry.session.clustered_blocks {
+        return Err(DecodeGraphFallbackReason::LsaWindowBoundary);
+    }
+
+    let win_start = (q_offset.saturating_sub(w) / w) * w;
+    let tail_start = win_start;
+    let tail_valid_len = kv_len.saturating_sub(tail_start);
+    let tail_cap = 2 * w;
+    if tail_valid_len == 0 || tail_valid_len > tail_cap {
+        return Err(DecodeGraphFallbackReason::Other);
+    }
+
+    let valid_blocks = (win_start / w).min(entry.session.clustered_blocks);
+    let valid_m = valid_blocks * buckets_per_block;
+    let (eff_p, eff_k) = budget_at(q_offset, eff_cfg.top_p, eff_cfg.top_k, eff_cfg.early_budget);
+    let sink_buckets = eff_cfg.sink_size.div_ceil(bucket_size).min(valid_m);
+    let max_buckets_by_k = (eff_k / bucket_size).max(1);
+    let take = eff_p.min(max_buckets_by_k).max(sink_buckets).min(valid_m);
+
+    if valid_m == 0 || take >= valid_m || (take == 0 && eff_cfg.sink_size == 0) {
+        return Err(DecodeGraphFallbackReason::Other);
+    }
+    if take > 1024 && valid_m > 4096 && !qsa_topk_available {
+        return Err(DecodeGraphFallbackReason::Other);
+    }
+
+    let (h_kv, k_m, k_stride) = k_store
+        .dims3()
+        .map_err(|_| DecodeGraphFallbackReason::Other)?;
+    let (v_h_kv, v_m, v_stride) = v_store
+        .dims3()
+        .map_err(|_| DecodeGraphFallbackReason::Other)?;
+    let c_m = centroids
+        .dim(1)
+        .map_err(|_| DecodeGraphFallbackReason::Other)?;
+    let b_m = sink_bias
+        .dim(0)
+        .map_err(|_| DecodeGraphFallbackReason::Other)?;
+    if v_h_kv != h_kv
+        || k_stride % bucket_size != 0
+        || v_stride % bucket_size != 0
+        || k_m < valid_m
+        || v_m < valid_m
+        || c_m < valid_m
+        || b_m < valid_m
+    {
+        return Err(DecodeGraphFallbackReason::Other);
+    }
+    let d_h = k_stride / bucket_size;
+    let d_v = v_stride / bucket_size;
+    let state_gen = entry.session.state_gen();
+    let captured_gen = entry.session.current_state_gen();
+
+    Ok((
+        LsaPinnedLayer {
+            plan: LsaLayerGraphPlan {
+                layer_key,
+                session_id: entry.session_id,
+                state_gen,
+                captured_gen,
+                closed_blocks: entry.session.clustered_blocks,
+                valid_m,
+                take,
+                h_kv,
+                d_h,
+                d_v,
+            },
+            eff_cfg: eff_cfg.clone(),
+            closed_k_buckets: k_store.clone(),
+            closed_v_buckets: v_store.clone(),
+            centroids: centroids.clone(),
+            sink_bias: sink_bias.clone(),
+        },
+        tail_start,
+        tail_valid_len,
+        tail_cap,
+    ))
+}
+
+/// Host-side eligibility check and pin/layer snapshot collection for steady-state single-token
+/// LSA decode graphs. Runs strictly outside CUDA stream capture; calls `settle()` first to
+/// drain any deferred rollbacks/evictions or stale config generations, then snapshots pins and
+/// per-layer bucket tensors under a single read lock.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prepare_paged_lsa_decode(
+    kv_cache: &[(Tensor, Tensor)],
+    block_tables_row0_cpu: Option<&[usize]>,
+    block_size: usize,
+    kv_len: usize,
+    q_offset: usize,
+    lsa_cfg: &LsaConfig,
+    is_flashinfer_only: bool,
+) -> LsaGraphEligibility {
+    let qsa_topk_available = kv_cache
+        .first()
+        .is_some_and(|(k, _)| !k.device().is_cpu() && hanzo_ml::zen6::zen6_dsl_enabled());
+    prepare_paged_lsa_decode_with_topk_probe(
+        kv_cache,
+        block_tables_row0_cpu,
+        block_size,
+        kv_len,
+        q_offset,
+        lsa_cfg,
+        is_flashinfer_only,
+        qsa_topk_available,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_paged_lsa_decode_with_topk_probe(
+    kv_cache: &[(Tensor, Tensor)],
+    block_tables_row0_cpu: Option<&[usize]>,
+    block_size: usize,
+    kv_len: usize,
+    q_offset: usize,
+    lsa_cfg: &LsaConfig,
+    is_flashinfer_only: bool,
+    qsa_topk_available: bool,
+) -> LsaGraphEligibility {
+    settle();
+
+    if !lsa_cfg.active_for_seq_len(kv_len) {
+        return LsaGraphEligibility::Inactive;
+    }
+    if is_flashinfer_only || kv_cache.is_empty() || block_size == 0 || kv_len == 0 {
+        return LsaGraphEligibility::Ineligible(DecodeGraphFallbackReason::Other);
+    }
+    let Some(row0) = block_tables_row0_cpu else {
+        return LsaGraphEligibility::Ineligible(DecodeGraphFallbackReason::Other);
+    };
+    let needed_blocks = kv_len.div_ceil(block_size);
+    if row0.is_empty() || row0.len() < needed_blocks {
+        return LsaGraphEligibility::Ineligible(DecodeGraphFallbackReason::Other);
+    }
+    let block_0 = row0[0];
+    let config_gen = lsa_config_gen();
+
+    let pool = match global_paged_session_pool().read() {
+        Ok(p) => p,
+        Err(_) => return LsaGraphEligibility::Ineligible(DecodeGraphFallbackReason::Other),
+    };
+
+    let mut sig = 0xcbf2_9ce4_8422_2325u64;
+    fnv1a_mix(&mut sig, config_gen);
+
+    let mut common_tail: Option<(usize, usize, usize)> = None;
+    let mut sessions = Vec::with_capacity(kv_cache.len());
+    let mut tensors = Vec::with_capacity(kv_cache.len() * 4);
+    let mut layers = HashMap::with_capacity(kv_cache.len());
+
+    for (k_cache, value_cache) in kv_cache {
+        let layer_key = tensor_storage_key(k_cache);
+        let Some(entry) = pool.get(&(layer_key, block_0)) else {
+            let w = lsa_cfg.window_size.max(16);
+            return if kv_len / w > 0 {
+                LsaGraphEligibility::Ineligible(DecodeGraphFallbackReason::LsaWindowBoundary)
+            } else {
+                LsaGraphEligibility::Ineligible(DecodeGraphFallbackReason::Other)
+            };
+        };
+        let (pinned, tail_start, tail_valid_len, tail_cap) = match inspect_paged_lsa_layer(
+            entry,
+            layer_key,
+            k_cache,
+            value_cache,
+            row0,
+            block_size,
+            kv_len,
+            q_offset,
+            lsa_cfg,
+            qsa_topk_available,
+        ) {
+            Ok(v) => v,
+            Err(reason) => return LsaGraphEligibility::Ineligible(reason),
+        };
+        match common_tail {
+            None => {
+                common_tail = Some((tail_start, tail_valid_len, tail_cap));
+                fnv1a_mix(&mut sig, tail_cap as u64);
+            }
+            Some(prev) if prev != (tail_start, tail_valid_len, tail_cap) => {
+                return LsaGraphEligibility::Ineligible(DecodeGraphFallbackReason::Other);
+            }
+            Some(_) => {}
+        }
+
+        let p = &pinned.plan;
+        fnv1a_mix(&mut sig, p.layer_key as u64);
+        fnv1a_mix(&mut sig, p.session_id);
+        fnv1a_mix(&mut sig, p.captured_gen);
+        fnv1a_mix(&mut sig, p.closed_blocks as u64);
+        fnv1a_mix(&mut sig, p.valid_m as u64);
+        fnv1a_mix(&mut sig, p.take as u64);
+        fnv1a_mix(&mut sig, p.h_kv as u64);
+        fnv1a_mix(&mut sig, p.d_h as u64);
+        fnv1a_mix(&mut sig, p.d_v as u64);
+
+        sessions.push((p.state_gen.clone(), p.captured_gen));
+        tensors.push(pinned.closed_k_buckets.clone());
+        tensors.push(pinned.closed_v_buckets.clone());
+        tensors.push(pinned.centroids.clone());
+        tensors.push(pinned.sink_bias.clone());
+        layers.insert(layer_key, pinned);
+    }
+
+    let Some((tail_start, tail_valid_len, tail_cap)) = common_tail else {
+        return LsaGraphEligibility::Ineligible(DecodeGraphFallbackReason::Other);
+    };
+    LsaGraphEligibility::Eligible {
+        config_gen,
+        layers_sig: sig,
+        tail_start,
+        tail_valid_len,
+        tail_cap,
+        pins: LsaGraphPins {
+            config_gen,
+            sessions,
+            tensors,
+        },
+        layers: Arc::new(layers),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_lsa_graph_selection_and_probs(
+    q: &Tensor,
+    k_tail: &Tensor,
+    tail_mask: &Tensor,
+    topk_meta: &Tensor,
+    sdpa_params: &SdpaParams,
+    _lsa_cfg: &LsaConfig,
+    layer_key: usize,
+) -> Result<(
+    LsaPinnedLayer,
+    Tensor,
+    Tensor,
+    Tensor,
+    usize,
+    usize,
+    usize,
+    usize,
+)> {
+    let ctx = current_lsa_graph_context()
+        .ok_or_else(|| Error::msg("attend_lsa_graph called without active LsaGraphContext"))?;
+    let pinned = ctx
+        .layer(layer_key)
+        .ok_or_else(|| Error::msg(format!("attend_lsa_graph missing pinned layer {layer_key}")))?
+        .clone();
+
+    let (b_sz, h_q, q_len, d_h) = q.dims4()?;
+    let (_, h_kv, tail_cap, d_k) = k_tail.dims4()?;
+    if b_sz != 1 || q_len != 1 || h_kv != pinned.plan.h_kv || d_h != pinned.plan.d_h || d_k != d_h {
+        hanzo_ml::bail!(
+            "attend_lsa_graph shape mismatch: q={:?}, k_tail={:?}, plan=({}, {}, {})",
+            q.dims(),
+            k_tail.dims(),
+            pinned.plan.h_kv,
+            pinned.plan.d_h,
+            pinned.plan.d_v
+        );
+    }
+    if h_q % h_kv != 0 {
+        hanzo_ml::bail!("attend_lsa_graph requires h_q ({h_q}) divisible by h_kv ({h_kv})");
+    }
+
+    let device = q.device();
+    if !device.is_cpu()
+        && (pinned.closed_k_buckets.device().is_cpu()
+            || pinned.closed_v_buckets.device().is_cpu()
+            || pinned.centroids.device().is_cpu()
+            || pinned.sink_bias.device().is_cpu())
+    {
+        hanzo_ml::bail!("attend_lsa_graph cannot execute with host-offloaded LSA buckets");
+    }
+
+    let eff_cfg = &pinned.eff_cfg;
+    let w = eff_cfg.window_size.max(16);
+    let bucket_size = eff_cfg.bucket_size.max(1).min(w);
+    let valid_m = pinned.plan.valid_m;
+    let take = pinned.plan.take;
+    let m_long = take * bucket_size;
+    let group_size = h_q / h_kv;
+
+    let c_valid_t = pinned.centroids.narrow(1, 0, valid_m)?.squeeze(0)?.t()?;
+    let b_valid = pinned.sink_bias.narrow(0, 0, valid_m)?;
+
+    let q_free = position_free(q, eff_cfg.rotary_dim, eff_cfg.rotary_layout)?;
+    let d_free = q_free.dim(3)?;
+    let q_vecs = q_free
+        .squeeze(0)?
+        .reshape((h_kv, group_size, 1, d_free))?
+        .sum(1)?
+        .transpose(0, 1)?
+        .contiguous()?
+        .reshape((1, h_kv * d_free))?;
+
+    let bucket_scores = MatMul
+        .matmul(&q_vecs, &c_valid_t)?
+        .to_dtype(DType::F32)?
+        .broadcast_add(&b_valid.unsqueeze(0)?)?;
+    let top_buckets = top_k_indices_last_dim_with_meta(&bucket_scores, take, Some(topk_meta))?;
+    let idx = top_buckets.squeeze(0)?;
+
+    let k_long = pinned
+        .closed_k_buckets
+        .index_select(&idx, 1)?
+        .reshape((1, h_kv, m_long, d_h))?;
+
+    let q_g = q.contiguous()?.reshape((1, h_kv, group_size, d_h))?;
+    let mut att_long =
+        MatMul.matmul_affine_mul(&q_g, &k_long.t()?, sdpa_params.softmax_scale.into())?;
+    let mut att_tail =
+        MatMul.matmul_affine_mul(&q_g, &k_tail.t()?, sdpa_params.softmax_scale.into())?;
+
+    // Apply softcap before adding tail_mask so masked padding slots remain -inf
+    // and receive exact softmax weight 0.0 instead of finite -softcap.
+    if let Some(softcap) = sdpa_params.softcap {
+        let cap = softcap as f64;
+        att_long = ((att_long / cap)?.tanh()? * cap)?;
+        att_tail = ((att_tail / cap)?.tanh()? * cap)?;
+    }
+
+    let att_long_f32 = att_long
+        .reshape((1, h_q, 1, m_long))?
+        .to_dtype(DType::F32)?;
+    let tail_mask_f32 = tail_mask
+        .to_dtype(DType::F32)?
+        .reshape((1, 1, 1, tail_cap))?;
+    let att_tail_f32 = att_tail
+        .reshape((1, h_q, 1, tail_cap))?
+        .to_dtype(DType::F32)?
+        .broadcast_add(&tail_mask_f32)?;
+
+    // Two-part max-shifted softmax over (long, tail) avoids Tensor::cat and
+    // narrow().contiguous() during CUDA stream capture while keeping masked
+    // tail positions at exp(-inf) = 0.0.
+    let m = att_long_f32
+        .max_keepdim(3)?
+        .maximum(&att_tail_f32.max_keepdim(3)?)?;
+    let e_long = att_long_f32.broadcast_sub(&m)?.exp()?;
+    let e_tail = att_tail_f32.broadcast_sub(&m)?.exp()?;
+    let denom = (e_long.sum_keepdim(3)? + e_tail.sum_keepdim(3)?)?;
+    let p_long_f32 = e_long.broadcast_div(&denom)?;
+    let p_tail_f32 = e_tail.broadcast_div(&denom)?;
+
+    Ok((
+        pinned, idx, p_long_f32, p_tail_f32, h_q, h_kv, m_long, tail_cap,
+    ))
+}
+
+#[cfg(test)]
+fn compute_lsa_graph_probs(
+    q: &Tensor,
+    k_tail: &Tensor,
+    tail_mask: &Tensor,
+    topk_meta: &Tensor,
+    sdpa_params: &SdpaParams,
+    lsa_cfg: &LsaConfig,
+    layer_key: usize,
+) -> Result<(Tensor, Tensor)> {
+    let (_, _, p_long_f32, p_tail_f32, _, _, _, _) = compute_lsa_graph_selection_and_probs(
+        q,
+        k_tail,
+        tail_mask,
+        topk_meta,
+        sdpa_params,
+        lsa_cfg,
+        layer_key,
+    )?;
+    Ok((p_long_f32, p_tail_f32))
+}
+
+/// Device-only single-token LSA attention path safe for CUDA stream capture and replay.
+/// Consumes pre-allocated tail buffers, persistent `tail_mask` and `topk_meta`, and pinned
+/// bucket snapshots (including the pinned session's effective config) from the active
+/// thread-local [`LsaGraphContext`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn attend_lsa_graph(
+    q: &Tensor,
+    k_tail: &Tensor,
+    v_tail: &Tensor,
+    tail_mask: &Tensor,
+    topk_meta: &Tensor,
+    sdpa_params: &SdpaParams,
+    lsa_cfg: &LsaConfig,
+    layer_key: usize,
+) -> Result<Tensor> {
+    let dtype = q.dtype();
+    let (pinned, idx, p_long_f32, p_tail_f32, h_q, h_kv, m_long, tail_cap) =
+        compute_lsa_graph_selection_and_probs(
+            q,
+            k_tail,
+            tail_mask,
+            topk_meta,
+            sdpa_params,
+            lsa_cfg,
+            layer_key,
+        )?;
+    let d_v = v_tail.dim(3)?;
+    if d_v != pinned.plan.d_v || v_tail.dim(2)? != tail_cap {
+        hanzo_ml::bail!(
+            "attend_lsa_graph v_tail mismatch: got {:?}, expected (1, {h_kv}, {tail_cap}, {})",
+            v_tail.dims(),
+            pinned.plan.d_v
+        );
+    }
+    let group_size = h_q / h_kv;
+    let v_long = pinned
+        .closed_v_buckets
+        .index_select(&idx, 1)?
+        .reshape((1, h_kv, m_long, d_v))?;
+
+    let p_long = p_long_f32
+        .to_dtype(dtype)?
+        .reshape((1, h_kv, group_size, m_long))?;
+    let p_tail = p_tail_f32
+        .to_dtype(dtype)?
+        .reshape((1, h_kv, group_size, tail_cap))?;
+    (MatMul.matmul(&p_long, &v_long)? + MatMul.matmul(&p_tail, v_tail)?)?.reshape((1, h_q, 1, d_v))
+}
+
 /// Paged-KV descriptor for [`paged_lsa_sdpa`].
 pub struct PagedKvGather<'a> {
     pub key_cache: &'a Tensor,
@@ -2768,11 +3487,18 @@ where
     let mut pool = global_paged_session_pool()
         .write()
         .map_err(|_| Error::Msg("paged LSA session pool poisoned".into()))?;
-    pool.retain(|_, e| now.saturating_sub(e.used) <= SESSION_IDLE_CALLS);
+    pool.retain(|_, e| {
+        let keep = now.saturating_sub(e.used) <= SESSION_IDLE_CALLS;
+        if !keep {
+            e.session.bump_state_gen();
+        }
+        keep
+    });
 
     let entry = pool
         .entry((layer_key, block_0))
         .or_insert_with(|| PagedLsaEntry {
+            session_id: NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed),
             session: LsaGpuSessionCache::new(lsa_cfg.clone()),
             block_ids: Vec::new(),
             _source: ctx.key_cache.clone(),
@@ -4342,5 +5068,870 @@ mod tests {
         );
         evict_paged_lsa(80_000);
         Ok(())
+    }
+
+    #[test]
+    fn lsa_per_session_invalidation_isolated() -> Result<()> {
+        let device = Device::Cpu;
+        let cfg = LsaConfig {
+            window_size: 32,
+            sink_size: 4,
+            top_k: 16,
+            top_p: 2,
+            pool_size: 2,
+            bucket_size: 4,
+            bucket_cap: 8,
+            min_seq_len: 0,
+            ..LsaConfig::default()
+        };
+        let layer_anchor = Tensor::zeros((1,), DType::F32, &device)?;
+        let layer_key = tensor_storage_key(&layer_anchor);
+        let b0_a = 110_001usize;
+        let b0_b = 110_002usize;
+
+        let k_blk = det_tensor((1, 2, 32, 16), 1101, &device)?;
+        let v_blk = det_tensor((1, 2, 32, 16), 1102, &device)?;
+
+        let make_session = |b0: usize| -> Result<()> {
+            let mut pool = global_paged_session_pool()
+                .write()
+                .map_err(|_| Error::Msg("poisoned".into()))?;
+            let mut sess = LsaGpuSessionCache::new(cfg.clone());
+            sess.append_closed_blocks_slice(&k_blk, &v_blk)?;
+            sess.append_closed_blocks_slice(&k_blk, &v_blk)?;
+            pool.insert(
+                (layer_key, b0),
+                PagedLsaEntry {
+                    session_id: NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed),
+                    session: sess,
+                    block_ids: vec![b0, b0 + 1, b0 + 2, b0 + 3],
+                    _source: layer_anchor.clone(),
+                    generation: lsa_config_gen(),
+                    used: SESSION_CALLS.fetch_add(1, Ordering::Relaxed),
+                },
+            );
+            Ok(())
+        };
+
+        let pin_session = |b0: usize, config_gen: u64| -> Result<LsaGraphPins> {
+            let pool = global_paged_session_pool()
+                .read()
+                .map_err(|_| Error::Msg("poisoned".into()))?;
+            let e = pool.get(&(layer_key, b0)).expect("session exists");
+            Ok(LsaGraphPins {
+                config_gen,
+                sessions: vec![(e.session.state_gen(), e.session.current_state_gen())],
+                tensors: vec![e.session.closed_k_buckets.as_ref().unwrap().clone()],
+            })
+        };
+
+        make_session(b0_a)?;
+        make_session(b0_b)?;
+        let config_gen = lsa_config_gen();
+
+        // 1. append_closed_blocks_slice on A invalidates A only
+        let pins_a = pin_session(b0_a, config_gen)?;
+        let pins_b = pin_session(b0_b, config_gen)?;
+        assert!(pins_a.is_valid(config_gen));
+        assert!(pins_b.is_valid(config_gen));
+        {
+            let mut pool = global_paged_session_pool().write().unwrap();
+            pool.get_mut(&(layer_key, b0_a))
+                .unwrap()
+                .session
+                .append_closed_blocks_slice(&k_blk, &v_blk)?;
+        }
+        assert!(
+            !pins_a.is_valid(config_gen),
+            "append on A must invalidate A"
+        );
+        assert!(
+            pins_b.is_valid(config_gen),
+            "append on A must not invalidate B"
+        );
+
+        // 2. truncate on A invalidates A only
+        let pins_a = pin_session(b0_a, config_gen)?;
+        let pins_b = pin_session(b0_b, config_gen)?;
+        {
+            let mut pool = global_paged_session_pool().write().unwrap();
+            pool.get_mut(&(layer_key, b0_a))
+                .unwrap()
+                .session
+                .truncate(64)?;
+        }
+        assert!(
+            !pins_a.is_valid(config_gen),
+            "truncate on A must invalidate A"
+        );
+        assert!(
+            pins_b.is_valid(config_gen),
+            "truncate on A must not invalidate B"
+        );
+
+        // 3. demote_buckets_to_host on CPU moves no tensor (no spurious invalidation);
+        // GPU demotion is verified below when CUDA is available.
+        let pins_a = pin_session(b0_a, config_gen)?;
+        let pins_b = pin_session(b0_b, config_gen)?;
+        {
+            let mut pool = global_paged_session_pool().write().unwrap();
+            let _ = pool
+                .get_mut(&(layer_key, b0_a))
+                .unwrap()
+                .session
+                .demote_buckets_to_host()?;
+        }
+        assert!(
+            pins_a.is_valid(config_gen),
+            "CPU demote_buckets_to_host moves no tensor"
+        );
+        assert!(pins_b.is_valid(config_gen));
+
+        // 4. rollback via drain_paged_lsa_ops on A invalidates A only
+        let pins_a = pin_session(b0_a, config_gen)?;
+        let pins_b = pin_session(b0_b, config_gen)?;
+        rollback_paged_lsa(b0_a, 32);
+        drain_paged_lsa_ops();
+        assert!(
+            !pins_a.is_valid(config_gen),
+            "rollback drain on A must invalidate A"
+        );
+        assert!(
+            pins_b.is_valid(config_gen),
+            "rollback drain on A must not invalidate B"
+        );
+
+        // 5. reset on A invalidates A only
+        let pins_a = pin_session(b0_a, config_gen)?;
+        let pins_b = pin_session(b0_b, config_gen)?;
+        {
+            let mut pool = global_paged_session_pool().write().unwrap();
+            pool.get_mut(&(layer_key, b0_a)).unwrap().session.reset();
+        }
+        assert!(!pins_a.is_valid(config_gen), "reset on A must invalidate A");
+        assert!(
+            pins_b.is_valid(config_gen),
+            "reset on A must not invalidate B"
+        );
+
+        // 6. evict via drain_paged_lsa_ops on A invalidates A's last handle without touching B
+        let pins_b = pin_session(b0_b, config_gen)?;
+        let state_a = {
+            let pool = global_paged_session_pool().read().unwrap();
+            let e = pool.get(&(layer_key, b0_a)).unwrap();
+            (e.session.state_gen(), e.session.current_state_gen())
+        };
+        let pins_a = LsaGraphPins {
+            config_gen,
+            sessions: vec![state_a],
+            tensors: vec![],
+        };
+        evict_paged_lsa(b0_a);
+        drain_paged_lsa_ops();
+        assert!(
+            !pins_a.is_valid(config_gen),
+            "evict drain on A must invalidate A"
+        );
+        assert!(
+            pins_b.is_valid(config_gen),
+            "evict drain on A must not invalidate B"
+        );
+
+        #[cfg(feature = "cuda")]
+        if let Some(cuda_dev) =
+            crate::models::zen_dsl::test_device::cuda(0, "lsa_per_session_invalidation_isolated")?
+        {
+            let k_gpu = det_tensor((1, 2, 32, 16), 1103, &cuda_dev)?;
+            let v_gpu = det_tensor((1, 2, 32, 16), 1104, &cuda_dev)?;
+            let mut sess_a = LsaGpuSessionCache::new(cfg.clone());
+            let mut sess_b = LsaGpuSessionCache::new(cfg.clone());
+            sess_a.append_closed_blocks_slice(&k_gpu, &v_gpu)?;
+            sess_b.append_closed_blocks_slice(&k_gpu, &v_gpu)?;
+            let pa = LsaGraphPins {
+                config_gen,
+                sessions: vec![(sess_a.state_gen(), sess_a.current_state_gen())],
+                tensors: vec![],
+            };
+            let pb = LsaGraphPins {
+                config_gen,
+                sessions: vec![(sess_b.state_gen(), sess_b.current_state_gen())],
+                tensors: vec![],
+            };
+            let freed = sess_a.demote_buckets_to_host()?;
+            assert!(freed > 0);
+            assert!(
+                !pa.is_valid(config_gen),
+                "GPU demote_buckets_to_host on A must invalidate A"
+            );
+            assert!(
+                pb.is_valid(config_gen),
+                "GPU demote_buckets_to_host on A must not invalidate B"
+            );
+        }
+
+        evict_paged_lsa(b0_a);
+        evict_paged_lsa(b0_b);
+        drain_paged_lsa_ops();
+        Ok(())
+    }
+
+    #[test]
+    fn lsa_block_0_reuse_changes_session_id() -> Result<()> {
+        let device = Device::Cpu;
+        let cfg = LsaConfig {
+            window_size: 32,
+            sink_size: 4,
+            top_k: 4,
+            top_p: 1,
+            pool_size: 2,
+            bucket_size: 4,
+            bucket_cap: 8,
+            min_seq_len: 0,
+            ..LsaConfig::default()
+        };
+        let layer_anchor = Tensor::zeros((1, 2, 16, 16), DType::F32, &device)?;
+        let kv_cache = vec![(layer_anchor.clone(), layer_anchor.clone())];
+        let kv_len = 97usize; // 3 closed blocks (0..96), win_start = 64, valid_m = 16, take = 1
+        let q_offset = 96usize;
+        let block_size = 16usize;
+        let b0 = 120_001usize;
+        let bt: Vec<usize> = (b0..b0 + kv_len.div_ceil(block_size)).collect();
+
+        let k_src = det_tensor((1, 2, kv_len, 16), 2101, &device)?;
+        let v_src = det_tensor((1, 2, kv_len, 16), 2102, &device)?;
+        let q_tok = det_tensor((1, 4, 1, 16), 2103, &device)?;
+        let sdpa_params = SdpaParams {
+            n_kv_groups: 2,
+            softcap: None,
+            softmax_scale: 1.0 / 4.0,
+            sliding_window: None,
+            sinks: None,
+        };
+
+        let _ = paged_lsa_sdpa(
+            &q_tok,
+            &PagedKvGather {
+                key_cache: &layer_anchor,
+                block_size,
+                block_table: &bt,
+                kv_len,
+                q_offset,
+                allow_tail_close: true,
+            },
+            |s, e| Ok((k_src.narrow(2, s, e - s)?, v_src.narrow(2, s, e - s)?)),
+            &sdpa_params,
+            &cfg,
+        )?;
+        let layer_key = tensor_storage_key(&layer_anchor);
+        let old_session_id = global_paged_session_pool()
+            .read()
+            .unwrap()
+            .get(&(layer_key, b0))
+            .unwrap()
+            .session_id;
+        let old_sig = match prepare_paged_lsa_decode(
+            &kv_cache,
+            Some(&bt),
+            block_size,
+            kv_len,
+            q_offset,
+            &cfg,
+            false,
+        ) {
+            LsaGraphEligibility::Eligible { layers_sig, .. } => layers_sig,
+            other => panic!("expected Eligible, got {other:?}"),
+        };
+
+        // Evict session A and reuse the exact same block_0 for a new session B.
+        evict_paged_lsa(b0);
+        drain_paged_lsa_ops();
+
+        let _ = paged_lsa_sdpa(
+            &q_tok,
+            &PagedKvGather {
+                key_cache: &layer_anchor,
+                block_size,
+                block_table: &bt,
+                kv_len,
+                q_offset,
+                allow_tail_close: true,
+            },
+            |s, e| Ok((k_src.narrow(2, s, e - s)?, v_src.narrow(2, s, e - s)?)),
+            &sdpa_params,
+            &cfg,
+        )?;
+        let new_session_id = global_paged_session_pool()
+            .read()
+            .unwrap()
+            .get(&(layer_key, b0))
+            .unwrap()
+            .session_id;
+        let new_sig = match prepare_paged_lsa_decode(
+            &kv_cache,
+            Some(&bt),
+            block_size,
+            kv_len,
+            q_offset,
+            &cfg,
+            false,
+        ) {
+            LsaGraphEligibility::Eligible { layers_sig, .. } => layers_sig,
+            other => panic!("expected Eligible, got {other:?}"),
+        };
+
+        assert_ne!(old_session_id, new_session_id);
+        assert_ne!(old_sig, new_sig);
+
+        evict_paged_lsa(b0);
+        drain_paged_lsa_ops();
+        Ok(())
+    }
+
+    #[test]
+    fn lsa_prepare_rejects_window_boundary_and_host_offload() -> Result<()> {
+        let device = Device::Cpu;
+        let cfg = LsaConfig {
+            window_size: 32,
+            sink_size: 4,
+            top_k: 4,
+            top_p: 1,
+            pool_size: 2,
+            bucket_size: 4,
+            bucket_cap: 8,
+            min_seq_len: 0,
+            ..LsaConfig::default()
+        };
+        let layer_anchor = Tensor::zeros((1, 2, 16, 16), DType::F32, &device)?;
+        let layer_key = tensor_storage_key(&layer_anchor);
+        let kv_cache = vec![(layer_anchor.clone(), layer_anchor.clone())];
+        let block_size = 16usize;
+        let b0 = 130_001usize;
+        let bt: Vec<usize> = (b0..b0 + 16).collect();
+        let k_blk = det_tensor((1, 2, 32, 16), 3101, &device)?;
+        let v_blk = det_tensor((1, 2, 32, 16), 3102, &device)?;
+
+        // Seed session with 2 closed blocks (0..64)
+        {
+            let mut pool = global_paged_session_pool().write().unwrap();
+            let mut sess = LsaGpuSessionCache::new(cfg.clone());
+            sess.append_closed_blocks_slice(&k_blk, &v_blk)?;
+            sess.append_closed_blocks_slice(&k_blk, &v_blk)?;
+            pool.insert(
+                (layer_key, b0),
+                PagedLsaEntry {
+                    session_id: NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed),
+                    session: sess,
+                    block_ids: bt[..4].to_vec(),
+                    _source: layer_anchor.clone(),
+                    generation: lsa_config_gen(),
+                    used: SESSION_CALLS.fetch_add(1, Ordering::Relaxed),
+                },
+            );
+        }
+
+        // 1. FlashInfer-only returns Other
+        assert!(matches!(
+            prepare_paged_lsa_decode(&kv_cache, Some(&bt), block_size, 95, 94, &cfg, true),
+            LsaGraphEligibility::Ineligible(
+                crate::models::zen7_telemetry::DecodeGraphFallbackReason::Other
+            )
+        ));
+
+        // 2. target_closed (96/32=3) > clustered_blocks (2) returns LsaWindowBoundary
+        assert!(matches!(
+            prepare_paged_lsa_decode(&kv_cache, Some(&bt), block_size, 96, 95, &cfg, false),
+            LsaGraphEligibility::Ineligible(
+                crate::models::zen7_telemetry::DecodeGraphFallbackReason::LsaWindowBoundary
+            )
+        ));
+
+        // 3. offload_cold_buckets == true returns LsaHostOffload
+        {
+            let mut pool = global_paged_session_pool().write().unwrap();
+            pool.get_mut(&(layer_key, b0))
+                .unwrap()
+                .session
+                .set_host_offload(true)?;
+        }
+        assert!(matches!(
+            prepare_paged_lsa_decode(&kv_cache, Some(&bt), block_size, 95, 94, &cfg, false),
+            LsaGraphEligibility::Ineligible(
+                crate::models::zen7_telemetry::DecodeGraphFallbackReason::LsaHostOffload
+            )
+        ));
+        {
+            let mut pool = global_paged_session_pool().write().unwrap();
+            pool.get_mut(&(layer_key, b0))
+                .unwrap()
+                .session
+                .set_host_offload(false)?;
+        }
+
+        // 4. valid_m == 0 (kv_len=63, 1 closed block covering 0..32, win_start=0) returns Other
+        {
+            let mut pool = global_paged_session_pool().write().unwrap();
+            let entry = pool.get_mut(&(layer_key, b0)).unwrap();
+            entry.session.truncate(32)?;
+            entry.block_ids.truncate(2);
+        }
+        assert!(matches!(
+            prepare_paged_lsa_decode(&kv_cache, Some(&bt), block_size, 63, 62, &cfg, false),
+            LsaGraphEligibility::Ineligible(
+                crate::models::zen7_telemetry::DecodeGraphFallbackReason::Other
+            )
+        ));
+        // Restore 2 closed blocks for check 5.
+        {
+            let mut pool = global_paged_session_pool().write().unwrap();
+            let entry = pool.get_mut(&(layer_key, b0)).unwrap();
+            entry.session.append_closed_blocks_slice(&k_blk, &v_blk)?;
+            entry.block_ids = bt[..4].to_vec();
+        }
+
+        // 5. take >= valid_m returns Other (keep min_trigger < 95 so LSA is active)
+        let full_take_cfg = LsaConfig {
+            top_k: 32,
+            top_p: 8,
+            ..cfg.clone()
+        };
+        {
+            let mut pool = global_paged_session_pool().write().unwrap();
+            let entry = pool.get_mut(&(layer_key, b0)).unwrap();
+            entry.session.config = full_take_cfg.clone();
+        }
+        assert!(matches!(
+            prepare_paged_lsa_decode(
+                &kv_cache,
+                Some(&bt),
+                block_size,
+                95,
+                94,
+                &full_take_cfg,
+                false
+            ),
+            LsaGraphEligibility::Ineligible(
+                crate::models::zen7_telemetry::DecodeGraphFallbackReason::Other
+            )
+        ));
+
+        // 6. take > 1024 && cur_cols > 4096 without try_qsa_topk_expand returns Other
+        let big_cfg = LsaConfig {
+            window_size: 4096,
+            sink_size: 0,
+            top_k: 2048,
+            top_p: 1025,
+            pool_size: 1,
+            bucket_size: 1,
+            bucket_cap: 2,
+            min_seq_len: 0,
+            ..LsaConfig::default()
+        };
+        let big_kv_len = 12_289usize; // 3 * 4096 + 1 -> win_start=8192, valid_blocks=2, valid_m=8192 > 4096
+        let big_bt: Vec<usize> = (b0..b0 + big_kv_len.div_ceil(block_size)).collect();
+        {
+            let mut pool = global_paged_session_pool().write().unwrap();
+            let mut sess = LsaGpuSessionCache::new(big_cfg.clone());
+            sess.clustered_blocks = 3;
+            sess.closed_k_buckets = Some(Tensor::zeros((2, 12_288, 16), DType::F32, &device)?);
+            sess.closed_v_buckets = Some(Tensor::zeros((2, 12_288, 16), DType::F32, &device)?);
+            sess.centroids = Some(Tensor::zeros((1, 12_288, 32), DType::F32, &device)?);
+            sess.sink_bias = Some(Tensor::zeros((12_288,), DType::F32, &device)?);
+            pool.insert(
+                (layer_key, b0),
+                PagedLsaEntry {
+                    session_id: NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed),
+                    session: sess,
+                    block_ids: big_bt[..(3 * 4096usize).div_ceil(block_size)].to_vec(),
+                    _source: layer_anchor.clone(),
+                    generation: lsa_config_gen(),
+                    used: SESSION_CALLS.fetch_add(1, Ordering::Relaxed),
+                },
+            );
+        }
+        assert!(matches!(
+            prepare_paged_lsa_decode_with_topk_probe(
+                &kv_cache,
+                Some(&big_bt),
+                block_size,
+                big_kv_len,
+                big_kv_len - 1,
+                &big_cfg,
+                false,
+                false,
+            ),
+            LsaGraphEligibility::Ineligible(
+                crate::models::zen7_telemetry::DecodeGraphFallbackReason::Other
+            )
+        ));
+
+        // Confirm meta_var.is_some() refuses the tiled/arange fallback when cols > 4096.
+        let wide_scores = Tensor::zeros((1, 4097), DType::F32, &device)?;
+        let wide_meta = Tensor::from_vec(vec![4097u32, 0, 0], (3,), &device)?;
+        assert!(top_k_indices_last_dim_with_meta(&wide_scores, 64, Some(&wide_meta)).is_err());
+
+        evict_paged_lsa(b0);
+        drain_paged_lsa_ops();
+        Ok(())
+    }
+
+    #[test]
+    fn lsa_attend_graph_parity_and_softcap_ordering() -> Result<()> {
+        let mut cases = vec![(Device::Cpu, DType::F32, 1e-5f32)];
+        #[cfg(feature = "cuda")]
+        if let Some(cuda_dev) = crate::models::zen_dsl::test_device::cuda(
+            0,
+            "lsa_attend_graph_parity_and_softcap_ordering",
+        )? {
+            cases.push((cuda_dev.clone(), DType::F16, 1e-3f32));
+            cases.push((cuda_dev, DType::BF16, 1e-3f32));
+        }
+
+        for (case_idx, (device, dtype, tol)) in cases.into_iter().enumerate() {
+            let w = 512usize;
+            let cfg = LsaConfig {
+                window_size: w,
+                sink_size: 4,
+                top_k: 512,
+                top_p: 512,
+                pool_size: 1,
+                bucket_size: 1,
+                bucket_cap: 2,
+                min_seq_len: 0,
+                ..LsaConfig::default()
+            };
+            let (h_q, h_kv, d_h) = (4usize, 2usize, 16usize);
+            let block_size = 16usize;
+            let b0 = 140_000 + case_idx * 1000;
+            let max_len = 4 * w + 16;
+            let q_full = det_tensor((1, h_q, max_len, d_h), 4101 + case_idx as u64, &device)?
+                .to_dtype(dtype)?;
+            let k_full = det_tensor((1, h_kv, max_len, d_h), 4201 + case_idx as u64, &device)?
+                .to_dtype(dtype)?;
+            let v_full = det_tensor((1, h_kv, max_len, d_h), 4301 + case_idx as u64, &device)?
+                .to_dtype(dtype)?;
+            let layer_anchor = Tensor::zeros((1, h_kv, 16, d_h), dtype, &device)?;
+            let layer_key = tensor_storage_key(&layer_anchor);
+            let kv_cache = vec![(layer_anchor.clone(), layer_anchor.clone())];
+
+            for softcap in [None, Some(30.0f32)] {
+                let sdpa_params = SdpaParams {
+                    n_kv_groups: h_q / h_kv,
+                    softcap,
+                    softmax_scale: 1.0 / (d_h as f32).sqrt(),
+                    sliding_window: None,
+                    sinks: None,
+                };
+
+                // Run right before window close (4*w - 1), at close (4*w eager), and right after (4*w + 1).
+                let bt_all: Vec<usize> = (b0..b0 + max_len.div_ceil(block_size)).collect();
+                for &kv_len in &[4 * w - 1, 4 * w, 4 * w + 1] {
+                    let q_offset = kv_len - 1;
+                    let q_tok = q_full.narrow(2, q_offset, 1)?;
+                    let bt = &bt_all[..kv_len.div_ceil(block_size)];
+                    let eager_out = paged_lsa_sdpa(
+                        &q_tok,
+                        &PagedKvGather {
+                            key_cache: &layer_anchor,
+                            block_size,
+                            block_table: bt,
+                            kv_len,
+                            q_offset,
+                            allow_tail_close: true,
+                        },
+                        |s, e| Ok((k_full.narrow(2, s, e - s)?, v_full.narrow(2, s, e - s)?)),
+                        &sdpa_params,
+                        &cfg,
+                    )?;
+                    if kv_len == 4 * w {
+                        continue;
+                    }
+                    let (config_gen, tail_start, tail_valid_len, tail_cap, layers) =
+                        match prepare_paged_lsa_decode(
+                            &kv_cache,
+                            Some(bt),
+                            block_size,
+                            kv_len,
+                            q_offset,
+                            &cfg,
+                            false,
+                        ) {
+                            LsaGraphEligibility::Eligible {
+                                config_gen,
+                                tail_start,
+                                tail_valid_len,
+                                tail_cap,
+                                layers,
+                                ..
+                            } => (config_gen, tail_start, tail_valid_len, tail_cap, layers),
+                            other => panic!("expected Eligible at kv_len={kv_len}, got {other:?}"),
+                        };
+                    let valid_m = layers.get(&layer_key).unwrap().plan.valid_m;
+                    let topk_meta = Tensor::from_vec(vec![valid_m as u32, 0, 0], (3,), &device)?;
+                    let tail_step = Tensor::from_vec(
+                        vec![tail_start as u32, tail_valid_len as u32],
+                        (2,),
+                        &device,
+                    )?;
+                    let mut mask_vals = vec![0.0f32; tail_cap];
+                    for m in &mut mask_vals[tail_valid_len..tail_cap] {
+                        *m = f32::NEG_INFINITY;
+                    }
+                    let tail_mask = Tensor::from_vec(mask_vals, (1, 1, 1, tail_cap), &device)?;
+
+                    let pad = tail_cap - tail_valid_len;
+                    let k_valid = k_full.narrow(2, tail_start, tail_valid_len)?;
+                    let v_valid = v_full.narrow(2, tail_start, tail_valid_len)?;
+                    let (k_tail, v_tail) = if pad > 0 {
+                        let k_pad = Tensor::zeros((1, h_kv, pad, d_h), dtype, &device)?;
+                        let v_pad = Tensor::zeros((1, h_kv, pad, d_h), dtype, &device)?;
+                        (
+                            Tensor::cat(&[&k_valid, &k_pad], 2)?,
+                            Tensor::cat(&[&v_valid, &v_pad], 2)?,
+                        )
+                    } else {
+                        (k_valid, v_valid)
+                    };
+
+                    let _guard = enter_lsa_graph_context(LsaGraphContext {
+                        config_gen,
+                        tail_start,
+                        tail_valid_len,
+                        tail_cap,
+                        tail_step,
+                        tail_mask: tail_mask.clone(),
+                        topk_meta: topk_meta.clone(),
+                        tail_scratch: Arc::new(HashMap::new()),
+                        layers,
+                    });
+
+                    // Verify caller-supplied lsa_cfg cannot override pinned.eff_cfg.
+                    let wrong_cfg = LsaConfig {
+                        rotary_dim: 8,
+                        bucket_size: 4,
+                        ..cfg.clone()
+                    };
+                    let graph_out = attend_lsa_graph(
+                        &q_tok,
+                        &k_tail,
+                        &v_tail,
+                        &tail_mask,
+                        &topk_meta,
+                        &sdpa_params,
+                        &wrong_cfg,
+                        layer_key,
+                    )?;
+                    let max_err = graph_out
+                        .to_dtype(DType::F32)?
+                        .sub(&eager_out.to_dtype(DType::F32)?)?
+                        .abs()?
+                        .max_all()?
+                        .to_scalar::<f32>()?;
+                    assert!(
+                        max_err < tol,
+                        "attend_lsa_graph parity failed (dev={device:?}, dtype={dtype:?}, kv_len={kv_len}, softcap={softcap:?}): max_err={max_err}"
+                    );
+
+                    // Assert two-part max-shifted softmax matches standard softmax numerically
+                    // and assigns exact 0.0 attention weight to masked positions [tail_valid_len..tail_cap].
+                    if pad > 0 {
+                        let (p_long, p_tail) = compute_lsa_graph_probs(
+                            &q_tok,
+                            &k_tail,
+                            &tail_mask,
+                            &topk_meta,
+                            &sdpa_params,
+                            &cfg,
+                            layer_key,
+                        )?;
+                        let row_sum = (p_long.sum_keepdim(3)? + p_tail.sum_keepdim(3)?)?
+                            .sub(&Tensor::ones((1, h_q, 1, 1), DType::F32, &device)?)?
+                            .abs()?
+                            .max_all()?
+                            .to_scalar::<f32>()?;
+                        assert!(
+                            row_sum < 1e-5,
+                            "two-part softmax row sum drifted from 1.0 by {row_sum}"
+                        );
+                        let padded_weights = p_tail
+                            .narrow(3, tail_valid_len, pad)?
+                            .to_dtype(DType::F32)?
+                            .flatten_all()?
+                            .to_vec1::<f32>()?;
+                        assert!(
+                            padded_weights.iter().all(|&w| w == 0.0),
+                            "masked tail slots must have exact 0.0 attention weight with softcap={softcap:?}"
+                        );
+                    }
+                }
+                evict_paged_lsa(b0);
+                drain_paged_lsa_ops();
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn lsa_prepare_rejects_partial_pool_layers() -> Result<()> {
+        let device = Device::Cpu;
+        let cfg = LsaConfig {
+            window_size: 32,
+            sink_size: 4,
+            top_k: 4,
+            top_p: 1,
+            pool_size: 2,
+            bucket_size: 4,
+            bucket_cap: 8,
+            min_seq_len: 0,
+            ..LsaConfig::default()
+        };
+        let layer_a = Tensor::zeros((1, 2, 16, 16), DType::F32, &device)?;
+        let layer_b = Tensor::zeros((1, 2, 16, 16), DType::F32, &device)?;
+        let layer_a_key = tensor_storage_key(&layer_a);
+        let block_size = 16usize;
+        let b0 = 150_001usize;
+        let bt: Vec<usize> = (b0..b0 + 8).collect();
+        let k_blk = det_tensor((1, 2, 32, 16), 5101, &device)?;
+        let v_blk = det_tensor((1, 2, 32, 16), 5102, &device)?;
+
+        {
+            let mut pool = global_paged_session_pool().write().unwrap();
+            let mut sess = LsaGpuSessionCache::new(cfg.clone());
+            sess.append_closed_blocks_slice(&k_blk, &v_blk)?;
+            sess.append_closed_blocks_slice(&k_blk, &v_blk)?;
+            pool.insert(
+                (layer_a_key, b0),
+                PagedLsaEntry {
+                    session_id: NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed),
+                    session: sess,
+                    block_ids: bt[..4].to_vec(),
+                    _source: layer_a.clone(),
+                    generation: lsa_config_gen(),
+                    used: SESSION_CALLS.fetch_add(1, Ordering::Relaxed),
+                },
+            );
+        }
+
+        // Single matched layer is eligible, but adding a layer missing from the pool
+        // (e.g. after partial eviction) must return Ineligible instead of a subset.
+        let single_cache = vec![(layer_a.clone(), layer_a.clone())];
+        assert!(matches!(
+            prepare_paged_lsa_decode(&single_cache, Some(&bt), block_size, 95, 94, &cfg, false),
+            LsaGraphEligibility::Eligible { .. }
+        ));
+        let partial_cache = vec![(layer_a.clone(), layer_a), (layer_b.clone(), layer_b)];
+        assert!(matches!(
+            prepare_paged_lsa_decode(&partial_cache, Some(&bt), block_size, 95, 94, &cfg, false),
+            LsaGraphEligibility::Ineligible(
+                crate::models::zen7_telemetry::DecodeGraphFallbackReason::LsaWindowBoundary
+            )
+        ));
+
+        evict_paged_lsa(b0);
+        drain_paged_lsa_ops();
+        Ok(())
+    }
+
+    #[test]
+    fn lsa_prepare_rejects_mismatched_layer_dtypes() -> Result<()> {
+        let device = Device::Cpu;
+        let cfg = LsaConfig {
+            window_size: 32,
+            sink_size: 4,
+            top_k: 4,
+            top_p: 1,
+            pool_size: 2,
+            bucket_size: 4,
+            bucket_cap: 8,
+            min_seq_len: 0,
+            ..LsaConfig::default()
+        };
+        let k_f32 = Tensor::zeros((1, 2, 16, 16), DType::F32, &device)?;
+        let v_f16 = Tensor::zeros((1, 2, 16, 16), DType::F16, &device)?;
+        let layer_key = tensor_storage_key(&k_f32);
+        let block_size = 16usize;
+        let b0 = 160_001usize;
+        let bt: Vec<usize> = (b0..b0 + 8).collect();
+        let k_blk = det_tensor((1, 2, 32, 16), 6101, &device)?;
+        let v_blk = det_tensor((1, 2, 32, 16), 6102, &device)?;
+
+        {
+            let mut pool = global_paged_session_pool().write().unwrap();
+            let mut sess = LsaGpuSessionCache::new(cfg.clone());
+            sess.append_closed_blocks_slice(&k_blk, &v_blk)?;
+            sess.append_closed_blocks_slice(&k_blk, &v_blk)?;
+            pool.insert(
+                (layer_key, b0),
+                PagedLsaEntry {
+                    session_id: NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed),
+                    session: sess,
+                    block_ids: bt[..4].to_vec(),
+                    _source: k_f32.clone(),
+                    generation: lsa_config_gen(),
+                    used: SESSION_CALLS.fetch_add(1, Ordering::Relaxed),
+                },
+            );
+        }
+
+        // 1. value_cache.dtype() != k_cache.dtype()
+        let kv_mismatch = vec![(k_f32.clone(), v_f16)];
+        assert!(matches!(
+            prepare_paged_lsa_decode(&kv_mismatch, Some(&bt), block_size, 95, 94, &cfg, false),
+            LsaGraphEligibility::Ineligible(
+                crate::models::zen7_telemetry::DecodeGraphFallbackReason::Other
+            )
+        ));
+
+        // 2. closed_k_buckets.dtype() != k_cache.dtype()
+        let kv_f32 = vec![(k_f32.clone(), k_f32)];
+        let orig_k = {
+            let mut pool = global_paged_session_pool().write().unwrap();
+            let sess = &mut pool.get_mut(&(layer_key, b0)).unwrap().session;
+            let orig = sess.closed_k_buckets.clone().unwrap();
+            sess.closed_k_buckets = Some(orig.to_dtype(DType::F16)?);
+            orig
+        };
+        assert!(matches!(
+            prepare_paged_lsa_decode(&kv_f32, Some(&bt), block_size, 95, 94, &cfg, false),
+            LsaGraphEligibility::Ineligible(
+                crate::models::zen7_telemetry::DecodeGraphFallbackReason::Other
+            )
+        ));
+
+        // 3. closed_v_buckets.dtype() != closed_k_buckets.dtype()
+        {
+            let mut pool = global_paged_session_pool().write().unwrap();
+            let sess = &mut pool.get_mut(&(layer_key, b0)).unwrap().session;
+            sess.closed_k_buckets = Some(orig_k);
+            let orig_v = sess.closed_v_buckets.clone().unwrap();
+            sess.closed_v_buckets = Some(orig_v.to_dtype(DType::F16)?);
+        }
+        assert!(matches!(
+            prepare_paged_lsa_decode(&kv_f32, Some(&bt), block_size, 95, 94, &cfg, false),
+            LsaGraphEligibility::Ineligible(
+                crate::models::zen7_telemetry::DecodeGraphFallbackReason::Other
+            )
+        ));
+
+        evict_paged_lsa(b0);
+        drain_paged_lsa_ops();
+        Ok(())
+    }
+
+    #[test]
+    fn lsa_generation_starts_nonzero_and_bumps_on_install_clear() {
+        let prev = LsaConfig::global();
+        let g0 = lsa_config_gen();
+        assert!(g0 >= 1, "lsa_config_gen must reserve 0 for non-LSA keys");
+        LsaConfig::default().install();
+        let g1 = lsa_config_gen();
+        assert!(g1 > g0, "install must bump generation");
+        assert!(LsaConfig::global().is_some());
+        LsaConfig::clear();
+        let g2 = lsa_config_gen();
+        assert!(g2 > g1, "clear must bump generation");
+        assert!(LsaConfig::global().is_none());
+        if let Some(cfg) = prev {
+            (*cfg).clone().install();
+        }
     }
 }

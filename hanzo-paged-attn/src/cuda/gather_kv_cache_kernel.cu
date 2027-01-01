@@ -116,7 +116,106 @@ __global__ void gather_kv_cache_kernel(
   }
 }
 
+template <typename T> __device__ __forceinline__ T zero_val() {
+  return static_cast<T>(0);
+}
+
+template <> __device__ __forceinline__ __nv_bfloat16 zero_val<__nv_bfloat16>() {
+  return __float2bfloat16(0.0f);
+}
+
+/// Gather a trailing KV window from paged KV cache straight into
+/// pre-allocated `[1, kv_heads, tail_cap, head_size]` output buffers.
+///
+/// Reads `tail_start = tail_step[0]` and `tail_valid_len = tail_step[1]` from
+/// device memory so CUDA graph replay can update the window in-place.
+/// Positions `pos >= tail_valid_len` write zeros without indexing `block_table`.
+///
+/// K cache layout: [num_blocks, kv_heads, head_size/x, block_size, x]
+/// V cache layout: [num_blocks, kv_heads, head_size, block_size]
+/// K/V output:     [1, kv_heads, tail_cap, head_size]
+template <typename cache_t, typename out_t, Fp8KVCacheDataType kv_dt>
+__global__ void gather_kv_cache_tail_into_kernel(
+    const cache_t *__restrict__ key_cache,
+    const cache_t *__restrict__ value_cache, out_t *__restrict__ k_out,
+    out_t *__restrict__ v_out, const float *__restrict__ k_scale,
+    const float *__restrict__ v_scale, const int32_t *__restrict__ block_table,
+    const uint32_t *__restrict__ tail_step, const int32_t tail_cap,
+    const int32_t block_size, const int32_t num_kv_heads,
+    const int32_t head_size, const int32_t x) {
+  const uint32_t pos = blockIdx.x;
+  if (pos >= static_cast<uint32_t>(tail_cap)) {
+    return;
+  }
+
+  const uint32_t tail_start = tail_step[0];
+  const uint32_t tail_valid_len = tail_step[1];
+  const int32_t n = num_kv_heads * head_size;
+  const int64_t out_head_stride = static_cast<int64_t>(tail_cap) * head_size;
+
+  if (pos >= tail_valid_len) {
+    const out_t z = zero_val<out_t>();
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+      const int head_idx = i / head_size;
+      const int d = i % head_size;
+      const int64_t out_idx = static_cast<int64_t>(head_idx) * out_head_stride +
+                              static_cast<int64_t>(pos) * head_size + d;
+      k_out[out_idx] = z;
+      v_out[out_idx] = z;
+    }
+    return;
+  }
+
+  const uint32_t abs_tok = tail_start + pos;
+  const uint32_t blk_idx = abs_tok / static_cast<uint32_t>(block_size);
+  const uint32_t slot = abs_tok % static_cast<uint32_t>(block_size);
+  const int32_t block_id = block_table[blk_idx];
+
+  const int64_t k_block_stride =
+      static_cast<int64_t>(num_kv_heads) * (head_size / x) * block_size * x;
+  const int64_t k_head_stride =
+      static_cast<int64_t>(head_size / x) * block_size * x;
+  const int64_t v_block_stride =
+      static_cast<int64_t>(num_kv_heads) * head_size * block_size;
+  const int64_t v_head_stride = static_cast<int64_t>(head_size) * block_size;
+
+  for (int i = threadIdx.x; i < n; i += blockDim.x) {
+    const int head_idx = i / head_size;
+    const int d = i % head_size;
+    const int64_t out_idx = static_cast<int64_t>(head_idx) * out_head_stride +
+                            static_cast<int64_t>(pos) * head_size + d;
+
+    const int x_idx = d / x;
+    const int x_offset = d % x;
+    const int64_t k_src_idx = static_cast<int64_t>(block_id) * k_block_stride +
+                              head_idx * k_head_stride +
+                              x_idx * block_size * x + slot * x + x_offset;
+    const int64_t v_src_idx = static_cast<int64_t>(block_id) * v_block_stride +
+                              head_idx * v_head_stride + d * block_size + slot;
+
+    if constexpr (kv_dt == Fp8KVCacheDataType::kAuto) {
+      k_out[out_idx] = key_cache[k_src_idx];
+      v_out[out_idx] = value_cache[v_src_idx];
+    } else {
+      k_out[out_idx] = fp8::scaled_convert<out_t, cache_t, kv_dt>(
+          key_cache[k_src_idx], *k_scale);
+      v_out[out_idx] = fp8::scaled_convert<out_t, cache_t, kv_dt>(
+          value_cache[v_src_idx], *v_scale);
+    }
+  }
+}
+
 } // namespace pagedattn
+
+#define CALL_GATHER_KV_CACHE_TAIL_INTO(OUT_T, CACHE_T, KV_DTYPE)               \
+  pagedattn::gather_kv_cache_tail_into_kernel<CACHE_T, OUT_T, KV_DTYPE>        \
+      <<<grid, block, 0, stream>>>(                                            \
+          reinterpret_cast<CACHE_T *>(key_cache),                              \
+          reinterpret_cast<CACHE_T *>(value_cache),                            \
+          reinterpret_cast<OUT_T *>(k_out), reinterpret_cast<OUT_T *>(v_out),  \
+          reinterpret_cast<const float *>(k_scale),                            \
+          reinterpret_cast<const float *>(v_scale), block_table, tail_step,    \
+          tail_cap, block_size, num_kv_heads, head_size, x);
 
 #define CALL_GATHER_KV_CACHE(OUT_T, CACHE_T, KV_DTYPE)                         \
   pagedattn::gather_kv_cache_kernel<CACHE_T, OUT_T, KV_DTYPE>                       \
@@ -170,6 +269,52 @@ extern "C" void gather_kv_cache(
                            pagedattn::Fp8KVCacheDataType::kAuto);
     } else if (out_dtype == 2) {
       CALL_GATHER_KV_CACHE(float, float, pagedattn::Fp8KVCacheDataType::kAuto);
+    }
+  }
+  CUDA_CHECK(cudaGetLastError());
+}
+
+extern "C" void gather_kv_cache_tail_into(
+    void *key_cache,            // [num_blocks, kv_heads, head_size/x, block_size, x]
+    void *value_cache,          // [num_blocks, kv_heads, head_size, block_size]
+    void *k_out,                // [1, kv_heads, tail_cap, head_size]
+    void *v_out,                // [1, kv_heads, tail_cap, head_size]
+    void *k_scale,              // scalar or nullptr
+    void *v_scale,              // scalar or nullptr
+    const int32_t *block_table, // [1, max_blocks]
+    const uint32_t *tail_step,  // [2]: [tail_start, tail_valid_len]
+    int32_t tail_cap, int32_t block_size, int32_t num_kv_heads,
+    int32_t head_size, int32_t x, cudaStream_t stream,
+    uint32_t out_dtype,  // 0 => f16; 1 => bf16; 2 => f32
+    uint32_t cache_dtype // 0 => f16; 1 => bf16; 2 => f32; 3 => fp8_e4m3
+) {
+  if (tail_cap <= 0) {
+    return;
+  }
+  dim3 grid(tail_cap);
+  dim3 block(std::min(num_kv_heads * head_size, 512));
+
+  if (cache_dtype == 3) {
+    if (out_dtype == 0) {
+      CALL_GATHER_KV_CACHE_TAIL_INTO(uint16_t, uint8_t,
+                                     pagedattn::Fp8KVCacheDataType::kFp8E4M3);
+    } else if (out_dtype == 1) {
+      CALL_GATHER_KV_CACHE_TAIL_INTO(__nv_bfloat16, uint8_t,
+                                     pagedattn::Fp8KVCacheDataType::kFp8E4M3);
+    } else if (out_dtype == 2) {
+      CALL_GATHER_KV_CACHE_TAIL_INTO(float, uint8_t,
+                                     pagedattn::Fp8KVCacheDataType::kFp8E4M3);
+    }
+  } else {
+    if (out_dtype == 0) {
+      CALL_GATHER_KV_CACHE_TAIL_INTO(uint16_t, uint16_t,
+                                     pagedattn::Fp8KVCacheDataType::kAuto);
+    } else if (out_dtype == 1) {
+      CALL_GATHER_KV_CACHE_TAIL_INTO(__nv_bfloat16, __nv_bfloat16,
+                                     pagedattn::Fp8KVCacheDataType::kAuto);
+    } else if (out_dtype == 2) {
+      CALL_GATHER_KV_CACHE_TAIL_INTO(float, float,
+                                     pagedattn::Fp8KVCacheDataType::kAuto);
     }
   }
   CUDA_CHECK(cudaGetLastError());
