@@ -288,5 +288,6 @@ pub mod util;
 pub mod video;
 pub mod video_generation;
 pub mod vision_sessions;
+pub mod voice_clones;
 pub mod worlds;
 pub mod zap_server;

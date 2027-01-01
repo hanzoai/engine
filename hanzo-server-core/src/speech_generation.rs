@@ -8,6 +8,7 @@ use axum::{
     extract::{Json, State},
     http::{self, HeaderMap, HeaderValue, StatusCode},
     response::IntoResponse,
+    Extension,
 };
 use futures::stream;
 use hanzo_engine::{
@@ -24,6 +25,7 @@ use crate::{
     openai::{AudioResponseFormat, SpeechGenerationRequest},
     types::SharedState,
     util::{sanitize_error_message, validate_model_name},
+    voice_clones::{resolve_speech_voice_clone, voice_clone_registry, VoiceCloneExtension},
 };
 
 /// Represents different types of speech generation responses.
@@ -140,14 +142,21 @@ pub fn parse_request(
 )]
 pub async fn speech_generation(
     State(state): State<Arc<Hanzo>>,
+    voice_clones: Option<Extension<VoiceCloneExtension>>,
     Json(raw_request): Json<serde_json::Value>,
 ) -> SpeechGenerationResponder {
-    let oairequest = match crate::speech_stream::parse_speech_request_value(raw_request) {
+    let mut oairequest = match crate::speech_stream::parse_speech_request_value(raw_request) {
         Ok(req) => req,
         Err(msg) => {
             return SpeechGenerationResponder::ValidationError(Box::new(JsonError::new(msg)));
         }
     };
+    let registry = voice_clones
+        .map(|Extension(ext)| Arc::clone(ext.registry()))
+        .unwrap_or_else(|| voice_clone_registry(&state));
+    if let Err(msg) = resolve_speech_voice_clone(&mut oairequest, &registry) {
+        return SpeechGenerationResponder::ValidationError(Box::new(JsonError::new(msg)));
+    }
     let (tx, mut rx) = create_response_channel(None);
 
     let (request, response_format, is_streaming) =
