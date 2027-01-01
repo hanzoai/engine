@@ -3983,6 +3983,7 @@ dependencies = [
  "hanzo-3d",
  "hanzo-engine",
  "hanzo-ml",
+ "hanzo-nn",
  "hanzo-quant",
  "hanzo-router",
  "hanzo-train",

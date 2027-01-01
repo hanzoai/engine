@@ -10,7 +10,6 @@ use std::{
 use hanzo_ml::{DType, Device, IndexOp, Result, Tensor, D};
 use hanzo_quant::{NonZeroOp, QuantMethod, ShardedVarBuilder};
 use text::Qwen3VLTextModel;
-use vision::Qwen3VLVisionModel;
 
 use crate::{
     amoe::AnyMoeBaseModelMixin,
@@ -32,7 +31,9 @@ mod text;
 pub(crate) mod vision;
 
 pub(crate) use config::Config;
+pub use config::VisionConfig as Qwen3VLVisionConfig;
 pub(crate) use inputs_processor::Qwen3VLProcessor;
+pub use vision::Qwen3VLVisionModel;
 
 pub struct Qwen3VLModel {
     text: Qwen3VLTextModel,

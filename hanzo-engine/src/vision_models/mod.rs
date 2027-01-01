@@ -5,19 +5,27 @@ use hanzo_ml::Tensor;
 pub(crate) mod clip;
 pub(crate) mod conformer;
 pub mod delta_cache;
+pub mod delta_context;
 pub mod delta_session;
 
 pub use delta_cache::{
     gather_dirty_patches, tile_quantized_fnv64, DeltaCacheConfig, DeltaMetrics, DeltaPatchCache,
     DeltaPlan, DeltaPlanKind, DeltaStepStats,
 };
+pub use delta_context::{
+    active_delta_stream_depth, current_delta_stream, DeltaStreamContext, DeltaStreamGuard,
+    DeltaStreamScope,
+};
 pub use delta_session::{
     DeltaRegistrySummary, DeltaSessionConfig, DeltaStreamTelemetry, DeltaViTSessionRegistry,
     DeltaViTTower, DEFAULT_DELTA_SESSION_TTL, DEFAULT_MAX_DELTA_SESSIONS,
     HEADER_DELTA_VIT_DIRTY_RATIO, HEADER_DELTA_VIT_EFFECTIVE_HZ, HEADER_DELTA_VIT_ENCODE_MS,
     HEADER_DELTA_VIT_FLOP_REDUCTION, HEADER_DELTA_VIT_FRAMES, HEADER_DELTA_VIT_FULL_FRAMES,
-    HEADER_DELTA_VIT_REUSE_HITS, HEADER_DELTA_VIT_SPARSE_HITS, HEADER_DELTA_VIT_STREAM_ID,
+    HEADER_DELTA_VIT_MODE, HEADER_DELTA_VIT_REUSE_HITS, HEADER_DELTA_VIT_SPARSE_HITS,
+    HEADER_DELTA_VIT_STREAM_ID,
 };
+pub use qwen3_vl::{Qwen3VLVisionConfig, Qwen3VLVisionModel};
+pub use zen7_vl::{Zen7VisionConfig, Zen7VisionTower};
 pub(crate) mod idefics2;
 pub(crate) use idefics2::idefics2_input_processor;
 pub(crate) mod image_processor;

@@ -61,6 +61,7 @@ intel-mkl-src = { workspace = true, optional = true }
 libloading = { workspace = true, optional = true }
 
 [dev-dependencies]
+hanzo-nn.workspace = true
 ml-dsa.workspace = true
 tempfile.workspace = true
 tokio-tungstenite.workspace = true

@@ -75,6 +75,17 @@ pub enum DeltaPlan {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeltaPlanKind { FullFrame, ReuseAll, SparseDirty }
 
+impl DeltaPlanKind {
+    /// Canonical lowercase value for the `x-hanzo-delta-vit-mode` HTTP response header.
+    pub const fn as_header_mode(self) -> &'static str {
+        match self {
+            Self::FullFrame => "full",
+            Self::ReuseAll => "reuse",
+            Self::SparseDirty => "sparse",
+        }
+    }
+}
+
 /// Efficiency telemetry for one frame or a cumulative stream.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct DeltaMetrics {

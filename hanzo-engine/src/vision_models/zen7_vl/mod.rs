@@ -41,6 +41,7 @@ pub(crate) mod vision;
 mod tests;
 
 pub(crate) use config::Zen7VLConfig;
+pub use config::Zen7VisionConfig;
 pub use loader::Zen7VLLoader;
 pub(crate) use crate::vision_models::qwen3_vl::Qwen3VLProcessor as Zen7VLProcessor;
 pub use vision::Zen7VisionTower;

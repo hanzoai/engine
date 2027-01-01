@@ -693,7 +693,19 @@ impl Zen7VisionTower {
     /// Encode flattened patches `[N_patches, C * T_p * P * P]` with `grid_thw: [N_media, 3]` into
     /// merged visual tokens `[N_patches / spatial_merge_size^2, out_hidden_size]` plus optional
     /// DeepStack intermediate features (empty for Zen 7's `deepstack_visual_indexes: []`).
+    ///
+    /// When an ambient [`crate::vision_models::DeltaStreamContext`] is bound (e.g. via HTTP
+    /// `x-hanzo-stream-id` middleware), automatically dispatches through [`DeltaPatchCache`] and
+    /// records stream telemetry. Otherwise executes [`Self::forward_uncached`] with zero overhead.
     pub fn forward(&self, xs: &Tensor, grid_thw: &Tensor) -> Result<(Tensor, Vec<Tensor>)> {
+        if let Some(ctx) = crate::vision_models::delta_context::current_delta_stream() {
+            let (embeddings, _, _) = ctx.encode_tower(self, xs, grid_thw)?;
+            return Ok((embeddings, Vec::new()));
+        }
+        self.forward_uncached(xs, grid_thw)
+    }
+
+    fn forward_uncached(&self, xs: &Tensor, grid_thw: &Tensor) -> Result<(Tensor, Vec<Tensor>)> {
         let device = self.pos_embed.embeddings().device();
         let dtype = self.pos_embed.embeddings().dtype();
         let xs = xs.to_device(device)?.to_dtype(dtype)?;
@@ -859,7 +871,7 @@ impl Zen7VisionTower {
         match cache.plan_frame(&pv, grid_thw)? {
             DeltaPlan::ReuseAll => cache.commit_reuse_all(t0.elapsed()),
             DeltaPlan::FullFrame => {
-                let (embeddings, _) = self.forward(&pv, grid_thw)?;
+                let (embeddings, _) = self.forward_uncached(&pv, grid_thw)?;
                 let stats = cache.commit_full_frame(
                     &pv,
                     grid_thw,
@@ -915,3 +927,7 @@ impl Zen7VisionTower {
         uvb.to_safetensors()
     }
 }
+
+#[cfg(test)]
+#[path = "vision_delta_tests.rs"]
+mod tests;

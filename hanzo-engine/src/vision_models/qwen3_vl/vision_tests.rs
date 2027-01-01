@@ -474,3 +474,83 @@ fn zen6_nano_qwen3_vl_delta_vit_12l_desktop_stream_benchmark_and_accuracy_proof(
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn qwen3_vl_ambient_delta_stream_auto_dispatch() -> Result<()> {
+    use std::sync::Arc;
+    use crate::vision_models::delta_context::{DeltaStreamContext, DeltaStreamScope};
+    use crate::vision_models::delta_session::DeltaViTSessionRegistry;
+
+    let dev = Device::Cpu;
+    let vcfg = VisionConfig {
+        depth: 2,
+        hidden_size: 32,
+        out_hidden_size: 32,
+        hidden_act: Activation::GeluPytorchTanh,
+        intermediate_size: 64,
+        num_heads: 4,
+        in_chans: 3,
+        patch_size: 4,
+        spatial_merge_size: 2,
+        temporal_patch_size: 2,
+        num_position_embeddings: 64,
+        deepstack_visual_indexes: vec![],
+    };
+    let vb = ShardedSafeTensors::wrap(
+        Box::new(DeterministicVisionBackend::new("model.visual")),
+        DType::F32,
+        dev.clone(),
+    );
+    let tower = Arc::new(Qwen3VLVisionModel::new(&vcfg, vb.pp("model").pp("visual"))?);
+
+    let (merged_h, merged_w, merge) = (10usize, 10usize, 2usize);
+    let (n_tiles, merge_unit) = (merged_h * merged_w, merge * merge);
+    let patch_dim = vcfg.in_chans * vcfg.temporal_patch_size * vcfg.patch_size * vcfg.patch_size;
+    let grid = Tensor::new(&[[1u32, 20, 20]], &dev)?;
+    let base_flat = make_desktop_ui_patches(merged_h, merged_w, merge, patch_dim, 3);
+    let (f5_flat, dirty5) = mutate_ui_rect(&base_flat, merged_w, 4..5, 2..7, merge_unit, patch_dim, 19);
+    assert_eq!(dirty5.len(), 5);
+    let f_base = Tensor::from_vec(base_flat, (n_tiles * merge_unit, patch_dim), &dev)?;
+    let f_5 = Tensor::from_vec(f5_flat, (n_tiles * merge_unit, patch_dim), &dev)?;
+
+    let (ref_base, _) = tower.forward(&f_base, &grid)?;
+    let (ref_5, _) = tower.forward(&f_5, &grid)?;
+
+    let reg = Arc::new(DeltaViTSessionRegistry::default());
+    let sid = "qwen3vl-ambient-0";
+
+    let c0 = DeltaStreamContext::new(sid, Arc::clone(&reg));
+    let (out0, _) = DeltaStreamScope::scope(c0.clone(), async { tower.forward(&f_base, &grid) }).await?;
+    let t0 = c0.recorded_telemetry().unwrap();
+    assert_eq!((t0.last_mode.as_str(), t0.frames_total), ("full", 1));
+    assert_eq!(max_abs_diff(&out0, &ref_base)?, 0.0);
+
+    let c1 = DeltaStreamContext::new(sid, Arc::clone(&reg));
+    let (tw, fb, gr) = (Arc::clone(&tower), f_base.clone(), grid.clone());
+    let (out1, _) = DeltaStreamScope::scope(c1.clone(), async move {
+        DeltaStreamScope::spawn_blocking(move || tw.forward(&fb, &gr)).await.unwrap()
+    })
+    .await?;
+    let t1 = c1.recorded_telemetry().unwrap();
+    assert_eq!((t1.last_mode.as_str(), t1.frames_total, t1.reuse_hits), ("reuse", 2, 1));
+    assert!((t1.last_flop_reduction - 1.0).abs() < 1e-6);
+    assert_eq!(max_abs_diff(&out1, &ref_base)?, 0.0);
+
+    let c2 = DeltaStreamContext::new(sid, Arc::clone(&reg));
+    let (out2, _) = DeltaStreamScope::run_sync(c2.clone(), || tower.forward(&f_5, &grid))?;
+    let t2 = c2.recorded_telemetry().unwrap();
+    assert_eq!((t2.last_mode.as_str(), t2.frames_total, t2.sparse_hits), ("sparse", 3, 1));
+    let cos = cosine_similarity(
+        &out2.flatten_all()?.to_vec1::<f32>()?,
+        &ref_5.flatten_all()?.to_vec1::<f32>()?,
+    );
+    assert!(t2.last_flop_reduction >= 0.90 && cos >= 0.999, "flop={} cos={cos}", t2.last_flop_reduction);
+
+    assert!(reg.close_session(sid).is_some());
+    let c3 = DeltaStreamContext::new(sid, Arc::clone(&reg));
+    let (out3, _) = DeltaStreamScope::scope(c3.clone(), async { tower.forward(&f_5, &grid) }).await?;
+    let t3 = c3.recorded_telemetry().unwrap();
+    assert_eq!((t3.last_mode.as_str(), t3.frames_total, t3.full_frames), ("full", 1, 1));
+    assert_eq!(max_abs_diff(&out3, &ref_5)?, 0.0);
+    Ok(())
+}

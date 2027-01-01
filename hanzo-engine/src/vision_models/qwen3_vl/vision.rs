@@ -611,7 +611,17 @@ impl Qwen3VLVisionModel {
         Ok(cu)
     }
 
+    /// Encode flattened patches with automatic ambient [`crate::vision_models::DeltaStreamContext`]
+    /// dispatch when active (falling back to zero-overhead [`Self::forward_uncached`] otherwise).
     pub fn forward(&self, xs: &Tensor, grid_thw: &Tensor) -> Result<(Tensor, Vec<Tensor>)> {
+        if let Some(ctx) = crate::vision_models::delta_context::current_delta_stream() {
+            let (embeddings, _, _) = ctx.encode_tower(self, xs, grid_thw)?;
+            return Ok((embeddings, Vec::new()));
+        }
+        self.forward_uncached(xs, grid_thw)
+    }
+
+    fn forward_uncached(&self, xs: &Tensor, grid_thw: &Tensor) -> Result<(Tensor, Vec<Tensor>)> {
         let dtype = self.pos_embed.embeddings().dtype();
         let xs = self.patch_embed.forward(&xs.to_dtype(dtype)?)?;
         let pos_embeds = self.fast_pos_embed_interpolate(grid_thw)?;
@@ -789,7 +799,7 @@ impl Qwen3VLVisionModel {
         match cache.plan_frame(&pv, grid_thw)? {
             DeltaPlan::ReuseAll => cache.commit_reuse_all(t0.elapsed()),
             DeltaPlan::FullFrame => {
-                let (embeddings, _) = self.forward(&pv, grid_thw)?;
+                let (embeddings, _) = self.forward_uncached(&pv, grid_thw)?;
                 let stats = cache.commit_full_frame(
                     &pv,
                     grid_thw,

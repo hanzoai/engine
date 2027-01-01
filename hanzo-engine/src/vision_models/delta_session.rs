@@ -20,6 +20,7 @@ use crate::vision_models::delta_cache::{
 };
 
 pub const HEADER_DELTA_VIT_STREAM_ID: &str = "x-hanzo-delta-vit-stream-id";
+pub const HEADER_DELTA_VIT_MODE: &str = "x-hanzo-delta-vit-mode";
 pub const HEADER_DELTA_VIT_FRAMES: &str = "x-hanzo-delta-vit-frames";
 pub const HEADER_DELTA_VIT_REUSE_HITS: &str = "x-hanzo-delta-vit-reuse-hits";
 pub const HEADER_DELTA_VIT_SPARSE_HITS: &str = "x-hanzo-delta-vit-sparse-hits";
@@ -81,10 +82,13 @@ impl DeltaSessionConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DeltaStreamTelemetry {
     pub stream_id: String,
+    pub last_mode: String,
     pub frames_total: u64,
     pub reuse_hits: u64,
     pub sparse_hits: u64,
     pub full_frames: u64,
+    pub last_dirty_ratio: f32,
+    pub last_flop_reduction: f32,
     pub mean_dirty_ratio: f32,
     pub mean_flop_reduction: f32,
     pub last_encode_ms: f64,
@@ -111,12 +115,13 @@ impl DeltaStreamTelemetry {
     pub fn to_http_headers(&self) -> Vec<(&'static str, String)> {
         vec![
             (HEADER_DELTA_VIT_STREAM_ID, self.stream_id.clone()),
+            (HEADER_DELTA_VIT_MODE, self.last_mode.clone()),
             (HEADER_DELTA_VIT_FRAMES, self.frames_total.to_string()),
             (HEADER_DELTA_VIT_REUSE_HITS, self.reuse_hits.to_string()),
             (HEADER_DELTA_VIT_SPARSE_HITS, self.sparse_hits.to_string()),
             (HEADER_DELTA_VIT_FULL_FRAMES, self.full_frames.to_string()),
-            (HEADER_DELTA_VIT_DIRTY_RATIO, format!("{:.4}", self.mean_dirty_ratio)),
-            (HEADER_DELTA_VIT_FLOP_REDUCTION, format!("{:.4}", self.mean_flop_reduction)),
+            (HEADER_DELTA_VIT_DIRTY_RATIO, format!("{:.4}", self.last_dirty_ratio)),
+            (HEADER_DELTA_VIT_FLOP_REDUCTION, format!("{:.4}", self.last_flop_reduction)),
             (HEADER_DELTA_VIT_ENCODE_MS, format!("{:.3}", self.last_encode_ms)),
             (HEADER_DELTA_VIT_EFFECTIVE_HZ, format!("{:.2}", self.effective_hz)),
         ]
@@ -131,6 +136,9 @@ struct SessionEntry {
     reuse_hits: u64,
     sparse_hits: u64,
     full_frames: u64,
+    last_plan_kind: Option<DeltaPlanKind>,
+    last_dirty_ratio: f32,
+    last_flop_reduction: f32,
     dirty_ratio_sum: f64,
     flop_reduction_sum: f64,
     encode_ms_sum: f64,
@@ -143,7 +151,8 @@ impl SessionEntry {
     fn new(stream_id: String, cfg: DeltaCacheConfig, zeroized_counter: Arc<AtomicU64>) -> Self {
         Self {
             stream_id, cache: DeltaPatchCache::new(cfg), frames_total: 0, reuse_hits: 0,
-            sparse_hits: 0, full_frames: 0, dirty_ratio_sum: 0.0, flop_reduction_sum: 0.0,
+            sparse_hits: 0, full_frames: 0, last_plan_kind: None, last_dirty_ratio: 0.0,
+            last_flop_reduction: 0.0, dirty_ratio_sum: 0.0, flop_reduction_sum: 0.0,
             encode_ms_sum: 0.0, last_encode_ms: 0.0, zeroized: false, zeroized_counter,
         }
     }
@@ -155,6 +164,9 @@ impl SessionEntry {
             DeltaPlanKind::SparseDirty => self.sparse_hits += 1,
             DeltaPlanKind::FullFrame => self.full_frames += 1,
         }
+        self.last_plan_kind = Some(stats.plan_kind);
+        self.last_dirty_ratio = stats.metrics.dirty_ratio;
+        self.last_flop_reduction = stats.metrics.flop_reduction;
         self.dirty_ratio_sum += f64::from(stats.metrics.dirty_ratio);
         self.flop_reduction_sum += f64::from(stats.metrics.flop_reduction);
         self.encode_ms_sum += stats.metrics.encode_ms;
@@ -175,8 +187,11 @@ impl SessionEntry {
             )
         };
         DeltaStreamTelemetry {
-            stream_id: self.stream_id.clone(), frames_total: self.frames_total,
+            stream_id: self.stream_id.clone(),
+            last_mode: self.last_plan_kind.map_or("none", DeltaPlanKind::as_header_mode).to_owned(),
+            frames_total: self.frames_total,
             reuse_hits: self.reuse_hits, sparse_hits: self.sparse_hits, full_frames: self.full_frames,
+            last_dirty_ratio: self.last_dirty_ratio, last_flop_reduction: self.last_flop_reduction,
             mean_dirty_ratio: mean_dirty, mean_flop_reduction: mean_flop,
             last_encode_ms: self.last_encode_ms, effective_hz,
         }
@@ -416,16 +431,20 @@ mod tests {
         let f2 = dirty_tiles(&f0, &[2, 17], 4, 12, 0.5);
 
         let (_, s0, t0) = reg.encode_frame("skydive-cam0", |c| sim_encode(&f0, &grid, c, 8))?;
-        assert_eq!((s0.plan_kind, t0.frames_total, t0.full_frames), (DeltaPlanKind::FullFrame, 1, 1));
-        assert_eq!(reg.encode_frame("skydive-cam0", |c| sim_encode(&f0, &grid, c, 8))?.1.plan_kind, DeltaPlanKind::ReuseAll);
+        assert_eq!((s0.plan_kind, t0.frames_total, t0.full_frames, t0.last_mode.as_str()), (DeltaPlanKind::FullFrame, 1, 1, "full"));
+        assert!((t0.last_dirty_ratio - 1.0).abs() < 1e-6);
+        let (_, s1, t1) = reg.encode_frame("skydive-cam0", |c| sim_encode(&f0, &grid, c, 8))?;
+        assert_eq!((s1.plan_kind, t1.last_mode.as_str()), (DeltaPlanKind::ReuseAll, "reuse"));
+        assert!((t1.last_flop_reduction - 1.0).abs() < 1e-6);
         let (_, s2, t2) = reg.encode_frame("skydive-cam0", |c| sim_encode(&f2, &grid, c, 8))?;
-        assert_eq!((s2.plan_kind, t2.frames_total, t2.reuse_hits, t2.sparse_hits, t2.full_frames), (DeltaPlanKind::SparseDirty, 3, 1, 1, 1));
-        assert!(t2.mean_flop_reduction > 0.60 && t2.effective_hz > 100.0);
+        assert_eq!((s2.plan_kind, t2.frames_total, t2.reuse_hits, t2.sparse_hits, t2.full_frames, t2.last_mode.as_str()), (DeltaPlanKind::SparseDirty, 3, 1, 1, 1, "sparse"));
+        assert!(t2.last_flop_reduction > 0.90 && t2.mean_flop_reduction > 0.60 && t2.effective_hz > 100.0);
 
         let headers = t2.to_http_headers();
-        assert_eq!(headers.len(), 9);
+        assert_eq!(headers.len(), 10);
         assert!(headers.iter().all(|(k, _)| k.starts_with("x-hanzo-delta-vit-")));
         assert!(headers.iter().any(|(k, v)| *k == HEADER_DELTA_VIT_STREAM_ID && v == "skydive-cam0"));
+        assert!(headers.iter().any(|(k, v)| *k == HEADER_DELTA_VIT_MODE && v == "sparse"));
 
         let handle = Arc::clone(&reg.inner.lock().sessions.get("skydive-cam0").unwrap().entry);
         assert_eq!(handle.lock().cache.retained_fingerprints(), 20);

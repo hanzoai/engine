@@ -23,14 +23,15 @@ use axum::{
     Extension, Json, Router,
 };
 use hanzo_engine::{
-    vision_models::delta_cache::{DeltaPatchCache, DeltaStepStats},
     vision_models::delta_session::{
-        DeltaRegistrySummary, DeltaStreamTelemetry, DeltaViTSessionRegistry, DeltaViTTower,
+        DeltaRegistrySummary, DeltaStreamTelemetry, DeltaViTSessionRegistry,
         HEADER_DELTA_VIT_STREAM_ID,
     },
     Hanzo,
 };
-use hanzo_ml::Tensor;
+pub use hanzo_engine::vision_models::delta_context::{
+    current_delta_stream, DeltaStreamContext, DeltaStreamGuard, DeltaStreamScope,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -41,10 +42,6 @@ use crate::{
 /// Incoming HTTP header identifying a persistent desktop/camera frame stream for DeltaViT caching.
 pub const HEADER_STREAM_ID: &str = "x-hanzo-stream-id";
 const MAX_STREAM_ID_LEN: usize = 128;
-
-tokio::task_local! {
-    static ACTIVE_DELTA_STREAM: Option<DeltaStreamContext>;
-}
 
 /// Axum router extension carrying the shared privacy-zeroizing [`DeltaViTSessionRegistry`].
 #[derive(Clone)]
@@ -57,39 +54,6 @@ impl Default for DeltaViTSessionExtension {
 impl DeltaViTSessionExtension {
     pub fn new(registry: Arc<DeltaViTSessionRegistry>) -> Self { Self(registry) }
     pub fn registry(&self) -> &Arc<DeltaViTSessionRegistry> { &self.0 }
-}
-
-/// Per-request DeltaViT stream binding threaded into `/v1/chat/completions` handlers and vision
-/// preprocessors when `x-hanzo-stream-id` is supplied.
-#[derive(Clone)]
-pub struct DeltaStreamContext {
-    pub stream_id: String,
-    pub registry: Arc<DeltaViTSessionRegistry>,
-}
-
-impl DeltaStreamContext {
-    /// Encode one frame through any [`DeltaViTTower`] (`Zen7VisionTower` / `Qwen3VLVisionModel`).
-    pub fn encode_tower<T: DeltaViTTower + ?Sized>(
-        &self,
-        tower: &T,
-        pixel_values: &Tensor,
-        grid_thw: &Tensor,
-    ) -> hanzo_ml::Result<(Tensor, DeltaStepStats, DeltaStreamTelemetry)> {
-        self.registry.encode_tower(&self.stream_id, tower, pixel_values, grid_thw)
-    }
-
-    /// Run a custom DeltaViT cache closure under this request's `stream_id`.
-    pub fn encode_frame<F>(&self, f: F) -> hanzo_ml::Result<(Tensor, DeltaStepStats, DeltaStreamTelemetry)>
-    where
-        F: FnOnce(&mut DeltaPatchCache) -> hanzo_ml::Result<(Tensor, DeltaStepStats)>,
-    {
-        self.registry.encode_frame(&self.stream_id, f)
-    }
-
-    /// Read current telemetry for this stream (without exposing any frame/pixel data).
-    pub fn telemetry(&self) -> Option<DeltaStreamTelemetry> {
-        self.registry.telemetry(&self.stream_id)
-    }
 }
 
 struct ServerDeltaBinding {
@@ -138,11 +102,6 @@ pub fn delta_session_registry(hanzo: &SharedState) -> Arc<DeltaViTSessionRegistr
     reg
 }
 
-/// Return the active [`DeltaStreamContext`] for the current `/v1/chat/completions` task.
-pub fn current_delta_stream() -> Option<DeltaStreamContext> {
-    ACTIVE_DELTA_STREAM.try_with(Clone::clone).ok().flatten()
-}
-
 /// Extract and validate an optional `x-hanzo-stream-id` header (printable ASCII, `<= 128` bytes,
 /// rejecting whitespace or control characters).
 pub fn extract_stream_id(headers: &HeaderMap) -> Option<String> {
@@ -177,11 +136,11 @@ pub async fn delta_vit_stream_middleware(mut req: Request, next: Next) -> Respon
         return next.run(req).await;
     };
 
-    let ctx = DeltaStreamContext { stream_id: stream_id.clone(), registry: Arc::clone(&registry) };
+    let ctx = DeltaStreamContext::new(stream_id.clone(), Arc::clone(&registry));
     req.extensions_mut().insert(ctx.clone());
 
-    let mut resp = ACTIVE_DELTA_STREAM.scope(Some(ctx), next.run(req)).await;
-    if let Some(telemetry) = registry.telemetry(&stream_id) {
+    let mut resp = DeltaStreamScope::scope(ctx.clone(), next.run(req)).await;
+    if let Some(telemetry) = ctx.recorded_telemetry().or_else(|| registry.telemetry(&stream_id)) {
         attach_delta_vit_headers(resp.headers_mut(), &telemetry);
     } else if let Ok(val) = HeaderValue::from_str(&stream_id) {
         resp.headers_mut().insert(HeaderName::from_static(HEADER_DELTA_VIT_STREAM_ID), val);
@@ -259,15 +218,22 @@ pub fn vision_sessions_router(registry: Arc<DeltaViTSessionRegistry>) -> Router 
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex as StdMutex;
     use std::time::Duration;
 
     use axum::{body::Body, http::{Request as HttpRequest, StatusCode}, middleware, routing::post};
-    use hanzo_engine::vision_models::delta_cache::{gather_dirty_patches, DeltaPlan, DeltaPlanKind};
-    use hanzo_engine::vision_models::delta_session::{
-        DeltaSessionConfig, HEADER_DELTA_VIT_FLOP_REDUCTION, HEADER_DELTA_VIT_FRAMES,
-        HEADER_DELTA_VIT_FULL_FRAMES, HEADER_DELTA_VIT_REUSE_HITS, HEADER_DELTA_VIT_SPARSE_HITS,
+    use hanzo_engine::layers::Activation;
+    use hanzo_engine::vision_models::{
+        gather_dirty_patches, DeltaPatchCache, DeltaPlan, DeltaPlanKind, DeltaSessionConfig,
+        DeltaStepStats, Qwen3VLVisionConfig, Qwen3VLVisionModel, Zen7VisionConfig,
+        Zen7VisionTower, HEADER_DELTA_VIT_DIRTY_RATIO, HEADER_DELTA_VIT_EFFECTIVE_HZ,
+        HEADER_DELTA_VIT_ENCODE_MS, HEADER_DELTA_VIT_FLOP_REDUCTION, HEADER_DELTA_VIT_FRAMES,
+        HEADER_DELTA_VIT_FULL_FRAMES, HEADER_DELTA_VIT_MODE, HEADER_DELTA_VIT_REUSE_HITS,
+        HEADER_DELTA_VIT_SPARSE_HITS,
     };
-    use hanzo_ml::Device;
+    use hanzo_ml::{DType, Device, Shape, Tensor};
+    use hanzo_nn::{var_builder::SimpleBackend, Init};
+    use hanzo_quant::ShardedSafeTensors;
     use http_body_util::BodyExt;
     use tower::ServiceExt;
 
@@ -410,15 +376,18 @@ mod tests {
         };
 
         let r1 = send(app.clone(), Some("skydive-desktop-7"), "base").await;
+        assert_eq!(r1.headers().get(HEADER_DELTA_VIT_MODE).unwrap(), "full");
         assert_eq!(r1.headers().get(HEADER_DELTA_VIT_FRAMES).unwrap(), "1");
         assert_eq!(r1.headers().get(HEADER_DELTA_VIT_FULL_FRAMES).unwrap(), "1");
 
         let r2 = send(app.clone(), Some("skydive-desktop-7"), "base").await;
+        assert_eq!(r2.headers().get(HEADER_DELTA_VIT_MODE).unwrap(), "reuse");
         assert_eq!(r2.headers().get(HEADER_DELTA_VIT_FRAMES).unwrap(), "2");
         assert_eq!(r2.headers().get(HEADER_DELTA_VIT_REUSE_HITS).unwrap(), "1");
 
         let r3 = send(app.clone(), Some("skydive-desktop-7"), "dirty").await;
         assert_eq!(r3.headers().get(HEADER_DELTA_VIT_STREAM_ID).unwrap(), "skydive-desktop-7");
+        assert_eq!(r3.headers().get(HEADER_DELTA_VIT_MODE).unwrap(), "sparse");
         assert_eq!(r3.headers().get(HEADER_DELTA_VIT_FRAMES).unwrap(), "3");
         assert_eq!(r3.headers().get(HEADER_DELTA_VIT_SPARSE_HITS).unwrap(), "1");
         let flop_red: f32 = r3.headers().get(HEADER_DELTA_VIT_FLOP_REDUCTION).unwrap().to_str().unwrap().parse().unwrap();
@@ -426,6 +395,338 @@ mod tests {
 
         let r_plain = send(app, None, "base").await;
         assert!(r_plain.headers().get(HEADER_DELTA_VIT_STREAM_ID).is_none());
+        assert!(r_plain.headers().get(HEADER_DELTA_VIT_MODE).is_none());
         assert!(r_plain.headers().get(HEADER_DELTA_VIT_FRAMES).is_none());
+    }
+
+    struct DeterministicTowerBackend(&'static str);
+
+    impl SimpleBackend for DeterministicTowerBackend {
+        fn get(&self, s: Shape, name: &str, _h: Init, dtype: DType, dev: &Device) -> hanzo_ml::Result<Tensor> {
+            let count = s.elem_count();
+            let mut seed: u64 = 0xcbf2_9ce4_8422_2325;
+            for b in name.bytes() {
+                seed = (seed ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            let vals = if name.ends_with(".norm.weight")
+                || name.ends_with(".norm1.weight")
+                || name.ends_with(".norm2.weight")
+            {
+                vec![1.0f32; count]
+            } else if name.ends_with(".bias") {
+                vec![0.0f32; count]
+            } else {
+                (0..count)
+                    .map(|_| {
+                        seed = seed
+                            .wrapping_mul(6_364_136_223_846_793_005)
+                            .wrapping_add(1_442_695_040_888_963_407);
+                        let u = ((seed >> 40) as f32) / 16_777_216.0;
+                        (u - 0.5) * 0.08
+                    })
+                    .collect()
+            };
+            Tensor::from_vec(vals, s, dev)?.to_dtype(dtype)
+        }
+
+        fn get_unchecked(&self, name: &str, _dtype: DType, _dev: &Device) -> hanzo_ml::Result<Tensor> {
+            hanzo_ml::bail!("unexpected unchecked lookup `{name}`")
+        }
+
+        fn contains_tensor(&self, name: &str) -> bool {
+            (name.ends_with(".weight") || name.ends_with(".bias")) && name.starts_with(self.0)
+        }
+    }
+
+    fn tensor_max_abs_diff(a: &Tensor, b: &Tensor) -> f32 {
+        (a.to_dtype(DType::F32).unwrap() - b.to_dtype(DType::F32).unwrap())
+            .unwrap()
+            .abs()
+            .unwrap()
+            .max_all()
+            .unwrap()
+            .to_scalar::<f32>()
+            .unwrap()
+    }
+
+    fn tensor_cosine(a: &Tensor, b: &Tensor) -> f64 {
+        let av = a.to_dtype(DType::F32).unwrap().flatten_all().unwrap().to_vec1::<f32>().unwrap();
+        let bv = b.to_dtype(DType::F32).unwrap().flatten_all().unwrap().to_vec1::<f32>().unwrap();
+        let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+        for (&x, &y) in av.iter().zip(&bv) {
+            let (xf, yf) = (f64::from(x), f64::from(y));
+            dot += xf * yf;
+            na += xf * xf;
+            nb += yf * yf;
+        }
+        if na == 0.0 || nb == 0.0 { 1.0 } else { dot / (na.sqrt() * nb.sqrt()) }
+    }
+
+    fn make_desktop_frame_pair(dev: &Device, patch_dim: usize) -> (Tensor, Tensor, Tensor) {
+        let (merged_h, merged_w, merge_unit) = (10usize, 10usize, 4usize);
+        let n_tiles = merged_h * merged_w; // 100 merged tiles -> 5 tiles = exact 5.0% dirty
+        let grid = Tensor::new(&[[1u32, 20, 20]], dev).unwrap();
+        let mut base = vec![0.0f32; n_tiles * merge_unit * patch_dim];
+        for br in 0..merged_h {
+            for bc in 0..merged_w {
+                let bias = if br == 0 { -0.6 } else if bc < 2 { -0.25 } else { 0.3 };
+                let tile_idx = br * merged_w + bc;
+                for sub in 0..merge_unit {
+                    let off = (tile_idx * merge_unit + sub) * patch_dim;
+                    for k in 0..patch_dim {
+                        let phase = ((br * 31 + bc * 17 + sub * 7 + k * 3) % 257) as f32;
+                        base[off + k] = bias + (phase / 257.0 - 0.5) * 0.45;
+                    }
+                }
+            }
+        }
+        let mut dirty5 = base.clone();
+        for tile_idx in [42usize, 43, 44, 45, 46] {
+            for sub in 0..merge_unit {
+                let off = (tile_idx * merge_unit + sub) * patch_dim;
+                for k in 0..patch_dim {
+                    let v = ((tile_idx * 13 + sub * 11 + k * 5) % 199) as f32;
+                    dirty5[off + k] = -0.35 + (v / 199.0) * 0.9;
+                }
+            }
+        }
+        let f_base = Tensor::from_vec(base, (n_tiles * merge_unit, patch_dim), dev).unwrap();
+        let f_5pct = Tensor::from_vec(dirty5, (n_tiles * merge_unit, patch_dim), dev).unwrap();
+        (grid, f_base, f_5pct)
+    }
+
+    async fn run_closed_loop_http_probe(
+        tower_name: &'static str,
+        stream_id: &'static str,
+        forward_fn: Arc<dyn Fn(&Tensor, &Tensor) -> hanzo_ml::Result<Tensor> + Send + Sync>,
+        grid: Tensor,
+        f_base: Tensor,
+        f_5pct: Tensor,
+    ) {
+        let registry = Arc::new(DeltaViTSessionRegistry::default());
+        let last_output: Arc<StdMutex<Option<Tensor>>> = Arc::new(StdMutex::new(None));
+
+        // Ground-truth uncached reference outputs (NO ambient stream active).
+        let ref_base = forward_fn(&f_base, &grid).unwrap();
+        let ref_5pct = forward_fn(&f_5pct, &grid).unwrap();
+
+        // Live HTTP router: handler calls `tower.forward(...)` directly (NEVER `encode_frame`),
+        // proving automatic ambient dispatch through the REAL `delta_vit_stream_middleware`.
+        let app = vision_sessions_router(Arc::clone(&registry))
+            .route(
+                "/v1/vision/delta-probe",
+                post({
+                    let (fwd, grid, f_base, f_5pct, out_slot) = (
+                        Arc::clone(&forward_fn),
+                        grid.clone(),
+                        f_base.clone(),
+                        f_5pct.clone(),
+                        Arc::clone(&last_output),
+                    );
+                    move |body: String| {
+                        let (fwd, grid, f_base, f_5pct, out_slot) = (
+                            Arc::clone(&fwd),
+                            grid.clone(),
+                            f_base.clone(),
+                            f_5pct.clone(),
+                            Arc::clone(&out_slot),
+                        );
+                        async move {
+                            let use_blocking = body.ends_with(":blocking");
+                            let frame = if body.starts_with("dirty5") { f_5pct } else { f_base };
+                            let emb = if use_blocking {
+                                DeltaStreamScope::spawn_blocking(move || fwd(&frame, &grid).unwrap())
+                                    .await
+                                    .unwrap()
+                            } else {
+                                fwd(&frame, &grid).unwrap()
+                            };
+                            *out_slot.lock().unwrap() = Some(emb);
+                            StatusCode::OK
+                        }
+                    }
+                })
+                .layer(middleware::from_fn(delta_vit_stream_middleware)),
+            )
+            .layer(Extension(DeltaViTSessionExtension::new(Arc::clone(&registry))));
+
+        let send_probe = |sid: Option<&'static str>, body: &'static str| {
+            let app = app.clone();
+            let out_slot = Arc::clone(&last_output);
+            async move {
+                let mut req = HttpRequest::builder().method("POST").uri("/v1/vision/delta-probe");
+                if let Some(id) = sid {
+                    req = req.header(HEADER_STREAM_ID, id);
+                }
+                let resp = app.oneshot(req.body(Body::from(body)).unwrap()).await.unwrap();
+                assert_eq!(resp.status(), StatusCode::OK);
+                let out = out_slot.lock().unwrap().take().unwrap();
+                (resp.headers().clone(), out)
+            }
+        };
+
+        let hdr = |h: &HeaderMap, k: &'static str| -> String {
+            h.get(k).unwrap_or_else(|| panic!("missing header `{k}`")).to_str().unwrap().to_owned()
+        };
+        let hdr_f32 = |h: &HeaderMap, k: &'static str| -> f32 { hdr(h, k).parse().unwrap() };
+
+        // Baseline plain HTTP call without `x-hanzo-stream-id` -> zero DeltaViT headers.
+        let (h_plain, out_plain) = send_probe(None, "base").await;
+        assert!(h_plain.get(HEADER_DELTA_VIT_STREAM_ID).is_none());
+        assert!(h_plain.get(HEADER_DELTA_VIT_MODE).is_none());
+        assert_eq!(tensor_max_abs_diff(&out_plain, &ref_base), 0.0);
+
+        // Frame 0 (cold): full encode.
+        let (h0, out0) = send_probe(Some(stream_id), "base").await;
+        assert_eq!(hdr(&h0, HEADER_DELTA_VIT_STREAM_ID), stream_id);
+        assert_eq!(hdr(&h0, HEADER_DELTA_VIT_MODE), "full");
+        assert_eq!(hdr(&h0, HEADER_DELTA_VIT_FRAMES), "1");
+        assert_eq!(hdr(&h0, HEADER_DELTA_VIT_FULL_FRAMES), "1");
+        assert!((hdr_f32(&h0, HEADER_DELTA_VIT_DIRTY_RATIO) - 1.0).abs() < 1e-4);
+        assert!((hdr_f32(&h0, HEADER_DELTA_VIT_FLOP_REDUCTION) - 0.0).abs() < 1e-4);
+        let diff0 = tensor_max_abs_diff(&out0, &ref_base);
+        let cos0 = tensor_cosine(&out0, &ref_base);
+        assert_eq!(diff0, 0.0);
+
+        // Frame 1 (0% static idle, crossing into `spawn_blocking`): bit-exact reuse.
+        let (h1, out1) = send_probe(Some(stream_id), "base:blocking").await;
+        assert_eq!(hdr(&h1, HEADER_DELTA_VIT_MODE), "reuse");
+        assert_eq!(hdr(&h1, HEADER_DELTA_VIT_FRAMES), "2");
+        assert_eq!(hdr(&h1, HEADER_DELTA_VIT_REUSE_HITS), "1");
+        assert!((hdr_f32(&h1, HEADER_DELTA_VIT_DIRTY_RATIO) - 0.0).abs() < 1e-4);
+        assert!((hdr_f32(&h1, HEADER_DELTA_VIT_FLOP_REDUCTION) - 1.0).abs() < 1e-4);
+        let diff1 = tensor_max_abs_diff(&out1, &ref_base);
+        let cos1 = tensor_cosine(&out1, &ref_base);
+        assert_eq!(diff1, 0.0, "0% idle frame must be bit-exact 0.00e0");
+
+        // Frame 2 (5% cursor/typing): sparse delta encode.
+        let (h2, out2) = send_probe(Some(stream_id), "dirty5").await;
+        assert_eq!(hdr(&h2, HEADER_DELTA_VIT_MODE), "sparse");
+        assert_eq!(hdr(&h2, HEADER_DELTA_VIT_FRAMES), "3");
+        assert_eq!(hdr(&h2, HEADER_DELTA_VIT_SPARSE_HITS), "1");
+        let dirty2 = hdr_f32(&h2, HEADER_DELTA_VIT_DIRTY_RATIO);
+        let flop2 = hdr_f32(&h2, HEADER_DELTA_VIT_FLOP_REDUCTION);
+        let diff2 = tensor_max_abs_diff(&out2, &ref_5pct);
+        let cos2 = tensor_cosine(&out2, &ref_5pct);
+        assert!((dirty2 - 0.05).abs() < 1e-4, "expected 5% dirty, got {dirty2}");
+        assert!(flop2 >= 0.90, "expected flop_reduction >= 0.90, got {flop2}");
+        assert!(cos2 >= 0.999, "expected cosine >= 0.999, got {cos2:.6}");
+
+        // DELETE /v1/vision/sessions/{stream_id}: volatile RAM zeroization.
+        let (_, del): (_, DeleteVisionSessionResponse) =
+            json_req(app.clone(), "DELETE", &format!("/v1/vision/sessions/{stream_id}")).await;
+        assert!(del.zeroized && del.stream_id == stream_id);
+        assert_eq!(del.telemetry.as_ref().unwrap().frames_total, 3);
+
+        // Frame 3 (same stream ID + same pixels post-delete): forced clean FullFrame re-encode.
+        let (h3, out3) = send_probe(Some(stream_id), "dirty5").await;
+        assert_eq!(hdr(&h3, HEADER_DELTA_VIT_MODE), "full");
+        assert_eq!(hdr(&h3, HEADER_DELTA_VIT_FRAMES), "1");
+        assert_eq!(hdr(&h3, HEADER_DELTA_VIT_FULL_FRAMES), "1");
+        assert!((hdr_f32(&h3, HEADER_DELTA_VIT_DIRTY_RATIO) - 1.0).abs() < 1e-4);
+        let diff3 = tensor_max_abs_diff(&out3, &ref_5pct);
+        let cos3 = tensor_cosine(&out3, &ref_5pct);
+        assert_eq!(diff3, 0.0, "post-delete full frame must be bit-exact");
+
+        println!("\n=== Closed-Loop HTTP DeltaViT Proof ({tower_name}) ===");
+        println!(
+            "{:<24} | {:<7} | {:>6} | {:>7} | {:>9} | {:>9} | {:>9} | {:>9} | {:>9}",
+            "Step", "Mode", "Frames", "Dirty%", "FLOP Red", "Enc ms", "Eff. Hz", "Cosine", "MaxAbsErr"
+        );
+        println!("{}", "-".repeat(109));
+        for (label, h, cos, diff) in [
+            ("Frame 0 (Cold)", &h0, cos0, diff0),
+            ("Frame 1 (0% Idle/Blk)", &h1, cos1, diff1),
+            ("Frame 2 (5% Typing)", &h2, cos2, diff2),
+            ("Frame 3 (Post-DELETE)", &h3, cos3, diff3),
+        ] {
+            println!(
+                "{:<24} | {:<7} | {:>6} | {:>6.2}% | {:>8.2}% | {:>9} | {:>9} | {:>9.6} | {:>9.2e}",
+                label,
+                hdr(h, HEADER_DELTA_VIT_MODE),
+                hdr(h, HEADER_DELTA_VIT_FRAMES),
+                hdr_f32(h, HEADER_DELTA_VIT_DIRTY_RATIO) * 100.0,
+                hdr_f32(h, HEADER_DELTA_VIT_FLOP_REDUCTION) * 100.0,
+                hdr(h, HEADER_DELTA_VIT_ENCODE_MS),
+                hdr(h, HEADER_DELTA_VIT_EFFECTIVE_HZ),
+                cos,
+                diff,
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn vision_session_closed_loop_http_live_towers() {
+        let dev = Device::Cpu;
+        let patch_dim = 3 * 2 * 4 * 4;
+        let (grid, f_base, f_5pct) = make_desktop_frame_pair(&dev, patch_dim);
+
+        // 1) Live Zen7VisionTower closed-loop HTTP test.
+        let zen7_cfg = Zen7VisionConfig {
+            model_type: Some("qwen4_moe_vision".to_string()),
+            depth: 2,
+            hidden_size: 32,
+            out_hidden_size: 32,
+            hidden_act: Activation::GeluPytorchTanh,
+            intermediate_size: 64,
+            num_heads: 4,
+            in_channels: 3,
+            initializer_range: 0.02,
+            patch_size: 4,
+            spatial_merge_size: 2,
+            temporal_patch_size: 2,
+            num_position_embeddings: 64,
+            deepstack_visual_indexes: vec![],
+        };
+        let zen7_vb = ShardedSafeTensors::wrap(
+            Box::new(DeterministicTowerBackend("model.visual.")),
+            DType::F32,
+            dev.clone(),
+        );
+        let zen7 = Arc::new(
+            Zen7VisionTower::new(&zen7_cfg, &None, zen7_vb.pp("model").pp("visual")).unwrap(),
+        );
+        run_closed_loop_http_probe(
+            "Zen7VisionTower",
+            "skydive-zen7-live",
+            Arc::new(move |pv, g| zen7.forward(pv, g).map(|(emb, _)| emb)),
+            grid.clone(),
+            f_base.clone(),
+            f_5pct.clone(),
+        )
+        .await;
+
+        // 2) Live Qwen3VLVisionModel closed-loop HTTP test.
+        let qwen_cfg = Qwen3VLVisionConfig {
+            depth: 2,
+            hidden_size: 32,
+            out_hidden_size: 32,
+            hidden_act: Activation::GeluPytorchTanh,
+            intermediate_size: 64,
+            num_heads: 4,
+            in_chans: 3,
+            patch_size: 4,
+            spatial_merge_size: 2,
+            temporal_patch_size: 2,
+            num_position_embeddings: 64,
+            deepstack_visual_indexes: vec![],
+        };
+        let qwen_vb = ShardedSafeTensors::wrap(
+            Box::new(DeterministicTowerBackend("model.visual.")),
+            DType::F32,
+            dev.clone(),
+        );
+        let qwen = Arc::new(
+            Qwen3VLVisionModel::new(&qwen_cfg, qwen_vb.pp("model").pp("visual")).unwrap(),
+        );
+        run_closed_loop_http_probe(
+            "Qwen3VLVisionModel",
+            "skydive-qwen3vl-live",
+            Arc::new(move |pv, g| qwen.forward(pv, g).map(|(emb, _)| emb)),
+            grid,
+            f_base,
+            f_5pct,
+        )
+        .await;
     }
 }
