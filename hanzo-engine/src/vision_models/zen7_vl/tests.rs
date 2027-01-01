@@ -23,6 +23,7 @@ use crate::pipeline::{
     ModelForwardContext, MultimodalLoaderType, MultimodalModel, MultimodalModelLoader,
 };
 use crate::video_input::VideoInput;
+use crate::vision_models::delta_cache::{DeltaCacheConfig, DeltaPatchCache, DeltaPlanKind};
 use crate::vision_models::image_processor::ImagePreProcessor;
 use crate::vision_models::preprocessor_config::PreProcessorConfig;
 use crate::vision_models::qwen3_vl::inputs_processor::Qwen3VLImageProcessor;
@@ -656,5 +657,311 @@ fn zen7_vision_tower_loads_mlx_channels_last_and_afq_quantized_layers() -> Resul
     assert!(ds.is_empty());
     let flat = out.flatten_all()?.to_vec1::<f32>()?;
     assert!(flat.iter().all(|v| v.is_finite()));
+    Ok(())
+}
+
+fn cosine_similarity(a: &[f32], b: &[f32]) -> f64 {
+    debug_assert_eq!(a.len(), b.len());
+    let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        let (xf, yf) = (f64::from(x), f64::from(y));
+        dot += xf * yf;
+        na += xf * xf;
+        nb += yf * yf;
+    }
+    if na == 0.0 || nb == 0.0 {
+        return 1.0;
+    }
+    dot / (na.sqrt() * nb.sqrt())
+}
+
+fn max_abs_diff(a: &Tensor, b: &Tensor) -> Result<f32> {
+    (a.to_dtype(DType::F32)? - b.to_dtype(DType::F32)?)?
+        .abs()?
+        .max_all()?
+        .to_scalar::<f32>()
+}
+
+fn make_desktop_ui_patches(merged_h: usize, merged_w: usize, merge: usize, patch_dim: usize, seed: u32) -> Vec<f32> {
+    let merge_unit = merge * merge;
+    let mut data = vec![0.0f32; merged_h * merged_w * merge_unit * patch_dim];
+    for br in 0..merged_h {
+        for bc in 0..merged_w {
+            let bias = if br == 0 { -0.65 } else if bc < 5 { -0.25 } else if br + 1 == merged_h { -0.55 } else { 0.35 };
+            let tile_idx = br * merged_w + bc;
+            for sub in 0..merge_unit {
+                let p_off = (tile_idx * merge_unit + sub) * patch_dim;
+                for k in 0..patch_dim {
+                    let phase = ((br * 31 + bc * 17 + sub * 7 + k * 3 + seed as usize) % 257) as f32;
+                    data[p_off + k] = bias + (phase / 257.0 - 0.5) * 0.45;
+                }
+            }
+        }
+    }
+    data
+}
+
+fn mutate_ui_rect(
+    base: &[f32],
+    merged_w: usize,
+    rows: std::ops::Range<usize>,
+    cols: std::ops::Range<usize>,
+    merge_unit: usize,
+    patch_dim: usize,
+    seed: usize,
+) -> (Vec<f32>, Vec<usize>) {
+    let (mut out, mut dirty, tile_elems) = (base.to_vec(), Vec::new(), merge_unit * patch_dim);
+    for br in rows {
+        for bc in cols.clone() {
+            let tile_idx = br * merged_w + bc;
+            dirty.push(tile_idx);
+            let start = tile_idx * tile_elems;
+            for (k, v) in out[start..start + tile_elems].iter_mut().enumerate() {
+                let delta = (((br * 19 + bc * 23 + k * 11 + seed) % 199) as f32 / 199.0 - 0.5) * 1.2;
+                *v = (*v * 0.35) + delta;
+            }
+        }
+    }
+    (out, dirty)
+}
+
+#[test]
+fn zen7_delta_vit_spatial_rope_and_pos_embed_bit_exact() -> Result<()> {
+    let dev = Device::Cpu;
+    let vcfg = Zen7VisionConfig {
+        model_type: Some("qwen4_moe_vision".to_string()),
+        depth: 2,
+        hidden_size: 64,
+        out_hidden_size: 64,
+        hidden_act: Activation::GeluPytorchTanh,
+        intermediate_size: 128,
+        num_heads: 4,
+        in_channels: 3,
+        initializer_range: 0.02,
+        patch_size: 16,
+        spatial_merge_size: 2,
+        temporal_patch_size: 2,
+        num_position_embeddings: 2304, // canonical 48x48 Zen 7 grid
+        deepstack_visual_indexes: vec![],
+    };
+    let vb = ShardedSafeTensors::wrap(
+        Box::new(DeterministicVarMapBackend::new("model.visual", HashMap::new())),
+        DType::F32,
+        dev.clone(),
+    );
+    let tower = Zen7VisionTower::new(&vcfg, &None, vb.pp("model").pp("visual"))?;
+
+    // Check both single-frame 400-merged-token grid (32x50 patches) and 2-frame video grid.
+    for (grid_rows, dirty_tiles) in [
+        (vec![[1u32, 32, 50]], vec![0u32, 17, 133, 249, 399]),
+        (vec![[2u32, 8, 10]], vec![0u32, 7, 19, 20, 31, 39]),
+    ] {
+        let flat_grid: Vec<u32> = grid_rows.iter().flat_map(|r| *r).collect();
+        let grid = Tensor::from_vec(flat_grid, (grid_rows.len(), 3), &dev)?;
+        let dirty_patches: Vec<u32> = dirty_tiles
+            .iter()
+            .flat_map(|&t| (0..4u32).map(move |s| t * 4 + s))
+            .collect();
+        let idx_t = Tensor::from_slice(&dirty_patches, (dirty_patches.len(),), &dev)?;
+
+        let full_pos = tower.fast_pos_embed_interpolate(&grid)?.index_select(&idx_t, 0)?;
+        let sparse_pos = tower.fast_pos_embed_interpolate_for_tiles(&grid, &dirty_tiles)?;
+        assert_eq!(
+            max_abs_diff(&full_pos, &sparse_pos)?,
+            0.0,
+            "sparse 2D pos_embed must be bit-exact with full pos_embed slice"
+        );
+
+        let full_rot = tower.rot_pos_emb(&grid)?;
+        let full_emb = Tensor::cat(&[&full_rot, &full_rot], hanzo_ml::D::Minus1)?;
+        let full_cos = full_emb.cos()?.to_dtype(DType::F32)?.index_select(&idx_t, 0)?;
+        let full_sin = full_emb.sin()?.to_dtype(DType::F32)?.index_select(&idx_t, 0)?;
+        let (sparse_cos, sparse_sin) = tower.rot_pos_emb_for_tiles(&grid, &dirty_tiles)?;
+        assert_eq!(
+            max_abs_diff(&full_cos, &sparse_cos)?,
+            0.0,
+            "sparse 2D RoPE cos must be bit-exact with original patch coordinates"
+        );
+        assert_eq!(
+            max_abs_diff(&full_sin, &sparse_sin)?,
+            0.0,
+            "sparse 2D RoPE sin must be bit-exact with original patch coordinates"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn zen7_delta_vit_desktop_stream_benchmark_and_accuracy_proof() -> Result<()> {
+    let dev = Device::Cpu;
+    // Zen 7 / Qwen3.5 2x2 merged ViT layout (patch_size=16, merge=2, temporal=2, 48x48 pos grid)
+    // sized for fast CPU verification at realistic 400-merged-token (16x25 macro-tiles = 1600 patches)
+    // widescreen desktop stream resolution.
+    let vcfg = Zen7VisionConfig {
+        model_type: Some("qwen4_moe_vision".to_string()),
+        depth: 4,
+        hidden_size: 192,
+        out_hidden_size: 256,
+        hidden_act: Activation::GeluPytorchTanh,
+        intermediate_size: 512,
+        num_heads: 6,
+        in_channels: 3,
+        initializer_range: 0.02,
+        patch_size: 16,
+        spatial_merge_size: 2,
+        temporal_patch_size: 2,
+        num_position_embeddings: 2304,
+        deepstack_visual_indexes: vec![],
+    };
+    let vb = ShardedSafeTensors::wrap(
+        Box::new(DeterministicVarMapBackend::new("model.visual", HashMap::new())),
+        DType::F32,
+        dev.clone(),
+    );
+    let tower = Zen7VisionTower::new(&vcfg, &None, vb.pp("model").pp("visual"))?;
+
+    let (merged_h, merged_w, merge) = (16usize, 25usize, 2usize);
+    let (n_tiles, merge_unit) = (merged_h * merged_w, merge * merge); // 400 merged tiles, 1600 patches
+    let patch_dim = vcfg.in_channels * vcfg.temporal_patch_size * vcfg.patch_size * vcfg.patch_size;
+    let grid = Tensor::new(&[[1u32, (merged_h * merge) as u32, (merged_w * merge) as u32]], &dev)?;
+
+    let base_flat = make_desktop_ui_patches(merged_h, merged_w, merge, patch_dim, 1);
+    let f_base = Tensor::from_vec(base_flat.clone(), (n_tiles * merge_unit, patch_dim), &dev)?;
+
+    // Build realistic UI frame transitions: 5% (20/400), 15% (60/400), 30% (120/400).
+    let (f5_flat, dirty5) = mutate_ui_rect(&base_flat, merged_w, 7..9, 8..18, merge_unit, patch_dim, 11);
+    let (f15_flat, dirty15) = mutate_ui_rect(&base_flat, merged_w, 2..14, 0..5, merge_unit, patch_dim, 29);
+    let (f30_flat, dirty30) = mutate_ui_rect(&base_flat, merged_w, 2..14, 13..23, merge_unit, patch_dim, 47);
+    assert_eq!((dirty5.len(), dirty15.len(), dirty30.len()), (20, 60, 120));
+
+    let f5 = Tensor::from_vec(f5_flat, (n_tiles * merge_unit, patch_dim), &dev)?;
+    let f15 = Tensor::from_vec(f15_flat, (n_tiles * merge_unit, patch_dim), &dev)?;
+    let f30 = Tensor::from_vec(f30_flat, (n_tiles * merge_unit, patch_dim), &dev)?;
+
+    // Warm up once, then measure full-frame reference encode & capture ground-truth outputs.
+    let (ref_base, _) = tower.forward(&f_base, &grid)?;
+    let t_full0 = std::time::Instant::now();
+    let (ref_5, _) = tower.forward(&f5, &grid)?;
+    let full_ms_5 = t_full0.elapsed().as_secs_f64() * 1000.0;
+    let t_full1 = std::time::Instant::now();
+    let (ref_15, _) = tower.forward(&f15, &grid)?;
+    let full_ms_15 = t_full1.elapsed().as_secs_f64() * 1000.0;
+    let t_full2 = std::time::Instant::now();
+    let (ref_30, _) = tower.forward(&f30, &grid)?;
+    let full_ms_30 = t_full2.elapsed().as_secs_f64() * 1000.0;
+    let full_ms = (full_ms_5 + full_ms_15 + full_ms_30) / 3.0;
+    let full_hz = 1000.0 / full_ms;
+
+    // Anchor cache on cold frame 0 (keyframe_interval=10 so frames 1..9 test delta paths).
+    let mut anchor = DeltaPatchCache::new(DeltaCacheConfig::default().with_keyframe_interval(10));
+    let (out_cold, st_cold) = tower.forward_with_delta_cache(&f_base, &grid, &mut anchor)?;
+    assert_eq!(st_cold.plan_kind, DeltaPlanKind::FullFrame);
+    assert_eq!(max_abs_diff(&out_cold, &ref_base)?, 0.0);
+
+    // 1) 0% dirty (idle screen) -> ReuseAll directly on live anchor (best of 3 steady frames).
+    let (mut out_0, mut st_0) = tower.forward_with_delta_cache(&f_base, &grid, &mut anchor)?;
+    for _ in 0..2 {
+        let (o, s) = tower.forward_with_delta_cache(&f_base, &grid, &mut anchor)?;
+        if s.metrics.encode_ms < st_0.metrics.encode_ms { (out_0, st_0) = (o, s); }
+    }
+    assert_eq!((st_0.plan_kind, st_0.encoded_patches), (DeltaPlanKind::ReuseAll, 0));
+    let err_0 = max_abs_diff(&out_0, &ref_base)?;
+    assert_eq!(err_0, 0.0, "0% dirty idle frame must be bit-exact");
+
+    // Measure best-of-3 across sparse scenarios for stable timing even on shared CI hosts.
+    let best3_sparse = |frame: &Tensor| -> Result<(Tensor, crate::vision_models::delta_cache::DeltaStepStats)> {
+        let (mut best_o, mut best_s) = tower.forward_with_delta_cache(frame, &grid, &mut anchor.clone())?;
+        for _ in 0..2 {
+            let (o, s) = tower.forward_with_delta_cache(frame, &grid, &mut anchor.clone())?;
+            if s.metrics.encode_ms < best_s.metrics.encode_ms { (best_o, best_s) = (o, s); }
+        }
+        Ok((best_o, best_s))
+    };
+
+    // 2) 5% dirty (cursor move / typing in Gmail draft: 20/400 tiles).
+    let (out_5, st_5) = best3_sparse(&f5)?;
+    assert_eq!((st_5.plan_kind, st_5.dirty_tiles, st_5.encoded_patches), (DeltaPlanKind::SparseDirty, 20, 80));
+    let cos_5 = cosine_similarity(&out_5.flatten_all()?.to_vec1::<f32>()?, &ref_5.flatten_all()?.to_vec1::<f32>()?);
+    let spd_5 = full_ms / st_5.metrics.encode_ms;
+
+    // 3) 15% dirty (dropdown menu / sidebar toggle: 60/400 tiles).
+    let (out_15, st_15) = best3_sparse(&f15)?;
+    assert_eq!((st_15.plan_kind, st_15.dirty_tiles, st_15.encoded_patches), (DeltaPlanKind::SparseDirty, 60, 240));
+    let cos_15 = cosine_similarity(&out_15.flatten_all()?.to_vec1::<f32>()?, &ref_15.flatten_all()?.to_vec1::<f32>()?);
+    let spd_15 = full_ms / st_15.metrics.encode_ms;
+
+    // 4) 30% dirty (half-pane scroll: 120/400 tiles).
+    let (out_30, st_30) = best3_sparse(&f30)?;
+    assert_eq!((st_30.plan_kind, st_30.dirty_tiles, st_30.encoded_patches), (DeltaPlanKind::SparseDirty, 120, 480));
+    let cos_30 = cosine_similarity(&out_30.flatten_all()?.to_vec1::<f32>()?, &ref_30.flatten_all()?.to_vec1::<f32>()?);
+    let spd_30 = full_ms / st_30.metrics.encode_ms;
+
+    // 5) Periodic keyframe refresh (keyframe_interval=2: frame 0 anchor, frame 1 sparse, frame 2 keyframe).
+    let mut c_kf = DeltaPatchCache::new(DeltaCacheConfig::default().with_keyframe_interval(2));
+    tower.forward_with_delta_cache(&f_base, &grid, &mut c_kf)?;
+    let (_, st_kf_1) = tower.forward_with_delta_cache(&f5, &grid, &mut c_kf)?;
+    assert_eq!(st_kf_1.plan_kind, DeltaPlanKind::SparseDirty);
+    let (out_kf, st_kf_2) = tower.forward_with_delta_cache(&f5, &grid, &mut c_kf)?;
+    assert_eq!((st_kf_2.frame_idx, st_kf_2.plan_kind), (2, DeltaPlanKind::FullFrame));
+    let err_kf = max_abs_diff(&out_kf, &ref_5)?;
+    assert_eq!(err_kf, 0.0, "periodic keyframe refresh must match full encode exactly");
+
+    // 6) Resolution change: 400 merged tiles (32x50) -> 240 merged tiles (24x40 = 640x384).
+    let grid_res = Tensor::new(&[[1u32, 24, 40]], &dev)?;
+    let res_flat = make_desktop_ui_patches(12, 20, merge, patch_dim, 99);
+    let f_res = Tensor::from_vec(res_flat, (240 * merge_unit, patch_dim), &dev)?;
+    let (ref_res, _) = tower.forward(&f_res, &grid_res)?;
+    let (out_res, st_res) = tower.forward_with_delta_cache(&f_res, &grid_res, &mut c_kf)?;
+    assert_eq!(st_res.plan_kind, DeltaPlanKind::FullFrame);
+    let err_res = max_abs_diff(&out_res, &ref_res)?;
+    assert_eq!(err_res, 0.0, "resolution change must trigger exact full-frame refresh");
+
+    let spd_0 = full_ms / st_0.metrics.encode_ms.max(1e-6);
+    println!("\n=== DeltaViT Desktop Stream Benchmark (Zen 7 2x2 Merged ViT, 400 Merged Tiles / 1600 Patches) ===");
+    println!(
+        "{:<28} | {:<11} | {:>7} | {:>9} | {:>8} | {:>10} | {:>9} | {:>10} | {:>10}",
+        "Scenario", "Plan", "Dirty%", "Encode ms", "Speedup", "Eff. Hz", "FLOP Red.", "Cosine", "MaxAbsErr"
+    );
+    println!("{}", "-".repeat(122));
+    println!(
+        "{:<28} | {:<11} | {:>6.1}% | {:>9.3} | {:>7.2}x | {:>10.1} | {:>8.2}% | {:>10.6} | {:>10.2e}",
+        "Baseline Full ViT (100%)", "FullFrame", 100.0, full_ms, 1.0, full_hz, 0.0, 1.0, 0.0
+    );
+    println!(
+        "{:<28} | {:<11} | {:>6.1}% | {:>9.3} | {:>7.1}x | {:>10.1} | {:>8.2}% | {:>10.6} | {:>10.2e}",
+        "Idle Screen (0%)", "ReuseAll", 0.0, st_0.metrics.encode_ms, spd_0, st_0.metrics.effective_hz,
+        st_0.metrics.flop_reduction * 100.0, 1.0, err_0
+    );
+    println!(
+        "{:<28} | {:<11} | {:>6.1}% | {:>9.3} | {:>7.2}x | {:>10.1} | {:>8.2}% | {:>10.6} | {:>10.2e}",
+        "Cursor / Typing (5%)", "SparseDirty", st_5.metrics.dirty_ratio * 100.0, st_5.metrics.encode_ms,
+        spd_5, st_5.metrics.effective_hz, st_5.metrics.flop_reduction * 100.0, cos_5, max_abs_diff(&out_5, &ref_5)?
+    );
+    println!(
+        "{:<28} | {:<11} | {:>6.1}% | {:>9.3} | {:>7.2}x | {:>10.1} | {:>8.2}% | {:>10.6} | {:>10.2e}",
+        "Dropdown / Sidebar (15%)", "SparseDirty", st_15.metrics.dirty_ratio * 100.0, st_15.metrics.encode_ms,
+        spd_15, st_15.metrics.effective_hz, st_15.metrics.flop_reduction * 100.0, cos_15, max_abs_diff(&out_15, &ref_15)?
+    );
+    println!(
+        "{:<28} | {:<11} | {:>6.1}% | {:>9.3} | {:>7.2}x | {:>10.1} | {:>8.2}% | {:>10.6} | {:>10.2e}",
+        "Half-Pane Scroll (30%)", "SparseDirty", st_30.metrics.dirty_ratio * 100.0, st_30.metrics.encode_ms,
+        spd_30, st_30.metrics.effective_hz, st_30.metrics.flop_reduction * 100.0, cos_30, max_abs_diff(&out_30, &ref_30)?
+    );
+    println!(
+        "{:<28} | {:<11} | {:>6.1}% | {:>9.3} | {:>7.2}x | {:>10.1} | {:>8.2}% | {:>10.6} | {:>10.2e}",
+        "Keyframe Refresh (idx=2)", "FullFrame", 100.0, st_kf_2.metrics.encode_ms, 1.0,
+        st_kf_2.metrics.effective_hz, 0.0, 1.0, err_kf
+    );
+    println!(
+        "{:<28} | {:<11} | {:>6.1}% | {:>9.3} | {:>7.2}x | {:>10.1} | {:>8.2}% | {:>10.6} | {:>10.2e}",
+        "Res Change (400->240 tiles)", "FullFrame", 100.0, st_res.metrics.encode_ms,
+        full_ms / st_res.metrics.encode_ms, st_res.metrics.effective_hz, 0.0, 1.0, err_res
+    );
+
+    assert!(st_0.metrics.flop_reduction == 1.0 && st_0.metrics.encode_ms < 2.0, "0% dirty must be 0 FLOPs & <2ms, got {:.3}ms", st_0.metrics.encode_ms);
+    assert!(st_5.metrics.flop_reduction > 0.95 && spd_5 > 5.0, "5% dirty: flop_red={:.4}, speedup={spd_5:.2}x", st_5.metrics.flop_reduction);
+    assert!(st_15.metrics.flop_reduction > 0.90 && spd_15 > 3.0, "15% dirty: flop_red={:.4}, speedup={spd_15:.2}x", st_15.metrics.flop_reduction);
+    assert!(st_30.metrics.flop_reduction > 0.80 && spd_30 > 1.5, "30% dirty: flop_red={:.4}, speedup={spd_30:.2}x", st_30.metrics.flop_reduction);
+    assert!(cos_5 > 0.99 && cos_15 > 0.97 && cos_30 > 0.97, "cosine sim: 5%={cos_5:.6}, 15%={cos_15:.6}, 30%={cos_30:.6}");
     Ok(())
 }

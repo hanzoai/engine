@@ -13,6 +13,7 @@
 //!   and MLX/AFQ quantized visual weights load natively without conversion.
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use hanzo_ml::{DType, Device, IndexOp, Result, Tensor, D};
 use hanzo_nn::{Embedding, LayerNorm, LayerNormConfig, Module};
@@ -23,6 +24,9 @@ use crate::{
     layers::{self, Activation, Conv3dConfig, Conv3dNoBias, Sdpa},
     pipeline::text_models_inputs_processor::FlashParams,
     utils::unvarbuilder::UnVarBuilder,
+    vision_models::delta_cache::{
+        build_dirty_cu_seqlens, gather_dirty_patches, DeltaPatchCache, DeltaPlan, DeltaStepStats,
+    },
 };
 
 use super::config::Zen7VisionConfig;
@@ -524,51 +528,69 @@ impl Zen7VisionTower {
         (0..steps).map(|i| i as f32 * step).collect()
     }
 
-    fn fast_pos_embed_interpolate(&self, grid_thw: &Tensor) -> Result<Tensor> {
+    fn bilinear_axis_table(&self, steps: usize) -> (Vec<usize>, Vec<usize>, Vec<f32>) {
+        let vals = self.linspace_points(steps);
+        let max_idx = self.num_grid_per_side - 1;
+        let floor: Vec<usize> = vals.iter().map(|v| v.floor() as usize).collect();
+        let ceil: Vec<usize> = vals.iter().map(|v| (v.ceil() as usize).min(max_idx)).collect();
+        let frac: Vec<f32> = vals.iter().zip(&floor).map(|(v, f)| v - *f as f32).collect();
+        (floor, ceil, frac)
+    }
+
+    fn media_tile_bounds(&self, grid: &[Vec<u32>]) -> Vec<(usize, usize, usize, usize)> {
+        let merge = self.spatial_merge_size;
+        let mut bounds = Vec::with_capacity(grid.len());
+        let mut cursor = 0usize;
+        for g in grid {
+            let (t, mh, mw) = (g[0] as usize, g[1] as usize / merge, g[2] as usize / merge);
+            let per_frame = mh * mw;
+            bounds.push((cursor, cursor + t * per_frame, mw, per_frame));
+            cursor += t * per_frame;
+        }
+        bounds
+    }
+
+    fn eval_bilinear_pos_embed(
+        &self,
+        idx_lists: &[Vec<i64>; 4],
+        weight_lists: &[Vec<f32>; 4],
+    ) -> Result<Tensor> {
         let device = self.pos_embed.embeddings().device();
         let dtype = self.pos_embed.embeddings().dtype();
-        let grid = grid_thw.to_vec2::<u32>()?;
+        let idx_tensors = idx_lists
+            .iter()
+            .map(|idxs| Tensor::from_vec(idxs.clone(), (idxs.len(),), device))
+            .collect::<Result<Vec<_>>>()?;
+        let weight_tensors = weight_lists
+            .iter()
+            .map(|w| Tensor::from_vec(w.clone(), (w.len(),), device))
+            .collect::<Result<Vec<_>>>()?;
+        let idx_tensor = Tensor::stack(&idx_tensors, 0)?;
+        let weight_tensor = Tensor::stack(&weight_tensors, 0)?.to_dtype(dtype)?;
+        self.pos_embed
+            .forward(&idx_tensor)?
+            .broadcast_mul(&weight_tensor.unsqueeze(D::Minus1)?)?
+            .sum(0)
+    }
 
+    pub(super) fn fast_pos_embed_interpolate(&self, grid_thw: &Tensor) -> Result<Tensor> {
+        let grid = grid_thw.to_vec2::<u32>()?;
+        let side = self.num_grid_per_side;
         let mut idx_lists: [Vec<i64>; 4] = Default::default();
         let mut weight_lists: [Vec<f32>; 4] = Default::default();
         let mut hw_lengths = Vec::with_capacity(grid.len());
 
         for g in &grid {
-            let h = g[1] as usize;
-            let w = g[2] as usize;
+            let (h, w) = (g[1] as usize, g[2] as usize);
             hw_lengths.push(h * w);
-
-            let h_vals = self.linspace_points(h);
-            let w_vals = self.linspace_points(w);
-
-            let h_floor: Vec<usize> = h_vals.iter().map(|v| v.floor() as usize).collect();
-            let w_floor: Vec<usize> = w_vals.iter().map(|v| v.floor() as usize).collect();
-            let h_ceil: Vec<usize> = h_vals
-                .iter()
-                .map(|v| (v.ceil() as usize).min(self.num_grid_per_side - 1))
-                .collect();
-            let w_ceil: Vec<usize> = w_vals
-                .iter()
-                .map(|v| (v.ceil() as usize).min(self.num_grid_per_side - 1))
-                .collect();
-            let dh: Vec<f32> = h_vals
-                .iter()
-                .zip(&h_floor)
-                .map(|(v, f)| v - *f as f32)
-                .collect();
-            let dw: Vec<f32> = w_vals
-                .iter()
-                .zip(&w_floor)
-                .map(|(v, f)| v - *f as f32)
-                .collect();
-
+            let (h_floor, h_ceil, dh) = self.bilinear_axis_table(h);
+            let (w_floor, w_ceil, dw) = self.bilinear_axis_table(w);
             for ((&hf, &hc), &dh_val) in h_floor.iter().zip(&h_ceil).zip(&dh) {
                 for ((&wf, &wc), &dw_val) in w_floor.iter().zip(&w_ceil).zip(&dw) {
-                    idx_lists[0].push((hf * self.num_grid_per_side + wf) as i64);
-                    idx_lists[1].push((hf * self.num_grid_per_side + wc) as i64);
-                    idx_lists[2].push((hc * self.num_grid_per_side + wf) as i64);
-                    idx_lists[3].push((hc * self.num_grid_per_side + wc) as i64);
-
+                    idx_lists[0].push((hf * side + wf) as i64);
+                    idx_lists[1].push((hf * side + wc) as i64);
+                    idx_lists[2].push((hc * side + wf) as i64);
+                    idx_lists[3].push((hc * side + wc) as i64);
                     weight_lists[0].push((1.0 - dh_val) * (1.0 - dw_val));
                     weight_lists[1].push((1.0 - dh_val) * dw_val);
                     weight_lists[2].push(dh_val * (1.0 - dw_val));
@@ -577,53 +599,31 @@ impl Zen7VisionTower {
             }
         }
 
-        let idx_tensors = idx_lists
-            .iter()
-            .map(|idxs| Tensor::from_vec(idxs.clone(), (idxs.len(),), device))
-            .collect::<Result<Vec<_>>>()?;
-        let idx_tensor = Tensor::stack(&idx_tensors, 0)?;
-
-        let weight_tensors = weight_lists
-            .iter()
-            .map(|weights| Tensor::from_vec(weights.clone(), (weights.len(),), device))
-            .collect::<Result<Vec<_>>>()?;
-        let weight_tensor = Tensor::stack(&weight_tensors, 0)?.to_dtype(dtype)?;
-
-        let pos_embeds = self.pos_embed.forward(&idx_tensor)?;
-        let pos_embeds = pos_embeds.broadcast_mul(&weight_tensor.unsqueeze(D::Minus1)?)?;
-        let pos_embeds = pos_embeds.sum(0)?;
-
-        let mut splits = Vec::with_capacity(hw_lengths.len());
-        let mut start = 0;
-        for len in hw_lengths {
-            splits.push(pos_embeds.narrow(0, start, len)?);
-            start += len;
-        }
-
+        let pos_embeds = self.eval_bilinear_pos_embed(&idx_lists, &weight_lists)?;
         let mut permuted = Vec::with_capacity(grid.len());
-        for (pos_embed, g) in splits.into_iter().zip(&grid) {
-            let t = g[0] as usize;
-            let h = g[1] as usize;
-            let w = g[2] as usize;
-            let pos_embed = pos_embed.repeat((t, 1))?;
-            let pos_embed = pos_embed.reshape((
-                t,
-                h / self.spatial_merge_size,
-                self.spatial_merge_size,
-                w / self.spatial_merge_size,
-                self.spatial_merge_size,
-                self.hidden_size,
-            ))?;
-            let pos_embed = pos_embed
+        let mut start = 0usize;
+        for (len, g) in hw_lengths.into_iter().zip(&grid) {
+            let (t, h, w) = (g[0] as usize, g[1] as usize, g[2] as usize);
+            let pe = pos_embeds
+                .narrow(0, start, len)?
+                .repeat((t, 1))?
+                .reshape((
+                    t,
+                    h / self.spatial_merge_size,
+                    self.spatial_merge_size,
+                    w / self.spatial_merge_size,
+                    self.spatial_merge_size,
+                    self.hidden_size,
+                ))?
                 .permute((0, 1, 3, 2, 4, 5))?
                 .reshape((t * h * w, self.hidden_size))?;
-            permuted.push(pos_embed);
+            permuted.push(pe);
+            start += len;
         }
-
         Tensor::cat(&permuted, 0)
     }
 
-    fn rot_pos_emb(&self, grid_thw: &Tensor) -> Result<Tensor> {
+    pub(super) fn rot_pos_emb(&self, grid_thw: &Tensor) -> Result<Tensor> {
         let device = self.rotary_pos_emb.inv_freq.device();
         let grid = grid_thw.to_vec2::<u32>()?;
         let max_hw = grid
@@ -721,6 +721,188 @@ impl Zen7VisionTower {
 
         let hidden_states = self.merger.forward(&hidden_states)?;
         Ok((hidden_states, deepstack_features))
+    }
+
+    /// Compute exact bilinear 2D learned position embeddings for ONLY `dirty_tile_indices`,
+    /// bit-exact with `fast_pos_embed_interpolate(grid_thw)` indexed by `dirty_patch_indices`.
+    pub(super) fn fast_pos_embed_interpolate_for_tiles(
+        &self,
+        grid_thw: &Tensor,
+        dirty_tile_indices: &[u32],
+    ) -> Result<Tensor> {
+        let grid = grid_thw.to_vec2::<u32>()?;
+        let merge = self.spatial_merge_size;
+        let side = self.num_grid_per_side;
+        let bounds = self.media_tile_bounds(&grid);
+        let axis_tables: Vec<_> = grid
+            .iter()
+            .map(|g| (self.bilinear_axis_table(g[1] as usize), self.bilinear_axis_table(g[2] as usize)))
+            .collect();
+
+        let cap = dirty_tile_indices.len() * merge * merge;
+        let mut idx_lists: [Vec<i64>; 4] = std::array::from_fn(|_| Vec::with_capacity(cap));
+        let mut weight_lists: [Vec<f32>; 4] = std::array::from_fn(|_| Vec::with_capacity(cap));
+        let mut m_idx = 0usize;
+
+        for &tile_u32 in dirty_tile_indices {
+            let tile_idx = tile_u32 as usize;
+            while m_idx + 1 < bounds.len() && tile_idx >= bounds[m_idx].1 {
+                m_idx += 1;
+            }
+            let (tile_start, _, merged_w, per_frame) = bounds[m_idx];
+            let rem = (tile_idx - tile_start) % per_frame;
+            let (br, bc) = (rem / merged_w, rem % merged_w);
+            let ((hf_t, hc_t, dh_t), (wf_t, wc_t, dw_t)) = &axis_tables[m_idx];
+
+            for ir in 0..merge {
+                let r = br * merge + ir;
+                let (hf, hc, dh_val) = (hf_t[r], hc_t[r], dh_t[r]);
+                for ic in 0..merge {
+                    let c = bc * merge + ic;
+                    let (wf, wc, dw_val) = (wf_t[c], wc_t[c], dw_t[c]);
+                    idx_lists[0].push((hf * side + wf) as i64);
+                    idx_lists[1].push((hf * side + wc) as i64);
+                    idx_lists[2].push((hc * side + wf) as i64);
+                    idx_lists[3].push((hc * side + wc) as i64);
+                    weight_lists[0].push((1.0 - dh_val) * (1.0 - dw_val));
+                    weight_lists[1].push((1.0 - dh_val) * dw_val);
+                    weight_lists[2].push(dh_val * (1.0 - dw_val));
+                    weight_lists[3].push(dh_val * dw_val);
+                }
+            }
+        }
+        self.eval_bilinear_pos_embed(&idx_lists, &weight_lists)
+    }
+
+    /// Compute exact original 2D spatial `(h, w)` RoPE `(cos, sin)` frequencies for ONLY
+    /// `dirty_tile_indices` so spatial coordinates never shift during sparse delta encoding.
+    pub(super) fn rot_pos_emb_for_tiles(
+        &self,
+        grid_thw: &Tensor,
+        dirty_tile_indices: &[u32],
+    ) -> Result<(Tensor, Tensor)> {
+        let device = self.rotary_pos_emb.inv_freq.device();
+        let grid = grid_thw.to_vec2::<u32>()?;
+        let merge = self.spatial_merge_size;
+        let max_hw = grid
+            .iter()
+            .flat_map(|v| v[1..3].iter())
+            .copied()
+            .max()
+            .unwrap_or(0) as usize;
+        let freq_table = self.rotary_pos_emb.make_embeds(max_hw)?;
+        let bounds = self.media_tile_bounds(&grid);
+
+        let n_dirty_patches = dirty_tile_indices.len() * merge * merge;
+        let (mut rows, mut cols) = (Vec::with_capacity(n_dirty_patches), Vec::with_capacity(n_dirty_patches));
+        let mut m_idx = 0usize;
+        for &tile_u32 in dirty_tile_indices {
+            let tile_idx = tile_u32 as usize;
+            while m_idx + 1 < bounds.len() && tile_idx >= bounds[m_idx].1 {
+                m_idx += 1;
+            }
+            let (tile_start, _, merged_w, per_frame) = bounds[m_idx];
+            let rem = (tile_idx - tile_start) % per_frame;
+            let (br, bc) = (rem / merged_w, rem % merged_w);
+            for ir in 0..merge {
+                let r = (br * merge + ir) as i64;
+                for ic in 0..merge {
+                    rows.push(r);
+                    cols.push((bc * merge + ic) as i64);
+                }
+            }
+        }
+
+        let rows = Tensor::from_vec(rows, (n_dirty_patches,), device)?;
+        let cols = Tensor::from_vec(cols, (n_dirty_patches,), device)?;
+        let rotary = Tensor::stack(
+            &[freq_table.index_select(&rows, 0)?, freq_table.index_select(&cols, 0)?],
+            D::Minus2,
+        )?
+        .reshape((n_dirty_patches, freq_table.dim(D::Minus1)? * 2))?;
+        let emb = Tensor::cat(&[&rotary, &rotary], D::Minus1)?;
+        Ok((emb.cos()?.to_dtype(DType::F32)?, emb.sin()?.to_dtype(DType::F32)?))
+    }
+
+    /// Encode flattened patches with temporal macro-tile delta caching (`DeltaViT`) for >15–20 Hz
+    /// live desktop/video streams.
+    ///
+    /// - [`DeltaPlan::ReuseAll`]: returns cached merged embeddings directly (0 ViT FLOPs).
+    /// - [`DeltaPlan::SparseDirty`]: gathers ONLY dirty `merge x merge` macro-tiles' raw patches,
+    ///   slices their exact original 2D learned positional embeddings & 2D spatial `(h, w)` RoPE
+    ///   `(cos, sin)` frequencies, runs `PatchEmbed -> VisionBlocks -> PatchMerger` on ONLY the
+    ///   `N_dirty * merge^2` patches, and scatters updated merged tokens into the cached frame
+    ///   embedding tensor.
+    /// - [`DeltaPlan::FullFrame`]: runs full [`Self::forward`] and refreshes the cache anchor.
+    pub fn forward_with_delta_cache(
+        &self,
+        pixel_values: &Tensor,
+        grid_thw: &Tensor,
+        cache: &mut DeltaPatchCache,
+    ) -> Result<(Tensor, DeltaStepStats)> {
+        if cache.config().spatial_merge_size != self.spatial_merge_size {
+            hanzo_ml::bail!(
+                "DeltaPatchCache spatial_merge_size ({}) != Zen7VisionTower spatial_merge_size ({})",
+                cache.config().spatial_merge_size,
+                self.spatial_merge_size
+            );
+        }
+
+        let t0 = Instant::now();
+        let pv = if pixel_values.dims().len() > 2 {
+            let last_dim = pixel_values.dim(pixel_values.dims().len() - 1)?;
+            pixel_values.reshape(((), last_dim))?
+        } else {
+            pixel_values.clone()
+        };
+
+        match cache.plan_frame(&pv, grid_thw)? {
+            DeltaPlan::ReuseAll => cache.commit_reuse_all(t0.elapsed()),
+            DeltaPlan::FullFrame => {
+                let (embeddings, _) = self.forward(&pv, grid_thw)?;
+                let stats = cache.commit_full_frame(
+                    &pv,
+                    grid_thw,
+                    embeddings.clone(),
+                    t0.elapsed(),
+                    self.hidden_size,
+                )?;
+                Ok((embeddings, stats))
+            }
+            DeltaPlan::SparseDirty {
+                dirty_tile_indices,
+                dirty_patch_indices,
+                tile_grid_coords,
+            } => {
+                let device = self.pos_embed.embeddings().device();
+                let dtype = self.pos_embed.embeddings().dtype();
+                let dirty_pixels = gather_dirty_patches(&pv, &dirty_patch_indices)?
+                    .to_device(device)?
+                    .to_dtype(dtype)?;
+                let dirty_embed = self.patch_embed.forward(&dirty_pixels)?;
+                let dirty_pos = self.fast_pos_embed_interpolate_for_tiles(
+                    grid_thw,
+                    &dirty_tile_indices,
+                )?;
+                let mut hidden_states = dirty_embed.add(&dirty_pos)?;
+
+                let (cos, sin) = self.rot_pos_emb_for_tiles(grid_thw, &dirty_tile_indices)?;
+                let merge_unit = self.spatial_merge_size * self.spatial_merge_size;
+                let dirty_cu_seqlens = build_dirty_cu_seqlens(&tile_grid_coords, merge_unit);
+
+                for block in &self.blocks {
+                    hidden_states = block.forward(&hidden_states, &dirty_cu_seqlens, &cos, &sin)?;
+                }
+                let updated_tiles = self.merger.forward(&hidden_states)?;
+                cache.commit_sparse_dirty(
+                    &pv,
+                    &dirty_tile_indices,
+                    &updated_tiles,
+                    t0.elapsed(),
+                    self.hidden_size,
+                )
+            }
+        }
     }
 
     pub(crate) fn residual_tensors(&self) -> Vec<(String, Tensor)> {
