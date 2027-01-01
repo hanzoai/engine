@@ -547,7 +547,7 @@ mod tests {
     }
 
     #[test]
-    fn needs_and_nevers() {
+    fn needs_and_never() {
         let c = case(&["yes|elect", "militar"], &[r"^\W*no\b"], &[]);
         assert!(judge(&c, "Yes, with its own\nmilitary.")
             .unwrap()

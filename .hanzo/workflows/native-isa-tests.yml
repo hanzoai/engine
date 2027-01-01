@@ -18,10 +18,7 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
       - name: Run native ISA qualification tool tests
         run: |
-          python -m compileall -q scripts/native_isa_*.py
-          python -m unittest discover -s scripts -p 'native_isa_*_test.py' -v
+          python3 -m compileall -q scripts/native_isa_*.py
+          python3 -m unittest discover -s scripts -p 'native_isa_*_test.py' -v

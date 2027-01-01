@@ -59,7 +59,7 @@ where
 }
 
 impl Engine {
-    /// Allocate hybrid recurrent-state slots on prompt admission, cleanly requeueing overflow
+    /// Allocate hybrid recurrent-state slots on prompt admission, cleanly requeuing overflow
     /// prompts into `scheduler.waiting` if the pool is at capacity. Returns `false` if all
     /// scheduled prompts were deferred.
     pub(super) fn admit_hybrid_recurrent_slots(
@@ -122,13 +122,13 @@ impl Engine {
                     deferred = deferred_ids.len(),
                     cap,
                     suppressed,
-                    "Recurrent state pool at capacity; requeueing excess prompt(s) cleanly to waiting queue"
+                    "Recurrent state pool at capacity; requeuing excess prompt(s) cleanly to waiting queue"
                 );
             } else {
                 tracing::debug!(
                     deferred = deferred_ids.len(),
                     cap,
-                    "Recurrent state pool at capacity; requeueing excess prompt(s) cleanly to waiting queue"
+                    "Recurrent state pool at capacity; requeuing excess prompt(s) cleanly to waiting queue"
                 );
             }
             scheduler.requeue_prefill_ids(&deferred_ids);
@@ -318,13 +318,13 @@ impl Engine {
                                 tracing::warn!(
                                     seq_id,
                                     suppressed,
-                                    "KV cache temporarily full during recurrent-prefix fallback for sequence {}; requeueing to waiting queue.",
+                                    "KV cache temporarily full during recurrent-prefix fallback for sequence {}; requeuing to waiting queue.",
                                     seq_id
                                 );
                             } else {
                                 tracing::debug!(
                                     seq_id,
-                                    "KV cache temporarily full during recurrent-prefix fallback for sequence {}; requeueing to waiting queue.",
+                                    "KV cache temporarily full during recurrent-prefix fallback for sequence {}; requeuing to waiting queue.",
                                     seq_id
                                 );
                             }

@@ -43,9 +43,36 @@ extend-ignore-re = [
     "UE8M0",
     "CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN",
     "PNGs",
+    # base64 blobs
+    "[A-Za-z0-9_-]{60,}",
+    # tokenizer pieces, language codes and other literal test strings
+    '"caf"',
+    '"fre"',
+    '"tha"',
+    '"ND"',
+    '</thi',
+    "protest\\|demonstrat",
+    "Dans le projet",
+    "e23afe035",
 ]
 
 [default.extend-words]
+# names: Arm Immortalis, Apple Neural Engine, the CIX NOE API, libxrt_coreutil, people
+"ane" = "ane"
+"coreutil" = "coreutil"
+"immortalis" = "immortalis"
+"noe" = "noe"
+"worring" = "worring"
+# variable names and GPU "halfs" (half-precision elements)
+"anc" = "anc"
+"clen" = "clen"
+"fo" = "fo"
+"gam" = "gam"
+"halfs" = "halfs"
+"iz" = "iz"
+"nd" = "nd"
+"pn" = "pn"
+"wqs" = "wqs"
 "ammount" = "ammount"
 # ROCm Heterogeneous System Architecture (HSA_XNACK env var)
 "HSA" = "HSA"
@@ -63,7 +90,27 @@ extend-ignore-re = [
 "Hel" = "Hel"
 "nothink" = "nothink"
 
+# action verbs matched by their stems
+[type.stems]
+extend-glob = ["semantic_memory.rs"]
+
+[type.stems.extend-words]
+"allocat" = "allocat"
+"archiv" = "archiv"
+"complet" = "complet"
+"delet" = "delet"
+"describ" = "describ"
+"disabl" = "disabl"
+"generat" = "generat"
+"promot" = "promot"
+"reserv" = "reserv"
+"retriev" = "retriev"
+"rotat" = "rotat"
+"terminat" = "terminat"
+"updat" = "updat"
+
 [type.rust.extend-identifiers]
+"MmapedFile" = "MmapedFile"
 # upstream MultiTalk class name is spelled this way
 "SingleStreamMutiAttention" = "SingleStreamMutiAttention"
 "arange" = "arange"

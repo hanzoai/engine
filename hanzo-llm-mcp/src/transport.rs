@@ -1104,7 +1104,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_sse_response_skips_unparseable_data_lines() {
+    fn parse_sse_response_skips_unparsable_data_lines() {
         let sse = "data: not-json\ndata: {\"ok\":true}\n\n";
         let parsed = HttpTransport::parse_sse_response(sse).unwrap();
         assert_eq!(parsed, json!({"ok": true}));

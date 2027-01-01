@@ -41,7 +41,7 @@ pub struct Policy {
 }
 
 /// Read the mean-field strength from `ENGINE_ROUTER_FIELD` (or `ROUTER_FIELD`): a positive float
-/// enables load-aware routing; unset, unparseable, or `<= 0` leaves it OFF. Default-off and
+/// enables load-aware routing; unset, unparsable, or `<= 0` leaves it OFF. Default-off and
 /// reversible by construction: the static head is exactly `field_gamma == None`.
 pub fn field_gamma_from_env() -> Option<f64> {
     let raw = match std::env::var("ENGINE_ROUTER_FIELD") {
