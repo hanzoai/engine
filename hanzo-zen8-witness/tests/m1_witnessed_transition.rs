@@ -544,3 +544,280 @@ fn m1_end_to_end_witnessed_knowledge_transition_and_atomic_rollback() {
         q_wit.l2_err
     );
 }
+
+#[test]
+fn certified_commit_requires_bound_evidence_and_independent_approval_before_writing() {
+    use zen8_witness::{
+        CertifiedRegistry, DegeneracyGateConfig, GateReviewer, HardGateEvidence, KnowledgeGraph,
+        TransitionClaim, HARD_GATE_NAMES,
+    };
+
+    // A finite test fixture only. Check every named predicate's candidate and
+    // allow the final approval only for the independently reconstructed bundle.
+    fn evidence(claim: &TransitionClaim) -> HardGateEvidence {
+        let mut fields = serde_json::Map::new();
+        for gate in HARD_GATE_NAMES {
+            let bytes = format!("{gate}:{}", claim.proposed_root).into_bytes();
+            fields.insert(gate.into(), serde_json::json!(bytes));
+        }
+        serde_json::from_value(fields.into()).unwrap()
+    }
+    enum Reviewer {
+        Reject,
+        Current,
+        Pinned(String),
+    }
+    struct MissingProofChecker;
+    impl GateReviewer for MissingProofChecker {
+        fn check(
+            &self,
+            _: &TransitionClaim,
+            _: &'static str,
+            _: &[u8],
+        ) -> Result<bool, WitnessError> {
+            Ok(true)
+        }
+        fn approve(&self, _: &TransitionClaim, _: &str) -> Result<(), WitnessError> {
+            panic!("a signed deductive label without a proof must be rejected before approval")
+        }
+    }
+    impl GateReviewer for Reviewer {
+        fn check(
+            &self,
+            claim: &TransitionClaim,
+            gate: &'static str,
+            bytes: &[u8],
+        ) -> Result<bool, WitnessError> {
+            Ok(bytes == format!("{gate}:{}", claim.proposed_root).as_bytes())
+        }
+
+        fn check_deduction(
+            &self,
+            claim: &TransitionClaim,
+            object: &KnowledgeObject,
+            graph: &KnowledgeGraph,
+            kernel_evidence: &[u8],
+        ) -> Result<bool, WitnessError> {
+            // The test oracle only recognizes the one fixture proposition.
+            Ok(graph.get_object(&object.object_id) == Some(object)
+                && object.phi.claim_id == "sample"
+                && kernel_evidence == evidence(claim).g1_formal_kernel)
+        }
+
+        fn approve(&self, claim: &TransitionClaim, digest: &str) -> Result<(), WitnessError> {
+            let approved = match self {
+                Self::Reject => false,
+                Self::Current => true,
+                Self::Pinned(expected) => digest == expected,
+            };
+            if !approved || digest != claim.evidence_digest(&evidence(claim)) {
+                return Err(WitnessError::TransactionFailed("approval refused".into()));
+            }
+            Ok(())
+        }
+    }
+
+    let seed = [0x61u8; 32];
+    let verifier = StrictK0Verifier::new(
+        RootKernelPin::canonical(),
+        mldsa65_verifying_key_hex_from_seed(&seed),
+        DegeneracyGate::default(),
+    )
+    .unwrap();
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("certified.json");
+    let mut reg = CertifiedRegistry::new(BACKBONE_SHA, verifier.clone(), Reviewer::Current)
+        .unwrap()
+        .with_durable_path(&path);
+    let mut denied = CertifiedRegistry::new(BACKBONE_SHA, verifier.clone(), Reviewer::Reject)
+        .unwrap()
+        .with_durable_path(&path);
+    let old_root = reg.state_root_sha256();
+    let overlay = build_signed_overlay(EpistemicPersona::Coder, 24, &seed);
+    let gates = build_all_ten_gates(BACKBONE_SHA);
+    let mut tx = denied.begin_tx();
+    tx.stage_overlay(overlay.clone());
+    assert!(tx.commit(&gates, |c| Ok(evidence(c))).is_err());
+    assert_eq!(denied.state_root_sha256(), old_root);
+    assert!(!path.exists());
+
+    for name in HARD_GATE_NAMES {
+        for empty in [false, true] {
+            let mut tx = reg.begin_tx();
+            tx.stage_overlay(overlay.clone());
+            let result = tx.commit(&gates, |c| {
+                let mut body = serde_json::to_value(evidence(c))?;
+                body[name] = if empty {
+                    serde_json::json!([])
+                } else {
+                    serde_json::json!([1])
+                };
+                Ok(serde_json::from_value(body)?)
+            });
+            assert!(matches!(result, Err(WitnessError::GateRejected { gate, .. }) if gate == name));
+            assert_eq!(reg.state_root_sha256(), old_root);
+            assert!(!path.exists());
+        }
+    }
+
+    let mut runtime_fault = gates.clone();
+    runtime_fault.g4_track_isolation.passed = false;
+    let mut tx = reg.begin_tx();
+    tx.stage_overlay(overlay.clone());
+    assert!(tx
+        .commit(&runtime_fault, |_| panic!("must reject before review"))
+        .is_err());
+    assert_eq!(reg.state_root_sha256(), old_root);
+    assert!(!path.exists());
+
+    let mut tx = reg.begin_tx();
+    tx.stage_overlay(overlay.clone());
+    let receipt = tx.commit(&gates, |c| Ok(evidence(c))).unwrap();
+    assert_eq!(receipt.claim.parent_root, old_root);
+    assert_eq!(receipt.claim.proposed_root, reg.state_root_sha256());
+    assert_eq!(
+        receipt.runtime.new_state_root_sha256,
+        reg.state_root_sha256()
+    );
+    let first = std::fs::read(&path).unwrap();
+    let mut tx = reg.begin_tx();
+    tx.stage_overlay(overlay.clone());
+    assert!(tx.commit(&gates, |_| Ok(evidence(&receipt.claim))).is_err());
+    assert_eq!(reg.state_root_sha256(), receipt.claim.proposed_root);
+    assert_eq!(std::fs::read(&path).unwrap(), first);
+    let mut tx = reg.begin_tx();
+    tx.stage_overlay(overlay);
+    let later = tx.commit(&gates, |c| Ok(evidence(c))).unwrap();
+    reg.rollback_to(receipt.runtime.pre_commit_snapshot_id)
+        .unwrap();
+    for id in [
+        receipt.runtime.pre_commit_snapshot_id,
+        later.runtime.pre_commit_snapshot_id,
+    ] {
+        assert!(reg.rollback_to(id).is_err());
+    }
+    assert_eq!(reg.state_root_sha256(), old_root);
+
+    // A tensor sample and the runtime certificate are checked but not retained
+    // in the graph. Both must affect authorization even with identical roots.
+    let obj = build_knowledge("sample", b"tensor", vec![], &seed, "a1b2c3d4");
+    let matrix = healthy_ptq_matrix(16, 32);
+    let sample = DegeneracyCheckInput {
+        matrix: &matrix,
+        rows: 16,
+        cols: 32,
+        format: QuantizationFormat::Ptq1_0,
+        bf16_reference: Some(&matrix),
+    };
+    let mut no_proofs =
+        CertifiedRegistry::new(BACKBONE_SHA, verifier.clone(), MissingProofChecker).unwrap();
+    let mut tx = no_proofs.begin_tx();
+    tx.stage_knowledge(obj.clone(), sample.clone());
+    assert!(matches!(
+        tx.commit(&gates, |c| Ok(evidence(c))),
+        Err(WitnessError::GateRejected {
+            gate: "g1_formal_kernel",
+            ..
+        })
+    ));
+    assert_eq!(no_proofs.state_root_sha256(), old_root);
+
+    // Every claimed deduction must have its own positive proof check.
+    let mut tx = reg.begin_tx();
+    tx.stage_knowledge(obj.clone(), sample.clone());
+    tx.stage_knowledge(
+        build_knowledge("other", b"other", vec![], &seed, "a1b2c3d4"),
+        sample.clone(),
+    );
+    assert!(matches!(
+        tx.commit(&gates, |c| Ok(evidence(c))),
+        Err(WitnessError::GateRejected {
+            gate: "g1_formal_kernel",
+            ..
+        })
+    ));
+    assert_eq!(reg.state_root_sha256(), old_root);
+
+    let mut tx = reg.begin_tx();
+    tx.stage_knowledge(obj.clone(), sample.clone());
+    let approved = tx.commit(&gates, |c| Ok(evidence(c))).unwrap();
+    let with_limit = |limit| {
+        let config = DegeneracyGateConfig {
+            max_relative_quant_drift: limit,
+            ..Default::default()
+        };
+        let changed = StrictK0Verifier::new(
+            RootKernelPin::canonical(),
+            mldsa65_verifying_key_hex_from_seed(&seed),
+            DegeneracyGate::new(config),
+        )
+        .unwrap();
+        CertifiedRegistry::new(
+            BACKBONE_SHA,
+            changed,
+            Reviewer::Pinned(approved.evidence_sha256.clone()),
+        )
+    };
+    for invalid in [f64::NAN, f64::INFINITY, -1.0] {
+        assert!(with_limit(invalid).is_err());
+    }
+    let mut different_policy = with_limit(0.36).unwrap();
+    let mut tx = different_policy.begin_tx();
+    tx.stage_knowledge(obj.clone(), sample.clone());
+    let result = tx.commit(&gates, |c| {
+        assert_ne!(
+            c.degeneracy_policy_sha256,
+            approved.claim.degeneracy_policy_sha256
+        );
+        assert_eq!(c.proposed_root, approved.claim.proposed_root);
+        Ok(evidence(c))
+    });
+    assert!(matches!(result, Err(WitnessError::TransactionFailed(s)) if s == "approval refused"));
+    let mut pinned = CertifiedRegistry::new(
+        BACKBONE_SHA,
+        verifier,
+        Reviewer::Pinned(approved.evidence_sha256),
+    )
+    .unwrap();
+    // The signature still verifies when hex is uppercased, but the reviewed
+    // envelope bytes differ. Reusing its old authorization must fail.
+    let mut recoded = obj.clone();
+    recoded
+        .sigma
+        .as_mut()
+        .unwrap()
+        .signature_hex
+        .make_ascii_uppercase();
+    let mut tx = pinned.begin_tx();
+    tx.stage_knowledge(recoded, sample.clone());
+    let result = tx.commit(&gates, |c| {
+        assert_ne!(c.inputs_sha256, approved.claim.inputs_sha256);
+        assert_eq!(c.proposed_root, approved.claim.proposed_root);
+        Ok(evidence(c))
+    });
+    assert!(matches!(result, Err(WitnessError::TransactionFailed(s)) if s == "approval refused"));
+    let mut changed_matrix = matrix.clone();
+    changed_matrix[0] += 0.0001;
+    let changed_sample = DegeneracyCheckInput {
+        matrix: &changed_matrix,
+        ..sample.clone()
+    };
+    let changed_runtime = build_all_ten_gates(PARENT_COMMIT_SHA);
+    for (input, runtime) in [(changed_sample, &gates), (sample.clone(), &changed_runtime)] {
+        let mut tx = pinned.begin_tx();
+        tx.stage_knowledge(obj.clone(), input);
+        let result = tx.commit(runtime, |c| {
+            assert_eq!(c.parent_root, approved.claim.parent_root);
+            assert_eq!(c.proposed_root, approved.claim.proposed_root);
+            Ok(evidence(c))
+        });
+        assert!(
+            matches!(result, Err(WitnessError::TransactionFailed(s)) if s == "approval refused")
+        );
+        assert_eq!(pinned.state_root_sha256(), old_root);
+    }
+    let mut tx = pinned.begin_tx();
+    tx.stage_knowledge(obj, sample);
+    tx.commit(&gates, |c| Ok(evidence(c))).unwrap();
+    assert_eq!(pinned.state_root_sha256(), approved.claim.proposed_root);
+}

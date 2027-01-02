@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Typed Knowledge Object `k = (phi, Gamma, w, pi, I, v, sigma)`, non-dogmatic append-only
-//! [`KnowledgeGraph`] with transitive belief retraction, [`TypedTenGateCertificate`] (the exact
-//! 10-gate product counterpart to Lean 4.14.0 with zero `Vec<bool>` empty-true bypass), and the
+//! [`KnowledgeGraph`] with transitive belief retraction, [`TypedTenGateCertificate`] (runtime
+//! checks distinct from the Lean admission gates in [`crate::HardGateRecord`]), and the
 //! independent [`K0Verifier`] / [`StrictK0Verifier`] root verification kernel hook.
 //!
 //! Security boundary: a FIPS 204 ML-DSA-65 signature `sigma` proves cryptographic signer
@@ -983,7 +983,9 @@ impl GateCertificate {
     }
 }
 
-/// Exact Rust counterpart to Lean 4.14.0's 10-gate product certificate.
+/// Engine-specific runtime checks. The field numbers are local to this type. They must
+/// never be cast positionally into [`crate::HardGateRecord`]. [`crate::CertifiedRegistry`]
+/// requires both sets of checks and independent approval of the transition.
 ///
 /// All 10 mandatory gates are statically typed named fields — there is NO `Vec<bool>` and
 /// therefore NO empty-list vacuous-pass bypass.

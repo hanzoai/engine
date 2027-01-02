@@ -19,6 +19,7 @@
 
 #![deny(warnings)]
 
+pub mod contract;
 pub mod degeneracy;
 pub mod knowledge;
 pub mod migration;
@@ -30,6 +31,10 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
+pub use contract::{
+    CertifiedCommitReceipt, CertifiedRegistry, GateReviewer, HardGateEvidence, HardGateRecord,
+    HornOutcome, TransitionClaim, HARD_GATE_NAMES,
+};
 pub use degeneracy::{
     DegeneracyGate, DegeneracyGateConfig, DegeneracyReason, DegeneracyVerdict, QuantizationFormat,
 };
