@@ -1,6 +1,6 @@
 //! Zero-decode speculative KV-prefill (`POST /v1/chat/prefill`), single-flight interim coalescer,
 //! `DELETE /v1/chat/prefill/{session_id}`, and `/v1/chat/completions` `PrefillTelemetryLayer`.
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::convert::Infallible;
 use std::future::Future;
 use std::pin::Pin;
@@ -79,6 +79,13 @@ fn volatile_zero_vec<T: Copy + Default>(buf: &mut Vec<T>) {
     std::sync::atomic::compiler_fence(Ordering::SeqCst);
     buf.clear(); buf.shrink_to_fit();
 }
+fn volatile_zero_deque<T: Copy + Default>(buf: &mut VecDeque<T>) {
+    let z = T::default();
+    // SAFETY: Exclusively borrowed initialized elements.
+    for v in buf.iter_mut() { unsafe { std::ptr::write_volatile(v, z) }; }
+    std::sync::atomic::compiler_fence(Ordering::SeqCst);
+    buf.clear(); buf.shrink_to_fit();
+}
 fn volatile_zero_string(s: &mut String) {
     // SAFETY: ASCII NUL (0x00) preserves UTF-8 validity before immediate clear/shrink.
     unsafe { for b in s.as_bytes_mut() { std::ptr::write_volatile(b, 0u8); } }
@@ -135,7 +142,7 @@ impl InFlightGate {
 #[derive(Default)]
 struct SessionPrefillState {
     gate: Arc<InFlightGate>, model: String, cache_salt: String, last_prompt: String,
-    last_tokens: Vec<u32>, block_order: Vec<u64>, block_set: HashSet<u64>, last_fallback: SpeculativeCommitStats,
+    last_tokens: Vec<u32>, block_order: VecDeque<u64>, block_set: HashSet<u64>, last_fallback: SpeculativeCommitStats,
 }
 impl SessionPrefillState {
     fn count_cached(&self, hashes: &[u64]) -> usize {
@@ -146,9 +153,9 @@ impl SessionPrefillState {
         for &h in hashes {
             if self.block_set.insert(h) {
                 if self.block_order.len() >= MAX_RADIX_BLOCKS_PER_SESSION {
-                    let old = self.block_order.remove(0); self.block_set.remove(&old);
+                    if let Some(old) = self.block_order.pop_front() { self.block_set.remove(&old); }
                 }
-                self.block_order.push(h);
+                self.block_order.push_back(h);
             }
         }
         volatile_zero_string(&mut self.last_prompt); volatile_zero_vec(&mut self.last_tokens);
@@ -166,7 +173,7 @@ impl SessionPrefillState {
         self.gate.cancel_and_reset();
         volatile_zero_string(&mut self.model); volatile_zero_string(&mut self.cache_salt);
         volatile_zero_string(&mut self.last_prompt); volatile_zero_vec(&mut self.last_tokens);
-        volatile_zero_vec(&mut self.block_order);
+        volatile_zero_deque(&mut self.block_order);
         self.block_set.clear(); self.block_set.shrink_to_fit();
         self.last_fallback = SpeculativeCommitStats::default();
     }
@@ -202,20 +209,25 @@ impl SpeculativePrefillCoordinator {
     }
     fn touch_or_insert_gate(&self, sid: &str) -> Arc<InFlightGate> {
         if let Ok(m) = self.sessions.read() { if let Some(e) = m.get(sid) { return Arc::clone(&e.gate); } }
-        let mut m = self.sessions.write().expect("prefill sessions lock poisoned");
-        if let Some(idx) = m.get_index_of(sid) {
-            let last = m.len() - 1; if idx != last { m.move_index(idx, last); }
-            return Arc::clone(&m[last].gate);
-        }
-        while m.len() >= self.max_sessions {
-            if let Some((_, mut ev)) = m.shift_remove_index(0) {
-                ev.zeroize();
-                self.counters.evicted_sessions.fetch_add(1, Ordering::Relaxed);
-                self.counters.zeroized_sessions.fetch_add(1, Ordering::Relaxed);
+        let mut evicted = Vec::new();
+        let gate = {
+            let mut m = self.sessions.write().expect("prefill sessions lock poisoned");
+            if let Some(idx) = m.get_index_of(sid) {
+                let last = m.len() - 1; if idx != last { m.move_index(idx, last); }
+                return Arc::clone(&m[last].gate);
             }
-        }
-        let e = SessionPrefillState::default(); let g = Arc::clone(&e.gate);
-        m.insert(sid.to_owned(), e); g
+            while m.len() >= self.max_sessions {
+                if let Some((_, ev)) = m.shift_remove_index(0) {
+                    evicted.push(ev);
+                    self.counters.evicted_sessions.fetch_add(1, Ordering::Relaxed);
+                    self.counters.zeroized_sessions.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            let e = SessionPrefillState::default(); let g = Arc::clone(&e.gate);
+            m.insert(sid.to_owned(), e); g
+        };
+        for mut ev in evicted { ev.zeroize(); }
+        gate
     }
     fn reject(&self, sid: &str, interim_seq: u64, latest: u64, status: &str) -> SpeculativePrefillRejected {
         (if status == "stale_rejected" { &self.counters.stale_rejected } else { &self.counters.superseded_in_flight }).fetch_add(1, Ordering::Relaxed);
@@ -263,25 +275,30 @@ impl SpeculativePrefillCoordinator {
     }
 
     pub fn consume_for_commit(&self, sid: &str, commit_req: Option<&SpeculativePrefillRequest>) -> SpeculativeCommitStats {
+        let prepared = commit_req.map(|req| {
+            let (prompt, tokens) = format_and_tokenize_prompt(req, true);
+            let hashes = compute_kv_block_hashes(&req.model, req.cache_salt.as_deref(), &tokens);
+            (req, prompt, tokens, hashes)
+        });
         let mut m = self.sessions.write().expect("prefill sessions lock poisoned");
         let Some(idx) = m.get_index_of(sid) else {
-            let pt = commit_req.map(|r| format_and_tokenize_prompt(r, true).1.len()).unwrap_or(0);
+            drop(m);
+            let pt = prepared.map(|(_, _, tokens, _)| tokens.len()).unwrap_or(0);
             self.counters.commits_miss.fetch_add(1, Ordering::Relaxed);
             return SpeculativeCommitStats { speculative_hit: false, prompt_tokens: pt, cached_tokens: 0, delta_tokens: pt, kv_hit_ratio: 0.0 };
         };
         let last = m.len() - 1; if idx != last { m.move_index(idx, last); }
         let entry = &mut m[last];
         entry.gate.cancel_and_reset();
-        let stats = match commit_req {
-            Some(req) => {
-                let (prompt, tokens) = format_and_tokenize_prompt(req, true);
-                let hashes = compute_kv_block_hashes(&req.model, req.cache_salt.as_deref(), &tokens);
+        let stats = match prepared {
+            Some((req, prompt, tokens, hashes)) => {
                 let pt = tokens.len();
                 let (c, d, hr) = entry.commit_warmed(&req.model, req.cache_salt.as_deref(), prompt, tokens, &hashes);
                 SpeculativeCommitStats { speculative_hit: c > 0, prompt_tokens: pt, cached_tokens: c, delta_tokens: d, kv_hit_ratio: hr }
             }
             None => entry.last_fallback,
         };
+        drop(m);
         (if stats.speculative_hit { &self.counters.commits_hit } else { &self.counters.commits_miss }).fetch_add(1, Ordering::Relaxed);
         stats
     }
@@ -311,7 +328,7 @@ pub fn compute_kv_block_hashes(model: &str, cache_salt: Option<&str>, tokens: &[
     hashes
 }
 
-pub fn format_and_tokenize_prompt(req: &SpeculativePrefillRequest, add_gen_prompt: bool) -> (String, Vec<u32>) {
+fn format_prompt(req: &SpeculativePrefillRequest, add_gen_prompt: bool) -> String {
     let mut prompt = String::with_capacity(4096);
     match &req.messages {
         Either::Right(raw) => prompt.push_str(raw),
@@ -340,7 +357,13 @@ pub fn format_and_tokenize_prompt(req: &SpeculativePrefillRequest, add_gen_promp
             if add_gen_prompt { prompt.push_str("<|im_start|>assistant\n"); }
         }
     }
-    let toks = tokenize_deterministic(&prompt); (prompt, toks)
+    prompt
+}
+
+pub fn format_and_tokenize_prompt(req: &SpeculativePrefillRequest, add_gen_prompt: bool) -> (String, Vec<u32>) {
+    let prompt = format_prompt(req, add_gen_prompt);
+    let toks = tokenize_deterministic(&prompt);
+    (prompt, toks)
 }
 
 fn tokenize_deterministic(text: &str) -> Vec<u32> {
@@ -367,13 +390,13 @@ fn fnv1a_tok(piece: &[u8]) -> u32 {
 
 async fn tokenize_zero_decode(req: &SpeculativePrefillRequest, hanzo: Option<&Hanzo>, gate: &InFlightGate, g: u64) -> Option<(String, Vec<u32>)> {
     if !gate.is_current(g) { return None; }
-    let (prompt, fallback) = format_and_tokenize_prompt(req, false);
+    let prompt = format_prompt(req, false);
     let mid = (req.model != "default").then_some(req.model.as_str());
     if let Some(sender) = hanzo.filter(|e| e.engine_alive(mid).unwrap_or(false)).and_then(|e| e.get_sender(mid).ok()) {
         let text = match &req.messages {
             Either::Right(s) => Either::Right(s.clone()),
             Either::Left(msgs) => Either::Left(msgs.iter().map(|m| {
-                let mut map: IndexMap<String, EngineMessageContent> = IndexMap::new();
+                let mut map: IndexMap<String, EngineMessageContent> = IndexMap::with_capacity(2);
                 map.insert("role".into(), Either::Left(m.role.clone()));
                 map.insert("content".into(), Either::Left(m.content.as_ref().and_then(|c| c.to_text()).unwrap_or_default()));
                 map
@@ -389,7 +412,10 @@ async fn tokenize_zero_decode(req: &SpeculativePrefillRequest, hanzo: Option<&Ha
             if let Some(Ok(toks)) = live { return Some((prompt, toks)); }
         }
     }
-    gate.is_current(g).then_some((prompt, fallback))
+    gate.is_current(g).then(|| {
+        let fallback = tokenize_deterministic(&prompt);
+        (prompt, fallback)
+    })
 }
 
 #[derive(Clone, Default)]

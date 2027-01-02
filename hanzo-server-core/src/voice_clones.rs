@@ -8,6 +8,7 @@
 //! - `DELETE /v1/audio/voices/{id}`: volatile-zeroizes stored PCM/WAV bytes (`write_volatile` +
 //!   `SeqCst`) and removes the profile (plus zero-overwrite + unlink if backed by a directory).
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::f32::consts::{PI, TAU};
 use std::fs::OpenOptions;
@@ -139,6 +140,18 @@ fn volatile_zero_bytes(buf: &mut Vec<u8>) {
     buf.shrink_to_fit();
 }
 
+fn volatile_zero_string(s: &mut String) {
+    // SAFETY: Overwriting with ASCII NUL preserves UTF-8 validity before immediate clear.
+    unsafe {
+        for b in s.as_bytes_mut() {
+            std::ptr::write_volatile(b, 0u8);
+        }
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    s.clear();
+    s.shrink_to_fit();
+}
+
 fn secure_delete_file(path: &PathBuf) {
     if let Ok(meta) = std::fs::metadata(path) {
         let mut rem = meta.len() as usize;
@@ -155,9 +168,15 @@ fn secure_delete_file(path: &PathBuf) {
     }
 }
 
-struct StoredVoiceClone { summary: ClonedVoiceSummaryDto, wav_48k: Vec<u8>, wav_24k: Vec<u8> }
+struct StoredVoiceClone { summary: ClonedVoiceSummaryDto, wav_48k_b64: String, wav_24k_b64: String }
 impl StoredVoiceClone {
-    fn zeroize(&mut self) { volatile_zero_bytes(&mut self.wav_48k); volatile_zero_bytes(&mut self.wav_24k); }
+    fn zeroize(&mut self) { volatile_zero_string(&mut self.wav_48k_b64); volatile_zero_string(&mut self.wav_24k_b64); }
+    fn select_wav_b64(&self, model_hint: &str) -> (&str, u32) {
+        let low = model_hint.to_ascii_lowercase();
+        let want_48k = low.contains("luxtts") || low.contains("lux-tts") || low.contains("lux_tts") || low.contains("48k")
+            || (low == "default" && self.summary.preferred_backend.as_deref() == Some("luxtts"));
+        if want_48k { (&self.wav_48k_b64, LUXTTS_SAMPLE_RATE) } else { (&self.wav_24k_b64, QWEN3_TTS_SAMPLE_RATE) }
+    }
 }
 impl Drop for StoredVoiceClone { fn drop(&mut self) { self.zeroize(); } }
 
@@ -226,8 +245,12 @@ impl VoiceCloneRegistry {
             std::fs::write(dir.join(format!("{id}.24k.wav")), &wav_24k).map_err(|e| format!("Persist 24k WAV: {e}"))?;
             if let Ok(meta) = serde_json::to_vec_pretty(&summary) { let _ = std::fs::write(dir.join(format!("{id}.json")), meta); }
         }
+        let wav_48k_b64 = BASE64_STD.encode(&wav_48k);
+        let wav_24k_b64 = BASE64_STD.encode(&wav_24k);
+        volatile_zero_bytes(&mut wav_48k);
+        volatile_zero_bytes(&mut wav_24k);
         self.clones.write().map_err(|_| "Voice clone registry lock poisoned".to_string())?
-            .insert(id, StoredVoiceClone { summary, wav_48k, wav_24k });
+            .insert(id, StoredVoiceClone { summary, wav_48k_b64, wav_24k_b64 });
         Ok(CloneVoiceResponse { profile, prep_latency_ms })
     }
 
@@ -261,11 +284,28 @@ impl VoiceCloneRegistry {
     pub fn resolve_reference_wav_base64(&self, id: &str, model_hint: &str) -> Option<(String, u32)> {
         let guard = self.clones.read().ok()?;
         let entry = guard.get(id)?;
-        let low = model_hint.to_ascii_lowercase();
-        let want_48k = low.contains("luxtts") || low.contains("lux-tts") || low.contains("lux_tts") || low.contains("48k")
-            || (low == "default" && entry.summary.preferred_backend.as_deref() == Some("luxtts"));
-        let (wav, sr) = if want_48k { (&entry.wav_48k, LUXTTS_SAMPLE_RATE) } else { (&entry.wav_24k, QWEN3_TTS_SAMPLE_RATE) };
-        Some((BASE64_STD.encode(wav), sr))
+        let (b64, sr) = entry.select_wav_b64(model_hint);
+        Some((b64.to_owned(), sr))
+    }
+
+    fn resolve_clone_single_lock<F, T>(
+        &self,
+        id: &str,
+        choose: F,
+    ) -> Result<(T, Option<String>, u32), String>
+    where
+        F: FnOnce(Option<&str>) -> (T, String, bool),
+    {
+        let guard = self
+            .clones
+            .read()
+            .map_err(|_| "Voice clone registry lock poisoned".to_string())?;
+        let entry = guard
+            .get(id)
+            .ok_or_else(|| format!("Unknown voice clone id `{id}`."))?;
+        let (meta, model_hint, need_b64) = choose(entry.summary.preferred_backend.as_deref());
+        let (b64, sr) = entry.select_wav_b64(&model_hint);
+        Ok((meta, need_b64.then(|| b64.to_owned()), sr))
     }
 }
 
@@ -370,51 +410,52 @@ pub fn resolve_speech_voice_clone_with_models(
     if clone_id.is_none() && !has_ref_audio {
         return Ok(None);
     }
-    let preferred = if let Some(ref cid) = clone_id {
+    let orig_model = req.model.trim().to_owned();
+    let compute_model = |preferred: Option<&str>| -> (String, Option<String>) {
+        if is_non_cloning_tts_model(&orig_model) {
+            let effective = select_clone_capable_tts_model(preferred, loaded_models);
+            let from = Some(if orig_model.is_empty() { "auto".into() } else { orig_model.clone() });
+            (effective, from)
+        } else if orig_model.eq_ignore_ascii_case("default") {
+            let loaded_clone = loaded_models.iter().any(|m| is_clone_capable_tts_model(m));
+            let loaded_non_clone = loaded_models.iter().find(|m| is_non_cloning_tts_model(m));
+            if loaded_clone || loaded_non_clone.is_some() {
+                let effective = select_clone_capable_tts_model(preferred, loaded_models);
+                let from = loaded_non_clone.filter(|_| !loaded_clone).cloned();
+                (effective, from)
+            } else {
+                (orig_model.clone(), None)
+            }
+        } else {
+            (orig_model.clone(), None)
+        }
+    };
+
+    let (upgraded_from, sample_rate_hz) = if let Some(ref cid) = clone_id {
         if cid.is_empty() {
             return Err("Empty voice clone id in `voice: \"clone:...\"`.".into());
         }
-        if !registry.contains(cid) {
-            return Err(format!("Unknown voice clone id `{cid}`."));
-        }
-        registry.preferred_backend(cid)
-    } else {
-        None
-    };
-
-    let orig_model = req.model.trim().to_owned();
-    let mut upgraded_from = None;
-    if is_non_cloning_tts_model(&orig_model) {
-        let effective = select_clone_capable_tts_model(preferred.as_deref(), loaded_models);
-        upgraded_from = Some(if orig_model.is_empty() { "auto".into() } else { orig_model });
+        let ((effective, upgraded_from), b64_opt, sr) =
+            registry.resolve_clone_single_lock(cid, |preferred| {
+                let (effective, upgraded_from) = compute_model(preferred);
+                let hint = effective.clone();
+                ((effective, upgraded_from), hint, !has_ref_audio)
+            })?;
         req.model = effective;
-    } else if orig_model.eq_ignore_ascii_case("default") {
-        let loaded_clone = loaded_models.iter().any(|m| is_clone_capable_tts_model(m));
-        let loaded_non_clone = loaded_models.iter().find(|m| is_non_cloning_tts_model(m));
-        if loaded_clone || loaded_non_clone.is_some() {
-            let effective = select_clone_capable_tts_model(preferred.as_deref(), loaded_models);
-            if let Some(non_clone) = loaded_non_clone {
-                if !loaded_clone {
-                    upgraded_from = Some(non_clone.clone());
-                }
-            }
-            req.model = effective;
-        }
-    }
-
-    let sample_rate_hz = if let Some(ref cid) = clone_id {
-        let (b64_wav, sr) = registry
-            .resolve_reference_wav_base64(cid, &req.model)
-            .ok_or_else(|| format!("Unknown voice clone id `{cid}`."))?;
-        if !has_ref_audio {
+        if let Some(b64_wav) = b64_opt {
             req.reference_audio = Some(b64_wav);
         }
         req.voice = None;
-        sr
-    } else if req.model.to_ascii_lowercase().contains("lux") {
-        LUXTTS_SAMPLE_RATE
+        (upgraded_from, sr)
     } else {
-        QWEN3_TTS_SAMPLE_RATE
+        let (effective, upgraded_from) = compute_model(None);
+        req.model = effective;
+        let sr = if req.model.to_ascii_lowercase().contains("lux") {
+            LUXTTS_SAMPLE_RATE
+        } else {
+            QWEN3_TTS_SAMPLE_RATE
+        };
+        (upgraded_from, sr)
     };
 
     Ok(Some(ResolvedVoiceClone {
@@ -447,21 +488,25 @@ pub fn resolve_realtime_voice_clone(
     if clone_id.is_empty() {
         return Err("Empty voice clone id in `voice: \"clone:...\"`.".into());
     }
-    if !registry.contains(clone_id) {
-        return Err(format!("Unknown voice clone id `{clone_id}`."));
-    }
-    let preferred = registry.preferred_backend(clone_id);
     let cur = current_tts_model.unwrap_or("kokoro").trim();
-    let (effective_model, upgraded_from) = if is_non_cloning_tts_model(cur) || cur.eq_ignore_ascii_case("default") {
-        let eff = select_clone_capable_tts_model(preferred.as_deref(), loaded_models);
-        let from = if cur.is_empty() { Some("kokoro".into()) } else { Some(cur.to_owned()) };
-        (eff, from)
-    } else {
-        (cur.to_owned(), None)
-    };
-    let (b64_wav, sr) = registry
-        .resolve_reference_wav_base64(clone_id, &effective_model)
-        .ok_or_else(|| format!("Unknown voice clone id `{clone_id}`."))?;
+    let ((effective_model, upgraded_from), b64_opt, sr) =
+        registry.resolve_clone_single_lock(clone_id, |preferred| {
+            let (effective_model, upgraded_from) =
+                if is_non_cloning_tts_model(cur) || cur.eq_ignore_ascii_case("default") {
+                    let eff = select_clone_capable_tts_model(preferred, loaded_models);
+                    let from = if cur.is_empty() {
+                        Some("kokoro".into())
+                    } else {
+                        Some(cur.to_owned())
+                    };
+                    (eff, from)
+                } else {
+                    (cur.to_owned(), None)
+                };
+            let hint = effective_model.clone();
+            ((effective_model, upgraded_from), hint, true)
+        })?;
+    let b64_wav = b64_opt.ok_or_else(|| format!("Unknown voice clone id `{clone_id}`."))?;
     Ok(Some((
         ResolvedVoiceClone {
             effective_model,
@@ -561,8 +606,15 @@ fn strip_data_url(raw: &str) -> &str {
 }
 
 fn pcm16_bytes_to_mono_f32(data: &[u8], ch: usize) -> Vec<f32> {
+    if ch == 1 {
+        return data
+            .chunks_exact(2)
+            .map(|s| pcm16_sample_to_f32(i16::from_le_bytes([s[0], s[1]])))
+            .collect();
+    }
+    let inv_ch = 1.0 / ch as f32;
     data.chunks_exact(ch * 2).map(|fr| {
-        fr.chunks_exact(2).map(|s| pcm16_sample_to_f32(i16::from_le_bytes([s[0], s[1]]))).sum::<f32>() / ch as f32
+        fr.chunks_exact(2).map(|s| pcm16_sample_to_f32(i16::from_le_bytes([s[0], s[1]]))).sum::<f32>() * inv_ch
     }).collect()
 }
 
@@ -629,8 +681,8 @@ fn strip_silence_and_estimate_snr(samples: &[f32], sr: u32) -> Result<(Vec<f32>,
     }
     let sig_rms = (sig_sq / sig_n.max(1) as f64).sqrt() as f32;
     let noise_rms = if quiet.len() >= 3 {
-        quiet.sort_by(|a, b| a.total_cmp(b));
-        quiet[quiet.len() / 2]
+        let mid = quiet.len() / 2;
+        *quiet.select_nth_unstable_by(mid, |a, b| a.total_cmp(b)).1
     } else if out.len() >= 4 {
         let d3: f64 = out.windows(4).map(|w| { let d = f64::from(w[3]) - 3.0 * f64::from(w[2]) + 3.0 * f64::from(w[1]) - f64::from(w[0]); d * d }).sum();
         (d3 / ((out.len() - 3) as f64 * 20.0)).sqrt() as f32
@@ -654,9 +706,15 @@ fn resample_studio(samples: &[f32], from_sr: u32, to_sr: u32) -> Vec<f32> {
             -0.03125 * (at(ci - 3) + at(ci + 3)) + 0.28125 * (at(ci - 1) + at(ci + 1)) + 0.5 * at(ci)
         }).collect();
     }
-    let src: Vec<f32> = if to_sr < from_sr {
-        (0..samples.len()).map(|i| 0.25 * samples[i.saturating_sub(1)] + 0.5 * samples[i] + 0.25 * samples[(i + 1).min(samples.len() - 1)]).collect()
-    } else { samples.to_vec() };
+    let src: Cow<'_, [f32]> = if to_sr < from_sr {
+        Cow::Owned(
+            (0..samples.len())
+                .map(|i| 0.25 * samples[i.saturating_sub(1)] + 0.5 * samples[i] + 0.25 * samples[(i + 1).min(samples.len() - 1)])
+                .collect(),
+        )
+    } else {
+        Cow::Borrowed(samples)
+    };
     let out_len = ((src.len() as f64) * f64::from(to_sr) / f64::from(from_sr)).round().max(1.0) as usize;
     let (step, last) = (f64::from(from_sr) / f64::from(to_sr), (src.len() - 1) as isize);
     (0..out_len).map(|i| {
@@ -707,28 +765,48 @@ fn estimate_f0_yin_24k(pcm_24k: &[f32]) -> f32 {
     f0s[f0s.len() / 2]
 }
 
-fn goertzel_power(frame: &[f32; 256], freq_hz: f32, sr: f32) -> f32 {
-    let c = 2.0 * (TAU * freq_hz / sr).cos();
+struct Mel12Tables {
+    hann: [f32; 256],
+    goertzel_c: [[f32; 3]; 12],
+}
+
+fn mel12_tables_24k() -> &'static Mel12Tables {
+    static TABLES: OnceLock<Mel12Tables> = OnceLock::new();
+    TABLES.get_or_init(|| {
+        let hz_mel = |f: f32| 2595.0 * (1.0 + f / 700.0).log10();
+        let mel_hz = |m: f32| 700.0 * (10.0f32.powf(m / 2595.0) - 1.0);
+        let (m0, m1) = (hz_mel(80.0), hz_mel(8_000.0));
+        let edges: [f32; 14] = std::array::from_fn(|i| mel_hz(m0 + (m1 - m0) * (i as f32) / 13.0));
+        let hann = std::array::from_fn(|k| 0.5 * (1.0 - (2.0 * PI * k as f32 / 256.0).cos()));
+        let coeff = |freq_hz: f32| 2.0 * (TAU * freq_hz / 24_000.0).cos();
+        let goertzel_c = std::array::from_fn(|b| {
+            let (fl, fc, fh) = (0.5 * (edges[b] + edges[b + 1]), edges[b + 1], 0.5 * (edges[b + 1] + edges[b + 2]));
+            [coeff(fl), coeff(fc), coeff(fh)]
+        });
+        Mel12Tables { hann, goertzel_c }
+    })
+}
+
+fn goertzel_power_coeff(frame: &[f32; 256], c: f32) -> f32 {
     let (mut s1, mut s2) = (0.0f32, 0.0f32);
     for &x in frame { let s0 = x + c * s1 - s2; s2 = s1; s1 = s0; }
     (s1 * s1 + s2 * s2 - c * s1 * s2).max(0.0)
 }
 
 fn compute_mel12_signature_24k(pcm_24k: &[f32]) -> [f32; 12] {
-    let hz_mel = |f: f32| 2595.0 * (1.0 + f / 700.0).log10();
-    let mel_hz = |m: f32| 700.0 * (10.0f32.powf(m / 2595.0) - 1.0);
-    let (m0, m1) = (hz_mel(80.0), hz_mel(8_000.0));
-    let edges: [f32; 14] = std::array::from_fn(|i| mel_hz(m0 + (m1 - m0) * (i as f32) / 13.0));
     let mut sig = [0.0f32; 12];
     if pcm_24k.len() < 256 { return sig; }
+    let tables = mel12_tables_24k();
     let (span, frames, mut win) = (pcm_24k.len() - 256, 16usize, [0.0f32; 256]);
+    let inv_frames = 1.0 / frames as f32;
     for fi in 0..frames {
         let start = (span * fi) / (frames - 1);
-        for k in 0..256 { win[k] = pcm_24k[start + k] * 0.5 * (1.0 - (2.0 * PI * k as f32 / 256.0).cos()); }
+        let slice = &pcm_24k[start..start + 256];
+        for k in 0..256 { win[k] = slice[k] * tables.hann[k]; }
         for b in 0..12 {
-            let (fl, fc, fh) = (0.5 * (edges[b] + edges[b + 1]), edges[b + 1], 0.5 * (edges[b + 1] + edges[b + 2]));
-            let e = 0.5 * goertzel_power(&win, fl, 24_000.0) + goertzel_power(&win, fc, 24_000.0) + 0.5 * goertzel_power(&win, fh, 24_000.0);
-            sig[b] += (e + 1e-8).ln() / frames as f32;
+            let [cl, cc, ch] = tables.goertzel_c[b];
+            let e = 0.5 * goertzel_power_coeff(&win, cl) + goertzel_power_coeff(&win, cc) + 0.5 * goertzel_power_coeff(&win, ch);
+            sig[b] += (e + 1e-8).ln() * inv_frames;
         }
     }
     sig

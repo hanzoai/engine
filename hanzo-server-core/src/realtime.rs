@@ -21,12 +21,11 @@ use axum::{
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use futures::{SinkExt, StreamExt};
+#[cfg(test)]
+use hanzo_engine::f32_to_pcm16_le;
 use hanzo_engine::{
-    detect_native_duplex_family, f32_to_pcm16_le, pcm16_le_to_f32, resample_audio,
-    resolve_cascaded_models,
-    speech_models::duplex::{
-        stream_chat_reply, transcribe_pcm, DEFAULT_SAMPLE_RATE_IN,
-    },
+    detect_native_duplex_family, resample_audio, resolve_cascaded_models,
+    speech_models::duplex::{stream_chat_reply, transcribe_pcm, DEFAULT_SAMPLE_RATE_IN},
     AudioInput, CascadedDuplexSession, DuplexAction, DuplexConfig, DuplexSessionFactory,
     FullDuplexSession,
 };
@@ -97,6 +96,30 @@ fn next_id(prefix: &str) -> String {
     format!("{prefix}_{}", Uuid::new_v4().simple())
 }
 
+fn pcm16_le_into_f32(bytes: &[u8], out: &mut Vec<f32>) {
+    out.clear();
+    out.reserve(bytes.len() / 2);
+    for chunk in bytes.chunks_exact(2) {
+        let sample = i16::from_le_bytes([chunk[0], chunk[1]]);
+        out.push(f32::from(sample) / 32768.0);
+    }
+}
+
+#[allow(clippy::cast_possible_truncation)]
+fn f32_into_pcm16_le(samples: &[f32], out: &mut Vec<u8>) {
+    out.clear();
+    out.reserve(samples.len() * 2);
+    for &sample in samples {
+        let clamped = sample.clamp(-1.0, 1.0);
+        let scaled = (clamped * 32767.0).round() as i16;
+        out.extend_from_slice(&scaled.to_le_bytes());
+    }
+}
+
+fn voice_requests_clone(voice: Option<&str>) -> bool {
+    voice.is_some_and(|v| v.trim().starts_with("clone:"))
+}
+
 enum SessionBackend {
     Native(Box<dyn FullDuplexSession>),
     Cascaded(CascadedDuplexSession),
@@ -165,6 +188,9 @@ struct RealtimeConnectionState {
     current_item_id: String,
     pending_text: Option<String>,
     active_response: Option<ActiveResponse>,
+    audio_b64_scratch: Vec<u8>,
+    audio_f32_scratch: Vec<f32>,
+    pcm_out_scratch: Vec<u8>,
     out_tx: mpsc::Sender<ServerEvent>,
 }
 
@@ -177,10 +203,14 @@ impl RealtimeConnectionState {
         out_tx: mpsc::Sender<ServerEvent>,
     ) -> Self {
         let mut ext = RealtimeExtendedState::default();
-        let loaded = engine
-            .as_ref()
-            .and_then(|e| e.list_models().ok())
-            .unwrap_or_default();
+        let loaded = if voice_requests_clone(initial_cfg.voice.as_deref()) {
+            engine
+                .as_ref()
+                .and_then(|e| e.list_models().ok())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let _ = ext.sync_voice_clone(&mut initial_cfg, &services.voice_clones, &loaded);
         let backend = match registry.create_native(&initial_cfg) {
             Some(native) => SessionBackend::Native(native),
@@ -197,6 +227,9 @@ impl RealtimeConnectionState {
             current_item_id: next_id("item"),
             pending_text: None,
             active_response: None,
+            audio_b64_scratch: Vec::new(),
+            audio_f32_scratch: Vec::new(),
+            pcm_out_scratch: Vec::new(),
             out_tx,
         }
     }
@@ -214,10 +247,10 @@ impl RealtimeConnectionState {
         obj
     }
 
-    fn history_snapshot(&self) -> Vec<(String, String)> {
+    fn history_slice(&self) -> &[(String, String)] {
         match &self.backend {
-            SessionBackend::Cascaded(c) => c.conversation_history().to_vec(),
-            SessionBackend::Native(_) => Vec::new(),
+            SessionBackend::Cascaded(c) => c.conversation_history(),
+            SessionBackend::Native(_) => &[],
         }
     }
 
@@ -309,7 +342,7 @@ impl RealtimeConnectionState {
                         let req = self.ext.build_prefill_request(
                             &self.session_id,
                             self.backend.config(),
-                            &self.history_snapshot(),
+                            self.history_slice(),
                             &self.ext.last_interim_text,
                             None,
                         );
@@ -334,7 +367,7 @@ impl RealtimeConnectionState {
                         let req = self.ext.build_prefill_request(
                             &self.session_id,
                             self.backend.config(),
-                            &self.history_snapshot(),
+                            self.history_slice(),
                             &text,
                             Some(self.ext.interim_seq),
                         );
@@ -419,13 +452,15 @@ impl RealtimeConnectionState {
                         .await;
                     }
                     if !pcm24k.is_empty() {
+                        f32_into_pcm16_le(&pcm24k, &mut self.pcm_out_scratch);
+                        let delta = STANDARD.encode(&self.pcm_out_scratch);
                         self.emit(ServerEvent::ResponseAudioDelta {
                             event_id: next_id("evt"),
                             response_id,
                             item_id,
                             output_index: 0,
                             content_index: 0,
-                            delta: STANDARD.encode(f32_to_pcm16_le(&pcm24k)),
+                            delta,
                         })
                         .await;
                     }
@@ -454,13 +489,13 @@ impl RealtimeConnectionState {
         if raw_pcm16_le.len() < 2 {
             return;
         }
-        let samples = pcm16_le_to_f32(&raw_pcm16_le[..raw_pcm16_le.len() & !1]);
+        pcm16_le_into_f32(raw_pcm16_le, &mut self.audio_f32_scratch);
         let sr_in = self.backend.config().sample_rate_in;
         let resampled;
         let pcm16k: &[f32] = if sr_in == DEFAULT_SAMPLE_RATE_IN {
-            &samples
+            &self.audio_f32_scratch
         } else {
-            match resample_audio(&samples, sr_in, DEFAULT_SAMPLE_RATE_IN) {
+            match resample_audio(&self.audio_f32_scratch, sr_in, DEFAULT_SAMPLE_RATE_IN) {
                 Ok(p) => {
                     resampled = p;
                     &resampled
@@ -621,11 +656,14 @@ impl RealtimeConnectionState {
                     self.ext.tools = tools.clone();
                 }
                 apply_session_update(&mut cfg, &mut self.modalities, session);
-                let loaded = self
-                    .engine
-                    .as_ref()
-                    .and_then(|e| e.list_models().ok())
-                    .unwrap_or_default();
+                let loaded = if voice_requests_clone(cfg.voice.as_deref()) {
+                    self.engine
+                        .as_ref()
+                        .and_then(|e| e.list_models().ok())
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
                 if let Err(msg) =
                     self.ext
                         .sync_voice_clone(&mut cfg, &self.services.voice_clones, &loaded)
@@ -648,14 +686,18 @@ impl RealtimeConnectionState {
                 })
                 .await;
             }
-            ClientEvent::InputAudioBufferAppend { audio, .. } => match STANDARD.decode(audio.trim())
-            {
-                Ok(bytes) => self.handle_audio_bytes(&bytes).await,
-                Err(e) => {
-                    self.emit_error("invalid_audio", format!("invalid base64 PCM16: {e}"))
-                        .await;
+            ClientEvent::InputAudioBufferAppend { audio, .. } => {
+                let mut b64_buf = std::mem::take(&mut self.audio_b64_scratch);
+                b64_buf.clear();
+                match STANDARD.decode_vec(audio.trim(), &mut b64_buf) {
+                    Ok(()) => self.handle_audio_bytes(&b64_buf).await,
+                    Err(e) => {
+                        self.emit_error("invalid_audio", format!("invalid base64 PCM16: {e}"))
+                            .await;
+                    }
                 }
-            },
+                self.audio_b64_scratch = b64_buf;
+            }
             ClientEvent::InputAudioBufferCommit { .. } => match self.backend.commit_turn() {
                 Ok(actions) => {
                     let _ = self.handle_actions(actions, false).await;
@@ -719,7 +761,7 @@ async fn run_cascaded_response_task(
     engine: SharedState,
     cfg: DuplexConfig,
     history: Vec<(String, String)>,
-    audio: Vec<f32>,
+    mut audio: Vec<f32>,
     text_input: Option<String>,
     response_id: String,
     item_id: String,
@@ -735,7 +777,12 @@ async fn run_cascaded_response_task(
 
     if transcript.is_empty() && !audio.is_empty() {
         if let Some(ref asr_id) = models.asr_model {
-            match transcribe_pcm(&engine, asr_id, audio.clone(), DEFAULT_SAMPLE_RATE_IN).await {
+            let asr_audio = if models.llm_is_multimodal {
+                audio.clone()
+            } else {
+                std::mem::take(&mut audio)
+            };
+            match transcribe_pcm(&engine, asr_id, asr_audio, DEFAULT_SAMPLE_RATE_IN).await {
                 Ok(text) => {
                     transcript = text;
                     if !transcript.is_empty() {
@@ -823,6 +870,7 @@ async fn run_cascaded_response_task(
 
     if want_audio && !reply_text.is_empty() {
         let (tx_audio, rid, iid) = (out_tx.clone(), response_id.clone(), item_id.clone());
+        let mut pcm_out_scratch = Vec::new();
         if let Err(e) = dispatch_realtime_tts_stream(
             &engine,
             models.tts_model.as_deref(),
@@ -833,13 +881,14 @@ async fn run_cascaded_response_task(
             &cfg,
             &cancel,
             |pcm24k| {
+                f32_into_pcm16_le(&pcm24k, &mut pcm_out_scratch);
                 let _ = tx_audio.try_send(ServerEvent::ResponseAudioDelta {
                     event_id: next_id("evt"),
                     response_id: rid.clone(),
                     item_id: iid.clone(),
                     output_index: 0,
                     content_index: 0,
-                    delta: STANDARD.encode(f32_to_pcm16_le(&pcm24k)),
+                    delta: STANDARD.encode(&pcm_out_scratch),
                 });
                 Ok(())
             },

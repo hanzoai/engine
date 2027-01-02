@@ -5,6 +5,7 @@
 //! - Zero-decode speculative KV-prefill warming on interim transcripts before `speech_stopped`.
 //! - OpenAI Realtime function-calling argument extraction & clone-capable TTS streaming.
 
+use std::borrow::Cow;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -138,6 +139,17 @@ impl RealtimeExtendedState {
             s.shrink_to_fit();
         }
         self.reference_audio = None;
+        if !self.last_interim_text.is_empty() {
+            // SAFETY: Overwriting with ASCII NUL preserves UTF-8 validity before immediate clear.
+            unsafe {
+                for b in self.last_interim_text.as_bytes_mut() {
+                    std::ptr::write_volatile(b, 0u8);
+                }
+            }
+            std::sync::atomic::compiler_fence(Ordering::SeqCst);
+            self.last_interim_text.clear();
+            self.last_interim_text.shrink_to_fit();
+        }
         if self.vision_active {
             let _ = services.delta_sessions.close_session(session_id);
             self.vision_active = false;
@@ -252,9 +264,16 @@ pub fn encode_realtime_video_frame(
     }
     let stride = VIDEO_MERGE_UNIT * VIDEO_PATCH_DIM;
     let total_elems = VIDEO_NUM_TILES * stride;
-    let mut pixels = match (&ext.last_video_pixels, dirty_patches) {
-        (Some(prev), Some(dirty)) if prev.len() == total_elems => {
-            let mut next = prev.clone();
+    let has_valid_prev =
+        ext.vision_active && ext.last_video_pixels.as_ref().is_some_and(|p| p.len() == total_elems);
+    let pixels = ext
+        .last_video_pixels
+        .get_or_insert_with(|| vec![0.0f32; total_elems]);
+    if pixels.len() != total_elems {
+        pixels.resize(total_elems, 0.0f32);
+    }
+    match (has_valid_prev, dirty_patches) {
+        (true, Some(dirty)) => {
             let salt = image_base64.map(fnv1a_bytes).unwrap_or(0x5A17_0001u64);
             for &patch_idx in dirty {
                 let tile = (patch_idx as usize) % VIDEO_NUM_TILES;
@@ -262,34 +281,36 @@ pub fn encode_realtime_video_frame(
                 for k in 0..stride {
                     let h = salt.wrapping_add((tile as u64) * 31 + (k as u64) * 17);
                     let delta = 0.35 + ((h % 199) as f32 / 199.0) * 0.45;
-                    next[base + k] = if next[base + k] > 0.0 { -delta } else { delta };
+                    pixels[base + k] = if pixels[base + k] > 0.0 { -delta } else { delta };
                 }
             }
-            next
         }
         _ => {
-            let raw_bytes = image_base64
-                .and_then(|s| STANDARD.decode(s.trim()).ok())
-                .unwrap_or_else(|| image_base64.unwrap_or("empty").as_bytes().to_vec());
-            let seed = fnv1a_bytes(&String::from_utf8_lossy(&raw_bytes));
-            let mut buf = vec![0.0f32; total_elems];
+            let raw_bytes: Cow<'_, [u8]> = match image_base64 {
+                Some(s) => match STANDARD.decode(s.trim()) {
+                    Ok(decoded) => Cow::Owned(decoded),
+                    Err(_) => Cow::Borrowed(s.as_bytes()),
+                },
+                None => Cow::Borrowed(b"empty"),
+            };
+            const EMPTY_SEED: u64 = 0xcbf2_9ce4_8422_2325u64;
             for tile in 0..VIDEO_NUM_TILES {
                 let b = if raw_bytes.is_empty() {
-                    ((seed.wrapping_add(tile as u64 * 13) % 251) as f32) / 251.0
+                    ((EMPTY_SEED.wrapping_add(tile as u64 * 13) % 251) as f32) / 251.0
                 } else {
                     f32::from(raw_bytes[tile % raw_bytes.len()]) / 255.0
                 };
+                let base = tile * stride;
                 for k in 0..stride {
-                    buf[tile * stride + k] = (b - 0.5) * 0.8 + ((k as f32) * 0.01);
+                    pixels[base + k] = (b - 0.5) * 0.8 + ((k as f32) * 0.01);
                 }
             }
-            buf
         }
-    };
+    }
 
     let dev = Device::Cpu;
     let grid = Tensor::new(&[[1u32, (VIDEO_MERGED_H * 2) as u32, (VIDEO_MERGED_W * 2) as u32]], &dev)?;
-    let pv = Tensor::from_vec(pixels.clone(), (VIDEO_NUM_TILES * VIDEO_MERGE_UNIT, VIDEO_PATCH_DIM), &dev)?;
+    let pv = Tensor::from_slice(pixels.as_slice(), (VIDEO_NUM_TILES * VIDEO_MERGE_UNIT, VIDEO_PATCH_DIM), &dev)?;
     let (_, _, telemetry) = registry.encode_frame(session_id, |cache: &mut DeltaPatchCache| {
         let t0 = Instant::now();
         let res: hanzo_ml::Result<(Tensor, DeltaStepStats)> = match cache.plan_frame(&pv, &grid)? {
@@ -308,7 +329,6 @@ pub fn encode_realtime_video_frame(
         res
     })?;
     ext.vision_active = true;
-    ext.last_video_pixels = Some(std::mem::take(&mut pixels));
     Ok(telemetry)
 }
 
@@ -360,7 +380,11 @@ where
     if text.trim().is_empty() {
         return Ok(());
     }
-    let loaded = engine.list_models().unwrap_or_default();
+    let loaded = if voice_cloned {
+        engine.list_models().unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let Some(tts_id) = pick_realtime_tts_model(default_tts, preferred_tts, voice_cloned, &loaded) else {
         return Ok(());
     };
@@ -431,12 +455,12 @@ where
         }
         match resp {
             Response::SpeechChunk { pcm, rate, is_final, .. } => {
-                let pcm24 = if rate == DEFAULT_SAMPLE_RATE_OUT as usize { pcm.to_vec() } else { resample_linear(&pcm, rate as u32, DEFAULT_SAMPLE_RATE_OUT) };
+                let pcm24 = if rate == DEFAULT_SAMPLE_RATE_OUT as usize { Arc::unwrap_or_clone(pcm) } else { resample_linear(&pcm, rate as u32, DEFAULT_SAMPLE_RATE_OUT) };
                 if !pcm24.is_empty() { on_pcm(pcm24)?; }
                 if is_final { break; }
             }
             Response::Speech { pcm, rate, .. } => {
-                let pcm24 = if rate == DEFAULT_SAMPLE_RATE_OUT as usize { pcm.to_vec() } else { resample_linear(&pcm, rate as u32, DEFAULT_SAMPLE_RATE_OUT) };
+                let pcm24 = if rate == DEFAULT_SAMPLE_RATE_OUT as usize { Arc::unwrap_or_clone(pcm) } else { resample_linear(&pcm, rate as u32, DEFAULT_SAMPLE_RATE_OUT) };
                 if !pcm24.is_empty() { on_pcm(pcm24)?; }
                 break;
             }
