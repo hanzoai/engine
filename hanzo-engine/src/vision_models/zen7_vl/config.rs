@@ -211,6 +211,7 @@ impl Zen7VLConfig {
             quantization: self.quantization.clone(),
             zen7_loop: self.zen7_loop.clone(),
             zen8_growth: self.zen8_growth.clone(),
+            shared_global_kv: self.text_config.shared_global_kv,
         }
     }
 

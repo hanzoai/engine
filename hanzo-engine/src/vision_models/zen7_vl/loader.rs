@@ -221,7 +221,15 @@ impl DeviceMappedModelLoader for Zen7VLLoader {
             v_head_dim: t.head_dim,
             kv_cache_layout: crate::paged_attention::KvCacheLayout::Standard,
         };
-        Ok(Box::new(KvLayers::new(meta, attention_layers)))
+        let kv = KvLayers::new(meta, attention_layers);
+        if let Some(plan) = t.shared_global_kv_plan(cfg.text_config.shared_global_kv)? {
+            Ok(Box::new(kv.with_shared_global_donor(
+                plan.donor_layer(),
+                plan.share_qsa_index(),
+            )))
+        } else {
+            Ok(Box::new(kv))
+        }
     }
 
     fn non_mapped_sub_models(&self) -> Option<Vec<NonMappedSubModel>> {

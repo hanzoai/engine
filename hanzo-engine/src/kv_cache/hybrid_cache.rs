@@ -822,6 +822,12 @@ pub struct HybridCacheConfig {
     /// Optional recurrent-layer index from which layer pools are allocated lazily (`0` device
     /// bytes until first actual forward/restore). Side pools (e.g. n-gram) remain eager.
     pub lazy_recurrent_from: Option<usize>,
+    /// Optional Zen 8 Koku (HIP-1657) shared global KV setting `(donor_layer, local_window)`.
+    /// When `Some((donor, window))`, only `donor` allocates `KvCache::Normal`; all other
+    /// full-attention layers hold `KvCache::Shared { owner: donor }` in `caches` (so prefix
+    /// caching skips duplicates cleanly) plus a bounded `KvCache::Rotating(window)` in
+    /// [`HybridCache::shared_local_scratchpads`]. Recurrent GDN pools remain untouched.
+    pub shared_global_kv: Option<(usize, usize)>,
 }
 
 impl HybridCacheConfig {
@@ -841,6 +847,7 @@ impl HybridCacheConfig {
             max_seq_len,
             side_kv: 0,
             lazy_recurrent_from: None,
+            shared_global_kv: None,
         }
     }
 }
@@ -875,14 +882,56 @@ pub struct HybridCache {
     /// Where a looped model keeps the banks of passes `p >= 1`: the stock layer the span starts
     /// at, the layers it spans and the stock layer count, when the model has a loop.
     loop_banks: Option<(usize, usize, usize)>,
+    /// Bounded rotating local KV scratchpads for Zen 8 Koku (HIP-1657) consumer full-attention
+    /// layers in eager mode (`Some(KvCache::Rotating)` on consumers, `None` on donor/recurrent
+    /// layers; empty when `shared_global_kv` is disabled).
+    pub shared_local_scratchpads: Vec<Option<KvCache>>,
+    /// Per-slot pooled bounded rotating local KV scratchpads for Zen 8 Koku (HIP-1657) consumer
+    /// full-attention layers on the PagedAttention continuous-batching path
+    /// (`layer -> (recurrent_state_slot -> KvCache::Rotating)`).
+    /// Keyed by each sequence's `recurrent_state_idx` slot (`state_indices_host`) and cleared on
+    /// `reset_seq` / `free_seq` so sequential requests and heterogeneous `B > 1` batches never
+    /// leak or alias local scratchpad KV. Empty when `shared_global_kv` is disabled.
+    pub shared_local_scratchpad_slots: Vec<std::collections::HashMap<usize, KvCache>>,
 }
 
 impl HybridCache {
     pub const CACHE_GROW_SIZE: usize = 512;
 
     pub fn new(config: HybridCacheConfig, device: &Device) -> Result<Self> {
+        if let Some((donor_layer, local_window)) = config.shared_global_kv {
+            if donor_layer >= config.layer_types.len() {
+                hanzo_ml::bail!(
+                    "hybrid cache shared_global_kv donor_layer {donor_layer} out of range for {} layers",
+                    config.layer_types.len()
+                );
+            }
+            if config.layer_types[donor_layer] != HybridLayerType::Attention {
+                hanzo_ml::bail!(
+                    "hybrid cache shared_global_kv donor_layer {donor_layer} must be an Attention layer, not Recurrent"
+                );
+            }
+            let first_attn = config
+                .layer_types
+                .iter()
+                .position(|&t| t == HybridLayerType::Attention);
+            if first_attn != Some(donor_layer) {
+                hanzo_ml::bail!(
+                    "ERR_KOKU_DONOR_NOT_FIRST_FULL_ATTN: hybrid cache shared_global_kv donor_layer {donor_layer} must equal the first Attention layer ({first_attn:?})"
+                );
+            }
+            if local_window == 0 {
+                hanzo_ml::bail!("hybrid cache shared_global_kv local_window must be >= 1");
+            }
+        }
+
         let mut pools = config.pools.iter();
         let mut caches = Vec::with_capacity(config.layer_types.len() + config.pools.len());
+        let mut shared_local_scratchpads = if config.shared_global_kv.is_some() {
+            Vec::with_capacity(config.layer_types.len())
+        } else {
+            Vec::new()
+        };
         let mut recurrent_idx = 0usize;
 
         let (attn_max_seq, attn_init_cap) = match QsaSlidingWindowConfig::global() {
@@ -898,13 +947,32 @@ impl HybridCache {
             None => (config.max_seq_len, Self::CACHE_GROW_SIZE),
         };
 
-        for layer_type in &config.layer_types {
+        for (layer_idx, layer_type) in config.layer_types.iter().enumerate() {
             let cache = match layer_type {
-                HybridLayerType::Attention => HybridLayerCache::Attention(KvCache::new_normal(
-                    2,
-                    attn_max_seq,
-                    attn_init_cap,
-                )),
+                HybridLayerType::Attention => match config.shared_global_kv {
+                    Some((donor_layer, local_window)) if layer_idx != donor_layer => {
+                        let scratch_cap = local_window.min(Self::CACHE_GROW_SIZE).max(1);
+                        shared_local_scratchpads.push(Some(KvCache::new_rotating(
+                            2,
+                            local_window,
+                            scratch_cap,
+                        )));
+                        HybridLayerCache::Attention(KvCache::new_shared(donor_layer))
+                    }
+                    Some(_) => {
+                        shared_local_scratchpads.push(None);
+                        HybridLayerCache::Attention(KvCache::new_normal(
+                            2,
+                            attn_max_seq,
+                            attn_init_cap,
+                        ))
+                    }
+                    None => HybridLayerCache::Attention(KvCache::new_normal(
+                        2,
+                        attn_max_seq,
+                        attn_init_cap,
+                    )),
+                },
                 HybridLayerType::Recurrent => {
                     let Some(pool) = pools.next() else {
                         hanzo_ml::bail!("hybrid cache: more recurrent layers than pools");
@@ -918,6 +986,9 @@ impl HybridCache {
                     } else {
                         RecurrentStatePool::new(pool.clone(), device)?
                     };
+                    if config.shared_global_kv.is_some() {
+                        shared_local_scratchpads.push(None);
+                    }
                     HybridLayerCache::Recurrent(state_pool)
                 }
             };
@@ -938,6 +1009,11 @@ impl HybridCache {
             )));
         }
 
+        let shared_local_scratchpad_slots = if config.shared_global_kv.is_some() {
+            vec![std::collections::HashMap::new(); config.layer_types.len()]
+        } else {
+            Vec::new()
+        };
         Ok(Self {
             caches,
             config,
@@ -947,7 +1023,112 @@ impl HybridCache {
             qsa_sliding: Vec::new(),
             zen8_ttt: Vec::new(),
             loop_banks: None,
+            shared_local_scratchpads,
+            shared_local_scratchpad_slots,
         })
+    }
+
+    /// Read-only reference to a Koku consumer layer's per-slot rotating scratchpad (PagedAttention path).
+    pub fn shared_local_scratchpad_for_slot(&self, layer: usize, slot_idx: usize) -> Option<&KvCache> {
+        self.shared_local_scratchpad_slots
+            .get(layer)
+            .and_then(|slots| slots.get(&slot_idx))
+    }
+
+    /// Mutable reference to a Koku consumer layer's per-slot rotating scratchpad, lazily
+    /// creating a fresh `KvCache::Rotating(local_window)` for `slot_idx` on first use.
+    pub fn shared_local_scratchpad_for_slot_mut(
+        &mut self,
+        layer: usize,
+        slot_idx: usize,
+    ) -> Result<&mut KvCache> {
+        let Some((donor_layer, local_window)) = self.config.shared_global_kv else {
+            hanzo_ml::bail!("ERR_KOKU_DISABLED: hybrid cache has no shared_global_kv config");
+        };
+        if layer == donor_layer
+            || self
+                .shared_local_scratchpads
+                .get(layer)
+                .and_then(Option::as_ref)
+                .is_none()
+        {
+            hanzo_ml::bail!(
+                "ERR_KOKU_NOT_CONSUMER_LAYER: layer {layer} is not a Koku consumer layer with a local scratchpad"
+            );
+        }
+        let scratch_cap = local_window.min(Self::CACHE_GROW_SIZE).max(1);
+        let slots = self.shared_local_scratchpad_slots.get_mut(layer).ok_or_else(|| {
+            hanzo_ml::Error::Msg(format!(
+                "ERR_KOKU_MISSING_SLOT_MAP: layer {layer} has no shared_local_scratchpad_slots entry"
+            ))
+        })?;
+        Ok(slots
+            .entry(slot_idx)
+            .or_insert_with(|| KvCache::new_rotating(2, local_window, scratch_cap)))
+    }
+
+    /// Clear (remove) a specific sequence slot's pooled Koku consumer scratchpads across all layers
+    /// without touching any other active sequence's slot or `RecurrentStatePool`s.
+    pub fn clear_shared_local_scratchpad_slot(&mut self, slot_idx: usize) {
+        for layer_slots in &mut self.shared_local_scratchpad_slots {
+            layer_slots.remove(&slot_idx);
+        }
+    }
+
+    /// Active Zen 8 Koku (HIP-1657) shared global KV donor layer, if enabled.
+    pub fn shared_global_kv_donor(&self) -> Option<usize> {
+        self.config.shared_global_kv.map(|(donor, _)| donor)
+    }
+
+    /// Count of global (non-`Shared`) attention KV banks allocated across decoder layers `0..num_layers`.
+    pub fn allocated_global_kv_banks(&self) -> usize {
+        self.caches
+            .iter()
+            .take(self.num_layers())
+            .filter(|cache| {
+                matches!(cache, HybridLayerCache::Attention(kv) if !kv.is_shared())
+            })
+            .count()
+    }
+
+    /// Read-only reference to a Koku consumer layer's bounded rotating local scratchpad.
+    pub fn shared_local_scratchpad(&self, layer: usize) -> Option<&KvCache> {
+        self.shared_local_scratchpads
+            .get(layer)
+            .and_then(|slot| slot.as_ref())
+    }
+
+    /// Mutable reference to a Koku consumer layer's bounded rotating local scratchpad.
+    pub fn shared_local_scratchpad_mut(&mut self, layer: usize) -> Option<&mut KvCache> {
+        self.shared_local_scratchpads
+            .get_mut(layer)
+            .and_then(|slot| slot.as_mut())
+    }
+
+    /// Split-borrow the donor layer's global KV cache strictly read-only alongside a consumer
+    /// layer's mutable bounded local rotating scratchpad (zero cloning, compile-time read-only
+    /// guarantee on donor KV).
+    pub fn donor_and_consumer_scratchpad_mut(
+        &mut self,
+        donor_layer: usize,
+        consumer_layer: usize,
+    ) -> Result<(&KvCache, &mut KvCache)> {
+        let donor_kv = match self.caches.get(donor_layer) {
+            Some(HybridLayerCache::Attention(kv)) if !kv.is_shared() => kv,
+            _ => hanzo_ml::bail!(
+                "ERR_KOKU_DONOR_CACHE: hybrid cache layer {donor_layer} is not a non-shared donor KV cache"
+            ),
+        };
+        let scratch = self
+            .shared_local_scratchpads
+            .get_mut(consumer_layer)
+            .and_then(|slot| slot.as_mut())
+            .ok_or_else(|| {
+                hanzo_ml::Error::Msg(format!(
+                    "ERR_KOKU_MISSING_SCRATCHPAD: consumer layer {consumer_layer} has no local rotating scratchpad"
+                ))
+            })?;
+        Ok((donor_kv, scratch))
     }
 
     /// A loop runs layers `start..start + width` of `layers` again: pass `p >= 1` keeps its state at
@@ -1155,25 +1336,32 @@ impl HybridCache {
             allocated_slots.push(slot_idx);
         }
 
+        if let Some(slot_idx) = expected_slot {
+            self.clear_shared_local_scratchpad_slot(slot_idx);
+        }
         expected_slot
     }
 
-    /// Free state slots for a sequence across all recurrent pools.
+    /// Free state slots for a sequence across all recurrent pools and clear its pooled Koku
+    /// consumer local rotating scratchpads.
     pub fn free_seq(&mut self, slot_idx: usize) {
         for cache in &mut self.caches {
             if let HybridLayerCache::Recurrent(pool) = cache {
                 pool.free(slot_idx);
             }
         }
+        self.clear_shared_local_scratchpad_slot(slot_idx);
     }
 
-    /// Reset a specific sequence's state in all recurrent pools.
+    /// Reset a specific sequence's state in all recurrent pools and clear its pooled Koku
+    /// consumer local rotating scratchpads.
     pub fn reset_seq(&mut self, slot_idx: usize) -> Result<()> {
         for cache in &mut self.caches {
             if let HybridLayerCache::Recurrent(pool) = cache {
                 pool.reset_slot(slot_idx)?;
             }
         }
+        self.clear_shared_local_scratchpad_slot(slot_idx);
         Ok(())
     }
 
@@ -1215,8 +1403,20 @@ impl HybridCache {
         for cache in &mut self.caches {
             cache.reset();
         }
+        self.reset_shared_local_scratchpads();
         self.reset_qsa_sliding();
         self.reset_zen8_ttt();
+    }
+
+    /// Reset all Zen 8 Koku consumer local rotating scratchpads (both eager and per-slot paged
+    /// pools) without touching recurrent pools.
+    pub fn reset_shared_local_scratchpads(&mut self) {
+        for scratch in self.shared_local_scratchpads.iter_mut().flatten() {
+            scratch.reset();
+        }
+        for layer_slots in &mut self.shared_local_scratchpad_slots {
+            layer_slots.clear();
+        }
     }
 
     /// Reset all per-layer Unlimited QSA Sliding Window metadata without touching recurrent pools.
@@ -1319,7 +1519,9 @@ impl PastKvLenCache for HybridCache {
     fn get_past_kv_len(&self) -> Result<usize> {
         for cache in &self.caches {
             if let HybridLayerCache::Attention(kv) = cache {
-                return Ok(kv.current_seq_len());
+                if !kv.is_shared() {
+                    return Ok(kv.current_seq_len());
+                }
             }
         }
         Ok(0)
@@ -1336,6 +1538,21 @@ impl HybridCache {
             if let HybridLayerCache::Attention(kv) = cache {
                 if kv.current_seq_len() > len {
                     kv.set_len(len)?;
+                }
+            }
+        }
+        for scratch in self.shared_local_scratchpads.iter_mut().flatten() {
+            if scratch.current_seq_len() > len && scratch.set_len(len).is_err() {
+                // Once a rotating local scratchpad has rotated past `local_window`, exact
+                // backward rollback of evicted tokens is not possible; reset cleanly so
+                // speculative rollback never fails while donor global KV stays exact at `len`.
+                scratch.reset();
+            }
+        }
+        for layer_slots in &mut self.shared_local_scratchpad_slots {
+            for scratch in layer_slots.values_mut() {
+                if scratch.current_seq_len() > len && scratch.set_len(len).is_err() {
+                    scratch.reset();
                 }
             }
         }
@@ -1913,6 +2130,7 @@ mod tests {
             pools: vec![config(&STATE, DType::BF16, DType::F32)],
             side_kv: 0,
             lazy_recurrent_from: None,
+            shared_global_kv: None,
         };
         assert!(HybridCache::new(short, &Device::Cpu).is_err());
         Ok(())
@@ -2006,6 +2224,7 @@ mod tests {
                 ],
                 side_kv: 0,
                 lazy_recurrent_from: None,
+                shared_global_kv: None,
             },
             &Device::Cpu,
         )?;
@@ -2098,6 +2317,7 @@ mod tests {
                 ],
                 side_kv: 0,
                 lazy_recurrent_from: Some(1),
+                shared_global_kv: None,
             },
             &Device::Cpu,
         )?;
@@ -2108,6 +2328,7 @@ mod tests {
                 pools: vec![base_pool_cfg, side_pool_cfg],
                 side_kv: 0,
                 lazy_recurrent_from: None,
+                shared_global_kv: None,
             },
             &Device::Cpu,
         )?;
@@ -2390,6 +2611,7 @@ mod tests {
                 ],
                 side_kv: 0,
                 lazy_recurrent_from: Some(2),
+                shared_global_kv: None,
             },
             &dev,
         )?;

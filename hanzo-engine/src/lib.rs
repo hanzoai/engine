@@ -131,6 +131,13 @@ pub use kv_cache::{
     ENV_ENGINE_SPARSE_KV_HOT_PAGES, ENV_ENGINE_SPARSE_KV_NVME_DIR, ENV_ENGINE_SPARSE_KV_TIER,
     PROTECTED_DENSE_WRITE_PREFIXES,
 };
+pub use models::zen8_shared_kv::{
+    self, attend_branch_with_lse, attend_dual_subspace_online, attend_paged_consumer_batch,
+    normalize_paged_donor_output_4d, online_softmax_merge, AttentionBranchStats, DonorKvSource,
+    DualSubspaceAdapter, KvStorageFormat, SharedGlobalKvConfig, SharedGlobalKvMemoryBreakdown,
+    SharedGlobalKvPlan, SharedGlobalKvRole, SharedGlobalKvRuntime, DEFAULT_ADAPTER_RANK,
+    DEFAULT_DUAL_SUBSPACE_DIM, DEFAULT_LOCAL_WINDOW,
+};
 pub use models::zen8_vram_budget::{
     self, apply_low_vram_preset, host_embed_tokens_enabled, plan_zen8_vram_budget,
     set_host_embed_tokens, set_vram_budget_bytes, vram_budget_bytes, GpuVramTier,

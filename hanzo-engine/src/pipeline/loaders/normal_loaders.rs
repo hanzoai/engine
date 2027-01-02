@@ -6454,7 +6454,15 @@ impl DeviceMappedModelLoader for Zen6Loader {
             num_layers: t.num_hidden_layers,
             width: t.indexer_head_dim,
         };
-        Ok(Box::new(KvLayers::indexed(meta, &attention, index)))
+        let kv = KvLayers::indexed(meta, &attention, index);
+        if let Some(plan) = t.shared_global_kv_plan(cfg.shared_global_kv())? {
+            Ok(Box::new(kv.with_shared_global_donor(
+                plan.donor_layer(),
+                plan.share_qsa_index(),
+            )))
+        } else {
+            Ok(Box::new(kv))
+        }
     }
 }
 

@@ -286,15 +286,38 @@ impl PleResidencyTier {
     }
 }
 
-/// Unified per-surface residency & compression policy for Zen 7 hybrid architectures:
+const fn default_shared_global_kv_local_window() -> usize {
+    crate::models::zen8_shared_kv::DEFAULT_LOCAL_WINDOW
+}
+
+/// Unified per-surface residency & compression policy for Zen 7 / Zen 8 hybrid architectures:
 /// - Attention KV pages follow [`KvPhasePolicy`] (BF16 prefill, FP8 E4M3 decode above threshold).
+/// - Optional Zen 8 Koku (HIP-1657) shared global KV collapses `kv_layers` global banks into `1`
+///   donor bank (`shared_global_kv_donor`) + `kv_layers - 1` bounded local rotating scratchpads
+///   of width `shared_global_kv_local_window`.
 /// - GDN recurrent + Conv1D state obey [`RecurrentPrecisionFloor`] (>= BF16 / default FP32).
 /// - PLE / N-gram tables obey [`PleResidencyTier`] (GPU-hot vs pinned host + GPU MVCC overlay).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HybridResidencyPolicy {
     pub kv: KvPhasePolicy,
     pub recurrent_floor: RecurrentPrecisionFloor,
     pub ple: PleResidencyTier,
+    #[serde(default)]
+    pub shared_global_kv_donor: Option<usize>,
+    #[serde(default = "default_shared_global_kv_local_window")]
+    pub shared_global_kv_local_window: usize,
+}
+
+impl Default for HybridResidencyPolicy {
+    fn default() -> Self {
+        Self {
+            kv: KvPhasePolicy::default(),
+            recurrent_floor: RecurrentPrecisionFloor::default(),
+            ple: PleResidencyTier::default(),
+            shared_global_kv_donor: None,
+            shared_global_kv_local_window: default_shared_global_kv_local_window(),
+        }
+    }
 }
 
 /// Exact per-surface VRAM & host byte accounting produced by [`HybridResidencyPolicy::estimate_budget`].
@@ -338,10 +361,19 @@ pub struct HybridBudgetDims {
 }
 
 impl HybridResidencyPolicy {
+    /// Configure Zen 8 Koku (HIP-1657) shared global KV donor layer and bounded local window.
+    pub const fn with_shared_global_kv(mut self, donor_layer: usize, local_window: usize) -> Self {
+        self.shared_global_kv_donor = Some(donor_layer);
+        self.shared_global_kv_local_window = local_window;
+        self
+    }
+
     /// Parse compact policy presets from `ENGINE_HYBRID_RESIDENCY_POLICY`:
     /// - `"auto"` (default): phase-aware FP8 KV decode, FP32 GDN stability floor, 512 MiB PLE GPU auto-tier
     /// - `"compact"` / `"low_vram"`: FP8 KV always, BF16 GDN floor, HostPinnedOverlay PLE
     /// - `"max_quality"` / `"bf16_only"`: BF16 KV, FP32 GDN floor, GPU-hot PLE
+    /// - `"koku"` / `"zen8_koku"`: HIP-1657 single-donor shared global KV (`donor=3, W=256`),
+    ///   FP8 KV decode, FP32 GDN floor, HostPinnedOverlay PLE (`0 B` PLE table GPU VRAM)
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "auto" | "default" => Some(Self::default()),
@@ -349,11 +381,22 @@ impl HybridResidencyPolicy {
                 kv: KvPhasePolicy::Fp8Always,
                 recurrent_floor: RecurrentPrecisionFloor::Bf16,
                 ple: PleResidencyTier::HostPinnedOverlay,
+                shared_global_kv_donor: None,
+                shared_global_kv_local_window: default_shared_global_kv_local_window(),
             }),
             "max_quality" | "bf16_only" => Some(Self {
                 kv: KvPhasePolicy::Bf16Only,
                 recurrent_floor: RecurrentPrecisionFloor::Fp32,
                 ple: PleResidencyTier::GpuHot,
+                shared_global_kv_donor: None,
+                shared_global_kv_local_window: default_shared_global_kv_local_window(),
+            }),
+            "koku" | "zen8_koku" => Some(Self {
+                kv: KvPhasePolicy::Fp8Always,
+                recurrent_floor: RecurrentPrecisionFloor::Fp32,
+                ple: PleResidencyTier::HostPinnedOverlay,
+                shared_global_kv_donor: Some(3),
+                shared_global_kv_local_window: default_shared_global_kv_local_window(),
             }),
             _ => None,
         }
@@ -364,14 +407,35 @@ impl HybridResidencyPolicy {
         act_dtype: DType,
         dims: &HybridBudgetDims,
     ) -> HybridResidencyBudget {
-        let kv_vram_bytes = dims.context_len
-            * self.kv.kv_bytes_per_token(
-                act_dtype,
-                dims.context_len,
-                dims.kv_layers,
-                dims.kv_heads,
-                dims.kv_head_dim,
-            );
+        let kv_vram_bytes = if self.shared_global_kv_donor.is_some() && dims.kv_layers > 1 {
+            // HIP-1657 Koku: 1 global donor bank + (kv_layers - 1) bounded local rotating scratchpads.
+            let donor_bytes = dims.context_len
+                * self.kv.kv_bytes_per_token(
+                    act_dtype,
+                    dims.context_len,
+                    1,
+                    dims.kv_heads,
+                    dims.kv_head_dim,
+                );
+            let consumer_layers = dims.kv_layers - 1;
+            let local_tokens = dims.context_len.min(self.shared_global_kv_local_window);
+            let local_bytes = consumer_layers
+                * local_tokens
+                * 2
+                * dims.kv_heads
+                * dims.kv_head_dim
+                * act_dtype.size_in_bytes();
+            donor_bytes.saturating_add(local_bytes)
+        } else {
+            dims.context_len
+                * self.kv.kv_bytes_per_token(
+                    act_dtype,
+                    dims.context_len,
+                    dims.kv_layers,
+                    dims.kv_heads,
+                    dims.kv_head_dim,
+                )
+        };
         let naive_kv_bytes = dims.context_len
             * 2
             * dims.kv_layers

@@ -615,6 +615,8 @@ pub struct Sequence {
     /// Per-attention-layer Unlimited QSA Sliding Window state (empty when disabled).
     qsa_sliding: Vec<Option<crate::kv_cache::QsaSlidingLayerState>>,
     zen8_ttt: Vec<Option<crate::kv_cache::Zen8TttLayerState>>,
+    /// Per-layer Zen 8 Koku (HIP-1657) bounded rotating local KV scratchpads (empty when disabled).
+    shared_local_scratchpads: Vec<Option<KvCache>>,
 
     // Preallocated KV cache templates, keyed by layer.
     seq_preallocated_cache: Option<SeqPreallocatedCache>,
@@ -738,6 +740,7 @@ impl Sequence {
             recurrent_state_idx: None,
             qsa_sliding: Vec::new(),
             zen8_ttt: Vec::new(),
+            shared_local_scratchpads: Vec::new(),
             seq_preallocated_cache,
             responder,
             sampler: sampler.into(),
@@ -1299,6 +1302,14 @@ impl Sequence {
 
     pub fn zen8_ttt_mut(&mut self) -> &mut Vec<Option<crate::kv_cache::Zen8TttLayerState>> {
         &mut self.zen8_ttt
+    }
+
+    pub fn shared_local_scratchpads(&self) -> &[Option<KvCache>] {
+        &self.shared_local_scratchpads
+    }
+
+    pub fn shared_local_scratchpads_mut(&mut self) -> &mut Vec<Option<KvCache>> {
+        &mut self.shared_local_scratchpads
     }
 
     pub fn is_xlora(&self) -> bool {

@@ -593,6 +593,7 @@ fn cuda_fp8_qsa_paged_short_and_long_context_parity() -> Result<()> {
             moe_intermediate_size: 0,
             is_moe: false,
             nextn_predict_layers: 0,
+            shared_global_kv: None,
         };
         let rotary = Qwen3VLRotaryEmbedding::new(THETA, rot, &dev, vec![4, 2, 2])?;
         let pa = PagedAttention::new(hd, &dev, None)?;

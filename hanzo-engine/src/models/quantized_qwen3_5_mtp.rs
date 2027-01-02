@@ -282,6 +282,7 @@ mod tests {
             moe_intermediate_size: 0,
             is_moe: false,
             nextn_predict_layers: 1,
+            shared_global_kv: None,
         }
     }
 

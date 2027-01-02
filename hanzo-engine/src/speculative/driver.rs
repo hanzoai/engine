@@ -659,6 +659,7 @@ mod tests {
             }],
             side_kv: 0,
             lazy_recurrent_from: None,
+            shared_global_kv: None,
         };
         let mut hybrid = HybridCache::new(cfg, &dev)?;
         let slots: Vec<usize> = (0..BATCH)

@@ -291,6 +291,7 @@ pub(crate) fn layer(dir: &std::path::Path) -> Result<Layer> {
         moe_intermediate_size: 0,
         is_moe: false,
         nextn_predict_layers: 0,
+        shared_global_kv: None,
     };
     let dev = Device::Cpu;
     let rotary = Qwen3VLRotaryEmbedding::new(THETA, ROT, &dev, vec![2, 1, 1])?;
@@ -540,6 +541,7 @@ pub(super) fn build_sliding_layer(
         moe_intermediate_size: 0,
         is_moe: false,
         nextn_predict_layers: 0,
+        shared_global_kv: None,
     };
     let rotary = Qwen3VLRotaryEmbedding::new(THETA, rot_dim, &dev, vec![2, 1, 1])?;
     let attn = GatedFullAttention::load(

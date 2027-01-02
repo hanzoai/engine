@@ -505,6 +505,36 @@ impl<'a> Pair<'a> {
     pub(super) fn values(&self, at: &At) -> Result<Tensor> {
         self.rows(at, false)
     }
+}
+
+/// Read-only gather of `(K, V)` rows `[1, kv_heads, ctx_len, head_dim]` for a single sequence
+/// (`tokens = 0..ctx_len`) from a paged KV cache pair (`Standard`, `FlashInfer HND`, scaled
+/// `F8E4M3`, or packed `Int8`/`Q4`/`Q3`) without mutating donor blocks.
+pub(crate) fn gather_paged_kv_for_seq(
+    kv_cache: &(Tensor, Tensor),
+    scales: (Option<&Tensor>, Option<&Tensor>),
+    target_dtype: Option<DType>,
+    block_table: &[u32],
+    block_table_gpu: Option<&Tensor>,
+    block_size: usize,
+    ctx_len: usize,
+) -> Result<(Tensor, Tensor)> {
+    let pair = Pair::paged_with_scales(
+        kv_cache,
+        scales,
+        target_dtype,
+        block_table,
+        block_table_gpu,
+        block_size,
+    )?;
+    let tokens: Vec<u32> = (0..ctx_len as u32).collect();
+    let at = pair.at(&tokens)?;
+    let k = pair.keys(&at)?.unsqueeze(0)?;
+    let v = pair.values(&at)?.unsqueeze(0)?;
+    Ok((k, v))
+}
+
+impl<'a> Pair<'a> {
 
     /// Zero-sync GPU gather `[heads, n, dim]` directly from device-resident logical `tokens_gpu`
     /// (`[n]` u32). Returns `Ok(None)` only when paged DSL gather is unavailable (e.g. CPU).

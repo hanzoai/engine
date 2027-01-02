@@ -57,6 +57,7 @@ pub(crate) use forward::{
     forward, forward_sliding, forward_sliding_with_deltas, forward_sliding_with_ttt,
     forward_with_deltas,
 };
+pub(crate) use layout::gather_paged_kv_for_seq;
 pub(crate) use layout::sparse_rows;
 pub(crate) use layout::{At, Layout};
 pub(crate) use prefill::select;

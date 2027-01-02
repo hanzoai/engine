@@ -99,6 +99,9 @@ pub(crate) struct TextConfig {
     /// Optional native Zen 8 `256 -> 264` expert growth metadata when placed inside `text_config`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) zen8_growth: Option<crate::models::growth_sidecar::Zen8GrowthConfig>,
+    /// Optional Zen 8 Koku (HIP-1657) shared global KV configuration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) shared_global_kv: Option<crate::models::zen8_shared_kv::SharedGlobalKvConfig>,
 }
 
 fn default_ple_seed() -> u64 {
@@ -121,6 +124,9 @@ pub(crate) struct Config {
     /// Optional native Zen 8 `256 -> 264` expert growth metadata (checked here and in `text_config`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) zen8_growth: Option<crate::models::growth_sidecar::Zen8GrowthConfig>,
+    /// Optional Zen 8 Koku (HIP-1657) shared global KV config (checked here and in `text_config`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) shared_global_kv: Option<crate::models::zen8_shared_kv::SharedGlobalKvConfig>,
 }
 
 impl Config {
@@ -132,6 +138,12 @@ impl Config {
         self.zen8_growth
             .as_ref()
             .or(self.text_config.zen8_growth.as_ref())
+    }
+
+    pub(crate) fn shared_global_kv(
+        &self,
+    ) -> Option<crate::models::zen8_shared_kv::SharedGlobalKvConfig> {
+        self.shared_global_kv.or(self.text_config.shared_global_kv)
     }
 
     /// Detect the language-model tensor prefix in a safetensors snapshot:
@@ -273,6 +285,7 @@ impl Config {
             moe_intermediate_size: t.moe_intermediate_size,
             is_moe: true,
             nextn_predict_layers: 0,
+            shared_global_kv: self.shared_global_kv(),
         })
     }
 }
@@ -281,6 +294,21 @@ impl TextConfig {
     /// Whether layer `i` is gated attention (else a gated delta-net).
     pub(crate) fn attention(&self, i: usize) -> bool {
         self.layer_types[i] == "full_attention"
+    }
+
+    /// Build and fail-closed validate the Zen 8 Koku (HIP-1657) shared global KV plan when enabled.
+    pub(crate) fn shared_global_kv_plan(
+        &self,
+        override_cfg: Option<crate::models::zen8_shared_kv::SharedGlobalKvConfig>,
+    ) -> Result<Option<crate::models::zen8_shared_kv::SharedGlobalKvPlan>> {
+        let Some(cfg) = override_cfg.or(self.shared_global_kv) else {
+            return Ok(None);
+        };
+        crate::models::zen8_shared_kv::SharedGlobalKvPlan::from_layer_type_names(
+            cfg,
+            &self.layer_types,
+        )
+        .map(Some)
     }
 
     /// The layer whose input the n-gram delta joins, or `None` for table-free checkpoints
@@ -959,6 +987,7 @@ pub(crate) mod tests {
             quantization: None,
             zen7_loop: None,
             zen8_growth: None,
+            shared_global_kv: None,
         }
     }
 
@@ -1921,6 +1950,7 @@ pub(crate) mod tests {
             moe_intermediate_size: 1,
             is_moe: false,
             nextn_predict_layers: 0,
+            shared_global_kv: None,
         };
         let ours = QGatedDeltaNet::new(&vb, &props, &None)?;
         let block = |w: &Tensor, s: &Tensor| {

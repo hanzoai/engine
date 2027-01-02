@@ -277,6 +277,13 @@ pub struct Zen8ArchSpec {
     pub expert_quant: WeightPrecision,
     /// Size of the host/NVMe SSD-mmapped PLE table + `.plebank` overlay (`0 B` GPU VRAM).
     pub ple_ssd_bytes: u64,
+    /// Optional Zen 8 Koku (HIP-1657) shared global KV donor layer index.
+    /// `None` accounts for all `full_attn_layers` independent global KV banks (zero regression).
+    #[serde(default)]
+    pub shared_global_kv_donor: Option<usize>,
+    /// Bounded BF16 local rotating scratchpad window per Koku consumer layer (default `256`).
+    #[serde(default)]
+    pub shared_global_kv_local_window: usize,
 }
 
 impl Zen8ArchSpec {
@@ -311,6 +318,24 @@ impl Zen8ArchSpec {
             dense_quant: WeightPrecision::Q8_0,
             expert_quant: WeightPrecision::Ptq1_0,
             ple_ssd_bytes,
+            shared_global_kv_donor: None,
+            shared_global_kv_local_window: crate::models::zen8_shared_kv::DEFAULT_LOCAL_WINDOW,
+        }
+    }
+
+    /// Enable Zen 8 Koku (HIP-1657) shared global KV accounting on this architecture spec.
+    pub const fn with_shared_global_kv(mut self, donor_layer: usize, local_window: usize) -> Self {
+        self.shared_global_kv_donor = Some(donor_layer);
+        self.shared_global_kv_local_window = local_window;
+        self
+    }
+
+    /// Effective number of full-context global KV banks (`1` when Koku is enabled, else `full_attn_layers`).
+    pub const fn effective_global_kv_layers(&self) -> usize {
+        if self.shared_global_kv_donor.is_some() && self.full_attn_layers > 0 {
+            1
+        } else {
+            self.full_attn_layers
         }
     }
 
@@ -485,7 +510,8 @@ impl Zen8ArchSpec {
             .saturating_mul(2);
         let gdn_total = seqs.saturating_mul(gdn_rec.saturating_add(gdn_conv));
 
-        let kv_elems_per_tok = (self.full_attn_layers as u64)
+        let global_kv_layers = self.effective_global_kv_layers() as u64;
+        let kv_elems_per_tok = global_kv_layers
             .saturating_mul(2)
             .saturating_mul(self.num_key_value_heads as u64)
             .saturating_mul(self.head_dim as u64);
@@ -494,10 +520,30 @@ impl Zen8ArchSpec {
         } else {
             WeightPrecision::Bf16.bytes_for_elems(kv_elems_per_tok)
         };
-        let kv_total = seqs
+        let global_kv_total = seqs
             .saturating_mul(context_len as u64)
             .saturating_mul(kv_bytes_per_tok);
-        gdn_total.saturating_add(kv_total)
+
+        let local_scratchpad_total = if self.shared_global_kv_donor.is_some()
+            && self.full_attn_layers > 1
+            && self.shared_global_kv_local_window > 0
+        {
+            let consumer_layers = (self.full_attn_layers - 1) as u64;
+            let ctx_u64 = context_len as u64;
+            let win_u64 = self.shared_global_kv_local_window as u64;
+            let local_tokens = if ctx_u64 < win_u64 { ctx_u64 } else { win_u64 };
+            let local_elems = consumer_layers
+                .saturating_mul(local_tokens)
+                .saturating_mul(2)
+                .saturating_mul(self.num_key_value_heads as u64)
+                .saturating_mul(self.head_dim as u64);
+            seqs.saturating_mul(WeightPrecision::Bf16.bytes_for_elems(local_elems))
+        } else {
+            0
+        };
+        gdn_total
+            .saturating_add(global_kv_total)
+            .saturating_add(local_scratchpad_total)
     }
 }
 
@@ -651,9 +697,12 @@ pub fn plan_zen8_vram_budget(
     let single_expert_bytes = spec.single_expert_bytes().max(1);
     let total_expert_slots = spec.total_expert_slots();
 
-    // Naive full-resident GPU footprint before low-VRAM planning (BF16 KV at 16K ctx, 2 seqs,
-    // token_embd on GPU, all routed experts resident on GPU, PLE still 0 B GPU VRAM).
-    let naive_kv_bytes = spec.kv_and_gdn_bytes(2, 16_384, false);
+    // Naive full-resident GPU footprint before low-VRAM planning (BF16 KV across all
+    // full-attention layers at 16K ctx, 2 seqs, token_embd on GPU, all routed experts resident
+    // on GPU, PLE still 0 B GPU VRAM).
+    let mut unshared_spec = *spec;
+    unshared_spec.shared_global_kv_donor = None;
+    let naive_kv_bytes = unshared_spec.kv_and_gdn_bytes(2, 16_384, false);
     let naive_full_resident_gpu_bytes = token_embd_total
         .saturating_add(lm_head_vram_bytes)
         .saturating_add(dense_spine_vram_bytes)
@@ -1000,6 +1049,8 @@ mod tests {
             dense_quant: WeightPrecision::Bf16,
             expert_quant: WeightPrecision::Ptq1_0,
             ple_ssd_bytes: u64::MAX,
+            shared_global_kv_donor: None,
+            shared_global_kv_local_window: 256,
         };
         assert_eq!(extreme.dense_spine_bytes(), u64::MAX);
         assert_eq!(extreme.kv_and_gdn_bytes(usize::MAX, usize::MAX, false), u64::MAX);

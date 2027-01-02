@@ -1672,6 +1672,87 @@ impl<T: CacheManagerMixin + MetadataMixin + ?Sized> CacheManager<T> for HybridCa
                     hybrid_cache.zen8_ttt = saved_ttt.to_vec();
                 }
             }
+            // Restore per-sequence Koku (HIP-1657) bounded rotating local scratchpads so
+            // sequential or interleaved requests never leak local KV across requests.
+            if !hybrid_cache.shared_local_scratchpads.is_empty() {
+                if seqs.len() == 1 {
+                    let saved_scratch = seqs[0].shared_local_scratchpads();
+                    if saved_scratch.len() == hybrid_cache.shared_local_scratchpads.len() {
+                        for (dst, src) in hybrid_cache
+                            .shared_local_scratchpads
+                            .iter_mut()
+                            .zip(saved_scratch.iter())
+                        {
+                            match (dst, src) {
+                                (Some(d), Some(s)) if single_seq_zero_copy_eligible(s) => {
+                                    *d = clone_kv_for_transfer(s);
+                                }
+                                (Some(d), _) => d.reset(),
+                                (None, _) => {}
+                            }
+                        }
+                    } else {
+                        hybrid_cache.reset_shared_local_scratchpads();
+                    }
+                } else {
+                    let num_layers = hybrid_cache.shared_local_scratchpads.len();
+                    for layer_idx in 0..num_layers {
+                        let Some(dst) = hybrid_cache.shared_local_scratchpads[layer_idx].as_mut()
+                        else {
+                            continue;
+                        };
+                        let mut k_tensors = Vec::with_capacity(seqs.len());
+                        let mut v_tensors = Vec::with_capacity(seqs.len());
+                        let mut seen = Vec::with_capacity(seqs.len());
+                        let mut template: Option<KvCache> = None;
+                        for seq in seqs.iter() {
+                            let held = seq
+                                .shared_local_scratchpads()
+                                .get(layer_idx)
+                                .and_then(Option::as_ref);
+                            seen.push(held.map_or(0, KvCache::current_seq_len));
+                            if let Some(kv) = held {
+                                if template.is_none() {
+                                    template = Some(kv.clone());
+                                }
+                                if let (Ok(Some(k)), Ok(Some(v))) = (kv.k(), kv.v()) {
+                                    k_tensors.push(k);
+                                    v_tensors.push(v);
+                                }
+                            }
+                        }
+                        let aligned = seen.windows(2).all(|w| w[0] == w[1])
+                            && k_tensors.len() == seqs.len()
+                            && v_tensors.len() == seqs.len();
+                        if !aligned {
+                            dst.reset();
+                            continue;
+                        }
+                        if let (
+                            Ok(batched_k),
+                            Ok(batched_v),
+                            Some(KvCache::Rotating { k: tk, .. }),
+                            KvCache::Rotating { k, v },
+                        ) = (
+                            Tensor::cat(&k_tensors, 0),
+                            Tensor::cat(&v_tensors, 0),
+                            template.as_ref(),
+                            &mut *dst,
+                        ) {
+                            k.all_data = Some(batched_k);
+                            k.current_seq_len = tk.current_seq_len;
+                            k.capacity_seq_len = tk.current_seq_len.min(k.max_seq_len);
+                            k.last_append_result = None;
+                            v.all_data = Some(batched_v);
+                            v.current_seq_len = tk.current_seq_len;
+                            v.capacity_seq_len = tk.current_seq_len.min(v.max_seq_len);
+                            v.last_append_result = None;
+                        } else {
+                            dst.reset();
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1789,6 +1870,67 @@ impl<T: CacheManagerMixin + MetadataMixin + ?Sized> CacheManager<T> for HybridCa
                 *seq.zen8_ttt_mut() = hybrid_cache.zen8_ttt.clone();
             }
         }
+        // Persist per-sequence Koku (HIP-1657) bounded rotating local scratchpads back onto
+        // each sequence (zero-copy for B=1, unaliased detached chunks for B>1).
+        if !modify_draft_cache && !hybrid_cache.shared_local_scratchpads.is_empty() {
+            let num_layers = hybrid_cache.shared_local_scratchpads.len();
+            if num_seqs == 1 {
+                let dst_vec = seqs[0].shared_local_scratchpads_mut();
+                if dst_vec.len() != num_layers {
+                    dst_vec.resize(num_layers, None);
+                }
+                for (dst, src) in dst_vec
+                    .iter_mut()
+                    .zip(hybrid_cache.shared_local_scratchpads.iter())
+                {
+                    *dst = src.as_ref().map(clone_kv_for_transfer);
+                }
+            } else {
+                for seq in seqs.iter_mut() {
+                    let dst_vec = seq.shared_local_scratchpads_mut();
+                    if dst_vec.len() != num_layers {
+                        dst_vec.resize(num_layers, None);
+                    }
+                }
+                for (layer_idx, src_opt) in hybrid_cache.shared_local_scratchpads.iter().enumerate()
+                {
+                    let Some(src_kv) = src_opt else {
+                        continue;
+                    };
+                    if let (Ok(Some(k)), Ok(Some(v))) = (src_kv.k(), src_kv.v()) {
+                        if let (Ok(k_chunks), Ok(v_chunks)) =
+                            (k.chunk(num_seqs, 0), v.chunk(num_seqs, 0))
+                        {
+                            for (seq_idx, seq) in seqs.iter_mut().enumerate() {
+                                if let (Ok(seq_k), Ok(seq_v)) = (
+                                    detach_seq_tensor(&k_chunks[seq_idx]),
+                                    detach_seq_tensor(&v_chunks[seq_idx]),
+                                ) {
+                                    let mut cloned = src_kv.clone();
+                                    if let (
+                                        KvCache::Rotating { k: src_k, .. },
+                                        KvCache::Rotating { k: dk, v: dv },
+                                    ) = (src_kv, &mut cloned)
+                                    {
+                                        dk.all_data = Some(seq_k);
+                                        dk.current_seq_len = src_k.current_seq_len;
+                                        dk.capacity_seq_len =
+                                            src_k.current_seq_len.min(dk.max_seq_len);
+                                        dk.last_append_result = None;
+                                        dv.all_data = Some(seq_v);
+                                        dv.current_seq_len = src_k.current_seq_len;
+                                        dv.capacity_seq_len =
+                                            src_k.current_seq_len.min(dv.max_seq_len);
+                                        dv.last_append_result = None;
+                                    }
+                                    seq.shared_local_scratchpads_mut()[layer_idx] = Some(cloned);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn set_none_cache(
@@ -1811,6 +1953,7 @@ impl<T: CacheManagerMixin + MetadataMixin + ?Sized> CacheManager<T> for HybridCa
             if !modify_draft_cache {
                 seq.qsa_sliding_mut().clear();
                 seq.zen8_ttt_mut().clear();
+                seq.shared_local_scratchpads_mut().clear();
             }
         }
         // Reset ONLY attention KV caches, Unlimited QSA Sliding Window state, and the recurrent
@@ -1824,6 +1967,7 @@ impl<T: CacheManagerMixin + MetadataMixin + ?Sized> CacheManager<T> for HybridCa
             }
         }
         if !modify_draft_cache {
+            hybrid_cache.reset_shared_local_scratchpads();
             hybrid_cache.reset_qsa_sliding();
             hybrid_cache.reset_zen8_ttt();
         }
@@ -3004,6 +3148,197 @@ mod payload_tests {
         assert_eq!(k2[4 * HEAD_DIM], 42.0);
         assert_eq!(k0[0], 0.0);
         assert_eq!(k0[4 * HEAD_DIM], 42.0);
+        Ok(())
+    }
+
+    #[test]
+    fn hybrid_cache_manager_koku_scratchpads_isolated_across_requests() -> Result<()> {
+        use super::{
+            CacheManager, EitherCache, HybridCache, HybridCacheConfig, HybridCacheManager,
+            HybridLayerType, RecurrentLayerConfig,
+        };
+        use crate::pipeline::{
+            CacheManagerMixin, GeneralMetadata, MetadataMixin, Modalities, ModelKind,
+            SupportedModality,
+        };
+        use crate::sampler::Sampler;
+        use crate::sequence::{SeqStepType, Sequence, SequenceGroup, SequenceRecognizer};
+        use tokio::sync::mpsc::channel;
+
+        const LAYERS: usize = 4; // [Rec(0), Attn/Donor(1), Rec(2), Attn/Consumer(3)]
+        const DONOR: usize = 1;
+        const CONSUMER: usize = 3;
+        const WINDOW: usize = 4;
+
+        struct MockHybridPipe {
+            cache: EitherCache,
+            meta: std::sync::Arc<GeneralMetadata>,
+        }
+        impl CacheManagerMixin for MockHybridPipe {
+            fn clone_in_cache(&self, _: &mut [&mut Sequence]) {}
+            fn clone_out_cache(&self, _: &mut [&mut Sequence]) {}
+            fn set_none_cache(&self, _: &mut [&mut Sequence], _: bool, _: bool, _: bool) {}
+            fn cache(&self) -> &EitherCache {
+                &self.cache
+            }
+        }
+        impl MetadataMixin for MockHybridPipe {
+            fn device(&self) -> Device {
+                Device::Cpu
+            }
+            fn tokenizer(&self) -> Option<std::sync::Arc<tokenizers::Tokenizer>> {
+                None
+            }
+            fn name(&self) -> String {
+                "mock-zen8-koku-hybrid-pipe".to_string()
+            }
+            fn reset_non_granular_state(&self) {}
+            fn get_metadata(&self) -> std::sync::Arc<GeneralMetadata> {
+                self.meta.clone()
+            }
+            fn device_mapper(&self) -> Option<&dyn crate::device_map::DeviceMapper> {
+                None
+            }
+        }
+
+        let make_seq = |id: usize| -> Sequence {
+            let (tx, _rx) = channel(1);
+            let sampler =
+                Sampler::new(None, 0, None, None, None, None, None, 32, 1.0, 0.0, vec![]).unwrap();
+            let group =
+                std::sync::Arc::new(tokio::sync::Mutex::new(SequenceGroup::new(1, false, false, None)));
+            Sequence::new_waiting(
+                vec![1, 2, 3],
+                format!("koku-seq-{id}"),
+                id,
+                0,
+                LAYERS,
+                tx,
+                sampler,
+                vec![],
+                vec![],
+                None,
+                false,
+                false,
+                group,
+                0,
+                0,
+                SequenceRecognizer::None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                SeqStepType::PromptAndDecode,
+                None,
+                None,
+                None,
+                false,
+                vec![],
+            )
+        };
+
+        let mut hc_cfg = HybridCacheConfig::uniform(
+            vec![
+                HybridLayerType::Recurrent,
+                HybridLayerType::Attention,
+                HybridLayerType::Recurrent,
+                HybridLayerType::Attention,
+            ],
+            64,
+            RecurrentLayerConfig {
+                conv_dim: 4,
+                conv_width: 2,
+                state_dims: vec![1, 2, 2],
+                conv_dtype: hanzo_ml::DType::F32,
+                state_dtype: hanzo_ml::DType::F32,
+            },
+        );
+        hc_cfg.shared_global_kv = Some((DONOR, WINDOW));
+        let hybrid = HybridCache::new(hc_cfg, &Device::Cpu)?;
+        let pipe = MockHybridPipe {
+            cache: EitherCache::Hybrid(std::sync::Arc::new(Mutex::new(hybrid))),
+            meta: std::sync::Arc::new(GeneralMetadata {
+                max_seq_len: 64,
+                llg_factory: None,
+                no_kv_cache: false,
+                no_prefix_cache: true,
+                num_hidden_layers: LAYERS,
+                eos_tok: vec![],
+                kind: ModelKind::Normal,
+                is_xlora: false,
+                activation_dtype: hanzo_ml::DType::F32,
+                sliding_window: None,
+                cache_config: None,
+                cache_engine: None,
+                model_metadata: None,
+                modalities: Modalities {
+                    input: vec![SupportedModality::Text],
+                    output: vec![SupportedModality::Text],
+                },
+                qsa_sliding_capable: false,
+            }),
+        };
+
+        // Request A populates consumer local scratchpad with sentinel 77.0, then clones out.
+        let mut seq_a = make_seq(1);
+        {
+            let mut refs = [&mut seq_a];
+            HybridCacheManager.set_none_cache(&pipe, &mut refs, false, false);
+        }
+        {
+            let mut hc = pipe.cache().hybrid();
+            let k_a = Tensor::full(77.0f32, (1, 2, 3, 4), &Device::Cpu)?;
+            let v_a = Tensor::full(-77.0f32, (1, 2, 3, 4), &Device::Cpu)?;
+            hc.shared_local_scratchpad_mut(CONSUMER)
+                .unwrap()
+                .append(&k_a, &v_a)?;
+        }
+        {
+            let mut refs = [&mut seq_a];
+            HybridCacheManager.clone_out_cache(&pipe, &mut refs, false);
+        }
+        assert_eq!(
+            seq_a.shared_local_scratchpads()[CONSUMER]
+                .as_ref()
+                .unwrap()
+                .current_seq_len(),
+            3
+        );
+
+        // Request B calls set_none_cache: MUST wipe shared_local_scratchpads so Request A's 77.0
+        // NEVER leaks into Request B!
+        let mut seq_b = make_seq(2);
+        {
+            let mut refs = [&mut seq_b];
+            HybridCacheManager.set_none_cache(&pipe, &mut refs, false, false);
+        }
+        {
+            let hc = pipe.cache().hybrid();
+            let scratch_b = hc.shared_local_scratchpad(CONSUMER).unwrap();
+            assert_eq!(
+                scratch_b.current_seq_len(),
+                0,
+                "set_none_cache must clear shared_local_scratchpads to prevent cross-request leak"
+            );
+            assert!(scratch_b.k()?.is_none());
+        }
+
+        // Now clone Request A back in via clone_in_cache: Request A's exact 77.0 state is restored!
+        {
+            let mut refs = [&mut seq_a];
+            HybridCacheManager.clone_in_cache(&pipe, &mut refs, false);
+        }
+        {
+            let hc = pipe.cache().hybrid();
+            let scratch_a = hc.shared_local_scratchpad(CONSUMER).unwrap();
+            assert_eq!(scratch_a.current_seq_len(), 3);
+            let vals = scratch_a.k()?.unwrap().flatten_all()?.to_vec1::<f32>()?;
+            assert!(vals.iter().all(|&x| (x - 77.0).abs() < 1e-6));
+        }
         Ok(())
     }
 }

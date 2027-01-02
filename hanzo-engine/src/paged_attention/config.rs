@@ -260,6 +260,7 @@ pub struct KvLayers<C> {
     layers: Vec<usize>,
     index: Option<IndexEntries>,
     loop_span: Option<(usize, usize)>,
+    shared_global_kv_donor: Option<usize>,
 }
 
 impl<C> KvLayers<C> {
@@ -269,6 +270,7 @@ impl<C> KvLayers<C> {
             layers,
             index: None,
             loop_span: None,
+            shared_global_kv_donor: None,
         }
     }
 
@@ -279,7 +281,29 @@ impl<C> KvLayers<C> {
             layers: index.layers(attention),
             index: Some(index),
             loop_span: None,
+            shared_global_kv_donor: None,
         }
+    }
+
+    /// Restrict global KV bank allocation to a single Zen 8 Koku (HIP-1657) donor layer.
+    ///
+    /// Keeps ONLY `donor_layer`'s global KV bank (and ONLY `donor_layer`'s QSA index entry when
+    /// `self.index` is `Some`), so [`CacheEngine`](super::CacheEngine) allocates 1 global KV bank
+    /// (plus at most 1 donor QSA index entry, never unused consumer index banks) and
+    /// `uses_own_kv_cache_for_layer(l) == (l == donor_layer)`.
+    pub fn with_shared_global_donor(mut self, donor_layer: usize, _share_qsa_index: bool) -> Self {
+        self.shared_global_kv_donor = Some(donor_layer);
+        self.layers = match self.index {
+            Some(idx) => idx.layers(&[donor_layer]),
+            None => vec![donor_layer],
+        };
+        self
+    }
+
+    /// Returns the active Koku shared global KV donor layer, if enabled.
+    #[allow(dead_code)]
+    pub fn shared_global_kv_donor(&self) -> Option<usize> {
+        self.shared_global_kv_donor
     }
 
     /// Mark decoder layers `>= base_layers` as belonging to looped recurrence passes of width
@@ -366,6 +390,9 @@ impl<C: ModelConfigLike> ModelConfigLike for KvLayers<C> {
         }
     }
     fn uses_own_kv_cache_for_layer(&self, layer_idx: usize) -> bool {
+        if let Some(donor) = self.shared_global_kv_donor {
+            return layer_idx == donor;
+        }
         self.inner.uses_own_kv_cache_for_layer(layer_idx)
     }
     fn attention_backend_kind(&self) -> AttentionBackendKind {

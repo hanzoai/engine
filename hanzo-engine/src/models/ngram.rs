@@ -2525,6 +2525,7 @@ mod tests {
             pools: vec![ngram.pool(DType::F32)?],
             side_kv: 0,
             lazy_recurrent_from: None,
+            shared_global_kv: None,
         };
         HybridCache::new(cfg, &Device::Cpu)
     }

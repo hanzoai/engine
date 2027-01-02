@@ -167,6 +167,16 @@ struct Step<'a> {
     /// Whether MoE blocks should record Zen 8 growth observer & child-count telemetry (`false`
     /// during checkpointed backward recomputation to prevent double-counting).
     record_growth_telemetry: bool,
+    /// Optional Zen 8 Koku (HIP-1657) shared global KV runtime (plan + per-consumer dual-subspace
+    /// adapters). `None` when disabled (zero overhead).
+    shared_global_kv: Option<&'a crate::models::zen8_shared_kv::SharedGlobalKvRuntime>,
+    /// Calibrated FP8 `(k_scale, v_scale)` owned by the Koku donor layer's `PagedAttention`
+    /// (`(None, None)` when Koku is disabled or donor is non-FP8).
+    donor_kv_scales: (Option<&'a Tensor>, Option<&'a Tensor>),
+    /// Per-sequence starting positions for the current chunk (length == batch size).
+    pos_starts: &'a [usize],
+    /// First physical layer loaded in this model (`0` for full models).
+    start_layer: usize,
 }
 
 /// A QSA forward: its sequences, the eager index caches from `eager` on in the hybrid cache, and
@@ -340,18 +350,28 @@ impl Layer {
         let (x_mid, pending_mid) = match &self.mix {
             LayerImpl::FullAttention(attn) => match (&self.index, &step.index) {
                 (Some(indexer), Some(index)) => {
+                    let koku_consumer = step
+                        .shared_global_kv
+                        .filter(|koku| koku.plan.is_consumer(phys));
                     let ordinal = step.kv_layer;
-                    step.kv_layer += 1;
-                    let paged = match step.paged {
-                        Some((kv, meta)) => {
-                            match (kv.get(ordinal), kv.get(index.paged + ordinal)) {
-                                (Some(main), Some(rows)) => Some((main, rows, *meta)),
-                                _ => hanzo_ml::bail!(
-                                    "the paged cache has no QSA index for layer {i}"
-                                ),
+                    let koku_active = step.shared_global_kv.is_some();
+                    if !koku_active || koku_consumer.is_none() {
+                        step.kv_layer += 1;
+                    }
+                    let paged = if koku_consumer.is_some() {
+                        None
+                    } else {
+                        match step.paged {
+                            Some((kv, meta)) => {
+                                match (kv.get(ordinal), kv.get(index.paged + ordinal)) {
+                                    (Some(main), Some(rows)) => Some((main, rows, *meta)),
+                                    _ => hanzo_ml::bail!(
+                                        "the paged cache has no QSA index for layer {i}"
+                                    ),
+                                }
                             }
+                            None => None,
                         }
-                        None => None,
                     };
                     let t_hc = zen7_prof::begin(prof, x.device())?;
                     let capture_slot = step.capture_attn_in.as_mut();
@@ -362,7 +382,78 @@ impl Layer {
                         None
                     };
                     let shared = step.share.as_ref().and_then(zen7_share::Carry::shared);
-                    let out = if let Some(stock) = shared {
+                    let out = if let Some(koku) = koku_consumer {
+                        let adapter = koku.adapter_for_layer(phys)?;
+                        let donor_phys = koku.plan.donor_layer();
+                        let donor_cache_idx = donor_phys
+                            .checked_sub(step.start_layer)
+                            .ok_or_else(|| {
+                                hanzo_ml::Error::Msg(format!(
+                                    "ERR_KOKU_DONOR_UNLOADED: donor layer {donor_phys} < start_layer {}",
+                                    step.start_layer
+                                ))
+                            })?;
+                        let local_window = koku.plan.local_window();
+                        let cos_sin = step.cos_sin;
+                        let pos_starts = step.pos_starts;
+                        let mask = step.mask.get(x.device());
+                        if let Some((kv_paged, meta)) = step.paged {
+                            let donor_paged = kv_paged.first().ok_or_else(|| {
+                                hanzo_ml::Error::Msg(
+                                    "ERR_KOKU_PAGED_EMPTY: paged cache has no donor KV bank"
+                                        .to_string(),
+                                )
+                            })?;
+                            let donor_kv_scales = step.donor_kv_scales;
+                            let cache_ref = &mut *step.cache;
+                            self.attn.apply_deferred(x, pending, |u| {
+                                if let Some(slot) = capture_slot {
+                                    *slot = Some(u.clone());
+                                }
+                                let u = &BlockTap::enter(tap_block.as_deref_mut(), u)?;
+                                let r = crate::models::zen8_shared_kv::forward_consumer_paged(
+                                    attn,
+                                    u,
+                                    cos_sin,
+                                    adapter,
+                                    donor_paged,
+                                    donor_kv_scales,
+                                    *meta,
+                                    &mask,
+                                    cache_ref,
+                                    i,
+                                    local_window,
+                                    pos_starts,
+                                    phys,
+                                    deltas,
+                                )?;
+                                BlockTap::leave(tap_block.as_deref_mut(), r)
+                            })?
+                        } else {
+                            let (donor_kv, local_scratch) = step
+                                .cache
+                                .donor_and_consumer_scratchpad_mut(donor_cache_idx, i)?;
+                            self.attn.apply_deferred(x, pending, |u| {
+                                if let Some(slot) = capture_slot {
+                                    *slot = Some(u.clone());
+                                }
+                                let u = &BlockTap::enter(tap_block.as_deref_mut(), u)?;
+                                let r = crate::models::zen8_shared_kv::forward_consumer(
+                                    attn,
+                                    u,
+                                    cos_sin,
+                                    adapter,
+                                    crate::models::zen8_shared_kv::DonorKvSource::Eager(donor_kv),
+                                    local_scratch,
+                                    local_window,
+                                    pos_starts,
+                                    phys,
+                                    deltas,
+                                )?;
+                                BlockTap::leave(tap_block.as_deref_mut(), r)
+                            })?
+                        }
+                    } else if let Some(stock) = shared {
                         // A shared pass reads pass 0's K/V and index and writes its own bank,
                         // which follows every stock cache.
                         let (Some(carry), false) = (step.share.as_mut(), paged.is_some()) else {
@@ -484,27 +575,106 @@ impl Layer {
                     out
                 }
                 (None, _) => {
-                    let paged = step
-                        .paged
-                        .map(|(kv_cache, meta)| (kv_cache[step.kv_layer].clone(), *meta));
-                    step.kv_layer += 1;
-                    let Some(HybridLayerCache::Attention(kv_cache)) = step.cache.get_mut(i) else {
-                        hanzo_ml::bail!("hybrid cache layer {i} is not attention");
-                    };
-                    let mask = step.mask.get(x.device());
-                    let cos_sin = step.cos_sin;
-                    let capture_slot = step.capture_attn_in.as_mut();
-                    let mut tap_block = step.tap_block.as_mut();
-                    self.attn.apply_deferred(x, pending, |u| {
-                        if let Some(slot) = capture_slot {
-                            *slot = Some(u.clone());
+                    if let Some(koku) = step
+                        .shared_global_kv
+                        .filter(|koku| koku.plan.is_consumer(phys))
+                    {
+                        let adapter = koku.adapter_for_layer(phys)?;
+                        let donor_phys = koku.plan.donor_layer();
+                        let donor_cache_idx = donor_phys
+                            .checked_sub(step.start_layer)
+                            .ok_or_else(|| {
+                                hanzo_ml::Error::Msg(format!(
+                                    "ERR_KOKU_DONOR_UNLOADED: donor layer {donor_phys} < start_layer {}",
+                                    step.start_layer
+                                ))
+                            })?;
+                        let local_window = koku.plan.local_window();
+                        let cos_sin = step.cos_sin;
+                        let pos_starts = step.pos_starts;
+                        let mask = step.mask.get(x.device());
+                        let capture_slot = step.capture_attn_in.as_mut();
+                        let mut tap_block = step.tap_block.as_mut();
+                        if let Some((kv_paged, meta)) = step.paged {
+                            let donor_paged = kv_paged.first().ok_or_else(|| {
+                                hanzo_ml::Error::Msg(
+                                    "ERR_KOKU_PAGED_EMPTY: paged cache has no donor KV bank"
+                                        .to_string(),
+                                )
+                            })?;
+                            let donor_kv_scales = step.donor_kv_scales;
+                            let cache_ref = &mut *step.cache;
+                            self.attn.apply_deferred(x, pending, |u| {
+                                if let Some(slot) = capture_slot {
+                                    *slot = Some(u.clone());
+                                }
+                                let u = &BlockTap::enter(tap_block.as_deref_mut(), u)?;
+                                let r = crate::models::zen8_shared_kv::forward_consumer_paged(
+                                    attn,
+                                    u,
+                                    cos_sin,
+                                    adapter,
+                                    donor_paged,
+                                    donor_kv_scales,
+                                    *meta,
+                                    &mask,
+                                    cache_ref,
+                                    i,
+                                    local_window,
+                                    pos_starts,
+                                    phys,
+                                    deltas,
+                                )?;
+                                BlockTap::leave(tap_block.as_deref_mut(), r)
+                            })?
+                        } else {
+                            let (donor_kv, local_scratch) = step
+                                .cache
+                                .donor_and_consumer_scratchpad_mut(donor_cache_idx, i)?;
+                            self.attn.apply_deferred(x, pending, |u| {
+                                if let Some(slot) = capture_slot {
+                                    *slot = Some(u.clone());
+                                }
+                                let u = &BlockTap::enter(tap_block.as_deref_mut(), u)?;
+                                let r = crate::models::zen8_shared_kv::forward_consumer(
+                                    attn,
+                                    u,
+                                    cos_sin,
+                                    adapter,
+                                    crate::models::zen8_shared_kv::DonorKvSource::Eager(donor_kv),
+                                    local_scratch,
+                                    local_window,
+                                    pos_starts,
+                                    phys,
+                                    deltas,
+                                )?;
+                                BlockTap::leave(tap_block.as_deref_mut(), r)
+                            })?
                         }
-                        let u = &BlockTap::enter(tap_block.as_deref_mut(), u)?;
-                        let r = attn.forward_with_deltas(
-                            u, &mask, cos_sin, kv_cache, paged, phys, deltas,
-                        )?;
-                        BlockTap::leave(tap_block.as_deref_mut(), r)
-                    })?
+                    } else {
+                        let paged = step
+                            .paged
+                            .map(|(kv_cache, meta)| (kv_cache[step.kv_layer].clone(), *meta));
+                        step.kv_layer += 1;
+                        let Some(HybridLayerCache::Attention(kv_cache)) = step.cache.get_mut(i)
+                        else {
+                            hanzo_ml::bail!("hybrid cache layer {i} is not attention");
+                        };
+                        let mask = step.mask.get(x.device());
+                        let cos_sin = step.cos_sin;
+                        let capture_slot = step.capture_attn_in.as_mut();
+                        let mut tap_block = step.tap_block.as_mut();
+                        self.attn.apply_deferred(x, pending, |u| {
+                            if let Some(slot) = capture_slot {
+                                *slot = Some(u.clone());
+                            }
+                            let u = &BlockTap::enter(tap_block.as_deref_mut(), u)?;
+                            let r = attn.forward_with_deltas(
+                                u, &mask, cos_sin, kv_cache, paged, phys, deltas,
+                            )?;
+                            BlockTap::leave(tap_block.as_deref_mut(), r)
+                        })?
+                    }
                 }
                 (Some(_), None) => hanzo_ml::bail!("layer {i}'s indexer outside a QSA forward"),
             },
@@ -852,6 +1022,9 @@ pub struct ModelWeights {
         Arc<crate::moe::ExpertPrefetcher>,
         Arc<crate::moe::MmapExpertRegistry>,
     )>,
+    /// Optional Zen 8 Koku (HIP-1657) shared global KV runtime (plan + per-consumer dual-subspace
+    /// adapters). `None` when disabled (zero overhead and 100% bit-identical legacy path).
+    shared_global_kv: Option<crate::models::zen8_shared_kv::SharedGlobalKvRuntime>,
 }
 
 /// The loop of a loaded model: its weights, the cache layout of its passes, and the pass counts a
@@ -912,12 +1085,14 @@ fn has_loop_weights(
 /// The hybrid cache: one pool per gated delta-net layer (f32 state, conv history in `dtype`),
 /// then the n-gram history as a side pool, then `index` eager QSA index caches, one per attention
 /// layer when the layers carry indexers.
+#[allow(clippy::too_many_arguments)]
 fn hybrid_cache(
     props: &PropsGGUF,
     layers: usize,
     attention: &dyn Fn(usize) -> bool,
     ngram: Option<&Ngram>,
     index: usize,
+    shared_global_kv: Option<(usize, usize)>,
     dtype: DType,
     device: &Device,
 ) -> Result<EitherCache> {
@@ -959,6 +1134,7 @@ fn hybrid_cache(
             pools,
             side_kv: index,
             lazy_recurrent_from,
+            shared_global_kv,
         },
         device,
     )
@@ -1598,6 +1774,40 @@ impl ModelWeights {
                 .filter(|&li| attention(start_layer + li))
                 .collect(),
         };
+        let shared_global_kv = match text.shared_global_kv_plan(cfg.shared_global_kv())? {
+            Some(plan) => {
+                if looped.is_some() {
+                    hanzo_ml::bail!(
+                        "ERR_KOKU_LOOP_UNSUPPORTED: shared_global_kv cannot be combined with looped recurrence passes"
+                    );
+                }
+                let donor = plan.donor_layer();
+                if donor < start_layer || donor >= start_layer + loaded_count {
+                    hanzo_ml::bail!(
+                        "ERR_KOKU_DONOR_OUTSIDE_PIPELINE_STAGE: donor layer {donor} is outside loaded layer range {start_layer}..{}",
+                        start_layer + loaded_count
+                    );
+                }
+                Some(
+                    crate::models::zen8_shared_kv::SharedGlobalKvRuntime::new_identity(
+                        plan,
+                        props.head_dim,
+                        text.hidden_size,
+                        dtype,
+                        &device,
+                    )?,
+                )
+            }
+            None => None,
+        };
+        let shared_cache_spec = shared_global_kv
+            .as_ref()
+            .map(|koku| (koku.plan.donor_layer() - start_layer, koku.plan.local_window()));
+        let side_kv_count = if shared_global_kv.is_some() {
+            1
+        } else {
+            attention_layers.len()
+        };
         let mut cache_props = props.clone();
         cache_props.block_count = loaded_count;
         let cache = hybrid_cache(
@@ -1605,7 +1815,8 @@ impl ModelWeights {
             cache_layers,
             &attention_cache,
             ngram,
-            attention_layers.len(),
+            side_kv_count,
+            shared_cache_spec,
             dtype,
             &device,
         )?;
@@ -1616,6 +1827,9 @@ impl ModelWeights {
             share.window_banks(&mut cache.hybrid(), props.block_count, cache_layers);
         }
         let zen8_ttt_overlay = load_zen8_ttt_overlay_if_active(&layers, text.hidden_size, &device)?;
+        let koku_meta_donor = shared_global_kv
+            .as_ref()
+            .map(|k| (k.plan.donor_layer(), k.plan.share_qsa_index()));
         Ok(Self {
             tok_embeddings: if host_embed && start_layer == 0 {
                 TokenEmbedding::dense_on_host(tok_embeddings, text.hidden_size, device.clone())
@@ -1665,6 +1879,10 @@ impl ModelWeights {
                         width: text.indexer_head_dim,
                     },
                 );
+                let kv = match koku_meta_donor {
+                    Some((donor, share_qsa)) => kv.with_shared_global_donor(donor, share_qsa),
+                    None => kv,
+                };
                 match unroll {
                     Some(u) => kv.with_loop_span(props.block_count, u.width()),
                     None => kv,
@@ -1685,6 +1903,7 @@ impl ModelWeights {
             personalization_gen: std::sync::atomic::AtomicU64::new(0),
             zen8_ttt_overlay: std::sync::Mutex::new(zen8_ttt_overlay),
             expert_prefetcher: None,
+            shared_global_kv,
         })
     }
 
@@ -2043,6 +2262,38 @@ impl ModelWeights {
         };
         let attention_layers = layers.iter().filter(|l| l.index.is_some()).count();
         let attention_local = |li: usize| attention(start_layer + li);
+        let shared_global_kv = match props.shared_global_kv {
+            Some(sgk) => {
+                let schedule: Vec<bool> = (0..props.block_count).map(&attention).collect();
+                let plan =
+                    crate::models::zen8_shared_kv::SharedGlobalKvPlan::build(sgk, &schedule)?;
+                let donor = plan.donor_layer();
+                if donor < start_layer || donor >= start_layer + loaded_count {
+                    hanzo_ml::bail!(
+                        "ERR_KOKU_DONOR_OUTSIDE_PIPELINE_STAGE: donor layer {donor} is outside loaded GGUF layer range {start_layer}..{}",
+                        start_layer + loaded_count
+                    );
+                }
+                Some(
+                    crate::models::zen8_shared_kv::SharedGlobalKvRuntime::new_identity(
+                        plan,
+                        props.head_dim,
+                        props.embedding_length,
+                        dtype,
+                        device,
+                    )?,
+                )
+            }
+            None => None,
+        };
+        let shared_cache_spec = shared_global_kv
+            .as_ref()
+            .map(|koku| (koku.plan.donor_layer() - start_layer, koku.plan.local_window()));
+        let side_kv_count = if shared_global_kv.is_some() && qsa.is_some() {
+            1
+        } else {
+            attention_layers
+        };
         let mut cache_props = props.clone();
         cache_props.block_count = loaded_count;
         let t_kv = std::time::Instant::now();
@@ -2051,7 +2302,8 @@ impl ModelWeights {
             loaded_count,
             &attention_local,
             ngram,
-            attention_layers,
+            side_kv_count,
+            shared_cache_spec,
             dtype,
             device,
         )?;
@@ -2124,6 +2376,37 @@ impl ModelWeights {
             None
         };
 
+        let gguf_paged_meta = shared_global_kv.as_ref().map(|koku| {
+            let attn_indices: Vec<usize> = (0..loaded_count)
+                .filter(|&li| attention_local(li))
+                .collect();
+            let base_meta = crate::paged_attention::ModelConfigMetadata {
+                max_seq_len: props.max_seq_len,
+                num_layers: loaded_count,
+                hidden_size: props.embedding_length,
+                num_kv_heads: props.head_count_kv,
+                num_attn_heads: props.head_count,
+                sliding_window: None,
+                k_head_dim: props.head_dim,
+                v_head_dim: props.head_dim,
+                kv_cache_layout: crate::paged_attention::KvCacheLayout::Standard,
+            };
+            let kv = match qsa {
+                Some(qsa_cfg) => crate::paged_attention::KvLayers::indexed(
+                    base_meta,
+                    &attn_indices,
+                    crate::paged_attention::IndexEntries {
+                        num_layers: loaded_count,
+                        width: qsa_cfg.dim(),
+                    },
+                ),
+                None => crate::paged_attention::KvLayers::new(base_meta, attn_indices),
+            };
+            kv.with_shared_global_donor(
+                koku.plan.donor_layer() - start_layer,
+                koku.plan.share_qsa_index(),
+            )
+        });
         let zen8_ttt_overlay =
             load_zen8_ttt_overlay_if_active(&layers, props.embedding_length, device)?;
         Ok(Self {
@@ -2152,7 +2435,7 @@ impl ModelWeights {
             ckpt: std::sync::Mutex::new(None),
             looped: None,
             cache_layers: loaded_count,
-            meta: None,
+            meta: gguf_paged_meta,
             gguf_props: Some(props),
             safetensors_cfg: None,
             mlx_folded: false,
@@ -2165,6 +2448,7 @@ impl ModelWeights {
             personalization_gen: std::sync::atomic::AtomicU64::new(0),
             zen8_ttt_overlay: std::sync::Mutex::new(zen8_ttt_overlay),
             expert_prefetcher,
+            shared_global_kv,
         })
     }
 }
@@ -2390,6 +2674,24 @@ impl ModelWeights {
     #[allow(dead_code)]
     pub fn qsa_budget(&self) -> usize {
         self.indexer_budget
+    }
+
+    /// Calibrated FP8 `(k_scale, v_scale)` owned by the active Koku (HIP-1657) donor layer's
+    /// `PagedAttention`, or `(None, None)` when Koku is disabled or the donor is non-FP8.
+    fn koku_donor_kv_scales(&self) -> (Option<&Tensor>, Option<&Tensor>) {
+        let Some(ref koku) = self.shared_global_kv else {
+            return (None, None);
+        };
+        let Some(local_idx) = koku.plan.donor_layer().checked_sub(self.start_layer) else {
+            return (None, None);
+        };
+        match self.layers.get(local_idx) {
+            Some(Layer {
+                mix: LayerImpl::FullAttention(donor_attn),
+                ..
+            }) => donor_attn.kv_scales(),
+            _ => (None, None),
+        }
     }
 
     /// The `canonical_base_sha256` of the checkpoint as measured at load; lineage checks use it
@@ -2923,6 +3225,11 @@ impl ModelWeights {
         let Some(props) = self.gguf_props.as_ref() else {
             hanzo_ml::bail!("attach_loop_from_dir is only for GGUF-loaded Zen 7 models");
         };
+        if self.shared_global_kv.is_some() {
+            hanzo_ml::bail!(
+                "ERR_KOKU_LOOP_UNSUPPORTED: shared_global_kv cannot be combined with looped recurrence passes"
+            );
+        }
         let experts = props.num_experts.ok_or_else(|| {
             hanzo_ml::Error::msg("zen7 loop requires an MoE model with expert_count")
         })?;
@@ -2944,6 +3251,11 @@ impl ModelWeights {
         let Some(props) = self.gguf_props.as_ref() else {
             hanzo_ml::bail!("attach_loop_from_dir is only for GGUF-loaded Zen 7 models");
         };
+        if self.shared_global_kv.is_some() {
+            hanzo_ml::bail!(
+                "ERR_KOKU_LOOP_UNSUPPORTED: shared_global_kv cannot be combined with looped recurrence passes"
+            );
+        }
         if limits.default == 0 || limits.default > limits.max {
             hanzo_ml::bail!(
                 "invalid zen7 loop limits: default={} exceeds max={}",
@@ -2995,12 +3307,17 @@ impl ModelWeights {
             .hybrid()
             .state_indices_host()
             .is_some_and(|s| s.len() == 1);
+        let shared_cache_spec = self
+            .shared_global_kv
+            .as_ref()
+            .map(|k| (k.plan.donor_layer(), k.plan.local_window()));
         self.cache = hybrid_cache(
             props,
             cache_layers,
             &attention_cache,
             ngram,
             attention_layers.len(),
+            shared_cache_spec,
             self.dtype,
             &self.device,
         )?;
@@ -3012,27 +3329,31 @@ impl ModelWeights {
         }
         self.cache_layers = cache_layers;
         if let Some(qsa) = self.qsa {
-            self.meta = Some(
-                crate::paged_attention::KvLayers::indexed(
-                    crate::paged_attention::ModelConfigMetadata {
-                        max_seq_len: props.max_seq_len,
-                        num_layers: cache_layers,
-                        hidden_size: props.embedding_length,
-                        num_kv_heads: props.head_count_kv,
-                        num_attn_heads: props.head_count,
-                        sliding_window: None,
-                        k_head_dim: props.head_dim,
-                        v_head_dim: props.head_dim,
-                        kv_cache_layout: crate::paged_attention::KvCacheLayout::Standard,
-                    },
-                    &attention_layers,
-                    crate::paged_attention::IndexEntries {
-                        num_layers: cache_layers,
-                        width: qsa.dim(),
-                    },
-                )
-                .with_loop_span(props.block_count, unroll.width()),
+            let kv = crate::paged_attention::KvLayers::indexed(
+                crate::paged_attention::ModelConfigMetadata {
+                    max_seq_len: props.max_seq_len,
+                    num_layers: cache_layers,
+                    hidden_size: props.embedding_length,
+                    num_kv_heads: props.head_count_kv,
+                    num_attn_heads: props.head_count,
+                    sliding_window: None,
+                    k_head_dim: props.head_dim,
+                    v_head_dim: props.head_dim,
+                    kv_cache_layout: crate::paged_attention::KvCacheLayout::Standard,
+                },
+                &attention_layers,
+                crate::paged_attention::IndexEntries {
+                    num_layers: cache_layers,
+                    width: qsa.dim(),
+                },
             );
+            let kv = match &self.shared_global_kv {
+                Some(koku) => {
+                    kv.with_shared_global_donor(koku.plan.donor_layer(), koku.plan.share_qsa_index())
+                }
+                None => kv,
+            };
+            self.meta = Some(kv.with_loop_span(props.block_count, unroll.width()));
         }
         tracing::info!(
             "zen7 loop (gguf): {} passes held of {}, span {}..{}, weights {} sha256 {}",
@@ -3084,6 +3405,9 @@ impl ModelWeights {
             return Some(DecodeGraphFallbackReason::Other);
         }
         if self.is_growth_enabled() {
+            return Some(DecodeGraphFallbackReason::Other);
+        }
+        if self.shared_global_kv.is_some() {
             return Some(DecodeGraphFallbackReason::Other);
         }
         if seqlen_offsets.iter().any(|&o| o == 0) {
@@ -3762,6 +4086,10 @@ impl ModelWeights {
             share: None,
             zen8_ttt: None,
             record_growth_telemetry: true,
+            shared_global_kv: self.shared_global_kv.as_ref(),
+            donor_kv_scales: self.koku_donor_kv_scales(),
+            pos_starts: &[0],
+            start_layer: self.start_layer,
         };
         let mut pending: Option<crate::models::hyper::PendingWrite> = None;
         for (i, layer) in self.layers.iter().enumerate().take(ngram_layer) {
@@ -4831,6 +5159,10 @@ impl ModelWeights {
             share: None,
             zen8_ttt: None,
             record_growth_telemetry: true,
+            shared_global_kv: self.shared_global_kv.as_ref(),
+            donor_kv_scales: self.koku_donor_kv_scales(),
+            pos_starts: &[0],
+            start_layer: self.start_layer,
         };
         let mut pending: Option<crate::models::hyper::PendingWrite> = None;
         for (i, layer) in self.layers.iter().enumerate().take(ngram_layer) {
@@ -6086,10 +6418,12 @@ impl ModelWeights {
 
         // When QSA handles attention in sparse mode (`batch.is_sparse()`) or via Unlimited QSA
         // Sliding Window, attention builds its own bounded mask and never reads `mask`, so skip
-        // materializing the O(seq * kv_len) causal mask.
+        // materializing the O(seq * kv_len) causal mask — EXCEPT when Koku paged prefill runs
+        // `seq_len > 1`, which must never receive `AttentionMask::None`.
         let skip_causal_mask = (batch.as_ref().is_some_and(qsa::Batch::is_sparse)
             || eager_qsa_sliding_active)
-            && all_attn_indexed;
+            && all_attn_indexed
+            && !(self.shared_global_kv.is_some() && metadata.is_some() && seq_len > 1);
         let mask = if skip_causal_mask {
             crate::attention::AttentionMask::None
         } else {
@@ -6114,13 +6448,19 @@ impl ModelWeights {
             DeviceMappedMask::from_single(mask)
         };
         // The eager index caches follow the n-gram pool (when present); the paged index entries
-        // follow the attention layers' K/V.
+        // follow the global KV banks (1 donor bank when Koku shared_global_kv is active, else all
+        // indexed attention layers).
         let side = self.cache_layers;
         let has_ngram = self.ngram_block().is_some();
+        let paged_kv_banks = if self.shared_global_kv.is_some() {
+            1
+        } else {
+            self.indexed_layers()
+        };
         let index = batch.as_ref().map(|batch| Index {
             batch,
             eager: side + usize::from(has_ngram),
-            paged: self.indexed_layers(),
+            paged: paged_kv_banks,
         });
         let zen8_ttt_active = if eager_qsa_sliding_active {
             match crate::kv_cache::Zen8TttConfig::global() {
@@ -6155,6 +6495,10 @@ impl ModelWeights {
             share: None,
             zen8_ttt: zen8_ttt_active.as_ref().map(|(cfg, ov)| (cfg, ov.as_ref())),
             record_growth_telemetry: true,
+            shared_global_kv: self.shared_global_kv.as_ref(),
+            donor_kv_scales: self.koku_donor_kv_scales(),
+            pos_starts: seqlen_offsets,
+            start_layer: self.start_layer,
         };
         // Hidden-state capture for DFlash/DSpark drafts is single-pass only; looped forwards
         // (`passes > 1`) bypass speculative drafting (`add_request` marks the sequence serial)
@@ -6196,10 +6540,15 @@ impl ModelWeights {
             // was reset to; attention layers count only their own cache ordinal.
             let mut g = cotangent.clone();
             for i in (0..self.layers.len()).rev() {
-                step.kv_layer = self.layers[..i]
-                    .iter()
-                    .filter(|l| matches!(l.mix, LayerImpl::FullAttention(_)))
-                    .count();
+                step.kv_layer = if let Some(ref koku) = self.shared_global_kv {
+                    let phys_i = self.start_layer + i;
+                    usize::from(phys_i > koku.plan.donor_layer())
+                } else {
+                    self.layers[..i]
+                        .iter()
+                        .filter(|l| matches!(l.mix, LayerImpl::FullAttention(_)))
+                        .count()
+                };
                 let xin = hanzo_ml::Var::from_tensor(&inputs[i])?;
                 let (y_raw, y_pend) =
                     self.layers[i].forward(i, xin.as_tensor().clone(), None, &mut step)?;
@@ -10279,6 +10628,7 @@ pub(crate) mod tests {
                 pools,
                 side_kv: 0,
                 lazy_recurrent_from: None,
+                shared_global_kv: None,
             },
             &dev,
         )
@@ -10348,6 +10698,10 @@ pub(crate) mod tests {
                     share: None,
                     zen8_ttt: None,
                     record_growth_telemetry: false,
+                    shared_global_kv: None,
+                    donor_kv_scales: (None, None),
+                    pos_starts: &[at],
+                    start_layer: 0,
                 };
                 let (xi_out, pend) = layer.forward(i, xi, None, &mut step)?;
                 outs.push(crate::models::hyper::flush_pending(xi_out, pend)?);

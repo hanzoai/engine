@@ -3575,6 +3575,30 @@ impl GatedFullAttention {
         (self.n_head, self.n_kv_head, self.head_dim)
     }
 
+    /// Read-only paged attention against a Koku (HIP-1657) donor layer's global KV cache.
+    /// Never calls `reshape_and_cache`; the donor layer has already written its K/V blocks.
+    #[allow(dead_code)]
+    pub(crate) fn attend_donor_paged(
+        &self,
+        q_global: &Tensor,
+        donor_paged_kv: &(Tensor, Tensor),
+        mask: &AttentionMask,
+        input_metadata: &PagedAttentionInputMetadata,
+    ) -> Result<Tensor> {
+        let Some(paged_attn) = &self.paged_attn else {
+            hanzo_ml::bail!("ERR_KOKU_NO_PAGED_ATTN: paged donor read requires PagedAttention");
+        };
+        paged_attn.forward_donor_cache(
+            q_global,
+            &donor_paged_kv.0,
+            &donor_paged_kv.1,
+            mask,
+            input_metadata,
+            &self.sdpa_params,
+            None,
+        )
+    }
+
     /// Writes rows `[tokens, heads, dim]` into the paged `(K, V)` entry `cache` at the forward's
     /// slots, the write this block's paged attention makes before it attends.
     pub(crate) fn write_paged(
@@ -5962,6 +5986,8 @@ pub(crate) struct PropsGGUF {
     /// Trailing multi-token-prediction blocks, excluded from `block_count`; the first sits at
     /// `blk.{block_count}`.
     pub(crate) nextn_predict_layers: usize,
+    /// Optional Zen 8 Koku (HIP-1657) shared global KV configuration (`None` by default).
+    pub(crate) shared_global_kv: Option<crate::models::zen8_shared_kv::SharedGlobalKvConfig>,
 }
 
 /// The file's `general.architecture`, which must be one of `allowed`.
@@ -6113,6 +6139,9 @@ impl PropsGGUF {
             moe_intermediate_size,
             is_moe,
             nextn_predict_layers: c.get_value::<u32>("nextn_predict_layers").unwrap_or(0) as usize,
+            shared_global_kv: crate::models::zen8_shared_kv::SharedGlobalKvConfig::from_gguf(
+                c, head_dim,
+            )?,
         })
     }
 }
@@ -7011,6 +7040,7 @@ mod tests {
             moe_intermediate_size: 0,
             is_moe: false,
             nextn_predict_layers: 0,
+            shared_global_kv: None,
         }
     }
 
