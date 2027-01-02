@@ -1,0 +1,48 @@
+# Builds the training binary in a runner VM. Training hosts never compile: push
+# a train/<name> branch, take the artifact of its run, then dispatch the run.
+name: Training binary
+on:
+  workflow_dispatch:
+  push:
+    branches: ["train/zen7-v3h-cuda"]
+permissions:
+  contents: read
+concurrency:
+  group: train-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: [linux-arm64]
+    container: nvidia/cuda:13.0.3-cudnn-devel-ubuntu24.04
+    timeout-minutes: 240
+    env:
+      DEBIAN_FRONTEND: noninteractive
+      CARGO_BUILD_JOBS: "2"
+      CARGO_INCREMENTAL: "0"
+      CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+      CUDA_HOME: /usr/local/cuda
+      CUDA_COMPUTE_CAP: "121"
+      NVIDIA_VISIBLE_DEVICES: "void"
+    steps:
+      - name: Install build prerequisites
+        run: |
+          apt-get update
+          apt-get install -y python3 --no-install-recommends nodejs curl git ca-certificates cmake pkg-config libssl-dev build-essential clang protobuf-compiler
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked --release -p hanzo-engine --bin zen7-qat --features cuda
+          cargo build --locked --release -p hanzo-cli --bin hanzo-engine --no-default-features --features cuda
+          mkdir -p dist
+          install -m 0755 target/release/zen7-qat dist/zen7-qat
+          install -m 0755 target/release/hanzo-engine dist/hanzo-engine
+          git rev-parse HEAD > dist/SOURCE_COMMIT
+          cd dist && sha256sum zen7-qat hanzo-engine > zen7-qat.sha256
+      - uses: actions/upload-artifact@v3
+        with:
+          name: zen7-qat-linux-arm64-cuda-${{ github.sha }}
+          path: dist/
+          if-no-files-found: error
