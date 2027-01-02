@@ -690,7 +690,7 @@ fn loader_auto_detection_and_catalog_registration() {
     assert!(entry.streaming_capable);
     assert_eq!(
         resolve_speech_dispatch("llada3_live"),
-        SpeechDispatchRoute::NativeCandle {
+        SpeechDispatchRoute::NativeHanzoMl {
             arch: "llada3_live",
             sample_rate_hz: 24_000,
         }

@@ -3,7 +3,7 @@
 //! Tracks the previous anchor frame grouped by `spatial_merge_size x spatial_merge_size` (`2x2`)
 //! macro-tiles, detects dirty tiles via exact + quantized 64-bit FNV-1a + L1 MAD, plans
 //! `ReuseAll` / `SparseDirty` / `FullFrame`, gathers dirty raw patches, and scatters updated
-//! merged tokens back into cached frame embeddings using pure Candle tensor ops.
+//! merged tokens back into cached frame embeddings using pure Hanzo ML tensor ops.
 
 use std::time::Duration;
 
@@ -168,7 +168,7 @@ pub fn gather_dirty_patches(pixel_values: &Tensor, dirty_patch_indices: &[u32]) 
 }
 
 /// Scatter `updated_tiles: [n_dirty, hidden_out]` into `cached_embeds: [n_tiles, hidden_out]` via
-/// pure Candle `cat` + `index_select` (CPU, Metal, and CUDA compatible; zero rounding drift).
+/// pure Hanzo ML `cat` + `index_select` (CPU, Metal, and CUDA compatible; zero rounding drift).
 pub fn scatter_updated_tiles(
     cached_embeds: &Tensor,
     updated_tiles: &Tensor,

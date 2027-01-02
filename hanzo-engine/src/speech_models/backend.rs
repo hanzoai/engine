@@ -20,7 +20,7 @@ pub trait SpeechBackend: Send + Sync {
 /// Dispatch decision for any catalogued speech repo/arch.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SpeechDispatchRoute {
-    NativeCandle {
+    NativeHanzoMl {
         arch: &'static str,
         sample_rate_hz: u32,
     },
@@ -39,7 +39,7 @@ pub fn resolve_speech_dispatch(model_id_or_repo: &str) -> SpeechDispatchRoute {
         return SpeechDispatchRoute::Unknown;
     };
     match entry.backend {
-        SpeechBackendKind::NativeCandleSafetensors => SpeechDispatchRoute::NativeCandle {
+        SpeechBackendKind::NativeSafetensors => SpeechDispatchRoute::NativeHanzoMl {
             arch: entry.arch,
             sample_rate_hz: entry.sample_rate_hz,
         },
@@ -372,7 +372,7 @@ impl SpeechBackend for CatalogSpeechAdapter {
     fn is_ready(&self) -> bool {
         matches!(
             self.entry.backend,
-            SpeechBackendKind::NativeCandleSafetensors
+            SpeechBackendKind::NativeSafetensors
         )
     }
     fn validate_config(&self, config_json: &str) -> Result<(), String> {

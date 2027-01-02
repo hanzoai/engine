@@ -161,6 +161,35 @@ pub struct GgufMatMul {
     _shared_bank: Option<Arc<SharedGgufExpertBank>>,
 }
 
+/// Validate that a UQFF GGUF `weight` payload's byte length matches `dims` and `dtype`
+/// before allocating or reinterpreting raw bytes in `qtensor_from_ggml`.
+pub(crate) fn validate_uqff_gguf_weight_bytes(
+    dtype: GgmlDType,
+    dims: &[usize],
+    actual_bytes: usize,
+) -> Result<()> {
+    let overflow = || hanzo_ml::Error::Msg(format!("UQFF GGUF weight shape {dims:?} overflows"));
+    let elems = dims
+        .iter()
+        .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+        .ok_or_else(overflow)?;
+    let block = dtype.block_size();
+    if dims.last().is_none_or(|d| !d.is_multiple_of(block)) {
+        hanzo_ml::bail!(
+            "UQFF GGUF weight shape {dims:?} is not a whole number of {dtype:?} blocks of {block}"
+        );
+    }
+    let expected = (elems / block)
+        .checked_mul(dtype.type_size())
+        .ok_or_else(overflow)?;
+    if actual_bytes != expected {
+        hanzo_ml::bail!(
+            "UQFF GGUF weight byte length mismatch for {dtype:?} {dims:?}: expected {expected} bytes, got {actual_bytes}"
+        );
+    }
+    Ok(())
+}
+
 impl GgufMatMul {
     /// Wrap a resident [`SharedGgufExpertBank`] as a `GgufMatMul` while retaining the strong `Arc`
     /// so the canonical `ResidentRegistry` entry stays live for the lifetime of this layer.
@@ -843,6 +872,7 @@ impl QuantizedSerde for GgufMatMul {
         for _ in 0..n_dims {
             dims.push(buffer.read_u32::<LittleEndian>()? as usize)
         }
+        validate_uqff_gguf_weight_bytes(dtype, &dims, data_len)?;
 
         let mut tensor_data = vec![0; data_len];
         buffer.read_exact(&mut tensor_data)?;
@@ -893,6 +923,7 @@ impl QuantizedSerde for GgufMatMul {
         for _ in 0..n_dims {
             dims.push(buffer.read_u32::<LittleEndian>()? as usize)
         }
+        validate_uqff_gguf_weight_bytes(dtype, &dims, data_len)?;
 
         let mut tensor_data = vec![0; data_len];
         buffer.read_exact(&mut tensor_data)?;
@@ -1042,5 +1073,14 @@ mod tests {
             "dropping all model Arcs must release Weak<SharedGgufExpertBank> immediately"
         );
         Ok(())
+    }
+
+    #[test]
+    fn uqff_gguf_weight_bytes_rejects_mismatch_and_overflow() {
+        let q8_bytes = (64 * 32 / GgmlDType::Q8_0.block_size()) * GgmlDType::Q8_0.type_size();
+        assert!(validate_uqff_gguf_weight_bytes(GgmlDType::Q8_0, &[64, 32], q8_bytes).is_ok());
+        assert!(validate_uqff_gguf_weight_bytes(GgmlDType::Q8_0, &[64, 32], q8_bytes - 1).is_err());
+        assert!(validate_uqff_gguf_weight_bytes(GgmlDType::Q8_0, &[64, 17], q8_bytes).is_err());
+        assert!(validate_uqff_gguf_weight_bytes(GgmlDType::Q8_0, &[usize::MAX, 32], 0).is_err());
     }
 }

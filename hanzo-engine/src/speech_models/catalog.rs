@@ -49,8 +49,8 @@ impl SpeechLicense {
 /// Execution backend kind for a catalogued speech model.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SpeechBackendKind {
-    /// Natively implemented in `hanzo-engine` over Candle / `ShardedVarBuilder`.
-    NativeCandleSafetensors,
+    /// Natively implemented in `hanzo-engine` over Hanzo ML / `ShardedVarBuilder`.
+    NativeSafetensors,
     /// Telegram `.tzf` streaming conformer container / backend adapter.
     AdapterTzfConformer,
     /// Backend-agnostic ONNX Runtime / `hanzo-onnx` execution adapter.
@@ -190,7 +190,7 @@ pub const SOTA_SPEECH_CATALOG: &[SpeechCatalogEntry] = &[
         hf_repo: "Qwen/Qwen3-ASR-0.6B",
         task: SpeechTask::Asr,
         arch: "qwen3_asr",
-        backend: SpeechBackendKind::NativeCandleSafetensors,
+        backend: SpeechBackendKind::NativeSafetensors,
         license: SpeechLicense::Apache2,
         sample_rate_hz: 16_000,
         streaming_capable: true,
@@ -202,7 +202,7 @@ pub const SOTA_SPEECH_CATALOG: &[SpeechCatalogEntry] = &[
         },
         capabilities: asr_caps(
             600.0, 52, 1_280, 960, 140, true, false, None,
-            "Native Candle Qwen3-ASR 0.6B; 52 languages/dialects, streaming",
+            "Native Hanzo ML Qwen3-ASR 0.6B; 52 languages/dialects, streaming",
         ),
     },
     SpeechCatalogEntry {
@@ -253,7 +253,7 @@ pub const SOTA_SPEECH_CATALOG: &[SpeechCatalogEntry] = &[
         hf_repo: "openai/whisper-large-v3-turbo",
         task: SpeechTask::Asr,
         arch: "whisper",
-        backend: SpeechBackendKind::NativeCandleSafetensors,
+        backend: SpeechBackendKind::NativeSafetensors,
         license: SpeechLicense::Mit,
         sample_rate_hz: 16_000,
         streaming_capable: true,
@@ -296,7 +296,7 @@ pub const SOTA_SPEECH_CATALOG: &[SpeechCatalogEntry] = &[
         hf_repo: "Qwen/Qwen3-TTS-12Hz-0.6B-Base",
         task: SpeechTask::Tts,
         arch: "qwen3_tts",
-        backend: SpeechBackendKind::NativeCandleSafetensors,
+        backend: SpeechBackendKind::NativeSafetensors,
         license: SpeechLicense::Apache2,
         sample_rate_hz: 24_000,
         streaming_capable: true,
@@ -308,7 +308,7 @@ pub const SOTA_SPEECH_CATALOG: &[SpeechCatalogEntry] = &[
         },
         capabilities: tts_caps(
             600.0, 10, 1_280, 1_024, 97, Some(3), true, false,
-            "Native Candle Qwen3-TTS 0.6B; 10 langs, 3s zero-shot clone + style prompt",
+            "Native Hanzo ML Qwen3-TTS 0.6B; 10 langs, 3s zero-shot clone + style prompt",
         ),
     },
     SpeechCatalogEntry {
@@ -321,7 +321,7 @@ pub const SOTA_SPEECH_CATALOG: &[SpeechCatalogEntry] = &[
         hf_repo: "Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice",
         task: SpeechTask::Tts,
         arch: "qwen3_tts",
-        backend: SpeechBackendKind::NativeCandleSafetensors,
+        backend: SpeechBackendKind::NativeSafetensors,
         license: SpeechLicense::Apache2,
         sample_rate_hz: 24_000,
         streaming_capable: true,
@@ -333,7 +333,7 @@ pub const SOTA_SPEECH_CATALOG: &[SpeechCatalogEntry] = &[
         },
         capabilities: tts_caps(
             600.0, 10, 1_280, 1_024, 97, Some(3), true, false,
-            "Native Candle Qwen3-TTS CustomVoice 0.6B; 10 langs, style + preset voices",
+            "Native Hanzo ML Qwen3-TTS CustomVoice 0.6B; 10 langs, style + preset voices",
         ),
     },
     SpeechCatalogEntry {
@@ -431,7 +431,7 @@ pub const SOTA_SPEECH_CATALOG: &[SpeechCatalogEntry] = &[
         hf_repo: "inclusionAI/LLaDA3.0-Live",
         task: SpeechTask::FullDuplex,
         arch: "llada3_live",
-        backend: SpeechBackendKind::NativeCandleSafetensors,
+        backend: SpeechBackendKind::NativeSafetensors,
         license: SpeechLicense::Apache2,
         sample_rate_hz: 24_000,
         streaming_capable: true,
@@ -452,7 +452,7 @@ pub const SOTA_SPEECH_CATALOG: &[SpeechCatalogEntry] = &[
         hf_repo: "openbmb/MiniCPM-o-5_5",
         task: SpeechTask::FullDuplex,
         arch: "minicpmo5",
-        backend: SpeechBackendKind::NativeCandleSafetensors,
+        backend: SpeechBackendKind::NativeSafetensors,
         license: SpeechLicense::Apache2,
         sample_rate_hz: 24_000,
         streaming_capable: true,
@@ -478,7 +478,7 @@ pub const SOTA_SPEECH_CATALOG: &[SpeechCatalogEntry] = &[
         hf_repo: "Qwen/Qwen3-Omni-30B-A3B-Instruct",
         task: SpeechTask::FullDuplex,
         arch: "qwen3_omni_moe",
-        backend: SpeechBackendKind::NativeCandleSafetensors,
+        backend: SpeechBackendKind::NativeSafetensors,
         license: SpeechLicense::Apache2,
         sample_rate_hz: 24_000,
         streaming_capable: true,

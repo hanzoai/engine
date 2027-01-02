@@ -354,7 +354,7 @@ impl LatentConvergenceGate {
         }
     }
 
-    /// Measure convergence between two Candle [`Tensor`] hidden states.
+    /// Measure convergence between two Hanzo ML [`Tensor`] hidden states.
     ///
     /// When `prev` and `curr` share the same shape, compares all elements directly. When both are
     /// 3D `[B, L, D]` with matching `(B, D)` but different sequence lengths (e.g. hop 0 prompt
@@ -524,7 +524,7 @@ impl AdaptiveDepthController {
         self.apply_sample(sample)
     }
 
-    /// Evaluate one recurrent hop on Candle [`Tensor`] hidden states `(prev_h, curr_h)`.
+    /// Evaluate one recurrent hop on Hanzo ML [`Tensor`] hidden states `(prev_h, curr_h)`.
     pub fn step(&mut self, prev_h: &Tensor, curr_h: &Tensor) -> Result<HopDecision> {
         if !self.cfg.enabled {
             let _ = align_comparable_tensors(prev_h, curr_h)?;
