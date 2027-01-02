@@ -20,6 +20,13 @@ on:
       - 'scripts/*cuda-release*.sh'
       - 'hanzo-engine/src/models/zen7*'
       - 'hanzo-engine/src/models/quantized_qwen3_5_moe.rs'
+      - 'hanzo-engine/src/kv_cache/**'
+      - 'hanzo-engine/src/engine/**'
+      - 'hanzo-engine/src/paged_attention/**'
+      - 'hanzo-engine/src/pipeline/**'
+      - 'hanzo-engine/src/scheduler/**'
+      - 'hanzo-engine/src/sequence.rs'
+      - 'hanzo-server-core/**'
       - 'hanzo-quant/src/bin/nvfp4.rs'
   pull_request:
     branches: [main]
@@ -27,6 +34,13 @@ on:
       - '.hanzo/workflows/zen7-tools-candidate.yml'
       - 'hanzo-engine/src/models/zen7*'
       - 'hanzo-engine/src/models/quantized_qwen3_5_moe.rs'
+      - 'hanzo-engine/src/kv_cache/**'
+      - 'hanzo-engine/src/engine/**'
+      - 'hanzo-engine/src/paged_attention/**'
+      - 'hanzo-engine/src/pipeline/**'
+      - 'hanzo-engine/src/scheduler/**'
+      - 'hanzo-engine/src/sequence.rs'
+      - 'hanzo-server-core/**'
       - 'hanzo-quant/src/bin/nvfp4.rs'
 
 permissions:
@@ -59,6 +73,13 @@ jobs:
 
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+
+      - name: Run hybrid_prefix and zen7_qat unit tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p hanzo-engine --lib -- hybrid_prefix
+          cargo test --locked -p hanzo-engine --lib -- zen7_qat::tests
 
       - name: Build universal hanzo-engine, zen7-qat, and hanzo-nvfp4 (shared target-cuda-universal)
         shell: bash
