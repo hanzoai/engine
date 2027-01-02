@@ -8,6 +8,27 @@ use std::time::{Duration, Instant};
 use tracing::info;
 
 use super::overlap_scheduler::{OverlapStats, OverlapTelemetry};
+use crate::kv_cache::RecurrentPoolMetrics;
+
+#[derive(Default)]
+struct RecurrentPoolAtomics {
+    present: AtomicBool,
+    capacity: AtomicUsize,
+    max_capacity: AtomicUsize,
+    active_slots: AtomicUsize,
+    free_slots: AtomicUsize,
+    pending_reclaim: AtomicUsize,
+    allocations_total: AtomicU64,
+    reclamations_total: AtomicU64,
+    drop_reclamations_total: AtomicU64,
+    orphan_reclamations_total: AtomicU64,
+    deferrals_total: AtomicU64,
+    sync_barriers_total: AtomicU64,
+    double_free_ignored_total: AtomicU64,
+    reset_failures_total: AtomicU64,
+    max_slot_hold_ms: AtomicU64,
+    invariant_ok: AtomicBool,
+}
 
 pub struct IntervalLogger {
     enable_logging: Arc<AtomicBool>,
@@ -27,6 +48,7 @@ pub struct IntervalLogger {
     kv_used: AtomicUsize,
     kv_positions: AtomicUsize,
     prefix: PrefixCounters,
+    recurrent_pool: RecurrentPoolAtomics,
     overlap: Arc<OverlapTelemetry>,
 }
 
@@ -247,6 +269,7 @@ impl IntervalLogger {
             kv_used: AtomicUsize::new(0),
             kv_positions: AtomicUsize::new(0),
             prefix: PrefixCounters::default(),
+            recurrent_pool: RecurrentPoolAtomics::default(),
             overlap,
         }
     }
@@ -386,6 +409,102 @@ impl IntervalLogger {
 
     pub fn set_num_waiting(&self, waiting: usize) {
         self.num_waiting.store(waiting, Ordering::Relaxed);
+    }
+
+    /// Publish lock-free recurrent-state pool telemetry for `/metrics` and diagnostics.
+    pub fn set_recurrent_pool_metrics(&self, m: RecurrentPoolMetrics) {
+        self.recurrent_pool
+            .capacity
+            .store(m.capacity, Ordering::Relaxed);
+        self.recurrent_pool
+            .max_capacity
+            .store(m.max_capacity.unwrap_or(0), Ordering::Relaxed);
+        self.recurrent_pool
+            .active_slots
+            .store(m.active_slots, Ordering::Relaxed);
+        self.recurrent_pool
+            .free_slots
+            .store(m.free_slots, Ordering::Relaxed);
+        self.recurrent_pool
+            .pending_reclaim
+            .store(m.pending_reclaim, Ordering::Relaxed);
+        self.recurrent_pool
+            .allocations_total
+            .store(m.allocations_total, Ordering::Relaxed);
+        self.recurrent_pool
+            .reclamations_total
+            .store(m.reclamations_total, Ordering::Relaxed);
+        self.recurrent_pool
+            .drop_reclamations_total
+            .store(m.drop_reclamations_total, Ordering::Relaxed);
+        self.recurrent_pool
+            .orphan_reclamations_total
+            .store(m.orphan_reclamations_total, Ordering::Relaxed);
+        self.recurrent_pool
+            .deferrals_total
+            .store(m.deferrals_total, Ordering::Relaxed);
+        self.recurrent_pool
+            .sync_barriers_total
+            .store(m.sync_barriers_total, Ordering::Relaxed);
+        self.recurrent_pool
+            .double_free_ignored_total
+            .store(m.double_free_ignored_total, Ordering::Relaxed);
+        self.recurrent_pool
+            .reset_failures_total
+            .store(m.reset_failures_total, Ordering::Relaxed);
+        self.recurrent_pool
+            .max_slot_hold_ms
+            .store(m.max_slot_hold_ms, Ordering::Relaxed);
+        self.recurrent_pool
+            .invariant_ok
+            .store(m.invariant_ok, Ordering::Relaxed);
+        self.recurrent_pool.present.store(true, Ordering::Release);
+    }
+
+    /// Read the most recently published recurrent-state pool telemetry, if the model is hybrid.
+    pub fn recurrent_pool_metrics(&self) -> Option<RecurrentPoolMetrics> {
+        if !self.recurrent_pool.present.load(Ordering::Acquire) {
+            return None;
+        }
+        let max_cap = self.recurrent_pool.max_capacity.load(Ordering::Relaxed);
+        Some(RecurrentPoolMetrics {
+            capacity: self.recurrent_pool.capacity.load(Ordering::Relaxed),
+            max_capacity: (max_cap > 0).then_some(max_cap),
+            active_slots: self.recurrent_pool.active_slots.load(Ordering::Relaxed),
+            free_slots: self.recurrent_pool.free_slots.load(Ordering::Relaxed),
+            pending_reclaim: self.recurrent_pool.pending_reclaim.load(Ordering::Relaxed),
+            allocations_total: self
+                .recurrent_pool
+                .allocations_total
+                .load(Ordering::Relaxed),
+            reclamations_total: self
+                .recurrent_pool
+                .reclamations_total
+                .load(Ordering::Relaxed),
+            drop_reclamations_total: self
+                .recurrent_pool
+                .drop_reclamations_total
+                .load(Ordering::Relaxed),
+            orphan_reclamations_total: self
+                .recurrent_pool
+                .orphan_reclamations_total
+                .load(Ordering::Relaxed),
+            deferrals_total: self.recurrent_pool.deferrals_total.load(Ordering::Relaxed),
+            sync_barriers_total: self
+                .recurrent_pool
+                .sync_barriers_total
+                .load(Ordering::Relaxed),
+            double_free_ignored_total: self
+                .recurrent_pool
+                .double_free_ignored_total
+                .load(Ordering::Relaxed),
+            reset_failures_total: self
+                .recurrent_pool
+                .reset_failures_total
+                .load(Ordering::Relaxed),
+            max_slot_hold_ms: self.recurrent_pool.max_slot_hold_ms.load(Ordering::Relaxed),
+            invariant_ok: self.recurrent_pool.invariant_ok.load(Ordering::Relaxed),
+        })
     }
 
     /// Return cumulative prefix cache (hits, total_sequences).

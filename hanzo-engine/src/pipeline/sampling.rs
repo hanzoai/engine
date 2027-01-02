@@ -600,49 +600,58 @@ pub(crate) async fn finish_or_add_toks_to_seq(
             };
             record_group_finish_with_status(this.drafter(), seq, false, non_stream_status);
 
-            let mut group = seq.get_mut_group();
-            if group.is_chat {
-                let response = crate::ChatCompletionResponse {
-                    id: seq.id().to_string(),
-                    choices: group.get_choices().to_vec(),
-                    created: seq.creation_time(),
-                    model: pipeline_name,
-                    system_fingerprint: crate::SYSTEM_FINGERPRINT.to_string(),
-                    object: "chat.completion".to_string(),
-                    usage: group.get_usage(),
-                    agentic_tool_calls: None,
-                    files: None,
-                    session_id: None,
-                };
-                if declined {
-                    group
-                        .send_chat_model_error(
-                            crate::tools::FORCED_CALL_DECLINED.to_string(),
-                            response,
-                            seq.responder(),
-                        )
-                        .await
-                        .map_err(hanzo_ml::Error::msg)?;
+            let send_res = {
+                let mut group = seq.get_mut_group();
+                if group.is_chat {
+                    let response = crate::ChatCompletionResponse {
+                        id: seq.id().to_string(),
+                        choices: group.get_choices().to_vec(),
+                        created: seq.creation_time(),
+                        model: pipeline_name,
+                        system_fingerprint: crate::SYSTEM_FINGERPRINT.to_string(),
+                        object: "chat.completion".to_string(),
+                        usage: group.get_usage(),
+                        agentic_tool_calls: None,
+                        files: None,
+                        session_id: None,
+                    };
+                    if declined {
+                        group
+                            .send_chat_model_error(
+                                crate::tools::FORCED_CALL_DECLINED.to_string(),
+                                response,
+                                seq.responder(),
+                            )
+                            .await
+                    } else {
+                        group
+                            .maybe_send_chat_done_response(response, seq.responder())
+                            .await
+                    }
                 } else {
+                    let completion_response = crate::CompletionResponse {
+                        id: seq.id().to_string(),
+                        choices: group.get_completion_choices(),
+                        created: seq.creation_time(),
+                        model: pipeline_name,
+                        system_fingerprint: crate::SYSTEM_FINGERPRINT.to_string(),
+                        object: "text_completion".to_string(),
+                        usage: group.get_usage(),
+                    };
                     group
-                        .maybe_send_chat_done_response(response, seq.responder())
+                        .maybe_send_completion_done_response(completion_response, seq.responder())
                         .await
-                        .map_err(hanzo_ml::Error::msg)?;
                 }
-            } else {
-                let completion_response = crate::CompletionResponse {
-                    id: seq.id().to_string(),
-                    choices: group.get_completion_choices(),
-                    created: seq.creation_time(),
-                    model: pipeline_name,
-                    system_fingerprint: crate::SYSTEM_FINGERPRINT.to_string(),
-                    object: "text_completion".to_string(),
-                    usage: group.get_usage(),
-                };
-                group
-                    .maybe_send_completion_done_response(completion_response, seq.responder())
-                    .await
-                    .map_err(hanzo_ml::Error::msg)?;
+            };
+            if let Err(send_err) = send_res {
+                // Isolate downstream client disconnects to this sequence so co-scheduled
+                // batch peers are never aborted and prefix caches are not wiped.
+                tracing::debug!(
+                    seq_id = seq.id(),
+                    error = %send_err,
+                    "Client disconnected before final non-streaming response delivery; canceling sequence cleanly"
+                );
+                seq.set_state(SequenceState::Done(StopReason::Canceled));
             }
         }
         this.reset_non_granular_state();
@@ -972,7 +981,24 @@ pub async fn sample_and_add_toks(
     }
 
     for (sampled, seq) in std::iter::zip(sampled_vec, seqs.iter_mut()) {
-        let next_token = crate::handle_seq_error_stateaware_ok!(sampled, seq);
+        // Isolate per-sequence sampling failures so remaining healthy sequences in the batch
+        // still commit their sampled token and stay aligned with their KV/recurrent offsets.
+        let next_token = match sampled {
+            Ok(tok) => tok,
+            Err(e) => {
+                if seq
+                    .responder()
+                    .send(crate::response::Response::InternalError(e.into()))
+                    .await
+                    .is_err()
+                {
+                    tracing::warn!(seq_id = seq.id(), "Receiver disconnected on sampling error");
+                }
+                seq.record_error_terminal_trace();
+                seq.set_state(SequenceState::Error);
+                continue;
+            }
+        };
 
         let metadata = this.get_metadata();
         let eos_tok = if disable_eos_stop {
@@ -981,7 +1007,23 @@ pub async fn sample_and_add_toks(
             Some(&metadata.eos_tok[..])
         };
 
-        finish_or_add_toks_to_seq(this, prefix_cacher, seq, next_token, eos_tok, true).await?;
+        if let Err(e) =
+            finish_or_add_toks_to_seq(this, prefix_cacher, seq, next_token, eos_tok, true).await
+        {
+            if seq
+                .responder()
+                .send(crate::response::Response::InternalError(e.into()))
+                .await
+                .is_err()
+            {
+                tracing::warn!(
+                    seq_id = seq.id(),
+                    "Receiver disconnected on post-sample error"
+                );
+            }
+            seq.record_error_terminal_trace();
+            seq.set_state(SequenceState::Error);
+        }
     }
 
     Ok(())

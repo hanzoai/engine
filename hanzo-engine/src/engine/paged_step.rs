@@ -24,6 +24,7 @@ use crate::{
 };
 
 use super::{
+    hybrid_prefix::ForwardProgressMonitor,
     logger::Phase,
     overlap_scheduler::{CommittedLookahead, LookaheadOutcome, SequenceStepSnapshot},
     Engine, TERMINATE_ALL_NEXT_STEP,
@@ -178,26 +179,18 @@ impl Engine {
         rng: &Arc<std::sync::Mutex<Isaac64Rng>>,
         run_start: Instant,
         consecutive_empty_steps: &mut u32,
+        progress_monitor: &mut ForwardProgressMonitor,
     ) -> PagedStepControl {
-        // Release any recurrent slots freed by preemptions during `schedule()`
-        // immediately so newly admitted prompts can reuse them without growing.
-        {
-            let preempted_slots = scheduler.take_preempted_recurrent_indices();
-            if !preempted_slots.is_empty() {
-                let pipeline = get_mut_arcmutex!(self.pipeline);
-                if !pipeline.get_metadata().no_kv_cache && pipeline.has_hybrid_cache() {
-                    let mut hybrid_cache = pipeline.cache().hybrid();
-                    for idx in preempted_slots {
-                        hybrid_cache.free_seq(idx);
-                    }
-                }
-            }
-        }
+        // Drain any RAII-reclaimed or preempted recurrent slots immediately so newly admitted
+        // prompts can reuse them without growing or deferring.
+        self.drain_scheduler_recurrent_slots(scheduler);
 
         if output.scheduled.is_empty() {
             if scheduler.waiting_len() > 0 {
                 let has_active = scheduler.running_len() > 0;
                 *consecutive_empty_steps = consecutive_empty_steps.saturating_add(1);
+                progress_monitor.record_empty_tick(false);
+                self.diagnose_forward_progress_stall(scheduler, progress_monitor);
                 if should_backoff_empty_step(has_active, *consecutive_empty_steps) {
                     self.reap_finished_sequences(scheduler);
                     return PagedStepControl::EmptyTick { has_active };
@@ -213,6 +206,8 @@ impl Engine {
         if is_prompt && !self.admit_hybrid_recurrent_slots(scheduler, &mut output) {
             let has_active = scheduler.running_len() > 0;
             *consecutive_empty_steps = consecutive_empty_steps.saturating_add(1);
+            progress_monitor.record_empty_tick(true);
+            self.diagnose_forward_progress_stall(scheduler, progress_monitor);
             return PagedStepControl::EmptyTick { has_active };
         }
 
@@ -237,6 +232,8 @@ impl Engine {
             if !self.restore_hybrid_recurrent_prefixes(scheduler, &mut output) {
                 let has_active = scheduler.running_len() > 0;
                 *consecutive_empty_steps = consecutive_empty_steps.saturating_add(1);
+                progress_monitor.record_empty_tick(true);
+                self.diagnose_forward_progress_stall(scheduler, progress_monitor);
                 return PagedStepControl::EmptyTick { has_active };
             }
         }
@@ -245,7 +242,8 @@ impl Engine {
 
         let block_size = scheduler.block_size().unwrap();
         let kv_cache_manager = scheduler.kv_cache_manager().unwrap();
-        let has_waiting_or_prefilling = scheduler.waiting_len() > 0;
+        let has_waiting_or_prefilling =
+            scheduler.waiting_len() > 0 || scheduler.prefilling_len() > 0;
 
         // Overlap step t+1 lookahead metadata preparation with step t's forward+sampling pass
         // for steady-state paged decode batches when OVERLAP_SCHED is enabled.
@@ -355,6 +353,11 @@ impl Engine {
                         self.prefix_cacher
                     );
                 }
+                // Drop per-sequence locks and reap errored sequences immediately so their KV
+                // blocks and recurrent slots return to the pool before the next tick.
+                drop(guards_mut);
+                drop(guards);
+                self.reap_finished_sequences(scheduler);
                 return PagedStepControl::ContinueLoop;
             }
         };
@@ -379,6 +382,7 @@ impl Engine {
             })
             .sum();
         self.logger.add_tokens_processed(total_processed_tokens);
+        progress_monitor.record_progress(total_processed_tokens);
 
         self.capture_hybrid_recurrent_snapshots(scheduler, &guards_mut);
 
@@ -443,7 +447,7 @@ impl Engine {
                 output.scheduled,
                 &mut kv_mgr,
                 scheduler.waiting_len(),
-                0,
+                scheduler.prefilling_len(),
                 prefix_caching_enabled,
                 terminate_requested,
             ) {

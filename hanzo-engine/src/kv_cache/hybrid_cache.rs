@@ -7,9 +7,17 @@
 //! The key insight is that recurrent state is accessed via `state_indices` which map
 //! each sequence in the current batch to its slot in the pool.
 
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
 use hanzo_ml::{DType, Device, IndexOp, Result, Tensor};
 
 use super::qsa_sliding::{QsaSlidingLayerState, QsaSlidingWindowConfig};
+use super::recurrent_lease::{
+    ReclaimEntry, RecurrentPoolCounters, RecurrentPoolMetrics, RecurrentReclaimQueue,
+    RecurrentSlotLease, SlotOwnershipRecord,
+};
 use super::zen8_ttt::Zen8TttLayerState;
 use super::KvCache;
 use crate::layers_masker::PastKvLenCache;
@@ -373,34 +381,100 @@ impl RecurrentStatePool {
     /// Allocate a state slot for a new sequence. Returns the slot index.
     /// The pool grows dynamically up to `max_capacity` if no free slots are available.
     /// Returns `None` without attempting GPU allocation once `max_capacity` is reached.
-    /// The slot's state is reset to zeros to prevent state bleeding.
+    /// The slot's state is reset to zeros to prevent state bleeding; fails closed on reset error.
     pub fn allocate(&mut self) -> Option<usize> {
         if let Some(max_cap) = self.max_capacity {
             if self.in_use_slots() >= max_cap {
                 return None;
             }
         }
-        if self.free_slots.is_empty() {
+        let next_pos = |free: &[usize], max_cap: Option<usize>| -> Option<usize> {
+            match max_cap {
+                Some(cap) => free.iter().rposition(|&idx| idx < cap),
+                None => free.len().checked_sub(1),
+            }
+        };
+        if next_pos(&self.free_slots, self.max_capacity).is_none() {
             if let Err(e) = self.grow() {
                 tracing::warn!("Recurrent state pool could not grow (deferring to queue): {e}");
                 return None;
             }
         }
-        let slot_idx = self.free_slots.pop()?;
-        if self.reset_slot(slot_idx).is_err() {
-            tracing::warn!("Failed to reset recurrent state slot {slot_idx}, state may be stale");
+        let pos = next_pos(&self.free_slots, self.max_capacity)?;
+        let slot_idx = self.free_slots.remove(pos);
+        if let Err(e) = self.reset_slot(slot_idx) {
+            tracing::error!(
+                slot = slot_idx,
+                error = %e,
+                "Failed to reset recurrent state slot before allocation; rolling back slot"
+            );
+            self.free_slots.push(slot_idx);
+            return None;
         }
         Some(slot_idx)
+    }
+
+    /// Free a state slot when a sequence completes. Idempotent; returns true if reclaimed.
+    pub(crate) fn free_checked(&mut self, slot_idx: usize) -> bool {
+        if slot_idx >= self.capacity {
+            tracing::error!(
+                slot = slot_idx,
+                capacity = self.capacity,
+                "Attempted to free out-of-bounds recurrent state slot"
+            );
+            return false;
+        }
+        self.trail = None;
+        self.seqlen_offsets[slot_idx] = 0;
+        if !self.free_slots.contains(&slot_idx) {
+            self.free_slots.push(slot_idx);
+            true
+        } else {
+            false
+        }
     }
 
     /// Free a state slot when a sequence completes.
     pub fn free(&mut self, slot_idx: usize) {
         debug_assert!(slot_idx < self.capacity);
-        self.trail = None;
-        self.seqlen_offsets[slot_idx] = 0;
-        if !self.free_slots.contains(&slot_idx) {
-            self.free_slots.push(slot_idx);
+        let _ = self.free_checked(slot_idx);
+    }
+
+    /// Verify exact slot accounting (`in_use + free == capacity`, unique in-bounds free list).
+    pub fn verify_invariants(&self) -> std::result::Result<(), String> {
+        if self.seqlen_offsets.len() != self.capacity {
+            return Err(format!(
+                "seqlen_offsets len ({}) != capacity ({})",
+                self.seqlen_offsets.len(),
+                self.capacity
+            ));
         }
+        let mut seen = HashSet::with_capacity(self.free_slots.len());
+        for &slot in &self.free_slots {
+            if slot >= self.capacity {
+                return Err(format!(
+                    "free slot {slot} out of bounds for capacity {}",
+                    self.capacity
+                ));
+            }
+            if !seen.insert(slot) {
+                return Err(format!("duplicate free slot {slot} in recurrent pool"));
+            }
+        }
+        if self.in_use_slots() + self.free_slots.len() != self.capacity {
+            return Err(format!(
+                "active ({}) + free ({}) != capacity ({})",
+                self.in_use_slots(),
+                self.free_slots.len(),
+                self.capacity
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether `slot_idx` is currently in the free list.
+    pub(crate) fn is_slot_free(&self, slot_idx: usize) -> bool {
+        self.free_slots.contains(&slot_idx)
     }
 
     /// Get the seqlen offset for a slot
@@ -850,7 +924,7 @@ impl HybridCacheConfig {
 /// For continuous batching:
 /// - Attention layers use standard KV cache with batching support
 /// - Recurrent layers use RecurrentStatePool with indexed access via state_indices
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct HybridCache {
     pub caches: Vec<HybridLayerCache>,
     config: HybridCacheConfig,
@@ -875,6 +949,34 @@ pub struct HybridCache {
     /// Where a looped model keeps the banks of passes `p >= 1`: the stock layer the span starts
     /// at, the layers it spans and the stock layer count, when the model has a loop.
     loop_banks: Option<(usize, usize, usize)>,
+    /// Lock-free-on-drop queue receiving RAII `RecurrentSlotLease` reclamations.
+    reclaim_queue: Arc<RecurrentReclaimQueue>,
+    /// Per-slot authoritative lease ownership ledger indexed by `slot_idx`.
+    slot_owners: Vec<Option<SlotOwnershipRecord>>,
+    /// Monotonic lease identifier preventing ABA / double-free races.
+    next_lease_id: u64,
+    /// Cumulative allocation, reclamation, sync-barrier, and deferral counters.
+    pool_counters: RecurrentPoolCounters,
+}
+
+impl Clone for HybridCache {
+    fn clone(&self) -> Self {
+        Self {
+            caches: self.caches.clone(),
+            config: self.config.clone(),
+            state_indices: self.state_indices.clone(),
+            state_indices_host: self.state_indices_host.clone(),
+            verify_len: self.verify_len,
+            qsa_sliding: self.qsa_sliding.clone(),
+            zen8_ttt: self.zen8_ttt.clone(),
+            loop_banks: self.loop_banks,
+            // Cloned caches get an independent reclaim queue so drops never cross-free.
+            reclaim_queue: Arc::new(RecurrentReclaimQueue::new()),
+            slot_owners: self.slot_owners.clone(),
+            next_lease_id: self.next_lease_id,
+            pool_counters: self.pool_counters.clone(),
+        }
+    }
 }
 
 impl HybridCache {
@@ -900,11 +1002,9 @@ impl HybridCache {
 
         for layer_type in &config.layer_types {
             let cache = match layer_type {
-                HybridLayerType::Attention => HybridLayerCache::Attention(KvCache::new_normal(
-                    2,
-                    attn_max_seq,
-                    attn_init_cap,
-                )),
+                HybridLayerType::Attention => {
+                    HybridLayerCache::Attention(KvCache::new_normal(2, attn_max_seq, attn_init_cap))
+                }
                 HybridLayerType::Recurrent => {
                     let Some(pool) = pools.next() else {
                         hanzo_ml::bail!("hybrid cache: more recurrent layers than pools");
@@ -938,6 +1038,12 @@ impl HybridCache {
             )));
         }
 
+        let initial_cap = caches
+            .iter()
+            .filter_map(HybridLayerCache::as_recurrent_pool)
+            .map(RecurrentStatePool::capacity)
+            .max()
+            .unwrap_or(0);
         Ok(Self {
             caches,
             config,
@@ -947,6 +1053,10 @@ impl HybridCache {
             qsa_sliding: Vec::new(),
             zen8_ttt: Vec::new(),
             loop_banks: None,
+            reclaim_queue: Arc::new(RecurrentReclaimQueue::new()),
+            slot_owners: vec![None; initial_cap],
+            next_lease_id: 1,
+            pool_counters: RecurrentPoolCounters::default(),
         })
     }
 
@@ -1070,10 +1180,88 @@ impl HybridCache {
         Ok(())
     }
 
-    /// Allocate state slots for a new sequence across all recurrent pools.
-    /// Returns the slot index (same for all pools).
-    pub fn allocate_seq(&mut self) -> Option<usize> {
-        // Collect recurrent layer indices once so rollback can target only recurrent pools.
+    fn synchronize_recurrent_devices(&mut self) {
+        let mut synced: Vec<Device> = Vec::new();
+        for cache in &self.caches {
+            if let HybridLayerCache::Recurrent(pool) = cache {
+                if !pool.is_materialized() {
+                    continue;
+                }
+                let dev = pool.device();
+                if synced.iter().any(|d| d.same_device(dev)) {
+                    continue;
+                }
+                if let Err(e) = dev.synchronize() {
+                    tracing::warn!(
+                        error = %e,
+                        "Recurrent pool device synchronization barrier failed before slot reuse"
+                    );
+                }
+                synced.push(dev.clone());
+            }
+        }
+        if !synced.is_empty() {
+            self.pool_counters.sync_barriers_total =
+                self.pool_counters.sync_barriers_total.saturating_add(1);
+        }
+    }
+
+    fn free_slot_across_pools(&mut self, slot_idx: usize) {
+        for cache in &mut self.caches {
+            if let HybridLayerCache::Recurrent(pool) = cache {
+                let _ = pool.free_checked(slot_idx);
+            }
+        }
+    }
+
+    /// Drain pending RAII lease reclamations, synchronize accelerator streams once for the batch,
+    /// and return validated slots back to every recurrent pool.
+    pub fn reclaim_pending(&mut self) -> usize {
+        let entries = self.reclaim_queue.drain();
+        if entries.is_empty() {
+            return 0;
+        }
+        let mut validated: Vec<ReclaimEntry> = Vec::with_capacity(entries.len());
+        let mut seen_slots = HashSet::with_capacity(entries.len());
+        for entry in entries {
+            let matches_owner = self
+                .slot_owners
+                .get(entry.slot_idx)
+                .and_then(Option::as_ref)
+                .is_some_and(|owner| owner.lease_id == entry.lease_id);
+            if matches_owner && seen_slots.insert(entry.slot_idx) {
+                validated.push(entry);
+            } else {
+                self.pool_counters.double_free_ignored_total = self
+                    .pool_counters
+                    .double_free_ignored_total
+                    .saturating_add(1);
+            }
+        }
+        if validated.is_empty() {
+            return 0;
+        }
+        // Barrier ensures async CUDA/ROCm/Metal/Vulkan kernels touching these slots complete
+        // before any subsequent sequence resets or reuses them.
+        self.synchronize_recurrent_devices();
+        let reclaimed = validated.len();
+        for entry in validated {
+            self.slot_owners[entry.slot_idx] = None;
+            self.free_slot_across_pools(entry.slot_idx);
+            self.pool_counters.reclamations_total =
+                self.pool_counters.reclamations_total.saturating_add(1);
+            if entry.from_drop {
+                self.pool_counters.drop_reclamations_total =
+                    self.pool_counters.drop_reclamations_total.saturating_add(1);
+            }
+        }
+        self.assert_pool_invariants();
+        reclaimed
+    }
+
+    fn allocate_seq_inner(&mut self, seq_id: Option<usize>) -> Option<(usize, u64)> {
+        self.reclaim_pending();
+
         let recurrent_layers: Vec<usize> = self
             .caches
             .iter()
@@ -1083,9 +1271,12 @@ impl HybridCache {
                 HybridLayerCache::Attention(_) => None,
             })
             .collect();
+        if recurrent_layers.is_empty() {
+            return None;
+        }
 
         let mut expected_slot = None;
-        let mut allocated_slots = Vec::new();
+        let mut allocated_slots = Vec::with_capacity(recurrent_layers.len());
 
         for &layer_idx in &recurrent_layers {
             let slot_idx = {
@@ -1101,11 +1292,9 @@ impl HybridCache {
                             if let HybridLayerCache::Recurrent(pool) =
                                 &mut self.caches[rollback_layer_idx]
                             {
-                                pool.free(rollback_slot_idx);
+                                let _ = pool.free_checked(rollback_slot_idx);
                             }
                         }
-                        // Propagate the tightest pool ceiling to all layers so subsequent
-                        // attempts fail fast instead of growing earlier layers and OOMing late.
                         let cap = self.min_recurrent_capacity().max(1);
                         let tighter = self
                             .max_recurrent_slots()
@@ -1135,7 +1324,7 @@ impl HybridCache {
                         );
                     }
                     if let HybridLayerCache::Recurrent(pool) = &mut self.caches[layer_idx] {
-                        pool.free(slot_idx);
+                        let _ = pool.free_checked(slot_idx);
                     }
                     for (&rollback_layer_idx, &rollback_slot_idx) in
                         recurrent_layers.iter().zip(allocated_slots.iter())
@@ -1143,7 +1332,7 @@ impl HybridCache {
                         if let HybridLayerCache::Recurrent(pool) =
                             &mut self.caches[rollback_layer_idx]
                         {
-                            pool.free(rollback_slot_idx);
+                            let _ = pool.free_checked(rollback_slot_idx);
                         }
                     }
                     return None;
@@ -1155,15 +1344,257 @@ impl HybridCache {
             allocated_slots.push(slot_idx);
         }
 
-        expected_slot
+        let slot_idx = expected_slot?;
+        if self.slot_owners.len() <= slot_idx {
+            self.slot_owners.resize(slot_idx + 1, None);
+        }
+        debug_assert!(
+            self.slot_owners[slot_idx].is_none(),
+            "recurrent slot {slot_idx} allocated while still owned"
+        );
+        let lease_id = self.next_lease_id;
+        self.next_lease_id = self.next_lease_id.wrapping_add(1).max(1);
+        self.slot_owners[slot_idx] = Some(SlotOwnershipRecord {
+            lease_id,
+            seq_id,
+            acquired_at: Instant::now(),
+        });
+        self.pool_counters.allocations_total =
+            self.pool_counters.allocations_total.saturating_add(1);
+        self.assert_pool_invariants();
+        Some((slot_idx, lease_id))
     }
 
-    /// Free state slots for a sequence across all recurrent pools.
+    /// Allocate an RAII-owned recurrent state slot lease across all recurrent pools.
+    /// Dropping or explicitly releasing the returned lease guarantees exactly-once reclamation.
+    pub fn acquire_slot_lease(&mut self, seq_id: Option<usize>) -> Option<RecurrentSlotLease> {
+        let (slot_idx, lease_id) = self.allocate_seq_inner(seq_id)?;
+        Some(RecurrentSlotLease::new(
+            slot_idx,
+            lease_id,
+            seq_id,
+            Arc::clone(&self.reclaim_queue),
+        ))
+    }
+
+    /// Synchronously reclaim an RAII [`RecurrentSlotLease`] with a device sync barrier.
+    pub fn release_slot_lease(&mut self, lease: RecurrentSlotLease) -> bool {
+        self.reclaim_pending();
+        if !lease.take_direct_release() {
+            self.pool_counters.double_free_ignored_total = self
+                .pool_counters
+                .double_free_ignored_total
+                .saturating_add(1);
+            return false;
+        }
+        let slot_idx = lease.slot_idx();
+        let matches_owner = self
+            .slot_owners
+            .get(slot_idx)
+            .and_then(Option::as_ref)
+            .is_some_and(|owner| owner.lease_id == lease.lease_id());
+        if !matches_owner {
+            self.pool_counters.double_free_ignored_total = self
+                .pool_counters
+                .double_free_ignored_total
+                .saturating_add(1);
+            return false;
+        }
+        self.synchronize_recurrent_devices();
+        self.slot_owners[slot_idx] = None;
+        self.free_slot_across_pools(slot_idx);
+        self.pool_counters.reclamations_total =
+            self.pool_counters.reclamations_total.saturating_add(1);
+        self.assert_pool_invariants();
+        true
+    }
+
+    /// Allocate state slots for a new sequence across all recurrent pools.
+    /// Returns the slot index (same for all pools).
+    pub fn allocate_seq(&mut self) -> Option<usize> {
+        self.allocate_seq_inner(None).map(|(slot_idx, _)| slot_idx)
+    }
+
+    /// Free state slots for a sequence across all recurrent pools (idempotent, exact-once).
     pub fn free_seq(&mut self, slot_idx: usize) {
-        for cache in &mut self.caches {
-            if let HybridLayerCache::Recurrent(pool) = cache {
-                pool.free(slot_idx);
+        self.reclaim_pending();
+        let owned = self
+            .slot_owners
+            .get(slot_idx)
+            .and_then(Option::as_ref)
+            .is_some();
+        if !owned {
+            self.pool_counters.double_free_ignored_total = self
+                .pool_counters
+                .double_free_ignored_total
+                .saturating_add(1);
+            return;
+        }
+        self.synchronize_recurrent_devices();
+        self.slot_owners[slot_idx] = None;
+        self.free_slot_across_pools(slot_idx);
+        self.pool_counters.reclamations_total =
+            self.pool_counters.reclamations_total.saturating_add(1);
+        self.assert_pool_invariants();
+    }
+
+    /// Reconcile owned slots against the scheduler's live sequence IDs, reclaiming any
+    /// provably orphaned slots after a device synchronization barrier.
+    pub fn reconcile_live_owners(&mut self, live_seq_ids: &HashSet<usize>) -> Vec<(usize, usize)> {
+        self.reclaim_pending();
+        let orphans: Vec<(usize, usize)> = self
+            .slot_owners
+            .iter()
+            .enumerate()
+            .filter_map(|(slot_idx, owner)| {
+                let rec = owner.as_ref()?;
+                let seq_id = rec.seq_id?;
+                (!live_seq_ids.contains(&seq_id)).then_some((slot_idx, seq_id))
+            })
+            .collect();
+        if orphans.is_empty() {
+            return orphans;
+        }
+        self.synchronize_recurrent_devices();
+        for &(slot_idx, _seq_id) in &orphans {
+            self.slot_owners[slot_idx] = None;
+            self.free_slot_across_pools(slot_idx);
+            self.pool_counters.reclamations_total =
+                self.pool_counters.reclamations_total.saturating_add(1);
+            self.pool_counters.orphan_reclamations_total = self
+                .pool_counters
+                .orphan_reclamations_total
+                .saturating_add(1);
+        }
+        self.assert_pool_invariants();
+        orphans
+    }
+
+    /// Record `count` prompts deferred due to recurrent-pool saturation.
+    pub fn record_admission_deferral(&mut self, count: usize) {
+        self.pool_counters.deferrals_total = self
+            .pool_counters
+            .deferrals_total
+            .saturating_add(count as u64);
+    }
+
+    /// Number of currently checked-out recurrent slots.
+    pub fn active_recurrent_slots(&self) -> usize {
+        self.caches
+            .iter()
+            .filter_map(HybridLayerCache::as_recurrent_pool)
+            .map(RecurrentStatePool::in_use_slots)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Number of currently available free recurrent slots across all pools.
+    pub fn free_recurrent_slots(&self) -> usize {
+        let cap = self.effective_recurrent_capacity();
+        cap.saturating_sub(self.active_recurrent_slots())
+    }
+
+    /// Snapshot of currently held `(slot_idx, seq_id, hold_duration)` entries for diagnostics.
+    pub fn active_slot_owners(&self) -> Vec<(usize, Option<usize>, Duration)> {
+        let now = Instant::now();
+        self.slot_owners
+            .iter()
+            .enumerate()
+            .filter_map(|(slot_idx, owner)| {
+                let rec = owner.as_ref()?;
+                Some((
+                    slot_idx,
+                    rec.seq_id,
+                    now.saturating_duration_since(rec.acquired_at),
+                ))
+            })
+            .collect()
+    }
+
+    /// Verify exact slot conservation and cross-pool ownership invariants.
+    pub fn verify_pool_invariants(&self) -> std::result::Result<(), String> {
+        let mut expected_in_use: Option<usize> = None;
+        for (layer_idx, cache) in self.caches.iter().enumerate() {
+            let HybridLayerCache::Recurrent(pool) = cache else {
+                continue;
+            };
+            pool.verify_invariants()
+                .map_err(|e| format!("recurrent pool layer {layer_idx}: {e}"))?;
+            let in_use = pool.in_use_slots();
+            match expected_in_use {
+                None => expected_in_use = Some(in_use),
+                Some(exp) if exp != in_use => {
+                    return Err(format!(
+                        "cross-layer recurrent occupancy mismatch at layer {layer_idx}: expected {exp} active, got {in_use}"
+                    ));
+                }
+                Some(_) => {}
             }
+            for (slot_idx, owner) in self.slot_owners.iter().enumerate() {
+                if owner.is_some() && (slot_idx >= pool.capacity() || pool.is_slot_free(slot_idx)) {
+                    return Err(format!(
+                        "owned slot {slot_idx} is free or out-of-bounds in layer {layer_idx} (cap={})",
+                        pool.capacity()
+                    ));
+                }
+            }
+        }
+        let owned_count = self.slot_owners.iter().filter(|o| o.is_some()).count();
+        if let Some(in_use) = expected_in_use {
+            if owned_count != in_use {
+                return Err(format!(
+                    "ownership ledger active count ({owned_count}) != pool in_use_slots ({in_use})"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Assert pool ownership invariants in debug/test builds and log errors in production.
+    pub fn assert_pool_invariants(&self) {
+        if let Err(msg) = self.verify_pool_invariants() {
+            tracing::error!(invariant = %msg, "Hybrid recurrent state pool invariant violation");
+            debug_assert!(
+                false,
+                "Hybrid recurrent state pool invariant violation: {msg}"
+            );
+        }
+    }
+
+    /// Snapshot metrics and invariant health of the recurrent slot pool.
+    pub fn pool_metrics(&self) -> RecurrentPoolMetrics {
+        let capacity = self.min_recurrent_capacity();
+        let max_capacity = self.max_recurrent_slots();
+        let active_slots = self.active_recurrent_slots();
+        let effective_cap = self.effective_recurrent_capacity();
+        let free_slots = effective_cap.saturating_sub(active_slots);
+        let now = Instant::now();
+        let max_slot_hold_ms = self
+            .slot_owners
+            .iter()
+            .filter_map(Option::as_ref)
+            .map(|rec| {
+                u64::try_from(now.saturating_duration_since(rec.acquired_at).as_millis())
+                    .unwrap_or(u64::MAX)
+            })
+            .max()
+            .unwrap_or(0);
+        RecurrentPoolMetrics {
+            capacity,
+            max_capacity,
+            active_slots,
+            free_slots,
+            pending_reclaim: self.reclaim_queue.pending_len(),
+            allocations_total: self.pool_counters.allocations_total,
+            reclamations_total: self.pool_counters.reclamations_total,
+            drop_reclamations_total: self.pool_counters.drop_reclamations_total,
+            orphan_reclamations_total: self.pool_counters.orphan_reclamations_total,
+            deferrals_total: self.pool_counters.deferrals_total,
+            sync_barriers_total: self.pool_counters.sync_barriers_total,
+            double_free_ignored_total: self.pool_counters.double_free_ignored_total,
+            reset_failures_total: self.pool_counters.reset_failures_total,
+            max_slot_hold_ms,
+            invariant_ok: self.verify_pool_invariants().is_ok(),
         }
     }
 
@@ -1212,11 +1643,20 @@ impl HybridCache {
     }
 
     pub fn reset(&mut self) {
+        let _ = self.reclaim_queue.drain();
+        self.synchronize_recurrent_devices();
+        let active_before = self.slot_owners.iter().filter(|o| o.is_some()).count() as u64;
+        self.slot_owners.fill(None);
+        self.pool_counters.reclamations_total = self
+            .pool_counters
+            .reclamations_total
+            .saturating_add(active_before);
         for cache in &mut self.caches {
             cache.reset();
         }
         self.reset_qsa_sliding();
         self.reset_zen8_ttt();
+        self.assert_pool_invariants();
     }
 
     /// Reset all per-layer Unlimited QSA Sliding Window metadata without touching recurrent pools.

@@ -610,8 +610,10 @@ pub struct Sequence {
     cache: LayerCaches,
     draft_cache: LayerCaches,
     xlora_cache: Option<LayerCaches>,
-    /// For hybrid models: index into the recurrent state pool
-    recurrent_state_idx: Option<usize>,
+    /// For hybrid models: RAII-owned recurrent state pool lease and slot index.
+    recurrent_slot: crate::kv_cache::RecurrentSlotBinding,
+    /// When enabled (live engine requests), closed response channels cancel the sequence promptly.
+    cancel_on_disconnect: bool,
     /// Per-attention-layer Unlimited QSA Sliding Window state (empty when disabled).
     qsa_sliding: Vec<Option<crate::kv_cache::QsaSlidingLayerState>>,
     zen8_ttt: Vec<Option<crate::kv_cache::Zen8TttLayerState>>,
@@ -735,7 +737,8 @@ impl Sequence {
             } else {
                 None
             },
-            recurrent_state_idx: None,
+            recurrent_slot: crate::kv_cache::RecurrentSlotBinding::empty(),
+            cancel_on_disconnect: false,
             qsa_sliding: Vec::new(),
             zen8_ttt: Vec::new(),
             seq_preallocated_cache,
@@ -1278,11 +1281,50 @@ impl Sequence {
     }
 
     pub fn recurrent_state_idx(&self) -> Option<usize> {
-        self.recurrent_state_idx
+        self.recurrent_slot.slot_idx()
     }
 
     pub fn set_recurrent_state_idx(&mut self, idx: Option<usize>) {
-        self.recurrent_state_idx = idx;
+        self.recurrent_slot.set_raw(idx);
+    }
+
+    /// Attach an RAII [`crate::kv_cache::RecurrentSlotLease`] owned by this sequence.
+    pub fn set_recurrent_slot_lease(&mut self, lease: crate::kv_cache::RecurrentSlotLease) {
+        self.recurrent_slot.set_lease(lease);
+    }
+
+    /// Take the owned RAII lease out of this sequence without enqueuing an async drop.
+    pub fn take_recurrent_slot_lease(&mut self) -> Option<crate::kv_cache::RecurrentSlotLease> {
+        self.recurrent_slot.take_lease()
+    }
+
+    /// Release any held recurrent slot (RAII lease or raw slot) exactly once and return its index.
+    pub fn release_recurrent_slot(&mut self) -> Option<usize> {
+        self.recurrent_slot.release()
+    }
+
+    /// Release any held recurrent slot, returning `Some(slot)` only for legacy unleased raw slots
+    /// (RAII leases self-reclaim via their `(slot_idx, lease_id)` queue).
+    pub(crate) fn release_recurrent_slot_for_scheduler(&mut self) -> Option<usize> {
+        self.recurrent_slot.release_returning_unleased()
+    }
+
+    /// Temporarily swap the recurrent slot binding without releasing any live RAII lease.
+    pub fn swap_recurrent_slot_binding(
+        &mut self,
+        replacement: crate::kv_cache::RecurrentSlotBinding,
+    ) -> crate::kv_cache::RecurrentSlotBinding {
+        std::mem::replace(&mut self.recurrent_slot, replacement)
+    }
+
+    /// Enable prompt cancellation when the downstream client drops its response channel.
+    pub fn set_cancel_on_disconnect(&mut self, enabled: bool) {
+        self.cancel_on_disconnect = enabled;
+    }
+
+    /// Returns `true` when disconnect cancellation is enabled and the client closed its channel.
+    pub fn is_client_disconnected(&self) -> bool {
+        self.cancel_on_disconnect && self.responder.is_closed()
     }
 
     pub fn qsa_sliding(&self) -> &[Option<crate::kv_cache::QsaSlidingLayerState>] {
@@ -3536,7 +3578,10 @@ mod tests {
         assert_eq!(completion(&guarded), "abcde");
         let stop = push(&mut guarded, 12, "N");
         assert_eq!(stop, Some(StopReason::Length(7)));
-        assert_eq!(guarded.getstate(), SequenceState::Done(StopReason::Length(7)));
+        assert_eq!(
+            guarded.getstate(),
+            SequenceState::Done(StopReason::Length(7))
+        );
         assert!(guarded.is_finished_paged_attn());
         assert_eq!(guarded.last_is_done, Some(StopReason::Length(7)));
         assert_eq!(completion(&guarded), "abcdeEN");
@@ -3548,16 +3593,23 @@ mod tests {
         assert_eq!(push(&mut budgeted, 20, "1"), None);
         assert_eq!(push(&mut budgeted, 21, "2"), None);
         assert_eq!(push(&mut budgeted, 22, "3"), Some(StopReason::Length(3)));
-        assert_eq!(budgeted.getstate(), SequenceState::Done(StopReason::Length(3)));
+        assert_eq!(
+            budgeted.getstate(),
+            SequenceState::Done(StopReason::Length(3))
+        );
 
         let mut eos_first = test_sequence(vec![1], None);
         eos_first.set_reasoning_guard(Some(crate::recurrence::RepetitionHaltGuard::new(1, 0, 2)));
-        assert_eq!(push_done(&mut eos_first, 2, "", Some(StopReason::Eos)), None);
+        assert_eq!(
+            push_done(&mut eos_first, 2, "", Some(StopReason::Eos)),
+            None
+        );
         assert_eq!(eos_first.last_is_done, Some(StopReason::Eos));
 
         let mut stop_str_first = test_sequence(vec![1], None);
         stop_str_first.stop_strings = vec!["STOP".to_string()];
-        stop_str_first.set_reasoning_guard(Some(crate::recurrence::RepetitionHaltGuard::new(1, 0, 2)));
+        stop_str_first
+            .set_reasoning_guard(Some(crate::recurrence::RepetitionHaltGuard::new(1, 0, 2)));
         assert!(matches!(
             push(&mut stop_str_first, 3, "ok STOP rest"),
             Some(StopReason::StopString { .. })
@@ -3588,16 +3640,23 @@ mod tests {
         assert_eq!(seq.getstate(), SequenceState::RunningCompletion);
         assert!(!seq.is_finished_paged_attn());
         seq.finalize_reasoning();
-        assert_eq!(seq.get_response_content().as_deref(), Some("{\"k\":1,\"v\":1,}"));
+        assert_eq!(
+            seq.get_response_content().as_deref(),
+            Some("{\"k\":1,\"v\":1,}")
+        );
 
         // Inside `<think>` (`was_reasoning == true`), a repeating cycle still halts cleanly.
         let mut looping_think = thinking_sequence();
         looping_think.set_state(SequenceState::RunningCompletion);
-        looping_think.set_reasoning_guard(Some(crate::recurrence::RepetitionHaltGuard::new(64, 2, 2)));
+        looping_think
+            .set_reasoning_guard(Some(crate::recurrence::RepetitionHaltGuard::new(64, 2, 2)));
         assert_eq!(push(&mut looping_think, 30, "a"), None);
         assert_eq!(push(&mut looping_think, 31, "b"), None);
         assert_eq!(push(&mut looping_think, 30, "a"), None);
-        assert_eq!(push(&mut looping_think, 31, "b"), Some(StopReason::Length(4)));
+        assert_eq!(
+            push(&mut looping_think, 31, "b"),
+            Some(StopReason::Length(4))
+        );
         assert_eq!(
             looping_think.getstate(),
             SequenceState::Done(StopReason::Length(4))

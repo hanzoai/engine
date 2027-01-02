@@ -73,6 +73,7 @@ mod tool_dispatch;
 pub(crate) use paged_step::WarnRateLimiter;
 
 use async_detokenize::AsyncStreamRelay;
+use hybrid_prefix::{ForwardProgressMonitor, STALL_DIAGNOSTIC_THRESHOLD};
 use overlap_scheduler::{CommittedLookahead, InvalidationReason, OverlapScheduler};
 use paged_step::{
     after_prompt_step, should_backoff_empty_step, PagedStepControl, EMPTY_STEP_BACKOFF,
@@ -457,6 +458,7 @@ impl Engine {
         let rng = Arc::new(std::sync::Mutex::new(Isaac64Rng::seed_from_u64(SEED)));
         let mut last_completion_ids: Vec<usize> = vec![];
         let mut consecutive_empty_steps: u32 = 0;
+        let mut progress_monitor = ForwardProgressMonitor::new(STALL_DIAGNOSTIC_THRESHOLD);
         let mut pending_lookahead: Option<CommittedLookahead> = None;
         let mut overlapped_streak: u64 = 0;
 
@@ -550,6 +552,7 @@ impl Engine {
                         &rng,
                         run_start,
                         &mut consecutive_empty_steps,
+                        &mut progress_monitor,
                     )
                     .await
                 {
@@ -587,6 +590,7 @@ impl Engine {
 
             if scheduler_idle {
                 consecutive_empty_steps = 0;
+                progress_monitor.reset_idle();
                 if should_terminate() {
                     self.replicate_request_to_daemons(&Request::Terminate);
                     break 'lp;
@@ -791,6 +795,7 @@ impl Engine {
                             &rng,
                             run_start,
                             &mut consecutive_empty_steps,
+                            &mut progress_monitor,
                         )
                         .await
                     {
@@ -819,25 +824,36 @@ impl Engine {
         }
     }
 
-    /// Reap finished and errored sequences from `scheduler`, freeing hybrid recurrent-state
-    /// slots, paged KV blocks, and speculative draft caches.
+    /// Reap finished, disconnected, and errored sequences from `scheduler`, deterministically
+    /// reclaiming hybrid recurrent-state slots (RAII + raw + orphan reconciliation), paged KV
+    /// blocks, and speculative draft caches.
     pub(super) fn reap_finished_sequences(&self, scheduler: &mut dyn Scheduler) {
-        {
-            let pipeline = get_mut_arcmutex!(self.pipeline);
-            if !pipeline.get_metadata().no_kv_cache && pipeline.has_hybrid_cache() {
-                let mut recurrent_indices = scheduler.get_finished_recurrent_indices();
-                recurrent_indices.extend(scheduler.take_preempted_recurrent_indices());
-                if !recurrent_indices.is_empty() {
-                    let mut hybrid_cache = pipeline.cache().hybrid();
-                    for idx in recurrent_indices {
-                        hybrid_cache.free_seq(idx);
-                    }
-                }
-            }
-        }
+        let _ = scheduler.cancel_disconnected_sequences();
         scheduler.free_finished_sequence_groups();
 
         let live = scheduler.running_seq_ids();
+        let live_recurrent_owners = scheduler.live_recurrent_owner_seq_ids();
+        let preempted_slots = scheduler.take_preempted_recurrent_indices();
+        {
+            let pipeline = get_mut_arcmutex!(self.pipeline);
+            if !pipeline.get_metadata().no_kv_cache && pipeline.has_hybrid_cache() {
+                let mut hybrid_cache = pipeline.cache().hybrid();
+                hybrid_cache.reclaim_pending();
+                for idx in preempted_slots {
+                    hybrid_cache.free_seq(idx);
+                }
+                let live_set: std::collections::HashSet<usize> =
+                    live_recurrent_owners.into_iter().collect();
+                let orphans = hybrid_cache.reconcile_live_owners(&live_set);
+                if !orphans.is_empty() {
+                    tracing::error!(
+                        orphans = ?orphans,
+                        "Reclaimed orphaned recurrent state slot(s) during sequence reaping"
+                    );
+                }
+                hybrid_cache.assert_pool_invariants();
+            }
+        }
         get_mut_arcmutex!(self.pipeline).retain_speculative_seqs(&live);
     }
 
@@ -859,6 +875,17 @@ impl Engine {
             None => get_mut_arcmutex!(self.prefix_cacher).counts(),
         };
         self.logger.set_prefix_counts(entries, stores, evicted);
+        let pool_metrics = {
+            let pipeline = get_mut_arcmutex!(self.pipeline);
+            if !pipeline.get_metadata().no_kv_cache && pipeline.has_hybrid_cache() {
+                Some(pipeline.cache().hybrid().pool_metrics())
+            } else {
+                None
+            }
+        };
+        if let Some(metrics) = pool_metrics {
+            self.logger.set_recurrent_pool_metrics(metrics);
+        }
     }
 
     fn build_sequence_recognizer(

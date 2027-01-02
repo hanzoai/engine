@@ -67,9 +67,23 @@ pub trait Scheduler: Send + Sync {
     fn schedule(&mut self, logger: &IntervalLogger) -> SchedulerOutput<'_>;
     fn waiting_len(&self) -> usize;
     fn running_len(&self) -> usize;
+    /// Number of admitted sequences currently parked mid-prefill (holding KV/recurrent slots).
+    fn prefilling_len(&self) -> usize {
+        0
+    }
+    /// Cancel any queued/prefilling/running sequences whose downstream client disconnected.
+    fn cancel_disconnected_sequences(&mut self) -> usize {
+        0
+    }
     /// Ids of the currently-running sequences. Used by the engine to prune per-sequence state
     /// (e.g. the speculative draft proposer's KV caches) for sequences that have been reaped.
     fn running_seq_ids(&self) -> Vec<usize>;
+    /// Sequence IDs that may legitimately hold an active hybrid recurrent-state slot.
+    /// Defaults to `running_seq_ids()` (running + prefilling for paged attention); schedulers
+    /// that keep active/restored sequences in `waiting` override this to include them.
+    fn live_recurrent_owner_seq_ids(&self) -> Vec<usize> {
+        self.running_seq_ids()
+    }
     /// Creation time (ms since the Unix epoch) of the oldest sequence still running.
     fn oldest_running(&self) -> Option<u64>;
     fn add_seq(&mut self, seq: Sequence);

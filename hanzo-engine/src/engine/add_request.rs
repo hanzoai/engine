@@ -787,6 +787,7 @@ impl Engine {
             );
 
             seq.admitted = admitted;
+            seq.set_cancel_on_disconnect(true);
             let mut memory_scope = match request.memory_namespaces.as_ref() {
                 Some(ns) => crate::memory::RequestMemoryScope::namespaces(ns.iter().cloned()),
                 None if std::env::var("HANZO_MEMORY_ALLOW_UNSCOPED").ok().as_deref()
@@ -966,9 +967,12 @@ impl Engine {
                     request.sampling_params.max_len,
                     unlimited_qsa,
                 ) {
-                    if let Some(slot) = seq.recurrent_state_idx() {
-                        if pipeline.cache().is_hybrid() {
-                            pipeline.cache().hybrid().free_seq(slot);
+                    if pipeline.cache().is_hybrid() {
+                        let mut hybrid = pipeline.cache().hybrid();
+                        if let Some(lease) = seq.take_recurrent_slot_lease() {
+                            hybrid.release_slot_lease(lease);
+                        } else if let Some(slot) = seq.release_recurrent_slot() {
+                            hybrid.free_seq(slot);
                         }
                     }
                     request

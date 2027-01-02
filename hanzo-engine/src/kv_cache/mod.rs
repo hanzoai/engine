@@ -16,6 +16,7 @@ pub mod latent_mvcc;
 pub mod nullspace_consolidator;
 pub mod phase_policy;
 pub mod qsa_sliding;
+mod recurrent_lease;
 mod rotating_cache;
 mod single_cache;
 pub mod sparse_tier;
@@ -62,6 +63,9 @@ pub use qsa_sliding::{
     bounded_logical_positions, map_global_pos_to_logical, rerotate_partial_rope,
     rerotate_partial_rope_neg_delta, AlignedQsaZones, QsaEvictionReport, QsaSlidingLayerState,
     QsaSlidingWindowConfig,
+};
+pub use recurrent_lease::{
+    RecurrentPoolMetrics, RecurrentSlotBinding, RecurrentSlotLease, SlotOwnershipRecord,
 };
 pub use rotating_cache::{RotatingCache, RotatingCacheSnapshot};
 pub use single_cache::{SingleCache, SingleCacheSnapshot};
@@ -1482,8 +1486,21 @@ impl<T: CacheManagerMixin + MetadataMixin + ?Sized> CacheManager<T> for HybridCa
         let mut newly_allocated = Vec::new();
         for (seq_idx, seq) in seqs.iter_mut().enumerate() {
             if seq.recurrent_state_idx().is_none() {
-                if let Some(slot_idx) = hybrid_cache.allocate_seq() {
-                    seq.set_recurrent_state_idx(Some(slot_idx));
+                if modify_draft_cache {
+                    if let Some(slot_idx) = hybrid_cache.allocate_seq() {
+                        seq.set_recurrent_state_idx(Some(slot_idx));
+                        newly_allocated.push((seq_idx, slot_idx));
+                    } else {
+                        tracing::warn!(
+                            "Failed to allocate draft recurrent state slot for sequence {}, hybrid forward will fail for this batch.",
+                            seq.id()
+                        );
+                        state_index_allocation_failed = true;
+                        break;
+                    }
+                } else if let Some(lease) = hybrid_cache.acquire_slot_lease(Some(*seq.id())) {
+                    let slot_idx = lease.slot_idx();
+                    seq.set_recurrent_slot_lease(lease);
                     newly_allocated.push((seq_idx, slot_idx));
                 } else {
                     tracing::warn!(
@@ -1497,8 +1514,12 @@ impl<T: CacheManagerMixin + MetadataMixin + ?Sized> CacheManager<T> for HybridCa
         }
         if state_index_allocation_failed {
             for (seq_idx, slot_idx) in newly_allocated {
-                seqs[seq_idx].set_recurrent_state_idx(None);
-                hybrid_cache.free_seq(slot_idx);
+                if let Some(lease) = seqs[seq_idx].take_recurrent_slot_lease() {
+                    hybrid_cache.release_slot_lease(lease);
+                } else {
+                    seqs[seq_idx].set_recurrent_state_idx(None);
+                    hybrid_cache.free_seq(slot_idx);
+                }
             }
         }
 
@@ -1828,12 +1849,27 @@ impl<T: CacheManagerMixin + MetadataMixin + ?Sized> CacheManager<T> for HybridCa
             hybrid_cache.reset_zen8_ttt();
         }
 
-        // Ensure every sequence in this prompt batch has a dedicated recurrent slot, and zero
-        // ONLY those slots so other in-flight/waiting sequences are untouched.
+        // Ensure live prompt sequences have a dedicated recurrent slot and zero ONLY those slots.
+        // Terminal/errored sequences (e.g. from error teardown) release their slots immediately
+        // instead of allocating or retaining slots past failure.
         for seq in seqs.iter_mut() {
+            if seq.is_finished_paged_attn() {
+                if !modify_draft_cache {
+                    if let Some(lease) = seq.take_recurrent_slot_lease() {
+                        hybrid_cache.release_slot_lease(lease);
+                    } else if let Some(slot_idx) = seq.release_recurrent_slot() {
+                        hybrid_cache.free_seq(slot_idx);
+                    }
+                }
+                continue;
+            }
             if seq.recurrent_state_idx().is_none() {
-                if let Some(slot_idx) = hybrid_cache.allocate_seq() {
-                    seq.set_recurrent_state_idx(Some(slot_idx));
+                if modify_draft_cache {
+                    if let Some(slot_idx) = hybrid_cache.allocate_seq() {
+                        seq.set_recurrent_state_idx(Some(slot_idx));
+                    }
+                } else if let Some(lease) = hybrid_cache.acquire_slot_lease(Some(*seq.id())) {
+                    seq.set_recurrent_slot_lease(lease);
                 }
             }
             if let Some(slot_idx) = seq.recurrent_state_idx() {
@@ -1860,12 +1896,15 @@ impl<T: CacheManagerMixin + MetadataMixin + ?Sized> CacheManager<T> for HybridCa
                 .iter()
                 .filter_map(|seq| seq.recurrent_state_idx().map(|idx| idx as u32))
                 .collect();
-            if indices.len() == seqs.len() {
+            if indices.len() == seqs.len() && !indices.is_empty() {
                 if let Ok(state_indices) = Tensor::from_vec(indices.clone(), (seqs.len(),), &device)
                 {
                     hybrid_cache.set_state_indices(Some(state_indices));
                     hybrid_cache.set_state_indices_host(Some(indices));
                 }
+            } else {
+                hybrid_cache.set_state_indices(None);
+                hybrid_cache.set_state_indices_host(None);
             }
         }
     }

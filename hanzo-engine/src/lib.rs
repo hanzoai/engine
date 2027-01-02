@@ -114,10 +114,11 @@ pub use kv_cache::{
     MultiUserVramReport, NoopEvictionAbsorber, NullSpaceError, NullSpaceProjector,
     NullSpaceProjectorConfig, NullSpaceProjectorDiagnostics, PageId, PageTier,
     PleResidencyController, PleResidencyStats, PleResidencyTier, ProjectionSide, PromotionTier,
-    ProvenanceIsolationReport, QsaCacheSnapshotMeta, QuantFormatTag, RecurrentPrecisionFloor,
-    RestoreOutcome, RoutedExpertTarget, RoutedExpertWeights, SessionResidencyState,
-    SharedPrefixAttachment, SparseExpertNullSpaceConsolidator, SparseKvTierConfig,
-    SparseKvTierStats, StagedConsolidation, SummaryStats, TenantWorkspaceId, TieredQsaSelection,
+    ProvenanceIsolationReport, QsaCacheSnapshotMeta, QuantFormatTag, RecurrentPoolMetrics,
+    RecurrentPrecisionFloor, RecurrentSlotBinding, RecurrentSlotLease, RestoreOutcome,
+    RoutedExpertTarget, RoutedExpertWeights, SessionResidencyState, SharedPrefixAttachment,
+    SlotOwnershipRecord, SparseExpertNullSpaceConsolidator, SparseKvTierConfig, SparseKvTierStats,
+    StagedConsolidation, SummaryStats, TenantWorkspaceId, TieredQsaSelection,
     TieredSparseKvManager, TttAbsorberConfig, TttAnalyticalGradients,
     TttConsolidationExtractionMode, TttE2eCeConfig, TttE2eCeGradients, TttE2eCeReport,
     TttEvictionAbsorber, TttFastWeights, TttFusedAttentionOutput, TttRuntimeState,
@@ -131,18 +132,18 @@ pub use kv_cache::{
     ENV_ENGINE_SPARSE_KV_HOT_PAGES, ENV_ENGINE_SPARSE_KV_NVME_DIR, ENV_ENGINE_SPARSE_KV_TIER,
     PROTECTED_DENSE_WRITE_PREFIXES,
 };
-pub use models::zen8_vram_budget::{
-    self, apply_low_vram_preset, host_embed_tokens_enabled, plan_zen8_vram_budget,
-    set_host_embed_tokens, set_vram_budget_bytes, vram_budget_bytes, GpuVramTier,
-    WeightPrecision, Zen8ArchSpec, Zen8VramPlan, GPU4G_MAX_DETECTED_VRAM_BYTES,
-    GPU4G_MIN_DRIVER_HEADROOM_BYTES, GPU4G_VRAM_CAP_BYTES, GPU8G_MAX_DETECTED_VRAM_BYTES,
-    GPU8G_MIN_DRIVER_HEADROOM_BYTES, GPU8G_VRAM_CAP_BYTES, ZEN7_PLE_BRIDGE_BYTES,
-};
 pub use models::compiled_graph::{
     compiled_graph_enabled, detect_hw_profile, dtype_to_quant_format,
     global_compiled_graph_runtime, set_compiled_graph_override, CompiledGraphRuntime,
     CompiledRuntimeStats, PhysicalScratchArena, ScratchArenaStats, Zen7MoeLayerSpec,
     ENV_HANZO_COMPILED_GRAPH,
+};
+pub use models::zen8_vram_budget::{
+    self, apply_low_vram_preset, host_embed_tokens_enabled, plan_zen8_vram_budget,
+    set_host_embed_tokens, set_vram_budget_bytes, vram_budget_bytes, GpuVramTier, WeightPrecision,
+    Zen8ArchSpec, Zen8VramPlan, GPU4G_MAX_DETECTED_VRAM_BYTES, GPU4G_MIN_DRIVER_HEADROOM_BYTES,
+    GPU4G_VRAM_CAP_BYTES, GPU8G_MAX_DETECTED_VRAM_BYTES, GPU8G_MIN_DRIVER_HEADROOM_BYTES,
+    GPU8G_VRAM_CAP_BYTES, ZEN7_PLE_BRIDGE_BYTES,
 };
 pub mod latent_edit;
 pub mod latent_state;
@@ -190,12 +191,11 @@ pub mod matformer;
 pub mod memory;
 mod mla;
 mod models;
-pub mod npu;
 pub mod network;
+pub mod npu;
 pub mod zen;
 pub mod zen8;
 pub use jin_conformal as jin;
-pub use sekai_world as sekai;
 /// Load a llama-family base model into a `hanzo_train::BaseModel` from an engine-loaded
 /// `Llama`, for engine-backed LoRA training.
 pub use models::llama_train::load_llama_base_for_training;
@@ -212,6 +212,7 @@ pub use models::{
     growth_sidecar, zen5, zen7, zen7_adapters, zen7_lora, zen7_merge, zen7_qat, zen7_telemetry,
     zen7_tier2, zen7_train, zen_family,
 };
+pub use sekai_world as sekai;
 pub use zen8::{
     active_zen8_runtime_config, canonical_json_sha256, compute_cayley_dickson_degeneracy,
     decode_v1, decode_v2, encode_v1, map_v1_entries, map_v2_entries, migrate_plebank_v1_to_v2,
@@ -228,12 +229,11 @@ pub use zen8::{
     TttE2eGradients, TttE2eSnapshot, WitnessError, WitnessedPleBankHeader, Zen8GdnForwardHook,
     Zen8GdnHookSnapshot, Zen8GdnLayerReport, Zen8RuntimeConfig, Zen8SessionRuntime,
     Zen8SessionSnapshot, CERTIFIED_BACKBONE_DTYPE, DEFAULT_LOOP_WEIGHTS_FILE,
-    ENV_HANZO_ZEN8_DELTAPRODUCT_RANK, ENV_HANZO_ZEN8_ENABLED,
-    ENV_HANZO_ZEN8_KAI_ENTROPY_THRESHOLD, ENV_HANZO_ZEN8_TTT_E2E_STEPS,
-    MAX_WITNESSED_HEADER_BYTES, MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SIGNATURE_BYTES,
-    MLDSA65_WITNESS_DOMAIN, SHARED_MOE_EXPERT_END_LAYER, SHARED_MOE_EXPERT_START_LAYER,
-    VISION_ARCHITECTURES, WITNESSED_PLEBANK_MAGIC, WITNESSED_PLEBANK_SCHEMA,
-    ZEN8_NANO_SCHEMA_VERSION, ZOO_OPEN_NETWORK,
+    ENV_HANZO_ZEN8_DELTAPRODUCT_RANK, ENV_HANZO_ZEN8_ENABLED, ENV_HANZO_ZEN8_KAI_ENTROPY_THRESHOLD,
+    ENV_HANZO_ZEN8_TTT_E2E_STEPS, MAX_WITNESSED_HEADER_BYTES, MLDSA65_PUBLIC_KEY_BYTES,
+    MLDSA65_SIGNATURE_BYTES, MLDSA65_WITNESS_DOMAIN, SHARED_MOE_EXPERT_END_LAYER,
+    SHARED_MOE_EXPERT_START_LAYER, VISION_ARCHITECTURES, WITNESSED_PLEBANK_MAGIC,
+    WITNESSED_PLEBANK_SCHEMA, ZEN8_NANO_SCHEMA_VERSION, ZOO_OPEN_NETWORK,
 };
 
 /// Load a Zen 7 GGUF model (optionally split across main + PLE GGUF files) with an
@@ -616,13 +616,13 @@ use serde::Serialize;
 pub use speculative::{MtpConfig, SpeculativeConfig};
 pub use speech_models::{
     detect_native_duplex_family, f32_to_pcm16_le, infer_asr_loader_from_model_id,
-    infer_speech_loader_from_model_id, lookup_speech_catalog, pcm16_le_to_f32,
-    resample_16k_to_24k, resample_24k_to_16k, resample_audio, resample_linear,
-    resolve_cascaded_models, resolve_speech_dispatch, rms_energy, speech_catalog_for_task,
-    utils as speech_utils, AsrLoaderType, CascadedDuplexSession, CascadedModels, DuplexAction,
-    DuplexConfig, DuplexSessionFactory, FullDuplexSession, PcmRingBuffer, SpeechBackend,
-    SpeechBackendKind, SpeechCatalogEntry, SpeechDispatchRoute, SpeechGenerationConfig,
-    SpeechLicense, SpeechLoaderType, SpeechQuantProfile, SpeechTask, SOTA_SPEECH_CATALOG,
+    infer_speech_loader_from_model_id, lookup_speech_catalog, pcm16_le_to_f32, resample_16k_to_24k,
+    resample_24k_to_16k, resample_audio, resample_linear, resolve_cascaded_models,
+    resolve_speech_dispatch, rms_energy, speech_catalog_for_task, utils as speech_utils,
+    AsrLoaderType, CascadedDuplexSession, CascadedModels, DuplexAction, DuplexConfig,
+    DuplexSessionFactory, FullDuplexSession, PcmRingBuffer, SpeechBackend, SpeechBackendKind,
+    SpeechCatalogEntry, SpeechDispatchRoute, SpeechGenerationConfig, SpeechLicense,
+    SpeechLoaderType, SpeechQuantProfile, SpeechTask, SOTA_SPEECH_CATALOG,
 };
 pub use structured_output::{validate_structured_json, STRUCTURED_OUTPUT_INVALID_PREFIX};
 use tokio::runtime::Runtime;

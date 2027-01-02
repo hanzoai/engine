@@ -279,12 +279,16 @@ static LAST_SCRAPE: Mutex<Option<ledger::Totals>> = Mutex::new(None);
 
 /// `GET /metrics`: Prometheus text. Never waits on an engine.
 pub async fn metrics(State(state): ExtractedState) -> impl IntoResponse {
-    let loads: Vec<_> = state
+    let loggers: Vec<_> = state
         .list_models()
         .unwrap_or_default()
         .iter()
         .filter_map(|id| state.get_logger(Some(id)).ok())
-        .map(|logger| logger.load())
+        .collect();
+    let loads: Vec<_> = loggers.iter().map(|logger| logger.load()).collect();
+    let recurrent_pools: Vec<_> = loggers
+        .iter()
+        .filter_map(|logger| logger.recurrent_pool_metrics())
         .collect();
     let totals = ledger::totals();
     let previous = LAST_SCRAPE
@@ -295,8 +299,9 @@ pub async fn metrics(State(state): ExtractedState) -> impl IntoResponse {
     (
         [(CONTENT_TYPE, observe::METRICS_CONTENT_TYPE)],
         format!(
-            "{}{}{}",
+            "{}{}{}{}",
             observe::metrics(&totals, &previous, &loads),
+            observe::recurrent_pool_metrics(&recurrent_pools),
             observe::work_metrics(&hanzo_engine::recurrence::WORK.snapshot()),
             observe::loop_metrics(&hanzo_engine::recurrence::LAP_METRICS.snapshot()),
         ),

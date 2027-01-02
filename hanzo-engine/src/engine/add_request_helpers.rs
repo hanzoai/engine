@@ -324,12 +324,12 @@ impl Engine {
                     let pipeline = get_mut_arcmutex!(self.pipeline);
                     if !pipeline.get_metadata().no_kv_cache && pipeline.has_hybrid_cache() {
                         let mut hybrid_cache = pipeline.cache().hybrid();
+                        let seq_id = *seq.id();
                         let slot_idx = seq.recurrent_state_idx().or_else(|| {
-                            let idx = hybrid_cache.allocate_seq();
-                            if let Some(slot) = idx {
-                                seq.set_recurrent_state_idx(Some(slot));
-                            }
-                            idx
+                            let lease = hybrid_cache.acquire_slot_lease(Some(seq_id))?;
+                            let slot = lease.slot_idx();
+                            seq.set_recurrent_slot_lease(lease);
+                            Some(slot)
                         });
                         if let Some(slot_idx) = slot_idx {
                             if let Err(e) =
@@ -338,6 +338,11 @@ impl Engine {
                                 tracing::warn!(
                                     "Failed to restore recurrent state from prefix cache: {e}; falling back to full prefill"
                                 );
+                                if let Some(lease) = seq.take_recurrent_slot_lease() {
+                                    hybrid_cache.release_slot_lease(lease);
+                                } else if let Some(slot) = seq.release_recurrent_slot() {
+                                    hybrid_cache.free_seq(slot);
+                                }
                                 restore_ok = false;
                             }
                         } else {

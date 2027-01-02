@@ -205,6 +205,7 @@ pub struct DefaultScheduler<Backer: FcfsBacker> {
     running: Vec<Sequence>,
     method: DefaultSchedulerMethod,
     bucketing_manager: Box<dyn BucketingManager<Backer>>,
+    reclaimed_recurrent_indices: Vec<usize>,
 }
 
 impl<Backer: FcfsBacker> DefaultScheduler<Backer> {
@@ -217,6 +218,7 @@ impl<Backer: FcfsBacker> DefaultScheduler<Backer> {
             waiting: Backer::new(),
             method,
             bucketing_manager,
+            reclaimed_recurrent_indices: Vec::new(),
         }
     }
 
@@ -234,13 +236,18 @@ impl<Backer: FcfsBacker> DefaultScheduler<Backer> {
 
     /// Schedule all sequences based on their state and the available space.
     pub fn schedule(&mut self, logger: &IntervalLogger) -> DefaultSchedulerOutput<'_> {
-        // Filter out all done sequences
+        // Filter out all done sequences, releasing any recurrent slots before dropping them.
         let running = std::mem::take(&mut self.running);
         let mut waiting = std::mem::take(&mut self.waiting);
-        let mut running = running
-            .into_iter()
-            .filter(|seq| seq.is_running())
-            .collect::<Vec<_>>();
+        let mut kept_running = Vec::with_capacity(running.len());
+        for mut seq in running {
+            if seq.is_running() {
+                kept_running.push(seq);
+            } else if let Some(slot) = seq.release_recurrent_slot_for_scheduler() {
+                self.reclaimed_recurrent_indices.push(slot);
+            }
+        }
+        let mut running = kept_running;
 
         match (waiting.len(), running.len()) {
             (0, 0) => {
@@ -371,6 +378,13 @@ impl Scheduler for DefaultScheduler<VecDeque<Sequence>> {
     fn running_seq_ids(&self) -> Vec<usize> {
         self.running.iter().map(|seq| *seq.id()).collect()
     }
+    fn live_recurrent_owner_seq_ids(&self) -> Vec<usize> {
+        self.running
+            .iter()
+            .chain(self.waiting.iter())
+            .map(|seq| *seq.id())
+            .collect()
+    }
     fn oldest_running(&self) -> Option<u64> {
         self.running
             .iter()
@@ -389,9 +403,40 @@ impl Scheduler for DefaultScheduler<VecDeque<Sequence>> {
     fn block_size(&self) -> Option<usize> {
         None
     }
+    fn cancel_disconnected_sequences(&mut self) -> usize {
+        let mut canceled = 0usize;
+        let waiting = std::mem::take(&mut self.waiting);
+        for mut seq in waiting {
+            if seq.is_client_disconnected() {
+                if let Some(slot) = seq.release_recurrent_slot_for_scheduler() {
+                    self.reclaimed_recurrent_indices.push(slot);
+                }
+                seq.set_state(SequenceState::Done(StopReason::Canceled));
+                canceled += 1;
+            } else {
+                self.waiting.push_back(seq);
+            }
+        }
+        for seq in &self.running {
+            if !seq.is_finished_paged_attn() && seq.is_client_disconnected() {
+                seq.set_state(SequenceState::Done(StopReason::Canceled));
+                canceled += 1;
+            }
+        }
+        canceled
+    }
     fn free_finished_sequence_groups(&mut self) {
-        // Remove finished sequences
-        self.running.retain(|seq| !seq.is_finished_paged_attn());
+        // Release recurrent slots before dropping finished sequences.
+        let running = std::mem::take(&mut self.running);
+        for mut seq in running {
+            if seq.is_finished_paged_attn() {
+                if let Some(slot) = seq.release_recurrent_slot_for_scheduler() {
+                    self.reclaimed_recurrent_indices.push(slot);
+                }
+            } else {
+                self.running.push(seq);
+            }
+        }
     }
     fn get_finished_recurrent_indices(&self) -> Vec<usize> {
         self.running
@@ -399,6 +444,9 @@ impl Scheduler for DefaultScheduler<VecDeque<Sequence>> {
             .filter(|seq| seq.is_finished_paged_attn())
             .filter_map(|seq| seq.recurrent_state_idx())
             .collect()
+    }
+    fn take_preempted_recurrent_indices(&mut self) -> Vec<usize> {
+        std::mem::take(&mut self.reclaimed_recurrent_indices)
     }
     fn kv_cache_manager(&self) -> Option<Arc<tokio::sync::Mutex<KVCacheManager>>> {
         None

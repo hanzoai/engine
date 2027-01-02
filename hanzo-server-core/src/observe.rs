@@ -654,6 +654,108 @@ pub fn metrics(totals: &Totals, previous: &Totals, loads: &[Load]) -> String {
     out
 }
 
+/// Prometheus lines for hybrid recurrent-state slot pools across loaded models.
+pub fn recurrent_pool_metrics(pools: &[hanzo_engine::RecurrentPoolMetrics]) -> String {
+    if pools.is_empty()
+        || pools
+            .iter()
+            .all(|p| p.capacity == 0 && p.allocations_total == 0)
+    {
+        return String::new();
+    }
+    let mut out = String::new();
+    let mut row = |name: &str, kind: &str, help: &str, value: String| {
+        let _ = writeln!(out, "# HELP {name} {help}");
+        let _ = writeln!(out, "# TYPE {name} {kind}");
+        let _ = writeln!(out, "{name} {value}");
+    };
+    let active: usize = pools.iter().map(|p| p.active_slots).sum();
+    let free: usize = pools.iter().map(|p| p.free_slots).sum();
+    let cap: usize = pools.iter().map(|p| p.capacity).sum();
+    let pending: usize = pools.iter().map(|p| p.pending_reclaim).sum();
+    let allocs: u64 = pools.iter().map(|p| p.allocations_total).sum();
+    let reclaims: u64 = pools.iter().map(|p| p.reclamations_total).sum();
+    let drop_reclaims: u64 = pools.iter().map(|p| p.drop_reclamations_total).sum();
+    let orphan_reclaims: u64 = pools.iter().map(|p| p.orphan_reclamations_total).sum();
+    let deferrals: u64 = pools.iter().map(|p| p.deferrals_total).sum();
+    let sync_barriers: u64 = pools.iter().map(|p| p.sync_barriers_total).sum();
+    let max_hold_ms: u64 = pools.iter().map(|p| p.max_slot_hold_ms).max().unwrap_or(0);
+    let invariant_ok = u8::from(pools.iter().all(|p| p.invariant_ok));
+    row(
+        "hanzo:recurrent_slots_active",
+        "gauge",
+        "Active leased hybrid recurrent-state pool slots.",
+        active.to_string(),
+    );
+    row(
+        "hanzo:recurrent_slots_free",
+        "gauge",
+        "Free hybrid recurrent-state pool slots.",
+        free.to_string(),
+    );
+    row(
+        "hanzo:recurrent_slots_capacity",
+        "gauge",
+        "Allocated hybrid recurrent-state pool slot capacity.",
+        cap.to_string(),
+    );
+    row(
+        "hanzo:recurrent_slots_pending_reclaim",
+        "gauge",
+        "RAII-released hybrid recurrent slots awaiting drain and sync.",
+        pending.to_string(),
+    );
+    row(
+        "hanzo:recurrent_slots_allocated_total",
+        "counter",
+        "Total hybrid recurrent-state slots allocated.",
+        allocs.to_string(),
+    );
+    row(
+        "hanzo:recurrent_slots_reclaimed_total",
+        "counter",
+        "Total hybrid recurrent-state slots reclaimed.",
+        reclaims.to_string(),
+    );
+    row(
+        "hanzo:recurrent_slots_drop_reclaimed_total",
+        "counter",
+        "Hybrid recurrent-state slots reclaimed via RAII Drop safety net.",
+        drop_reclaims.to_string(),
+    );
+    row(
+        "hanzo:recurrent_slots_orphan_reclaimed_total",
+        "counter",
+        "Hybrid recurrent-state slots reclaimed via ownership reconciliation.",
+        orphan_reclaims.to_string(),
+    );
+    row(
+        "hanzo:recurrent_slots_deferred_total",
+        "counter",
+        "Total prompt admissions deferred by hybrid recurrent-state pool backpressure.",
+        deferrals.to_string(),
+    );
+    row(
+        "hanzo:recurrent_sync_barriers_total",
+        "counter",
+        "Device synchronization barriers executed before recurrent slot reuse.",
+        sync_barriers.to_string(),
+    );
+    row(
+        "hanzo:recurrent_slot_max_hold_ms",
+        "gauge",
+        "Longest hold duration in milliseconds of any active hybrid recurrent slot.",
+        max_hold_ms.to_string(),
+    );
+    row(
+        "hanzo:recurrent_pool_invariant_ok",
+        "gauge",
+        "1 when hybrid recurrent pool accounting satisfies active + free == capacity, 0 otherwise.",
+        invariant_ok.to_string(),
+    );
+    out
+}
+
 /// A share rounded to four decimals, or null when nothing was counted.
 fn share(part: u64, whole: u64) -> Value {
     if whole == 0 {
@@ -1098,5 +1200,51 @@ hanzo:kv_pool_positions 8000
         assert!(body["speculative_encoding"]["lsa"]["min_seq_len"].is_u64());
         assert_eq!(body["speculative_encoding"]["prefix_cache_enabled"], true);
         assert_eq!(body["speculative_encoding"]["prefix_cache_hit_rate"], 0.96);
+    }
+
+    #[test]
+    fn recurrent_pool_metrics_prometheus_output() {
+        use super::recurrent_pool_metrics;
+        use hanzo_engine::RecurrentPoolMetrics;
+
+        assert!(recurrent_pool_metrics(&[]).is_empty());
+        assert!(recurrent_pool_metrics(&[RecurrentPoolMetrics::default()]).is_empty());
+
+        let m = RecurrentPoolMetrics {
+            capacity: 4,
+            max_capacity: Some(4),
+            active_slots: 2,
+            free_slots: 2,
+            pending_reclaim: 1,
+            allocations_total: 1200,
+            reclamations_total: 1198,
+            drop_reclamations_total: 12,
+            orphan_reclamations_total: 0,
+            deferrals_total: 42,
+            sync_barriers_total: 900,
+            double_free_ignored_total: 3,
+            reset_failures_total: 0,
+            max_slot_hold_ms: 85,
+            invariant_ok: true,
+        };
+        let out = recurrent_pool_metrics(&[m]);
+        assert!(out.contains("hanzo:recurrent_slots_capacity 4\n"));
+        assert!(out.contains("hanzo:recurrent_slots_active 2\n"));
+        assert!(out.contains("hanzo:recurrent_slots_free 2\n"));
+        assert!(out.contains("hanzo:recurrent_slots_pending_reclaim 1\n"));
+        assert!(out.contains("hanzo:recurrent_slots_allocated_total 1200\n"));
+        assert!(out.contains("hanzo:recurrent_slots_reclaimed_total 1198\n"));
+        assert!(out.contains("hanzo:recurrent_slots_drop_reclaimed_total 12\n"));
+        assert!(out.contains("hanzo:recurrent_slots_orphan_reclaimed_total 0\n"));
+        assert!(out.contains("hanzo:recurrent_slots_deferred_total 42\n"));
+        assert!(out.contains("hanzo:recurrent_sync_barriers_total 900\n"));
+        assert!(out.contains("hanzo:recurrent_slot_max_hold_ms 85\n"));
+        assert!(out.contains("hanzo:recurrent_pool_invariant_ok 1\n"));
+
+        let bad = RecurrentPoolMetrics {
+            invariant_ok: false,
+            ..m
+        };
+        assert!(recurrent_pool_metrics(&[bad]).contains("hanzo:recurrent_pool_invariant_ok 0\n"));
     }
 }

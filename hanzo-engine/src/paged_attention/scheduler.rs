@@ -41,6 +41,10 @@ type BucketKey = (usize, bool, usize, bool, usize);
 /// Allow sequences to wait for 64 scheduling passes before warning of deprivation.
 const WAITING_TIMEOUT: usize = 64;
 
+/// Maximum times newer shorter prompts may bypass an older waiting prompt before anti-starvation
+/// fairness holds back newer admissions and prioritizes the older prompt.
+const MAX_WAITING_BYPASSES: usize = 32;
+
 /// Default share of contended execution time reserved for active decode streams
 /// (0.5 => equal wall-time share with chunked prefill; decode owes
 /// `decode_share / (1 - decode_share)` seconds per second of prefill under contention).
@@ -154,6 +158,8 @@ pub struct PagedAttentionScheduler {
     seq_block_hashes: HashMap<usize, Vec<BlockHash>>,
     /// Per-sequence waitlist counter for starvation detection.
     waiting_counts: HashMap<usize, usize>,
+    /// Per-sequence SRPF bypass counter preventing starvation of older fitting prompts.
+    waiting_bypasses: HashMap<usize, usize>,
     /// Sequences admitted by the current `schedule` call: their new blocks hold no KV yet.
     admitted: HashSet<usize>,
     /// Contended execution share reserved for decode in `(0.0, 1.0)`.
@@ -203,6 +209,7 @@ impl PagedAttentionScheduler {
             prefix_caching_enabled: true,
             seq_block_hashes: HashMap::new(),
             waiting_counts: HashMap::new(),
+            waiting_bypasses: HashMap::new(),
             admitted: HashSet::new(),
             decode_share: resolve_default_decode_share(),
             decode_debt_ns: 0.0,
@@ -423,13 +430,17 @@ impl PagedAttentionScheduler {
                     "Prompt length ({num_tokens} tokens, {num_required_blocks} KV blocks) exceeds total KV cache capacity ({usable_tokens} tokens, {num_usable_blocks} blocks). Shorten the prompt or increase `--max-seq-len` / KV cache capacity."
                 );
                 {
-                    let g = get_mut_arcmutex!(seq);
+                    let mut g = get_mut_arcmutex!(seq);
                     let _ = g
                         .responder()
                         .try_send(crate::response::Response::ValidationError(msg.into()));
+                    if let Some(slot) = g.release_recurrent_slot_for_scheduler() {
+                        self.preempted_recurrent_indices.push(slot);
+                    }
                     g.set_state(SequenceState::FinishedIgnored);
                 }
                 self.waiting_counts.remove(&seq_id);
+                self.waiting_bypasses.remove(&seq_id);
                 self.seq_block_hashes.remove(&seq_id);
                 get_mut_arcmutex!(self.kv_cache_manager).free(seq_id);
             } else {
@@ -437,6 +448,55 @@ impl PagedAttentionScheduler {
             }
         }
         self.waiting = kept;
+    }
+
+    /// Cancel queued, prefilling, and running sequences whose downstream client already closed
+    /// its response channel so disconnected clients never leak or hold scarce recurrent slots.
+    pub fn cancel_disconnected_sequences(&mut self) -> usize {
+        let mut canceled = 0usize;
+        if !self.waiting.is_empty() {
+            let mut kept = VecDeque::with_capacity(self.waiting.len());
+            let mut dropped_ids = Vec::new();
+            while let Some(seq) = self.waiting.pop_front() {
+                let disconnected = {
+                    let mut g = get_mut_arcmutex!(seq);
+                    if g.is_client_disconnected() {
+                        if let Some(slot) = g.release_recurrent_slot_for_scheduler() {
+                            self.preempted_recurrent_indices.push(slot);
+                        }
+                        g.set_state(SequenceState::Done(StopReason::Canceled));
+                        dropped_ids.push(*g.id());
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if disconnected {
+                    canceled += 1;
+                } else {
+                    kept.push_back(seq);
+                }
+            }
+            self.waiting = kept;
+            if !dropped_ids.is_empty() {
+                let mut kv_mgr = get_mut_arcmutex!(self.kv_cache_manager);
+                for seq_id in dropped_ids {
+                    kv_mgr.free(seq_id);
+                    self.seq_block_hashes.remove(&seq_id);
+                    self.waiting_counts.remove(&seq_id);
+                    self.waiting_bypasses.remove(&seq_id);
+                    self.admitted.remove(&seq_id);
+                }
+            }
+        }
+        for seq in self.prefilling.iter().chain(self.running.iter()) {
+            let g = get_mut_arcmutex!(seq);
+            if !g.is_finished_paged_attn() && g.is_client_disconnected() {
+                g.set_state(SequenceState::Done(StopReason::Canceled));
+                canceled += 1;
+            }
+        }
+        canceled
     }
 
     /// Answer every waiting prompt with an error and drop it. Used when the engine is asked to
@@ -447,16 +507,20 @@ impl PagedAttentionScheduler {
         self.admission_hold = None;
         while let Some(seq) = self.waiting.pop_front() {
             let seq_id = {
-                let g = get_mut_arcmutex!(seq);
+                let mut g = get_mut_arcmutex!(seq);
                 let _ = g
                     .responder()
                     .try_send(crate::response::Response::InternalError(
                         "engine is shutting down; request was not started".into(),
                     ));
+                if let Some(slot) = g.release_recurrent_slot_for_scheduler() {
+                    self.preempted_recurrent_indices.push(slot);
+                }
                 g.set_state(SequenceState::FinishedIgnored);
                 *g.id()
             };
             self.waiting_counts.remove(&seq_id);
+            self.waiting_bypasses.remove(&seq_id);
             self.seq_block_hashes.remove(&seq_id);
             get_mut_arcmutex!(self.kv_cache_manager).free(seq_id);
         }
@@ -614,12 +678,34 @@ impl PagedAttentionScheduler {
             });
         }
 
+        let starved_candidate = candidates.iter().find(|c| {
+            self.waiting_bypasses.get(&c.seq_id).copied().unwrap_or(0) >= MAX_WAITING_BYPASSES
+        });
+        if let Some(starved) = starved_candidate {
+            if !starved.fits {
+                // Hold back newer bypassing prompts while active work drains blocks/slots so
+                // the starved older prompt cannot be postponed indefinitely.
+                if !self.running.is_empty() || !self.prefilling.is_empty() {
+                    return None;
+                }
+            } else if only_short && starved.effective_len > chunk_size {
+                return None;
+            }
+        }
+        let starved_key: Option<BucketKey> = if only_short {
+            None
+        } else {
+            starved_candidate.filter(|c| c.fits).map(|c| c.key)
+        };
+
         let target_key: Option<BucketKey> = if only_short {
             candidates
                 .iter()
                 .filter(|c| c.fits && c.effective_len <= chunk_size)
                 .map(|c| c.key)
                 .min()
+        } else if let Some(key) = starved_key {
+            Some(key)
         } else if prefer_long {
             candidates
                 .iter()
@@ -679,6 +765,7 @@ impl PagedAttentionScheduler {
                     logger.add_prefix_lookup(num_computed);
                 }
                 self.waiting_counts.remove(&c.seq_id);
+                self.waiting_bypasses.remove(&c.seq_id);
                 {
                     let mut seq_guard = get_mut_arcmutex!(seq);
                     seq_guard.set_state(SequenceState::RunningPrompt);
@@ -694,6 +781,16 @@ impl PagedAttentionScheduler {
             }
 
             if !scheduled.is_empty() {
+                if let Some(&first_selected_idx) = selected_indices.first() {
+                    let bypass_delta = scheduled.len();
+                    for c in &candidates {
+                        if c.waiting_idx < first_selected_idx
+                            && !selected_indices.contains(&c.waiting_idx)
+                        {
+                            *self.waiting_bypasses.entry(c.seq_id).or_insert(0) += bypass_delta;
+                        }
+                    }
+                }
                 for &idx in selected_indices.iter().rev() {
                     self.waiting.remove(idx);
                 }
@@ -816,6 +913,7 @@ impl PagedAttentionScheduler {
 
     pub fn schedule(&mut self, logger: &IntervalLogger) -> PagedAttentionSchedulerOutput {
         self.settle_unreported_step();
+        self.cancel_disconnected_sequences();
         // Reap any finished or errored sequences left in `self.running` or `self.prefilling`
         // (e.g. when a pipeline forward error sets `SequenceState::Error` and `continue`s `'lp`
         // before the end-of-loop cleanup). Without this, the completion loop below would overwrite
@@ -836,8 +934,7 @@ impl PagedAttentionScheduler {
             self.cancel_waiting();
             self.prefilling.iter().for_each(|seq| {
                 let mut seq_guard = get_mut_arcmutex!(seq);
-                if let Some(slot) = seq_guard.recurrent_state_idx() {
-                    seq_guard.set_recurrent_state_idx(None);
+                if let Some(slot) = seq_guard.release_recurrent_slot_for_scheduler() {
                     self.preempted_recurrent_indices.push(slot);
                 }
                 seq_guard.set_state(SequenceState::Done(StopReason::Canceled));
@@ -962,6 +1059,7 @@ impl PagedAttentionScheduler {
         self.sort_running_by_priority_fcfs();
 
         let mut running: VecDeque<Arc<Mutex<Sequence>>> = VecDeque::new();
+        let mut deferred_running: VecDeque<Arc<Mutex<Sequence>>> = VecDeque::new();
         while !self.running.is_empty() {
             let seq = self.running.pop_front().unwrap();
             let mut finished_with_break = false;
@@ -1003,10 +1101,12 @@ impl PagedAttentionScheduler {
                 {
                     running.push_back(seq);
                 } else {
-                    self.running.push_back(seq);
+                    deferred_running.push_back(seq);
                 }
             }
         }
+        let scheduled_running: Vec<Arc<Mutex<Sequence>>> = running.iter().cloned().collect();
+        running.extend(deferred_running);
         self.running = running;
 
         // Continuous batching (Orca iteration-level scheduling): every running
@@ -1061,27 +1161,28 @@ impl PagedAttentionScheduler {
         logger.set_num_waiting(self.waiting.len());
 
         PagedAttentionSchedulerOutput {
-            scheduled: self.running.clone().into_iter().collect(),
+            scheduled: scheduled_running,
             num_cached_tokens: Vec::new(), // No prefix cache for completion
         }
     }
 
     pub fn free_finished_sequence_groups(&mut self) {
-        // Collect finished sequence info before modifying `self.running` / `self.prefilling`.
-        // Only a sequence that finished normally (`Done`) is known to have written its KV; an
-        // errored, aborted or ignored one may hold blocks no forward ever filled. For a sequence
-        // canceled mid-prefill, only tokens up to `prefill_chunk_offset()` were written.
+        // Collect finished sequence info and deterministically release recurrent slots before
+        // removing sequences from `self.running` / `self.prefilling`.
         let mut finished: Vec<(HashInputs, bool, usize)> = Vec::new();
         for seq in self.running.iter() {
-            let seq_guard = get_mut_arcmutex!(seq);
+            let mut seq_guard = get_mut_arcmutex!(seq);
             if seq_guard.is_finished_paged_attn() {
                 let done = matches!(seq_guard.getstate(), SequenceState::Done(_));
                 let written = kv_written_for_seq(&seq_guard, false, false);
+                if let Some(slot) = seq_guard.release_recurrent_slot_for_scheduler() {
+                    self.preempted_recurrent_indices.push(slot);
+                }
                 finished.push((HashInputs::of(&seq_guard), done, written));
             }
         }
         for seq in self.prefilling.iter() {
-            let seq_guard = get_mut_arcmutex!(seq);
+            let mut seq_guard = get_mut_arcmutex!(seq);
             if seq_guard.is_finished_paged_attn() {
                 let done = matches!(seq_guard.getstate(), SequenceState::Done(_));
                 // Do NOT gate on `self.admitted`: a single-token (`max_len = 1`) request
@@ -1089,6 +1190,9 @@ impl PagedAttentionScheduler {
                 // have set `prefill_started = true` and `prefill_chunk_offset = prompt_len`.
                 // A request canceled before any forward has `prefill_started = false` => 0.
                 let written = kv_written_for_seq(&seq_guard, true, false);
+                if let Some(slot) = seq_guard.release_recurrent_slot_for_scheduler() {
+                    self.preempted_recurrent_indices.push(slot);
+                }
                 finished.push((HashInputs::of(&seq_guard), done, written));
             }
         }
@@ -1122,6 +1226,7 @@ impl PagedAttentionScheduler {
             kv_mgr.free(inputs.id);
             self.seq_block_hashes.remove(&inputs.id);
             self.waiting_counts.remove(&inputs.id);
+            self.waiting_bypasses.remove(&inputs.id);
             self.admitted.remove(&inputs.id);
         }
     }
@@ -1131,11 +1236,21 @@ impl PagedAttentionScheduler {
     fn _preempt(&mut self, seq: Arc<Mutex<Sequence>>, is_prefilling: bool) {
         let (inputs, written) = {
             let mut seq_guard = get_mut_arcmutex!(seq);
-            // Don't resurrect sequences that are already in a terminal state
+            let seq_id = *seq_guard.id();
+            // Terminal sequences must still release their recurrent slot and KV blocks cleanly
+            // without being resurrected onto `waiting`.
             if seq_guard.is_finished_paged_attn() {
+                if let Some(slot) = seq_guard.release_recurrent_slot_for_scheduler() {
+                    self.preempted_recurrent_indices.push(slot);
+                }
+                drop(seq_guard);
+                get_mut_arcmutex!(self.kv_cache_manager).free(seq_id);
+                self.seq_block_hashes.remove(&seq_id);
+                self.waiting_counts.remove(&seq_id);
+                self.waiting_bypasses.remove(&seq_id);
+                self.admitted.remove(&seq_id);
                 return;
             }
-            let seq_id = *seq_guard.id();
             let was_admitted = self.admitted.remove(&seq_id);
             // A sequence admitted this pass never ran its forward, and a mid-prefill sequence
             // only wrote KV up to `prefill_chunk_offset()`. Cache only genuinely written blocks.
@@ -1144,8 +1259,7 @@ impl PagedAttentionScheduler {
             seq_guard.set_prefix_cache_len(0);
             seq_guard.reset_prefill_progress();
             seq_guard.clear_staged_speculative_tokens();
-            if let Some(slot) = seq_guard.recurrent_state_idx() {
-                seq_guard.set_recurrent_state_idx(None);
+            if let Some(slot) = seq_guard.release_recurrent_slot_for_scheduler() {
                 self.preempted_recurrent_indices.push(slot);
             }
             (HashInputs::of(&seq_guard), written)
@@ -1194,6 +1308,12 @@ impl Scheduler for PagedAttentionScheduler {
     }
     fn running_len(&self) -> usize {
         self.running.len() + self.prefilling.len()
+    }
+    fn prefilling_len(&self) -> usize {
+        self.prefilling.len()
+    }
+    fn cancel_disconnected_sequences(&mut self) -> usize {
+        self.cancel_disconnected_sequences()
     }
     fn running_seq_ids(&self) -> Vec<usize> {
         self.running

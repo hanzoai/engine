@@ -166,12 +166,16 @@ pub struct SpeculativeConfig {
 }
 
 impl SpeculativePipeline {
-    fn swap_in_draft_recurrent_indices(&self, seqs: &mut [&mut Sequence]) -> Vec<Option<usize>> {
+    fn swap_in_draft_recurrent_indices(
+        &self,
+        seqs: &mut [&mut Sequence],
+    ) -> Vec<crate::kv_cache::RecurrentSlotBinding> {
         let slots = self.draft_recurrent_slots.lock().unwrap();
         let mut originals = Vec::with_capacity(seqs.len());
         for seq in seqs.iter_mut() {
-            originals.push(seq.recurrent_state_idx());
-            seq.set_recurrent_state_idx(slots.get(seq.id()).copied());
+            let draft_binding =
+                crate::kv_cache::RecurrentSlotBinding::from_raw(slots.get(seq.id()).copied());
+            originals.push(seq.swap_recurrent_slot_binding(draft_binding));
         }
         originals
     }
@@ -187,9 +191,12 @@ impl SpeculativePipeline {
         }
     }
 
-    fn restore_recurrent_indices(seqs: &mut [&mut Sequence], originals: Vec<Option<usize>>) {
+    fn restore_recurrent_indices(
+        seqs: &mut [&mut Sequence],
+        originals: Vec<crate::kv_cache::RecurrentSlotBinding>,
+    ) {
         for (seq, original) in seqs.iter_mut().zip(originals) {
-            seq.set_recurrent_state_idx(original);
+            let _ = seq.swap_recurrent_slot_binding(original);
         }
     }
 

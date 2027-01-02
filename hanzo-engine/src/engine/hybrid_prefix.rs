@@ -1,6 +1,9 @@
 //! Hybrid recurrent-state slot admission, prefix snapshot restoration (with walk-back),
 //! and post-step full-block snapshot capture for paged attention.
 
+use std::collections::HashSet;
+use std::time::{Duration, Instant};
+
 use crate::{
     get_mut_arcmutex,
     paged_attention::{block_hash::compute_block_hashes, PagedAttentionSchedulerOutput},
@@ -13,12 +16,82 @@ use super::{
     Engine,
 };
 
+/// Elapsed time without forward progress while work is waiting before emitting a stall diagnostic.
+pub(super) const STALL_DIAGNOSTIC_THRESHOLD: Duration = Duration::from_secs(10);
+
 static RECURRENT_POOL_WARN_LIMITER: WarnRateLimiter =
     WarnRateLimiter::from_secs(BACKPRESSURE_WARN_INTERVAL_SECS);
 static RECURRENT_PREFIX_SNAPSHOT_WARN_LIMITER: WarnRateLimiter =
     WarnRateLimiter::from_secs(BACKPRESSURE_WARN_INTERVAL_SECS);
 static KV_FALLBACK_REQUEUE_WARN_LIMITER: WarnRateLimiter =
     WarnRateLimiter::from_secs(BACKPRESSURE_WARN_INTERVAL_SECS);
+static FORWARD_PROGRESS_WARN_LIMITER: WarnRateLimiter =
+    WarnRateLimiter::from_secs(BACKPRESSURE_WARN_INTERVAL_SECS);
+
+/// Tracks scheduler/engine forward progress and detects stalled recurrent-pool admission.
+pub(crate) struct ForwardProgressMonitor {
+    last_progress: Instant,
+    stall_threshold: Duration,
+    steps_completed: u64,
+    tokens_completed: u64,
+    consecutive_empty_ticks: u32,
+    consecutive_deferrals: u32,
+}
+
+impl ForwardProgressMonitor {
+    pub(crate) fn new(stall_threshold: Duration) -> Self {
+        Self {
+            last_progress: Instant::now(),
+            stall_threshold,
+            steps_completed: 0,
+            tokens_completed: 0,
+            consecutive_empty_ticks: 0,
+            consecutive_deferrals: 0,
+        }
+    }
+
+    pub(crate) fn record_progress(&mut self, tokens: usize) {
+        self.last_progress = Instant::now();
+        self.steps_completed = self.steps_completed.saturating_add(1);
+        self.tokens_completed = self.tokens_completed.saturating_add(tokens as u64);
+        self.consecutive_empty_ticks = 0;
+        self.consecutive_deferrals = 0;
+    }
+
+    pub(crate) fn record_empty_tick(&mut self, deferred: bool) {
+        self.consecutive_empty_ticks = self.consecutive_empty_ticks.saturating_add(1);
+        if deferred {
+            self.consecutive_deferrals = self.consecutive_deferrals.saturating_add(1);
+        }
+    }
+
+    pub(crate) fn reset_idle(&mut self) {
+        self.last_progress = Instant::now();
+        self.consecutive_empty_ticks = 0;
+        self.consecutive_deferrals = 0;
+    }
+
+    pub(crate) fn check_stall(&self, waiting: usize) -> Option<Duration> {
+        if waiting == 0 {
+            return None;
+        }
+        let elapsed = self.last_progress.elapsed();
+        (elapsed >= self.stall_threshold).then_some(elapsed)
+    }
+
+    pub(crate) fn consecutive_empty_ticks(&self) -> u32 {
+        self.consecutive_empty_ticks
+    }
+
+    pub(crate) fn consecutive_deferrals(&self) -> u32 {
+        self.consecutive_deferrals
+    }
+
+    #[cfg(test)]
+    pub(crate) fn steps_completed(&self) -> u64 {
+        self.steps_completed
+    }
+}
 
 /// Fail-closed check ensuring no two sequences in a batch alias the same recurrent state slot.
 /// Returns the batch indices of any duplicate occurrences (after the first owner of each slot).
@@ -59,9 +132,9 @@ where
 }
 
 impl Engine {
-    /// Allocate hybrid recurrent-state slots on prompt admission, cleanly requeueing overflow
-    /// prompts into `scheduler.waiting` if the pool is at capacity. Returns `false` if all
-    /// scheduled prompts were deferred.
+    /// Allocate RAII-owned hybrid recurrent-state slots on prompt admission, cleanly requeueing
+    /// overflow prompts into `scheduler.waiting` if the pool is genuinely at capacity. Returns
+    /// `false` if all scheduled prompts were deferred.
     pub(super) fn admit_hybrid_recurrent_slots(
         &self,
         scheduler: &mut dyn Scheduler,
@@ -74,16 +147,37 @@ impl Engine {
         if !has_hybrid {
             return true;
         }
+        let live_seq_ids: HashSet<usize> = scheduler
+            .live_recurrent_owner_seq_ids()
+            .into_iter()
+            .collect();
         let mut admitted = Vec::with_capacity(output.scheduled.len());
         let mut deferred_ids = Vec::new();
         let mut new_slot_cap = None;
+        let mut pool_metrics_snapshot = None;
+        let mut reconciled_once = false;
         {
             let pipeline = get_mut_arcmutex!(self.pipeline);
             let mut hybrid_cache = pipeline.cache().hybrid();
-            let mut claimed_slots =
-                std::collections::HashSet::with_capacity(output.scheduled.len());
+            // Always drain pending RAII reclamations before attempting new allocations.
+            hybrid_cache.reclaim_pending();
+            let mut claimed_slots = HashSet::with_capacity(output.scheduled.len());
             for seq in output.scheduled.drain(..) {
                 let mut seq_guard = get_mut_arcmutex!(seq);
+                if seq_guard.is_finished_paged_attn() || seq_guard.is_client_disconnected() {
+                    if !seq_guard.is_finished_paged_attn() {
+                        seq_guard.set_state(crate::sequence::SequenceState::Done(
+                            crate::sequence::StopReason::Canceled,
+                        ));
+                    }
+                    if let Some(lease) = seq_guard.take_recurrent_slot_lease() {
+                        hybrid_cache.release_slot_lease(lease);
+                    } else if let Some(slot) = seq_guard.release_recurrent_slot() {
+                        hybrid_cache.free_seq(slot);
+                    }
+                    drop(seq_guard);
+                    continue;
+                }
                 if let Some(existing_slot) = seq_guard.recurrent_state_idx() {
                     if !claimed_slots.insert(existing_slot) {
                         tracing::error!(
@@ -91,17 +185,33 @@ impl Engine {
                             slot = existing_slot,
                             "Fail-closed: detected aliased recurrent slot across concurrent prompts; reallocating"
                         );
+                        // Detach the duplicate without freeing the first owner's slot.
+                        let _ = seq_guard.take_recurrent_slot_lease();
                         seq_guard.set_recurrent_state_idx(None);
                     }
                 }
                 if seq_guard.recurrent_state_idx().is_none() {
-                    if let Some(slot_idx) = hybrid_cache.allocate_seq() {
+                    let seq_id = *seq_guard.id();
+                    let mut lease = hybrid_cache.acquire_slot_lease(Some(seq_id));
+                    if lease.is_none() && !reconciled_once {
+                        reconciled_once = true;
+                        let orphans = hybrid_cache.reconcile_live_owners(&live_seq_ids);
+                        if !orphans.is_empty() {
+                            tracing::error!(
+                                orphans = ?orphans,
+                                "Reclaimed orphaned recurrent state slot(s) during admission"
+                            );
+                            lease = hybrid_cache.acquire_slot_lease(Some(seq_id));
+                        }
+                    }
+                    if let Some(lease) = lease {
+                        let slot_idx = lease.slot_idx();
                         claimed_slots.insert(slot_idx);
-                        seq_guard.set_recurrent_state_idx(Some(slot_idx));
+                        seq_guard.set_recurrent_slot_lease(lease);
                         drop(seq_guard);
                         admitted.push(seq);
                     } else {
-                        deferred_ids.push(*seq_guard.id());
+                        deferred_ids.push(seq_id);
                         new_slot_cap = Some(hybrid_cache.effective_recurrent_capacity().max(1));
                         drop(seq_guard);
                     }
@@ -110,6 +220,10 @@ impl Engine {
                     admitted.push(seq);
                 }
             }
+            if !deferred_ids.is_empty() {
+                hybrid_cache.record_admission_deferral(deferred_ids.len());
+                pool_metrics_snapshot = Some(hybrid_cache.pool_metrics());
+            }
         }
         output.scheduled = admitted;
         if let Some(cap) = new_slot_cap {
@@ -117,10 +231,23 @@ impl Engine {
         }
         if !deferred_ids.is_empty() {
             let cap = new_slot_cap.unwrap_or(0);
+            let m = pool_metrics_snapshot.unwrap_or_default();
             if let Some(suppressed) = RECURRENT_POOL_WARN_LIMITER.check() {
                 tracing::warn!(
                     deferred = deferred_ids.len(),
                     cap,
+                    active = m.active_slots,
+                    free = m.free_slots,
+                    pending_reclaim = m.pending_reclaim,
+                    allocs = m.allocations_total,
+                    reclaims = m.reclamations_total,
+                    drop_reclaims = m.drop_reclamations_total,
+                    orphan_reclaims = m.orphan_reclamations_total,
+                    running = scheduler.running_len(),
+                    prefilling = scheduler.prefilling_len(),
+                    waiting = scheduler.waiting_len(),
+                    max_hold_ms = m.max_slot_hold_ms,
+                    invariant_ok = m.invariant_ok,
                     suppressed,
                     "Recurrent state pool at capacity; requeueing excess prompt(s) cleanly to waiting queue"
                 );
@@ -128,12 +255,79 @@ impl Engine {
                 tracing::debug!(
                     deferred = deferred_ids.len(),
                     cap,
+                    active = m.active_slots,
+                    free = m.free_slots,
+                    running = scheduler.running_len(),
+                    waiting = scheduler.waiting_len(),
                     "Recurrent state pool at capacity; requeueing excess prompt(s) cleanly to waiting queue"
                 );
             }
             scheduler.requeue_prefill_ids(&deferred_ids);
+            self.drain_scheduler_recurrent_slots(scheduler);
         }
         !output.scheduled.is_empty()
+    }
+
+    /// Emit actionable diagnostics when queued requests make no forward progress past threshold.
+    pub(super) fn diagnose_forward_progress_stall(
+        &self,
+        scheduler: &dyn Scheduler,
+        monitor: &ForwardProgressMonitor,
+    ) {
+        let waiting = scheduler.waiting_len();
+        let Some(stalled_for) = monitor.check_stall(waiting) else {
+            return;
+        };
+        let Some(suppressed) = FORWARD_PROGRESS_WARN_LIMITER.check() else {
+            return;
+        };
+        let (metrics, owners) = {
+            let pipeline = get_mut_arcmutex!(self.pipeline);
+            if !pipeline.get_metadata().no_kv_cache && pipeline.has_hybrid_cache() {
+                let hybrid = pipeline.cache().hybrid();
+                (Some(hybrid.pool_metrics()), hybrid.active_slot_owners())
+            } else {
+                (None, Vec::new())
+            }
+        };
+        let oldest_owner =
+            owners
+                .iter()
+                .max_by_key(|(_, _, age)| *age)
+                .map(|(slot, seq_id, age)| {
+                    format!("slot={slot} seq={seq_id:?} age_ms={}", age.as_millis())
+                });
+        tracing::warn!(
+            stalled_ms = u64::try_from(stalled_for.as_millis()).unwrap_or(u64::MAX),
+            running = scheduler.running_len(),
+            prefilling = scheduler.prefilling_len(),
+            waiting,
+            empty_ticks = monitor.consecutive_empty_ticks(),
+            deferrals = monitor.consecutive_deferrals(),
+            active_slots = metrics.map_or(0, |m| m.active_slots),
+            free_slots = metrics.map_or(0, |m| m.free_slots),
+            capacity = metrics.map_or(0, |m| m.capacity),
+            pending_reclaim = metrics.map_or(0, |m| m.pending_reclaim),
+            allocs = metrics.map_or(0, |m| m.allocations_total),
+            reclaims = metrics.map_or(0, |m| m.reclamations_total),
+            invariant_ok = metrics.is_none_or(|m| m.invariant_ok),
+            oldest_owner = oldest_owner.as_deref().unwrap_or("none"),
+            suppressed,
+            "Engine forward-progress stall detected with waiting requests"
+        );
+    }
+
+    /// Drain scheduler-reported preempted raw slots and pending RAII lease reclamations.
+    pub(super) fn drain_scheduler_recurrent_slots(&self, scheduler: &mut dyn Scheduler) {
+        let preempted_slots = scheduler.take_preempted_recurrent_indices();
+        let pipeline = get_mut_arcmutex!(self.pipeline);
+        if !pipeline.get_metadata().no_kv_cache && pipeline.has_hybrid_cache() {
+            let mut hybrid_cache = pipeline.cache().hybrid();
+            hybrid_cache.reclaim_pending();
+            for idx in preempted_slots {
+                hybrid_cache.free_seq(idx);
+            }
+        }
     }
 
     /// Restore recurrent state from block-hash-keyed prefix snapshots for hybrid models under
@@ -349,16 +543,7 @@ impl Engine {
 
         if !fallback_requeue_ids.is_empty() {
             scheduler.requeue_prefill_ids(&fallback_requeue_ids);
-            let preempted_slots = scheduler.take_preempted_recurrent_indices();
-            if !preempted_slots.is_empty() {
-                let pipeline = get_mut_arcmutex!(self.pipeline);
-                if !pipeline.get_metadata().no_kv_cache && pipeline.has_hybrid_cache() {
-                    let mut hybrid_cache = pipeline.cache().hybrid();
-                    for idx in preempted_slots {
-                        hybrid_cache.free_seq(idx);
-                    }
-                }
-            }
+            self.drain_scheduler_recurrent_slots(scheduler);
             output
                 .scheduled
                 .retain(|s| !fallback_requeue_ids.contains(get_mut_arcmutex!(s).id()));
@@ -696,3 +881,7 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "hybrid_prefix_stress_tests.rs"]
+mod stress_tests;

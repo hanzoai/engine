@@ -630,6 +630,10 @@ impl OverlapScheduler {
                     return invalidate(&mut plan, kv_mgr, InvalidationReason::PreemptionNeeded);
                 }
             }
+            if seq.is_client_disconnected() {
+                drop(seq);
+                return invalidate(&mut plan, kv_mgr, InvalidationReason::Canceled);
+            }
             if seq.active_staged_speculative_len() > 0 {
                 drop(seq);
                 return invalidate(&mut plan, kv_mgr, InvalidationReason::SpeculativeActive);
