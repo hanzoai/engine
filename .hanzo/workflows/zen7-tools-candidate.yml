@@ -147,8 +147,8 @@ jobs:
           rustc -V
           cargo -V
           bash scripts/build-cuda-release-test.sh
-          cargo test --locked -p hanzo-engine --lib -- --test-threads=2 hybrid_prefix
-          cargo test --locked -p hanzo-engine --lib -- --test-threads=2 zen7_qat::tests
+          nice -n 19 cargo test --locked -p hanzo-engine --lib -- --test-threads=2 hybrid_prefix
+          nice -n 19 cargo test --locked -p hanzo-engine --lib -- --test-threads=2 zen7_qat::tests
           EOF
           exec bash "$RUNNER_TEMP/rust-toolchain" "$RUST_VERSION" -- \
             bash "$RUNNER_TEMP/run-unit-tests.sh"
@@ -351,7 +351,7 @@ jobs:
             export HANZO_CUDA_ARCHS="80,86,89,90a,100a,103a,110,120a,121a"
             export CUDA_COMPUTE_CAP="80"
             echo "=== 1. Universal CUDA hanzo-engine (all 9 SMs + compute_80 PTX) ==="
-            bash scripts/build-cuda-release.sh --universal
+            nice -n 19 bash scripts/build-cuda-release.sh --universal
           else
             # PR / candidate branch fast-path: native DGX Blackwell GB10 (sm_121a CUTLASS) + sm_80 PTX
             # Cuts CUDA fatbin compile & link size by ~4.5x so CI finishes cleanly under the 180m runner cap.
@@ -360,7 +360,7 @@ jobs:
             export HANZO_CUDA_ARCHS="80,121a"
             export CUDA_COMPUTE_CAP="80"
             echo "=== 1. Candidate CUDA hanzo-engine (sm_80 + sm_121a native Blackwell GB10) ==="
-            cargo build --locked --release \
+            nice -n 19 cargo build --locked --release \
               --target-dir "${TARGET_DIR}" \
               --package hanzo-cli \
               --bin hanzo-engine \
@@ -370,14 +370,14 @@ jobs:
           fi
 
           echo "=== 2. CUDA zen7-qat (reuses ${TARGET_DIR} compiled crates) ==="
-          cargo build --locked --release \
+          nice -n 19 cargo build --locked --release \
             --target-dir "${TARGET_DIR}" \
             --package hanzo-engine \
             --bin zen7-qat \
             --features cuda
 
           echo "=== 3. Pure-Rust CPU streaming hanzo-nvfp4 quantizer ==="
-          cargo build --locked --release \
+          nice -n 19 cargo build --locked --release \
             --target-dir "${TARGET_DIR}" \
             --package hanzo-quant \
             --bin hanzo-nvfp4
