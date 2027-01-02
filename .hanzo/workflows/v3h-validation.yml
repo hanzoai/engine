@@ -28,4 +28,4 @@ jobs:
           test_crate() {
             bash "$RUNNER_TEMP/rust-toolchain" 1.100.1 -- cargo test --locked "$@"
           }
-          test_crate -p hanzo-engine --no-default-features --lib -- models::zen7_qat:: paged_attention::scheduler:: kv_cache::hybrid_cache:: engine::hybrid_prefix::
+          test_crate -p hanzo-engine --no-default-features --lib -- test_v3h_parallel_load_policy models::zen7_qat:: paged_attention::scheduler:: kv_cache::hybrid_cache:: engine::hybrid_prefix::
