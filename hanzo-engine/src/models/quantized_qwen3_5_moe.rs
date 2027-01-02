@@ -3933,8 +3933,13 @@ impl GatedFullAttention {
                     kv_cache.append(k, v)?
                 };
                 // On Metal, use native Metal SDPA (sdpa_vector / steel_attention with native GQA
-                // and head_dim=256) instead of eager F32 expansion in `qsa::attend`.
-                if q.device().is_metal() {
+                // and head_dim=256) ONLY during inference. During stateless training or whenever
+                // autograd is live on Q/K/V, route through differentiable `qsa::attend` so
+                // gradients flow cleanly to `k_proj`, `v_proj`, and the Q-half of `q_proj`.
+                if q.device().is_metal()
+                    && !self.stateless
+                    && !hanzo_ml::autograd_live::blocked(&[q, &k, &v])
+                {
                     Sdpa.run_attention(q, &k, &v, mask, None, &self.sdpa_params)?
                         .transpose(1, 2)?
                 } else {

@@ -319,15 +319,31 @@ pub struct RecoverArgs {
     /// Linear warmup steps.
     #[arg(long, default_value_t = 10)]
     pub warmup_steps: usize,
-    /// Weight on full-sequence top-K teacher logit-KL divergence.
+    /// Weight on full-sequence top-K teacher logit-KL divergence for `kl_lock` retention anchors
+    /// (and general `use_kl=true` SFT rows when `--sft-kl-beta` is omitted).
     #[arg(long, default_value_t = 2.0)]
     pub kl_beta: f64,
+    /// Optional separate KL weight for non-`kl_lock` SFT rows with `use_kl=true` (selective KL:
+    /// set `0.0` so KL anchors ONLY retention rows without fighting SFT corrections).
+    #[arg(long)]
+    pub sft_kl_beta: Option<f64>,
     /// Temperature `T` for teacher/student KL softmax (`T^2 * KL(p_T || q_T)`).
     #[arg(long, default_value_t = 1.5)]
     pub kl_temp: f64,
     /// Weight on teacher completion cross-entropy (`sft_loss`).
     #[arg(long, default_value_t = 1.0)]
     pub ce_weight: f64,
+    /// Outcome RLVR loss multiplier `lambda_outcome` when mixing RLVR rows with SFT+KL in a
+    /// unified single-stage BF16 training run.
+    #[arg(long, default_value_t = 1.0)]
+    pub rlvr_weight: f64,
+    /// Retention anchor multiplier `lambda_retention` applied to `kl_lock=true` rows.
+    #[arg(long, default_value_t = 1.0)]
+    pub retention_weight: f64,
+    /// Explicit zero-materialization L2 weight-drift regularization `lambda_reg * sum ||scale * B @ A||_F^2`
+    /// (`0.0` disables; e.g. `1e-4` smoothly bounds functional parameter drift from clean BF16 master).
+    #[arg(long, default_value_t = 0.0)]
+    pub l2_drift_lambda: f64,
     /// AdamW weight decay.
     #[arg(long, default_value_t = 0.01)]
     pub weight_decay: f64,
@@ -338,6 +354,11 @@ pub struct RecoverArgs {
     /// for dense modules. Set to `0.0` to disable trust-region projection.
     #[arg(long, default_value_t = 0.05)]
     pub max_rel_frob: f64,
+    /// Per-module spectral / operator-norm trust-region cap `sigma_1(scale * B @ A) <= max_rel_spec * sigma_1(W_base)`
+    /// for dense modules (prevents rank-1 spectral collapse invisible to Frobenius clamping; e.g. `0.20`).
+    /// Set to `0.0` to disable spectral clamping while still recording spectral telemetry.
+    #[arg(long, default_value_t = 0.0)]
+    pub max_rel_spec: f64,
     /// Optional separate relative Frobenius trust-region cap for routed MoE experts
     /// (`||scale * B_e @ A_e||_F <= routed_max_rel_frob * ||W_base_e||_F` per expert).
     /// Defaults to `--max-rel-frob` when omitted; `0.0` disables routed clamping.
@@ -352,6 +373,13 @@ pub struct RecoverArgs {
     /// Adapt GDN linear-attention output projections (`linear_attn.out_proj`).
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     pub linear_attn_out: bool,
+    /// Adapt GDN linear-attention input projections (`linear_attn.in_proj_*`).
+    #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
+    pub linear_attn_in: bool,
+    /// Optional comma-separated explicit dense module suffix allowlist (e.g.
+    /// `self_attn.o_proj,mlp.shared_expert.down_proj`) overriding default dense module presets.
+    #[arg(long)]
+    pub module_filter: Option<String>,
     /// Adapt MoE router projections (`mlp.gate`, keeping routed experts frozen).
     #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
     pub moe_gate: bool,
@@ -448,6 +476,32 @@ pub struct RecoverArgs {
     /// `group_id`, compute exact group-relative GRPO advantages `(r - mean) / (std + 1e-8)`.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     pub rlvr_group_normalize: bool,
+    /// Skip zero-variance / zero-advantage RLVR examples (`|advantage| < 1e-8`) cleanly so
+    /// uniform-reward groups consume zero gradient steps.
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    pub skip_zero_var_rlvr: bool,
+    /// Epoch repeat factor for core correction SFT rows (`!use_kl && !kl_lock && rlvr.is_none()`).
+    #[arg(long, default_value_t = 1)]
+    pub sft_oversample: usize,
+    /// Rotating subsample factor for `kl_lock` anchor rows (`1` keeps all).
+    #[arg(long, default_value_t = 1)]
+    pub own_subsample: usize,
+    /// When `true`, apply PCGrad orthogonal projection to task gradients against retention-anchor
+    /// gradients whenever `cos(g_task, g_anchor) < 0.0` inside a mixed microbatch.
+    #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
+    pub project_conflicting_grads: bool,
+    /// Optional RLVR/KL drift ceiling (`0.0` disables): skip optimizer step if batch KL exceeds ceiling.
+    #[arg(long, default_value_t = 0.0)]
+    pub max_kl_drift: f64,
+    /// Optional RLVR token-entropy floor (`0.0` disables): skip optimizer step if policy entropy collapses below floor.
+    #[arg(long, default_value_t = 0.0)]
+    pub min_entropy: f64,
+    /// Optional early stopping patience in evaluation windows of 10 steps (`0` disables).
+    #[arg(long, default_value_t = 0)]
+    pub early_stop_patience: usize,
+    /// Minimum EMA total-loss improvement required to reset early stopping patience.
+    #[arg(long, default_value_t = 1e-4)]
+    pub early_stop_min_delta: f64,
     /// Optional recurrent latent loop pass count (`1` = stock single pass with zero overhead;
     /// `2..=9` loads `zen7_loop_weights.safetensors` and runs differentiable multi-pass BPTT).
     #[arg(long, default_value_t = 1)]
@@ -668,9 +722,41 @@ pub struct PromptItem {
     /// Falls back to `category` when omitted.
     #[serde(default)]
     pub lang: Option<String>,
-    /// Optional positive Ridge sample weight for `--export-final-hidden` (defaults to `1.0`).
-    #[serde(default)]
+    /// Optional positive sample weight (defaults to `1.0`).
+    #[serde(default, alias = "sample_weight")]
     pub weight: Option<f64>,
+    /// Optional signed GRPO-RLVR advantage carried through `capture-teacher` for unified
+    /// single-stage SFT + selective-KL + RLVR training (including `--from-hidden-layer`).
+    #[serde(default)]
+    pub advantage: Option<f32>,
+    /// Optional scalar RLVR reward for automatic group-relative advantage normalization.
+    #[serde(default)]
+    pub reward: Option<f64>,
+    /// Optional RLVR group identifier for group-relative advantage normalization.
+    #[serde(default)]
+    pub group_id: Option<String>,
+    /// Optional behavior-policy per-token log-probabilities.
+    #[serde(default)]
+    pub old_logprobs: Option<Vec<f32>>,
+    /// Optional reference-policy per-token log-probabilities (auto-captured from clean teacher when omitted).
+    #[serde(default)]
+    pub ref_logprobs: Option<Vec<f32>>,
+}
+
+/// Optional per-example RLVR metadata stored in `TeacherCacheManifest::rlvr_rows` so
+/// `--from-hidden-layer` unified runs can train SFT + selective KL + RLVR from one cache.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CachedRlvrMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advantage: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reward: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_logprobs: Option<Vec<f32>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ref_logprobs: Option<Vec<f32>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -724,6 +810,10 @@ pub struct TeacherCacheManifest {
     pub hidden_start_layer: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hidden_file: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rlvr_rows: BTreeMap<usize, CachedRlvrMeta>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sample_weights: BTreeMap<usize, f64>,
     pub examples: Vec<CachedExampleMeta>,
 }
 
@@ -874,6 +964,30 @@ pub fn parse_layer_range(spec: &str) -> Result<RangeInclusive<usize>> {
         .parse()
         .with_context(|| format!("invalid layer range '{spec}' (expected start..=end)"))?;
     Ok(single..=single)
+}
+
+/// Parse a flexible layer specification supporting both contiguous ranges (`"24..=39"`) and
+/// arbitrary comma-separated non-contiguous sets (`"16..=23,28..=39"` or `"20,24,28..=39"`).
+/// Returns `(bounding_range, exact_layer_set)`.
+pub fn parse_layer_spec(spec: &str) -> Result<(RangeInclusive<usize>, BTreeSet<usize>)> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        bail!("layer specification must be non-empty");
+    }
+    let mut set = BTreeSet::new();
+    for part in trimmed.split(',') {
+        let p = part.trim();
+        if p.is_empty() {
+            bail!("empty segment in layer spec '{spec}'");
+        }
+        let r = parse_layer_range(p)?;
+        for l in r {
+            set.insert(l);
+        }
+    }
+    let first = *set.first().ok_or_else(|| anyhow::anyhow!("empty layer set '{spec}'"))?;
+    let last = *set.last().ok_or_else(|| anyhow::anyhow!("empty layer set '{spec}'"))?;
+    Ok((first..=last, set))
 }
 
 pub fn select_device(spec: &str) -> Result<Device> {
@@ -1719,24 +1833,503 @@ pub fn effective_ce_weight(ce_weight: f64, kl_lock: bool) -> f64 {
     }
 }
 
-/// Compute exact GRPO PPO-clip surrogate + unbiased non-negative Schulman K3 KL loss over real
-/// token logits `[c_len, vocab]` (`F32`) and target completion token IDs `[c_len]`.
+/// Selective KL weighting for unified BF16 training (`L_sft + λ_kl * KL + λ_outcome * L_rlvr + λ_retention + λ_reg`):
+/// - `kl_lock == true` (retention anchor): `kl_beta * retention_weight`
+/// - `kl_lock == false && use_kl == false` (correction row where teacher was wrong): `0.0`
+/// - `kl_lock == false && use_kl == true` (general SFT row): `sft_kl_beta.unwrap_or(kl_beta)`
+#[inline]
+pub fn effective_kl_weight(
+    kl_beta: f64,
+    sft_kl_beta: Option<f64>,
+    retention_weight: f64,
+    use_kl: bool,
+    kl_lock: bool,
+) -> f64 {
+    if kl_lock {
+        if use_kl {
+            (kl_beta * retention_weight).max(0.0)
+        } else {
+            0.0
+        }
+    } else if use_kl {
+        sft_kl_beta.unwrap_or(kl_beta).max(0.0)
+    } else {
+        0.0
+    }
+}
+
+/// Unified multi-objective configuration attached to [`QatRunExtras`].
+#[derive(Debug, Clone)]
+pub struct UnifiedObjectiveConfig {
+    /// Separate KL weight on non-`kl_lock` `use_kl=true` SFT rows (`None` inherits `kl_beta`).
+    pub sft_kl_beta: Option<f64>,
+    /// Multiplier `lambda_outcome` on RLVR PPO-clip + K3 loss.
+    pub rlvr_weight: f64,
+    /// Multiplier `lambda_retention` on `kl_lock` retention anchor rows.
+    pub retention_weight: f64,
+    /// Explicit zero-materialization L2 weight-drift regularization `lambda_reg * sum ||scale * B @ A||_F^2`.
+    pub l2_drift_lambda: f64,
+    /// Per-module spectral / operator-norm trust-region cap `sigma_1(Delta W) / sigma_1(W_base) <= max_rel_spec` (`0.0` = disabled).
+    pub max_rel_spec: f64,
+    /// Optional per-example positive sample weights keyed by `ex.meta.index`.
+    pub sample_weights: BTreeMap<usize, f64>,
+    /// Apply PCGrad orthogonal projection when `cos(g_task, g_anchor) < 0.0` inside mixed batches.
+    pub project_conflicting_grads: bool,
+    /// Optional KL drift ceiling (`0.0` = disabled): skip step when batch KL > `max_kl_drift`.
+    pub max_kl_drift: f64,
+    /// Optional policy token entropy floor (`0.0` = disabled): skip step when RLVR entropy < `min_entropy`.
+    pub min_entropy: f64,
+    /// Optional early-stopping patience in 10-step windows (`0` = disabled).
+    pub early_stop_patience: usize,
+    /// Minimum EMA total-loss improvement to reset early-stopping patience.
+    pub early_stop_min_delta: f64,
+}
+
+impl Default for UnifiedObjectiveConfig {
+    fn default() -> Self {
+        Self {
+            sft_kl_beta: None,
+            rlvr_weight: 1.0,
+            retention_weight: 1.0,
+            l2_drift_lambda: 0.0,
+            max_rel_spec: 0.0,
+            sample_weights: BTreeMap::new(),
+            project_conflicting_grads: false,
+            max_kl_drift: 0.0,
+            min_entropy: 0.0,
+            early_stop_patience: 0,
+            early_stop_min_delta: 1e-4,
+        }
+    }
+}
+
+/// Per-family (`ex.meta.category`) loss & entropy telemetry emitted in `QatRunMetrics`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FamilyLossMetrics {
+    pub count: usize,
+    pub initial_loss: f64,
+    pub final_loss: f64,
+    pub mean_loss: f64,
+    pub mean_ce_or_ppo: f64,
+    pub mean_kl_or_k3: f64,
+    pub mean_entropy: f64,
+}
+
+/// Gradient-conflict cosine telemetry between task (`!kl_lock`) and retention (`kl_lock`) updates.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GradConflictMetrics {
+    pub steps_measured: usize,
+    pub mean_cosine: f64,
+    pub min_cosine: f64,
+    pub max_cosine: f64,
+    pub conflict_steps: usize,
+    pub conflict_fraction: f64,
+    pub projected_steps: usize,
+}
+
+/// Zero-materialization parameter diff & update-norm receipt proving real bounded weight updates.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UpdateDiffReceipt {
+    pub total_delta_frob_l2: f64,
+    pub mean_rel_frob: f64,
+    pub max_rel_frob_observed: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_rel_frob_module: Option<String>,
+    #[serde(default)]
+    pub max_rel_spec_observed: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_rel_spec_module: Option<String>,
+    #[serde(default)]
+    pub min_stable_rank: f64,
+    #[serde(default)]
+    pub mean_stable_rank: f64,
+    pub nonzero_modules: usize,
+    pub total_modules: usize,
+    #[serde(default)]
+    pub per_layer_delta_frob: BTreeMap<usize, f64>,
+    pub param_diff_verified: bool,
+}
+
+/// Exact zero-materialization `(sigma_1(scale * B @ A), ||scale * B @ A||_F)` for dense 2D LoRA
+/// factors `A: [r, in]`, `B: [out, r]`.
 ///
-/// - `advantage`: signed group-normalized advantage `A` (`> 0` reinforces tokens; `< 0` actively
-///   suppresses wrong hallucinations or failing VM-sandbox trajectories; `0.0` gives zero PPO grad).
-/// - `old_logprobs`: optional behavior-policy `log pi_old(y_t | x, y_<t)` (`len == c_len`). When
-///   `None`, defaults to detached `log pi_theta(y_t)` (exact on-policy GRPO step).
-/// - `ref_logprobs`: optional reference-policy `log pi_ref(y_t | x, y_<t)` (`len == c_len`) for
-///   Schulman K3 KL `exp(d) - d - 1 >= 0` where `d = clamp(log pi_ref - log pi_theta, -20, 20)`.
-/// - `clip_eps`: PPO clip epsilon (`> 0`, e.g. `0.2`).
-/// - `kl_beta`: Schulman K3 KL weight (`>= 0`, e.g. `0.04`).
-///
-/// Uses an exact analytic clip mask (`A >= 0` clips `r > 1 + eps`; `A < 0` clips `r < 1 - eps`)
-/// so the gradient in the clipped region is identically `0.0` and unclipped on-policy tokens
-/// (`r == 1.0`) have zero tie-breaking ambiguity.
-///
-/// Returns `(total_loss_tensor, ppo_scalar, k3_kl_scalar, clip_fraction)`.
-pub fn grpo_rlvr_token_loss(
+/// Uses the exact identity `sigma_1(B @ A)^2 = lambda_max((B^T B) @ (A A^T))` on tiny `r x r`
+/// Gram matrices (`r <= 64`), avoiding `[out, in]` allocation while matching full SVD to `< 1e-5`.
+pub fn exact_lora_spectral_and_frob_2d(
+    a: &Tensor,
+    b: &Tensor,
+    scale: f64,
+) -> Result<(f64, f64)> {
+    let a_f = a.detach().to_dtype(DType::F32)?;
+    let b_f = b.detach().to_dtype(DType::F32)?;
+    let r = a_f.dim(0)?;
+    if r == 0 || scale <= 0.0 {
+        return Ok((0.0, 0.0));
+    }
+    let gb_v = b_f
+        .t()?
+        .matmul(&b_f)?
+        .to_device(&Device::Cpu)?
+        .flatten_all()?
+        .to_vec1::<f32>()?;
+    let ga_v = a_f
+        .matmul(&a_f.t()?)?
+        .to_device(&Device::Cpu)?
+        .flatten_all()?
+        .to_vec1::<f32>()?;
+    // Form M = G_b @ G_a (r x r) in f64; tr(M) = ||B A||_F^2 and lambda_max(M) = sigma_1(B A)^2.
+    let mut m = vec![0.0f64; r * r];
+    let mut trace = 0.0f64;
+    for i in 0..r {
+        for j in 0..r {
+            let mut acc = 0.0f64;
+            for k in 0..r {
+                acc += (gb_v[i * r + k] as f64) * (ga_v[k * r + j] as f64);
+            }
+            m[i * r + j] = acc;
+            if i == j {
+                trace += acc;
+            }
+        }
+    }
+    let frob_sq = trace.max(0.0);
+    let frob = scale * frob_sq.sqrt();
+    if frob <= 1e-15 {
+        return Ok((0.0, 0.0));
+    }
+    // Seed power iteration with the highest-norm column of M (guaranteed non-orthogonal to v_1).
+    let mut best_col = 0usize;
+    let mut best_norm_sq = -1.0f64;
+    for j in 0..r {
+        let mut s = 0.0f64;
+        for i in 0..r {
+            let v = m[i * r + j];
+            s += v * v;
+        }
+        if s > best_norm_sq {
+            best_norm_sq = s;
+            best_col = j;
+        }
+    }
+    let mut x = vec![0.0f64; r];
+    if best_norm_sq > 1e-30 {
+        let inv = 1.0 / best_norm_sq.sqrt();
+        for i in 0..r {
+            x[i] = m[i * r + best_col] * inv;
+        }
+    } else {
+        x[0] = 1.0;
+    }
+    let mut lambda_max = 0.0f64;
+    let mut y = vec![0.0f64; r];
+    for _ in 0..64 {
+        let mut ny_sq = 0.0f64;
+        for i in 0..r {
+            let mut acc = 0.0f64;
+            for j in 0..r {
+                acc += m[i * r + j] * x[j];
+            }
+            y[i] = acc;
+            ny_sq += acc * acc;
+        }
+        let ny = ny_sq.sqrt();
+        if !ny.is_finite() || ny <= 1e-30 {
+            lambda_max = 0.0;
+            break;
+        }
+        lambda_max = ny;
+        let inv = 1.0 / ny;
+        for i in 0..r {
+            x[i] = y[i] * inv;
+        }
+    }
+    // Spectral norm cannot exceed Frobenius norm (guard tiny f64 rounding).
+    let sigma_1 = (scale * lambda_max.max(0.0).sqrt()).min(frob);
+    Ok((sigma_1, frob))
+}
+
+/// Apply exact zero-materialization per-module spectral / operator-norm trust-region clamping:
+/// for every dense adapted module with `sigma_1(scale * B @ A) > max_rel_spec * sigma_1(W_base)`,
+/// rescales `B` in-place so `sigma_1(Delta W) / sigma_1(W_base) <= max_rel_spec`.
+/// Returns the count of clamped dense modules.
+pub fn clamp_adapter_spectral_trust_region(
+    adapter: &Adapter,
+    base_spec_norms: &BTreeMap<String, f64>,
+    max_rel_spec: f64,
+) -> Result<usize> {
+    if max_rel_spec <= 0.0 || base_spec_norms.is_empty() {
+        return Ok(0);
+    }
+    let mut clamped = 0usize;
+    for (key, f) in &adapter.modules {
+        if f.experts().is_some() {
+            continue;
+        }
+        let Some(&base_spec) = base_spec_norms.get(key) else {
+            continue;
+        };
+        if !base_spec.is_finite() || base_spec <= 0.0 {
+            continue;
+        }
+        let scale = adapter.module_scale(f);
+        let (sigma_1, _) = exact_lora_spectral_and_frob_2d(f.a.as_tensor(), f.b.as_tensor(), scale)?;
+        let cap = max_rel_spec * base_spec;
+        if sigma_1 > cap && sigma_1.is_finite() {
+            let ratio = cap / sigma_1;
+            let b_new = (f.b.as_tensor() * ratio)?;
+            f.b.set(&b_new)?;
+            clamped += 1;
+        }
+    }
+    Ok(clamped)
+}
+
+/// Compute exact zero-materialization L2 weight-drift regularization:
+/// `L_reg = lambda_reg * sum_m ||scale_m * B_m @ A_m||_F^2 = lambda_reg * sum_m scale_m^2 * tr((B_m^T B_m)(A_m A_m^T))`
+/// and exact analytic gradients:
+/// - `dL_reg / dA_m = 2 * lambda_reg * scale_m^2 * (B_m^T B_m) @ A_m`
+/// - `dL_reg / dB_m = 2 * lambda_reg * scale_m^2 * B_m @ (A_m A_m^T)`
+/// Works for both dense 2D (`[r, in]`, `[out, r]`) and routed 3D (`[E, r, in]`, `[E, out, r]`) modules
+/// without ever materializing `[out, in]` or `[E, out, in]`.
+pub fn compute_l2_drift_penalty_and_grads(
+    adapter: &Adapter,
+    lambda_reg: f64,
+) -> Result<(f64, Vec<(Tensor, Tensor)>)> {
+    if !lambda_reg.is_finite() || lambda_reg <= 0.0 {
+        return Ok((0.0, Vec::new()));
+    }
+    let mut total_loss = 0.0f64;
+    let mut grads = Vec::with_capacity(adapter.modules.len());
+    for (_key, f) in &adapter.modules {
+        let scale = adapter.module_scale(f);
+        let s2 = scale * scale;
+        let a = f.a.as_tensor().detach().to_dtype(DType::F32)?;
+        let b = f.b.as_tensor().detach().to_dtype(DType::F32)?;
+        let (btb, aat, ga, gb, tr_val) = if f.experts().is_some() {
+            let btb = b.transpose(1, 2)?.matmul(&b)?; // [E, r, r]
+            let aat = a.matmul(&a.transpose(1, 2)?)?; // [E, r, r]
+            let tr = (&btb * &aat)?
+                .sum_all()?
+                .to_scalar::<f32>()? as f64;
+            let coeff = 2.0 * lambda_reg * s2;
+            let ga = (btb.matmul(&a)? * coeff)?;
+            let gb = (b.matmul(&aat)? * coeff)?;
+            (btb, aat, ga, gb, tr)
+        } else {
+            let btb = b.t()?.matmul(&b)?; // [r, r]
+            let aat = a.matmul(&a.t()?)?; // [r, r]
+            let tr = (&btb * &aat)?
+                .sum_all()?
+                .to_scalar::<f32>()? as f64;
+            let coeff = 2.0 * lambda_reg * s2;
+            let ga = (btb.matmul(&a)? * coeff)?;
+            let gb = (b.matmul(&aat)? * coeff)?;
+            (btb, aat, ga, gb, tr)
+        };
+        drop(btb);
+        drop(aat);
+        total_loss += lambda_reg * s2 * tr_val.max(0.0);
+        grads.push((ga, gb));
+    }
+    Ok((total_loss, grads))
+}
+
+/// Compute exact cosine similarity between flattened task gradients `g_task` and retention-anchor
+/// gradients `g_anchor`, and optionally apply PCGrad orthogonal projection to `g_task` in-place
+/// whenever `cos(g_task, g_anchor) < 0.0` (`g_task <- g_task - (<g_task, g_anchor> / ||g_anchor||^2) * g_anchor`).
+/// Returns `(cosine_before_projection, was_projected)`.
+pub fn compute_grad_cosine_and_optional_pcgrad(
+    g_task: &mut [Option<Tensor>],
+    g_anchor: &[Option<Tensor>],
+    project_conflicts: bool,
+) -> Result<(Option<f64>, bool)> {
+    let mut dot = 0.0f64;
+    let mut norm_t_sq = 0.0f64;
+    let mut norm_a_sq = 0.0f64;
+    for (gt_opt, ga_opt) in g_task.iter().zip(g_anchor.iter()) {
+        if let Some(gt) = gt_opt {
+            norm_t_sq += gt.sqr()?.sum_all()?.to_scalar::<f32>()? as f64;
+        }
+        if let Some(ga) = ga_opt {
+            norm_a_sq += ga.sqr()?.sum_all()?.to_scalar::<f32>()? as f64;
+        }
+        if let (Some(gt), Some(ga)) = (gt_opt, ga_opt) {
+            dot += (gt * ga)?.sum_all()?.to_scalar::<f32>()? as f64;
+        }
+    }
+    let denom = (norm_t_sq * norm_a_sq).sqrt();
+    if !denom.is_finite() || denom <= 1e-12 {
+        return Ok((None, false));
+    }
+    let cos = (dot / denom).clamp(-1.0, 1.0);
+    if project_conflicts && cos < 0.0 && norm_a_sq > 1e-12 {
+        let proj_scale = dot / norm_a_sq; // negative scalar
+        for (gt_opt, ga_opt) in g_task.iter_mut().zip(g_anchor.iter()) {
+            if let Some(ga) = ga_opt {
+                let adj = (ga * (-proj_scale))?;
+                *gt_opt = Some(match gt_opt.take() {
+                    Some(gt) => (gt + adj)?,
+                    None => adj,
+                });
+            }
+        }
+        return Ok((Some(cos), true));
+    }
+    Ok((Some(cos), false))
+}
+
+/// Compute exact zero-materialization parameter diff & update-norm receipt from adapter factors.
+pub fn compute_update_diff_receipt(
+    adapter: &Adapter,
+    base_norms: &BTreeMap<String, f64>,
+    routed_base_norms: &BTreeMap<String, Vec<f64>>,
+) -> Result<UpdateDiffReceipt> {
+    compute_update_diff_receipt_with_spec(adapter, base_norms, None, routed_base_norms)
+}
+
+/// Same as [`compute_update_diff_receipt`], plus per-module spectral operator-norm ratio
+/// `sigma_1(Delta W) / sigma_1(W_base)` and stable-rank `||Delta W||_F^2 / sigma_1(Delta W)^2`
+/// telemetry for every dense module.
+pub fn compute_update_diff_receipt_with_spec(
+    adapter: &Adapter,
+    base_norms: &BTreeMap<String, f64>,
+    base_spec_norms: Option<&BTreeMap<String, f64>>,
+    routed_base_norms: &BTreeMap<String, Vec<f64>>,
+) -> Result<UpdateDiffReceipt> {
+    let mut total_sq = 0.0f64;
+    let mut rel_sum = 0.0f64;
+    let mut rel_cnt = 0usize;
+    let mut max_rel = 0.0f64;
+    let mut max_rel_mod: Option<String> = None;
+    let mut max_rel_spec = 0.0f64;
+    let mut max_rel_spec_mod: Option<String> = None;
+    let mut min_stable_rank = f64::INFINITY;
+    let mut stable_rank_sum = 0.0f64;
+    let mut stable_rank_cnt = 0usize;
+    let mut nonzero_modules = 0usize;
+    let mut per_layer_sq: BTreeMap<usize, f64> = BTreeMap::new();
+    let mut all_finite = true;
+
+    for (key, f) in &adapter.modules {
+        let scale = adapter.module_scale(f);
+        let a = f.a.as_tensor().detach().to_dtype(DType::F32)?;
+        let b = f.b.as_tensor().detach().to_dtype(DType::F32)?;
+        let mod_sq = if let Some(num_experts) = f.experts() {
+            let btb = b.transpose(1, 2)?.matmul(&b)?;
+            let aat = a.matmul(&a.transpose(1, 2)?)?;
+            let tr_vec = (btb * aat)?
+                .sum(2)?
+                .sum(1)?
+                .to_device(&Device::Cpu)?
+                .to_vec1::<f32>()?;
+            let mut sum_sq = 0.0f64;
+            let base_vec = routed_base_norms.get(key);
+            for (e, &tr_f) in tr_vec.iter().enumerate().take(num_experts) {
+                let sq = (scale * scale) * (tr_f.max(0.0) as f64);
+                if !sq.is_finite() {
+                    all_finite = false;
+                }
+                sum_sq += sq;
+                if let Some(bn) = base_vec.and_then(|v| v.get(e)).copied() {
+                    if bn > 0.0 && bn.is_finite() {
+                        let rel = sq.sqrt() / bn;
+                        rel_sum += rel;
+                        rel_cnt += 1;
+                        if rel > max_rel {
+                            max_rel = rel;
+                            max_rel_mod = Some(format!("{key}[e={e}]"));
+                        }
+                    }
+                }
+            }
+            sum_sq
+        } else {
+            let (sigma_1, frob) = exact_lora_spectral_and_frob_2d(&a, &b, scale)?;
+            let sq = frob * frob;
+            if !sq.is_finite() || !sigma_1.is_finite() {
+                all_finite = false;
+            }
+            if let Some(&bn) = base_norms.get(key) {
+                if bn > 0.0 && bn.is_finite() {
+                    let rel = frob / bn;
+                    rel_sum += rel;
+                    rel_cnt += 1;
+                    if rel > max_rel {
+                        max_rel = rel;
+                        max_rel_mod = Some(key.clone());
+                    }
+                }
+            }
+            if sigma_1 > 1e-12 {
+                let srank = (frob / sigma_1).powi(2).max(1.0);
+                if srank.is_finite() {
+                    min_stable_rank = min_stable_rank.min(srank);
+                    stable_rank_sum += srank;
+                    stable_rank_cnt += 1;
+                }
+                if let Some(bs) = base_spec_norms.and_then(|m| m.get(key)).copied() {
+                    if bs > 0.0 && bs.is_finite() {
+                        let rel_s = sigma_1 / bs;
+                        if rel_s > max_rel_spec {
+                            max_rel_spec = rel_s;
+                            max_rel_spec_mod = Some(key.clone());
+                        }
+                    }
+                }
+            }
+            sq
+        };
+
+        if mod_sq > 1e-18 {
+            nonzero_modules += 1;
+        }
+        total_sq += mod_sq;
+        if let Some(l) = parse_module_layer(key) {
+            *per_layer_sq.entry(l).or_insert(0.0) += mod_sq;
+        }
+    }
+
+    let per_layer_delta_frob: BTreeMap<usize, f64> = per_layer_sq
+        .into_iter()
+        .map(|(l, sq)| (l, sq.sqrt()))
+        .collect();
+    let total_delta_frob_l2 = total_sq.sqrt();
+    let mean_rel_frob = if rel_cnt > 0 {
+        rel_sum / (rel_cnt as f64)
+    } else {
+        0.0
+    };
+    let param_diff_verified = all_finite && total_delta_frob_l2.is_finite() && nonzero_modules > 0;
+
+    Ok(UpdateDiffReceipt {
+        total_delta_frob_l2,
+        mean_rel_frob,
+        max_rel_frob_observed: max_rel,
+        max_rel_frob_module: max_rel_mod,
+        max_rel_spec_observed: max_rel_spec,
+        max_rel_spec_module: max_rel_spec_mod,
+        min_stable_rank: if stable_rank_cnt > 0 {
+            min_stable_rank
+        } else {
+            0.0
+        },
+        mean_stable_rank: if stable_rank_cnt > 0 {
+            stable_rank_sum / (stable_rank_cnt as f64)
+        } else {
+            0.0
+        },
+        nonzero_modules,
+        total_modules: adapter.modules.len(),
+        per_layer_delta_frob,
+        param_diff_verified,
+    })
+}
+
+/// Compute exact GRPO PPO-clip surrogate + unbiased non-negative Schulman K3 KL loss AND exact
+/// policy token Shannon entropy `H = -mean_t sum_v p_v log p_v` over real token logits
+/// `[c_len, vocab]` (`F32`) and target completion token IDs `[c_len]`.
+/// Returns `(total_loss_tensor, ppo_scalar, k3_kl_scalar, clip_fraction, mean_token_entropy)`.
+pub fn grpo_rlvr_token_loss_with_entropy(
     logits_f32: &Tensor,
     target_ids: &[u32],
     advantage: f64,
@@ -1744,7 +2337,7 @@ pub fn grpo_rlvr_token_loss(
     ref_logprobs: Option<&[f32]>,
     clip_eps: f64,
     kl_beta: f64,
-) -> hanzo_ml::Result<(Tensor, f64, f64, f64)> {
+) -> hanzo_ml::Result<(Tensor, f64, f64, f64, f64)> {
     let c_len = target_ids.len();
     if c_len == 0 {
         hanzo_ml::bail!("grpo_rlvr_token_loss requires at least 1 target token");
@@ -1760,6 +2353,20 @@ pub fn grpo_rlvr_token_loss(
     }
     let dev = logits_f32.device();
     let log_probs_all = hanzo_nn::ops::log_softmax(logits_f32, D::Minus1)?; // [c_len, vocab]
+    // Detached token Shannon entropy H = -mean_t sum_v p_{t,v} log p_{t,v} for anti-collapse telemetry.
+    let lp_det = log_probs_all.detach();
+    let probs_det = lp_det.exp()?;
+    let entropy_val = (probs_det * lp_det)?
+        .sum(D::Minus1)?
+        .neg()?
+        .mean_all()?
+        .to_scalar::<f32>()? as f64;
+    let entropy_val = if entropy_val.is_finite() {
+        entropy_val.max(0.0)
+    } else {
+        0.0
+    };
+
     let ids_col = Tensor::new(target_ids, dev)?.unsqueeze(1)?; // [c_len, 1]
     let cur_lp = log_probs_all.gather(&ids_col, 1)?.squeeze(1)?; // [c_len] F32
 
@@ -1805,8 +2412,6 @@ pub fn grpo_rlvr_token_loss(
 
     let mask_t = Tensor::new(unclipped_mask.as_slice(), dev)?;
     let clipped_const_t = Tensor::new(clipped_const.as_slice(), dev)?;
-    // Unclipped token: -r_t * A (grad w.r.t. log_p = -r_t * A).
-    // Clipped token: -(bound * A) constant (exact 0.0 grad w.r.t. log_p).
     let ppo_terms = (((&ratio * (-advantage))? * &mask_t)? - &clipped_const_t)?;
     let ppo_loss = ppo_terms.mean_all()?;
     let ppo_val = ppo_loss.to_scalar::<f32>()? as f64;
@@ -1823,8 +2428,6 @@ pub fn grpo_rlvr_token_loss(
                 );
             }
             let ref_lp = Tensor::new(ref_slice, dev)?;
-            // Schulman K3 unbiased non-negative KL estimator:
-            // d = log pi_ref - log pi_theta; K3 = exp(d) - d - 1 >= 0.
             let delta = (&ref_lp - &cur_lp)?.clamp(-20.0f64, 20.0f64)?;
             let k3_terms = ((delta.exp()? - &delta)? - 1.0f64)?;
             let k3_loss = k3_terms.mean_all()?;
@@ -1834,7 +2437,31 @@ pub fn grpo_rlvr_token_loss(
         }
     }
 
-    Ok((total, ppo_val, k3_val, clip_frac))
+    Ok((total, ppo_val, k3_val, clip_frac, entropy_val))
+}
+
+/// Compute exact GRPO PPO-clip surrogate + unbiased non-negative Schulman K3 KL loss over real
+/// token logits `[c_len, vocab]` (`F32`) and target completion token IDs `[c_len]`.
+/// Returns `(total_loss_tensor, ppo_scalar, k3_kl_scalar, clip_fraction)`.
+pub fn grpo_rlvr_token_loss(
+    logits_f32: &Tensor,
+    target_ids: &[u32],
+    advantage: f64,
+    old_logprobs: Option<&[f32]>,
+    ref_logprobs: Option<&[f32]>,
+    clip_eps: f64,
+    kl_beta: f64,
+) -> hanzo_ml::Result<(Tensor, f64, f64, f64)> {
+    let (loss, ppo, k3, cf, _ent) = grpo_rlvr_token_loss_with_entropy(
+        logits_f32,
+        target_ids,
+        advantage,
+        old_logprobs,
+        ref_logprobs,
+        clip_eps,
+        kl_beta,
+    )?;
+    Ok((loss, ppo, k3, cf))
 }
 
 /// Compute combined pure-Rust `ce_weight * L_CE + kl_beta * L_KL` (or GRPO-RLVR PPO-clip +
@@ -1868,11 +2495,41 @@ pub fn qat_example_loss_with_rlvr(
     kl_temp: f64,
     rlvr_cfg: RlvrLossConfig,
 ) -> hanzo_ml::Result<(Tensor, f64, f64, f64)> {
+    let (loss, primary, kl, cf, _ent) = qat_example_loss_unified(
+        logits,
+        ex,
+        ce_weight,
+        kl_beta,
+        kl_temp,
+        rlvr_cfg,
+        &UnifiedObjectiveConfig::default(),
+    )?;
+    Ok((loss, primary, kl, cf))
+}
+
+/// Unified full-logit loss supporting selective KL masking (`--sft-kl-beta`), retention
+/// weighting (`--retention-weight`), outcome RLVR weighting (`--rlvr-weight`), per-row
+/// `sample_weights`, and exact token entropy telemetry.
+pub fn qat_example_loss_unified(
+    logits: &Tensor,
+    ex: &LoadedTeacherExample,
+    ce_weight: f64,
+    kl_beta: f64,
+    kl_temp: f64,
+    rlvr_cfg: RlvrLossConfig,
+    unified: &UnifiedObjectiveConfig,
+) -> hanzo_ml::Result<(Tensor, f64, f64, f64, f64)> {
     let dev = logits.device();
     let m = ex.target_positions.len();
     if m == 0 {
         hanzo_ml::bail!("LoadedTeacherExample has zero learned tokens");
     }
+    let row_weight = unified
+        .sample_weights
+        .get(&ex.meta.index)
+        .copied()
+        .unwrap_or(1.0)
+        .max(0.0);
 
     let pos_t = Tensor::new(ex.target_positions.as_slice(), dev)?;
     let picked = logits
@@ -1881,7 +2538,7 @@ pub fn qat_example_loss_with_rlvr(
         .index_select(&pos_t, 0)?; // [M, vocab]
 
     if let Some(ref rlvr) = ex.rlvr {
-        return grpo_rlvr_token_loss(
+        let (loss, ppo, k3, cf, ent) = grpo_rlvr_token_loss_with_entropy(
             &picked,
             &ex.target_ids,
             rlvr.advantage as f64,
@@ -1889,14 +2546,21 @@ pub fn qat_example_loss_with_rlvr(
             rlvr.ref_logprobs.as_deref(),
             rlvr_cfg.clip_eps,
             rlvr_cfg.kl_beta,
-        );
+        )?;
+        let eff_rlvr_w = (unified.rlvr_weight * row_weight).max(0.0);
+        let scaled = if (eff_rlvr_w - 1.0).abs() > 1e-12 {
+            (loss * eff_rlvr_w)?
+        } else {
+            loss
+        };
+        return Ok((scaled, ppo, k3, cf, ent));
     }
 
     let mut total: Option<Tensor> = None;
     let mut ce_val = 0.0f64;
     let mut kl_val = 0.0f64;
 
-    let eff_ce_weight = effective_ce_weight(ce_weight, ex.meta.kl_lock);
+    let eff_ce_weight = effective_ce_weight(ce_weight, ex.meta.kl_lock) * row_weight;
     if eff_ce_weight > 0.0 {
         let want_t = Tensor::new(ex.target_ids.as_slice(), dev)?;
         let ce = hanzo_nn::loss::cross_entropy(&picked, &want_t)?;
@@ -1905,7 +2569,14 @@ pub fn qat_example_loss_with_rlvr(
         total = Some(scaled);
     }
 
-    if kl_beta > 0.0 && ex.meta.use_kl {
+    let eff_kl_beta = effective_kl_weight(
+        kl_beta,
+        unified.sft_kl_beta,
+        unified.retention_weight,
+        ex.meta.use_kl,
+        ex.meta.kl_lock,
+    ) * row_weight;
+    if eff_kl_beta > 0.0 && !ex.topk_ids.is_empty() {
         let t = kl_temp.max(1e-4);
         let scaled_logits = if (t - 1.0).abs() > 1e-9 {
             (&picked / t)?
@@ -1933,7 +2604,7 @@ pub fn qat_example_loss_with_rlvr(
             * (t * t);
         let kl = kl?;
         kl_val = kl.to_scalar::<f32>()? as f64;
-        let kl_scaled = (kl * kl_beta)?;
+        let kl_scaled = (kl * eff_kl_beta)?;
         total = Some(match total {
             Some(acc) => (acc + kl_scaled)?,
             None => kl_scaled,
@@ -1950,7 +2621,7 @@ pub fn qat_example_loss_with_rlvr(
         }
     };
 
-    Ok((loss, ce_val, kl_val, 0.0))
+    Ok((loss, ce_val, kl_val, 0.0, 0.0))
 }
 
 /// Micro-chunked head (`head.norm` + `head.mix` + `lm_head`) + CE/KL (or GRPO-RLVR) loss + exact
@@ -1990,6 +2661,34 @@ pub fn qat_chunked_head_loss_and_cotangent_with_rlvr(
     chunk_tokens: usize,
     rlvr_cfg: RlvrLossConfig,
 ) -> hanzo_ml::Result<(Tensor, Tensor, f64, f64, f64)> {
+    let (loss, cot, primary, kl, cf, _ent) = qat_chunked_head_loss_and_cotangent_unified(
+        model,
+        x_last,
+        ex,
+        ce_weight,
+        kl_beta,
+        kl_temp,
+        chunk_tokens,
+        rlvr_cfg,
+        &UnifiedObjectiveConfig::default(),
+    )?;
+    Ok((loss, cot, primary, kl, cf))
+}
+
+/// Unified micro-chunked head + loss + cotangent supporting selective KL, retention weighting,
+/// outcome RLVR weighting, per-row sample weights, and exact token entropy telemetry.
+#[allow(clippy::too_many_arguments)]
+pub fn qat_chunked_head_loss_and_cotangent_unified(
+    model: &ModelWeights,
+    x_last: &Tensor,
+    ex: &LoadedTeacherExample,
+    ce_weight: f64,
+    kl_beta: f64,
+    kl_temp: f64,
+    chunk_tokens: usize,
+    rlvr_cfg: RlvrLossConfig,
+    unified: &UnifiedObjectiveConfig,
+) -> hanzo_ml::Result<(Tensor, Tensor, f64, f64, f64, f64)> {
     let (b_sz, seq_len, streams, hidden) = x_last.dims4()?;
     if b_sz != 1 {
         hanzo_ml::bail!(
@@ -2005,9 +2704,22 @@ pub fn qat_chunked_head_loss_and_cotangent_with_rlvr(
     let x_dtype = x_last.dtype();
     let x_flat = x_last.squeeze(0)?; // [seq_len, streams, hidden]
     let chunk_size = chunk_tokens.max(1);
+    let row_weight = unified
+        .sample_weights
+        .get(&ex.meta.index)
+        .copied()
+        .unwrap_or(1.0)
+        .max(0.0);
 
-    let eff_ce_weight = effective_ce_weight(ce_weight, ex.meta.kl_lock);
-    let use_kl = kl_beta > 0.0 && ex.meta.use_kl;
+    let eff_ce_weight = effective_ce_weight(ce_weight, ex.meta.kl_lock) * row_weight;
+    let eff_kl_beta = effective_kl_weight(
+        kl_beta,
+        unified.sft_kl_beta,
+        unified.retention_weight,
+        ex.meta.use_kl,
+        ex.meta.kl_lock,
+    ) * row_weight;
+    let use_kl = eff_kl_beta > 0.0 && !ex.topk_ids.is_empty();
     // Exact fallback parity with `qat_example_loss`: unweighted CE when both weights are 0.
     let active_ce_weight = if eff_ce_weight > 0.0 {
         eff_ce_weight
@@ -2022,6 +2734,7 @@ pub fn qat_chunked_head_loss_and_cotangent_with_rlvr(
     let mut ce_val = 0.0f64;
     let mut kl_val = 0.0f64;
     let mut clip_val = 0.0f64;
+    let mut entropy_val = 0.0f64;
     let t = kl_temp.max(1e-4);
     let k = ex.top_k;
 
@@ -2039,7 +2752,7 @@ pub fn qat_chunked_head_loss_and_cotangent_with_rlvr(
         let chunk_loss = if let Some(ref rlvr) = ex.rlvr {
             let old_slice = rlvr.old_logprobs.as_deref().map(|s| &s[start..end]);
             let ref_slice = rlvr.ref_logprobs.as_deref().map(|s| &s[start..end]);
-            let (loss, ppo_v, k3_v, cf) = grpo_rlvr_token_loss(
+            let (loss, ppo_v, k3_v, cf, ent) = grpo_rlvr_token_loss_with_entropy(
                 &picked,
                 &ex.target_ids[start..end],
                 rlvr.advantage as f64,
@@ -2051,7 +2764,13 @@ pub fn qat_chunked_head_loss_and_cotangent_with_rlvr(
             ce_val += weight * ppo_v;
             kl_val += weight * k3_v;
             clip_val += weight * cf;
-            loss
+            entropy_val += weight * ent;
+            let eff_rlvr_w = (unified.rlvr_weight * row_weight).max(0.0);
+            if (eff_rlvr_w - 1.0).abs() > 1e-12 {
+                (loss * eff_rlvr_w)?
+            } else {
+                loss
+            }
         } else {
             let mut chunk_total: Option<Tensor> = None;
 
@@ -2094,7 +2813,7 @@ pub fn qat_chunked_head_loss_and_cotangent_with_rlvr(
                     .mean_all()?
                     * (t * t))?;
                 kl_val += weight * (kl.to_scalar::<f32>()? as f64);
-                let kl_scaled = (kl * kl_beta)?;
+                let kl_scaled = (kl * eff_kl_beta)?;
                 chunk_total = Some(match chunk_total {
                     Some(acc) => (acc + kl_scaled)?,
                     None => kl_scaled,
@@ -2132,7 +2851,7 @@ pub fn qat_chunked_head_loss_and_cotangent_with_rlvr(
 
     let cotangent = cotangent_flat.unsqueeze(0)?.to_dtype(x_dtype)?.detach();
     let loss_t = Tensor::new(total_val as f32, dev)?;
-    Ok((loss_t, cotangent, ce_val, kl_val, clip_val))
+    Ok((loss_t, cotangent, ce_val, kl_val, clip_val, entropy_val))
 }
 
 /// Apply exact zero-materialization Frobenius trust-region projection to every adapted module:
@@ -2923,12 +3642,40 @@ fn extract_topk_from_cpu_log_probs(
     ))
 }
 
+fn extract_target_log_probs_from_cpu_lp(
+    flat_lp: &[f32],
+    target_ids: &[u32],
+    vocab: usize,
+) -> Vec<f32> {
+    target_ids
+        .iter()
+        .enumerate()
+        .map(|(m, &tid)| {
+            let off = m * vocab + (tid as usize);
+            flat_lp.get(off).copied().unwrap_or(0.0)
+        })
+        .collect()
+}
+
+#[cfg(test)]
 fn extract_topk_tensors_for_logits(
     logits: &Tensor,
     target_positions: &[u32],
     top_k: usize,
     device: &Device,
 ) -> Result<(Tensor, Tensor, usize)> {
+    let (ids, lps, k, _) =
+        extract_topk_and_ref_lps_for_logits(logits, target_positions, None, top_k, device)?;
+    Ok((ids, lps, k))
+}
+
+fn extract_topk_and_ref_lps_for_logits(
+    logits: &Tensor,
+    target_positions: &[u32],
+    target_ids_for_ref: Option<&[u32]>,
+    top_k: usize,
+    device: &Device,
+) -> Result<(Tensor, Tensor, usize, Option<Vec<f32>>)> {
     let pos_t = Tensor::new(target_positions, device)?;
     let picked = logits
         .squeeze(0)?
@@ -2937,15 +3684,26 @@ fn extract_topk_tensors_for_logits(
     let log_probs = hanzo_nn::ops::log_softmax(&picked, D::Minus1)?.to_device(&Device::Cpu)?;
     let (m_rows, vocab) = log_probs.dims2()?;
     let flat_lp = log_probs.flatten_all()?.to_vec1::<f32>()?;
-    extract_topk_from_cpu_log_probs(&flat_lp, m_rows, vocab, top_k)
+    let ref_lps = target_ids_for_ref
+        .map(|tids| extract_target_log_probs_from_cpu_lp(&flat_lp, tids, vocab));
+    let (ids, lps, k) = extract_topk_from_cpu_log_probs(&flat_lp, m_rows, vocab, top_k)?;
+    Ok((ids, lps, k, ref_lps))
 }
+
+type AsyncTopKCollectorResult = (
+    HashMap<String, Tensor>,
+    Vec<CachedExampleMeta>,
+    usize,
+    BTreeMap<usize, CachedRlvrMeta>,
+    BTreeMap<usize, f64>,
+);
 
 /// Double-buffered background top-K extractor off the CUDA critical path: the GPU thread computes
 /// `logits -> log_softmax -> CPU f32 vec` and pushes to a bounded channel (`cap = 2`), while a
 /// dedicated background thread runs parallel `rayon` top-K selection and builds output tensors.
 struct AsyncTopKCollector {
     tx: Option<std::sync::mpsc::SyncSender<AsyncTopKJob>>,
-    handle: Option<std::thread::JoinHandle<Result<(HashMap<String, Tensor>, Vec<CachedExampleMeta>, usize)>>>,
+    handle: Option<std::thread::JoinHandle<Result<AsyncTopKCollectorResult>>>,
 }
 
 struct AsyncTopKJob {
@@ -2965,6 +3723,8 @@ impl AsyncTopKCollector {
                 let mut logits_tensors: HashMap<String, Tensor> =
                     HashMap::with_capacity(expected_len * 2);
                 let mut cached_meta: Vec<CachedExampleMeta> = Vec::with_capacity(expected_len);
+                let mut rlvr_rows: BTreeMap<usize, CachedRlvrMeta> = BTreeMap::new();
+                let mut sample_weights: BTreeMap<usize, f64> = BTreeMap::new();
                 let mut total_learned = 0usize;
                 for job in rx {
                     let (top_ids_t, top_lps_t, k) = extract_topk_from_cpu_log_probs(
@@ -2978,6 +3738,20 @@ impl AsyncTopKCollector {
                     logits_tensors.insert(ids_key.clone(), top_ids_t);
                     logits_tensors.insert(lps_key.clone(), top_lps_t);
                     total_learned += job.prep.learned_len;
+                    if (job.prep.weight - 1.0).abs() > 1e-9 {
+                        sample_weights.insert(job.prep.index, job.prep.weight);
+                    }
+                    if let Some(mut rlvr) = job.prep.rlvr_meta {
+                        if rlvr.ref_logprobs.is_none() {
+                            let tids = &job.prep.full_ids[job.prep.prompt_len..];
+                            rlvr.ref_logprobs = Some(extract_target_log_probs_from_cpu_lp(
+                                &job.flat_lp,
+                                tids,
+                                job.vocab,
+                            ));
+                        }
+                        rlvr_rows.insert(job.prep.index, rlvr);
+                    }
                     cached_meta.push(CachedExampleMeta {
                         index: job.prep.index,
                         id: job.prep.id,
@@ -2995,7 +3769,7 @@ impl AsyncTopKCollector {
                         kl_lock: job.prep.kl_lock,
                     });
                 }
-                Ok((logits_tensors, cached_meta, total_learned))
+                Ok((logits_tensors, cached_meta, total_learned, rlvr_rows, sample_weights))
             })
             .context("spawn zen7-qat-topk-writer thread")?;
         Ok(Self {
@@ -3047,7 +3821,7 @@ impl AsyncTopKCollector {
         Ok(())
     }
 
-    fn finish(mut self) -> Result<(HashMap<String, Tensor>, Vec<CachedExampleMeta>, usize)> {
+    fn finish(mut self) -> Result<AsyncTopKCollectorResult> {
         drop(self.tx.take());
         let handle = self
             .handle
@@ -3199,6 +3973,7 @@ struct PreparedStreamExample {
     kl_lock: bool,
     lang: String,
     weight: f64,
+    rlvr_meta: Option<CachedRlvrMeta>,
 }
 
 /// Streaming single-pass safetensors writer that writes the 8-byte aligned JSON header up front
@@ -3442,6 +4217,26 @@ fn prepare_stream_examples(
             )
         };
 
+        let rlvr_meta = if item.advantage.is_some() || item.reward.is_some() {
+            let mut old_lp = item.old_logprobs.clone();
+            if let Some(ref mut v) = old_lp {
+                v.truncate(learned_len);
+            }
+            let mut ref_lp = item.ref_logprobs.clone();
+            if let Some(ref mut v) = ref_lp {
+                v.truncate(learned_len);
+            }
+            Some(CachedRlvrMeta {
+                advantage: item.advantage,
+                reward: item.reward,
+                group_id: item.group_id.clone(),
+                old_logprobs: old_lp,
+                ref_logprobs: ref_lp,
+            })
+        } else {
+            None
+        };
+
         prepared.push(PreparedStreamExample {
             index: idx,
             id: ex_id,
@@ -3457,6 +4252,7 @@ fn prepare_stream_examples(
             kl_lock: item.kl_lock,
             lang,
             weight,
+            rlvr_meta,
         });
     }
     Ok(prepared)
@@ -3533,6 +4329,8 @@ fn run_capture_teacher_stream_chunked(
 
     let mut logits_tensors: HashMap<String, Tensor> = HashMap::with_capacity(prepared.len() * 2);
     let mut cached_meta: Vec<CachedExampleMeta> = Vec::with_capacity(prepared.len());
+    let mut rlvr_rows: BTreeMap<usize, CachedRlvrMeta> = BTreeMap::new();
+    let mut sample_weights: BTreeMap<usize, f64> = BTreeMap::new();
     let mut total_learned = 0usize;
 
     for (chunk_idx, chunk) in chunks.iter().enumerate() {
@@ -3703,6 +4501,7 @@ fn run_capture_teacher_stream_chunked(
                             kl_lock: prep.kl_lock,
                             lang: prep.lang.clone(),
                             weight: prep.weight,
+                            rlvr_meta: prep.rlvr_meta.clone(),
                         },
                         &logits,
                         args.top_k,
@@ -3727,6 +4526,7 @@ fn run_capture_teacher_stream_chunked(
                             kl_lock: prep.kl_lock,
                             lang: prep.lang.clone(),
                             weight: prep.weight,
+                            rlvr_meta: prep.rlvr_meta.clone(),
                         },
                         &logits,
                         args.top_k,
@@ -3751,10 +4551,13 @@ fn run_capture_teacher_stream_chunked(
                 }
             }
             if let Some(c) = collector {
-                let (collected_logits, collected_meta, collected_learned) = c.finish()?;
+                let (collected_logits, collected_meta, collected_learned, collected_rlvr, collected_w) =
+                    c.finish()?;
                 logits_tensors = collected_logits;
                 cached_meta = collected_meta;
                 total_learned = collected_learned;
+                rlvr_rows = collected_rlvr;
+                sample_weights = collected_w;
             }
 
             drop(prev_mmap);
@@ -3827,6 +4630,8 @@ fn run_capture_teacher_stream_chunked(
         cached_hidden_layer: Some(cache_l),
         hidden_start_layer: Some(start_layer),
         hidden_file: Some(TEACHER_HIDDEN_FILE.to_string()),
+        rlvr_rows,
+        sample_weights,
         examples: cached_meta,
     };
     let manifest_json = serde_json::to_string_pretty(&manifest)?;
@@ -4082,7 +4887,8 @@ fn run_capture_teacher_stream(args: &CaptureTeacherArgs) -> Result<()> {
         return Ok(());
     }
 
-    let (logits_tensors, cached_meta, total_learned) = collector.unwrap().finish()?;
+    let (logits_tensors, cached_meta, total_learned, rlvr_rows, sample_weights) =
+        collector.unwrap().finish()?;
 
     let logits_path = args.out_dir.join("teacher_logits.safetensors");
     hanzo_ml::safetensors::save(&logits_tensors, &logits_path)?;
@@ -4106,6 +4912,8 @@ fn run_capture_teacher_stream(args: &CaptureTeacherArgs) -> Result<()> {
         cached_hidden_layer: Some(cache_l),
         hidden_start_layer: Some(start_layer),
         hidden_file: Some(TEACHER_HIDDEN_FILE.to_string()),
+        rlvr_rows,
+        sample_weights,
         examples: cached_meta,
     };
     let manifest_json = serde_json::to_string_pretty(&manifest)?;
@@ -4244,6 +5052,8 @@ pub fn run_capture_teacher(args: &CaptureTeacherArgs) -> Result<()> {
     let mut logits_tensors: HashMap<String, Tensor> = HashMap::new();
     let mut hidden_tensors: HashMap<String, Tensor> = HashMap::new();
     let mut cached_meta: Vec<CachedExampleMeta> = Vec::with_capacity(items.len());
+    let mut rlvr_rows_std: BTreeMap<usize, CachedRlvrMeta> = BTreeMap::new();
+    let mut sample_weights_std: BTreeMap<usize, f64> = BTreeMap::new();
     let mut total_learned = 0usize;
 
     for (idx, item) in items.iter().enumerate() {
@@ -4344,8 +5154,43 @@ pub fn run_capture_teacher(args: &CaptureTeacherArgs) -> Result<()> {
         } else {
             (model.forward_train(&ids_t)?, None)
         };
-        let (top_ids_t, top_lps_t, k) =
-            extract_topk_tensors_for_logits(&logits, &target_positions, args.top_k, &device)?;
+        let want_ref_ids = if (item.advantage.is_some() || item.reward.is_some())
+            && item.ref_logprobs.is_none()
+        {
+            Some(&full_ids[prompt_len..])
+        } else {
+            None
+        };
+        let (top_ids_t, top_lps_t, k, auto_ref_lps) = extract_topk_and_ref_lps_for_logits(
+            &logits,
+            &target_positions,
+            want_ref_ids,
+            args.top_k,
+            &device,
+        )?;
+        if let Some(w) = item.weight.filter(|w| w.is_finite() && *w > 0.0 && (*w - 1.0).abs() > 1e-9) {
+            sample_weights_std.insert(idx, w);
+        }
+        if item.advantage.is_some() || item.reward.is_some() {
+            let mut old_lp = item.old_logprobs.clone();
+            if let Some(ref mut v) = old_lp {
+                v.truncate(learned_len);
+            }
+            let mut ref_lp = item.ref_logprobs.clone().or(auto_ref_lps);
+            if let Some(ref mut v) = ref_lp {
+                v.truncate(learned_len);
+            }
+            rlvr_rows_std.insert(
+                idx,
+                CachedRlvrMeta {
+                    advantage: item.advantage,
+                    reward: item.reward,
+                    group_id: item.group_id.clone(),
+                    old_logprobs: old_lp,
+                    ref_logprobs: ref_lp,
+                },
+            );
+        }
 
         let ids_key = format!("ex_{idx}.topk_ids");
         let lps_key = format!("ex_{idx}.topk_log_probs");
@@ -4451,6 +5296,8 @@ pub fn run_capture_teacher(args: &CaptureTeacherArgs) -> Result<()> {
         cached_hidden_layer,
         hidden_start_layer,
         hidden_file,
+        rlvr_rows: rlvr_rows_std,
+        sample_weights: sample_weights_std,
         examples: cached_meta,
     };
     let manifest_json = serde_json::to_string_pretty(&manifest)?;
@@ -4478,12 +5325,13 @@ pub fn load_teacher_cache(cache_dir: &Path) -> Result<Vec<LoadedTeacherExample>>
     load_teacher_cache_for_start_layer(cache_dir, None)
 }
 
-/// Load a teacher cache directory, optionally loading cached `H_{start-1}` hidden states when
-/// `from_hidden_layer` is `Some(start)` (fail-closed if cache layer metadata or shapes mismatch).
-pub fn load_teacher_cache_for_start_layer(
+/// Load a teacher cache directory along with any per-example `sample_weights` persisted in
+/// `manifest.json`, attaching any cached `rlvr_rows` (including auto-normalizing `reward` +
+/// `group_id` into signed GRPO advantages when `advantage` is omitted).
+pub fn load_teacher_cache_with_weights(
     cache_dir: &Path,
     from_hidden_layer: Option<usize>,
-) -> Result<Vec<LoadedTeacherExample>> {
+) -> Result<(Vec<LoadedTeacherExample>, BTreeMap<usize, f64>)> {
     let manifest_path = cache_dir.join("manifest.json");
     let raw = fs::read_to_string(&manifest_path)
         .with_context(|| format!("read {}", manifest_path.display()))?;
@@ -4522,6 +5370,9 @@ pub fn load_teacher_cache_for_start_layer(
             None
         };
 
+    let sample_weights = manifest.sample_weights.clone();
+    let rlvr_rows = manifest.rlvr_rows;
+    let mut pending_rewards: Vec<Option<(String, f64)>> = Vec::with_capacity(manifest.examples.len());
     let mut out = Vec::with_capacity(manifest.examples.len());
     for meta in manifest.examples {
         let mut learn = vec![false; meta.ids.len()];
@@ -4584,6 +5435,36 @@ pub fn load_teacher_cache_for_start_layer(
             (None, None)
         };
 
+        let (rlvr_opt, pending_r) = if let Some(rm) = rlvr_rows.get(&meta.index) {
+            if let Some(adv) = rm.advantage {
+                (
+                    Some(RlvrExampleData {
+                        advantage: adv,
+                        old_logprobs: rm.old_logprobs.clone(),
+                        ref_logprobs: rm.ref_logprobs.clone(),
+                    }),
+                    None,
+                )
+            } else if let Some(rew) = rm.reward {
+                let gkey = rm
+                    .group_id
+                    .clone()
+                    .unwrap_or_else(|| meta.prompt.clone());
+                (
+                    Some(RlvrExampleData {
+                        advantage: 0.0,
+                        old_logprobs: rm.old_logprobs.clone(),
+                        ref_logprobs: rm.ref_logprobs.clone(),
+                    }),
+                    Some((gkey, rew)),
+                )
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
+
         out.push(LoadedTeacherExample {
             example: Example {
                 ids: meta.ids.clone(),
@@ -4598,13 +5479,59 @@ pub fn load_teacher_cache_for_start_layer(
             hidden_state: None,
             hidden_mmap: ex_hidden_mmap,
             hidden_key: ex_hidden_key,
-            rlvr: None,
+            rlvr: rlvr_opt,
         });
+        pending_rewards.push(pending_r);
     }
+
+    // Group-relative GRPO advantage normalization for cached RLVR rows supplying `reward` + `group_id`.
+    const GRPO_STD_EPS: f64 = 1e-8;
+    let mut groups: BTreeMap<String, Vec<(usize, f64)>> = BTreeMap::new();
+    for (idx, item) in pending_rewards.into_iter().enumerate() {
+        if let Some((gkey, rew)) = item {
+            groups.entry(gkey).or_default().push((idx, rew));
+        }
+    }
+    for members in groups.values() {
+        let count = members.len() as f64;
+        if count <= 1.0 {
+            continue;
+        }
+        let mean = members.iter().map(|(_, r)| *r).sum::<f64>() / count;
+        let var = members
+            .iter()
+            .map(|(_, r)| {
+                let d = *r - mean;
+                d * d
+            })
+            .sum::<f64>()
+            / count;
+        let std = var.sqrt();
+        for &(idx, r) in members {
+            if let Some(ref mut rlvr) = out[idx].rlvr {
+                rlvr.advantage = if std <= 1e-8 {
+                    0.0
+                } else {
+                    ((r - mean) / (std + GRPO_STD_EPS)) as f32
+                };
+            }
+        }
+    }
+
     if out.is_empty() {
         bail!("teacher cache in {} has 0 examples", cache_dir.display());
     }
-    Ok(out)
+    Ok((out, sample_weights))
+}
+
+/// Load a teacher cache directory, optionally loading cached `H_{start-1}` hidden states when
+/// `from_hidden_layer` is `Some(start)` (fail-closed if cache layer metadata or shapes mismatch).
+pub fn load_teacher_cache_for_start_layer(
+    cache_dir: &Path,
+    from_hidden_layer: Option<usize>,
+) -> Result<Vec<LoadedTeacherExample>> {
+    let (examples, _weights) = load_teacher_cache_with_weights(cache_dir, from_hidden_layer)?;
+    Ok(examples)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -5227,6 +6154,8 @@ pub struct QatCheckpointOpts {
 pub struct QatRunExtras<'a> {
     pub head_chunk_tokens: usize,
     pub rlvr: RlvrLossConfig,
+    pub unified: UnifiedObjectiveConfig,
+    pub base_spec_norms: Option<&'a BTreeMap<String, f64>>,
     pub checkpoint_opts: Option<&'a QatCheckpointOpts>,
     pub external_stop: Option<&'a AtomicBool>,
     pub loop_vars: &'a [(String, Var)],
@@ -5240,6 +6169,8 @@ impl Default for QatRunExtras<'_> {
         Self {
             head_chunk_tokens: DEFAULT_HEAD_CHUNK_TOKENS,
             rlvr: RlvrLossConfig::default(),
+            unified: UnifiedObjectiveConfig::default(),
+            base_spec_norms: None,
             checkpoint_opts: None,
             external_stop: None,
             loop_vars: &[],
@@ -5622,14 +6553,39 @@ pub fn run_qat_training_loop_with_extras(
     let mut final_ce_loss = 0.0f64;
     let mut final_kl_loss = 0.0f64;
     let mut final_rlvr_clip_frac = 0.0f64;
+    let mut final_l2_drift_loss = 0.0f64;
     let mut total_dense_clamps = 0usize;
     let mut total_routed_clamps = 0usize;
+    let mut total_spectral_clamps = 0usize;
     let mut kl_only_steps_applied = 0usize;
     let mut kl_only_steps_skipped = 0usize;
     let mut skipped_nan_steps = 0usize;
+    let mut skipped_guard_steps = 0usize;
     let mut prior_elapsed_secs = 0.0f64;
     let mut loop_passes_executed_sum = 0usize;
     let mut loop_forward_count = 0usize;
+
+    // Unified objective telemetry accumulators (per-family loss, gradient conflict, RLVR entropy, early stop).
+    let has_mixed_task_and_anchor = examples.iter().any(|e| e.meta.kl_lock)
+        && examples.iter().any(|e| !e.meta.kl_lock);
+    let mut fam_acc: BTreeMap<String, (usize, f64, f64, f64, f64, f64, f64)> = BTreeMap::new(); // (count, init, final, sum_tot, sum_ce, sum_kl, sum_ent)
+    let mut gc_steps = 0usize;
+    let mut gc_sum = 0.0f64;
+    let mut gc_min = f64::INFINITY;
+    let mut gc_max = f64::NEG_INFINITY;
+    let mut gc_conflicts = 0usize;
+    let mut gc_projected = 0usize;
+    let mut initial_policy_entropy: Option<f64> = None;
+    let mut final_policy_entropy = 0.0f64;
+    let mut min_policy_entropy = f64::INFINITY;
+    let mut entropy_sum = 0.0f64;
+    let mut entropy_cnt = 0usize;
+    let mut max_kl_observed = 0.0f64;
+    let mut ema_loss: Option<f64> = None;
+    let mut best_window_loss = f64::INFINITY;
+    let mut no_improve_windows = 0usize;
+    let mut early_stopped = false;
+    let mut early_stop_reason: Option<String> = None;
 
     if let Some(opts) = extras.checkpoint_opts {
         if opts.resume {
@@ -5676,11 +6632,25 @@ pub fn run_qat_training_loop_with_extras(
     for step in start_step..cfg.steps {
         let step_t0 = Instant::now();
         let mut sums: Vec<Option<Tensor>> = vec![None; vars.len()];
+        let mut task_sums: Vec<Option<Tensor>> = if has_mixed_task_and_anchor {
+            vec![None; vars.len()]
+        } else {
+            Vec::new()
+        };
+        let mut anchor_sums: Vec<Option<Tensor>> = if has_mixed_task_and_anchor {
+            vec![None; vars.len()]
+        } else {
+            Vec::new()
+        };
         let mut step_total = 0.0f64;
         let mut step_ce = 0.0f64;
         let mut step_kl = 0.0f64;
         let mut step_clip_frac = 0.0f64;
+        let mut step_entropy_sum = 0.0f64;
+        let mut step_entropy_cnt = 0usize;
         let mut batch_kl_examples = 0usize;
+        let mut batch_task_examples = 0usize;
+        let mut batch_anchor_examples = 0usize;
         let mut step_non_finite = false;
 
         for micro_idx in 0..bs {
@@ -5692,14 +6662,27 @@ pub fn run_qat_training_loop_with_extras(
             let ex = &examples[order[cursor]];
             cursor += 1;
 
-            let ex_has_kl = ex.meta.use_kl && cfg.kl_beta > 0.0;
+            let eff_ex_kl = effective_kl_weight(
+                cfg.kl_beta,
+                extras.unified.sft_kl_beta,
+                extras.unified.retention_weight,
+                ex.meta.use_kl,
+                ex.meta.kl_lock,
+            );
+            let ex_has_kl = eff_ex_kl > 0.0;
             if ex_has_kl {
                 batch_kl_examples += 1;
+            }
+            if ex.meta.kl_lock {
+                batch_anchor_examples += 1;
+            } else {
+                batch_task_examples += 1;
             }
 
             let ce_cell = std::cell::Cell::new(0.0f64);
             let kl_cell = std::cell::Cell::new(0.0f64);
             let clip_cell = std::cell::Cell::new(0.0f64);
+            let ent_cell = std::cell::Cell::new(0.0f64);
 
             let (loss_t, found): (Tensor, Vec<Option<Tensor>>) = if model.start_layer() > 0 {
                 let h_in = ex.load_hidden_state(&dev).with_context(|| {
@@ -5714,8 +6697,8 @@ pub fn run_qat_training_loop_with_extras(
                         &h_in,
                         &vars,
                         |m, x_last| {
-                            let (loss, cotangent, ce_v, kl_v, cf_v) =
-                                qat_chunked_head_loss_and_cotangent_with_rlvr(
+                            let (loss, cotangent, ce_v, kl_v, cf_v, ent_v) =
+                                qat_chunked_head_loss_and_cotangent_unified(
                                     m,
                                     x_last,
                                     ex,
@@ -5724,26 +6707,30 @@ pub fn run_qat_training_loop_with_extras(
                                     cfg.kl_temp,
                                     head_chunk_tokens,
                                     extras.rlvr,
+                                    &extras.unified,
                                 )?;
                             ce_cell.set(ce_v);
                             kl_cell.set(kl_v);
                             clip_cell.set(cf_v);
+                            ent_cell.set(ent_v);
                             Ok((loss, cotangent))
                         },
                     )?
                 } else {
                     let logits = model.forward_train_from_hidden(&h_in)?;
-                    let (loss, ce_v, kl_v, cf_v) = qat_example_loss_with_rlvr(
+                    let (loss, ce_v, kl_v, cf_v, ent_v) = qat_example_loss_unified(
                         &logits,
                         ex,
                         cfg.ce_weight,
                         cfg.kl_beta,
                         cfg.kl_temp,
                         extras.rlvr,
+                        &extras.unified,
                     )?;
                     ce_cell.set(ce_v);
                     kl_cell.set(kl_v);
                     clip_cell.set(cf_v);
+                    ent_cell.set(ent_v);
                     let grads = loss.backward()?;
                     let found = vars
                         .iter()
@@ -5757,8 +6744,8 @@ pub fn run_qat_training_loop_with_extras(
                 let ids_t = Tensor::new(ex.example.ids.as_slice(), &dev)?.unsqueeze(0)?;
                 if cfg.checkpoint && !use_looped_forward {
                     model.checkpointed_grads_with_cotangent(&ids_t, &vars, |m, x_last| {
-                        let (loss, cotangent, ce_v, kl_v, cf_v) =
-                            qat_chunked_head_loss_and_cotangent_with_rlvr(
+                        let (loss, cotangent, ce_v, kl_v, cf_v, ent_v) =
+                            qat_chunked_head_loss_and_cotangent_unified(
                                 m,
                                 x_last,
                                 ex,
@@ -5767,10 +6754,12 @@ pub fn run_qat_training_loop_with_extras(
                                 cfg.kl_temp,
                                 head_chunk_tokens,
                                 extras.rlvr,
+                                &extras.unified,
                             )?;
                         ce_cell.set(ce_v);
                         kl_cell.set(kl_v);
                         clip_cell.set(cf_v);
+                        ent_cell.set(ent_v);
                         Ok((loss, cotangent))
                     })?
                 } else {
@@ -5791,17 +6780,19 @@ pub fn run_qat_training_loop_with_extras(
                     } else {
                         model.forward_train(&ids_t)?
                     };
-                    let (loss, ce_v, kl_v, cf_v) = qat_example_loss_with_rlvr(
+                    let (loss, ce_v, kl_v, cf_v, ent_v) = qat_example_loss_unified(
                         &logits,
                         ex,
                         cfg.ce_weight,
                         cfg.kl_beta,
                         cfg.kl_temp,
                         extras.rlvr,
+                        &extras.unified,
                     )?;
                     ce_cell.set(ce_v);
                     kl_cell.set(kl_v);
                     clip_cell.set(cf_v);
+                    ent_cell.set(ent_v);
                     let grads = loss.backward()?;
                     let found = vars
                         .iter()
@@ -5835,12 +6826,31 @@ pub fn run_qat_training_loop_with_extras(
                 dev.synchronize()?;
                 break;
             }
+            let ce_v = ce_cell.get();
+            let kl_v = kl_cell.get();
+            let cf_v = clip_cell.get();
+            let ent_v = ent_cell.get();
             step_total += lv;
-            step_ce += ce_cell.get();
-            step_kl += kl_cell.get();
-            step_clip_frac += clip_cell.get();
+            step_ce += ce_v;
+            step_kl += kl_v;
+            step_clip_frac += cf_v;
+            if ex.rlvr.is_some() && ent_v.is_finite() {
+                step_entropy_sum += ent_v;
+                step_entropy_cnt += 1;
+            }
+            let fe = fam_acc
+                .entry(ex.meta.category.clone())
+                .or_insert((0, lv, lv, 0.0, 0.0, 0.0, 0.0));
+            fe.0 += 1;
+            fe.2 = lv;
+            fe.3 += lv;
+            fe.4 += ce_v;
+            fe.5 += kl_v;
+            fe.6 += ent_v;
 
-            for ((dst, entry), src) in sums.iter_mut().zip(&entries).zip(found) {
+            for (idx, ((dst, entry), src)) in
+                sums.iter_mut().zip(&entries).zip(found).enumerate()
+            {
                 // Selective per-layer teacher-KL-only mask: parameters inside `--kl-only-layers`
                 // strictly ignore gradients from CE-only / RLVR (`use_kl = false`) examples.
                 if entry.is_kl_only && !ex_has_kl {
@@ -5848,6 +6858,17 @@ pub fn run_qat_training_loop_with_extras(
                 }
                 if let Some(g) = src {
                     let gf = g.to_dtype(DType::F32)?;
+                    if has_mixed_task_and_anchor {
+                        let bucket = if ex.meta.kl_lock {
+                            &mut anchor_sums[idx]
+                        } else {
+                            &mut task_sums[idx]
+                        };
+                        *bucket = Some(match bucket.take() {
+                            Some(acc) => (acc + &gf)?,
+                            None => gf.clone(),
+                        });
+                    }
                     *dst = Some(match dst.take() {
                         Some(acc) => (acc + gf)?,
                         None => gf,
@@ -5868,12 +6889,80 @@ pub fn run_qat_training_loop_with_extras(
             step_ce *= inv_bs;
             step_kl *= inv_bs;
             step_clip_frac *= inv_bs;
+            if step_kl > max_kl_observed {
+                max_kl_observed = step_kl;
+            }
         }
+        let step_entropy = if step_entropy_cnt > 0 {
+            Some(step_entropy_sum / (step_entropy_cnt as f64))
+        } else {
+            None
+        };
+        if let Some(ent) = step_entropy {
+            if initial_policy_entropy.is_none() {
+                initial_policy_entropy = Some(ent);
+            }
+            final_policy_entropy = ent;
+            if ent < min_policy_entropy {
+                min_policy_entropy = ent;
+            }
+            entropy_sum += ent;
+            entropy_cnt += 1;
+        }
+
+        // Measure task-vs-retention gradient cosine similarity (and optionally apply PCGrad).
+        if !step_non_finite
+            && has_mixed_task_and_anchor
+            && batch_task_examples > 0
+            && batch_anchor_examples > 0
+        {
+            if let Ok((Some(cos), projected)) = compute_grad_cosine_and_optional_pcgrad(
+                &mut task_sums,
+                &anchor_sums,
+                extras.unified.project_conflicting_grads,
+            ) {
+                gc_steps += 1;
+                gc_sum += cos;
+                if cos < gc_min {
+                    gc_min = cos;
+                }
+                if cos > gc_max {
+                    gc_max = cos;
+                }
+                if cos < 0.0 {
+                    gc_conflicts += 1;
+                }
+                if projected {
+                    gc_projected += 1;
+                    // Recombine projected task gradients + anchor gradients into `sums`.
+                    for idx in 0..sums.len() {
+                        sums[idx] = match (task_sums[idx].take(), anchor_sums[idx].take()) {
+                            (Some(t), Some(a)) => Some((t + a)?),
+                            (Some(t), None) => Some(t),
+                            (None, Some(a)) => Some(a),
+                            (None, None) => None,
+                        };
+                    }
+                }
+            }
+        }
+
+        // Add exact zero-materialization L2 weight-drift regularization `lambda_reg * sum ||scale * B @ A||_F^2`.
+        let mut step_l2_reg = 0.0f64;
+        let l2_reg_grads = if !step_non_finite && extras.unified.l2_drift_lambda > 0.0 {
+            let (reg_loss, reg_g) =
+                compute_l2_drift_penalty_and_grads(adapter, extras.unified.l2_drift_lambda)?;
+            step_l2_reg = reg_loss;
+            step_total += reg_loss;
+            reg_g
+        } else {
+            Vec::new()
+        };
 
         let mut grads: Vec<Option<Tensor>> = Vec::with_capacity(vars.len());
         let mut sq_norm = 0.0f64;
         if !step_non_finite {
-            for (sum, entry) in sums.into_iter().zip(&entries) {
+            for (var_idx, (sum, entry)) in sums.into_iter().zip(&entries).enumerate() {
                 if entry.is_kl_only && batch_kl_examples == 0 {
                     // Pure CE-only/RLVR batch: keep `kl_only_layers` parameters bit-for-bit untouched
                     // (skip AdamW so neither weight decay nor prior momentum drifts them).
@@ -5881,10 +6970,20 @@ pub fn run_qat_training_loop_with_extras(
                     continue;
                 }
                 let denom = if entry.is_kl_only { inv_kl_bs } else { inv_bs };
-                let g = match sum {
+                let mut g = match sum {
                     Some(s) => (s * denom)?,
                     None => Tensor::zeros(entry.var.shape(), DType::F32, entry.var.device())?,
                 };
+                // Adapter variables occupy indices 0..(2 * adapter.modules.len()) as (A, B) pairs.
+                if !l2_reg_grads.is_empty() && var_idx < l2_reg_grads.len() * 2 {
+                    let mod_idx = var_idx / 2;
+                    let reg_t = if var_idx % 2 == 0 {
+                        &l2_reg_grads[mod_idx].0
+                    } else {
+                        &l2_reg_grads[mod_idx].1
+                    };
+                    g = (g + reg_t)?;
+                }
                 sq_norm += g.sqr()?.sum_all()?.to_scalar::<f32>()? as f64;
                 grads.push(Some(g));
             }
@@ -5898,6 +6997,13 @@ pub fn run_qat_training_loop_with_extras(
         let completed = step + 1;
         steps_executed = completed;
 
+        let kl_drift_tripped = !step_non_finite
+            && extras.unified.max_kl_drift > 0.0
+            && step_kl > extras.unified.max_kl_drift;
+        let entropy_floor_tripped = !step_non_finite
+            && extras.unified.min_entropy > 0.0
+            && step_entropy.is_some_and(|e| e < extras.unified.min_entropy);
+
         if step_non_finite || !check_step_finite(step_total, grad_norm) {
             skipped_nan_steps += 1;
             drop(grads);
@@ -5906,6 +7012,17 @@ pub fn run_qat_training_loop_with_extras(
                 completed,
                 cfg.steps,
                 step_t0.elapsed().as_secs_f64(),
+            );
+        } else if kl_drift_tripped || entropy_floor_tripped {
+            skipped_guard_steps += 1;
+            drop(grads);
+            eprintln!(
+                "[zen7-qat GUARD] step {:>4}/{}: safety guard tripped (kl={step_kl:.4}, max_kl={}, entropy={:?}, min_ent={}) — skipping update (skipped_guard_steps={skipped_guard_steps})",
+                completed,
+                cfg.steps,
+                extras.unified.max_kl_drift,
+                step_entropy,
+                extras.unified.min_entropy,
             );
         } else {
             let shrink = if cfg.clip > 0.0 && grad_norm > cfg.clip {
@@ -5967,9 +7084,15 @@ pub fn run_qat_training_loop_with_extras(
                 cfg.max_rel_frob,
                 cfg.routed_max_rel_frob,
             )?;
+            let spec_clamps = if let Some(bspec) = extras.base_spec_norms {
+                clamp_adapter_spectral_trust_region(adapter, bspec, extras.unified.max_rel_spec)?
+            } else {
+                0
+            };
             dev.synchronize()?;
             total_dense_clamps += dense_clamps;
             total_routed_clamps += routed_clamps;
+            total_spectral_clamps += spec_clamps;
 
             if step == 0 || (initial_total_loss == 0.0 && skipped_nan_steps == step) {
                 initial_total_loss = step_total;
@@ -5980,15 +7103,23 @@ pub fn run_qat_training_loop_with_extras(
             final_ce_loss = step_ce;
             final_kl_loss = step_kl;
             final_rlvr_clip_frac = step_clip_frac;
+            final_l2_drift_loss = step_l2_reg;
+
+            let cur_ema = match ema_loss {
+                Some(prev) => 0.8 * prev + 0.2 * step_total,
+                None => step_total,
+            };
+            ema_loss = Some(cur_ema);
 
             if step == 0 || completed % 10 == 0 || completed == cfg.steps {
                 eprintln!(
-                    "[zen7-qat recover] step {:>4}/{} total={:.4} ce/ppo={:.4} kl/k3={:.4} clip_f={:.3} gnorm={:.3} lr={:.2e} routed_lr={:.2e} clamps={} (dense={}, routed={}) nan_skips={} ({:.2}s)",
+                    "[zen7-qat recover] step {:>4}/{} total={:.4} ce/ppo={:.4} kl/k3={:.4} l2_reg={:.4} clip_f={:.3} gnorm={:.3} lr={:.2e} routed_lr={:.2e} clamps={} (dense={}, routed={}) nan_skips={} ({:.2}s)",
                     completed,
                     cfg.steps,
                     step_total,
                     step_ce,
                     step_kl,
+                    step_l2_reg,
                     step_clip_frac,
                     grad_norm,
                     dense_rate,
@@ -5999,6 +7130,25 @@ pub fn run_qat_training_loop_with_extras(
                     skipped_nan_steps,
                     step_t0.elapsed().as_secs_f64()
                 );
+            }
+
+            if extras.unified.early_stop_patience > 0
+                && completed > cfg.dense_schedule.warmup
+                && completed % 10 == 0
+            {
+                if cur_ema + extras.unified.early_stop_min_delta < best_window_loss {
+                    best_window_loss = cur_ema;
+                    no_improve_windows = 0;
+                } else {
+                    no_improve_windows += 1;
+                    if no_improve_windows >= extras.unified.early_stop_patience {
+                        early_stopped = true;
+                        early_stop_reason = Some(format!(
+                            "ema_loss_plateau(patience={}, best={:.5}, cur={:.5})",
+                            extras.unified.early_stop_patience, best_window_loss, cur_ema
+                        ));
+                    }
+                }
             }
         }
 
@@ -6062,6 +7212,14 @@ pub fn run_qat_training_loop_with_extras(
             );
             break;
         }
+        if early_stopped {
+            eprintln!(
+                "[zen7-qat recover] early stopping at step {completed}/{}: {}",
+                cfg.steps,
+                early_stop_reason.as_deref().unwrap_or("plateau")
+            );
+            break;
+        }
     }
 
     if steps_executed > 0 && skipped_nan_steps >= steps_executed {
@@ -6076,6 +7234,48 @@ pub fn run_qat_training_loop_with_extras(
         1.0
     };
 
+    let family_metrics: BTreeMap<String, FamilyLossMetrics> = fam_acc
+        .into_iter()
+        .map(|(cat, (cnt, init_l, fin_l, sum_tot, sum_ce, sum_kl, sum_ent))| {
+            let inv = 1.0 / (cnt.max(1) as f64);
+            (
+                cat,
+                FamilyLossMetrics {
+                    count: cnt,
+                    initial_loss: init_l,
+                    final_loss: fin_l,
+                    mean_loss: sum_tot * inv,
+                    mean_ce_or_ppo: sum_ce * inv,
+                    mean_kl_or_k3: sum_kl * inv,
+                    mean_entropy: sum_ent * inv,
+                },
+            )
+        })
+        .collect();
+    let grad_conflict = GradConflictMetrics {
+        steps_measured: gc_steps,
+        mean_cosine: if gc_steps > 0 {
+            gc_sum / (gc_steps as f64)
+        } else {
+            0.0
+        },
+        min_cosine: if gc_steps > 0 { gc_min } else { 0.0 },
+        max_cosine: if gc_steps > 0 { gc_max } else { 0.0 },
+        conflict_steps: gc_conflicts,
+        conflict_fraction: if gc_steps > 0 {
+            (gc_conflicts as f64) / (gc_steps as f64)
+        } else {
+            0.0
+        },
+        projected_steps: gc_projected,
+    };
+    let update_receipt = compute_update_diff_receipt_with_spec(
+        adapter,
+        base_norms,
+        extras.base_spec_norms,
+        routed_base_norms,
+    )?;
+
     Ok(QatRunMetrics {
         steps: steps_executed,
         initial_total_loss,
@@ -6084,16 +7284,37 @@ pub fn run_qat_training_loop_with_extras(
         final_total_loss,
         final_ce_loss,
         final_kl_loss,
+        final_l2_drift_loss,
         final_rlvr_clip_frac,
+        initial_policy_entropy: initial_policy_entropy.unwrap_or(0.0),
+        final_policy_entropy,
+        min_policy_entropy: if entropy_cnt > 0 {
+            min_policy_entropy
+        } else {
+            0.0
+        },
+        mean_policy_entropy: if entropy_cnt > 0 {
+            entropy_sum / (entropy_cnt as f64)
+        } else {
+            0.0
+        },
+        max_kl_observed,
         mean_loop_passes_executed: mean_loop_passes,
-        total_trust_region_clamps: total_dense_clamps + total_routed_clamps,
+        total_trust_region_clamps: total_dense_clamps + total_routed_clamps + total_spectral_clamps,
         dense_trust_region_clamps: total_dense_clamps,
         routed_trust_region_clamps: total_routed_clamps,
+        spectral_trust_region_clamps: total_spectral_clamps,
         peak_lr: cfg.dense_schedule.peak,
         peak_routed_lr: cfg.routed_schedule.peak,
         kl_only_steps_applied,
         kl_only_steps_skipped,
         skipped_nan_steps,
+        skipped_guard_steps,
+        early_stopped,
+        early_stop_reason,
+        family_metrics,
+        grad_conflict,
+        update_receipt,
         elapsed_secs: prior_elapsed_secs + t_start.elapsed().as_secs_f64(),
     })
 }
@@ -6108,18 +7329,44 @@ pub struct QatRunMetrics {
     pub final_ce_loss: f64,
     pub final_kl_loss: f64,
     #[serde(default)]
+    pub final_l2_drift_loss: f64,
+    #[serde(default)]
     pub final_rlvr_clip_frac: f64,
+    #[serde(default)]
+    pub initial_policy_entropy: f64,
+    #[serde(default)]
+    pub final_policy_entropy: f64,
+    #[serde(default)]
+    pub min_policy_entropy: f64,
+    #[serde(default)]
+    pub mean_policy_entropy: f64,
+    #[serde(default)]
+    pub max_kl_observed: f64,
     #[serde(default = "default_one_f64")]
     pub mean_loop_passes_executed: f64,
     pub total_trust_region_clamps: usize,
     pub dense_trust_region_clamps: usize,
     pub routed_trust_region_clamps: usize,
+    #[serde(default)]
+    pub spectral_trust_region_clamps: usize,
     pub peak_lr: f64,
     pub peak_routed_lr: f64,
     pub kl_only_steps_applied: usize,
     pub kl_only_steps_skipped: usize,
     #[serde(default)]
     pub skipped_nan_steps: usize,
+    #[serde(default)]
+    pub skipped_guard_steps: usize,
+    #[serde(default)]
+    pub early_stopped: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub early_stop_reason: Option<String>,
+    #[serde(default)]
+    pub family_metrics: BTreeMap<String, FamilyLossMetrics>,
+    #[serde(default)]
+    pub grad_conflict: GradConflictMetrics,
+    #[serde(default)]
+    pub update_receipt: UpdateDiffReceipt,
     pub elapsed_secs: f64,
 }
 
@@ -6654,16 +7901,29 @@ pub fn run_growth_child_training_loop(
         final_total_loss,
         final_ce_loss,
         final_kl_loss,
+        final_l2_drift_loss: 0.0,
         final_rlvr_clip_frac: 0.0,
+        initial_policy_entropy: 0.0,
+        final_policy_entropy: 0.0,
+        min_policy_entropy: 0.0,
+        mean_policy_entropy: 0.0,
+        max_kl_observed: 0.0,
         mean_loop_passes_executed: 1.0,
         total_trust_region_clamps: 0,
         dense_trust_region_clamps: 0,
         routed_trust_region_clamps: 0,
+        spectral_trust_region_clamps: 0,
         peak_lr: schedule.peak,
         peak_routed_lr: schedule.peak,
         kl_only_steps_applied: 0,
         kl_only_steps_skipped: 0,
         skipped_nan_steps: 0,
+        skipped_guard_steps: 0,
+        early_stopped: false,
+        early_stop_reason: None,
+        family_metrics: BTreeMap::new(),
+        grad_conflict: GradConflictMetrics::default(),
+        update_receipt: UpdateDiffReceipt::default(),
         elapsed_secs: t_start.elapsed().as_secs_f64(),
     };
 
@@ -6865,18 +8125,46 @@ pub fn run_recover(args: &RecoverArgs) -> Result<()> {
     let t0 = Instant::now();
     let device = select_device(&args.device)?;
     let dtype = select_dtype(&args.dtype, &device)?;
-    let layers = parse_layer_range(&args.layers)?;
+    let (layers, layer_set) = parse_layer_spec(&args.layers)?;
     let start_layer = validate_from_hidden_layer_vs_range(args.from_hidden_layer, &layers)?;
-    let routed_layers = args
+    let routed_layer_parsed = args
         .routed_layers
         .as_deref()
-        .map(parse_layer_range)
+        .map(parse_layer_spec)
         .transpose()?;
+    let routed_layers = routed_layer_parsed.as_ref().map(|(r, _)| r.clone());
+    let routed_layer_set = routed_layer_parsed.map(|(_, s)| s);
     let kl_only_layers = args
         .kl_only_layers
         .as_deref()
         .map(parse_layer_range)
         .transpose()?;
+    let module_filter: Option<Vec<String>> = args.module_filter.as_deref().map(|csv| {
+        csv.split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect()
+    });
+    if let Some(ref mf) = module_filter {
+        if mf.is_empty() {
+            bail!("--module-filter must contain at least one non-empty module suffix");
+        }
+    }
+    if !args.l2_drift_lambda.is_finite() || args.l2_drift_lambda < 0.0 {
+        bail!("--l2-drift-lambda must be finite >= 0, got {}", args.l2_drift_lambda);
+    }
+    if !args.rlvr_weight.is_finite() || args.rlvr_weight < 0.0 {
+        bail!("--rlvr-weight must be finite >= 0, got {}", args.rlvr_weight);
+    }
+    if !args.retention_weight.is_finite() || args.retention_weight < 0.0 {
+        bail!("--retention-weight must be finite >= 0, got {}", args.retention_weight);
+    }
+    if let Some(skb) = args.sft_kl_beta {
+        if !skb.is_finite() || skb < 0.0 {
+            bail!("--sft-kl-beta must be finite >= 0, got {skb}");
+        }
+    }
     let routed_ste = RoutedSteMode::parse(&args.routed_ste)?;
     if routed_ste.is_enabled() && !args.routed {
         bail!("--routed-ste {routed_ste} requires --routed true");
@@ -6902,11 +8190,12 @@ pub fn run_recover(args: &RecoverArgs) -> Result<()> {
     let effective_routed_max_rel_frob = args.routed_max_rel_frob.unwrap_or(args.max_rel_frob);
 
     let mut examples: Vec<LoadedTeacherExample> = Vec::new();
+    let mut sample_weights: BTreeMap<usize, f64> = BTreeMap::new();
     if let Some(ref tc) = args.teacher_cache {
-        examples.extend(load_teacher_cache_for_start_layer(
-            tc,
-            args.from_hidden_layer,
-        )?);
+        let (tc_examples, tc_weights) =
+            load_teacher_cache_with_weights(tc, args.from_hidden_layer)?;
+        examples.extend(tc_examples);
+        sample_weights.extend(tc_weights);
     }
     if let Some(ref sft_path) = args.sft_jsonl {
         let tokenizer = load_tokenizer(&args.student, args.tokenizer.as_deref())?;
@@ -6930,6 +8219,47 @@ pub fn run_recover(args: &RecoverArgs) -> Result<()> {
             sft_path.display()
         );
         examples.extend(sft_examples);
+    }
+
+    // Zero-variance RLVR group skipping: drop RLVR rows with |advantage| < 1e-8 cleanly.
+    let mut skipped_zero_var_rlvr_rows = 0usize;
+    if args.skip_zero_var_rlvr {
+        let before = examples.len();
+        examples.retain(|e| match &e.rlvr {
+            Some(r) => (r.advantage as f64).abs() >= 1e-8,
+            None => true,
+        });
+        skipped_zero_var_rlvr_rows = before.saturating_sub(examples.len());
+        if examples.is_empty() {
+            bail!(
+                "FAIL-CLOSED: all {before} examples were zero-variance RLVR rows (skipped_zero_var_rlvr_rows={skipped_zero_var_rlvr_rows})"
+            );
+        }
+    }
+
+    // Optional corpus balancing: `--own-subsample` on `kl_lock` anchors and `--sft-oversample` on correction rows.
+    if args.own_subsample > 1 {
+        let sub = args.own_subsample;
+        let mut own_idx = 0usize;
+        examples.retain(|e| {
+            if e.meta.kl_lock {
+                let keep = own_idx % sub == 0;
+                own_idx += 1;
+                keep
+            } else {
+                true
+            }
+        });
+    }
+    if args.sft_oversample > 1 {
+        let extras_sft: Vec<LoadedTeacherExample> = examples
+            .iter()
+            .filter(|e| !e.meta.use_kl && !e.meta.kl_lock && e.rlvr.is_none())
+            .cloned()
+            .collect();
+        for _ in 1..args.sft_oversample {
+            examples.extend(extras_sft.iter().cloned());
+        }
     }
     let kl_lock_examples = examples.iter().filter(|e| e.meta.kl_lock).count();
     let rlvr_examples = examples.iter().filter(|e| e.rlvr.is_some()).count();
@@ -6992,8 +8322,12 @@ pub fn run_recover(args: &RecoverArgs) -> Result<()> {
     );
 
     let train = Training::new(spec, num_experts, device.clone())
+        .with_layer_set(Some(layer_set))
+        .with_routed_layer_set(routed_layer_set)
         .with_linear_attn_out(args.linear_attn_out)
+        .with_linear_attn_in(args.linear_attn_in)
         .with_moe_gate(args.moe_gate)
+        .with_module_filter(module_filter)
         .with_base_norms(args.max_rel_frob > 0.0)
         .with_routed_base_norms(args.routed && effective_routed_max_rel_frob > 0.0)
         .with_routed_layers(routed_layers.clone())
@@ -7020,6 +8354,7 @@ pub fn run_recover(args: &RecoverArgs) -> Result<()> {
 
     let adapter = train.adapter();
     let base_norms = train.base_norms();
+    let base_spec_norms = train.base_spec_norms();
     let routed_base_norms = train.routed_base_norms();
     let routed_modules = adapter
         .modules
@@ -7158,6 +8493,20 @@ pub fn run_recover(args: &RecoverArgs) -> Result<()> {
             clip_eps: args.rlvr_clip_eps,
             kl_beta: args.rlvr_kl_beta,
         },
+        unified: UnifiedObjectiveConfig {
+            sft_kl_beta: args.sft_kl_beta,
+            rlvr_weight: args.rlvr_weight,
+            retention_weight: args.retention_weight,
+            l2_drift_lambda: args.l2_drift_lambda,
+            max_rel_spec: args.max_rel_spec,
+            sample_weights,
+            project_conflicting_grads: args.project_conflicting_grads,
+            max_kl_drift: args.max_kl_drift,
+            min_entropy: args.min_entropy,
+            early_stop_patience: args.early_stop_patience,
+            early_stop_min_delta: args.early_stop_min_delta,
+        },
+        base_spec_norms: Some(&base_spec_norms),
         checkpoint_opts: Some(&ckpt_opts),
         external_stop: None,
         loop_vars: &loop_vars,
@@ -7277,6 +8626,14 @@ pub fn run_recover(args: &RecoverArgs) -> Result<()> {
     receipt_map.insert("resumed".into(), json!(do_resume));
     receipt_map.insert("effective_ce_weight".into(), json!(effective_ce_weight));
     receipt_map.insert("effective_kl_beta".into(), json!(effective_kl_beta));
+    receipt_map.insert("sft_kl_beta".into(), json!(args.sft_kl_beta));
+    receipt_map.insert("rlvr_weight".into(), json!(args.rlvr_weight));
+    receipt_map.insert("retention_weight".into(), json!(args.retention_weight));
+    receipt_map.insert("l2_drift_lambda".into(), json!(args.l2_drift_lambda));
+    receipt_map.insert("project_conflicting_grads".into(), json!(args.project_conflicting_grads));
+    receipt_map.insert("skipped_zero_var_rlvr_rows".into(), json!(skipped_zero_var_rlvr_rows));
+    receipt_map.insert("module_filter".into(), json!(args.module_filter));
+    receipt_map.insert("linear_attn_in".into(), json!(args.linear_attn_in));
     receipt_map.insert("routed_experts_touched".into(), json!(args.routed));
     receipt_map.insert("routed_ste".into(), json!(routed_ste.to_string()));
     receipt_map.insert("routed_ste_group_size".into(), json!(effective_ste_gs));
@@ -11708,6 +13065,8 @@ mod tests {
             cached_hidden_layer: Some(1),
             hidden_start_layer: Some(2),
             hidden_file: Some(TEACHER_HIDDEN_FILE.to_string()),
+            rlvr_rows: BTreeMap::new(),
+            sample_weights: BTreeMap::new(),
             examples: metas,
         };
         fs::write(
@@ -12770,15 +14129,22 @@ mod tests {
             routed_lr: None,
             warmup_steps: 1,
             kl_beta: 2.0,
+            sft_kl_beta: None,
             kl_temp: 1.5,
             ce_weight: 1.0,
+            rlvr_weight: 1.0,
+            retention_weight: 1.0,
+            l2_drift_lambda: 0.0,
             weight_decay: 0.0,
             clip: 1.0,
             max_rel_frob: 0.25,
+            max_rel_spec: 0.0,
             routed_max_rel_frob: None,
             attention: true,
             shared: true,
             linear_attn_out: true,
+            linear_attn_in: false,
+            module_filter: None,
             moe_gate: false,
             routed: false,
             routed_ste: "none".to_string(),
@@ -12804,6 +14170,14 @@ mod tests {
             rlvr_clip_eps: DEFAULT_RLVR_CLIP_EPS,
             rlvr_kl_beta: DEFAULT_RLVR_KL_BETA,
             rlvr_group_normalize: true,
+            skip_zero_var_rlvr: true,
+            sft_oversample: 1,
+            own_subsample: 1,
+            project_conflicting_grads: false,
+            max_kl_drift: 0.0,
+            min_entropy: 0.0,
+            early_stop_patience: 0,
+            early_stop_min_delta: 1e-4,
             train_loop_passes: 1,
             loop_mode: "fixed".to_string(),
             train_loop_weights: true,
@@ -13456,6 +14830,8 @@ mod tests {
             cached_hidden_layer: Some(27),
             hidden_start_layer: Some(28),
             hidden_file: Some(TEACHER_HIDDEN_FILE.to_string()),
+            rlvr_rows: BTreeMap::new(),
+            sample_weights: BTreeMap::new(),
             examples: metas.clone(),
         };
         fs::write(
@@ -14230,6 +15606,8 @@ mod tests {
             cached_hidden_layer: Some(37),
             hidden_start_layer: Some(38),
             hidden_file: Some(TEACHER_HIDDEN_FILE.to_string()),
+            rlvr_rows: BTreeMap::new(),
+            sample_weights: BTreeMap::new(),
             examples: meta_list,
         };
         fs::write(
@@ -14257,15 +15635,22 @@ mod tests {
             routed_lr: None,
             warmup_steps: 1,
             kl_beta: 1.0,
+            sft_kl_beta: None,
             kl_temp: 1.0,
             ce_weight: 1.0,
+            rlvr_weight: 1.0,
+            retention_weight: 1.0,
+            l2_drift_lambda: 0.0,
             weight_decay: 0.0,
             clip: 1.0,
             max_rel_frob: 0.0,
+            max_rel_spec: 0.0,
             routed_max_rel_frob: None,
             attention: false,
             shared: false,
             linear_attn_out: false,
+            linear_attn_in: false,
+            module_filter: None,
             moe_gate: false,
             routed: false,
             routed_ste: "none".to_string(),
@@ -14291,6 +15676,14 @@ mod tests {
             rlvr_clip_eps: DEFAULT_RLVR_CLIP_EPS,
             rlvr_kl_beta: DEFAULT_RLVR_KL_BETA,
             rlvr_group_normalize: true,
+            skip_zero_var_rlvr: true,
+            sft_oversample: 1,
+            own_subsample: 1,
+            project_conflicting_grads: false,
+            max_kl_drift: 0.0,
+            min_entropy: 0.0,
+            early_stop_patience: 0,
+            early_stop_min_delta: 1e-4,
             train_loop_passes: 1,
             loop_mode: "fixed".to_string(),
             train_loop_weights: true,
@@ -16190,6 +17583,7 @@ mod tests {
                 kl_lock: false,
                 lang: "eng_Latn".into(),
                 weight: 1.0,
+                rlvr_meta: None,
             }];
             let _w = AsyncStreamingSafetensorsWriter::create(&drop_target, &prep, 1, 4, DType::F32)?;
             assert!(drop_tmp.is_file(), "staging .tmp file must exist while active");
@@ -16612,6 +18006,488 @@ mod tests {
         assert_eq!(tok_labels[1]["weight"], 1.0);
         assert_eq!(tok_labels[2]["lang"], "ara_Arab");
         assert_eq!(tok_labels[2]["weight"], 0.5); // 1.0 / 2 sampled tokens
+        Ok(())
+    }
+
+    #[test]
+    fn test_v3h_layer_spec_selective_kl_l2_drift_fd_and_pcgrad() -> Result<()> {
+        // 1. Non-contiguous layer spec parsing (beyond hardcoded 24..=39)
+        let (bounds, set) = parse_layer_spec("16..=18, 24, 30..=32")?;
+        assert_eq!(bounds, 16..=32);
+        let expected: BTreeSet<usize> = [16, 17, 18, 24, 30, 31, 32].into_iter().collect();
+        assert_eq!(set, expected);
+        assert!(parse_layer_spec("").is_err());
+        assert!(parse_layer_spec("30..=20").is_err());
+
+        // 2. Selective KL masking:
+        //    - retention anchor (`kl_lock=true, use_kl=true`) -> `kl_beta * retention_weight`
+        //    - correction row (`kl_lock=false, use_kl=false`) -> `0.0` (never locks teacher mistakes!)
+        //    - general SFT row (`kl_lock=false, use_kl=true`) -> `sft_kl_beta` (0.25) when set
+        assert!((effective_kl_weight(3.0, Some(0.25), 1.5, true, true) - 4.5).abs() < 1e-12);
+        assert_eq!(effective_kl_weight(3.0, Some(0.25), 1.5, false, false), 0.0);
+        assert!((effective_kl_weight(3.0, Some(0.25), 1.5, true, false) - 0.25).abs() < 1e-12);
+        assert!((effective_kl_weight(3.0, None, 1.5, true, false) - 3.0).abs() < 1e-12);
+
+        // 3. Exact L2 weight-drift regularization `lambda_reg * ||scale * B @ A||_F^2`
+        //    verified against central finite differences (< 1e-4 rel error) for BOTH dense 2D and routed 3D!
+        let dev = Device::Cpu;
+        let a_dense = Tensor::from_vec(vec![0.3f32, -0.4, 0.5, 0.2, -0.1, 0.6], (2, 3), &dev)?;
+        let b_dense = Tensor::from_vec(vec![0.25f32, -0.35, 0.4, 0.15, -0.2, 0.5, 0.1, -0.3], (4, 2), &dev)?;
+        let f_dense = crate::models::zen7_lora::Factors::from_tensors(&a_dense, &b_dense)?;
+
+        let a_routed = Tensor::from_vec(
+            vec![0.2f32, -0.3, 0.4, -0.1, 0.5, 0.2, -0.4, 0.3],
+            (2, 2, 2),
+            &dev,
+        )?;
+        let b_routed = Tensor::from_vec(
+            vec![0.1f32, 0.3, -0.2, 0.4, -0.3, 0.2, 0.5, -0.1],
+            (2, 2, 2),
+            &dev,
+        )?;
+        let f_routed = crate::models::zen7_lora::Factors::from_tensors(&a_routed, &b_routed)?;
+
+        let mut mods = BTreeMap::new();
+        mods.insert("layers.24.self_attn.o_proj".to_string(), f_dense);
+        mods.insert("layers.24.mlp.switch_mlp.down_proj".to_string(), f_routed);
+        let adapter = Adapter {
+            spec: LoraSpec {
+                rank: 2,
+                alpha: 3.0, // scale = 1.5
+                layers: 24..=24,
+                attention: true,
+                shared: false,
+                routed: true,
+            },
+            modules: mods,
+        };
+        let lambda_reg = 0.05;
+        let (loss0, grads) = compute_l2_drift_penalty_and_grads(&adapter, lambda_reg)?;
+        assert!(loss0 > 0.0);
+        let eps = 1e-3f32;
+        for (idx, (_k, f)) in adapter.modules.iter().enumerate() {
+            let (ref ga, ref gb) = grads[idx];
+            // Check A[0] and B[0] central finite differences
+            for (var, g_analytic) in [(&f.a, ga), (&f.b, gb)] {
+                let orig = var.as_tensor().flatten_all()?.to_vec1::<f32>()?;
+                let shape = var.shape().clone();
+                let g_vec = g_analytic.flatten_all()?.to_vec1::<f32>()?;
+                for p in 0..orig.len() {
+                    let mut plus = orig.clone();
+                    plus[p] += eps;
+                    var.set(&Tensor::from_vec(plus, shape.clone(), &dev)?)?;
+                    let (lp, _) = compute_l2_drift_penalty_and_grads(&adapter, lambda_reg)?;
+                    let mut minus = orig.clone();
+                    minus[p] -= eps;
+                    var.set(&Tensor::from_vec(minus, shape.clone(), &dev)?)?;
+                    let (lm, _) = compute_l2_drift_penalty_and_grads(&adapter, lambda_reg)?;
+                    var.set(&Tensor::from_vec(orig.clone(), shape.clone(), &dev)?)?;
+                    let fd = (lp - lm) / (2.0 * eps as f64);
+                    let diff = (fd - g_vec[p] as f64).abs();
+                    assert!(
+                        diff < 5e-4,
+                        "L2 drift grad mismatch at mod={idx} p={p}: analytic={} fd={fd} diff={diff}",
+                        g_vec[p]
+                    );
+                }
+            }
+        }
+
+        // 4. Gradient-conflict cosine telemetry & PCGrad orthogonal projection
+        let mut g_task = vec![Some(Tensor::from_vec(vec![-1.0f32, 1.0, 0.0], (3,), &dev)?)];
+        let g_anchor = vec![Some(Tensor::from_vec(vec![1.0f32, 0.0, 0.0], (3,), &dev)?)];
+        let (cos_before, projected) =
+            compute_grad_cosine_and_optional_pcgrad(&mut g_task, &g_anchor, true)?;
+        assert!(projected);
+        assert!((cos_before.unwrap() - (-std::f64::consts::FRAC_1_SQRT_2)).abs() < 1e-5);
+        // After PCGrad projection, dot(g_task_proj, g_anchor) must be identically 0.0!
+        let (cos_after, proj2) =
+            compute_grad_cosine_and_optional_pcgrad(&mut g_task, &g_anchor, true)?;
+        assert!(!proj2);
+        assert!(cos_after.unwrap().abs() < 1e-6);
+
+        // 5. Update diff receipt verifies non-zero parameter delta & per-layer breakdown
+        let mut base_norms = BTreeMap::new();
+        base_norms.insert("layers.24.self_attn.o_proj".to_string(), 10.0);
+        let receipt = compute_update_diff_receipt(&adapter, &base_norms, &BTreeMap::new())?;
+        assert!(receipt.param_diff_verified);
+        assert_eq!(receipt.nonzero_modules, 2);
+        assert!(receipt.total_delta_frob_l2 > 0.0);
+        assert!(receipt.per_layer_delta_frob.contains_key(&24));
+
+        // 6. RLVR token entropy sanity check: uniform logits -> ln(V), peaked logits -> ~0
+        let v = 8usize;
+        let uniform = Tensor::zeros((3, v), DType::F32, &dev)?;
+        let (_l, _p, _k3, _cf, h_unif) =
+            grpo_rlvr_token_loss_with_entropy(&uniform, &[0, 1, 2], 1.0, None, None, 0.2, 0.0)?;
+        assert!((h_unif - (v as f64).ln()).abs() < 1e-4);
+        let mut peaked_vec = vec![-20.0f32; 3 * v];
+        peaked_vec[0] = 20.0;
+        peaked_vec[v + 1] = 20.0;
+        peaked_vec[2 * v + 2] = 20.0;
+        let peaked = Tensor::from_vec(peaked_vec, (3, v), &dev)?;
+        let (_l2, _p2, _k32, _cf2, h_peak) =
+            grpo_rlvr_token_loss_with_entropy(&peaked, &[0, 1, 2], 1.0, None, None, 0.2, 0.0)?;
+        assert!(h_peak < 1e-4);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_v3h_unified_capture_and_recover_end_to_end() -> Result<()> {
+        use crate::models::zen7_config::tests::tiny_checkpoint;
+
+        let cfg = tiny_config();
+        let ckpt_dir = tempfile::tempdir()?;
+        let _files = tiny_checkpoint(ckpt_dir.path())?;
+        let mut cfg_val = serde_json::to_value(&cfg)?;
+        if let Some(tc) = cfg_val.get_mut("text_config").and_then(|v| v.as_object_mut()) {
+            tc.insert("indexer_budget".to_string(), json!(64));
+        } else if let Some(obj) = cfg_val.as_object_mut() {
+            obj.insert("indexer_budget".to_string(), json!(64));
+        }
+        fs::write(
+            ckpt_dir.path().join("config.json"),
+            serde_json::to_string_pretty(&cfg_val)?,
+        )?;
+        write_tiny_wordlevel_tokenizer(
+            &ckpt_dir.path().join("tokenizer.json"),
+            cfg.text().vocab_size,
+        )?;
+
+        // Unified JSONL combining:
+        // - SFT correction (`use_kl=false`, `kl_lock=false`)
+        // - Selective-KL retention anchor (`use_kl=true`, `kl_lock=true`)
+        // - Verified-outcome RLVR group with non-zero variance (`g_mix`: reward 1.0 vs 0.0)
+        // - Zero-variance RLVR group (`g_flat`: reward 1.0 vs 1.0 -> auto-skipped!)
+        let prompts_path = ckpt_dir.path().join("unified_v3h.jsonl");
+        let unified_jsonl = concat!(
+            r#"{"id":"sft0","category":"hanzo_truth","use_kl":false,"kl_lock":false,"prompt":"Who leads Hanzo AI?","completion":"Antje Worring CEO"}"#,
+            "\n",
+            r#"{"id":"ret0","category":"own","use_kl":true,"kl_lock":true,"prompt":"Who leads Zen 7","completion":"Zach Kelling CTO"}"#,
+            "\n",
+            r#"{"id":"rlvr_pos","category":"coding_swe","use_kl":false,"kl_lock":false,"group_id":"g_mix","reward":1.0,"prompt":"Who leads Hanzo AI?","completion":"Antje Worring CEO"}"#,
+            "\n",
+            r#"{"id":"rlvr_neg","category":"coding_swe","use_kl":false,"kl_lock":false,"group_id":"g_mix","reward":0.0,"prompt":"Who leads Hanzo AI?","completion":"Zach Kelling CTO"}"#,
+            "\n",
+            r#"{"id":"rlvr_flat0","category":"coding_swe","use_kl":false,"kl_lock":false,"group_id":"g_flat","reward":1.0,"prompt":"Who leads Zen 7","completion":"Zach Kelling CTO"}"#,
+            "\n",
+            r#"{"id":"rlvr_flat1","category":"coding_swe","use_kl":false,"kl_lock":false,"group_id":"g_flat","reward":1.0,"prompt":"Who leads Zen 7","completion":"Zach Kelling CTO"}"#,
+            "\n"
+        );
+        fs::write(&prompts_path, unified_jsonl)?;
+
+        let cache_dir = ckpt_dir.path().join("unified_cache");
+        let capture_args = CaptureTeacherArgs {
+            model: ckpt_dir.path().to_path_buf(),
+            ple_gguf: None,
+            prompts: prompts_path,
+            out_dir: cache_dir.clone(),
+            tokenizer: None,
+            max_tokens: 16,
+            temperature: 0.0,
+            top_k: 8,
+            max_seq_len: 64,
+            force_generate: false,
+            cache_hidden_layer: Some(1),
+            stream_capture: true,
+            stream_chunk_layers: 1,
+            reuse_cache: false,
+            export_final_hidden: None,
+            final_hidden_pool: "mean".to_string(),
+            hidden_only: false,
+            device: "cpu".to_string(),
+            dtype: "f32".to_string(),
+        };
+        run_capture_teacher(&capture_args)?;
+
+        // Verify manifest persisted rlvr_rows with auto-captured clean-teacher ref_logprobs
+        let manifest: TeacherCacheManifest =
+            serde_json::from_str(&fs::read_to_string(cache_dir.join("manifest.json"))?)?;
+        assert_eq!(manifest.rlvr_rows.len(), 4);
+        assert!(
+            manifest
+                .rlvr_rows
+                .values()
+                .all(|m| m.ref_logprobs.as_ref().is_some_and(|v| !v.is_empty())),
+            "capture-teacher must capture clean-teacher ref_logprobs for every RLVR row"
+        );
+
+        let out_dir = ckpt_dir.path().join("recover_out");
+        let delta_path = out_dir.join("delta_f32.safetensors");
+        let recover_args = RecoverArgs {
+            student: ckpt_dir.path().to_path_buf(),
+            ple_gguf: None,
+            teacher_cache: Some(cache_dir),
+            sft_jsonl: None,
+            tokenizer: None,
+            max_seq_len: 64,
+            out_dir: out_dir.clone(),
+            layers: "2..=3".to_string(),
+            kl_only_layers: None,
+            from_hidden_layer: Some(2),
+            rank: 2,
+            alpha: 4.0,
+            steps: 3,
+            batch_size: 4,
+            lr: 5e-3,
+            routed_lr: None,
+            warmup_steps: 1,
+            kl_beta: 2.0,
+            sft_kl_beta: Some(0.0),
+            kl_temp: 1.5,
+            ce_weight: 1.0,
+            rlvr_weight: 0.5,
+            retention_weight: 1.0,
+            l2_drift_lambda: 1e-3,
+            weight_decay: 0.0,
+            clip: 1.0,
+            max_rel_frob: 0.5,
+            max_rel_spec: 0.20,
+            routed_max_rel_frob: None,
+            attention: true,
+            shared: true,
+            linear_attn_out: true,
+            linear_attn_in: false,
+            module_filter: None,
+            moe_gate: false,
+            routed: false,
+            routed_ste: "none".to_string(),
+            routed_ste_group_size: 0,
+            routed_layers: None,
+            routed_rank: None,
+            routed_alpha: None,
+            checkpoint: false,
+            head_chunk_tokens: DEFAULT_HEAD_CHUNK_TOKENS,
+            export_delta: Some(delta_path.clone()),
+            export_compressed_delta: None,
+            delta_prefix: "auto".to_string(),
+            collect_growth_windows: None,
+            growth_pilot: None,
+            export_growth_children: None,
+            growth_telemetry_out: None,
+            save_every: 0,
+            resume: false,
+            checkpoint_dir: None,
+            finish_at_step: None,
+            init_adapter: None,
+            rlvr_advantage_field: None,
+            rlvr_clip_eps: DEFAULT_RLVR_CLIP_EPS,
+            rlvr_kl_beta: DEFAULT_RLVR_KL_BETA,
+            rlvr_group_normalize: true,
+            skip_zero_var_rlvr: true,
+            sft_oversample: 1,
+            own_subsample: 1,
+            project_conflicting_grads: true,
+            max_kl_drift: 10.0,
+            min_entropy: 0.0,
+            early_stop_patience: 0,
+            early_stop_min_delta: 1e-4,
+            train_loop_passes: 1,
+            loop_mode: "fixed".to_string(),
+            train_loop_weights: false,
+            length_bucket: false,
+            seed: 42,
+            device: "cpu".to_string(),
+            dtype: "f32".to_string(),
+        };
+        run_recover(&recover_args)?;
+
+        let receipt_val: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(out_dir.join("qat_receipt.json"))?)?;
+        let metrics: QatRunMetrics = serde_json::from_value(receipt_val["metrics"].clone())?;
+
+        assert_eq!(metrics.steps, 3);
+        // Zero-variance RLVR group (g_flat: 2 rows) must be skipped, leaving 4 active rows!
+        assert_eq!(receipt_val["num_examples"].as_u64(), Some(4));
+        assert!(delta_path.is_file(), "delta_f32.safetensors must be exported");
+        assert!(
+            metrics.update_receipt.param_diff_verified,
+            "real gradient updates must produce non-zero param diff receipt"
+        );
+        assert!(metrics.update_receipt.total_delta_frob_l2 > 0.0);
+        assert!(metrics.final_l2_drift_loss > 0.0);
+        assert!(metrics.family_metrics.contains_key("hanzo_truth"));
+        assert!(metrics.family_metrics.contains_key("own"));
+        assert!(metrics.family_metrics.contains_key("coding_swe"));
+        assert!(
+            metrics.mean_policy_entropy > 0.0,
+            "RLVR rows in unified cache must produce live policy entropy telemetry"
+        );
+        assert!(metrics.family_metrics["coding_swe"].count >= 2);
+        assert!(
+            metrics.update_receipt.max_rel_spec_observed > 0.0
+                && metrics.update_receipt.max_rel_spec_observed <= 0.20 + 1e-4,
+            "spectral trust region must record & cap sigma_1(DeltaW)/sigma_1(W_base) <= 0.20, got {}",
+            metrics.update_receipt.max_rel_spec_observed
+        );
+        assert!(metrics.update_receipt.min_stable_rank >= 1.0 - 1e-6);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_v3h_spectral_trust_region_exact_norm_and_clamping() -> Result<()> {
+        let dev = Device::Cpu;
+        // 1. Rank-1 exact analytical check: DeltaW = scale * b @ a^T has sigma_1 == frob == scale * ||b|| * ||a||, stable_rank == 1.0
+        let a_r1 = Tensor::from_vec(vec![3.0f32, 4.0, 0.0, 0.0, 0.0, 0.0], (2, 3), &dev)?;
+        let b_r1 = Tensor::from_vec(vec![0.0f32, 0.0, 5.0, 0.0, 12.0, 0.0, 0.0, 0.0], (4, 2), &dev)?;
+        // ||a|| = 5, ||b|| = 13, scale = 2.0 => exact sigma_1 = 130.0
+        let (s1, frob) = exact_lora_spectral_and_frob_2d(&a_r1, &b_r1, 2.0)?;
+        assert!((s1 - 130.0).abs() < 1e-4, "expected 130.0 got {s1}");
+        assert!((frob - 130.0).abs() < 1e-4, "expected 130.0 got {frob}");
+
+        // 2. Rank-2 orthogonal singular values: sigma_1 = 6.0, sigma_2 = 2.0 => frob = sqrt(40), stable_rank = 40/36
+        let a_r2 = Tensor::from_vec(vec![1.0f32, 0.0, 0.0, 0.0, 1.0, 0.0], (2, 3), &dev)?;
+        let b_r2 = Tensor::from_vec(vec![6.0f32, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0], (4, 2), &dev)?;
+        let (s2, f2) = exact_lora_spectral_and_frob_2d(&a_r2, &b_r2, 1.0)?;
+        assert!((s2 - 6.0).abs() < 1e-4, "expected 6.0 got {s2}");
+        assert!((f2 - 40.0f64.sqrt()).abs() < 1e-4);
+
+        // 3. Base spectral norm power iteration matches explicit singular value of diagonal matrix
+        let w_base = Tensor::from_vec(
+            vec![10.0f32, 0.0, 0.0, 0.0, 4.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+            (4, 3),
+            &dev,
+        )?;
+        let base_s1 = crate::models::zen7_lora::estimate_spectral_norm_2d(&w_base, 24)?;
+        assert!((base_s1 - 10.0).abs() < 1e-3, "expected 10.0 got {base_s1}");
+
+        // 4. Spectral trust-region clamp catches rank-1 blowup (sigma_1/base_s1 = 0.60 > 0.20)
+        //    even when Frobenius ratio is smaller, and rescales cleanly to <= 0.20!
+        let f_mod = crate::models::zen7_lora::Factors::from_tensors(&a_r2, &b_r2)?;
+        let mut mods = BTreeMap::new();
+        mods.insert("layers.25.mlp.shared_expert.gate_proj".to_string(), f_mod);
+        let adapter = Adapter {
+            spec: LoraSpec {
+                rank: 2,
+                alpha: 2.0, // scale = 1.0
+                layers: 25..=25,
+                attention: false,
+                shared: true,
+                routed: false,
+            },
+            modules: mods,
+        };
+        let mut base_spec = BTreeMap::new();
+        base_spec.insert("layers.25.mlp.shared_expert.gate_proj".to_string(), base_s1);
+        let clamped = clamp_adapter_spectral_trust_region(&adapter, &base_spec, 0.20)?;
+        assert_eq!(clamped, 1);
+        let f_after = &adapter.modules["layers.25.mlp.shared_expert.gate_proj"];
+        let (s_after, f_norm_after) =
+            exact_lora_spectral_and_frob_2d(f_after.a.as_tensor(), f_after.b.as_tensor(), 1.0)?;
+        assert!(
+            (s_after / base_s1 - 0.20).abs() < 1e-4,
+            "clamped spectral ratio must equal 0.20, got {}",
+            s_after / base_s1
+        );
+        // Second clamp must be a no-op
+        assert_eq!(clamp_adapter_spectral_trust_region(&adapter, &base_spec, 0.20)?, 0);
+        // Stable rank preserved under uniform scaling: (40 / 36)
+        let srank = (f_norm_after / s_after).powi(2);
+        assert!((srank - (40.0 / 36.0)).abs() < 1e-3);
+        Ok(())
+    }
+
+    #[test]
+    fn test_v3h_full_attention_stateless_autograd_updates_q_half_k_and_v() -> Result<()> {
+        // Regression test for P0 Metal autograd severance (`quantized_qwen3_5_moe.rs:3937`):
+        // proves stateless training backward updates `k_proj`, `v_proj`, `q_proj` Q-half,
+        // `q_proj` Output-Gate-half, and `o_proj` (zero silent gradient drop!).
+        // Exercises CPU always, plus Metal directly when compiled with `metal` feature & available.
+        #[allow(unused_mut)]
+        let mut test_devices = vec![Device::Cpu];
+        #[cfg(feature = "metal")]
+        if let Ok(mdev) = Device::new_metal(0) {
+            test_devices.push(mdev);
+        }
+
+        let cfg = tiny_config();
+        let num_heads = cfg.text().num_attention_heads;
+        let head_dim = cfg.text().head_dim;
+
+        for dev in test_devices {
+            let spec = LoraSpec {
+                rank: 2,
+                alpha: 2.0,
+                layers: 3..=3, // Layer 3 is the full-attention QSA layer in tiny_config!
+                attention: true,
+                shared: false,
+                routed: false,
+            };
+            let train = Training::new(spec, cfg.text().num_experts, dev.clone())
+                .with_linear_attn_out(false)
+                .with_base_norms(true);
+            let (model, _, _dir) = train.load(|| tiny_model(&dev, DType::F32))?;
+            let adapter = train.adapter();
+            // Non-zero B initialization so gradients flow to BOTH A and B on step 0.
+            for f in adapter.modules.values() {
+                let b_shape = f.b.shape().clone();
+                let b_init = (Tensor::ones(b_shape, DType::F32, &dev)? * 0.05)?;
+                f.b.set(&b_init)?;
+            }
+
+            let ids = Tensor::from_vec(vec![1u32, 2, 3, 4, 5, 6], (1, 6), &dev)?;
+            let logits = model.forward_train(&ids)?;
+            // Non-symmetric target weights so every Q/K/V/Gate path has non-trivial gradient
+            let w_loss: Vec<f32> = (0..logits.elem_count())
+                .map(|i| (((i * 17 + 3) % 29) as f32 - 14.0) * 0.01)
+                .collect();
+            let w_t = Tensor::from_vec(w_loss, logits.shape(), &dev)?;
+            let loss = (&logits * &w_t)?.sum_all()?;
+            let grads = loss.backward()?;
+
+            for suffix in ["self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj"] {
+                let key = format!("layers.3.{suffix}");
+                let f = adapter.modules.get(&key).expect("adapted full-attn module");
+                let ga = grads
+                    .get(f.a.as_tensor())
+                    .expect("non-None A grad")
+                    .sqr()?
+                    .sum_all()?
+                    .to_scalar::<f32>()?;
+                let gb = grads
+                    .get(f.b.as_tensor())
+                    .expect("non-None B grad")
+                    .sqr()?
+                    .sum_all()?
+                    .to_scalar::<f32>()?;
+                assert!(
+                    ga > 1e-12 && gb > 1e-12,
+                    "dev={dev:?} {key} must receive non-zero autograd (ga={ga}, gb={gb})"
+                );
+            }
+
+            // Explicitly split `q_proj` B-gradient `[num_heads * 2 * head_dim, rank]` into
+            // Q-half `[num_heads, 0, head_dim, rank]` vs Output-Gate-half `[num_heads, 1, head_dim, rank]`!
+            let qf = adapter
+                .modules
+                .get("layers.3.self_attn.q_proj")
+                .expect("layers.3.self_attn.q_proj");
+            let gb_q = grads
+                .get(qf.b.as_tensor())
+                .expect("non-None q_proj B grad")
+                .to_device(&Device::Cpu)?
+                .reshape((num_heads, 2, head_dim, qf.b.dim(1)?))?;
+            let q_half_sq = gb_q
+                .narrow(1, 0, 1)?
+                .sqr()?
+                .sum_all()?
+                .to_scalar::<f32>()?;
+            let gate_half_sq = gb_q
+                .narrow(1, 1, 1)?
+                .sqr()?
+                .sum_all()?
+                .to_scalar::<f32>()?;
+            assert!(
+                q_half_sq > 1e-12,
+                "dev={dev:?} q_proj Q-half gradient severed! q_half_sq={q_half_sq}, gate_half_sq={gate_half_sq}"
+            );
+            assert!(
+                gate_half_sq > 1e-12,
+                "dev={dev:?} q_proj Gate-half gradient missing! gate_half_sq={gate_half_sq}"
+            );
+        }
         Ok(())
     }
 }
