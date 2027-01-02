@@ -58,10 +58,10 @@ hanzo engine serve <model>        # e.g. hanzo engine serve zenlm/zen-nano-0.6b
 ```
 
 `https://hanzo.sh` installs prebuilt, SHA-256 verified native binaries including the
-[Hanzo CLI](https://git.hanzo.ai/hanzoai/cli) and `hanzod` (which embeds the inference
+[Hanzo CLI](https://git.zt/hanzoai/cli) and `hanzod` (which embeds the inference
 engine); `hanzo engine` fetches or runs the native `hanzo-engine` binary with zero package
 manager or runtime dependencies. For a CUDA or ROCm build, or any other feature set, build
-from source via Factory (`git@git.hanzo.zt:hanzoai/engine.git`) as below.
+from source via Factory (`git@git.zt:hanzoai/engine.git`) as below.
 
 ### Binaries
 

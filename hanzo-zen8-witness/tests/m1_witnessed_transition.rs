@@ -167,7 +167,7 @@ fn build_knowledge(
         },
         ProvenanceReceipt {
             author_id: "zen8-m1-runtime".into(),
-            source_uri: "git@git.hanzo.zt:hanzoai/engine.git".into(),
+            source_uri: "git@git.zt:hanzoai/engine.git".into(),
             parent_commit_digests: vec![PARENT_COMMIT_SHA.into()],
             created_epoch_s: 1_798_850_000,
             nonce_hex: nonce.into(),

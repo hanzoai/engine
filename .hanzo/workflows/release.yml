@@ -1,6 +1,6 @@
 name: Release Hanzo Engine
 
-# Runs on git.hanzo.ai:
+# Runs on git.zt:
 #   * Linux legs run on [linux-amd64] and cross-compile via cargo-zigbuild.
 #   * macOS legs run on [metal] (native Apple Silicon runner) with Metal + Accelerate.
 #   * Checksummed `hanzo-engine-<os>-<arch>.tar.gz` + `.sha256` bundles are

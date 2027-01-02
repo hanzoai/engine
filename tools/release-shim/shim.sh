@@ -2,7 +2,7 @@
 # =============================================================================
 # TEMPORARY -- tag -> release trigger shim.
 #
-# RETIRE THIS when the native forge (git.hanzo.ai) becomes the canonical remote
+# RETIRE THIS when Hanzo Factory (git.zt) becomes the canonical remote
 # (migration Phase B). It exists ONLY to work around a GitHub Actions fault where
 # push / tag-push events fire zero workflow runs (batched tag-push events get
 # dropped), so a `git push --tags` can land a `vX.Y.Z` tag that never triggers
