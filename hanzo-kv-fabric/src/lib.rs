@@ -4,7 +4,9 @@
 //! Epoch-fenced KV block directory and framed async TCP KV transport (`HKV1`).
 
 use std::collections::HashMap;
+use std::io::IoSlice;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -171,6 +173,20 @@ impl EpochFencedKvDirectory {
     /// Look up active replica owners for `block_hash`, pruning stale-epoch entries.
     pub fn lookup_fresh_owners(&self, block_hash: u64) -> Vec<BlockLocation> {
         let epochs = self.worker_epochs.read();
+        {
+            let dir_blocks = self.blocks.read();
+            let Some(owners) = dir_blocks.get(&block_hash) else {
+                return Vec::new();
+            };
+            if owners.iter().all(|(worker_id, loc)| {
+                epochs
+                    .get(worker_id)
+                    .is_some_and(|epoch| loc.epoch >= *epoch)
+            }) {
+                return owners.values().cloned().collect();
+            }
+        }
+        // Slow path: at least one owner is stale; upgrade to write lock to prune.
         let mut dir_blocks = self.blocks.write();
         let Some(owners) = dir_blocks.get_mut(&block_hash) else {
             return Vec::new();
@@ -215,23 +231,20 @@ pub trait KvStorageBackend: Send + Sync + 'static {
 /// Simple in-memory KV storage backend for local testing and CPU tier staging.
 #[derive(Debug, Default)]
 pub struct InMemoryKvBackend {
-    epoch: RwLock<u64>,
+    epoch: AtomicU64,
     blocks: RwLock<FxHashMap<u64, (u64, Bytes)>>,
 }
 
 impl InMemoryKvBackend {
     pub fn new(initial_epoch: u64) -> Self {
         Self {
-            epoch: RwLock::new(initial_epoch),
+            epoch: AtomicU64::new(initial_epoch),
             blocks: RwLock::new(FxHashMap::default()),
         }
     }
 
     pub fn set_epoch(&self, epoch: u64) {
-        let mut guard = self.epoch.write();
-        if epoch > *guard {
-            *guard = epoch;
-        }
+        self.epoch.fetch_max(epoch, Ordering::AcqRel);
     }
 }
 
@@ -241,7 +254,7 @@ impl KvStorageBackend for InMemoryKvBackend {
     }
 
     fn put_block(&self, block_hash: u64, epoch: u64, payload: Bytes) -> Result<(), KvFabricError> {
-        let current = *self.epoch.read();
+        let current = self.current_epoch();
         if epoch < current {
             return Err(KvFabricError::StaleEpoch {
                 worker_id: "local".to_string(),
@@ -254,8 +267,41 @@ impl KvStorageBackend for InMemoryKvBackend {
     }
 
     fn current_epoch(&self) -> u64 {
-        *self.epoch.read()
+        self.epoch.load(Ordering::Acquire)
     }
+}
+
+async fn write_frame_vectored(
+    stream: &mut TcpStream,
+    hdr: &[u8],
+    payload: &[u8],
+) -> Result<(), std::io::Error> {
+    let mut hdr_off = 0usize;
+    let mut pay_off = 0usize;
+    while hdr_off < hdr.len() {
+        let bufs = [
+            IoSlice::new(&hdr[hdr_off..]),
+            IoSlice::new(&payload[pay_off..]),
+        ];
+        let n = stream.write_vectored(&bufs).await?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "failed to write vectored KV frame",
+            ));
+        }
+        let hdr_rem = hdr.len() - hdr_off;
+        if n <= hdr_rem {
+            hdr_off += n;
+        } else {
+            hdr_off = hdr.len();
+            pay_off += n - hdr_rem;
+        }
+    }
+    if pay_off < payload.len() {
+        stream.write_all(&payload[pay_off..]).await?;
+    }
+    Ok(())
 }
 
 /// Async framed TCP transport for pulling and pushing verified KV blocks.
@@ -372,8 +418,7 @@ impl<B: KvStorageBackend> KvBlockTransport<B> {
         hdr[13..21].copy_from_slice(&epoch.to_le_bytes());
         hdr[21..25].copy_from_slice(&(payload.len() as u32).to_le_bytes());
         hdr[25..57].copy_from_slice(&digest);
-        stream.write_all(&hdr).await?;
-        stream.write_all(payload).await?;
+        write_frame_vectored(&mut stream, &hdr, payload).await?;
         stream.flush().await?;
 
         let mut status = [0u8; 1];
@@ -429,8 +474,7 @@ async fn handle_connection<B: KvStorageBackend>(
                     resp_hdr[1..9].copy_from_slice(&epoch.to_le_bytes());
                     resp_hdr[9..13].copy_from_slice(&(payload.len() as u32).to_le_bytes());
                     resp_hdr[13..45].copy_from_slice(&digest);
-                    stream.write_all(&resp_hdr).await?;
-                    stream.write_all(&payload).await?;
+                    write_frame_vectored(&mut stream, &resp_hdr, &payload).await?;
                 }
             }
             stream.flush().await?;
@@ -471,14 +515,18 @@ async fn handle_connection<B: KvStorageBackend>(
     }
 }
 
-/// Compute a deterministic 64-bit XXH3 block hash for KV token chunks.
+/// Compute a deterministic 64-bit XXH3 block hash for KV token chunks without heap allocation.
 pub fn kv_block_hash(tokens: &[u32], layer_group: u16) -> u64 {
-    let mut buf = Vec::with_capacity(2 + std::mem::size_of_val(tokens));
-    buf.extend_from_slice(&layer_group.to_le_bytes());
-    for &t in tokens {
-        buf.extend_from_slice(&t.to_le_bytes());
+    let mut hasher = xxhash_rust::xxh3::Xxh3::new();
+    hasher.update(&layer_group.to_le_bytes());
+    let mut chunk = [0u8; 256];
+    for slice in tokens.chunks(64) {
+        for (dst, &t) in chunk.chunks_exact_mut(4).zip(slice.iter()) {
+            dst.copy_from_slice(&t.to_le_bytes());
+        }
+        hasher.update(&chunk[..slice.len() * 4]);
     }
-    xxhash_rust::xxh3::xxh3_64(&buf)
+    hasher.digest()
 }
 
 #[cfg(test)]
@@ -613,5 +661,58 @@ mod tests {
         let mut status = [0u8; 1];
         stream.read_exact(&mut status).await.unwrap();
         assert_eq!(status[0], STATUS_CHECKSUM_MISMATCH);
+    }
+
+    #[test]
+    fn kv_block_hash_matches_oneshot_xxh3() {
+        for (len, layer_group) in [
+            (0usize, 0u16),
+            (1, 7),
+            (3, 42),
+            (64, 1),
+            (65, 9),
+            (257, 512),
+        ] {
+            let tokens: Vec<u32> = (0..len as u32)
+                .map(|i| i.wrapping_mul(2654435761))
+                .collect();
+            let mut expected_buf = Vec::with_capacity(2 + std::mem::size_of_val(tokens.as_slice()));
+            expected_buf.extend_from_slice(&layer_group.to_le_bytes());
+            for &t in &tokens {
+                expected_buf.extend_from_slice(&t.to_le_bytes());
+            }
+            assert_eq!(
+                kv_block_hash(&tokens, layer_group),
+                xxhash_rust::xxh3::xxh3_64(&expected_buf),
+                "hash mismatch for len={len}, layer_group={layer_group}"
+            );
+        }
+    }
+
+    #[test]
+    fn lookup_fresh_owners_fast_path_and_lazy_prune() {
+        let dir = EpochFencedKvDirectory::new();
+        let addr_a: SocketAddr = "127.0.0.1:9101".parse().unwrap();
+        let addr_b: SocketAddr = "127.0.0.1:9102".parse().unwrap();
+        let hash = kv_block_hash(&[7, 8, 9], 2);
+        let meta = KvBlockMeta {
+            block_hash: hash,
+            num_bytes: 16,
+            sha256: compute_block_digest(b"0123456789abcdef"),
+        };
+
+        dir.publish_blocks("worker-a", 1, addr_a, std::slice::from_ref(&meta))
+            .unwrap();
+        dir.publish_blocks("worker-b", 1, addr_b, std::slice::from_ref(&meta))
+            .unwrap();
+
+        // Fast path: all owners fresh under shared read lock.
+        assert_eq!(dir.lookup_fresh_owners(hash).len(), 2);
+
+        // Advance worker-a epoch without eager purge; slow path must lazily prune stale entry.
+        assert_eq!(dir.register_worker_epoch("worker-a", 2).unwrap(), 2);
+        let owners = dir.lookup_fresh_owners(hash);
+        assert_eq!(owners.len(), 1);
+        assert_eq!(owners[0].worker_id, "worker-b");
     }
 }

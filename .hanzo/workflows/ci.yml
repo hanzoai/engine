@@ -87,7 +87,7 @@ jobs:
         run: bash "$RUNNER_TEMP/rust-toolchain" "$RUST_VERSION" -- cargo check -p hanzo-engine --features vulkan
       - name: Docs
         if: ${{ !cancelled() }}
-        run: bash "$RUNNER_TEMP/rust-toolchain" "$RUST_VERSION" -- cargo doc --workspace
+        run: bash "$RUNNER_TEMP/rust-toolchain" "$RUST_VERSION" -- cargo doc --workspace --no-deps
 
   test:
     name: Test

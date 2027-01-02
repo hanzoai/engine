@@ -36,6 +36,8 @@ test:
     run: |
       export CARGO_NET_GIT_FETCH_WITH_CLI=true GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0
       cargo test -p hanzo-engine --lib zen:: && cargo test -p hanzo-engine --test zen_pull && cargo test -p hanzo-cli --bin hanzo-engine zen
+  - name: kv-fabric-tokenizer
+    run: CARGO_NET_GIT_FETCH_WITH_CLI=true GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 cargo test -p hanzo-tokenizer -p hanzo-kv-fabric --lib
   - name: check
     run: CARGO_NET_GIT_FETCH_WITH_CLI=true GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 cargo check --workspace
 
