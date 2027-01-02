@@ -8,14 +8,119 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
 use half::f16;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    normalize_sha256, ExecutionTrack, SubstrateVersion, WitnessError, WitnessedPleBankHeader,
+    normalize_sha256, ContradictionWitness, DegeneracyCheckInput, ExecutionTrack,
+    K0VerificationReport, K0Verifier, KnowledgeGraph, KnowledgeObject, QuantizationFormat,
+    SubstrateVersion, TypedTenGateCertificate, WitnessError, WitnessedPleBankHeader,
 };
+
+/// Domain separator for canonical registry `state_root_sha256` computation (`alpha(R_t) = X_t`).
+const REGISTRY_STATE_ROOT_DOMAIN: &[u8] = b"HANZO_ZEN8_REGISTRY_STATE_ROOT_V1";
+/// Schema version for durable on-disk registry snapshots.
+const DURABLE_STATE_SCHEMA_VERSION: &str = "1.0.0";
+
+fn push_len_prefixed(h: &mut Sha256, bytes: &[u8]) {
+    h.update((bytes.len() as u64).to_be_bytes());
+    h.update(bytes);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_state_root_sha256(
+    track: ExecutionTrack,
+    backbone_sha256: &str,
+    generation: u64,
+    active_persona: Option<EpistemicPersona>,
+    mounted: &BTreeMap<EpistemicPersona, EpistemicOverlay>,
+    provenance_log: &[BackTranslationProvenance],
+    knowledge_graph: &KnowledgeGraph,
+) -> String {
+    let mut h = Sha256::new();
+    push_len_prefixed(&mut h, REGISTRY_STATE_ROOT_DOMAIN);
+    push_len_prefixed(&mut h, track.as_str().as_bytes());
+    push_len_prefixed(&mut h, backbone_sha256.as_bytes());
+    h.update(generation.to_be_bytes());
+    match active_persona {
+        Some(p) => {
+            h.update([1u8]);
+            push_len_prefixed(&mut h, p.as_str().as_bytes());
+        }
+        None => h.update([0u8]),
+    }
+
+    h.update((mounted.len() as u64).to_be_bytes());
+    for (persona, overlay) in mounted {
+        push_len_prefixed(&mut h, persona.as_str().as_bytes());
+        push_len_prefixed(&mut h, overlay.overlay_id.as_bytes());
+        push_len_prefixed(&mut h, overlay.plebank_header.header_sha256.as_bytes());
+        h.update((overlay.bitdelta_slices.len() as u64).to_be_bytes());
+        for slice in &overlay.bitdelta_slices {
+            push_len_prefixed(&mut h, slice.content_sha256().as_bytes());
+        }
+    }
+
+    h.update((provenance_log.len() as u64).to_be_bytes());
+    for p in provenance_log {
+        push_len_prefixed(&mut h, p.overlay_id.as_bytes());
+        push_len_prefixed(&mut h, p.persona.as_str().as_bytes());
+        push_len_prefixed(&mut h, p.source_digest_sha256.as_bytes());
+        push_len_prefixed(&mut h, p.forward_digest_sha256.as_bytes());
+        push_len_prefixed(&mut h, p.back_translated_digest_sha256.as_bytes());
+        let l2 = if p.round_trip_l2_error == 0.0 {
+            0.0f64
+        } else {
+            p.round_trip_l2_error
+        };
+        h.update(l2.to_bits().to_be_bytes());
+        h.update(p.sequence_number.to_be_bytes());
+    }
+
+    push_len_prefixed(&mut h, knowledge_graph.state_digest_sha256().as_bytes());
+    hex::encode(h.finalize())
+}
+
+fn atomic_write_durable_json(
+    path: &Path,
+    state: &DurableRegistryState,
+) -> Result<(), WitnessError> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("registry-state.json");
+    let tmp_name = format!(
+        ".{file_name}.tmp.{}.{}",
+        std::process::id(),
+        state.generation
+    );
+    let tmp_path = parent.join(tmp_name);
+    let encoded = serde_json::to_vec_pretty(state)?;
+
+    let write_result = (|| -> Result<(), WitnessError> {
+        let mut tmp_file = File::create(&tmp_path)?;
+        tmp_file.write_all(&encoded)?;
+        tmp_file.sync_all()?;
+        drop(tmp_file);
+        fs::rename(&tmp_path, path)?;
+        if let Ok(dir) = File::open(parent) {
+            dir.sync_all()?;
+        }
+        Ok(())
+    })();
+
+    if write_result.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_result
+}
 
 /// Inclusive lower layer index of the frozen shared routed MoE expert spine (`L16..=39`).
 pub const SHARED_MOE_EXPERT_START_LAYER: usize = 16;
@@ -344,14 +449,16 @@ impl EpistemicOverlay {
 }
 
 /// Deterministic point-in-time snapshot of [`EpistemicBitDeltaRegistry`] supporting bit-exact
-/// mid-session rollback.
+/// mid-session rollback verified by `state_root_sha256`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EpistemicRegistrySnapshot {
     pub snapshot_id: u64,
     pub generation: u64,
+    pub state_root_sha256: String,
     pub active_persona: Option<EpistemicPersona>,
     mounted: BTreeMap<EpistemicPersona, EpistemicOverlay>,
     provenance_log: Vec<BackTranslationProvenance>,
+    knowledge_graph: KnowledgeGraph,
 }
 
 impl EpistemicRegistrySnapshot {
@@ -362,10 +469,302 @@ impl EpistemicRegistrySnapshot {
     pub fn provenance_len(&self) -> usize {
         self.provenance_log.len()
     }
+
+    pub fn knowledge_len(&self) -> usize {
+        self.knowledge_graph.len()
+    }
 }
 
-/// Hot-loadable registry managing epistemic 1-bit `BitDelta` + `.plebank` overlays over a
-/// single frozen shared MoE backbone (`L16..=39`, `0 GiB` duplicate expert RAM).
+/// Durable on-disk representation of committed registry state persisted via atomic temp-write +
+/// `fsync` + `rename` + parent-dir `fsync`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DurableRegistryState {
+    pub schema_version: String,
+    pub track: ExecutionTrack,
+    pub backbone_sha256: String,
+    pub generation: u64,
+    pub state_root_sha256: String,
+    pub active_persona: Option<EpistemicPersona>,
+    pub mounted: BTreeMap<EpistemicPersona, EpistemicOverlay>,
+    pub provenance_log: Vec<BackTranslationProvenance>,
+    pub knowledge_graph: KnowledgeGraph,
+}
+
+/// Receipt emitted upon successful two-phase atomic commit (`R_t -> R_{t+1}`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CommitReceipt {
+    pub pre_commit_snapshot_id: u64,
+    pub prev_state_root_sha256: String,
+    pub new_state_root_sha256: String,
+    pub generation: u64,
+    pub admitted_knowledge_ids: Vec<String>,
+    pub mounted_personas: Vec<EpistemicPersona>,
+    pub k0_reports: Vec<K0VerificationReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub durable_path: Option<PathBuf>,
+}
+
+/// Receipt emitted upon verified atomic rollback to a prior snapshot `R_t`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RollbackReceipt {
+    pub snapshot_id: u64,
+    pub from_state_root_sha256: String,
+    pub restored_state_root_sha256: String,
+    pub generation: u64,
+    pub exact_root_verified: bool,
+}
+
+/// Receipt emitted upon retracting a belief and its transitive dependents.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetractionReceipt {
+    pub root_object_id: String,
+    pub retracted_object_ids: Vec<String>,
+    pub prev_state_root_sha256: String,
+    pub new_state_root_sha256: String,
+    pub generation: u64,
+}
+
+#[derive(Debug, Clone)]
+struct StagedKnowledge {
+    object: KnowledgeObject,
+    matrix: Vec<f32>,
+    rows: usize,
+    cols: usize,
+    format: QuantizationFormat,
+    bf16_reference: Option<Vec<f32>>,
+}
+
+/// Atomic two-phase transaction over [`EpistemicBitDeltaRegistry`].
+///
+/// Staged knowledge objects and epistemic overlays are verified completely in Phase 1 against
+/// an independent [`K0Verifier`] and [`TypedTenGateCertificate`] on a shadow state before any
+/// durable write or in-memory state swap occurs. Dropping without committing aborts with zero
+/// side effects.
+#[derive(Debug)]
+pub struct RegistryTransaction<'a> {
+    registry: &'a mut EpistemicBitDeltaRegistry,
+    base_state_root_sha256: String,
+    staged_knowledge: Vec<StagedKnowledge>,
+    staged_overlays: Vec<EpistemicOverlay>,
+}
+
+impl<'a> RegistryTransaction<'a> {
+    #[inline]
+    pub fn base_state_root_sha256(&self) -> &str {
+        &self.base_state_root_sha256
+    }
+
+    #[inline]
+    pub fn staged_knowledge_count(&self) -> usize {
+        self.staged_knowledge.len()
+    }
+
+    #[inline]
+    pub fn staged_overlay_count(&self) -> usize {
+        self.staged_overlays.len()
+    }
+
+    /// Stage a typed [`KnowledgeObject`] with its pre-eval [`DegeneracyGate`] tensor sample.
+    pub fn stage_knowledge(
+        &mut self,
+        object: KnowledgeObject,
+        matrix: Vec<f32>,
+        rows: usize,
+        cols: usize,
+        format: QuantizationFormat,
+        bf16_reference: Option<Vec<f32>>,
+    ) -> &mut Self {
+        self.staged_knowledge.push(StagedKnowledge {
+            object,
+            matrix,
+            rows,
+            cols,
+            format,
+            bf16_reference,
+        });
+        self
+    }
+
+    /// Stage an [`EpistemicOverlay`] for atomic hot-mounting in this transaction.
+    pub fn stage_overlay(&mut self, overlay: EpistemicOverlay) -> &mut Self {
+        self.staged_overlays.push(overlay);
+        self
+    }
+
+    /// Execute two-phase atomic commit verified by `verifier` (`K_0`) and `gates`.
+    ///
+    /// - **Phase 1 (Prepare & Verify):** Validates `ExecutionTrack`, all 10 mandatory gates,
+    ///   independent `K_0` verification of every staged [`KnowledgeObject`], overlay signatures,
+    ///   backbone match, `L16..=39` bounds, and dependency closure on a shadow clone. Computes
+    ///   canonical `state_root_sha256` (`alpha(R_{t+1}) = X_{t+1}`) and, if configured, performs
+    ///   atomic temp-write + `fsync` + `rename` + parent-dir `fsync`.
+    /// - **Phase 2 (Atomic Swap):** Captures a pre-commit snapshot for `rollback_to`, atomically
+    ///   swaps shadow state into the registry, and verifies `state_root_sha256` equality.
+    pub fn commit_with_k0<V: K0Verifier>(
+        self,
+        verifier: &V,
+        gates: &TypedTenGateCertificate,
+    ) -> Result<CommitReceipt, WitnessError> {
+        self.registry
+            .track
+            .require_adaptive("RegistryTransaction::commit_with_k0")?;
+        if self.staged_knowledge.is_empty() && self.staged_overlays.is_empty() {
+            return Err(WitnessError::TransactionFailed(
+                "cannot commit empty transaction (stage at least one knowledge object or overlay)"
+                    .into(),
+            ));
+        }
+
+        // Phase 1a: Enforce all 10 mandatory named gates fail-closed.
+        gates.verify_all_ten()?;
+
+        // Phase 1b: Independently verify every staged knowledge object through K_0.
+        let mut k0_reports = Vec::with_capacity(self.staged_knowledge.len());
+        for staged in &self.staged_knowledge {
+            let deg_in = DegeneracyCheckInput {
+                matrix: &staged.matrix,
+                rows: staged.rows,
+                cols: staged.cols,
+                format: staged.format,
+                bf16_reference: staged.bf16_reference.as_deref(),
+            };
+            let report = verifier.verify_knowledge_admission(&staged.object, gates, &deg_in)?;
+            k0_reports.push(report);
+        }
+
+        // Phase 1c: Apply all staged mutations onto an isolated shadow state.
+        let mut shadow_mounted = self.registry.mounted.clone();
+        let mut shadow_active = self.registry.active_persona;
+        let mut shadow_gen = self.registry.generation;
+        let mut shadow_prov = self.registry.provenance_log.clone();
+        let mut shadow_kg = self.registry.knowledge_graph.clone();
+
+        let mut admitted_knowledge_ids = Vec::with_capacity(self.staged_knowledge.len());
+        for staged in self.staged_knowledge {
+            let id = shadow_kg.admit(staged.object)?;
+            admitted_knowledge_ids.push(id);
+            shadow_gen = shadow_gen.saturating_add(1);
+        }
+
+        let mut mounted_personas = Vec::with_capacity(self.staged_overlays.len());
+        for overlay in self.staged_overlays {
+            validate_overlay_for_registry(
+                &overlay,
+                &self.registry.backbone_sha256,
+                self.registry.pinned_pubkey_hex.as_deref(),
+            )?;
+            let persona = overlay.persona;
+            let mut prov = overlay.provenance.clone();
+            prov.sequence_number = shadow_prov.len() as u64;
+            shadow_mounted.insert(persona, overlay);
+            shadow_active = Some(persona);
+            shadow_gen = shadow_gen.saturating_add(1);
+            shadow_prov.push(prov);
+            mounted_personas.push(persona);
+        }
+
+        let new_state_root_sha256 = compute_state_root_sha256(
+            self.registry.track,
+            &self.registry.backbone_sha256,
+            shadow_gen,
+            shadow_active,
+            &shadow_mounted,
+            &shadow_prov,
+            &shadow_kg,
+        );
+
+        // Phase 1d: Optional durable atomic persistence (write tmp -> fsync -> rename -> dir fsync)
+        // BEFORE mutating in-memory state.
+        let durable_path = self.registry.durable_state_path.clone();
+        if let Some(ref path) = durable_path {
+            let durable = DurableRegistryState {
+                schema_version: DURABLE_STATE_SCHEMA_VERSION.to_string(),
+                track: self.registry.track,
+                backbone_sha256: self.registry.backbone_sha256.clone(),
+                generation: shadow_gen,
+                state_root_sha256: new_state_root_sha256.clone(),
+                active_persona: shadow_active,
+                mounted: shadow_mounted.clone(),
+                provenance_log: shadow_prov.clone(),
+                knowledge_graph: shadow_kg.clone(),
+            };
+            atomic_write_durable_json(path, &durable)?;
+        }
+
+        // Phase 2: Capture pre-commit snapshot for verified rollback and atomically swap state.
+        let pre_snap = self.registry.snapshot();
+        self.registry.mounted = shadow_mounted;
+        self.registry.active_persona = shadow_active;
+        self.registry.generation = shadow_gen;
+        self.registry.provenance_log = shadow_prov;
+        self.registry.knowledge_graph = shadow_kg;
+
+        let committed_root = self.registry.state_root_sha256();
+        if committed_root != new_state_root_sha256 {
+            return Err(WitnessError::IntegrityMismatch {
+                field: "state_root_sha256",
+                expected: new_state_root_sha256,
+                actual: committed_root,
+            });
+        }
+
+        Ok(CommitReceipt {
+            pre_commit_snapshot_id: pre_snap.snapshot_id,
+            prev_state_root_sha256: self.base_state_root_sha256,
+            new_state_root_sha256: committed_root,
+            generation: self.registry.generation,
+            admitted_knowledge_ids,
+            mounted_personas,
+            k0_reports,
+            durable_path,
+        })
+    }
+}
+
+fn validate_overlay_for_registry(
+    overlay: &EpistemicOverlay,
+    backbone_sha256: &str,
+    pinned_pubkey_hex: Option<&str>,
+) -> Result<(), WitnessError> {
+    if overlay.overlay_id.trim().is_empty() {
+        return Err(WitnessError::InvalidField {
+            field: "overlay_id",
+            reason: "must be non-empty".into(),
+        });
+    }
+    overlay.plebank_header.verify_mldsa65(pinned_pubkey_hex)?;
+    if overlay.plebank_header.base_backbone_sha256 != backbone_sha256 {
+        return Err(WitnessError::IntegrityMismatch {
+            field: "base_backbone_sha256",
+            expected: backbone_sha256.to_string(),
+            actual: overlay.plebank_header.base_backbone_sha256.clone(),
+        });
+    }
+    if overlay.bitdelta_slices.is_empty() {
+        return Err(WitnessError::InvalidField {
+            field: "bitdelta_slices",
+            reason: "overlay must carry at least one BitDelta slice".into(),
+        });
+    }
+    for slice in &overlay.bitdelta_slices {
+        slice.validate()?;
+    }
+    overlay.provenance.validate()?;
+    if overlay.provenance.persona != overlay.persona {
+        return Err(WitnessError::InvalidField {
+            field: "provenance.persona",
+            reason: format!(
+                "provenance persona `{}` != overlay persona `{}`",
+                overlay.provenance.persona, overlay.persona
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Hot-loadable registry managing epistemic 1-bit `BitDelta` + `.plebank` overlays and the
+/// append-only [`KnowledgeGraph`] over a single frozen shared MoE backbone (`L16..=39`, `0 GiB`
+/// duplicate expert RAM).
 #[derive(Debug, Clone)]
 pub struct EpistemicBitDeltaRegistry {
     track: ExecutionTrack,
@@ -376,6 +775,9 @@ pub struct EpistemicBitDeltaRegistry {
     generation: u64,
     next_snapshot_id: u64,
     provenance_log: Vec<BackTranslationProvenance>,
+    knowledge_graph: KnowledgeGraph,
+    snapshots: BTreeMap<u64, EpistemicRegistrySnapshot>,
+    durable_state_path: Option<PathBuf>,
 }
 
 impl EpistemicBitDeltaRegistry {
@@ -394,6 +796,131 @@ impl EpistemicBitDeltaRegistry {
             generation: 0,
             next_snapshot_id: 1,
             provenance_log: Vec::new(),
+            knowledge_graph: KnowledgeGraph::new(),
+            snapshots: BTreeMap::new(),
+            durable_state_path: None,
+        })
+    }
+
+    /// Configure an optional durable state file persisted via atomic write + `fsync` + `rename`
+    /// on every committed transaction, retraction, or verified rollback.
+    pub fn with_durable_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.durable_state_path = Some(path.into());
+        self
+    }
+
+    pub fn set_durable_path(&mut self, path: Option<PathBuf>) {
+        self.durable_state_path = path;
+    }
+
+    #[inline]
+    pub fn durable_path(&self) -> Option<&Path> {
+        self.durable_state_path.as_deref()
+    }
+
+    /// Load and verify a durable registry snapshot written to disk.
+    pub fn load_durable_state(
+        path: impl AsRef<Path>,
+    ) -> Result<DurableRegistryState, WitnessError> {
+        let bytes = fs::read(path.as_ref())?;
+        let state: DurableRegistryState = serde_json::from_slice(&bytes)?;
+        let recomputed = compute_state_root_sha256(
+            state.track,
+            &state.backbone_sha256,
+            state.generation,
+            state.active_persona,
+            &state.mounted,
+            &state.provenance_log,
+            &state.knowledge_graph,
+        );
+        if state.state_root_sha256 != recomputed {
+            return Err(WitnessError::IntegrityMismatch {
+                field: "durable.state_root_sha256",
+                expected: recomputed,
+                actual: state.state_root_sha256,
+            });
+        }
+        Ok(state)
+    }
+
+    #[inline]
+    pub fn knowledge_graph(&self) -> &KnowledgeGraph {
+        &self.knowledge_graph
+    }
+
+    /// Canonical deterministic SHA-256 state root `alpha(R_t) = X_t` binding track, backbone,
+    /// generation, mounted overlays, provenance log, and the append-only [`KnowledgeGraph`].
+    pub fn state_root_sha256(&self) -> String {
+        compute_state_root_sha256(
+            self.track,
+            &self.backbone_sha256,
+            self.generation,
+            self.active_persona,
+            &self.mounted,
+            &self.provenance_log,
+            &self.knowledge_graph,
+        )
+    }
+
+    /// Begin an atomic two-phase [`RegistryTransaction`] (`R_t -> R_{t+1}`).
+    pub fn begin_tx(&mut self) -> RegistryTransaction<'_> {
+        let base_state_root_sha256 = self.state_root_sha256();
+        RegistryTransaction {
+            registry: self,
+            base_state_root_sha256,
+            staged_knowledge: Vec::new(),
+            staged_overlays: Vec::new(),
+        }
+    }
+
+    /// Non-dogmatic belief retraction inside the registry: preserves full append-only provenance
+    /// while retracting `object_id` and all transitively dependent beliefs, advancing
+    /// `state_root_sha256` atomically.
+    pub fn retract_knowledge(
+        &mut self,
+        object_id: &str,
+        contradiction_witness: ContradictionWitness,
+    ) -> Result<RetractionReceipt, WitnessError> {
+        self.track
+            .require_adaptive("EpistemicBitDeltaRegistry::retract_knowledge")?;
+        let prev_state_root_sha256 = self.state_root_sha256();
+        let mut shadow_kg = self.knowledge_graph.clone();
+        let retracted_object_ids = shadow_kg.retract(object_id, contradiction_witness)?;
+        let next_gen = self.generation.saturating_add(1);
+        let new_state_root_sha256 = compute_state_root_sha256(
+            self.track,
+            &self.backbone_sha256,
+            next_gen,
+            self.active_persona,
+            &self.mounted,
+            &self.provenance_log,
+            &shadow_kg,
+        );
+
+        if let Some(ref path) = self.durable_state_path {
+            let durable = DurableRegistryState {
+                schema_version: DURABLE_STATE_SCHEMA_VERSION.to_string(),
+                track: self.track,
+                backbone_sha256: self.backbone_sha256.clone(),
+                generation: next_gen,
+                state_root_sha256: new_state_root_sha256.clone(),
+                active_persona: self.active_persona,
+                mounted: self.mounted.clone(),
+                provenance_log: self.provenance_log.clone(),
+                knowledge_graph: shadow_kg.clone(),
+            };
+            atomic_write_durable_json(path, &durable)?;
+        }
+
+        self.knowledge_graph = shadow_kg;
+        self.generation = next_gen;
+
+        Ok(RetractionReceipt {
+            root_object_id: object_id.to_string(),
+            retracted_object_ids,
+            prev_state_root_sha256,
+            new_state_root_sha256,
+            generation: self.generation,
         })
     }
 
@@ -456,41 +983,11 @@ impl EpistemicBitDeltaRegistry {
     pub fn mount(&mut self, overlay: EpistemicOverlay) -> Result<(), WitnessError> {
         self.track
             .require_adaptive("EpistemicBitDeltaRegistry::mount")?;
-        if overlay.overlay_id.trim().is_empty() {
-            return Err(WitnessError::InvalidField {
-                field: "overlay_id",
-                reason: "must be non-empty".into(),
-            });
-        }
-        overlay
-            .plebank_header
-            .verify_mldsa65(self.pinned_pubkey_hex.as_deref())?;
-        if overlay.plebank_header.base_backbone_sha256 != self.backbone_sha256 {
-            return Err(WitnessError::IntegrityMismatch {
-                field: "base_backbone_sha256",
-                expected: self.backbone_sha256.clone(),
-                actual: overlay.plebank_header.base_backbone_sha256.clone(),
-            });
-        }
-        if overlay.bitdelta_slices.is_empty() {
-            return Err(WitnessError::InvalidField {
-                field: "bitdelta_slices",
-                reason: "overlay must carry at least one BitDelta slice".into(),
-            });
-        }
-        for slice in &overlay.bitdelta_slices {
-            slice.validate()?;
-        }
-        overlay.provenance.validate()?;
-        if overlay.provenance.persona != overlay.persona {
-            return Err(WitnessError::InvalidField {
-                field: "provenance.persona",
-                reason: format!(
-                    "provenance persona `{}` != overlay persona `{}`",
-                    overlay.provenance.persona, overlay.persona
-                ),
-            });
-        }
+        validate_overlay_for_registry(
+            &overlay,
+            &self.backbone_sha256,
+            self.pinned_pubkey_hex.as_deref(),
+        )?;
 
         let persona = overlay.persona;
         let mut prov = overlay.provenance.clone();
@@ -550,20 +1047,26 @@ impl EpistemicBitDeltaRegistry {
         Ok(())
     }
 
-    /// Capture a deterministic snapshot of mounted overlays, active persona, and provenance log.
+    /// Capture a deterministic snapshot of mounted overlays, active persona, provenance log,
+    /// and [`KnowledgeGraph`], storing it internally for [`Self::rollback_to`].
     pub fn snapshot(&mut self) -> EpistemicRegistrySnapshot {
         let snapshot_id = self.next_snapshot_id;
         self.next_snapshot_id = self.next_snapshot_id.saturating_add(1);
-        EpistemicRegistrySnapshot {
+        let snap = EpistemicRegistrySnapshot {
             snapshot_id,
             generation: self.generation,
+            state_root_sha256: self.state_root_sha256(),
             active_persona: self.active_persona,
             mounted: self.mounted.clone(),
             provenance_log: self.provenance_log.clone(),
-        }
+            knowledge_graph: self.knowledge_graph.clone(),
+        };
+        self.snapshots.insert(snapshot_id, snap.clone());
+        snap
     }
 
-    /// Roll back deterministically to a previously captured [`EpistemicRegistrySnapshot`].
+    /// Roll back deterministically to a previously captured [`EpistemicRegistrySnapshot`],
+    /// verifying exact `state_root_sha256` equality with the captured safe state.
     pub fn rollback(&mut self, snapshot: &EpistemicRegistrySnapshot) -> Result<(), WitnessError> {
         if snapshot.snapshot_id == 0 || snapshot.snapshot_id >= self.next_snapshot_id {
             return Err(WitnessError::Rollback(format!(
@@ -571,11 +1074,79 @@ impl EpistemicBitDeltaRegistry {
                 snapshot.snapshot_id
             )));
         }
+        let expected_root = compute_state_root_sha256(
+            self.track,
+            &self.backbone_sha256,
+            snapshot.generation,
+            snapshot.active_persona,
+            &snapshot.mounted,
+            &snapshot.provenance_log,
+            &snapshot.knowledge_graph,
+        );
+        if expected_root != snapshot.state_root_sha256 {
+            return Err(WitnessError::IntegrityMismatch {
+                field: "snapshot.state_root_sha256",
+                expected: snapshot.state_root_sha256.clone(),
+                actual: expected_root,
+            });
+        }
+
+        if let Some(ref path) = self.durable_state_path {
+            let durable = DurableRegistryState {
+                schema_version: DURABLE_STATE_SCHEMA_VERSION.to_string(),
+                track: self.track,
+                backbone_sha256: self.backbone_sha256.clone(),
+                generation: snapshot.generation,
+                state_root_sha256: snapshot.state_root_sha256.clone(),
+                active_persona: snapshot.active_persona,
+                mounted: snapshot.mounted.clone(),
+                provenance_log: snapshot.provenance_log.clone(),
+                knowledge_graph: snapshot.knowledge_graph.clone(),
+            };
+            atomic_write_durable_json(path, &durable)?;
+        }
+
         self.mounted = snapshot.mounted.clone();
         self.active_persona = snapshot.active_persona;
         self.generation = snapshot.generation;
         self.provenance_log = snapshot.provenance_log.clone();
+        self.knowledge_graph = snapshot.knowledge_graph.clone();
+
+        let actual_root = self.state_root_sha256();
+        if actual_root != snapshot.state_root_sha256 {
+            return Err(WitnessError::IntegrityMismatch {
+                field: "rollback.state_root_sha256",
+                expected: snapshot.state_root_sha256.clone(),
+                actual: actual_root,
+            });
+        }
         Ok(())
+    }
+
+    /// Execute verified atomic rollback by `snapshot_id`, checking exact `state_root_sha256`
+    /// equality with the prior safe state and atomically updating durable storage if configured.
+    pub fn rollback_to(&mut self, snapshot_id: u64) -> Result<RollbackReceipt, WitnessError> {
+        let snap =
+            self.snapshots.get(&snapshot_id).cloned().ok_or_else(|| {
+                WitnessError::Rollback(format!("unknown snapshot_id {snapshot_id}"))
+            })?;
+        let from_state_root_sha256 = self.state_root_sha256();
+        self.rollback(&snap)?;
+        let restored_state_root_sha256 = self.state_root_sha256();
+        if restored_state_root_sha256 != snap.state_root_sha256 {
+            return Err(WitnessError::IntegrityMismatch {
+                field: "rollback_to.state_root_sha256",
+                expected: snap.state_root_sha256,
+                actual: restored_state_root_sha256,
+            });
+        }
+        Ok(RollbackReceipt {
+            snapshot_id,
+            from_state_root_sha256,
+            restored_state_root_sha256,
+            generation: self.generation,
+            exact_root_verified: true,
+        })
     }
 
     /// Evaluate `y_base + BitDelta(x)` for `(layer_idx, module_name)` under the active persona.
@@ -752,5 +1323,110 @@ mod tests {
             err,
             WitnessError::LayerOutOfRange { layer_idx: 15, .. }
         ));
+    }
+
+    #[test]
+    fn atomic_tx_commit_durable_persistence_and_verified_rollback_to() {
+        use crate::{
+            encode_exact_with_witness, mldsa65_verifying_key_hex_from_seed, Assumptions,
+            DegeneracyGate, EpistemicStatus, GateCertificate, LogicalInstitution, Proposition,
+            ProvenanceReceipt, RootKernelPin, StrictK0Verifier, WitnessPayload,
+        };
+
+        let seed = [0x61u8; 32];
+        let pubkey = mldsa65_verifying_key_hex_from_seed(&seed);
+        let verifier = StrictK0Verifier::new(
+            RootKernelPin::canonical(),
+            pubkey.clone(),
+            DegeneracyGate::default(),
+        )
+        .unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("registry_tx_state.json");
+        let mut reg =
+            EpistemicBitDeltaRegistry::new(ExecutionTrack::AdaptiveZen8, BACKBONE, Some(pubkey))
+                .unwrap()
+                .with_durable_path(state_path.clone());
+
+        let r0 = reg.state_root_sha256();
+        let (proj, wit) = encode_exact_with_witness(b"registry-tx-knowledge-payload");
+        let mut obj = KnowledgeObject::new(
+            Proposition {
+                claim_id: "tx-claim-1".into(),
+                statement: "Registry transactional knowledge admission".into(),
+                formal_expr: "Admissible(R_t, R_{t+1})".into(),
+                payload_sha256: wit.payload_sha256.clone(),
+            },
+            Assumptions::default(),
+            WitnessPayload::ExactFiber {
+                projection: proj,
+                witness: wit,
+            },
+            ProvenanceReceipt {
+                author_id: "registry-unit-test".into(),
+                source_uri: "factory://hanzoai/engine".into(),
+                parent_commit_digests: vec![BACKBONE.into()],
+                created_epoch_s: 1_798_850_000,
+                nonce_hex: "cafe".into(),
+            },
+            LogicalInstitution {
+                institution_id: "lean4.14".into(),
+                signature_system: "CIC".into(),
+            },
+            RootKernelPin::canonical(),
+            EpistemicStatus::DeductivelyVerified,
+        )
+        .unwrap();
+        obj.sign_mldsa65(&seed).unwrap();
+
+        let g = |s: &str| GateCertificate::passed(&obj.object_id, s);
+        let gates = TypedTenGateCertificate {
+            g1_root_kernel_pin: g("g1"),
+            g2_witness_reconstruction: g("g2"),
+            g3_mldsa65_authenticity: g("g3"),
+            g4_track_isolation: g("g4"),
+            g5_degeneracy_gate: g("g5"),
+            g6_provenance_lineage: g("g6"),
+            g7_epistemic_consistency: g("g7"),
+            g8_shared_backbone_invariance: g("g8"),
+            g9_refinement_soundness: g("g9"),
+            g10_atomic_rollback_readiness: g("g10"),
+        };
+
+        let mat: Vec<f32> = (0..16 * 32)
+            .map(|i| {
+                let r = (i / 32) as f64;
+                let c = (i % 32) as f64;
+                ((std::f64::consts::PI * (r + 0.5) * (c + 0.5) / 32.0).cos() * 0.8
+                    + (r * 0.31 + c * 0.17).sin() * 0.2) as f32
+            })
+            .collect();
+        let overlay = build_overlay(EpistemicPersona::Coder, 24, 0x61);
+
+        let receipt = {
+            let mut tx = reg.begin_tx();
+            tx.stage_knowledge(
+                obj.clone(),
+                mat.clone(),
+                16,
+                32,
+                QuantizationFormat::Ptq1_0,
+                Some(mat),
+            );
+            tx.stage_overlay(overlay);
+            tx.commit_with_k0(&verifier, &gates).unwrap()
+        };
+        assert_eq!(receipt.prev_state_root_sha256, r0);
+        assert_ne!(receipt.new_state_root_sha256, r0);
+        assert_eq!(reg.state_root_sha256(), receipt.new_state_root_sha256);
+
+        let loaded = EpistemicBitDeltaRegistry::load_durable_state(&state_path).unwrap();
+        assert_eq!(loaded.state_root_sha256, receipt.new_state_root_sha256);
+
+        let rb = reg.rollback_to(receipt.pre_commit_snapshot_id).unwrap();
+        assert!(rb.exact_root_verified);
+        assert_eq!(rb.restored_state_root_sha256, r0);
+        assert_eq!(reg.state_root_sha256(), r0);
     }
 }
