@@ -29,3 +29,9 @@ scripts/__pycache__/
 
 /engine-upstream/
 target-router/
+
+# Local symlinks to LLM.md
+CLAUDE.md
+AGENTS.md
+GEMINI.md
+QWEN.md
