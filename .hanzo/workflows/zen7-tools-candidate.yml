@@ -77,20 +77,97 @@ env:
     }
 
 jobs:
-  build-linux-arm64-cuda:
-    name: zen7-tools-linux-arm64-cuda
+  unit-tests-linux-arm64:
+    name: zen7-tools-unit-tests
     runs-on: ["linux-arm64"]
-    timeout-minutes: 240
+    timeout-minutes: 90
     env:
-      CARGO_BUILD_JOBS: "2"
+      CARGO_BUILD_JOBS: "4"
       CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_OPT_LEVEL: "1"
+      CARGO_PROFILE_DEV_DEBUG: "0"
       RAYON_NUM_THREADS: "2"
       RUSTC_WRAPPER: ""
       CARGO_BUILD_RUSTC_WRAPPER: ""
       RUSTFLAGS: ""
+    steps:
+      - name: Checkout source via Factory archive (smart-HTTP 500/502 resilient)
+        env:
+          FACTORY_TOKEN: ${{ github.token }}
+          FACTORY_SERVER_URL: ${{ github.server_url }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          eval "$RETRY"
+          factory_url="${FACTORY_SERVER_URL:-https://factory.hanzo.ai}"
+          api="${GITHUB_API_URL:-${factory_url%/}/v1}"
+          tarball="${RUNNER_TEMP:-/tmp}/source-${SHA}.tar.gz"
+          rm -f "$tarball"
+          find . -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+          if retry "factory-archive" curl -q -fsSL --retry 2 --retry-delay 3 --retry-all-errors --connect-timeout 20 --max-time 90 \
+            -H "Authorization: token ${FACTORY_TOKEN}" \
+            "${api}/repos/${REPO}/archive/${SHA}.tar.gz" -o "$tarball"; then
+            tar -xzf "$tarball" --strip-components=1
+            rm -f "$tarball"
+          else
+            echo "::warning::Factory archive download failed; falling back to resilient git fetch"
+            rm -f "$tarball"
+            git init -q .
+            git config --local gc.auto 0
+            auth_b64=$(printf 'x-access-token:%s' "${FACTORY_TOKEN}" | base64 | tr -d '\n')
+            echo "::add-mask::${auth_b64}"
+            GIT_TERMINAL_PROMPT=0 retry "git-fetch-fallback" \
+              git -c "http.extraHeader=Authorization: Basic ${auth_b64}" \
+              -c protocol.version=2 fetch --no-tags --prune --depth=1 \
+              "https://git.hanzo.ai/${REPO}.git" "$SHA"
+            git checkout --detach --force FETCH_HEAD
+            unset auth_b64
+          fi
+          test -f Cargo.toml
+
+      - name: Fetch Nix-safe rust-toolchain (hanzoai/ci pinned)
+        run: |
+          set -euo pipefail
+          eval "$RETRY"
+          factory_ci="$(mktemp -d)"
+          git init -q "$factory_ci"
+          GIT_TERMINAL_PROMPT=0 retry "hanzoai/ci" \
+            git -C "$factory_ci" fetch -q --depth 1 https://git.hanzo.ai/hanzoai/ci.git "$CI_RUST_PIN"
+          git -C "$factory_ci" cat-file blob "$CI_RUST_PIN:bin/rust-toolchain" > "$RUNNER_TEMP/rust-toolchain"
+          echo "$CI_RUST_SHA256  $RUNNER_TEMP/rust-toolchain" | sha256sum -c -
+          rm -rf "$factory_ci"
+
+      - name: Run Zen 7 v3h engine unit tests (hybrid_prefix + zen7_qat + cuda-release fixtures)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/run-unit-tests.sh" <<'EOF'
+          set -euo pipefail
+          rustc -V
+          cargo -V
+          bash scripts/build-cuda-release-test.sh
+          cargo test --locked -p hanzo-engine --lib -- --test-threads=2 hybrid_prefix
+          cargo test --locked -p hanzo-engine --lib -- --test-threads=2 zen7_qat::tests
+          EOF
+          exec bash "$RUNNER_TEMP/rust-toolchain" "$RUST_VERSION" -- \
+            bash "$RUNNER_TEMP/run-unit-tests.sh"
+
+  build-linux-arm64-cuda:
+    name: zen7-tools-linux-arm64-cuda
+    runs-on: ["linux-arm64"]
+    timeout-minutes: 170
+    env:
+      CARGO_BUILD_JOBS: "4"
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_RELEASE_DEBUG: "0"
+      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      RAYON_NUM_THREADS: "4"
+      RUSTC_WRAPPER: ""
+      CARGO_BUILD_RUSTC_WRAPPER: ""
+      RUSTFLAGS: ""
       NVIDIA_VISIBLE_DEVICES: "void"
-      HANZO_CUDA_FATBIN: "1"
-      HANZO_CUDA_ARCHS: "80,86,89,90a,100a,103a,110,120a,121a"
       CUDA_COMPUTE_CAP: "80"
     steps:
       - name: Checkout source via Factory archive (smart-HTTP 500/502 resilient)
@@ -254,14 +331,13 @@ jobs:
           echo "LIBRARY_PATH=${CUDA_DIR}/lib64:${CUDA_DIR}/lib64/stubs:${LIBRARY_PATH:-}" >> "$GITHUB_ENV"
           echo "${CUDA_DIR}/bin" >> "$GITHUB_PATH"
 
-      - name: Run unit tests and build universal CUDA hanzo-engine, zen7-qat, and hanzo-nvfp4
+      - name: Build CUDA hanzo-engine, zen7-qat, and hanzo-nvfp4
         shell: bash
         run: |
           set -euo pipefail
           cat > "$RUNNER_TEMP/build-zen7-tools.sh" <<'EOF'
           set -euo pipefail
           ARCH="arm64"
-          TARGET_DIR="target-cuda-universal"
           mkdir -p dist
 
           echo "=== Tool versions ==="
@@ -269,28 +345,44 @@ jobs:
           cargo -V
           nvcc --version | tail -n 2
 
-          echo "=== 1. Unit tests: hybrid_prefix + zen7_qat::tests ==="
-          cargo test --locked -p hanzo-engine --lib -- hybrid_prefix
-          cargo test --locked -p hanzo-engine --lib -- zen7_qat::tests
+          if [[ "${GITHUB_REF:-}" == refs/tags/zen7-tools-* || "${GITHUB_REF:-}" == "refs/heads/main" ]]; then
+            TARGET_DIR="target-cuda-universal"
+            export HANZO_CUDA_FATBIN="1"
+            export HANZO_CUDA_ARCHS="80,86,89,90a,100a,103a,110,120a,121a"
+            export CUDA_COMPUTE_CAP="80"
+            echo "=== 1. Universal CUDA hanzo-engine (all 9 SMs + compute_80 PTX) ==="
+            bash scripts/build-cuda-release.sh --universal
+          else
+            # PR / candidate branch fast-path: native DGX Blackwell GB10 (sm_121a CUTLASS) + sm_80 PTX
+            # Cuts CUDA fatbin compile & link size by ~4.5x so CI finishes cleanly under the 180m runner cap.
+            TARGET_DIR="target-cuda-dgx"
+            export HANZO_CUDA_FATBIN="0"
+            export HANZO_CUDA_ARCHS="80,121a"
+            export CUDA_COMPUTE_CAP="80"
+            echo "=== 1. Candidate CUDA hanzo-engine (sm_80 + sm_121a native Blackwell GB10) ==="
+            cargo build --locked --release \
+              --target-dir "${TARGET_DIR}" \
+              --package hanzo-cli \
+              --bin hanzo-engine \
+              --features cuda
+            cuobjdump --list-elf "${TARGET_DIR}/release/hanzo-engine" | grep -qE "sm_121a?\.cubin|sm_121" \
+              || { echo "ERROR: sm_121 cubin missing from candidate hanzo-engine"; exit 1; }
+          fi
 
-          echo "=== 2. Universal CUDA hanzo-engine (verifies universal cubins + compute_80 PTX) ==="
-          bash scripts/build-cuda-release-test.sh
-          bash scripts/build-cuda-release.sh --universal
-
-          echo "=== 3. Universal CUDA zen7-qat (reuses target-cuda-universal compiled crates) ==="
+          echo "=== 2. CUDA zen7-qat (reuses ${TARGET_DIR} compiled crates) ==="
           cargo build --locked --release \
             --target-dir "${TARGET_DIR}" \
             --package hanzo-engine \
             --bin zen7-qat \
             --features cuda
 
-          echo "=== 4. Pure-Rust CPU streaming hanzo-nvfp4 quantizer ==="
+          echo "=== 3. Pure-Rust CPU streaming hanzo-nvfp4 quantizer ==="
           cargo build --locked --release \
             --target-dir "${TARGET_DIR}" \
             --package hanzo-quant \
             --bin hanzo-nvfp4
 
-          echo "=== 5. Patch NixOS ELF interpreter/RPATH -> standard FHS /lib/ld-linux-aarch64.so.1 for Ubuntu 24.04 ==="
+          echo "=== 4. Patch NixOS ELF interpreter/RPATH -> standard FHS /lib/ld-linux-aarch64.so.1 for Ubuntu 24.04 ==="
           PATCHELF_BIN="$(command -v patchelf || true)"
           if [ -z "$PATCHELF_BIN" ]; then
             pe_tar="${RUNNER_TEMP:-/tmp}/patchelf-${PATCHELF_VERSION}-aarch64.tar.gz"
