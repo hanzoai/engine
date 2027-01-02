@@ -1,0 +1,167 @@
+# Native CPU build fleet only. Compiles universal CUDA training, quantization, and serving
+# binaries (`hanzo-engine`, `zen7-qat`, `hanzo-nvfp4`) without claiming a GPU worker.
+name: Zen 7 Tools Candidates (CUDA + Metal)
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_darwin:
+        description: "Also build macOS Apple Silicon Metal binaries on [metal] runner when online"
+        required: false
+        default: false
+        type: boolean
+  push:
+    branches:
+      - main
+      - 'feat/zen7-*'
+      - 'fix/v3h-*'
+    paths:
+      - '.hanzo/workflows/zen7-tools-candidate.yml'
+      - 'scripts/*cuda-release*.sh'
+      - 'hanzo-engine/src/models/zen7*'
+      - 'hanzo-engine/src/models/quantized_qwen3_5_moe.rs'
+      - 'hanzo-quant/src/bin/nvfp4.rs'
+  pull_request:
+    branches: [main]
+    paths:
+      - '.hanzo/workflows/zen7-tools-candidate.yml'
+      - 'hanzo-engine/src/models/zen7*'
+      - 'hanzo-engine/src/models/quantized_qwen3_5_moe.rs'
+      - 'hanzo-quant/src/bin/nvfp4.rs'
+
+permissions:
+  contents: read
+
+jobs:
+  build-linux-arm64-cuda:
+    name: zen7-tools-linux-arm64-cuda
+    runs-on: ["linux-arm64"]
+    container: nvidia/cuda:13.0.3-cudnn-devel-ubuntu24.04
+    timeout-minutes: 240
+    env:
+      DEBIAN_FRONTEND: noninteractive
+      CARGO_BUILD_JOBS: "2"
+      CARGO_INCREMENTAL: "0"
+      RAYON_NUM_THREADS: "2"
+      RUSTFLAGS: ""
+      CUDA_HOME: /usr/local/cuda
+      NVIDIA_VISIBLE_DEVICES: "void"
+      HANZO_CUDA_FATBIN: "1"
+      HANZO_CUDA_ARCHS: "80,86,89,90a,100a,103a,110,120a,121a"
+      CUDA_COMPUTE_CAP: "80"
+    steps:
+      - name: Install build prerequisites
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            nodejs curl git ca-certificates cmake pkg-config libssl-dev \
+            build-essential python3 clang protobuf-compiler
+
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build universal hanzo-engine, zen7-qat, and hanzo-nvfp4 (shared target-cuda-universal)
+        shell: bash
+        env:
+          HANZO_ENGINE_COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          ARCH="arm64"
+          TARGET_DIR="target-cuda-universal"
+          mkdir -p dist
+
+          # 1. Universal CUDA hanzo-engine (verifies universal cubins + compute_80 PTX)
+          bash scripts/build-cuda-release-test.sh
+          bash scripts/build-cuda-release.sh --universal
+
+          # 2. Universal CUDA zen7-qat (reuses target-cuda-universal compiled crates)
+          cargo build --release \
+            --target-dir "${TARGET_DIR}" \
+            --package hanzo-engine \
+            --bin zen7-qat \
+            --features cuda
+          QAT_BIN="${TARGET_DIR}/release/zen7-qat"
+          test -f "${QAT_BIN}"
+          strip "${QAT_BIN}" || true
+          COPYFILE_DISABLE=1 tar -czf "dist/zen7-qat-linux-${ARCH}-cuda.tar.gz" \
+            -C "${TARGET_DIR}/release" zen7-qat
+          (cd dist && sha256sum "zen7-qat-linux-${ARCH}-cuda.tar.gz" > "zen7-qat-linux-${ARCH}-cuda.tar.gz.sha256")
+
+          # 3. Pure-Rust CPU streaming hanzo-nvfp4 quantizer
+          cargo build --release \
+            --target-dir "${TARGET_DIR}" \
+            --package hanzo-quant \
+            --bin hanzo-nvfp4
+          NVFP4_BIN="${TARGET_DIR}/release/hanzo-nvfp4"
+          test -f "${NVFP4_BIN}"
+          strip "${NVFP4_BIN}" || true
+          COPYFILE_DISABLE=1 tar -czf "dist/hanzo-nvfp4-linux-${ARCH}.tar.gz" \
+            -C "${TARGET_DIR}/release" hanzo-nvfp4
+          (cd dist && sha256sum "hanzo-nvfp4-linux-${ARCH}.tar.gz" > "hanzo-nvfp4-linux-${ARCH}.tar.gz.sha256")
+
+          # Verify all checksums and stamp exact git commit
+          cd dist
+          sha256sum -c "hanzo-engine-linux-${ARCH}-cuda.tar.gz.sha256"
+          sha256sum -c "zen7-qat-linux-${ARCH}-cuda.tar.gz.sha256"
+          sha256sum -c "hanzo-nvfp4-linux-${ARCH}.tar.gz.sha256"
+          git rev-parse HEAD > SOURCE_COMMIT
+          ls -lh
+
+      - uses: actions/upload-artifact@v3
+        with:
+          name: zen7-tools-linux-arm64-cuda-${{ github.sha }}
+          path: dist/
+          if-no-files-found: error
+
+  build-darwin-metal:
+    name: zen7-tools-darwin-arm64-metal
+    if: github.event_name == 'workflow_dispatch' && inputs.build_darwin == true
+    runs-on: [metal]
+    timeout-minutes: 180
+    env:
+      CARGO_ENCODED_RUSTFLAGS: ""
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build Metal hanzo-engine, zen7-qat, and hanzo-nvfp4 (darwin-arm64)
+        shell: bash
+        env:
+          HANZO_ENGINE_COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:$PATH"
+          TARGET="aarch64-apple-darwin"
+          rustup target add "${TARGET}"
+          mkdir -p dist
+
+          cargo build --release --package hanzo-cli --bin hanzo-engine \
+            --target "${TARGET}" --features metal,accelerate
+          cargo build --release --package hanzo-engine --bin zen7-qat \
+            --target "${TARGET}" --features metal,accelerate
+          cargo build --release --package hanzo-quant --bin hanzo-nvfp4 \
+            --target "${TARGET}"
+
+          for bin in hanzo-engine zen7-qat hanzo-nvfp4; do
+            SRC="target/${TARGET}/release/${bin}"
+            test -f "${SRC}"
+            strip "${SRC}" || true
+            if [ "${bin}" = "hanzo-nvfp4" ]; then
+              ASSET="${bin}-darwin-arm64.tar.gz"
+            else
+              ASSET="${bin}-darwin-arm64-metal.tar.gz"
+            fi
+            COPYFILE_DISABLE=1 tar -czf "dist/${ASSET}" -C "$(dirname "${SRC}")" "${bin}"
+            (cd dist && shasum -a 256 "${ASSET}" > "${ASSET}.sha256")
+          done
+
+          cd dist
+          shasum -a 256 -c *.sha256
+          git rev-parse HEAD > SOURCE_COMMIT
+          ls -lh
+
+      - uses: actions/upload-artifact@v3
+        with:
+          name: zen7-tools-darwin-arm64-metal-${{ github.sha }}
+          path: dist/
+          if-no-files-found: error
