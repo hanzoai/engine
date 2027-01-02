@@ -75,11 +75,18 @@ pub trait Scheduler: Send + Sync {
     fn add_seq(&mut self, seq: Sequence);
     /// This may do nothing. It depends on the implementation
     fn free_finished_sequence_groups(&mut self);
-    /// Get recurrent state pool indices of finished sequences for freeing.
-    /// Called before free_finished_sequence_groups to allow cleanup of hybrid cache slots.
+    /// Snapshot only. Release leases via reap_and_take_recurrent_indices().
     fn get_finished_recurrent_indices(&self) -> Vec<usize>;
 
-    /// Drain recurrent state pool indices released by preemptions since the last check.
+    /// Retire finished sequences and transfer their slots to the engine exactly once.
+    fn reap_and_take_recurrent_indices(&mut self) -> Vec<usize> {
+        let mut slots = self.get_finished_recurrent_indices();
+        self.free_finished_sequence_groups();
+        slots.extend(self.take_preempted_recurrent_indices());
+        slots
+    }
+
+    /// Drain recurrent indices detached by preemption or scheduler-side cleanup.
     fn take_preempted_recurrent_indices(&mut self) -> Vec<usize> {
         Vec::new()
     }

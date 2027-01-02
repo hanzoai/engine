@@ -169,8 +169,8 @@ pub struct PagedAttentionScheduler {
     /// Optional cap on concurrently active sequences matching bounded hybrid recurrent-state
     /// pool capacity (`None` uses `config.max_num_seqs` directly).
     max_recurrent_slots: Option<usize>,
-    /// Recurrent state pool slots released by preemptions since the last drain.
-    preempted_recurrent_indices: Vec<usize>,
+    /// Detached leases awaiting engine reclamation, including terminal and preempted owners.
+    retired_recurrent_indices: Vec<usize>,
     /// Short-prompt tokens admitted ahead of an in-progress or waiting long prompt
     /// since the last long prefill chunk ran. Bounded by `prefill_chunk_size()` so
     /// bursts of short requests bypass long prefills without starving them.
@@ -210,7 +210,7 @@ impl PagedAttentionScheduler {
             last_scheduled: None,
             last_step_recorded: false,
             max_recurrent_slots: None,
-            preempted_recurrent_indices: Vec::new(),
+            retired_recurrent_indices: Vec::new(),
             short_prefill_tokens_since_long: 0,
             prefill_chunk_size_override: None,
             admission_hold: None,
@@ -248,7 +248,7 @@ impl PagedAttentionScheduler {
     }
 
     pub fn take_preempted_recurrent_indices(&mut self) -> Vec<usize> {
-        std::mem::take(&mut self.preempted_recurrent_indices)
+        std::mem::take(&mut self.retired_recurrent_indices)
     }
 
     pub fn requeue_prefill_ids(&mut self, seq_ids: &[usize]) {
@@ -423,7 +423,9 @@ impl PagedAttentionScheduler {
                     "Prompt length ({num_tokens} tokens, {num_required_blocks} KV blocks) exceeds total KV cache capacity ({usable_tokens} tokens, {num_usable_blocks} blocks). Shorten the prompt or increase `--max-seq-len` / KV cache capacity."
                 );
                 {
-                    let g = get_mut_arcmutex!(seq);
+                    let mut g = get_mut_arcmutex!(seq);
+                    self.retired_recurrent_indices
+                        .extend(g.take_recurrent_state_idx());
                     let _ = g
                         .responder()
                         .try_send(crate::response::Response::ValidationError(msg.into()));
@@ -447,7 +449,9 @@ impl PagedAttentionScheduler {
         self.admission_hold = None;
         while let Some(seq) = self.waiting.pop_front() {
             let seq_id = {
-                let g = get_mut_arcmutex!(seq);
+                let mut g = get_mut_arcmutex!(seq);
+                self.retired_recurrent_indices
+                    .extend(g.take_recurrent_state_idx());
                 let _ = g
                     .responder()
                     .try_send(crate::response::Response::InternalError(
@@ -835,12 +839,7 @@ impl PagedAttentionScheduler {
         {
             self.cancel_waiting();
             self.prefilling.iter().for_each(|seq| {
-                let mut seq_guard = get_mut_arcmutex!(seq);
-                if let Some(slot) = seq_guard.recurrent_state_idx() {
-                    seq_guard.set_recurrent_state_idx(None);
-                    self.preempted_recurrent_indices.push(slot);
-                }
-                seq_guard.set_state(SequenceState::Done(StopReason::Canceled));
+                get_mut_arcmutex!(seq).set_state(SequenceState::Done(StopReason::Canceled));
             });
             self.terminate_flag.store(false, Ordering::SeqCst);
             self.free_finished_sequence_groups();
@@ -1067,37 +1066,27 @@ impl PagedAttentionScheduler {
     }
 
     pub fn free_finished_sequence_groups(&mut self) {
-        // Collect finished sequence info before modifying `self.running` / `self.prefilling`.
-        // Only a sequence that finished normally (`Done`) is known to have written its KV; an
-        // errored, aborted or ignored one may hold blocks no forward ever filled. For a sequence
-        // canceled mid-prefill, only tokens up to `prefill_chunk_offset()` were written.
+        // Detach at removal: schedule() can reap before the outer engine scans for slots.
         let mut finished: Vec<(HashInputs, bool, usize)> = Vec::new();
-        for seq in self.running.iter() {
-            let seq_guard = get_mut_arcmutex!(seq);
-            if seq_guard.is_finished_paged_attn() {
-                let done = matches!(seq_guard.getstate(), SequenceState::Done(_));
-                let written = kv_written_for_seq(&seq_guard, false, false);
-                finished.push((HashInputs::of(&seq_guard), done, written));
-            }
+        let retired = &mut self.retired_recurrent_indices;
+        for (queue, prefilling) in [(&mut self.running, false), (&mut self.prefilling, true)] {
+            queue.retain(|seq| {
+                let mut guard = get_mut_arcmutex!(seq);
+                if !guard.is_finished_paged_attn() {
+                    if guard.recurrent_state_idx().is_none() || !guard.responder_closed() {
+                        return true;
+                    }
+                    // No consumer remains, including a timed-out HTTP client.
+                    guard.set_state(SequenceState::FinishedAborted);
+                }
+                retired.extend(guard.take_recurrent_state_idx());
+                // A one-token completion can finish in its admission step, before admitted clears.
+                let done = matches!(guard.getstate(), SequenceState::Done(_));
+                let written = kv_written_for_seq(&guard, prefilling, false);
+                finished.push((HashInputs::of(&guard), done, written));
+                false
+            });
         }
-        for seq in self.prefilling.iter() {
-            let seq_guard = get_mut_arcmutex!(seq);
-            if seq_guard.is_finished_paged_attn() {
-                let done = matches!(seq_guard.getstate(), SequenceState::Done(_));
-                // Do NOT gate on `self.admitted`: a single-token (`max_len = 1`) request
-                // finishes in the same step it was admitted, after `forward()` + `add_token()`
-                // have set `prefill_started = true` and `prefill_chunk_offset = prompt_len`.
-                // A request canceled before any forward has `prefill_started = false` => 0.
-                let written = kv_written_for_seq(&seq_guard, true, false);
-                finished.push((HashInputs::of(&seq_guard), done, written));
-            }
-        }
-
-        // Remove finished sequences from running and prefilling
-        self.running
-            .retain(|seq| !get_mut_arcmutex!(seq).is_finished_paged_attn());
-        self.prefilling
-            .retain(|seq| !get_mut_arcmutex!(seq).is_finished_paged_attn());
 
         // Cache and free blocks for finished sequences
         if self.prefix_caching_enabled {
@@ -1131,12 +1120,18 @@ impl PagedAttentionScheduler {
     fn _preempt(&mut self, seq: Arc<Mutex<Sequence>>, is_prefilling: bool) {
         let (inputs, written) = {
             let mut seq_guard = get_mut_arcmutex!(seq);
-            // Don't resurrect sequences that are already in a terminal state
-            if seq_guard.is_finished_paged_attn() {
-                return;
-            }
+            // A terminal owner already popped by the caller cannot be reaped later.
+            self.retired_recurrent_indices
+                .extend(seq_guard.take_recurrent_state_idx());
             let seq_id = *seq_guard.id();
             let was_admitted = self.admitted.remove(&seq_id);
+            if seq_guard.is_finished_paged_attn() {
+                drop(seq_guard);
+                self.seq_block_hashes.remove(&seq_id);
+                self.waiting_counts.remove(&seq_id);
+                get_mut_arcmutex!(self.kv_cache_manager).free(seq_id);
+                return;
+            }
             // A sequence admitted this pass never ran its forward, and a mid-prefill sequence
             // only wrote KV up to `prefill_chunk_offset()`. Cache only genuinely written blocks.
             let written = kv_written_for_seq(&seq_guard, is_prefilling, was_admitted);
@@ -1144,10 +1139,6 @@ impl PagedAttentionScheduler {
             seq_guard.set_prefix_cache_len(0);
             seq_guard.reset_prefill_progress();
             seq_guard.clear_staged_speculative_tokens();
-            if let Some(slot) = seq_guard.recurrent_state_idx() {
-                seq_guard.set_recurrent_state_idx(None);
-                self.preempted_recurrent_indices.push(slot);
-            }
             (HashInputs::of(&seq_guard), written)
         };
         let seq_id = inputs.id;
@@ -1227,6 +1218,10 @@ impl Scheduler for PagedAttentionScheduler {
             .filter(|seq| get_mut_arcmutex!(seq).is_finished_paged_attn())
             .filter_map(|seq| get_mut_arcmutex!(seq).recurrent_state_idx())
             .collect()
+    }
+    fn reap_and_take_recurrent_indices(&mut self) -> Vec<usize> {
+        self.free_finished_sequence_groups();
+        self.take_preempted_recurrent_indices()
     }
     fn take_preempted_recurrent_indices(&mut self) -> Vec<usize> {
         self.take_preempted_recurrent_indices()
@@ -2142,6 +2137,123 @@ mod continuous_batching_tests {
         assert_eq!(scheduled_ids(&sched.schedule(&log)), vec![1]);
         assert_eq!(sched.waiting_len(), 1);
         assert!(!sched.waiting_counts.contains_key(&2));
+    }
+
+    /// Alternate engine and scheduler cleanup while stale handles to every request survive.
+    #[test]
+    fn recurrent_lease_churn_drains_above_capacity() -> hanzo_ml::Result<()> {
+        use crate::kv_cache::{
+            HybridCache, HybridCacheConfig, HybridLayerType, RecurrentLayerConfig,
+        };
+        use hanzo_ml::{DType, Device};
+
+        let (tx, _rx) = channel::<Response>(1);
+        let log = logger();
+        for concurrency in [1usize, 2, 4, 8, 16] {
+            let mut sched = scheduler(concurrency, 64);
+            sched.set_terminate_flag(private_flag());
+            sched.set_prefix_caching_enabled_sync(true);
+            sched.set_max_recurrent_slots(Some(4));
+            let cfg = HybridCacheConfig::uniform(
+                vec![HybridLayerType::Recurrent; 2],
+                64,
+                RecurrentLayerConfig {
+                    conv_dim: 2,
+                    conv_width: 2,
+                    state_dims: vec![1, 2, 2],
+                    conv_dtype: DType::F32,
+                    state_dtype: DType::F32,
+                },
+            );
+            let mut cache = HybridCache::new(cfg, &Device::Cpu)?;
+            cache.set_max_recurrent_slots(Some(4));
+            let mut submitted = 0;
+            let mut completed = 0;
+            let mut prefix_hits = 0;
+            for tick in 0..=1000 {
+                while submitted < 1000 && submitted - completed < concurrency {
+                    let mut seq = waiting_seq(submitted, BLOCK_SIZE + 1, &tx);
+                    if submitted % 2 == 0 {
+                        seq.set_prefill_toks(vec![7; BLOCK_SIZE + 1]);
+                    }
+                    sched.add_seq(seq);
+                    submitted += 1;
+                }
+                let out = sched.schedule(&log);
+                cache.release_scheduler_slots(&sched.take_preempted_recurrent_indices());
+                let mut owned = HashSet::new();
+                assert!(!out.scheduled.is_empty(), "no progress at tick {tick}");
+                for seq in &out.scheduled {
+                    let mut g = get_mut_arcmutex!(seq);
+                    let slot = cache
+                        .allocate_seq()
+                        .expect("lease lost between scheduler ticks");
+                    assert!(owned.insert(slot));
+                    assert_eq!(cache.recurrent_offset(slot), Some(0));
+                    g.set_recurrent_state_idx(Some(slot));
+                    prefix_hits += usize::from(g.prefix_cache_len() > 0);
+                    g.set_prefill_started(true);
+                    g.set_prefill_chunk_offset(BLOCK_SIZE + 1);
+                    g.set_state(match *g.id() % 5 {
+                        0 => SequenceState::Done(StopReason::Eos),
+                        1 => SequenceState::Done(StopReason::Canceled),
+                        2 => SequenceState::FinishedAborted,
+                        3 => SequenceState::Error,
+                        _ => SequenceState::FinishedIgnored,
+                    });
+                }
+                if tick % 2 == 0 {
+                    sched.free_finished_sequence_groups();
+                }
+                let retired = sched.reap_and_take_recurrent_indices();
+                assert_eq!(retired.len(), owned.len());
+                assert_eq!(retired.iter().copied().collect::<HashSet<_>>(), owned);
+                assert!(sched.reap_and_take_recurrent_indices().is_empty());
+                for seq in &out.scheduled {
+                    assert!(get_mut_arcmutex!(seq).recurrent_state_idx().is_none());
+                }
+                cache.release_scheduler_slots(&retired);
+                assert_eq!(cache.recurrent_in_use(), 0);
+                completed += retired.len();
+                if completed == 1000 {
+                    break;
+                }
+            }
+            assert_eq!(completed, 1000);
+            assert!(prefix_hits > 0);
+            assert_eq!((sched.running_len(), sched.waiting_len()), (0, 0));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn disconnected_and_late_terminal_preemption_release_exactly_once() {
+        let mut sched = scheduler(4, 32);
+        sched.set_terminate_flag(private_flag());
+        let log = logger();
+        let (tx, rx) = channel::<Response>(1);
+        for id in 0..3 {
+            sched.add_seq(waiting_seq(id, 2 * BLOCK_SIZE, &tx));
+        }
+        let out = sched.schedule(&log);
+        assert_eq!(out.scheduled.len(), 3);
+        for (slot, seq) in out.scheduled.iter().enumerate() {
+            get_mut_arcmutex!(seq).set_recurrent_state_idx(Some(slot));
+        }
+        // Preemption must retire a late terminal owner without resurrecting it.
+        get_mut_arcmutex!(out.scheduled[1]).set_state(SequenceState::Error);
+        sched.requeue_prefill_ids(&[0, 1]);
+        let mut retired = sched.take_preempted_recurrent_indices();
+        retired.sort_unstable();
+        assert_eq!(retired, vec![0, 1]);
+        assert_eq!(sched.waiting_len(), 1);
+        assert!(!get_mut_arcmutex!(sched.kv_cache_manager).has_request(1));
+        drop(rx);
+        sched.free_finished_sequence_groups();
+        assert_eq!(sched.take_preempted_recurrent_indices(), vec![2]);
+        assert!(sched.reap_and_take_recurrent_indices().is_empty());
+        assert_eq!(sched.running_len(), 0);
+        assert!(!get_mut_arcmutex!(sched.kv_cache_manager).has_request(2));
     }
 
     /// Stub recurrent-state pool with a fixed number of free slots.

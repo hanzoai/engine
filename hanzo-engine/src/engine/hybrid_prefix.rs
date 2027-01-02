@@ -58,7 +58,26 @@ where
     None
 }
 
+fn fail_hybrid_prompt(seq: &Sequence, message: &'static str) {
+    tracing::error!(seq_id = seq.id(), "{message}");
+    let _ = seq
+        .responder()
+        .try_send(crate::response::Response::InternalError(message.into()));
+    seq.record_error_terminal_trace();
+    seq.set_state(crate::sequence::SequenceState::Error);
+}
+
 impl Engine {
+    pub(super) fn release_recurrent_slots(&self, retired: &[usize]) {
+        if retired.is_empty() {
+            return;
+        }
+        let pipeline = get_mut_arcmutex!(self.pipeline);
+        if !pipeline.get_metadata().no_kv_cache && pipeline.has_hybrid_cache() {
+            pipeline.cache().hybrid().release_scheduler_slots(retired);
+        }
+    }
+
     /// Allocate hybrid recurrent-state slots on prompt admission, cleanly requeueing overflow
     /// prompts into `scheduler.waiting` if the pool is at capacity. Returns `false` if all
     /// scheduled prompts were deferred.
@@ -76,7 +95,11 @@ impl Engine {
         }
         let mut admitted = Vec::with_capacity(output.scheduled.len());
         let mut deferred_ids = Vec::new();
+        let mut deferred = Vec::new();
         let mut new_slot_cap = None;
+        let mut in_use = 0;
+        let no_other_owner = scheduler.running_len() == output.scheduled.len();
+        let stalled;
         {
             let pipeline = get_mut_arcmutex!(self.pipeline);
             let mut hybrid_cache = pipeline.cache().hybrid();
@@ -103,15 +126,44 @@ impl Engine {
                     } else {
                         deferred_ids.push(*seq_guard.id());
                         new_slot_cap = Some(hybrid_cache.effective_recurrent_capacity().max(1));
+                        in_use = hybrid_cache.recurrent_in_use();
                         drop(seq_guard);
+                        deferred.push(seq);
                     }
                 } else {
                     drop(seq_guard);
                     admitted.push(seq);
                 }
             }
+            stalled = hybrid_cache.stalled_without_owner(
+                no_other_owner && admitted.is_empty() && !deferred.is_empty(),
+                std::time::Instant::now(),
+            );
+            hybrid_cache.record_deferrals(deferred.len());
+            tracing::trace!(
+                admitted = admitted.len(),
+                deferred = deferred.len(),
+                active = hybrid_cache.recurrent_in_use(),
+                "Recurrent pool admission"
+            );
         }
         output.scheduled = admitted;
+        if stalled {
+            // Never steal externally owned leases to recover from a stall.
+            tracing::error!(
+                in_use,
+                cap = new_slot_cap,
+                "Recurrent admission timed out with no runnable owner"
+            );
+            for seq in &deferred {
+                fail_hybrid_prompt(
+                    &*get_mut_arcmutex!(seq),
+                    "Recurrent state pool unavailable with no runnable owner",
+                );
+            }
+            self.reap_finished_sequences(scheduler);
+            return false;
+        }
         if let Some(cap) = new_slot_cap {
             scheduler.set_max_recurrent_slots(Some(cap));
         }
@@ -120,6 +172,7 @@ impl Engine {
             if let Some(suppressed) = RECURRENT_POOL_WARN_LIMITER.check() {
                 tracing::warn!(
                     deferred = deferred_ids.len(),
+                    in_use,
                     cap,
                     suppressed,
                     "Recurrent state pool at capacity; requeueing excess prompt(s) cleanly to waiting queue"
@@ -127,6 +180,7 @@ impl Engine {
             } else {
                 tracing::debug!(
                     deferred = deferred_ids.len(),
+                    in_use,
                     cap,
                     "Recurrent state pool at capacity; requeueing excess prompt(s) cleanly to waiting queue"
                 );
@@ -144,6 +198,7 @@ impl Engine {
         output: &mut PagedAttentionSchedulerOutput,
     ) -> bool {
         let mut fallback_requeue_ids = Vec::new();
+        let mut reset_failed = false;
         {
             let pipeline = get_mut_arcmutex!(self.pipeline);
             if pipeline.has_hybrid_cache() {
@@ -162,10 +217,13 @@ impl Engine {
                         if let Some(slot_idx) = seq.recurrent_state_idx() {
                             if hybrid_cache.recurrent_offset(slot_idx) != Some(0) {
                                 if let Err(e) = hybrid_cache.reset_seq(slot_idx) {
-                                    tracing::warn!(
-                                        "Failed resetting recurrent state for re-prefilled sequence {}: {e}",
-                                        seq.id()
+                                    tracing::error!(%e, "Re-prefill recurrent reset failed");
+                                    fail_hybrid_prompt(
+                                        &seq,
+                                        "Failed to clear recurrent state for re-prefill",
                                     );
+                                    reset_failed = true;
+                                    continue;
                                 }
                             }
                         }
@@ -332,10 +390,13 @@ impl Engine {
                         } else if let Some(slot_idx) = seq.recurrent_state_idx() {
                             if hybrid_cache.recurrent_offset(slot_idx) != Some(0) {
                                 if let Err(e) = hybrid_cache.reset_seq(slot_idx) {
-                                    tracing::warn!(
-                                        "Failed resetting recurrent state for fallback sequence {}: {e}",
-                                        seq_id
+                                    tracing::error!(%e, "Fallback recurrent reset failed");
+                                    fail_hybrid_prompt(
+                                        &seq,
+                                        "Failed to clear recurrent state for fallback",
                                     );
+                                    reset_failed = true;
+                                    continue;
                                 }
                             }
                         }
@@ -347,26 +408,20 @@ impl Engine {
             }
         }
 
+        if reset_failed {
+            self.reap_finished_sequences(scheduler);
+            output
+                .scheduled
+                .retain(|s| !get_mut_arcmutex!(s).is_finished_paged_attn());
+        }
         if !fallback_requeue_ids.is_empty() {
             scheduler.requeue_prefill_ids(&fallback_requeue_ids);
-            let preempted_slots = scheduler.take_preempted_recurrent_indices();
-            if !preempted_slots.is_empty() {
-                let pipeline = get_mut_arcmutex!(self.pipeline);
-                if !pipeline.get_metadata().no_kv_cache && pipeline.has_hybrid_cache() {
-                    let mut hybrid_cache = pipeline.cache().hybrid();
-                    for idx in preempted_slots {
-                        hybrid_cache.free_seq(idx);
-                    }
-                }
-            }
+            self.release_recurrent_slots(&scheduler.take_preempted_recurrent_indices());
             output
                 .scheduled
                 .retain(|s| !fallback_requeue_ids.contains(get_mut_arcmutex!(s).id()));
-            if output.scheduled.is_empty() {
-                return false;
-            }
         }
-        true
+        !output.scheduled.is_empty()
     }
 
     /// Capture recurrent states at full-block boundaries so hybrid models can reuse recurrent
