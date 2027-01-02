@@ -77,9 +77,9 @@ env:
     }
 
 jobs:
-  unit-tests-linux-arm64:
+  unit-tests-linux-amd64:
     name: zen7-tools-unit-tests
-    runs-on: ["linux-arm64"]
+    runs-on: ["linux-amd64"]
     timeout-minutes: 90
     env:
       CARGO_BUILD_JOBS: "4"
