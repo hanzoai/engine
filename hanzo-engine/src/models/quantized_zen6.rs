@@ -47,6 +47,20 @@ use crate::utils::progress::{new_multi_progress, NiceProgressBar};
 
 pub(crate) const ARCH: &str = "zen7";
 
+// Metal training hooks read back weights and reclaim temporary buffers on the
+// loading thread. Never run them concurrently, even under an explicit parallel override.
+fn parallel_load_allowed(training: bool, shared_hook: bool, metal: bool) -> bool {
+    !training || (shared_hook && !metal)
+}
+
+#[test]
+fn test_v3h_parallel_load_policy() {
+    assert!(!parallel_load_allowed(true, true, true));
+    assert!(!parallel_load_allowed(true, false, false));
+    assert!(parallel_load_allowed(true, true, false));
+    assert!(parallel_load_allowed(false, false, true));
+}
+
 /// One decoder layer: a mixing block (attention or gated delta-net) and the MoE, each behind its
 /// own hyper-connection branch, and on one layer the n-gram block in front of them.
 struct Layer {
@@ -1330,13 +1344,20 @@ impl ModelWeights {
         let t_layers = std::time::Instant::now();
         let loaded_count = end_layer - start_layer + 1;
         // Propagate any active `Send + Sync` training hook (`projection::scope_shared`) into
-        // rayon worker threads so parallel safetensors layer loading works identically during
-        // both inference/teacher-capture AND `zen7-qat` training on CUDA, Metal, and CPU.
+        // rayon workers on supported training backends. Serialize the whole load if
+        // even one mapped layer can run the training hook on Metal.
         let shared_hook = hanzo_quant::projection::active_shared_hook();
         let any_cuda = (start_layer..=end_layer).any(|i| {
             mapper.device_for(i, false).unwrap_or(&device).is_cuda()
         });
-        let allow_parallel = (!hanzo_quant::projection::training() || shared_hook.is_some())
+        let metal = device.is_metal()
+            || (start_layer..=end_layer)
+                .any(|i| mapper.device_for(i, false).unwrap_or(&device).is_metal());
+        let allow_parallel = parallel_load_allowed(
+            hanzo_quant::projection::training(),
+            shared_hook.is_some(),
+            metal,
+        )
             && !matches!(
                 std::env::var("HANZO_PARALLEL_LOAD").as_deref(),
                 Ok("0" | "false" | "FALSE" | "no" | "NO")

@@ -2062,7 +2062,7 @@ pub fn clamp_adapter_spectral_trust_region(
     base_spec_norms: &BTreeMap<String, f64>,
     max_rel_spec: f64,
 ) -> Result<usize> {
-    if max_rel_spec <= 0.0 || base_spec_norms.is_empty() {
+    if max_rel_spec <= 0.0 {
         return Ok(0);
     }
     let mut clamped = 0usize;
@@ -2070,12 +2070,7 @@ pub fn clamp_adapter_spectral_trust_region(
         if f.experts().is_some() {
             continue;
         }
-        let Some(&base_spec) = base_spec_norms.get(key) else {
-            continue;
-        };
-        if !base_spec.is_finite() || base_spec <= 0.0 {
-            continue;
-        }
+        let base_spec = require_dense_norm(base_spec_norms, key, "spectral")?;
         let scale = adapter.module_scale(f);
         let (sigma_1, _) = exact_lora_spectral_and_frob_2d(f.a.as_tensor(), f.b.as_tensor(), scale)?;
         let cap = max_rel_spec * base_spec;
@@ -2904,12 +2899,7 @@ pub fn clamp_adapter_trust_region(
             if routed_max_rel_frob <= 0.0 {
                 continue;
             }
-            let Some(expert_norms) = routed_base_norms.get(key) else {
-                continue;
-            };
-            if expert_norms.len() != num_experts {
-                continue;
-            }
+            let expert_norms = require_routed_norms(routed_base_norms, key, num_experts)?;
             let a = f.a.as_tensor();
             let b = f.b.as_tensor();
             // Batched per-expert exact ||scale * B_e A_e||_F^2 = scale^2 * tr((B_e^T B_e)(A_e A_e^T))
@@ -2925,9 +2915,6 @@ pub fn clamp_adapter_trust_region(
             let mut any_clamped = false;
             for e in 0..num_experts {
                 let base_frob = expert_norms[e];
-                if !base_frob.is_finite() || base_frob <= 0.0 {
-                    continue;
-                }
                 let delta_frob = scale * (tr_vec[e].max(0.0) as f64).sqrt();
                 let cap = routed_max_rel_frob * base_frob;
                 if delta_frob > cap && delta_frob.is_finite() {
@@ -2948,12 +2935,7 @@ pub fn clamp_adapter_trust_region(
         if max_rel_frob <= 0.0 {
             continue;
         }
-        let Some(&base_frob) = base_norms.get(key) else {
-            continue;
-        };
-        if !base_frob.is_finite() || base_frob <= 0.0 {
-            continue;
-        }
+        let base_frob = require_dense_norm(base_norms, key, "Frobenius")?;
         let a = f.a.as_tensor();
         let b = f.b.as_tensor();
         // Exact ||scale * B A||_F^2 = scale^2 * tr((B^T B)(A A^T))
@@ -6569,6 +6551,26 @@ pub fn run_qat_training_loop_with_head_chunk(
     )
 }
 
+fn require_dense_norm(norms: &BTreeMap<String, f64>, key: &str, kind: &str) -> Result<f64> {
+    norms
+        .get(key)
+        .copied()
+        .filter(|n| n.is_finite() && *n > 0.0)
+        .with_context(|| format!("missing or invalid {kind} base norm for {key}"))
+}
+
+fn require_routed_norms<'a>(
+    norms: &'a BTreeMap<String, Vec<f64>>,
+    key: &str,
+    count: usize,
+) -> Result<&'a [f64]> {
+    norms
+        .get(key)
+        .filter(|v| v.len() == count && v.iter().all(|n| n.is_finite() && *n > 0.0))
+        .map(Vec::as_slice)
+        .with_context(|| format!("missing or invalid routed Frobenius base norms for {key}"))
+}
+
 /// Unified QAT / SFT / GRPO-RLVR / recurrent-loop BPTT training loop supporting:
 /// - Standard Logit-KL + CE QAT (dense + routed-STE)
 /// - Full-model BF16 GRPO-RLVR (signed advantage PPO-clip + Schulman K3 KL)
@@ -6583,6 +6585,28 @@ pub fn run_qat_training_loop_with_extras(
     cfg: &QatLoopConfig,
     extras: &QatRunExtras<'_>,
 ) -> Result<QatRunMetrics> {
+    // Validate every enabled bound before a resume or optimizer step can mutate the adapter.
+    for cap in [cfg.max_rel_frob, cfg.routed_max_rel_frob, extras.unified.max_rel_spec] {
+        if !cap.is_finite() || cap < 0.0 {
+            bail!("trust-region caps must be finite and non-negative");
+        }
+    }
+    for (key, factors) in &adapter.modules {
+        if let Some(count) = factors.experts() {
+            if cfg.routed_max_rel_frob > 0.0 {
+                require_routed_norms(routed_base_norms, key, count)?;
+            }
+            continue;
+        }
+        if cfg.max_rel_frob > 0.0 {
+            require_dense_norm(base_norms, key, "Frobenius")?;
+        }
+        if extras.unified.max_rel_spec > 0.0 {
+            let norms = extras.base_spec_norms.context("missing spectral base norms")?;
+            require_dense_norm(norms, key, "spectral")?;
+        }
+    }
+
     struct ParamEntry {
         var: Var,
         is_routed: bool,
@@ -8434,7 +8458,7 @@ pub fn run_recover(args: &RecoverArgs) -> Result<()> {
         .with_linear_attn_in(args.linear_attn_in)
         .with_moe_gate(args.moe_gate)
         .with_module_filter(module_filter)
-        .with_base_norms(args.max_rel_frob > 0.0)
+        .with_base_norms(args.max_rel_frob > 0.0 || args.max_rel_spec > 0.0)
         .with_routed_base_norms(args.routed && effective_routed_max_rel_frob > 0.0)
         .with_routed_layers(routed_layers.clone())
         .with_routed_rank(args.routed_rank)
@@ -11439,6 +11463,7 @@ mod tests {
         let train = Training::new(spec, tiny_config().text().num_experts, dev.clone())
             .with_linear_attn_out(true)
             .with_base_norms(true)
+            .with_routed_base_norms(true)
             .with_routed_layers(Some(1..=2))
             .with_routed_rank(Some(2))
             .with_routed_alpha(Some(6.0))
@@ -11486,12 +11511,11 @@ mod tests {
             checkpoint: true,
             seed: 123,
         };
-        let empty_routed_norms = BTreeMap::new();
         let metrics = run_qat_training_loop(
             &student,
             &adapter,
             &base_norms,
-            &empty_routed_norms,
+            &train.routed_base_norms(),
             &cached,
             &loop_cfg,
         )?;
@@ -18563,6 +18587,16 @@ mod tests {
             modules: mods,
         };
         let mut base_spec = BTreeMap::new();
+        let empty = BTreeMap::new();
+        assert!(clamp_adapter_spectral_trust_region(&adapter, &base_spec, 0.2).is_err());
+        assert!(clamp_adapter_trust_region(&adapter, &base_spec, &empty, 0.2, 0.0).is_err());
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            base_spec.insert("layers.25.mlp.shared_expert.gate_proj".to_string(), bad);
+            assert!(clamp_adapter_spectral_trust_region(&adapter, &base_spec, 0.2).is_err());
+            assert!(clamp_adapter_trust_region(&adapter, &base_spec, &empty, 0.2, 0.0).is_err());
+            let invalid = BTreeMap::from([("bank".to_string(), vec![1.0, bad])]);
+            assert!(require_routed_norms(&invalid, "bank", 2).is_err());
+        }
         base_spec.insert("layers.25.mlp.shared_expert.gate_proj".to_string(), base_s1);
         let clamped = clamp_adapter_spectral_trust_region(&adapter, &base_spec, 0.20)?;
         assert_eq!(clamped, 1);

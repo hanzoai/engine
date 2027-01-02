@@ -658,6 +658,17 @@ pub struct Training {
     routed_base_norms: Arc<Mutex<BTreeMap<String, Vec<f64>>>>,
 }
 
+// Move each Metal weight once, before expanding BF16 to F32. Repeated scalar
+// readbacks inside power iteration otherwise drain Metal's temporary buffer pool.
+fn norm_weights(w: Tensor) -> Result<Tensor> {
+    let w = if w.device().is_metal() {
+        w.to_device(&Device::Cpu)?
+    } else {
+        w
+    };
+    w.to_dtype(DType::F32)
+}
+
 /// Fast deterministic power-iteration estimate of the top singular value `sigma_1(W)` of a
 /// 2D weight matrix `[out, in]` (`F32`), used for per-module spectral / operator-norm trust-region
 /// bounds (`sigma_1(Delta W) / sigma_1(W_base) <= max_rel_spec`).
@@ -666,7 +677,7 @@ pub fn estimate_spectral_norm_2d(w: &Tensor, iters: usize) -> Result<f64> {
     if out_dim == 0 || in_dim == 0 {
         return Ok(0.0);
     }
-    let w_f32 = w.detach().to_dtype(DType::F32)?;
+    let w_f32 = norm_weights(w.detach())?;
     let dev = w_f32.device();
     // Deterministic non-uniform initial vector (avoids accidental orthogonality to v_1).
     let init_v: Vec<f32> = (0..in_dim)
@@ -689,7 +700,7 @@ pub fn estimate_spectral_norm_2d(w: &Tensor, iters: usize) -> Result<f64> {
     for _ in 0..n_iters {
         let u_raw = w_f32.matmul(&v)?;
         let u_sq = u_raw.sqr()?.sum_all()?.to_scalar::<f32>()? as f64;
-        let u_norm = u_sq.max(0.0).sqrt();
+        let u_norm = u_sq.sqrt();
         if !u_norm.is_finite() || u_norm <= 1e-12 {
             return Ok(0.0);
         }
@@ -697,9 +708,9 @@ pub fn estimate_spectral_norm_2d(w: &Tensor, iters: usize) -> Result<f64> {
         let u = (&u_raw * (1.0 / u_norm))?;
         let v_raw = wt.matmul(&u)?;
         let v_sq = v_raw.sqr()?.sum_all()?.to_scalar::<f32>()? as f64;
-        let vn = v_sq.max(0.0).sqrt();
+        let vn = v_sq.sqrt();
         if !vn.is_finite() || vn <= 1e-12 {
-            break;
+            return Ok(0.0);
         }
         v = (&v_raw * (1.0 / vn))?;
     }
@@ -960,7 +971,7 @@ impl Training {
             match adapted {
                 Some((key, switch)) => {
                     if record_base_norms && !switch {
-                        if let Ok(w) = base.dequantize_w().and_then(|t| t.to_dtype(DType::F32)) {
+                        if let Ok(w) = base.dequantize_w().and_then(norm_weights) {
                             if let Ok(sq) = w.sqr().and_then(|t| t.sum_all()).and_then(|s| s.to_scalar::<f32>()) {
                                 let frob = (sq.max(0.0) as f64).sqrt();
                                 if frob.is_finite() && frob > 0.0 {
@@ -986,7 +997,7 @@ impl Training {
                             for e in 0..experts {
                                 let frob = base
                                     .dequantize_expert(e)
-                                    .and_then(|t| t.to_dtype(DType::F32))
+                                    .and_then(norm_weights)
                                     .and_then(|t| t.sqr())
                                     .and_then(|t| t.sum_all())
                                     .and_then(|s| s.to_scalar::<f32>())
@@ -994,7 +1005,7 @@ impl Training {
                                     .unwrap_or(0.0);
                                 norms.push(if frob.is_finite() { frob } else { 0.0 });
                             }
-                        } else if let Ok(w) = base.dequantize_w().and_then(|t| t.to_dtype(DType::F32)) {
+                        } else if let Ok(w) = base.dequantize_w().and_then(norm_weights) {
                             if let Ok(sq_vec) = w
                                 .sqr()
                                 .and_then(|t| t.sum(2))
