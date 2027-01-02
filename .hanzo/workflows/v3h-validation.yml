@@ -1,0 +1,31 @@
+name: Zen 7 v3h validation
+on:
+  push:
+    branches: ["fix/v3h-integrated"]
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: [linux-amd64]
+    timeout-minutes: 90
+    env:
+      CI_RUST_PIN: '70160a6990b52342b3e3675d8b3f3286f386c204'
+      CI_RUST_SHA256: '3efcd26cc5ad1d219c5348039ecf89df200790835d8854605b1fd198fd823d00'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify pinned Factory Rust toolchain
+        run: |
+          set -euo pipefail
+          forge="$(mktemp -d)"
+          git init -q "$forge"
+          git -C "$forge" fetch -q --depth 1 https://git.hanzo.ai/hanzoai/ci.git "$CI_RUST_PIN"
+          git -C "$forge" cat-file blob "$CI_RUST_PIN:bin/rust-toolchain" > "$RUNNER_TEMP/rust-toolchain"
+          echo "$CI_RUST_SHA256  $RUNNER_TEMP/rust-toolchain" | sha256sum -c -
+      - name: CPU regression tests
+        run: |
+          set -euo pipefail
+          test_crate() {
+            bash "$RUNNER_TEMP/rust-toolchain" 1.100.1 -- cargo test --locked "$@"
+          }
+          test_crate -p hanzo-engine --no-default-features --lib -- models::zen7_qat:: paged_attention::scheduler:: kv_cache::hybrid_cache:: engine::hybrid_prefix::
