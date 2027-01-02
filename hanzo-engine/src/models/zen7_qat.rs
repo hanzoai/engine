@@ -205,6 +205,9 @@ pub struct CaptureTeacherArgs {
     /// Maximum total sequence length (`prompt + completion`) kept per example.
     #[arg(long, default_value_t = 768)]
     pub max_seq_len: usize,
+    /// Reject any row that would be truncated by --max-seq-len, including the stop token.
+    #[arg(long, default_value_t = false)]
+    pub strict_length: bool,
     /// Force regenerating completions from the teacher even when `completion` is already present.
     #[arg(long, default_value_t = false)]
     pub force_generate: bool,
@@ -798,6 +801,8 @@ pub struct TeacherCacheManifest {
     pub dtype: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_seq_len: Option<usize>,
+    #[serde(default)]
+    pub strict_length: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub force_generate: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3398,6 +3403,7 @@ pub struct TeacherCacheReuseKey {
     pub dtype: String,
     pub top_k: usize,
     pub max_seq_len: usize,
+    pub strict_length: bool,
     pub force_generate: bool,
     pub max_tokens: usize,
     pub temperature_bits: u64,
@@ -3538,12 +3544,39 @@ impl TeacherCacheReuseKey {
             dtype: format!("{dtype:?}"),
             top_k: args.top_k,
             max_seq_len: args.max_seq_len,
+            strict_length: args.strict_length,
             force_generate: args.force_generate,
             max_tokens: args.max_tokens,
             temperature_bits: args.temperature.to_bits(),
             cache_hidden_layer: args.cache_hidden_layer,
         })
     }
+}
+
+// Check lengths before slicing IDs, loading large tensors or accepting a cache hit.
+// A legacy cache can have more prompt tokens than its declared length.
+fn validate_cache_lengths(manifest: &TeacherCacheManifest) -> Result<()> {
+    let mut learned = 0usize;
+    for row in &manifest.examples {
+        if row.prompt_len == 0
+            || row.learned_len == 0
+            || row.prompt_len.checked_add(row.learned_len) != Some(row.ids.len())
+            || manifest.max_seq_len.is_some_and(|max| row.ids.len() > max)
+        {
+            bail!(
+                "invalid teacher cache lengths for '{}': prompt={}, learned={}, ids={}, max={:?}",
+                row.id, row.prompt_len, row.learned_len, row.ids.len(), manifest.max_seq_len
+            );
+        }
+        learned += row.learned_len;
+    }
+    if manifest.examples.is_empty()
+        || manifest.num_examples != manifest.examples.len()
+        || manifest.total_learned_tokens != learned
+    {
+        bail!("teacher cache row or learned token count disagrees with manifest");
+    }
+    Ok(())
 }
 
 /// Verify whether an existing teacher cache in `out_dir` is strictly reusable for `expected`.
@@ -3573,7 +3606,7 @@ pub fn check_reusable_teacher_cache(
         Ok(m) => m,
         Err(_) => return Ok(None),
     };
-    if manifest.schema_version != TEACHER_CACHE_SCHEMA {
+    if manifest.schema_version != TEACHER_CACHE_SCHEMA || validate_cache_lengths(&manifest).is_err() {
         return Ok(None);
     }
     if manifest.corpus_sha256.as_deref() != Some(expected.corpus_sha256.as_str())
@@ -3583,6 +3616,7 @@ pub fn check_reusable_teacher_cache(
         || manifest.dtype.as_deref() != Some(expected.dtype.as_str())
         || manifest.top_k != expected.top_k
         || manifest.max_seq_len != Some(expected.max_seq_len)
+        || manifest.strict_length != expected.strict_length
         || manifest.force_generate != Some(expected.force_generate)
         || manifest.max_tokens != Some(expected.max_tokens)
         || manifest.temperature_bits != Some(expected.temperature_bits)
@@ -4167,11 +4201,42 @@ impl Drop for TempFileGuard {
     }
 }
 
+// Shared by full, two-pass and chunked capture. A supervised prompt must leave
+// room for at least one token, even when completion truncation is permitted.
+fn enforce_capture_length(
+    idx: usize,
+    prompt: &mut Vec<u32>,
+    completion: &mut Vec<u32>,
+    max_seq_len: usize,
+    strict_length: bool,
+) -> Result<()> {
+    if max_seq_len == 0 || prompt.is_empty() {
+        bail!("capture index {idx}: non-empty prompt and positive --max-seq-len required");
+    }
+    let required = prompt.len() + completion.len();
+    if required <= max_seq_len {
+        return Ok(());
+    }
+    if strict_length || (!completion.is_empty() && prompt.len() >= max_seq_len) {
+        bail!(
+            "capture index {idx} requires --max-seq-len >= {required} (prompt={}, completion={}, limit={max_seq_len})",
+            prompt.len(), completion.len()
+        );
+    }
+    if completion.is_empty() {
+        prompt.truncate(max_seq_len);
+    } else {
+        completion.truncate(max_seq_len - prompt.len());
+    }
+    Ok(())
+}
+
 fn prepare_stream_examples(
     items: &[PromptItem],
     tokenizer: &Tokenizer,
     stop_tok: u32,
     max_seq_len: usize,
+    strict_length: bool,
     allow_prompt_only: bool,
     export_hidden: bool,
 ) -> Result<Vec<PreparedStreamExample>> {
@@ -4183,7 +4248,7 @@ fn prepare_stream_examples(
             .map_err(|e| anyhow::anyhow!("tokenize prompt {idx}: {e}"))?;
         let mut prompt_ids: Vec<u32> = prompt_enc.get_ids().to_vec();
 
-        let (comp, completion_ids) = if let Some(raw_c) = item
+        let (comp, mut completion_ids) = if let Some(raw_c) = item
             .completion
             .as_deref()
             .map(str::trim)
@@ -4197,16 +4262,8 @@ fn prepare_stream_examples(
             if ids.last().copied() != Some(stop_tok) {
                 ids.push(stop_tok);
             }
-            let max_comp = max_seq_len.saturating_sub(prompt_ids.len()).max(1);
-            if ids.len() > max_comp {
-                ids.truncate(max_comp);
-            }
             (raw_c.to_string(), ids)
         } else if allow_prompt_only {
-            let max_p = max_seq_len.max(1);
-            if prompt_ids.len() > max_p {
-                prompt_ids.truncate(max_p);
-            }
             (String::new(), Vec::new())
         } else {
             bail!(
@@ -4215,6 +4272,7 @@ fn prepare_stream_examples(
             );
         };
 
+        enforce_capture_length(idx, &mut prompt_ids, &mut completion_ids, max_seq_len, strict_length)?;
         let mut full_ids = Vec::with_capacity(prompt_ids.len() + completion_ids.len());
         full_ids.extend_from_slice(&prompt_ids);
         full_ids.extend_from_slice(&completion_ids);
@@ -4327,6 +4385,7 @@ fn run_capture_teacher_stream_chunked(
         &tokenizer,
         stop_tok,
         args.max_seq_len,
+        args.strict_length,
         args.hidden_only,
         args.export_final_hidden.is_some(),
     )?;
@@ -4651,6 +4710,7 @@ fn run_capture_teacher_stream_chunked(
         tokenizer_fingerprint: Some(reuse_key.tokenizer_fingerprint),
         dtype: Some(reuse_key.dtype),
         max_seq_len: Some(reuse_key.max_seq_len),
+        strict_length: reuse_key.strict_length,
         force_generate: Some(reuse_key.force_generate),
         max_tokens: Some(reuse_key.max_tokens),
         temperature_bits: Some(reuse_key.temperature_bits),
@@ -4774,6 +4834,7 @@ fn run_capture_teacher_stream(args: &CaptureTeacherArgs) -> Result<()> {
             &tokenizer,
             stop_tok,
             args.max_seq_len,
+            args.strict_length,
             args.hidden_only,
             args.export_final_hidden.is_some(),
         )?;
@@ -4933,6 +4994,7 @@ fn run_capture_teacher_stream(args: &CaptureTeacherArgs) -> Result<()> {
         tokenizer_fingerprint: Some(reuse_key.tokenizer_fingerprint),
         dtype: Some(reuse_key.dtype),
         max_seq_len: Some(reuse_key.max_seq_len),
+        strict_length: reuse_key.strict_length,
         force_generate: Some(reuse_key.force_generate),
         max_tokens: Some(reuse_key.max_tokens),
         temperature_bits: Some(reuse_key.temperature_bits),
@@ -5123,17 +5185,13 @@ pub fn run_capture_teacher(args: &CaptureTeacherArgs) -> Result<()> {
             };
 
         let mut prompt_ids_trunc = prompt_ids;
-        if completion_ids.is_empty() {
-            let max_p = args.max_seq_len.max(1);
-            if prompt_ids_trunc.len() > max_p {
-                prompt_ids_trunc.truncate(max_p);
-            }
-        } else {
-            let max_comp = args.max_seq_len.saturating_sub(prompt_ids_trunc.len()).max(1);
-            if completion_ids.len() > max_comp {
-                completion_ids.truncate(max_comp);
-            }
-        }
+        enforce_capture_length(
+            idx,
+            &mut prompt_ids_trunc,
+            &mut completion_ids,
+            args.max_seq_len,
+            args.strict_length,
+        )?;
 
         let mut full_ids = Vec::with_capacity(prompt_ids_trunc.len() + completion_ids.len());
         full_ids.extend_from_slice(&prompt_ids_trunc);
@@ -5317,6 +5375,7 @@ pub fn run_capture_teacher(args: &CaptureTeacherArgs) -> Result<()> {
         tokenizer_fingerprint: Some(reuse_key.tokenizer_fingerprint),
         dtype: Some(reuse_key.dtype),
         max_seq_len: Some(reuse_key.max_seq_len),
+        strict_length: reuse_key.strict_length,
         force_generate: Some(reuse_key.force_generate),
         max_tokens: Some(reuse_key.max_tokens),
         temperature_bits: Some(reuse_key.temperature_bits),
@@ -5363,6 +5422,7 @@ pub fn load_teacher_cache_with_weights(
     let raw = fs::read_to_string(&manifest_path)
         .with_context(|| format!("read {}", manifest_path.display()))?;
     let manifest: TeacherCacheManifest = serde_json::from_str(&raw)?;
+    validate_cache_lengths(&manifest)?;
     let tensors = hanzo_ml::safetensors::load(
         cache_dir.join("teacher_logits.safetensors"),
         &Device::Cpu,
@@ -8685,6 +8745,14 @@ pub fn run_recover(args: &RecoverArgs) -> Result<()> {
     receipt_map.insert("routed_ste_group_size".into(), json!(effective_ste_gs));
     receipt_map.insert("head_chunk_tokens".into(), json!(args.head_chunk_tokens));
     receipt_map.insert("num_examples".into(), json!(examples.len()));
+    receipt_map.insert(
+        "corpus_learned_tokens".into(),
+        json!(examples.iter().map(|ex| ex.target_ids.len()).sum::<usize>()),
+    );
+    receipt_map.insert(
+        "corpus_max_seq_len".into(),
+        json!(examples.iter().map(|ex| ex.example.ids.len()).max()),
+    );
     receipt_map.insert("kl_lock_examples".into(), json!(kl_lock_examples));
     receipt_map.insert("deltas_exported".into(), json!(deltas_exported));
     receipt_map.insert("max_abs_delta".into(), json!(max_abs_delta));
@@ -13105,6 +13173,7 @@ mod tests {
             tokenizer_fingerprint: None,
             dtype: None,
             max_seq_len: None,
+            strict_length: false,
             force_generate: None,
             max_tokens: None,
             temperature_bits: None,
@@ -13386,6 +13455,7 @@ mod tests {
             temperature: 0.0,
             top_k: 8,
             max_seq_len: 128,
+            strict_length: false,
             force_generate: false,
             cache_hidden_layer: Some(1),
             stream_capture: true,
@@ -14020,6 +14090,7 @@ mod tests {
                 temperature: 0.0,
                 top_k: 8,
                 max_seq_len: 128,
+                strict_length: false,
                 force_generate: false,
                 cache_hidden_layer: Some(1),
                 stream_capture: false,
@@ -14428,6 +14499,7 @@ mod tests {
             temperature: 0.0,
             top_k: 8,
             max_seq_len: 128,
+            strict_length: false,
             force_generate: false,
             cache_hidden_layer: Some(2),
             stream_capture: false,
@@ -14454,6 +14526,7 @@ mod tests {
             temperature: 0.0,
             top_k: 8,
             max_seq_len: 128,
+            strict_length: false,
             force_generate: false,
             cache_hidden_layer: Some(2),
             stream_capture: false,
@@ -14880,6 +14953,7 @@ mod tests {
             tokenizer_fingerprint: None,
             dtype: None,
             max_seq_len: None,
+            strict_length: false,
             force_generate: None,
             max_tokens: None,
             temperature_bits: None,
@@ -15656,6 +15730,7 @@ mod tests {
             tokenizer_fingerprint: None,
             dtype: None,
             max_seq_len: None,
+            strict_length: false,
             force_generate: None,
             max_tokens: None,
             temperature_bits: None,
@@ -17543,6 +17618,7 @@ mod tests {
             temperature: 0.0,
             top_k: 8,
             max_seq_len: 128,
+            strict_length: false,
             force_generate: false,
             cache_hidden_layer: Some(2),
             stream_capture: true,
@@ -17596,6 +17672,10 @@ mod tests {
         diff_seq_args.max_seq_len = 64;
         let key_diff_seq = TeacherCacheReuseKey::compute(&diff_seq_args, DType::BF16)?;
         assert!(check_reusable_teacher_cache(&out_dir, &key_diff_seq)?.is_none());
+
+        let mut strict_key = key_v1.clone();
+        strict_key.strict_length = true;
+        assert!(check_reusable_teacher_cache(&out_dir, &strict_key)?.is_none());
 
         let mut key_diff_topk = key_v1.clone();
         key_diff_topk.top_k = 16;
@@ -17917,6 +17997,7 @@ mod tests {
             temperature: 0.0,
             top_k: 8,
             max_seq_len: 128,
+            strict_length: false,
             force_generate: false,
             cache_hidden_layer: Some(2),
             stream_capture: true,
@@ -17952,6 +18033,7 @@ mod tests {
             temperature: 0.0,
             top_k: 8,
             max_seq_len: 128,
+            strict_length: false,
             force_generate: false,
             cache_hidden_layer: Some(1),
             stream_capture: false,
@@ -18033,6 +18115,7 @@ mod tests {
             temperature: 0.0,
             top_k: 8,
             max_seq_len: 128,
+            strict_length: false,
             force_generate: false,
             cache_hidden_layer: None,
             stream_capture: true,
@@ -18190,6 +18273,25 @@ mod tests {
     }
 
     #[test]
+    fn test_v3h_capture_length_enforcement() -> Result<()> {
+        let mut prompt = vec![1, 2, 3];
+        let mut completion = vec![4, 5, 6];
+        // Exact fit includes the stop token. Strict capture never mutates rejected inputs.
+        enforce_capture_length(0, &mut prompt, &mut completion, 6, true)?;
+        assert!(enforce_capture_length(0, &mut prompt, &mut completion, 5, true).is_err());
+        assert!(enforce_capture_length(0, &mut prompt, &mut completion, 3, false).is_err());
+        assert!(enforce_capture_length(0, &mut prompt, &mut completion, 2, false).is_err());
+        assert_eq!(completion, vec![4, 5, 6]);
+        enforce_capture_length(0, &mut prompt, &mut completion, 5, false)?;
+        assert_eq!(completion, vec![4, 5]);
+        // Prompt-only hidden export can truncate only in non-strict mode.
+        assert!(enforce_capture_length(0, &mut prompt, &mut vec![], 2, true).is_err());
+        enforce_capture_length(0, &mut prompt, &mut vec![], 2, false)?;
+        assert_eq!(prompt, vec![1, 2]);
+        Ok(())
+    }
+
+    #[test]
     fn test_v3h_unified_capture_and_recover_end_to_end() -> Result<()> {
         use crate::models::zen7_config::tests::tiny_checkpoint;
 
@@ -18244,6 +18346,7 @@ mod tests {
             temperature: 0.0,
             top_k: 8,
             max_seq_len: 64,
+            strict_length: true,
             force_generate: false,
             cache_hidden_layer: Some(1),
             stream_capture: true,
@@ -18260,7 +18363,22 @@ mod tests {
         // Verify manifest persisted rlvr_rows with auto-captured clean-teacher ref_logprobs
         let manifest: TeacherCacheManifest =
             serde_json::from_str(&fs::read_to_string(cache_dir.join("manifest.json"))?)?;
+        assert!(manifest.strict_length);
+        let mut corrupt = manifest.clone();
+        corrupt.examples[0].prompt_len = 0;
+        assert!(validate_cache_lengths(&corrupt).is_err());
+        corrupt = manifest.clone();
+        corrupt.examples[0].learned_len += 1;
+        assert!(validate_cache_lengths(&corrupt).is_err());
+        corrupt = manifest.clone();
+        corrupt.max_seq_len = Some(1);
+        assert!(validate_cache_lengths(&corrupt).is_err());
         let (rows, _) = load_teacher_cache_with_weights(&cache_dir, Some(2))?;
+        for (cached, row) in manifest.examples.iter().zip(&rows) {
+            assert_eq!(row.target_ids, cached.ids[cached.prompt_len..]);
+            assert_eq!(row.target_positions.len(), cached.learned_len);
+            assert_eq!(row.example.ids, cached.ids);
+        }
         let anchor = rows.iter().find(|row| row.meta.id == "ret0").unwrap();
         assert_eq!(anchor.meta.category, "own");
         assert!(!anchor.meta.completion.is_empty());
@@ -18287,7 +18405,7 @@ mod tests {
             teacher_cache: Some(cache_dir),
             sft_jsonl: None,
             tokenizer: None,
-            max_seq_len: 64,
+            max_seq_len: 2, // Direct SFT limit must never truncate cached recovery.
             out_dir: out_dir.clone(),
             layers: "2..=3".to_string(),
             kl_only_layers: None,
@@ -18366,6 +18484,15 @@ mod tests {
         assert_eq!(metrics.steps, 3);
         // Zero-variance RLVR group (g_flat: 2 rows) must be skipped, leaving 4 active rows!
         assert_eq!(receipt_val["num_examples"].as_u64(), Some(4));
+        let used = &manifest.examples[..4];
+        assert_eq!(
+            receipt_val["corpus_learned_tokens"],
+            json!(used.iter().map(|ex| ex.learned_len).sum::<usize>())
+        );
+        assert_eq!(
+            receipt_val["corpus_max_seq_len"],
+            json!(used.iter().map(|ex| ex.ids.len()).max())
+        );
         assert!(delta_path.is_file(), "delta_f32.safetensors must be exported");
         assert!(
             metrics.update_receipt.param_diff_verified,
