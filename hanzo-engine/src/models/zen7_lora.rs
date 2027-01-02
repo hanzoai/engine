@@ -1,7 +1,7 @@
 //! LoRA over Zen 7's serving projections: a `QuantMethod` wrapper with a frozen quantized base.
 //! Dense: A [r,in], B [out,r]. Switch (routed experts): A [E,r,in], B [E,out,r]. delta = scale * (x A^T) B^T.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::ops::RangeInclusive;
 use std::path::Path;
@@ -636,10 +636,14 @@ pub struct Training {
     experts: usize,
     device: Device,
     exact: bool,
+    layer_set: Option<BTreeSet<usize>>,
+    routed_layer_set: Option<BTreeSet<usize>>,
     linear_attn_out: bool,
+    linear_attn_in: bool,
     moe_gate: bool,
     ple_value: bool,
     ple_key: bool,
+    module_filter: Option<Vec<String>>,
     record_base_norms: bool,
     record_routed_base_norms: bool,
     routed_layers: Option<RangeInclusive<usize>>,
@@ -650,7 +654,56 @@ pub struct Training {
     modules: Arc<Mutex<BTreeMap<String, Factors>>>,
     bases: Arc<Mutex<BTreeMap<String, Tensor>>>,
     base_norms: Arc<Mutex<BTreeMap<String, f64>>>,
+    base_spec_norms: Arc<Mutex<BTreeMap<String, f64>>>,
     routed_base_norms: Arc<Mutex<BTreeMap<String, Vec<f64>>>>,
+}
+
+/// Fast deterministic power-iteration estimate of the top singular value `sigma_1(W)` of a
+/// 2D weight matrix `[out, in]` (`F32`), used for per-module spectral / operator-norm trust-region
+/// bounds (`sigma_1(Delta W) / sigma_1(W_base) <= max_rel_spec`).
+pub fn estimate_spectral_norm_2d(w: &Tensor, iters: usize) -> Result<f64> {
+    let (out_dim, in_dim) = w.dims2()?;
+    if out_dim == 0 || in_dim == 0 {
+        return Ok(0.0);
+    }
+    let w_f32 = w.detach().to_dtype(DType::F32)?;
+    let dev = w_f32.device();
+    // Deterministic non-uniform initial vector (avoids accidental orthogonality to v_1).
+    let init_v: Vec<f32> = (0..in_dim)
+        .map(|i| {
+            let x = (i as f64 + 1.0) * 0.371_91;
+            (1.0 + 0.5 * x.cos() + 0.25 * (2.3 * x).sin()) as f32
+        })
+        .collect();
+    let v_norm = init_v
+        .iter()
+        .map(|&v| (v as f64) * (v as f64))
+        .sum::<f64>()
+        .sqrt()
+        .max(1e-12);
+    let init_v: Vec<f32> = init_v.into_iter().map(|v| (v as f64 / v_norm) as f32).collect();
+    let mut v = Tensor::from_vec(init_v, (in_dim, 1), dev)?;
+    let wt = w_f32.t()?;
+    let n_iters = iters.max(4);
+    let mut sigma = 0.0f64;
+    for _ in 0..n_iters {
+        let u_raw = w_f32.matmul(&v)?;
+        let u_sq = u_raw.sqr()?.sum_all()?.to_scalar::<f32>()? as f64;
+        let u_norm = u_sq.max(0.0).sqrt();
+        if !u_norm.is_finite() || u_norm <= 1e-12 {
+            return Ok(0.0);
+        }
+        sigma = u_norm;
+        let u = (&u_raw * (1.0 / u_norm))?;
+        let v_raw = wt.matmul(&u)?;
+        let v_sq = v_raw.sqr()?.sum_all()?.to_scalar::<f32>()? as f64;
+        let vn = v_sq.max(0.0).sqrt();
+        if !vn.is_finite() || vn <= 1e-12 {
+            break;
+        }
+        v = (&v_raw * (1.0 / vn))?;
+    }
+    Ok(sigma)
 }
 
 impl Training {
@@ -660,10 +713,14 @@ impl Training {
             experts,
             device,
             exact: false,
+            layer_set: None,
+            routed_layer_set: None,
             linear_attn_out: false,
+            linear_attn_in: false,
             moe_gate: false,
             ple_value: false,
             ple_key: false,
+            module_filter: None,
             record_base_norms: false,
             record_routed_base_norms: false,
             routed_layers: None,
@@ -674,8 +731,36 @@ impl Training {
             modules: Arc::default(),
             bases: Arc::default(),
             base_norms: Arc::default(),
+            base_spec_norms: Arc::default(),
             routed_base_norms: Arc::default(),
         }
+    }
+
+    /// Optional explicit non-contiguous set of dense layers to adapt (e.g. `{16..=23} U {28..=39}`).
+    /// When `Some`, supersedes `spec.layers` for dense layer selection.
+    pub fn with_layer_set(mut self, layers: Option<BTreeSet<usize>>) -> Self {
+        self.layer_set = layers;
+        self
+    }
+
+    /// Optional explicit non-contiguous set of routed MoE layers to adapt.
+    pub fn with_routed_layer_set(mut self, layers: Option<BTreeSet<usize>>) -> Self {
+        self.routed_layer_set = layers;
+        self
+    }
+
+    /// Also adapt GDN linear-attention input projections (`linear_attn.in_proj_*`) inside the
+    /// active layer set.
+    pub fn with_linear_attn_in(mut self, enabled: bool) -> Self {
+        self.linear_attn_in = enabled;
+        self
+    }
+
+    /// Optional explicit allowlist of canonical module suffixes (e.g. `["self_attn.o_proj",
+    /// "mlp.shared_expert.down_proj"]`) enabling arbitrary module selection beyond presets.
+    pub fn with_module_filter(mut self, filters: Option<Vec<String>>) -> Self {
+        self.module_filter = filters;
+        self
     }
 
     /// Optional separate layer range for routed MoE experts (`mlp.switch_mlp.*`), e.g. `16..=39`
@@ -783,6 +868,7 @@ impl Training {
             exact,
             bases,
             base_norms,
+            base_spec_norms,
             record_base_norms,
             routed_base_norms,
             record_routed_base_norms,
@@ -791,15 +877,22 @@ impl Training {
             self.exact,
             self.bases.clone(),
             self.base_norms.clone(),
+            self.base_spec_norms.clone(),
             self.record_base_norms,
             self.routed_base_norms.clone(),
             self.record_routed_base_norms,
         );
-        let (linear_attn_out, moe_gate, ple_value, ple_key) = (
+        let (linear_attn_out, linear_attn_in, moe_gate, ple_value, ple_key) = (
             self.linear_attn_out,
+            self.linear_attn_in,
             self.moe_gate,
             self.ple_value,
             self.ple_key,
+        );
+        let (layer_set, routed_layer_set, module_filter) = (
+            self.layer_set.clone(),
+            self.routed_layer_set.clone(),
+            self.module_filter.clone(),
         );
         let (routed_layers, routed_rank, routed_alpha, routed_ste, routed_ste_group_size) = (
             self.routed_layers.clone(),
@@ -832,18 +925,33 @@ impl Training {
                 let (l, module) = rest.split_once('.')?;
                 let l: usize = l.parse().ok()?;
                 let switch = module.starts_with("mlp.switch_mlp.");
-                let in_dense_mask = spec.covers(l);
-                let in_routed_mask = routed_layers
+                let in_dense_mask = layer_set
                     .as_ref()
-                    .map(|r| r.contains(&l))
+                    .map(|set| set.contains(&l))
+                    .unwrap_or_else(|| spec.covers(l));
+                let in_routed_mask = routed_layer_set
+                    .as_ref()
+                    .map(|set| set.contains(&l))
+                    .or_else(|| routed_layers.as_ref().map(|r| r.contains(&l)))
                     .unwrap_or(in_dense_mask);
-                let on = (in_dense_mask
-                    && ((spec.attention
-                        && module.starts_with("self_attn.")
-                        && module.ends_with("_proj"))
-                        || (linear_attn_out && module == "linear_attn.out_proj")
-                        || (spec.shared && module.starts_with("mlp.shared_expert."))
-                        || (moe_gate && module == "mlp.gate")))
+                let dense_preset_on = (spec.attention
+                    && module.starts_with("self_attn.")
+                    && module.ends_with("_proj"))
+                    || (linear_attn_out && module == "linear_attn.out_proj")
+                    || (linear_attn_in && module.starts_with("linear_attn.in_proj"))
+                    || (spec.shared && module.starts_with("mlp.shared_expert."))
+                    || (moe_gate && module == "mlp.gate");
+                let dense_filter_ok = module_filter.as_ref().map(|filters| {
+                    filters.iter().any(|f| {
+                        let f = f.trim();
+                        !f.is_empty() && (module == f || module.ends_with(f))
+                    })
+                });
+                let dense_on = match dense_filter_ok {
+                    Some(matched) => in_dense_mask && !switch && matched,
+                    None => in_dense_mask && dense_preset_on,
+                };
+                let on = dense_on
                     || (spec.routed && switch && in_routed_mask)
                     || (ple_value && module == "ple.value_proj")
                     || (ple_key && module == "ple.key_proj");
@@ -860,6 +968,14 @@ impl Training {
                                         .lock()
                                         .unwrap_or_else(|e| e.into_inner())
                                         .insert(key.clone(), frob);
+                                }
+                            }
+                            if let Ok(spec_norm) = estimate_spectral_norm_2d(&w, 20) {
+                                if spec_norm.is_finite() && spec_norm > 0.0 {
+                                    base_spec_norms
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .insert(key.clone(), spec_norm);
                                 }
                             }
                         }
@@ -961,6 +1077,15 @@ impl Training {
     /// Recorded `||W_base||_F` per adapted dense module when [`Self::with_base_norms`] was enabled.
     pub fn base_norms(&self) -> BTreeMap<String, f64> {
         self.base_norms
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Recorded spectral / operator norm `sigma_1(W_base)` per adapted dense module when
+    /// [`Self::with_base_norms`] was enabled (computed once at load time via 20-step power iteration).
+    pub fn base_spec_norms(&self) -> BTreeMap<String, f64> {
+        self.base_spec_norms
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
