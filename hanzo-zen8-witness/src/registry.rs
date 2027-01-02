@@ -591,12 +591,14 @@ impl<'a> RegistryTransaction<'a> {
         self
     }
 
-    /// Execute two-phase atomic commit verified by `verifier` (`K_0`) and `gates`.
+    /// Execute a runtime-only commit verified by `verifier` (`K_0`) and `gates`.
+    /// For formal admission use [`crate::CertifiedRegistry`] which also checks the
+    /// ten Lean predicates against evidence for the actual prepared transition.
     ///
     /// - **Phase 1 (Prepare & Verify):** Validates `ExecutionTrack`, all 10 mandatory gates,
     ///   independent `K_0` verification of every staged [`KnowledgeObject`], overlay signatures,
     ///   backbone match, `L16..=39` bounds, and dependency closure on a shadow clone. Computes
-    ///   canonical `state_root_sha256` (`alpha(R_{t+1}) = X_{t+1}`) and, if configured, performs
+    ///   canonical `state_root_sha256` and, if configured, performs
     ///   atomic temp-write + `fsync` + `rename` + parent-dir `fsync`.
     /// - **Phase 2 (Atomic Swap):** Captures a pre-commit snapshot for `rollback_to`, atomically
     ///   swaps shadow state into the registry, and verifies `state_root_sha256` equality.
@@ -605,6 +607,43 @@ impl<'a> RegistryTransaction<'a> {
         verifier: &V,
         gates: &TypedTenGateCertificate,
     ) -> Result<CommitReceipt, WitnessError> {
+        self.commit_checked(verifier, gates, |_, _, _, _| Ok(()))
+            .map(|(receipt, ())| receipt)
+    }
+
+    /// Bind the pre-evaluation inputs which do not all survive in the final state
+    /// (e.g. two overlay updates to the same persona and the original tensor values).
+    pub(crate) fn inputs_sha256(&self) -> Result<String, WitnessError> {
+        let mut h = Sha256::new();
+        push_len_prefixed(&mut h, b"HANZO_ZEN8_STAGED_INPUTS_V1");
+        h.update((self.staged_knowledge.len() as u64).to_be_bytes());
+        for staged in &self.staged_knowledge {
+            push_len_prefixed(&mut h, staged.object.object_id.as_bytes());
+            // The signed semantic ID deliberately excludes the signature envelope.
+            push_len_prefixed(&mut h, &serde_json::to_vec(&staged.object.sigma)?);
+            h.update((staged.rows as u64).to_be_bytes());
+            h.update((staged.cols as u64).to_be_bytes());
+            push_len_prefixed(&mut h, staged.format.as_str().as_bytes());
+            for values in [Some(&staged.matrix), staged.bf16_reference.as_ref()] {
+                h.update([u8::from(values.is_some())]);
+                if let Some(values) = values {
+                    h.update((values.len() as u64).to_be_bytes());
+                    for value in values {
+                        h.update(value.to_be_bytes());
+                    }
+                }
+            }
+        }
+        push_len_prefixed(&mut h, &serde_json::to_vec(&self.staged_overlays)?);
+        Ok(hex::encode(h.finalize()))
+    }
+
+    pub(crate) fn commit_checked<V: K0Verifier, T>(
+        self,
+        verifier: &V,
+        gates: &TypedTenGateCertificate,
+        check: impl FnOnce(&str, &str, &KnowledgeGraph, &[String]) -> Result<T, WitnessError>,
+    ) -> Result<(CommitReceipt, T), WitnessError> {
         self.registry
             .track
             .require_adaptive("RegistryTransaction::commit_with_k0")?;
@@ -673,6 +712,14 @@ impl<'a> RegistryTransaction<'a> {
             &shadow_kg,
         );
 
+        // The reviewer sees the actual prepared roots, before any disk or registry mutation.
+        let approval = check(
+            &self.base_state_root_sha256,
+            &new_state_root_sha256,
+            &shadow_kg,
+            &admitted_knowledge_ids,
+        )?;
+
         // Phase 1d: Optional durable atomic persistence (write tmp -> fsync -> rename -> dir fsync)
         // BEFORE mutating in-memory state.
         let durable_path = self.registry.durable_state_path.clone();
@@ -708,16 +755,19 @@ impl<'a> RegistryTransaction<'a> {
             });
         }
 
-        Ok(CommitReceipt {
-            pre_commit_snapshot_id: pre_snap.snapshot_id,
-            prev_state_root_sha256: self.base_state_root_sha256,
-            new_state_root_sha256: committed_root,
-            generation: self.registry.generation,
-            admitted_knowledge_ids,
-            mounted_personas,
-            k0_reports,
-            durable_path,
-        })
+        Ok((
+            CommitReceipt {
+                pre_commit_snapshot_id: pre_snap.snapshot_id,
+                prev_state_root_sha256: self.base_state_root_sha256,
+                new_state_root_sha256: committed_root,
+                generation: self.registry.generation,
+                admitted_knowledge_ids,
+                mounted_personas,
+                k0_reports,
+                durable_path,
+            },
+            approval,
+        ))
     }
 }
 
@@ -1063,6 +1113,15 @@ impl EpistemicBitDeltaRegistry {
         };
         self.snapshots.insert(snapshot_id, snap.clone());
         snap
+    }
+
+    /// The certified path permits only backwards restoration within the current
+    /// history. Consume the restored checkpoint and discard its descendants
+    /// only after restoration (including durable persistence) succeeds.
+    pub(crate) fn rollback_branch(&mut self, id: u64) -> Result<RollbackReceipt, WitnessError> {
+        let receipt = self.rollback_to(id)?;
+        self.snapshots.split_off(&id);
+        Ok(receipt)
     }
 
     /// Roll back deterministically to a previously captured [`EpistemicRegistrySnapshot`],
