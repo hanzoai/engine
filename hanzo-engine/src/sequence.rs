@@ -1285,6 +1285,15 @@ impl Sequence {
         self.recurrent_state_idx = idx;
     }
 
+    /// Detach before recycling so lingering lookahead handles never see a stale lease.
+    pub(crate) fn take_recurrent_state_idx(&mut self) -> Option<usize> {
+        self.recurrent_state_idx.take()
+    }
+
+    pub(crate) fn responder_closed(&self) -> bool {
+        self.responder.is_closed()
+    }
+
     pub fn qsa_sliding(&self) -> &[Option<crate::kv_cache::QsaSlidingLayerState>] {
         &self.qsa_sliding
     }

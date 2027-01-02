@@ -822,21 +822,8 @@ impl Engine {
     /// Reap finished and errored sequences from `scheduler`, freeing hybrid recurrent-state
     /// slots, paged KV blocks, and speculative draft caches.
     pub(super) fn reap_finished_sequences(&self, scheduler: &mut dyn Scheduler) {
-        {
-            let pipeline = get_mut_arcmutex!(self.pipeline);
-            if !pipeline.get_metadata().no_kv_cache && pipeline.has_hybrid_cache() {
-                let mut recurrent_indices = scheduler.get_finished_recurrent_indices();
-                recurrent_indices.extend(scheduler.take_preempted_recurrent_indices());
-                if !recurrent_indices.is_empty() {
-                    let mut hybrid_cache = pipeline.cache().hybrid();
-                    for idx in recurrent_indices {
-                        hybrid_cache.free_seq(idx);
-                    }
-                }
-            }
-        }
-        scheduler.free_finished_sequence_groups();
-
+        let retired = scheduler.reap_and_take_recurrent_indices();
+        self.release_recurrent_slots(&retired);
         let live = scheduler.running_seq_ids();
         get_mut_arcmutex!(self.pipeline).retain_speculative_seqs(&live);
     }

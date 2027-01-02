@@ -179,20 +179,8 @@ impl Engine {
         run_start: Instant,
         consecutive_empty_steps: &mut u32,
     ) -> PagedStepControl {
-        // Release any recurrent slots freed by preemptions during `schedule()`
-        // immediately so newly admitted prompts can reuse them without growing.
-        {
-            let preempted_slots = scheduler.take_preempted_recurrent_indices();
-            if !preempted_slots.is_empty() {
-                let pipeline = get_mut_arcmutex!(self.pipeline);
-                if !pipeline.get_metadata().no_kv_cache && pipeline.has_hybrid_cache() {
-                    let mut hybrid_cache = pipeline.cache().hybrid();
-                    for idx in preempted_slots {
-                        hybrid_cache.free_seq(idx);
-                    }
-                }
-            }
-        }
+        // Drain leases before admitting replacements, even on empty scheduler ticks.
+        self.release_recurrent_slots(&scheduler.take_preempted_recurrent_indices());
 
         if output.scheduled.is_empty() {
             if scheduler.waiting_len() > 0 {
@@ -431,6 +419,17 @@ impl Engine {
             };
         }
 
+        // A continuous lookahead streak would bypass disconnect cleanup in the scheduler.
+        if prepared_plan.is_some() {
+            for seq in &guards {
+                if seq.recurrent_state_idx().is_some()
+                    && !seq.is_finished_paged_attn()
+                    && seq.responder_closed()
+                {
+                    seq.set_state(SequenceState::FinishedAborted);
+                }
+            }
+        }
         // Release per-sequence mutex guards before reconciling lookahead plan.
         drop(guards);
 
