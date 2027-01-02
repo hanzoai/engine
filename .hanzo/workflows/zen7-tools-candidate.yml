@@ -1,5 +1,9 @@
-# Native CPU build fleet only. Compiles universal CUDA training, quantization, and serving
-# binaries (`hanzo-engine`, `zen7-qat`, `hanzo-nvfp4`) without claiming a GPU worker.
+# Native CPU build fleet only (NixOS user-mode runners: hanzoai/runner:1.0.8).
+# Zero `apt-get`, zero Docker `container:` assumptions, zero host release builds.
+# Compiles universal CUDA training, quantization, and serving binaries
+# (`hanzo-engine`, `zen7-qat`, `hanzo-nvfp4`) using pinned `hanzoai/ci:bin/rust-toolchain`
+# (1.100.1) + standalone SHA-256-pinned CUDA 13.0.2 (`linux-sbsa`) with NixOS ELF shims
+# and FHS `/lib/ld-linux-aarch64.so.1` output patching for Ubuntu 24.04 portability.
 name: Zen 7 Tools Candidates (CUDA + Metal)
 
 on:
@@ -46,91 +50,313 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: zen7-tools-candidate-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CI_RUST_PIN: '70160a6990b52342b3e3675d8b3f3286f386c204'
+  CI_RUST_SHA256: '3efcd26cc5ad1d219c5348039ecf89df200790835d8854605b1fd198fd823d00'
+  RUST_VERSION: '1.100.1'
+  PATCHELF_VERSION: '0.18.0'
+  PATCHELF_SHA256_AARCH64: 'ae13e2effe077e829be759182396b931d8f85cfb9cfe9d49385516ea367ef7b2'
+  RETRY: |
+    transport='returned error: (429|5[0-9]{2})|HTTP 5[0-9]{2}|Could not resolve|Failed to connect|Couldn.t connect|Connection (refused|reset|timed out|died)|timed out|early EOF|RPC failed|hung up|Empty reply|unexpected disconnect|SSL_ERROR|SSL connection|TLS connect error|spurious network|failed to download|did not answer|curl: \('
+    flaky="$transport|returned error: 401|Authentication failed|could not read Username|IAM unavailable"
+    retry() {
+      local label=$1 n rc err; shift
+      err="$(mktemp)"
+      for ((n = 1; n <= 12; n++)); do
+        if "$@" 2>"$err"; then
+          cat "$err" >&2; rm -f "$err"
+          echo "$label: try $n of 12 succeeded" >&2; return 0
+        else
+          rc=$?
+        fi
+        cat "$err" >&2
+        if [ "$n" = 12 ] || ! grep -qE "$flaky" "$err"; then rm -f "$err"; return "$rc"; fi
+        echo "$label: try $n of 12 failed, again in 10 s" >&2
+        sleep 10
+      done
+    }
+
 jobs:
   build-linux-arm64-cuda:
     name: zen7-tools-linux-arm64-cuda
     runs-on: ["linux-arm64"]
-    container: nvidia/cuda:13.0.3-cudnn-devel-ubuntu24.04
     timeout-minutes: 240
     env:
-      DEBIAN_FRONTEND: noninteractive
       CARGO_BUILD_JOBS: "2"
       CARGO_INCREMENTAL: "0"
       RAYON_NUM_THREADS: "2"
+      RUSTC_WRAPPER: ""
+      CARGO_BUILD_RUSTC_WRAPPER: ""
       RUSTFLAGS: ""
-      CUDA_HOME: /usr/local/cuda
       NVIDIA_VISIBLE_DEVICES: "void"
       HANZO_CUDA_FATBIN: "1"
       HANZO_CUDA_ARCHS: "80,86,89,90a,100a,103a,110,120a,121a"
       CUDA_COMPUTE_CAP: "80"
     steps:
-      - name: Install build prerequisites
+      - name: Checkout source via Factory archive (smart-HTTP 500/502 resilient)
+        env:
+          FACTORY_TOKEN: ${{ github.token }}
+          FACTORY_SERVER_URL: ${{ github.server_url }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
-          apt-get update
-          apt-get install -y --no-install-recommends \
-            nodejs curl git ca-certificates cmake pkg-config libssl-dev \
-            build-essential python3 clang protobuf-compiler
+          set -euo pipefail
+          eval "$RETRY"
+          factory_url="${FACTORY_SERVER_URL:-https://factory.hanzo.ai}"
+          api="${GITHUB_API_URL:-${factory_url%/}/v1}"
+          tarball="${RUNNER_TEMP:-/tmp}/source-${SHA}.tar.gz"
+          rm -f "$tarball"
+          find . -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+          if retry "factory-archive" curl -q -fsSL --retry 2 --retry-delay 3 --retry-all-errors --connect-timeout 20 --max-time 90 \
+            -H "Authorization: token ${FACTORY_TOKEN}" \
+            "${api}/repos/${REPO}/archive/${SHA}.tar.gz" -o "$tarball"; then
+            tar -xzf "$tarball" --strip-components=1
+            rm -f "$tarball"
+          else
+            echo "::warning::Factory archive download failed; falling back to resilient git fetch"
+            rm -f "$tarball"
+            git init -q .
+            git config --local gc.auto 0
+            auth_b64=$(printf 'x-access-token:%s' "${FACTORY_TOKEN}" | base64 | tr -d '\n')
+            echo "::add-mask::${auth_b64}"
+            GIT_TERMINAL_PROMPT=0 retry "git-fetch-fallback" \
+              git -c "http.extraHeader=Authorization: Basic ${auth_b64}" \
+              -c protocol.version=2 fetch --no-tags --prune --depth=1 \
+              "https://git.hanzo.ai/${REPO}.git" "$SHA"
+            git checkout --detach --force FETCH_HEAD
+            unset auth_b64
+          fi
+          test -f Cargo.toml
+          test -f hanzo-engine/Cargo.toml
+          test -f hanzo-quant/Cargo.toml
+          echo "RESOLVED_SHA=${SHA}" >> "$GITHUB_ENV"
+          echo "HANZO_ENGINE_COMMIT=${SHA}" >> "$GITHUB_ENV"
+          echo "Checked out ${REPO}@${SHA}"
 
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Fetch Nix-safe rust-toolchain (hanzoai/ci pinned)
+        run: |
+          set -euo pipefail
+          eval "$RETRY"
+          factory_ci="$(mktemp -d)"
+          git init -q "$factory_ci"
+          GIT_TERMINAL_PROMPT=0 retry "hanzoai/ci" \
+            git -C "$factory_ci" fetch -q --depth 1 https://git.hanzo.ai/hanzoai/ci.git "$CI_RUST_PIN"
+          git -C "$factory_ci" cat-file blob "$CI_RUST_PIN:bin/rust-toolchain" > "$RUNNER_TEMP/rust-toolchain"
+          echo "$CI_RUST_SHA256  $RUNNER_TEMP/rust-toolchain" | sha256sum -c -
+          rm -rf "$factory_ci"
 
-      - name: Run hybrid_prefix and zen7_qat unit tests
+      - name: Provision standalone CUDA 13.0.2 (linux-sbsa) with NixOS ELF shims
         shell: bash
         run: |
           set -euo pipefail
-          cargo test --locked -p hanzo-engine --lib -- hybrid_prefix
-          cargo test --locked -p hanzo-engine --lib -- zen7_qat::tests
+          eval "$RETRY"
+          uname -a
+          ldd --version | head -n 1 || true
+          gcc --version | head -n 1 || true
+          g++ --version | head -n 1 || true
 
-      - name: Build universal hanzo-engine, zen7-qat, and hanzo-nvfp4 (shared target-cuda-universal)
+          CUDA_DIR="${RUNNER_TEMP:-/tmp}/cuda-13.0.2"
+          rm -rf "$CUDA_DIR"
+          mkdir -p "$CUDA_DIR"
+          BASE="https://developer.download.nvidia.com/compute/cuda/redist"
+
+          # Official NVIDIA redistrib_13.0.2.json (linux-sbsa / aarch64) SHA-256 pinned archives
+          while read -r rel sha; do
+            [ -n "$rel" ] || continue
+            fname="$(basename "$rel")"
+            out="${RUNNER_TEMP:-/tmp}/${fname}"
+            retry "cuda:${fname}" curl -q -fsSL --proto '=https' --retry 3 --retry-delay 5 \
+              --retry-all-errors --connect-timeout 20 --max-time 300 \
+              "${BASE}/${rel}" -o "$out"
+            printf '%s  %s\n' "$sha" "$out" | sha256sum -c -
+            tar -xJf "$out" -C "$CUDA_DIR" --strip-components=1
+            rm -f "$out"
+          done <<'CUDA_PKGS'
+          cuda_nvcc/linux-sbsa/cuda_nvcc-linux-sbsa-13.0.88-archive.tar.xz 01b01e10aa2662ad1b3aeab3317151d7d6d4a650eeade55ded504f6b7fced18e
+          cuda_crt/linux-sbsa/cuda_crt-linux-sbsa-13.0.88-archive.tar.xz c03b92941ba7bf58a4992231ceb572477784ef450ce678f6545bed02392cae50
+          cuda_cudart/linux-sbsa/cuda_cudart-linux-sbsa-13.0.96-archive.tar.xz e2c78564330a09d890f98a066a2082a32c78256ffcc6bccca1696bd2abbaf445
+          cuda_cccl/linux-sbsa/cuda_cccl-linux-sbsa-13.0.85-archive.tar.xz eca22ded176804a78afcba3fe1909e7d473366ee1cb9f3784080df23bc8e74d5
+          cuda_culibos/linux-sbsa/cuda_culibos-linux-sbsa-13.0.85-archive.tar.xz ab5ecee37c8adc7efbc2a88ab091de9d978924c4d7f66c3e0c42f23983a1beb3
+          cuda_cuobjdump/linux-sbsa/cuda_cuobjdump-linux-sbsa-13.0.85-archive.tar.xz cd0304f70ff905421da2ca0fe53cfc384baa48d6ff6b34f92a80cf723064e827
+          cuda_nvrtc/linux-sbsa/cuda_nvrtc-linux-sbsa-13.0.88-archive.tar.xz decf9977ab114ff195c8cdfce6fbc94aea4a62efdae628092cbb9fd1c31cda1a
+          libcublas/linux-sbsa/libcublas-linux-sbsa-13.1.0.3-archive.tar.xz 18832d4798b0a4fc75fa90d58c1780203713ca2e35751a2492262e58f2620c50
+          libcurand/linux-sbsa/libcurand-linux-sbsa-10.4.0.35-archive.tar.xz 12a0afe1ee73e806924fc6c9bdd33a47a970d31967a634ec9ab2f0662a502ed2
+          libnvvm/linux-sbsa/libnvvm-linux-sbsa-13.0.88-archive.tar.xz f94feb1a0da0c55ceb5c7f039c1f0ffad5d162e0fedfb565efb87771187ddcfd
+          libnvptxcompiler/linux-sbsa/libnvptxcompiler-linux-sbsa-13.0.88-archive.tar.xz fa47b2045245c5e86d41f9f13d571514f12a9f84eaaf0680087813fd71c3c0bd
+          libnvfatbin/linux-sbsa/libnvfatbin-linux-sbsa-13.0.85-archive.tar.xz 2599efa23bd85d29526bc579ee86c810705bfbfbefd033e4df85b13a2e8e661f
+          CUDA_PKGS
+
+          # Standard CUDA layout symlinks expected by cudarc / cudaforge / bindgen_cuda
+          ln -sfn lib "$CUDA_DIR/lib64"
+          mkdir -p "$CUDA_DIR/targets"
+          ln -sfn .. "$CUDA_DIR/targets/sbsa-linux"
+          ln -sfn .. "$CUDA_DIR/targets/aarch64-linux"
+
+          # NixOS has no FHS /lib/ld-linux-aarch64.so.1: shim every FHS ELF binary in CUDA_DIR
+          # using the exact same Nix loader pattern proven in hanzoai/ci:bin/rust-toolchain.
+          loader="$(gcc -print-file-name=ld-linux-aarch64.so.1 2>/dev/null || true)"
+          if [[ "$loader" == /nix/store/* && -x "$loader" ]]; then
+            gcc_lib="$(gcc -print-file-name=libgcc_s.so.1 2>/dev/null || true)"
+            stdcxx_lib="$(g++ -print-file-name=libstdc++.so.6 2>/dev/null || gcc -print-file-name=libstdc++.so.6 2>/dev/null || true)"
+            z_lib="$(ldd "$(type -P curl)" | awk '$1=="libz.so.1" {print $3}')"
+            cuda_libs="${CUDA_DIR}/lib:${CUDA_DIR}/nvvm/lib64:${loader%/*}"
+            [ -f "$gcc_lib" ] && cuda_libs="${cuda_libs}:${gcc_lib%/*}"
+            [ -f "$stdcxx_lib" ] && cuda_libs="${cuda_libs}:${stdcxx_lib%/*}"
+            [ -f "$z_lib" ] && cuda_libs="${cuda_libs}:${z_lib%/*}"
+
+            shimmed=0
+            while IFS= read -r -d '' tool; do
+              case "$tool" in
+                *.so|*.so.*|*.a|*.o|*.real|*/loader|*.profile|*.sh) continue ;;
+              esac
+              magic="$(head -c 4 "$tool" 2>/dev/null | od -An -tx1 | tr -d ' \n' || true)"
+              [ "$magic" = "7f454c46" ] || continue
+              dir="${tool%/*}"
+              [ -x "$dir/loader" ] || cp -- "$loader" "$dir/loader"
+              mv -- "$tool" "$tool.real"
+              printf '#!/usr/bin/env bash\nexec %q --argv0 "$0" --library-path %q %q "$@"\n' \
+                "$dir/loader" "$cuda_libs" "$tool.real" > "$tool"
+              chmod 755 "$tool"
+              shimmed=$((shimmed + 1))
+            done < <(find "$CUDA_DIR/bin" "$CUDA_DIR/nvvm/bin" -type f -perm -111 -print0 2>/dev/null)
+            echo "Nix-shimmed ${shimmed} CUDA 13.0.2 ELF binaries using ${loader}"
+          fi
+
+          "$CUDA_DIR/bin/nvcc" --version
+          "$CUDA_DIR/bin/cuobjdump" --version
+
+          # 2-second fail-fast CUDA + CCCL + host g++ + cuobjdump smoke test
+          smoke_cu="${RUNNER_TEMP:-/tmp}/cuda_smoke.cu"
+          smoke_o="${RUNNER_TEMP:-/tmp}/cuda_smoke.o"
+          cat > "$smoke_cu" <<'CU'
+          #include <cuda_runtime.h>
+          #include <cuda/std/cstdint>
+          __global__ void k(cuda::std::uint32_t *out) { if (threadIdx.x == 0) out[0] = 42u; }
+          CU
+          if ! "$CUDA_DIR/bin/nvcc" -arch=sm_80 -I"$CUDA_DIR/include" -I"$CUDA_DIR/include/cccl" -c "$smoke_cu" -o "$smoke_o" 2>"${RUNNER_TEMP:-/tmp}/smoke.err"; then
+            if grep -qi "unsupported GNU version\|not supported" "${RUNNER_TEMP:-/tmp}/smoke.err"; then
+              echo "Adding --allow-unsupported-compiler to nvcc.profile for NixOS GCC compatibility"
+              printf '\nNVCC_PREPEND_FLAGS += --allow-unsupported-compiler\n' >> "$CUDA_DIR/bin/nvcc.profile"
+              "$CUDA_DIR/bin/nvcc" -arch=sm_80 -I"$CUDA_DIR/include" -I"$CUDA_DIR/include/cccl" -c "$smoke_cu" -o "$smoke_o"
+            else
+              cat "${RUNNER_TEMP:-/tmp}/smoke.err" >&2
+              exit 1
+            fi
+          fi
+          "$CUDA_DIR/bin/cuobjdump" --list-elf "$smoke_o"
+          rm -f "$smoke_cu" "$smoke_o" "${RUNNER_TEMP:-/tmp}/smoke.err"
+
+          echo "CUDA_HOME=${CUDA_DIR}" >> "$GITHUB_ENV"
+          echo "CUDA_PATH=${CUDA_DIR}" >> "$GITHUB_ENV"
+          echo "CUDA_ROOT=${CUDA_DIR}" >> "$GITHUB_ENV"
+          echo "NVCC=${CUDA_DIR}/bin/nvcc" >> "$GITHUB_ENV"
+          echo "CPATH=${CUDA_DIR}/include:${CUDA_DIR}/include/cccl:${CPATH:-}" >> "$GITHUB_ENV"
+          echo "LIBRARY_PATH=${CUDA_DIR}/lib64:${CUDA_DIR}/lib64/stubs:${LIBRARY_PATH:-}" >> "$GITHUB_ENV"
+          echo "${CUDA_DIR}/bin" >> "$GITHUB_PATH"
+
+      - name: Run unit tests and build universal CUDA hanzo-engine, zen7-qat, and hanzo-nvfp4
         shell: bash
-        env:
-          HANZO_ENGINE_COMMIT: ${{ github.sha }}
         run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/build-zen7-tools.sh" <<'EOF'
           set -euo pipefail
           ARCH="arm64"
           TARGET_DIR="target-cuda-universal"
           mkdir -p dist
 
-          # 1. Universal CUDA hanzo-engine (verifies universal cubins + compute_80 PTX)
+          echo "=== Tool versions ==="
+          rustc -V
+          cargo -V
+          nvcc --version | tail -n 2
+
+          echo "=== 1. Unit tests: hybrid_prefix + zen7_qat::tests ==="
+          cargo test --locked -p hanzo-engine --lib -- hybrid_prefix
+          cargo test --locked -p hanzo-engine --lib -- zen7_qat::tests
+
+          echo "=== 2. Universal CUDA hanzo-engine (verifies universal cubins + compute_80 PTX) ==="
           bash scripts/build-cuda-release-test.sh
           bash scripts/build-cuda-release.sh --universal
 
-          # 2. Universal CUDA zen7-qat (reuses target-cuda-universal compiled crates)
-          cargo build --release \
+          echo "=== 3. Universal CUDA zen7-qat (reuses target-cuda-universal compiled crates) ==="
+          cargo build --locked --release \
             --target-dir "${TARGET_DIR}" \
             --package hanzo-engine \
             --bin zen7-qat \
             --features cuda
-          QAT_BIN="${TARGET_DIR}/release/zen7-qat"
-          test -f "${QAT_BIN}"
-          strip "${QAT_BIN}" || true
-          COPYFILE_DISABLE=1 tar -czf "dist/zen7-qat-linux-${ARCH}-cuda.tar.gz" \
-            -C "${TARGET_DIR}/release" zen7-qat
-          (cd dist && sha256sum "zen7-qat-linux-${ARCH}-cuda.tar.gz" > "zen7-qat-linux-${ARCH}-cuda.tar.gz.sha256")
 
-          # 3. Pure-Rust CPU streaming hanzo-nvfp4 quantizer
-          cargo build --release \
+          echo "=== 4. Pure-Rust CPU streaming hanzo-nvfp4 quantizer ==="
+          cargo build --locked --release \
             --target-dir "${TARGET_DIR}" \
             --package hanzo-quant \
             --bin hanzo-nvfp4
-          NVFP4_BIN="${TARGET_DIR}/release/hanzo-nvfp4"
-          test -f "${NVFP4_BIN}"
-          strip "${NVFP4_BIN}" || true
-          COPYFILE_DISABLE=1 tar -czf "dist/hanzo-nvfp4-linux-${ARCH}.tar.gz" \
-            -C "${TARGET_DIR}/release" hanzo-nvfp4
-          (cd dist && sha256sum "hanzo-nvfp4-linux-${ARCH}.tar.gz" > "hanzo-nvfp4-linux-${ARCH}.tar.gz.sha256")
 
-          # Verify all checksums and stamp exact git commit
+          echo "=== 5. Patch NixOS ELF interpreter/RPATH -> standard FHS /lib/ld-linux-aarch64.so.1 for Ubuntu 24.04 ==="
+          PATCHELF_BIN="$(command -v patchelf || true)"
+          if [ -z "$PATCHELF_BIN" ]; then
+            pe_tar="${RUNNER_TEMP:-/tmp}/patchelf-${PATCHELF_VERSION}-aarch64.tar.gz"
+            curl -q -fsSL --proto '=https' --retry 5 --retry-delay 5 --retry-all-errors \
+              "https://github.com/NixOS/patchelf/releases/download/${PATCHELF_VERSION}/patchelf-${PATCHELF_VERSION}-aarch64.tar.gz" \
+              -o "$pe_tar"
+            printf '%s  %s\n' "${PATCHELF_SHA256_AARCH64}" "$pe_tar" | sha256sum -c -
+            pe_dir="${RUNNER_TEMP:-/tmp}/patchelf-bin"
+            mkdir -p "$pe_dir"
+            tar -xzf "$pe_tar" -C "$pe_dir" --strip-components=2 ./bin/patchelf
+            rm -f "$pe_tar"
+            PATCHELF_BIN="$pe_dir/patchelf"
+            loader="$(gcc -print-file-name=ld-linux-aarch64.so.1 2>/dev/null || true)"
+            if [[ "$loader" == /nix/store/* && -x "$loader" ]]; then
+              gcc_lib="$(gcc -print-file-name=libgcc_s.so.1 2>/dev/null || true)"
+              stdcxx_lib="$(g++ -print-file-name=libstdc++.so.6 2>/dev/null || true)"
+              pe_libs="${loader%/*}:${gcc_lib%/*}:${stdcxx_lib%/*}"
+              cp -- "$loader" "$pe_dir/loader"
+              mv -- "$PATCHELF_BIN" "$PATCHELF_BIN.real"
+              printf '#!/usr/bin/env bash\nexec %q --argv0 "$0" --library-path %q %q "$@"\n' \
+                "$pe_dir/loader" "$pe_libs" "$PATCHELF_BIN.real" > "$PATCHELF_BIN"
+              chmod 755 "$PATCHELF_BIN"
+            fi
+          fi
+          "$PATCHELF_BIN" --version
+
+          package_bin() {
+            local bin_name="$1" asset_name="$2"
+            local bin_path="${TARGET_DIR}/release/${bin_name}"
+            test -f "$bin_path"
+            strip "$bin_path" || true
+            local cur_interp
+            cur_interp="$(readelf -l "$bin_path" 2>/dev/null | awk '/Requesting program interpreter:/ {gsub(/[\[\]]/, "", $NF); print $NF}' || true)"
+            if [[ "$cur_interp" == /nix/store/* ]]; then
+              "$PATCHELF_BIN" --set-interpreter /lib/ld-linux-aarch64.so.1 "$bin_path"
+              "$PATCHELF_BIN" --remove-rpath "$bin_path" || true
+            fi
+            echo "--- ELF audit: ${bin_name} ---"
+            readelf -l "$bin_path" 2>/dev/null | grep "interpreter" || true
+            readelf -V "$bin_path" 2>/dev/null | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -Vu | tail -n 5 || true
+            COPYFILE_DISABLE=1 tar -czf "dist/${asset_name}" -C "${TARGET_DIR}/release" "${bin_name}"
+            (cd dist && sha256sum "${asset_name}" > "${asset_name}.sha256")
+          }
+
+          # Re-package hanzo-engine after FHS ELF interpreter fixup (already cuobjdump-verified above)
+          package_bin "hanzo-engine" "hanzo-engine-linux-${ARCH}-cuda.tar.gz"
+          package_bin "zen7-qat"     "zen7-qat-linux-${ARCH}-cuda.tar.gz"
+          package_bin "hanzo-nvfp4"  "hanzo-nvfp4-linux-${ARCH}.tar.gz"
+
           cd dist
           sha256sum -c "hanzo-engine-linux-${ARCH}-cuda.tar.gz.sha256"
           sha256sum -c "zen7-qat-linux-${ARCH}-cuda.tar.gz.sha256"
           sha256sum -c "hanzo-nvfp4-linux-${ARCH}.tar.gz.sha256"
-          git rev-parse HEAD > SOURCE_COMMIT
+          printf '%s\n' "${RESOLVED_SHA}" > SOURCE_COMMIT
           ls -lh
+          EOF
+          exec bash "$RUNNER_TEMP/rust-toolchain" "$RUST_VERSION" -- \
+            bash "$RUNNER_TEMP/build-zen7-tools.sh"
 
       - uses: actions/upload-artifact@v3
         with:
-          name: zen7-tools-linux-arm64-cuda-${{ github.sha }}
+          name: zen7-tools-linux-arm64-cuda-${{ env.RESOLVED_SHA }}
           path: dist/
           if-no-files-found: error
 
@@ -143,12 +369,30 @@ jobs:
       CARGO_ENCODED_RUSTFLAGS: ""
       CARGO_INCREMENTAL: "0"
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout source via Factory archive
+        env:
+          FACTORY_TOKEN: ${{ github.token }}
+          FACTORY_SERVER_URL: ${{ github.server_url }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          eval "$RETRY"
+          factory_url="${FACTORY_SERVER_URL:-https://factory.hanzo.ai}"
+          api="${GITHUB_API_URL:-${factory_url%/}/v1}"
+          tarball="${RUNNER_TEMP:-/tmp}/source-${SHA}.tar.gz"
+          rm -f "$tarball"
+          find . -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+          retry "factory-archive" curl -q -fsSL --retry 2 --retry-delay 3 --retry-all-errors --connect-timeout 20 --max-time 90 \
+            -H "Authorization: token ${FACTORY_TOKEN}" \
+            "${api}/repos/${REPO}/archive/${SHA}.tar.gz" -o "$tarball"
+          tar -xzf "$tarball" --strip-components=1
+          rm -f "$tarball"
+          echo "RESOLVED_SHA=${SHA}" >> "$GITHUB_ENV"
+          echo "HANZO_ENGINE_COMMIT=${SHA}" >> "$GITHUB_ENV"
 
       - name: Build Metal hanzo-engine, zen7-qat, and hanzo-nvfp4 (darwin-arm64)
         shell: bash
-        env:
-          HANZO_ENGINE_COMMIT: ${{ github.sha }}
         run: |
           set -euo pipefail
           export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:$PATH"
@@ -156,11 +400,11 @@ jobs:
           rustup target add "${TARGET}"
           mkdir -p dist
 
-          cargo build --release --package hanzo-cli --bin hanzo-engine \
+          cargo build --locked --release --package hanzo-cli --bin hanzo-engine \
             --target "${TARGET}" --features metal,accelerate
-          cargo build --release --package hanzo-engine --bin zen7-qat \
+          cargo build --locked --release --package hanzo-engine --bin zen7-qat \
             --target "${TARGET}" --features metal,accelerate
-          cargo build --release --package hanzo-quant --bin hanzo-nvfp4 \
+          cargo build --locked --release --package hanzo-quant --bin hanzo-nvfp4 \
             --target "${TARGET}"
 
           for bin in hanzo-engine zen7-qat hanzo-nvfp4; do
@@ -178,11 +422,11 @@ jobs:
 
           cd dist
           shasum -a 256 -c *.sha256
-          git rev-parse HEAD > SOURCE_COMMIT
+          printf '%s\n' "${RESOLVED_SHA}" > SOURCE_COMMIT
           ls -lh
 
       - uses: actions/upload-artifact@v3
         with:
-          name: zen7-tools-darwin-arm64-metal-${{ github.sha }}
+          name: zen7-tools-darwin-arm64-metal-${{ env.RESOLVED_SHA }}
           path: dist/
           if-no-files-found: error
