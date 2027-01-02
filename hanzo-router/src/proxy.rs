@@ -2372,18 +2372,18 @@ mod e2e {
         balancer.register(
             "qwen",
             Replica {
-                id: "dgx".into(),
+                id: "replica-a".into(),
                 weight: 100,
-                ..Replica::new(named("dgx").await)
+                ..Replica::new(named("replica-a").await)
             },
         );
         balancer.register(
             "qwen",
             Replica {
-                id: "evo".into(),
+                id: "replica-b".into(),
                 weight: 1000,
                 cache_salt: false,
-                ..Replica::new(named("evo").await)
+                ..Replica::new(named("replica-b").await)
             },
         );
         let base = start_proxy(balancer, Duration::from_secs(60)).await;
@@ -2408,18 +2408,18 @@ mod e2e {
         };
         assert_eq!(
             ask(None, None).await,
-            "evo",
+            "replica-b",
             "an unsalted request follows weight"
         );
         for _ in 0..3 {
             assert_eq!(
                 ask(Some("acme"), None).await,
-                "dgx",
+                "replica-a",
                 "an org's request reached the shared cache"
             );
             assert_eq!(
                 ask(None, Some("mine")).await,
-                "dgx",
+                "replica-a",
                 "a salted request reached the shared cache"
             );
         }

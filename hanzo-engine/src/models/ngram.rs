@@ -2899,8 +2899,8 @@ mod tests {
                 ModeMemoryBank::new("coder", ModeNamespace::Public, ROW, DType::F32, false)?;
             coder.write(&[(target_row_a, vec![5.25; ROW])])?;
             let mut priv_bank = ModeMemoryBank::new(
-                "private_hanzo_inc",
-                ModeNamespace::Private("hanzo-inc".into()),
+                "private_acme",
+                ModeNamespace::Private("acme-org".into()),
                 ROW,
                 DType::F32,
                 false,
@@ -2912,7 +2912,7 @@ mod tests {
             session.registry_mut().load(priv_bank)?;
 
             assert!(session
-                .compose_banks(&["private_hanzo_inc".into()], &[], &base_prov)
+                .compose_banks(&["private_acme".into()], &[], &base_prov)
                 .is_err());
 
             let (prov_pub, rep_pub) = session.bind_request("zen7-coder", &[], &base_prov)?;
@@ -2933,7 +2933,7 @@ mod tests {
             assert_eq!(&pub_embed[3 * ROW..4 * ROW], &base_vec[3 * ROW..4 * ROW]);
 
             let (prov_priv, rep_priv) =
-                session.bind_request("zen7-coder", &["hanzo-inc"], &base_prov)?;
+                session.bind_request("zen7-coder", &["acme-org"], &base_prov)?;
             assert_eq!(rep_priv.overlay_revision, 2);
             assert_eq!(prov_priv.overlay_rev, Some(2));
             assert_ne!(prov_priv.isolation_digest(), prov_pub.isolation_digest());

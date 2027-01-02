@@ -20,6 +20,7 @@
 #![deny(warnings)]
 
 pub mod degeneracy;
+pub mod knowledge;
 pub mod migration;
 pub mod registry;
 pub mod witness;
@@ -32,20 +33,31 @@ use serde::{Deserialize, Serialize};
 pub use degeneracy::{
     DegeneracyGate, DegeneracyGateConfig, DegeneracyReason, DegeneracyVerdict, QuantizationFormat,
 };
+pub use knowledge::{
+    Assumptions, ContradictionRecord, ContradictionWitness, DegeneracyCheckInput, EpistemicStatus,
+    GateCertificate, K0VerificationReport, K0Verifier, KnowledgeGraph, KnowledgeObject,
+    KnowledgeProvenanceEvent, LogicalInstitution, Proposition, ProvenanceReceipt, RootKernelPin,
+    StrictK0Verifier, TypedTenGateCertificate, WitnessPayload, CANONICAL_LEAN_VERSION,
+    CANONICAL_VERIFIER_POLICY_VERSION, CANONICAL_Z3_VERSION, MLDSA65_KNOWLEDGE_DOMAIN,
+};
 pub use migration::{
     decode_v1, decode_v2, encode_v1, map_v1_entries, map_v2_entries, migrate_plebank_v1_to_v2,
     MigrationProvenance, PleBankV1Artifact, PleBankV2Artifact, SemanticBankEntry, SemanticPayload,
 };
 pub use registry::{
-    BackTranslationProvenance, BitDeltaSlice, EpistemicBitDeltaRegistry, EpistemicOverlay,
-    EpistemicPersona, EpistemicRegistrySnapshot, SHARED_MOE_EXPERT_END_LAYER,
+    BackTranslationProvenance, BitDeltaSlice, CommitReceipt, DurableRegistryState,
+    EpistemicBitDeltaRegistry, EpistemicOverlay, EpistemicPersona, EpistemicRegistrySnapshot,
+    RegistryTransaction, RetractionReceipt, RollbackReceipt, SHARED_MOE_EXPERT_END_LAYER,
     SHARED_MOE_EXPERT_START_LAYER,
 };
 pub use witness::{
-    compute_cayley_dickson_degeneracy, octonion_mul, sedenion_mul, Cl41GradeEnergies,
-    MappedWitnessedPleBank, MlDsa65Envelope, OffShellResidualWitness, WitnessedPleBankHeader,
-    MAX_WITNESSED_HEADER_BYTES, MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SIGNATURE_BYTES,
-    MLDSA65_WITNESS_DOMAIN, WITNESSED_PLEBANK_MAGIC, WITNESSED_PLEBANK_SCHEMA,
+    compute_cayley_dickson_degeneracy, decode_exact_with_witness, decode_quantized_with_bound,
+    encode_exact_with_witness, mldsa65_verifying_key_hex_from_seed, octonion_mul, sedenion_mul,
+    ApproximationGuarantee, Cl41GradeEnergies, DecodePolicy, EncodedProjection, ExactFiberWitness,
+    MappedWitnessedPleBank, MlDsa65Envelope, OffShellResidualWitness, QuantizedBoundWitness,
+    WitnessedPleBankHeader, MAX_WITNESSED_HEADER_BYTES, MLDSA65_PUBLIC_KEY_BYTES,
+    MLDSA65_SIGNATURE_BYTES, MLDSA65_WITNESS_DOMAIN, WITNESSED_PLEBANK_MAGIC,
+    WITNESSED_PLEBANK_SCHEMA,
 };
 
 /// HIP-0311 execution track enforcing fail-closed separation between weight-only evaluations
@@ -197,6 +209,28 @@ pub enum WitnessError {
     },
     #[error("rollback error: {0}")]
     Rollback(String),
+    #[error("approximation bound exceeded on `{metric}`: actual {actual} > bound {bound}")]
+    ApproximationBoundExceeded {
+        metric: &'static str,
+        actual: f64,
+        bound: f64,
+    },
+    #[error("root kernel pin mismatch on `{field}`: expected `{expected}`, got `{actual}`")]
+    KernelPinMismatch {
+        field: &'static str,
+        expected: String,
+        actual: String,
+    },
+    #[error("mandatory gate `{gate}` rejected: {reason}")]
+    GateRejected { gate: &'static str, reason: String },
+    #[error("degeneracy gate rejected candidate: {reasons:?}")]
+    DegeneracyRejected { reasons: Vec<String> },
+    #[error("knowledge object `{0}` not found")]
+    KnowledgeNotFound(String),
+    #[error("knowledge object `{object_id}` is retracted or obstructed: {reason}")]
+    KnowledgeRetracted { object_id: String, reason: String },
+    #[error("transactional commit failed: {0}")]
+    TransactionFailed(String),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
     #[error("JSON serialization error: {0}")]
