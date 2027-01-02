@@ -10,11 +10,13 @@ on:
   workflow_dispatch:
     inputs:
       build_darwin:
-        description: "Also build macOS Apple Silicon Metal binaries on [metal] runner when online"
+        description: "Also build macOS Apple Silicon Metal binaries on [metal] runner when online ('true' or 'false')"
         required: false
-        default: false
-        type: boolean
+        default: "false"
+        type: string
   push:
+    tags:
+      - 'zen7-tools-*'
     branches:
       - main
       - 'feat/zen7-*'
@@ -48,7 +50,7 @@ on:
       - 'hanzo-quant/src/bin/nvfp4.rs'
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: zen7-tools-candidate-${{ github.ref }}
@@ -348,6 +350,8 @@ jobs:
           sha256sum -c "hanzo-engine-linux-${ARCH}-cuda.tar.gz.sha256"
           sha256sum -c "zen7-qat-linux-${ARCH}-cuda.tar.gz.sha256"
           sha256sum -c "hanzo-nvfp4-linux-${ARCH}.tar.gz.sha256"
+          LC_ALL=C sha256sum "hanzo-engine-linux-${ARCH}-cuda.tar.gz" "zen7-qat-linux-${ARCH}-cuda.tar.gz" "hanzo-nvfp4-linux-${ARCH}.tar.gz" > SHA256SUMS
+          sha256sum -c SHA256SUMS
           printf '%s\n' "${RESOLVED_SHA}" > SOURCE_COMMIT
           ls -lh
           EOF
@@ -360,9 +364,70 @@ jobs:
           path: dist/
           if-no-files-found: error
 
+      - name: Publish candidate tarballs to Factory Release
+        env:
+          FACTORY_TOKEN: ${{ github.token }}
+          FACTORY_SERVER_URL: ${{ github.server_url }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          eval "$RETRY"
+          factory_url="${FACTORY_SERVER_URL:-https://factory.hanzo.ai}"
+          factory_url="${factory_url%/}"
+          api="${GITHUB_API_URL:-${factory_url}/v1}"
+          auth="Authorization: token ${FACTORY_TOKEN}"
+          short_sha="${RESOLVED_SHA:0:9}"
+          if [[ "${GITHUB_REF:-}" == refs/tags/zen7-tools-* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            PRERELEASE=false
+          else
+            TAG="zen7-tools-v3h-${short_sha}"
+            PRERELEASE=true
+          fi
+
+          get_release_id() {
+            curl -q -sS --retry 5 --retry-delay 3 --retry-all-errors --connect-timeout 20 \
+              -o "$RUNNER_TEMP/rel.json" -w '%{http_code}' -H "$auth" \
+              "$api/repos/$REPO/releases/tags/$TAG" || echo "000"
+          }
+          code="$(get_release_id)"
+          if [ "$code" != "200" ]; then
+            jq -nc --arg t "$TAG" --arg sha "${RESOLVED_SHA}" --argjson pre "$PRERELEASE" \
+              '{tag_name:$t,target_commitish:$sha,name:$t,draft:false,prerelease:$pre}' > "$RUNNER_TEMP/rel-req.json"
+            pcode="$(curl -q -sS --connect-timeout 20 -o "$RUNNER_TEMP/rel.json" -w '%{http_code}' -X POST -H "$auth" \
+              -H 'Content-Type: application/json' --data @"$RUNNER_TEMP/rel-req.json" \
+              "$api/repos/$REPO/releases" || echo "000")"
+            if [ "$pcode" != "201" ] && [ "$pcode" != "200" ]; then
+              code="$(get_release_id)"
+              [ "$code" = "200" ] || { echo "::error::create/get Factory release $TAG failed (post=$pcode, get=$code): $(cat "$RUNNER_TEMP/rel.json")"; exit 1; }
+            fi
+          fi
+          rid="$(jq -r '.id // empty' "$RUNNER_TEMP/rel.json")"
+          [ -n "$rid" ] || { echo "::error::missing Factory release id for $TAG"; exit 1; }
+          echo "Factory release ${TAG} (id=${rid}, prerelease=${PRERELEASE}, commit=${RESOLVED_SHA})"
+
+          for f in \
+            hanzo-engine-linux-arm64-cuda.tar.gz \
+            hanzo-engine-linux-arm64-cuda.tar.gz.sha256 \
+            zen7-qat-linux-arm64-cuda.tar.gz \
+            zen7-qat-linux-arm64-cuda.tar.gz.sha256 \
+            hanzo-nvfp4-linux-arm64.tar.gz \
+            hanzo-nvfp4-linux-arm64.tar.gz.sha256 \
+            SOURCE_COMMIT \
+            SHA256SUMS; do
+            test -f "dist/$f"
+            old="$(curl -q -sS --retry 5 --retry-delay 3 -H "$auth" "$api/repos/$REPO/releases/$rid/assets" \
+              | jq -r --arg n "$f" '.[]? | select(.name == $n) | .id' | head -1 || true)"
+            [ -z "$old" ] || curl -q -fsS -X DELETE -H "$auth" "$api/repos/$REPO/releases/$rid/assets/$old" >/dev/null || true
+            retry "upload:${f}" curl -q -fsS --retry 3 --retry-delay 5 --retry-all-errors --connect-timeout 20 --max-time 600 \
+              -X POST -H "$auth" -H 'Content-Type: application/octet-stream' \
+              --data-binary @"dist/$f" "$api/repos/$REPO/releases/$rid/assets?name=$f" >/dev/null
+            echo "uploaded ${factory_url}/${REPO}/releases/download/${TAG}/${f}"
+          done
+
   build-darwin-metal:
     name: zen7-tools-darwin-arm64-metal
-    if: github.event_name == 'workflow_dispatch' && inputs.build_darwin == true
+    if: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.build_darwin == 'true' }}
     runs-on: [metal]
     timeout-minutes: 180
     env:
@@ -422,6 +487,8 @@ jobs:
 
           cd dist
           shasum -a 256 -c *.sha256
+          LC_ALL=C shasum -a 256 hanzo-engine-darwin-arm64-metal.tar.gz zen7-qat-darwin-arm64-metal.tar.gz hanzo-nvfp4-darwin-arm64.tar.gz > SHA256SUMS.darwin-arm64
+          shasum -a 256 -c SHA256SUMS.darwin-arm64
           printf '%s\n' "${RESOLVED_SHA}" > SOURCE_COMMIT
           ls -lh
 
@@ -430,3 +497,62 @@ jobs:
           name: zen7-tools-darwin-arm64-metal-${{ env.RESOLVED_SHA }}
           path: dist/
           if-no-files-found: error
+
+      - name: Publish darwin-arm64 candidate tarballs to Factory Release
+        env:
+          FACTORY_TOKEN: ${{ github.token }}
+          FACTORY_SERVER_URL: ${{ github.server_url }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          eval "$RETRY"
+          factory_url="${FACTORY_SERVER_URL:-https://factory.hanzo.ai}"
+          factory_url="${factory_url%/}"
+          api="${GITHUB_API_URL:-${factory_url}/v1}"
+          auth="Authorization: token ${FACTORY_TOKEN}"
+          short_sha="${RESOLVED_SHA:0:9}"
+          if [[ "${GITHUB_REF:-}" == refs/tags/zen7-tools-* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            PRERELEASE=false
+          else
+            TAG="zen7-tools-v3h-${short_sha}"
+            PRERELEASE=true
+          fi
+
+          get_release_id() {
+            curl -q -sS --retry 5 --retry-delay 3 --retry-all-errors --connect-timeout 20 \
+              -o "$RUNNER_TEMP/rel.json" -w '%{http_code}' -H "$auth" \
+              "$api/repos/$REPO/releases/tags/$TAG" || echo "000"
+          }
+          code="$(get_release_id)"
+          if [ "$code" != "200" ]; then
+            jq -nc --arg t "$TAG" --arg sha "${RESOLVED_SHA}" --argjson pre "$PRERELEASE" \
+              '{tag_name:$t,target_commitish:$sha,name:$t,draft:false,prerelease:$pre}' > "$RUNNER_TEMP/rel-req.json"
+            pcode="$(curl -q -sS --connect-timeout 20 -o "$RUNNER_TEMP/rel.json" -w '%{http_code}' -X POST -H "$auth" \
+              -H 'Content-Type: application/json' --data @"$RUNNER_TEMP/rel-req.json" \
+              "$api/repos/$REPO/releases" || echo "000")"
+            if [ "$pcode" != "201" ] && [ "$pcode" != "200" ]; then
+              code="$(get_release_id)"
+              [ "$code" = "200" ] || { echo "::error::create/get Factory release $TAG failed (post=$pcode, get=$code): $(cat "$RUNNER_TEMP/rel.json")"; exit 1; }
+            fi
+          fi
+          rid="$(jq -r '.id // empty' "$RUNNER_TEMP/rel.json")"
+          [ -n "$rid" ] || { echo "::error::missing Factory release id for $TAG"; exit 1; }
+
+          for f in \
+            hanzo-engine-darwin-arm64-metal.tar.gz \
+            hanzo-engine-darwin-arm64-metal.tar.gz.sha256 \
+            zen7-qat-darwin-arm64-metal.tar.gz \
+            zen7-qat-darwin-arm64-metal.tar.gz.sha256 \
+            hanzo-nvfp4-darwin-arm64.tar.gz \
+            hanzo-nvfp4-darwin-arm64.tar.gz.sha256 \
+            SHA256SUMS.darwin-arm64; do
+            test -f "dist/$f"
+            old="$(curl -q -sS --retry 5 --retry-delay 3 -H "$auth" "$api/repos/$REPO/releases/$rid/assets" \
+              | jq -r --arg n "$f" '.[]? | select(.name == $n) | .id' | head -1 || true)"
+            [ -z "$old" ] || curl -q -fsS -X DELETE -H "$auth" "$api/repos/$REPO/releases/$rid/assets/$old" >/dev/null || true
+            retry "upload:${f}" curl -q -fsS --retry 3 --retry-delay 5 --retry-all-errors --connect-timeout 20 --max-time 600 \
+              -X POST -H "$auth" -H 'Content-Type: application/octet-stream' \
+              --data-binary @"dist/$f" "$api/repos/$REPO/releases/$rid/assets?name=$f" >/dev/null
+            echo "uploaded ${factory_url}/${REPO}/releases/download/${TAG}/${f}"
+          done
