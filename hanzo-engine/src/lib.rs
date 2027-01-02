@@ -67,6 +67,7 @@ pub use moe::{
     PrefetchStats, ShardedExpertCache,
 };
 mod ops;
+pub mod deterministic;
 pub mod poi;
 pub mod poi_forward;
 pub mod poi_graph;
