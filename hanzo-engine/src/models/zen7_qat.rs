@@ -2507,6 +2507,37 @@ pub fn qat_example_loss_with_rlvr(
     Ok((loss, primary, kl, cf))
 }
 
+// Both full-logit and chunked losses must reject invalid anchors before the RLVR/CE branches.
+fn checked_row_weight(
+    ex: &LoadedTeacherExample,
+    kl_beta: f64,
+    unified: &UnifiedObjectiveConfig,
+) -> hanzo_ml::Result<f64> {
+    let weight = unified.sample_weights.get(&ex.meta.index).copied().unwrap_or(1.0);
+    if !weight.is_finite() || weight <= 0.0 {
+        hanzo_ml::bail!("example '{}' requires a positive finite sample weight", ex.meta.id);
+    }
+    if ex.meta.kl_lock {
+        let beta = kl_beta * unified.retention_weight * weight;
+        let expected = ex.target_positions.len().checked_mul(ex.top_k);
+        if ex.rlvr.is_some()
+            || !ex.meta.use_kl
+            || !beta.is_finite()
+            || beta <= 0.0
+            || ex.top_k == 0
+            || ex.target_positions.is_empty()
+            || expected != Some(ex.topk_ids.len())
+            || expected != Some(ex.topk_log_probs.len())
+        {
+            hanzo_ml::bail!(
+                "KL anchor '{}' needs a positive KL weight, valid teacher top-k and no RLVR target",
+                ex.meta.id
+            );
+        }
+    }
+    Ok(weight)
+}
+
 /// Unified full-logit loss supporting selective KL masking (`--sft-kl-beta`), retention
 /// weighting (`--retention-weight`), outcome RLVR weighting (`--rlvr-weight`), per-row
 /// `sample_weights`, and exact token entropy telemetry.
@@ -2524,12 +2555,7 @@ pub fn qat_example_loss_unified(
     if m == 0 {
         hanzo_ml::bail!("LoadedTeacherExample has zero learned tokens");
     }
-    let row_weight = unified
-        .sample_weights
-        .get(&ex.meta.index)
-        .copied()
-        .unwrap_or(1.0)
-        .max(0.0);
+    let row_weight = checked_row_weight(ex, kl_beta, unified)?;
 
     let pos_t = Tensor::new(ex.target_positions.as_slice(), dev)?;
     let picked = logits
@@ -2704,12 +2730,7 @@ pub fn qat_chunked_head_loss_and_cotangent_unified(
     let x_dtype = x_last.dtype();
     let x_flat = x_last.squeeze(0)?; // [seq_len, streams, hidden]
     let chunk_size = chunk_tokens.max(1);
-    let row_weight = unified
-        .sample_weights
-        .get(&ex.meta.index)
-        .copied()
-        .unwrap_or(1.0)
-        .max(0.0);
+    let row_weight = checked_row_weight(ex, kl_beta, unified)?;
 
     let eff_ce_weight = effective_ce_weight(ce_weight, ex.meta.kl_lock) * row_weight;
     let eff_kl_beta = effective_kl_weight(
@@ -3050,6 +3071,12 @@ fn load_prompt_items(path: &Path) -> Result<Vec<PromptItem>> {
         }
         let item: PromptItem = serde_json::from_str(trimmed)
             .with_context(|| format!("parse JSONL line {} in {}", idx + 1, path.display()))?;
+        if item.weight.is_some_and(|w| !w.is_finite() || w <= 0.0) {
+            bail!("invalid sample weight on capture line {}", idx + 1);
+        }
+        if item.kl_lock && (!item.use_kl || item.reward.is_some() || item.advantage.is_some()) {
+            bail!("KL anchor on capture line {} requires use_kl and no RLVR target", idx + 1);
+        }
         items.push(item);
     }
     if items.is_empty() {
@@ -5664,6 +5691,14 @@ pub fn load_sft_jsonl_examples_with_rlvr(
         let line_no = line_idx + 1;
         let raw_val: serde_json::Value = serde_json::from_str(trimmed)
             .with_context(|| format!("parse JSONL line {line_no} in {}", path.display()))?;
+        // The direct SFT reader has no teacher logits and cannot honor a KL contract.
+        for key in ["kl_lock", "use_kl"] {
+            if raw_val.get(key).is_some_and(|v| v.as_bool() != Some(false)) {
+                bail!(
+                    "SFT line {line_no} sets {key}: use capture-teacher --prompts and recover --teacher-cache"
+                );
+            }
+        }
         let row: SftJsonlRow = serde_json::from_value(raw_val.clone())
             .with_context(|| format!("parse SFT/RLVR row line {line_no} in {}", path.display()))?;
 
@@ -7574,7 +7609,9 @@ pub fn collect_growth_windows_over_examples(
             let mut nll_count = 0usize;
             for ex in &examples[start..end] {
                 let logits = forward_example_logits(model, ex, dev)?;
-                let (_, ce_val, _) = qat_example_loss(&logits, ex, 1.0, 0.0, 1.0)?;
+                // This diagnostic measures NLL even on anchors. It never updates parameters.
+                let ce_val = (sft_loss(&logits, &ex.example)? / ex.target_positions.len().max(1) as f64)?
+                    .to_scalar::<f32>()? as f64;
                 if ce_val.is_finite() && ce_val > 0.0 {
                     nll_sum += ce_val;
                     nll_count += 1;
@@ -8194,8 +8231,17 @@ pub fn run_recover(args: &RecoverArgs) -> Result<()> {
     if let Some(ref tc) = args.teacher_cache {
         let (tc_examples, tc_weights) =
             load_teacher_cache_with_weights(tc, args.from_hidden_layer)?;
+        // Refuse invalid anchors before loading large student weights or taking any optimizer step.
+        let objective = UnifiedObjectiveConfig {
+            sample_weights: tc_weights,
+            retention_weight: args.retention_weight,
+            ..Default::default()
+        };
+        for ex in &tc_examples {
+            checked_row_weight(ex, effective_kl_beta, &objective)?;
+        }
         examples.extend(tc_examples);
-        sample_weights.extend(tc_weights);
+        sample_weights.extend(objective.sample_weights);
     }
     if let Some(ref sft_path) = args.sft_jsonl {
         let tokenizer = load_tokenizer(&args.student, args.tokenizer.as_deref())?;
@@ -13706,6 +13752,16 @@ mod tests {
         let kl_beta = 2.0;
         let kl_temp = 1.5;
 
+        let locked = make_ex(true);
+        assert!(qat_example_loss(&student_logits, &locked, 1.0, 0.0, 1.0).is_err());
+        let mut missing = make_ex(true);
+        missing.topk_ids.clear();
+        assert!(qat_example_loss(&student_logits, &missing, 1.0, 2.0, 1.0).is_err());
+        let mut invalid = UnifiedObjectiveConfig::default();
+        invalid.sample_weights.insert(locked.meta.index, 0.0);
+        assert!(checked_row_weight(&locked, 2.0, &invalid).is_err());
+        assert!(checked_row_weight(&make_ex(false), 2.0, &invalid).is_err());
+
         let (loss_normal, ce_normal, kl_normal) =
             qat_example_loss(&student_logits, &make_ex(false), ce_weight, kl_beta, kl_temp)?;
         let (loss_locked, ce_locked, kl_locked) =
@@ -18204,6 +18260,16 @@ mod tests {
         // Verify manifest persisted rlvr_rows with auto-captured clean-teacher ref_logprobs
         let manifest: TeacherCacheManifest =
             serde_json::from_str(&fs::read_to_string(cache_dir.join("manifest.json"))?)?;
+        let (rows, _) = load_teacher_cache_with_weights(&cache_dir, Some(2))?;
+        let anchor = rows.iter().find(|row| row.meta.id == "ret0").unwrap();
+        assert_eq!(anchor.meta.category, "own");
+        assert!(!anchor.meta.completion.is_empty());
+        assert!(anchor.meta.kl_lock && anchor.meta.use_kl && anchor.rlvr.is_none());
+        assert_eq!(effective_ce_weight(1.0, anchor.meta.kl_lock), 0.0);
+        checked_row_weight(anchor, 2.0, &UnifiedObjectiveConfig::default())?;
+        let tokenizer = load_tokenizer(ckpt_dir.path(), None)?;
+        let raw = load_sft_jsonl_examples(&capture_args.prompts, &tokenizer, 2, 64);
+        assert!(raw.err().is_some_and(|e| e.to_string().contains("teacher-cache")));
         assert_eq!(manifest.rlvr_rows.len(), 4);
         assert!(
             manifest
